@@ -285,7 +285,9 @@ deactivate are plain ORM writes; only one sync run can execute at a time (IAM-SE
   normalizes it (no NFC or NFKC, no case fold, no trim), so a fullwidth or
   mathematical letter that NFKC would fold to ASCII is refused, never folded, and an
   internationalized domain is accepted only in its ASCII `xn--` form, stored as sent
-  and never decoded. The rule applies to a first login only; a returning login never
+  and never decoded. The ASCII judgement is `email_is_ascii`, the one predicate local
+  registration also applies to the address it stores (IAM-REG-2). The rule applies to
+  a first login only; a returning login never
   reads the email (IAM-OIDC-8), so an account provisioned with a non-ASCII email
   before the rule keeps signing in. The reasons above are those
   `resolve_federated_user` gives for the login it is handed. Through the callback an
@@ -295,7 +297,7 @@ deactivate are plain ORM writes; only one sync run can execute at a time (IAM-SE
   refusal logged is `email_missing`; a Cf character and every other non-ASCII
   character reach the checks and are `email_invalid`. Either way the callback answers
   the same generic failure (IAM-OIDC-18). \
-  Enforced in: `services/auth/app/services/auth_service.py` (`resolve_federated_user`, `create_oidc_user`, `_first_login_refusal`, `FederatedLogin`, `OIDC_USERNAME_PATTERN`); `services/auth/app/services/oidc_service.py` (`_optional_string`) \
+  Enforced in: `services/auth/app/services/auth_service.py` (`resolve_federated_user`, `create_oidc_user`, `_first_login_refusal`, `email_is_ascii`, `FederatedLogin`, `OIDC_USERNAME_PATTERN`); `services/auth/app/services/oidc_service.py` (`_optional_string`) \
   Pinned by: `services/auth/tests/test_oidc_provisioning.py` (`test_first_login_refuses_a_username_outside_the_allowlist`, `test_first_login_creates_an_oidc_user_with_no_password_and_role_user`, `test_first_login_full_name_defaults_and_truncation`, `test_full_name_control_characters_are_replaced`, `test_first_login_auto_assigns_not_grouped`, `test_email_verified_true_or_absent_is_accepted`, `test_values_at_the_column_width_are_accepted`, `test_first_login_refusal_creates_nothing_and_logs_one_fixed_reason`, `test_email_and_username_content_refusals`, `test_create_oidc_user_rolls_back_both_rows_on_a_conflict`, `test_a_non_ascii_first_login_email_is_refused_before_any_name_query`, `test_the_ascii_refusal_keeps_the_reason_order`, `test_an_ascii_first_login_email_is_provisioned_and_stored_as_sent`, `test_a_non_ascii_display_name_with_an_ascii_email_is_provisioned`, `test_a_returning_login_never_reads_the_email_so_non_ascii_is_admitted`, `test_an_account_provisioned_before_the_rule_keeps_signing_in`); `services/auth/tests/test_oidc_routes.py` (`test_a_non_ascii_email_at_first_login_answers_failed_and_creates_nothing`, `test_a_control_character_in_the_email_claim_is_refused_as_email_missing`, `test_an_ascii_email_with_a_plus_tag_and_a_non_ascii_name_signs_in`, `test_a_returning_login_with_a_now_non_ascii_email_signs_in`); `services/auth/tests/test_oidc_service.py` (`test_an_optional_claim_with_a_control_character_is_none`); `services/auth/tests/test_oidc_flow_service_live_pg.py` (`test_control_characters_in_full_name_are_replaced_on_postgres`)
 - **IAM-OIDC-10.** A first login whose email or username is held by any account, local,
   LDAP, or `oidc`, active or not, compared case-insensitively with the database's
@@ -315,10 +317,10 @@ deactivate are plain ORM writes; only one sync run can execute at a time (IAM-SE
   the owner's choice of option (a) over a confusable skeleton: an all-ASCII
   look-alike (`rn` for `m`, `1` or `I` for `l`) and a punycode (`xn--`) domain are
   ASCII and compare as written. Not covered and still an open defect (section 13): an
-  account that already holds a non-ASCII email (a local or LDAP account, whose paths
-  have no such rule, or an `oidc` account provisioned before issue #1400) can be
-  imitated by an ASCII email, which compares as a different email and is
-  provisioned. \
+  account that already holds a non-ASCII email (an LDAP account, whose path has no
+  such rule by the owner's decision, or a local or `oidc` account created before
+  issue #1400 gave its path the rule) can be imitated by an ASCII email, which
+  compares as a different email and is provisioned. \
   Enforced in: `services/auth/app/services/auth_service.py` (`resolve_federated_user`, `_first_login_refusal`, `_email_taken`, `_username_taken`, `_lock_first_login_names`) \
   Pinned by: `services/auth/tests/test_oidc_provisioning.py` (`test_collision_matrix_refuses_and_never_links`, `test_collision_refusal_holds_for_an_inactive_existing_account`, `test_another_account_taking_the_email_inside_the_window_is_refused`, `test_lookalike_of_an_existing_email_is_refused`, `test_a_non_ascii_first_login_email_is_refused_before_any_name_query`, `test_first_login_takes_both_name_locks_in_key_order_before_the_checks`, `test_name_lock_keys_ignore_case`, `test_refusals_before_the_insert_take_no_name_lock`); `services/auth/tests/test_oidc_flow_service_live_pg.py` (`test_case_insensitive_email_collision_on_postgres`, `test_concurrent_first_logins_of_different_subjects_with_one_email_create_one_user`, `test_concurrent_first_logins_differing_only_in_case_create_one_account`)
 - **IAM-OIDC-11.** Concurrent first logins of one (issuer, subject) create one account
@@ -467,8 +469,24 @@ account with an email, a username, and a password, then sign in with it.
   `string_unicode` item at `["body"]` (OPS-VALID-6 in `operations-and-observability.md`,
   which answers before the schema runs, so the field is not named). No account is
   created. \
-  Enforced in: `services/auth/app/schemas/auth.py` (`RegisterRequest`); `services/auth/app/services/passwords.py` (`validate_password`, `PASSWORD_NUL_MESSAGE`); `services/common/herd_common/validation_errors.py` (`RefuseLoneSurrogates`) \
-  Pinned by: `services/auth/tests/test_auth.py` (`test_register_invalid_email`, `test_register_username_too_short`, `test_register_username_invalid_chars`, `test_register_username_max_length`, `test_register_password_too_short`, `test_register_password_too_long`); `services/auth/tests/test_password_input_validation.py` (`test_register_accepts_a_password_exactly_when_hashing_does`, `test_register_schema_names_the_password_and_the_pinned_message`, `test_register_with_a_nul_is_422_with_the_pinned_wording_and_creates_nothing`, `test_register_with_a_lone_surrogate_is_422_string_unicode_and_creates_nothing`, `test_a_register_with_an_honest_8_character_password_still_succeeds`); `tests/integration/test_auth_flow.py` (`test_register_with_a_refused_password_is_422_through_the_gateway`)
+  The email must also be ASCII as stored (issue #1400, owner decision 2026-11-28),
+  judged by `email_is_ascii`, the predicate a single sign-on first login uses
+  (IAM-OIDC-9), on the address `EmailStr` produced: its domain is IDNA-processed and
+  kept in Unicode form, so a punycode `xn--` domain is decoded and judged decoded (an
+  internationalized domain is refused in either form), a fullwidth letter or
+  fullwidth or ideographic full stop in the domain is mapped to ASCII and accepted as
+  that ASCII address, and the local part is NFC-normalized first (the Kelvin sign
+  becomes `K`; a combining mark stays non-ASCII). Any other character outside ASCII,
+  local part or domain, is the 422 `value_error` at `["body", "email"]` with the
+  message `Value error, Email must contain only ASCII characters`, answered before the
+  collision pre-check, so a look-alike of an existing account gets that 422, never the
+  409. Zero-width characters, a no-break space, C1 controls, and bidi controls never
+  reach the rule: `EmailStr` refuses them with its own `value_error` (`value is not a
+  valid email address: ...`). The rule applies to registration only: login takes the
+  email as a plain string, so an existing account whose email is not ASCII still
+  signs in. \
+  Enforced in: `services/auth/app/schemas/auth.py` (`RegisterRequest`, `EMAIL_NOT_ASCII_MESSAGE`); `services/auth/app/services/auth_service.py` (`email_is_ascii`); `services/auth/app/services/passwords.py` (`validate_password`, `PASSWORD_NUL_MESSAGE`); `services/common/herd_common/validation_errors.py` (`RefuseLoneSurrogates`) \
+  Pinned by: `services/auth/tests/test_auth.py` (`test_register_invalid_email`, `test_register_username_too_short`, `test_register_username_invalid_chars`, `test_register_username_max_length`, `test_register_password_too_short`, `test_register_password_too_long`); `services/auth/tests/test_password_input_validation.py` (`test_register_accepts_a_password_exactly_when_hashing_does`, `test_register_schema_names_the_password_and_the_pinned_message`, `test_register_with_a_nul_is_422_with_the_pinned_wording_and_creates_nothing`, `test_register_with_a_lone_surrogate_is_422_string_unicode_and_creates_nothing`, `test_a_register_with_an_honest_8_character_password_still_succeeds`); `services/auth/tests/test_register_email_ascii.py` (`test_registration_and_first_login_share_one_predicate`, `test_emailstr_normalizes_each_refused_case_to_the_form_the_rule_judges`, `test_a_registration_whose_stored_email_would_not_be_ascii_is_refused`, `test_the_refusal_is_the_same_when_the_imitated_account_exists`, `test_invisible_and_control_characters_are_refused_by_emailstr_first`, `test_a_lone_surrogate_in_the_email_is_the_shared_body_check`, `test_an_address_whose_stored_form_is_ascii_registers`, `test_a_folded_lookalike_of_an_existing_account_collides`, `test_registration_accepts_an_address_exactly_when_first_login_accepts_its_stored_form`, `test_an_existing_account_with_a_non_ascii_email_still_signs_in`); `tests/integration/test_auth_flow.py` (`test_register_with_a_refused_password_is_422_through_the_gateway`, `test_register_with_a_non_ascii_email_is_422_through_the_gateway`)
 - **IAM-REG-3.** An email or username that already exists, found by the pre-check or by
   a concurrent insert, answers one generic 409 `Email or username already exists`. \
   Enforced in: `services/auth/app/routers/auth.py` (`register`) \
@@ -2689,19 +2707,21 @@ the integration suite, the frontend tests, and the browser suite were read, not 
 
 - Issue #1396: the identity provider's responses have no size bound, and its JWKS no
   key-count bound (hardening before OIDC mode is supported).
-- Issue #1400, the part IAM-OIDC-9 does not fix: a first single sign-on login whose
-  email is ASCII is provisioned as a second account beside an account that already
-  holds a non-ASCII look-alike of that email, since the collision check compares with
-  `lower()` only (IAM-OIDC-10). Such accounts come from local registration and LDAP,
-  which have no ASCII rule, and from `oidc` accounts provisioned before the rule. One
-  case needs no deliberate look-alike: local registration's `EmailStr` decodes a
-  punycode domain to Unicode before storing, so `admin@xn--bcher-kva.example` is
-  stored with the domain written `b`, u with diaeresis (U+00FC), `cher.example`, and a
-  first single sign-on login sending `admin@xn--bcher-kva.example` does not collide
-  with it and is provisioned as a second account for the same mailbox. Whether local
-  registration and LDAP get a rule is the owner's decision; no follow-up is filed.
+- Issue #1400, the part IAM-OIDC-9 and IAM-REG-2 do not fix: a first single sign-on
+  login whose email is ASCII is provisioned as a second account beside an account that
+  already holds a non-ASCII look-alike of that email, since the collision check
+  compares with `lower()` only (IAM-OIDC-10). Such accounts come from LDAP, which has
+  no ASCII rule by the owner's decision of 2026-11-28 (the directory is trusted the way
+  the provider is), and from local and `oidc` accounts created before their paths got
+  the rule. One case needs no deliberate look-alike: local registration's `EmailStr`
+  decoded a punycode domain to Unicode before storing, so an account registered before
+  IAM-REG-2's ASCII rule as `admin@xn--bcher-kva.example` holds the domain written `b`,
+  u with diaeresis (U+00FC), `cher.example`, and a first single sign-on login sending
+  `admin@xn--bcher-kva.example` does not collide with it and is provisioned as a second
+  account for the same mailbox. Registration now refuses such a domain in either form,
+  so no new account of this kind is created. No follow-up is filed.
 
-(#1400 is resolved in part by IAM-OIDC-9, see the entry above; #1420 by IAM-OIDC-28, #1399 by IAM-OIDC-29 to
+(#1400 is resolved in part by IAM-OIDC-9 and IAM-REG-2, see the entry above; #1420 by IAM-OIDC-28, #1399 by IAM-OIDC-29 to
 IAM-OIDC-39, #1403 by IAM-LDAP-12 and IAM-LDAP-13, #1404 by IAM-LOGIN-6, and #1447 by
 IAM-LDAP-16.)
 
@@ -2712,6 +2732,13 @@ IAM-LDAP-16.)
   Option (a) was chosen over a Unicode TR39 confusable skeleton, so an all-ASCII
   look-alike (`rn` for `m`, `1` or `I` for `l`) and a domain in its punycode (`xn--`)
   form are accepted and compare as written (IAM-OIDC-10). Recorded in ADR 0016 D4.
+- A registered account's email must be ASCII once `EmailStr` has normalized it
+  (IAM-REG-2, owner decision on issue #1400, 2026-11-28), so an internationalized
+  mailbox or domain cannot register; unlike a first single sign-on login, which judges
+  the claim as sent and accepts an `xn--` domain, registration judges the decoded
+  domain and refuses it. LDAP provisioning, the startup superadmin seed, and the
+  profile's `contact_email` (not a login identity) have no ASCII rule. Recorded in
+  issue #1400 and ADR 0016 D4.
 - The login body has no NUL check, so a login password holding a NUL is not a 422: in
   local mode it is the 401 `Invalid credentials`, and in LDAP mode the same 401 before
   any directory call (IAM-LOGIN-5, IAM-HASH-3, IAM-LDAP-13). Recorded in issue #1426 (Expected and Suggested fix).

@@ -573,6 +573,23 @@ def _name_is_clean(value: str) -> bool:
     return value == value.strip() and not _has_category(value, _FORBIDDEN_IN_NAMES)
 
 
+def email_is_ascii(email: str) -> bool:
+    """Whether a NEW account may be created with `email`: every character, local
+    part and domain, is ASCII (issue #1400; owner decisions of 2026-11-25 for a
+    single sign-on first login and of 2026-11-28 for local registration).
+
+    The ONE predicate for both paths: `_first_login_refusal` calls it on the
+    email claim exactly as it will be stored, and `RegisterRequest` on the
+    address `EmailStr` produced, which is also what is stored (its domain is
+    IDNA-decoded, so a punycode `xn--` domain is judged in its Unicode form).
+    Each path judges the value its row will hold. A non-ASCII email could be a
+    visible look-alike of another account's (a Cyrillic or fullwidth letter, a
+    combining mark), which the case-insensitive collision checks would not
+    catch. LDAP provisioning, the startup seed, and every path that does not
+    create an account (a login, a profile edit) do not call it."""
+    return email.isascii()
+
+
 def _first_login_refusal(login: FederatedLogin) -> str | None:
     """The D4 checks that need no database, as a fixed reason, or None.
 
@@ -606,12 +623,10 @@ def _first_login_refusal(login: FederatedLogin) -> str | None:
     local, _, domain = email.partition("@")
     if (
         not _name_is_clean(email)
-        # Owner option (a), issue #1400: a non-ASCII email could be a visible
-        # look-alike of another account's (a Cyrillic or fullwidth letter, a
-        # combining mark), which the case-insensitive collision check would
-        # not catch. Checked before any query, so the refusal is the same
-        # whether or not a look-alike account exists.
-        or not email.isascii()
+        # Owner option (a), issue #1400, through the one predicate local
+        # registration also uses. Checked before any query, so the refusal is
+        # the same whether or not a look-alike account exists.
+        or not email_is_ascii(email)
         or email.count("@") != 1
         or not local
         or not domain

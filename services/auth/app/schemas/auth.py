@@ -16,6 +16,7 @@ from pydantic_core import PydanticCustomError
 from app.config import AuthMethod, settings
 from app.models.user import Role
 from app.schemas.pagination import Paginated
+from app.services.auth_service import email_is_ascii
 from app.services.passwords import (
     PASSWORD_NOT_UTF8_MESSAGE,
     PASSWORD_NUL_MESSAGE,
@@ -49,6 +50,10 @@ Phone = Annotated[str, StringConstraints(max_length=PHONE_MAX_LENGTH, pattern=PH
 
 FULL_NAME_NULL_MESSAGE = "full_name may not be null"
 
+# The 422 message of a registration email that is not ASCII once `EmailStr` has
+# normalized it (issue #1400, IAM-REG-2).
+EMAIL_NOT_ASCII_MESSAGE = "Email must contain only ASCII characters"
+
 
 def _blank_to_none(value: Any) -> Any:
     """Read a blank form input as null: strip a string, and an empty result is None."""
@@ -69,6 +74,19 @@ class RegisterRequest(BaseModel):
     # answers 422, not a 500 from create_user (issue #1426). LoginRequest has no
     # such check by decision: a NUL at login is the 401 of IAM-HASH-3.
     _password_is_hashable = field_validator("password")(validate_password)
+
+    @field_validator("email")
+    @classmethod
+    def _email_is_ascii_as_stored(cls, value: str) -> str:
+        """Issue #1400 (owner decision, 2026-11-28): the address `EmailStr`
+        produced, the one `create_user` stores, must be ASCII, judged by the
+        predicate a single sign-on first login uses. An "after" validator, so
+        it sees the domain already IDNA-decoded: a punycode `xn--` domain is
+        judged in its Unicode form, and a fullwidth letter or full stop that
+        the IDNA mapping folds to ASCII is judged folded."""
+        if not email_is_ascii(value):
+            raise ValueError(EMAIL_NOT_ASCII_MESSAGE)
+        return value
 
 
 # The codes registration_refusal_code answers (issue #1450), one per rule. Each

@@ -305,7 +305,14 @@ login (IAM-LDAP-8).
   form. Option (a) was chosen over a TR39 confusable skeleton, so an all-ASCII
   look-alike (`rn` for `m`, `1` or `I` for `l`) and a punycode `xn--` domain are
   accepted and compare as written; these are limits by that choice. A returning login
-  never reads the email, so the rule does not apply there. The
+  never reads the email, so the rule does not apply there. The owner extended the rule
+  to local registration on 2026-11-28 ("build the same ASCII rule on local
+  registration, checked after `EmailStr` decodes the domain. LDAP is left out: the
+  directory is trusted the way the provider is"): one predicate,
+  `auth_service.email_is_ascii`, judges both paths, each on the value its row will
+  hold, the claim as sent here and the address `EmailStr` normalized there, whose
+  punycode domain is decoded to Unicode and so refused (identity-and-access spec,
+  IAM-REG-2). The startup superadmin seed and LDAP provisioning have no such rule. The
   username follows the owner's option C (an owner decision, amended into this record
   in phase 3): the configured claim (default `preferred_username`) when it matches the
   ASCII allowlist `^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$` in full (1 to 100 characters,
@@ -1458,8 +1465,9 @@ The first draft put five questions to the owner. All five were decided by the ow
 2026-11-11, each as recommended; no owner question remains open. A sixth owner decision,
 the username rule (option C), was made before phase 3; two more, the early `auth_method`
 widening and the lab's templated redirect URIs, were made in phase 5b; a ninth, the
-recovery routes of issue #1399 and their three refinements, on 2026-11-18; and a tenth,
-the ASCII email rule of issue #1400, on 2026-11-25. They are the last five rows below. The one condition
+recovery routes of issue #1399 and their three refinements, on 2026-11-18; a tenth,
+the ASCII email rule of issue #1400, on 2026-11-25; and an eleventh, the same rule at local
+registration, on 2026-11-28. They are the last six rows below. The one condition
 that could return D12 to the owner, the phase 5a measurement, is met: Dex was the
 smallest and fastest of the three, and it passed the issuer-reachability proof, refused
 a wrong `code_verifier` (`invalid_grant`), accepted the right one, and echoed the
@@ -1477,3 +1485,4 @@ a wrong `code_verifier` (`invalid_grant`), accepted the right one, and echoed th
 | Lab redirect URIs (added in phase 5b, 2026-11-14) | templated from `HERD_GATEWAY_BIND`, no host address in a tracked file | phase 5b |
 | D4 recovery (added 2026-11-18, issue #1399) | option (a): superadmin-only routes, API only, a bulk issuer rewrite and a single-identity relink (the "unlink so the next login links afresh" done in one step that names the new subject, since a bare unlink plus the next login cannot link without matching by email); from the review the same day, (A) refused identities kept as relink candidates, confirmed out of band, (B) colliding account ids named by the rewrite, (C) keyed fingerprints in the audit lines | the recovery routes, between phases 5b and 6 |
 | D4 email, option (a) (added 2026-11-25, issue #1400) | a first login's email must be ASCII, else `email_invalid` (`email_missing` when the callback drops a claim holding a control character); chosen over a TR39 confusable skeleton (option (b)) and over recording the gap (option (c)), for symmetry with option C; an ASCII email imitating an account that already holds a non-ASCII one is not decided and stays open | the fix for issue #1400 |
+| D4 email at local registration (added 2026-11-28, issue #1400) | the same ASCII rule on `POST /register`, judged by the same predicate after `EmailStr` decodes the domain; LDAP left out, since the directory is trusted the way the provider is | the second fix for issue #1400 |
