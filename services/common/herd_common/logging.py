@@ -222,6 +222,12 @@ QUIET_LOGGERS: tuple[str, ...] = (
 # at DEBUG); httpcore2 is httpx2's.
 HTTP_TRANSPORT_LOGGERS: tuple[str, ...] = ("httpcore", "httpcore2")
 
+# Provider SDK loggers held at INFO. The Anthropic SDK's DEBUG lines repeat the
+# request (its URL and its options); its client's INFO line, written before a
+# retry, names the request path only. The OpenAI SDK's lines never name the URL,
+# so its logger follows LOG_LEVEL.
+SDK_LOGGERS: tuple[str, ...] = ("anthropic",)
+
 
 def setup_logging(service_name: str, level: str = "INFO") -> None:
     """Configure root logger with JSON handler; suppress noisy loggers."""
@@ -238,6 +244,7 @@ def setup_logging(service_name: str, level: str = "INFO") -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
     # httpcore logs only at DEBUG, and its DEBUG lines carry the response
     # headers of every outbound call (an identity provider's among them, ADR
-    # 0016); INFO keeps them out even when LOG_LEVEL is DEBUG.
-    for name in HTTP_TRANSPORT_LOGGERS:
+    # 0016); INFO keeps them out even when LOG_LEVEL is DEBUG. SDK_LOGGERS are
+    # held at INFO too (see their comment above).
+    for name in HTTP_TRANSPORT_LOGGERS + SDK_LOGGERS:
         logging.getLogger(name).setLevel(logging.INFO)

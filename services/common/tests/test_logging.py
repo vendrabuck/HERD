@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from herd_common.logging import (
     HTTP_TRANSPORT_LOGGERS,
     QUIET_LOGGERS,
+    SDK_LOGGERS,
     JSONFormatter,
     RequestLoggingMiddleware,
     setup_logging,
@@ -365,7 +366,8 @@ def test_setup_logging_configures_root_logger():
     original_handlers = list(root.handlers)
     original_level = root.level
     original_noisy_levels = {
-        name: logging.getLogger(name).level for name in QUIET_LOGGERS + HTTP_TRANSPORT_LOGGERS
+        name: logging.getLogger(name).level
+        for name in QUIET_LOGGERS + HTTP_TRANSPORT_LOGGERS + SDK_LOGGERS
     }
     try:
         setup_logging("test-svc")
@@ -380,9 +382,10 @@ def test_setup_logging_configures_root_logger():
             "httpx2",
         )
         assert HTTP_TRANSPORT_LOGGERS == ("httpcore", "httpcore2")
+        assert SDK_LOGGERS == ("anthropic",)
         for name in QUIET_LOGGERS:
             assert logging.getLogger(name).level == logging.WARNING, name
-        for name in HTTP_TRANSPORT_LOGGERS:
+        for name in HTTP_TRANSPORT_LOGGERS + SDK_LOGGERS:
             assert logging.getLogger(name).level == logging.INFO, name
     finally:
         # setup_logging replaces the root logger's handlers wholesale (issue
@@ -429,13 +432,39 @@ def test_setup_logging_keeps_httpcore_debug_lines_out_even_at_debug_level():
     original_handlers = list(root.handlers)
     original_level = root.level
     original_levels = {
-        name: logging.getLogger(name).level for name in QUIET_LOGGERS + HTTP_TRANSPORT_LOGGERS
+        name: logging.getLogger(name).level
+        for name in QUIET_LOGGERS + HTTP_TRANSPORT_LOGGERS + SDK_LOGGERS
     }
     try:
         setup_logging("test-svc", level="DEBUG")
         assert root.level == logging.DEBUG
         assert not logging.getLogger("httpcore.http11").isEnabledFor(logging.DEBUG)
         assert not logging.getLogger("httpcore2.http11").isEnabledFor(logging.DEBUG)
+    finally:
+        root.handlers.clear()
+        root.handlers.extend(original_handlers)
+        root.setLevel(original_level)
+        for name, level in original_levels.items():
+            logging.getLogger(name).setLevel(level)
+
+
+def test_setup_logging_holds_the_anthropic_sdk_logger_at_info_even_at_debug_level():
+    """The Anthropic SDK's DEBUG lines repeat the request; LOG_LEVEL=DEBUG must not
+    let them through, and its INFO line (a retry) still follows the root."""
+    root = logging.getLogger()
+    original_handlers = list(root.handlers)
+    original_level = root.level
+    original_levels = {
+        name: logging.getLogger(name).level
+        for name in QUIET_LOGGERS + HTTP_TRANSPORT_LOGGERS + SDK_LOGGERS
+    }
+    try:
+        setup_logging("test-svc", level="DEBUG")
+        assert root.level == logging.DEBUG
+        sdk_client = logging.getLogger("anthropic._base_client")
+        assert not sdk_client.isEnabledFor(logging.DEBUG)
+        assert sdk_client.isEnabledFor(logging.INFO)
+        assert logging.getLogger("openai._base_client").isEnabledFor(logging.DEBUG)
     finally:
         root.handlers.clear()
         root.handlers.extend(original_handlers)
@@ -457,7 +486,8 @@ def service_log():
     original_handlers = list(root.handlers)
     original_level = root.level
     original_levels = {
-        name: logging.getLogger(name).level for name in QUIET_LOGGERS + HTTP_TRANSPORT_LOGGERS
+        name: logging.getLogger(name).level
+        for name in QUIET_LOGGERS + HTTP_TRANSPORT_LOGGERS + SDK_LOGGERS
     }
     buffer = io.StringIO()
 
