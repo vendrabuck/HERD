@@ -1493,13 +1493,17 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
 ### 8.17 The topology editor
 
 **What it does.** The editor is a canvas: a user drags devices, dynamic placeholders, and
-network elements from a palette, draws lines between them, sees each line turn green or
-red against the real cabling, saves the drawing as a new version, and reserves it.
+network elements from a palette (or adds them with each card's "Add to canvas" button),
+draws lines between them (or connects two selected nodes from the toolbar), sees each line
+turn green or red against the real cabling, saves the drawing as a new version, and
+reserves it. Every step works from the keyboard alone (issue #1323).
 
 **Surfaces.** `frontend/src/pages/TopologyEditorPage.tsx`,
 `frontend/src/components/equipment-browser/EquipmentBrowser.tsx`,
 `frontend/src/stores/topologyStore.ts`, `frontend/src/api/inventory.ts`
-(`hydrateCanvasNodes`), `frontend/src/components/topology-editor/edges/edgeStatus.ts`;
+(`hydrateCanvasNodes`), `frontend/src/components/topology-editor/edges/edgeStatus.ts`,
+`frontend/src/lib/canvasAdd.ts`, `frontend/src/lib/canvasPlacement.ts`,
+`frontend/src/lib/canvasConnect.ts`, `frontend/src/index.css`;
 routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
 `POST /topologies/{id}/validate`, `POST /templates/from-topology/{id}`.
 
@@ -1524,13 +1528,18 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`excludes devices already placed on the canvas`, `hides exclusive reserved devices when the show-reserved toggle is off`, `refuses to start a drag for an unavailable device card`, `renders dynamic templates in their own section as drag sources`, `drags a card with the application/herd-network-element MIME carrying element_type and a default label`)
 - **TOPO-UI-4.** Dropping a device already on the canvas adds nothing; a dynamic template
   adds one placeholder per template (a re-drop is a no-op, and none in live edit); a
-  network element always adds a new node with a fresh element id. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`onDrop`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
+  network element always adds a new node with a fresh element id. A drop places its node
+  exactly at the pointer, even onto another node (only an "Add to canvas" press searches
+  for a free slot), and a template re-drop toasts nothing. A drop during a plain
+  topology's version preview adds nothing, as on a read-only canvas. A drop and an "Add to
+  canvas" press go through the same placement function (TOPO-UI-15). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`onDrop`, `placeCanvasItem`, `isPaletteLocked`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `a device dropped onto an occupied spot still lands exactly on the pointer`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
 - **TOPO-UI-5.** A line is refused with a toast when either end is a dynamic placeholder,
   when both ends are network elements, or when two devices differ in topology type; a
-  device-to-element line opens the attach dialog instead of the wiring dialog. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`isValidConnection`) \
+  device-to-element line opens the attach dialog instead of the wiring dialog. One
+  function holds these refusals, shared with "Connect selected" (TOPO-UI-16). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`isValidConnection`); `frontend/src/lib/canvasConnect.ts` (`connectionRefusal`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`refuses a connection to a placeholder with a toast and creates no edge`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`isValidConnection refuses element-to-element with the exact toast text and creates no edge`, `connecting a device to an element opens ElementAttachDialog with the right device and element props`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`refuses connecting two devices of different topology types with the exact toast text`)
 - **TOPO-UI-6.** A line shows red `uncabled port` when a chosen port has no cable, red
   `no path` when the batch pathfind finds none, and green with the hop count otherwise;
@@ -1586,6 +1595,83 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   the History, Use AI, drag, and select gates. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`, `canvasReady`, `canvasLoadRequestRef`, `ownsCanvas`, `handleSave`, `onDrop`); `frontend/src/stores/topologyStore.ts` (`useAuthStore.subscribe`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.CanvasIdentity.test.tsx` (`TopologyEditorPage canvas identity (issue #1315)`, `B's hydration resolves after navigating to C: the late B canvas is dropped`, `B's hydration resolves after navigating to a new, empty topology: the canvas stays empty`, `B's hydration resolves after the editor unmounted: it never reaches the next editor`, `a new topology with no canvas opened after A: empty canvas, Save PUTs an empty canvas`, `unmount and remount the same id: not ready until this mount's load lands`, `logout clears the canvas; the next user opening a topology never sees the last one's`, `entering live edit after A: the canvas is empty while the fork loads, then shows the fork and enables Commit`, `A, then B pending, then back to A in place: Save stays disabled until A's own load lands`, `a version preview on A does not survive going to B in place: no exit control, B's canvas, Save PUTs B's nodes`, `a version preview of A that resolves after going to B never reaches B's canvas`, `a fork hydration that resolves after leaving live edit never reaches the next editor`, `the same topology switching between plain mode and live edit loads each source on its own`, `a device dropped while the canvas loads is refused, so the load never silently replaces an edit`); `frontend/src/test/stores/topologyStore.test.ts` (`clearAuth after a signed-in session empties the canvas`, `a token refresh (setTokens while signed in) keeps the canvas`); `tests/e2e/test_topology_editor_canvas_identity_playwright.py` (`test_opening_b_after_a_never_saves_a_canvas_into_b`)
+
+- **TOPO-UI-14.** While the canvas is editable, every palette card (device, dynamic
+  template, network element) carries an "Add to canvas" button named
+  `Add to canvas: <name>`; pressing it asks the editor to place that item. An unavailable
+  device's button stays focusable but `aria-disabled`, is described by
+  `Not available: <status>`, and sends nothing; every add button is disabled until the
+  canvas is ready; a read-only canvas (an archived fork, a fork history preview or diff)
+  and a plain topology's version preview (Save is off there and Exit restores the canvas
+  from before it, so an add would be lost) render no add button, and the footer hint stays
+  `Drag devices onto canvas`. After a device is added its card leaves the list, and focus
+  moves to the add button now at that card's position, else the last card's, else the
+  search field; an add the editor refused arms no later focus move (issue #1323). \
+  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `AddToCanvasButton`); `frontend/src/lib/canvasAdd.ts` (`addToCanvasLabel`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \
+  Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`offers one named add button per device, dynamic template, and network element row`, `renders no add button at all without onAddToCanvas (a read-only canvas)`, `an unavailable device's button stays focusable, says why, and sends nothing`, `addDisabled disables every add button`, `when the canvas refuses the add, the row stays and focus stays on its button`, `a refused add never moves focus later, when that device leaves the list some other way`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`an archived fork offers no Add to canvas and no Connect selected (issue #1323)`, `an editable fork offers both, a fork history preview withdraws them, and exiting brings them back (issue #1323)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`offers the add handler on an editable canvas, enabled once the canvas is ready`, `a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`, `before the canvas is ready the add buttons are disabled and Connect selected is aria-disabled and inert; both open up once it is`)
+- **TOPO-UI-15.** An "Add to canvas" press places its item through the drop's own rules
+  (TOPO-UI-4: one node per device, one placeholder per template and none in live edit,
+  a new element every time), at a position computed without a pointer: a 160 by 110 box
+  centred on the centre of the visible canvas, or, when an existing node's box comes
+  within 24 px of it, the nearest free slot of a grid stepped by that size plus 24 px,
+  searched in rings outwards (8 rings, then the centred spot). An existing node counts at
+  its measured size, else its set size, else 160 by 110. A second add of a template that
+  already has a placeholder toasts
+  `This template already has a placeholder: change its instance count instead`; a re-drop
+  of one stays silent. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`placeCanvasItem`, `handleAddToCanvas`); `frontend/src/lib/canvasPlacement.ts` (`findFreeCanvasPosition`, `NOMINAL_NODE_SIZE`, `PLACEMENT_GAP`, `PLACEMENT_MAX_RINGS`) \
+  Pinned by: `frontend/src/test/lib/canvasPlacement.test.ts` (`centres the first node on the centre of an empty canvas`, `puts the second node in the nearest free slot, directly above, never on the first`, `forty adds at one centre give forty distinct, non-overlapping boxes`, `keeps clear of a node the user dragged near the centre, by its measured size`, `a node inside the gap on any side of the centre slot takes it, at the nominal size when unmeasured`, `falls back to the centred spot when every slot within the searched rings is taken`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`Add to canvas places a device centred on the canvas centre`, `repeated adds at one centre never stack: each lands on its own free slot`, `a device already on the canvas is not added twice, and the add says so by returning false`, `adds a network element with a fresh element id each time`, `a second add of a dynamic template is refused with a toast, unlike the silent re-drop`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`Add to canvas of a dynamic template in live edit is refused with the drop's toast (issue #1323)`); `tests/e2e/test_topology_keyboard_building_playwright.py` (`test_keyboard_only_add_two_devices_connect_and_save`)
+- **TOPO-UI-16.** The toolbar's "Connect selected" (absent on a read-only canvas and
+  during a plain topology's version preview) is `aria-disabled` unless the canvas is
+  ready, exactly two nodes are selected, and the pair passes the drag's own refusals
+  (TOPO-UI-5): two devices of one topology type, or a device and a network element. Beside
+  it a polite live region, which also describes the button, reads
+  `Select two devices to connect them` (none selected),
+  `Select one more device to connect` (one), `<n> selected: select only two to connect`
+  (three or more), the drag's refusal text for a refused pair, or
+  `Connects <first> to <second>`. Pressing it opens what a handle drag between the two
+  would open (the wiring dialog, the quick-connect popover when Quick connect is on, or
+  the attach dialog), with the first selected node in canvas order as the source. The line
+  joins the two nodes' facing sides: their centres (each node at its measured size, else
+  its set size, else 160 by 110) are compared and the axis with the larger distance wins
+  (`right` to `left` or `left` to `right` across, `bottom` to `top` or `top` to `bottom`
+  down or up), a tie takes the vertical axis with a target at the same height counted
+  below, and a network element end always takes its one handle, `element`. When a surface
+  it opened goes away (confirmed, cancelled, or closed with Escape), focus returns to the
+  button; a surface opened by a handle drag does not move focus to the button. \
+  Enforced in: `frontend/src/lib/canvasConnect.ts` (`connectSelectedState`, `connectionRefusal`, `facingHandles`, `SIDE_HANDLE_IDS`, `NETWORK_ELEMENT_HANDLE_ID`); `frontend/src/lib/canvasPlacement.ts` (`nodeFootprint`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleConnectSelected`, `handleConnect`, `returnFocusToConnectRef`) \
+  Pinned by: `frontend/src/test/lib/canvasConnect.test.ts` (`with nothing selected, asks for two devices`, `with one selected, asks for one more`, `with three selected, says how many and asks for only two`, `with two connectable devices, returns the pair in canvas order and names it`, `with a device and a network element, returns the pair`, `target to the right: source right, target left`, `target to the left: source left, target right`, `target below: source bottom, target top`, `target above, as for the second of two adds at one centre: source top, target bottom`, `an equal distance on both axes takes the vertical axis`, `two equal centres take the vertical axis with the target counted below`, `compares centres, so a measured size moves the result`, `a network element end always takes its one handle, as source or target`); `frontend/src/test/lib/canvasConnectHandles.test.tsx` (`a device node declares one source handle per side, with or without a device`, `a network element node declares exactly one handle, the element id, of type target`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`with nothing selected the button is aria-disabled, described by its note, and opens nothing`, `the note follows the selection: one, then three`, `with two devices selected, Enter on the button opens the wiring dialog for that pair`, `with Quick connect on, it opens the quick-connect popover instead`, `with a device and a network element selected, it opens the attach dialog`, `the drag path still refuses a mismatched pair with the same text as a toast`, `confirming the wiring dialog it opened hands focus back to the button`, `cancelling the wiring dialog it opened hands focus back to the button`, `cancelling the quick-connect popover it opened hands focus back to the button`, `closing the attach dialog it opened hands focus back to the button`, `a dialog opened by a handle drag leaves focus alone when it closes, even after a Connect selected round`, `a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`, `before the canvas is ready the add buttons are disabled and Connect selected is aria-disabled and inert; both open up once it is`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`an archived fork offers no Add to canvas and no Connect selected (issue #1323)`)
+- **TOPO-UI-17.** Canvas nodes are reachable from the keyboard through React Flow 13's own
+  node focus: Tab reaches each node, Enter or Space selects it alone, and the
+  multi-selection key plus Enter adds it to the selection, or takes it out when it is
+  already selected. The editor passes that key explicitly (`Meta` when the user agent
+  contains `Mac`, an iPhone or iPad one included, `Control` otherwise, React Flow's own
+  default rule) and replaces React Flow's node description with one that names it and says
+  the key also takes a node out. A read-only canvas selects, moves, and deletes nothing,
+  so its nodes are described by
+  `This canvas is read-only: its nodes cannot be selected, moved, or removed.` instead,
+  which names no key. Each rendered node carries an accessible name (`Device <name>`,
+  `Network element <label>`, `Dynamic placeholder <template>`, or `Unknown device`),
+  render-only and never stored, with an unchanged store node keeping the same rendered
+  object. \
+  Enforced in: `frontend/src/lib/canvasConnect.ts` (`multiSelectionKey`, `nodeKeyboardHelp`, `NODE_KEYBOARD_HELP_READ_ONLY`, `nodeAccessibleName`); `frontend/src/pages/TopologyEditorPage.tsx` (`MULTI_SELECTION_KEY`, `NODE_ARIA_LABEL_CONFIG`, `NODE_ARIA_LABEL_CONFIG_READ_ONLY`, `renderNodes`) \
+  Pinned by: `frontend/src/test/lib/canvasConnect.test.ts` (`names every node type for the focusable wrapper`, `uses Meta on macOS and Control elsewhere, as React Flow does`, `describes selecting a second node with the key React Flow listens for`, `the read-only help promises no key that a read-only canvas ignores`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`names every rendered node and keeps unchanged nodes as the same objects`, `passes the multi-selection key and node help that names it to React Flow`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`an archived fork offers no Add to canvas and no Connect selected (issue #1323)`, `an editable fork offers both, a fork history preview withdraws them, and exiting brings them back (issue #1323)`)
+- **TOPO-UI-18.** A node focused from the keyboard shows a 2 px blue outline: React Flow's
+  stylesheet removes the outline and paints a focus shadow only on its built-in node
+  types, so an unlayered rule in the app stylesheet puts it back. No vitest test can see
+  it (jsdom applies no stylesheet); the browser journey checks the computed outline. \
+  Enforced in: `frontend/src/index.css` (`.react-flow__node:focus-visible`) \
+  Pinned by: `tests/e2e/test_topology_keyboard_building_playwright.py` (`test_keyboard_only_add_two_devices_connect_and_save`)
+- **TOPO-UI-19.** Every text a canvas line's labels render meets 4.5:1 against its white
+  label background (WCAG 1.4.3), in every layer, status, diff, and proposal combination,
+  on a single line and in a bundle. The strokes are unchanged and color only the lines;
+  the text takes 700 or darker tones: the layer badge always its layer's own tone (gray,
+  blue, green), never the status color, so the layer reads from the badge; the port pair
+  neutral gray; a status label green or red; a bundle's count gray-900, or red when any
+  member is invalid. Every such color is in one list, which the test checks whole and
+  requires every rendered color to belong to (issue #1323). \
+  Enforced in: `frontend/src/components/topology-editor/edges/edgeStatus.ts` (`resolveLayerEdgeLabel`, `resolveEdgeStroke`, `EDGE_LABEL_TEXT_COLORS`, `EDGE_STATUS_TEXT`, `EDGE_DIFF_TEXT`); `frontend/src/components/topology-editor/edges/layerStyles.ts` (`LAYER_STYLES`); `frontend/src/components/topology-editor/edges/LayerEdge.tsx` (`LayerEdge`); `frontend/src/components/topology-editor/edges/BundledEdge.tsx` (`BundledEdge`) \
+  Pinned by: `frontend/src/test/components/edgeLabelContrast.test.tsx` (`the contrast formula matches WCAG on known pairs`, `every registered label text color meets 4.5:1 on the label background`, `the status cases reach every status text color and no other`, `bundled line labels pass for every member layer and status, and each member pill keeps its layer color`, `a bundle with no invalid member shows its count in the neutral text color`)
 
 **Out of scope.** The AI generate and commit dialogs are `ai-features.md`; the reserve
 modal is `reservations.md`.
@@ -2122,7 +2208,7 @@ autosave after 2000 ms.
 | Functional (through the service API) | `services/cabling/tests/test_topologies.py`, `test_connections.py`, `test_connections_bulk.py`, `test_pathfind.py`, `test_bulk.py`, `test_forks.py`, `test_fork_versions.py`, `test_fork_l3_routes.py`, `test_topology_list_controls.py`, `test_list_order_tiebreak.py`, `test_visibility_oracle.py`, `test_canvas_shape_routes.py`, `test_failure_wording.py` (httpx against the app); the live-Postgres suites `test_fork_restore_save_race_live_pg.py`, `test_fork_port_claim_race_live_pg.py`, `test_l3_route_key_width_live_pg.py`, `test_topology_list_order_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_pathfinding.py`, `test_cabling_group_boundary.py`, `test_connection_device_existence.py`, `test_connection_list_paging.py`, `test_bulk_import_export.py`, `test_topology_validate_gate.py`, `test_topology_delete_guard.py`, `test_topology_list_controls.py`, `test_reservation_fork_flow.py`, `test_fork_save_port_resolution.py`, `test_live_edit_topology.py`, `test_l3_intent_validate_and_fork.py`, `test_template_identity.py`, `test_device_group_visibility.py` | Advisory job on pull requests; nightly |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser` topology list with search and sort, `BulkExporter` export, `RoutedTopologyValidator` create, PUT, validate, delete, `BulkConnectionAdmin` bulk create and delete) | No load test covers pathfind batch, fork save, import, or the delete guard |
-| Browser end-to-end | `tests/e2e/test_topology_editor.py`, `test_topologies_list_playwright.py`, `test_topology_clone.py`, `test_topology_delete_in_use_playwright.py`, `test_topology_validator.py`, `test_wiring_dialog_playwright.py`, `test_network_elements_playwright.py`, `test_l3_routing_playwright.py`, `test_fork_live_edit.py`, `test_live_edit_reservation_topology.py`, `test_topology_templates_ui.py`, `test_bulk_import_export.py`, `test_connections_playwright.py`, `test_connections_bulk_playwright.py` | Nightly and in the `make master` and `make everything` gates, not per pull request |
+| Browser end-to-end | `tests/e2e/test_topology_editor.py`, `test_topologies_list_playwright.py`, `test_topology_clone.py`, `test_topology_delete_in_use_playwright.py`, `test_topology_validator.py`, `test_wiring_dialog_playwright.py`, `test_network_elements_playwright.py`, `test_l3_routing_playwright.py`, `test_fork_live_edit.py`, `test_live_edit_reservation_topology.py`, `test_topology_templates_ui.py`, `test_bulk_import_export.py`, `test_connections_playwright.py`, `test_connections_bulk_playwright.py`, `test_topology_keyboard_building_playwright.py` | Nightly and in the `make master` and `make everything` gates, not per pull request |
 
 Not run for this document: nothing was checked against a running stack. The
 live-Postgres, integration, load, and browser suites were read, not run. The unit suite of

@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -46,8 +46,14 @@ vi.mock("@/api/inventory", async () => {
   return { ...actual, hydrateCanvasNodes: (d: unknown) => Promise.resolve(d) };
 });
 
+// Issue #1323: captures the browser's props so a test can see whether the
+// page offers "Add to canvas" (onAddToCanvas) in each fork state.
+const browserProps = { current: null as Record<string, unknown> | null };
 vi.mock("@/components/equipment-browser/EquipmentBrowser", () => ({
-  EquipmentBrowser: () => <div data-testid="equipment-browser" />,
+  EquipmentBrowser: (props: Record<string, unknown>) => {
+    browserProps.current = props;
+    return <div data-testid="equipment-browser" />;
+  },
 }));
 
 vi.mock("@/components/topology-editor/nodes/DeviceNode", () => ({ DeviceNode: () => null }));
@@ -56,6 +62,7 @@ vi.mock("@/components/topology-editor/edges/LayerEdge", () => ({ LayerEdge: () =
 import { server } from "../mocks/server";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
+import { NODE_KEYBOARD_HELP_READ_ONLY, nodeKeyboardHelp } from "@/lib/canvasConnect";
 
 const TOPO_ID = "topo-1";
 const RES_ID = "res-1";
@@ -422,6 +429,80 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     expect(
       screen.queryByRole("button", { name: "Commit to reservation" }),
     ).not.toBeInTheDocument();
+  });
+
+  // The node help React Flow shows (its keyboardDisabled string while
+  // keyboard support is on; the editor sets both to the same text).
+  function nodeHelp(): string | undefined {
+    const config = rfProps.current?.ariaLabelConfig as Record<string, string> | undefined;
+    expect(config?.["node.a11yDescription.default"]).toBe(config?.["node.a11yDescription.keyboardDisabled"]);
+    return config?.["node.a11yDescription.keyboardDisabled"];
+  }
+
+  it("an archived fork offers no Add to canvas and no Connect selected (issue #1323)", async () => {
+    server.use(...baseHandlers(makeFork({ status: "ARCHIVED" })));
+    renderPage();
+
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
+    );
+    await screen.findByText("AS-BUILT RECORD (READ-ONLY)");
+    expect(browserProps.current).not.toBeNull();
+    expect(browserProps.current!.onAddToCanvas).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Connect selected" })).not.toBeInTheDocument();
+    expect(nodeHelp()).toBe(NODE_KEYBOARD_HELP_READ_ONLY);
+  });
+
+  it("an editable fork offers both, a fork history preview withdraws them, and exiting brings them back (issue #1323)", async () => {
+    server.use(
+      ...baseHandlers(makeFork()),
+      http.get(`/api/reservations/${RES_ID}/fork/versions/fv-1`, () =>
+        HttpResponse.json({
+          id: "fv-1",
+          fork_id: "fork-1",
+          version_number: 1,
+          restored_from_id: null,
+          created_at: "2026-06-01T00:00:00Z",
+          canvas_data: { nodes: [forkNode("v1-node", "d-v1")], edges: [], selectedEdgeLayer: "L2" },
+        }),
+      ),
+    );
+    renderPage();
+    await screen.findByText("EDITING LIVE RESERVATION");
+    await waitFor(() => expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument());
+    expect(typeof browserProps.current!.onAddToCanvas).toBe("function");
+    expect(screen.getByRole("button", { name: "Connect selected" })).toBeInTheDocument();
+    expect(nodeHelp()).toBe(nodeKeyboardHelp("Control"));
+
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByText(/Previewing version 1/);
+    expect(browserProps.current!.onAddToCanvas).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Connect selected" })).not.toBeInTheDocument();
+    expect(nodeHelp()).toBe(NODE_KEYBOARD_HELP_READ_ONLY);
+
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview/ }));
+    await screen.findByText("EDITING LIVE RESERVATION");
+    expect(typeof browserProps.current!.onAddToCanvas).toBe("function");
+    expect(screen.getByRole("button", { name: "Connect selected" })).toBeInTheDocument();
+    expect(nodeHelp()).toBe(nodeKeyboardHelp("Control"));
+  });
+
+  it("Add to canvas of a dynamic template in live edit is refused with the drop's toast (issue #1323)", async () => {
+    server.use(...baseHandlers(makeFork()));
+    renderPage();
+    await screen.findByText("EDITING LIVE RESERVATION");
+    await waitFor(() => expect(browserProps.current!.addDisabled).toBe(false));
+    const add = browserProps.current!.onAddToCanvas as (r: unknown) => boolean;
+    let took = true;
+    act(() => {
+      took = add({ kind: "dynamicTemplate", template: { id: "dyn-1", name: "Ubuntu VM", icon: null } });
+    });
+    expect(took).toBe(false);
+    expect(toastError).toHaveBeenCalledWith("Dynamic instances are set when the reservation is created", {
+      id: "dynamic-live-edit",
+    });
+    expect(useTopologyStore.getState().nodes.some((n) => n.type === "dynamicPlaceholderNode")).toBe(false);
   });
 
   it("previewing a fork version shows the history banner and locks editing (issue #622)", async () => {

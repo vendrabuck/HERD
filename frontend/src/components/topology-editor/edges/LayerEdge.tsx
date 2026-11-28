@@ -6,10 +6,7 @@ import {
 } from "@xyflow/react";
 import type { LayerEdge as LayerEdgeType } from "@/types/topology.types";
 import { LAYER_STYLES } from "./layerStyles";
-import { resolveEdgeStroke } from "./edgeStatus";
-
-const DIFF_ADDED_STROKE = "#16a34a";
-const DIFF_REMOVED_STROKE = "#dc2626";
+import { EDGE_LABEL_BACKGROUND, resolveLayerEdgeLabel } from "./edgeStatus";
 
 export function LayerEdge({
   id,
@@ -27,30 +24,22 @@ export function LayerEdge({
   const diffStatus = data?.diffStatus;
 
   // Physical reachability is the only authority; applies at every layer
-  // because L2/L3 still ride on the L1 cable graph. resolveEdgeStroke is the
-  // single source of truth for this precedence (stroke color AND the status
-  // label), shared with BundledEdge; passing `data` straight through also
-  // covers a data-less edge (review item 3) the same way resolveEdgeStroke's
-  // own default does, with no separate null-check needed here.
-  const {
-    stroke: pathStroke,
-    statusLabel: pathStatusLabel,
-    statusTitle: pathStatusTitle,
-  } = resolveEdgeStroke(data);
-  // A fork version diff overlay (issue #622) takes over both the stroke and
-  // the status label: path validity is not meaningful for a historical
-  // snapshot, and green/red communicates "changed" more directly here than
-  // the layer's usual color would.
-  const stroke = diffStatus === "added" ? DIFF_ADDED_STROKE : diffStatus === "removed" ? DIFF_REMOVED_STROKE : pathStroke;
-  const statusLabel = diffStatus === "added" ? "added" : diffStatus === "removed" ? "removed" : pathStatusLabel;
-  const statusTitle = diffStatus ? undefined : pathStatusTitle;
+  // because L2/L3 still ride on the L1 cable graph. resolveLayerEdgeLabel
+  // (over resolveEdgeStroke, the single source of truth for this precedence,
+  // shared with BundledEdge) gives the stroke, the status label, and the text
+  // color of every label, including the diff overlay's takeover (issue #622);
+  // passing `data` straight through also covers a data-less edge (review
+  // item 3) with no separate null-check needed here. Issue #1323: the stroke
+  // colors only the line; the labels take their own darker text tones, and
+  // the layer badge keeps the layer's color whatever the status.
+  const label = resolveLayerEdgeLabel(data);
+  const { stroke, statusLabel, statusTitle } = label;
   // Proposals always render dashed in the proposal-edge color so they are
   // visually distinct from committed edges even when the same L1/L2/L3 style
   // would otherwise apply; a removed-in-diff edge dashes too, since it no
   // longer exists on the compare side.
   const strokeDasharray =
     isProposal || diffStatus === "removed" ? "4 3" : baseStyle.strokeDasharray;
-  const style = { ...baseStyle, stroke, strokeDasharray };
   const edgeOpacity = isProposal ? 0.6 : 1;
 
   const sourceName = data?.source_port_name;
@@ -79,9 +68,9 @@ export function LayerEdge({
         id={id}
         path={edgePath}
         style={{
-          stroke: style.stroke,
+          stroke,
           strokeWidth: 3,
-          strokeDasharray: style.strokeDasharray,
+          strokeDasharray,
           opacity: edgeOpacity,
         }}
       />
@@ -96,14 +85,22 @@ export function LayerEdge({
         >
           <span
             className="text-xs font-bold px-1 py-0.5 rounded"
-            style={{ color: style.stroke, backgroundColor: "white", border: `1px solid ${style.stroke}` }}
+            style={{
+              color: label.layerTextColor,
+              backgroundColor: EDGE_LABEL_BACKGROUND,
+              border: `1px solid ${label.layerTextColor}`,
+            }}
           >
-            {style.label}
+            {label.layerLabel}
           </span>
           {portLabel && (
             <span
               className="text-xs px-1 py-0.5 rounded whitespace-nowrap"
-              style={{ color: style.stroke, backgroundColor: "white", border: `1px solid ${style.stroke}` }}
+              style={{
+                color: label.portTextColor,
+                backgroundColor: EDGE_LABEL_BACKGROUND,
+                border: `1px solid ${stroke}`,
+              }}
             >
               {portLabel}
             </span>
@@ -111,7 +108,11 @@ export function LayerEdge({
           {statusLabel && (
             <span
               className="text-xs px-1 py-0.5 rounded whitespace-nowrap"
-              style={{ color: stroke, backgroundColor: "white", border: `1px solid ${stroke}` }}
+              style={{
+                color: label.statusTextColor ?? undefined,
+                backgroundColor: EDGE_LABEL_BACKGROUND,
+                border: `1px solid ${label.statusTextColor ?? stroke}`,
+              }}
               title={statusTitle}
             >
               {statusLabel}

@@ -3,7 +3,15 @@ import { X } from "lucide-react";
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, type EdgeProps, type Edge } from "@xyflow/react";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { BundledEdgeData } from "./groupEdgesForRender";
-import { resolveEdgeStroke, INVALID_STROKE } from "./edgeStatus";
+import {
+  resolveEdgeStroke,
+  INVALID_STROKE,
+  EDGE_LABEL_BACKGROUND,
+  EDGE_NEUTRAL_TEXT,
+  EDGE_PORT_LABEL_TEXT,
+  EDGE_STATUS_TEXT,
+} from "./edgeStatus";
+import { LAYER_STYLES } from "./layerStyles";
 
 const NEUTRAL_STROKE = "#4b5563";
 
@@ -65,16 +73,27 @@ export function BundledEdge({
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            className="text-xs font-medium px-1.5 py-0.5 rounded bg-white whitespace-nowrap"
-            style={{ border: `1px solid ${bundleStroke}`, color: anyInvalid ? INVALID_STROKE : "#111827" }}
+            className="text-xs font-medium px-1.5 py-0.5 rounded whitespace-nowrap"
+            style={{
+              border: `1px solid ${bundleStroke}`,
+              // Issue #1323: text takes the 700 tone; the 500 stroke is 3.8:1.
+              color: anyInvalid ? EDGE_STATUS_TEXT.invalid : EDGE_NEUTRAL_TEXT,
+              backgroundColor: EDGE_LABEL_BACKGROUND,
+            }}
           >
             <span className="font-bold">{members.length}</span> connections
           </button>
           {expanded && (
-            <div className="mt-1 w-56 max-h-48 overflow-y-auto bg-white border border-gray-200 rounded-md shadow-xl">
+            <div
+              className="mt-1 w-56 max-h-48 overflow-y-auto border border-gray-200 rounded-md shadow-xl"
+              style={{ backgroundColor: EDGE_LABEL_BACKGROUND }}
+            >
               {members.map((member, idx) => {
                 const status = memberStrokes[idx];
                 const layer = member.data?.layer ?? "L2";
+                // Issue #1323: the layer pill keeps the layer's own color;
+                // the member's status shows in its status line below.
+                const layerText = (LAYER_STYLES[layer] ?? LAYER_STYLES.L2).labelText;
                 const sourceName = member.data?.source_port_name ?? "?";
                 const targetName = member.data?.target_port_name ?? "?";
                 return (
@@ -83,12 +102,16 @@ export function BundledEdge({
                     className="flex flex-col gap-0.5 px-2 py-1 border-b border-gray-100 last:border-b-0 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-gray-700 truncate">
+                      <span className="font-mono truncate" style={{ color: EDGE_PORT_LABEL_TEXT }}>
                         {sourceName} to {targetName}
                       </span>
                       <span
-                        className="text-[11px] font-bold px-1 py-0.5 rounded border bg-white shrink-0"
-                        style={{ color: status.stroke, borderColor: status.stroke }}
+                        className="text-[11px] font-bold px-1 py-0.5 rounded border shrink-0"
+                        style={{
+                          color: layerText,
+                          borderColor: layerText,
+                          backgroundColor: EDGE_LABEL_BACKGROUND,
+                        }}
                       >
                         {layer}
                       </span>
@@ -116,7 +139,10 @@ export function BundledEdge({
                     {status.statusLabel && (
                       <span
                         className="text-[10px]"
-                        style={{ color: status.stroke }}
+                        style={{
+                          color: status.statusTextColor ?? undefined,
+                          backgroundColor: EDGE_LABEL_BACKGROUND,
+                        }}
                         title={status.statusTitle}
                       >
                         {status.statusLabel}

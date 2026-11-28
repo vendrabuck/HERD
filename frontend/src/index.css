@@ -32,3 +32,12 @@ body {
 .react-flow__node:active {
   cursor: grabbing;
 }
+
+/* Issue #1323: a node reached with Tab must show focus (WCAG 2.4.7). React
+   Flow's own stylesheet sets `outline: none` on a focused node and paints a
+   focus shadow only for its built-in node types, never for HERD's custom
+   ones. This rule is unlayered, so it outranks React Flow's layered one. */
+.react-flow__node:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 3px;
+}
