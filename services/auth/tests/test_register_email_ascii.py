@@ -97,56 +97,56 @@ def test_registration_and_first_login_share_one_predicate(monkeypatch):
 # Each value is a raw address that EmailStr accepts and whose normalized form still
 # holds a character outside ASCII; the second item is that normalized form.
 REFUSED_BY_THE_RULE = {
-    "dotless-i-in-local": ("admın@corp.example", "admın@corp.example"),
-    "dotless-i-in-domain": ("admin@corp.examıple", "admin@corp.examıple"),
-    "fullwidth-letter-in-local": ("ａdmin@corp.example", "ａdmin@corp.example"),
+    "dotless-i-in-local": ("adm\u0131n@corp.example", "adm\u0131n@corp.example"),
+    "dotless-i-in-domain": ("admin@corp.exam\u0131ple", "admin@corp.exam\u0131ple"),
+    "fullwidth-letter-in-local": ("\uff41dmin@corp.example", "\uff41dmin@corp.example"),
     "math-bold-letter-in-local": ("\U0001d41admin@corp.example", "\U0001d41admin@corp.example"),
-    "ligature-in-local": ("ﬁle@corp.example", "ﬁle@corp.example"),
-    "cyrillic-a-in-local": ("аdmin@corp.example", "аdmin@corp.example"),
-    "cyrillic-o-in-domain": ("admin@cоrp.example", "admin@cоrp.example"),
-    "greek-iota-in-local": ("admιn@corp.example", "admιn@corp.example"),
-    "greek-omicron-in-domain": ("admin@cοrp.example", "admin@cοrp.example"),
-    "combining-acute-in-local": ("adminé@corp.example", "adminé@corp.example"),
-    "combining-acute-in-domain": ("admin@corpé.example", "admin@corpé.example"),
-    "precomposed-latin-1-in-local": ("àdmin@corp.example", "àdmin@corp.example"),
-    "cjk-local-part": ("用户@corp.example", "用户@corp.example"),
-    "idn-domain-in-unicode": ("admin@bücher.example", "admin@bücher.example"),
+    "ligature-in-local": ("\ufb01le@corp.example", "\ufb01le@corp.example"),
+    "cyrillic-a-in-local": ("\u0430dmin@corp.example", "\u0430dmin@corp.example"),
+    "cyrillic-o-in-domain": ("admin@c\u043erp.example", "admin@c\u043erp.example"),
+    "greek-iota-in-local": ("adm\u03b9n@corp.example", "adm\u03b9n@corp.example"),
+    "greek-omicron-in-domain": ("admin@c\u03bfrp.example", "admin@c\u03bfrp.example"),
+    "combining-acute-in-local": ("admine\u0301@corp.example", "admin\u00e9@corp.example"),
+    "combining-acute-in-domain": ("admin@corpe\u0301.example", "admin@corp\u00e9.example"),
+    "precomposed-latin-1-in-local": ("\u00e0dmin@corp.example", "\u00e0dmin@corp.example"),
+    "cjk-local-part": ("\u7528\u6237@corp.example", "\u7528\u6237@corp.example"),
+    "idn-domain-in-unicode": ("admin@b\u00fccher.example", "admin@b\u00fccher.example"),
     # The punycode forms: EmailStr decodes them, and the decoded form is judged.
-    "idn-domain-in-punycode": ("admin@xn--bcher-kva.example", "admin@bücher.example"),
+    "idn-domain-in-punycode": ("admin@xn--bcher-kva.example", "admin@b\u00fccher.example"),
     "idn-domain-in-upper-case-punycode": (
         "admin@XN--BCHER-KVA.example",
-        "admin@bücher.example",
+        "admin@b\u00fccher.example",
     ),
     "cyrillic-lookalike-domain-in-punycode": (
         "admin@xn--crp-sed.example",
-        "admin@cоrp.example",
+        "admin@c\u043erp.example",
     ),
 }
 
 # Raw addresses EmailStr refuses itself, before the ASCII rule: each answers its own
 # `value_error` at the email field, with email-validator's reason.
 REFUSED_BY_EMAILSTR = {
-    "zero-width-space": "ad​min@corp.example",
-    "zero-width-space-in-domain": "admin@co​rp.example",
-    "zero-width-joiner": "ad‍min@corp.example",
-    "zero-width-non-joiner-in-domain": "admin@co‌rp.example",
-    "byte-order-mark": "﻿admin@corp.example",
-    "word-joiner": "ad⁠min@corp.example",
-    "no-break-space": "admin x@corp.example",
+    "zero-width-space": "ad\u200bmin@corp.example",
+    "zero-width-space-in-domain": "admin@co\u200brp.example",
+    "zero-width-joiner": "ad\u200dmin@corp.example",
+    "zero-width-non-joiner-in-domain": "admin@co\u200crp.example",
+    "byte-order-mark": "\ufeffadmin@corp.example",
+    "word-joiner": "ad\u2060min@corp.example",
+    "no-break-space": "admin\u00a0x@corp.example",
     "c1-control": "ad\u0085min@corp.example",
-    "right-to-left-override": "admin‮@corp.example",
-    "left-to-right-mark": "admin‎@corp.example",
-    "fullwidth-commercial-at": "admin＠corp.example",
+    "right-to-left-override": "admin\u202e@corp.example",
+    "left-to-right-mark": "admin\u200e@corp.example",
+    "fullwidth-commercial-at": "admin\uff20corp.example",
     "invalid-punycode-label": "admin@xn--zz.example",
 }
 
 # Raw addresses holding a non-ASCII character that EmailStr maps to ASCII: the
 # address judged, and stored, is the ASCII one, so registration accepts it.
 FOLDED_TO_ASCII = {
-    "fullwidth-letter-in-domain": ("admin@ｃorp.example", "admin@corp.example"),
-    "fullwidth-full-stop-in-domain": ("admin@corp．example", "admin@corp.example"),
-    "ideographic-full-stop-in-domain": ("admin@corp。example", "admin@corp.example"),
-    "kelvin-sign-in-local": ("Kelvin@corp.example", "Kelvin@corp.example"),
+    "fullwidth-letter-in-domain": ("admin@\uff43orp.example", "admin@corp.example"),
+    "fullwidth-full-stop-in-domain": ("admin@corp\uff0eexample", "admin@corp.example"),
+    "ideographic-full-stop-in-domain": ("admin@corp\u3002example", "admin@corp.example"),
+    "kelvin-sign-in-local": ("\u212aelvin@corp.example", "Kelvin@corp.example"),
 }
 
 ASCII_ACCEPTED = {
@@ -246,7 +246,7 @@ async def test_a_folded_lookalike_of_an_existing_account_collides(client):
     ordinary 409 of IAM-REG-3, never a second account."""
     async with TestSessionLocal() as db:
         await create_user(db, "admin@corp.example", "admin", PASSWORD)
-    response = await _register(client, "admin@ｃorp.example")
+    response = await _register(client, "admin@\uff43orp.example")
     assert response.status_code == 409, response.text
     assert await _emails() == ["admin@corp.example"]
 
@@ -289,7 +289,7 @@ async def test_an_existing_account_with_a_non_ascii_email_still_signs_in(client)
     """Accounts created before the rule (or by LDAP, which it does not cover) are not
     affected: the login body takes the email as a plain string, so a stored
     non-ASCII email signs in as before."""
-    stored = "аdmin@bücher.example"
+    stored = "\u0430dmin@b\u00fccher.example"
     async with TestSessionLocal() as db:
         await create_user(db, stored, "legacy", PASSWORD)
     response = await client.post("/login", json={"email": stored, "password": PASSWORD})

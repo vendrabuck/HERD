@@ -112,7 +112,7 @@ async def test_register_with_a_non_ascii_email_is_422_through_the_gateway(base_u
         "msg": "Value error, Email must contain only ASCII characters",
     }
     async with httpx.AsyncClient(base_url=base_url, verify=False, timeout=30.0) as client:
-        for email in ("аscii-refused@herd.example", "ascii-refused@xn--bcher-kva.example"):
+        for email in ("\u0430scii-refused@herd.example", "ascii-refused@xn--bcher-kva.example"):
             resp = await client.post(
                 "/auth/register",
                 json={"email": email, "username": "ascii-refused", "password": "password123"},
