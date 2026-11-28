@@ -459,6 +459,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     );
     renderPage();
     await screen.findByText("EDITING LIVE RESERVATION");
+    await waitFor(() => expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument());
     expect(typeof browserProps.current!.onAddToCanvas).toBe("function");
     expect(screen.getByRole("button", { name: "Connect selected" })).toBeInTheDocument();
 
