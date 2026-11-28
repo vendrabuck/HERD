@@ -763,6 +763,14 @@ function TopologyEditorInner() {
   // reservation, so this starts false for each). Editing and the write
   // actions are gated on it.
   const [canvasReady, setCanvasReady] = useState(false);
+  // Issue #1323 review: a plain-topology version preview disables Save, and
+  // Exit restores the canvas preserved before it, so a node added or dropped
+  // during one would be silently discarded. The palette paths (a drop, "Add
+  // to canvas", and "Connect selected") therefore treat that preview as
+  // read-only, as they treat a fork history view. isReadOnly itself is left
+  // as it is: its other consumers (dragging, selecting, drawing lines, the
+  // routing panel, the edge grouping) keep their plain-preview behavior.
+  const isPaletteLocked = isReadOnly || previewVersion !== null;
   const restoreVersion = useRestoreVersion(id);
   const createTemplate = useCreateTemplateFromTopology();
 
@@ -927,7 +935,7 @@ function TopologyEditorInner() {
   // passes it so a keyboard press never fails silently, the drop does not.
   const placeCanvasItem = useCallback(
     (request: CanvasAddRequest, position: XYPosition, notifyDuplicate: boolean): boolean => {
-      if (isReadOnly || !canvasReady) return false;
+      if (isPaletteLocked || !canvasReady) return false;
 
       if (request.kind === "dynamicTemplate") {
         // Dynamic requests are fixed at reservation create time; a live
@@ -1002,13 +1010,13 @@ function TopologyEditorInner() {
       addDeviceNode(newNode);
       return true;
     },
-    [isReadOnly, canvasReady, isLiveEdit, addDeviceNode, allDeviceIds, dynamicPrefill]
+    [isPaletteLocked, canvasReady, isLiveEdit, addDeviceNode, allDeviceIds, dynamicPrefill]
   );
 
   const onDrop = useCallback(
     (event: React.DragEvent) => {
       event.preventDefault();
-      if (isReadOnly || !canvasReady) return;
+      if (isPaletteLocked || !canvasReady) return;
 
       // The MIME types are checked in this order, as they always were.
       const dynamicJson = event.dataTransfer.getData("application/herd-dynamic-template");
@@ -1030,7 +1038,7 @@ function TopologyEditorInner() {
       const position = screenToFlowPosition({ x: event.clientX, y: event.clientY });
       placeCanvasItem(request, position, false);
     },
-    [isReadOnly, canvasReady, placeCanvasItem, screenToFlowPosition]
+    [isPaletteLocked, canvasReady, placeCanvasItem, screenToFlowPosition]
   );
 
   // Issue #1323: the equipment browser's "Add to canvas" button. With no
@@ -1116,7 +1124,7 @@ function TopologyEditorInner() {
   // canvas order is the source. The line uses the two nodes' facing handles
   // (facingHandles), as a drag between facing sides would.
   const connectSelected = useMemo(() => connectSelectedState(nodes), [nodes]);
-  const canConnectSelected = canvasReady && !isReadOnly && connectSelected.pair !== null;
+  const canConnectSelected = canvasReady && !isPaletteLocked && connectSelected.pair !== null;
   // The wiring dialog, the quick-connect popover, and the attach dialog are
   // unmounted (not closed) when their pending state goes null, and a removed
   // <dialog> hands focus to nothing, so it would fall to <body> (WCAG 2.4.3).
@@ -1810,12 +1818,13 @@ function TopologyEditorInner() {
             Quick connect
           </button>
           {/* Issue #1323: hidden on a read-only canvas (nothing there can be
-              selected or wired). aria-disabled rather than disabled keeps it
+              selected or wired) and during a version preview (a line made
+              there is discarded on exit). aria-disabled rather than disabled keeps it
               in the tab order, so the note it is described by stays
               reachable; the note is a polite live region (no status role,
               which the canvas loading cover already holds), so selecting
               nodes on the canvas announces the new state. */}
-          {!isReadOnly && (
+          {!isPaletteLocked && (
             <>
               <button
                 ref={connectSelectedButtonRef}
@@ -1940,10 +1949,11 @@ function TopologyEditorInner() {
           {/* Floating Equipment Browser */}
           <FloatingPanel title="Equipment" defaultPosition={{ x: 16, y: 16 }}>
             {/* Issue #1323: a read-only canvas (an archived fork, a fork
-                history view) offers no add buttons, as it takes no drop. */}
+                history view) and a version preview offer no add buttons,
+                as they take no drop. */}
             <EquipmentBrowser
               canvasDeviceIds={allDeviceIds}
-              onAddToCanvas={isReadOnly ? undefined : handleAddToCanvas}
+              onAddToCanvas={isPaletteLocked ? undefined : handleAddToCanvas}
               addDisabled={!canvasReady}
             />
           </FloatingPanel>

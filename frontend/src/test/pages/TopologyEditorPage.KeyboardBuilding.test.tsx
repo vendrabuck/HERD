@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
@@ -411,6 +411,66 @@ describe("TopologyEditorPage keyboard building waits for the canvas (issue #1323
     expect(connectButton()).not.toHaveAttribute("aria-disabled");
     fireEvent.click(connectButton());
     expect(await screen.findByTestId("wiring-dialog")).toBeInTheDocument();
+  });
+});
+
+describe("TopologyEditorPage plain version preview takes no adds (issue #1323)", () => {
+  const VERSION_1 = {
+    id: "v-1",
+    topology_id: TOPO_ID,
+    version_number: 1,
+    name: "Keyboard topology",
+    description: "first save",
+    created_by: "u",
+    author_name: "u",
+    created_at: "2026-05-02T00:00:00Z",
+    restored_from_id: null,
+  };
+
+  function drop(payload: string) {
+    act(() => {
+      (rfProps.current!.onDrop as (e: unknown) => void)({
+        preventDefault: () => {},
+        clientX: 321,
+        clientY: 123,
+        dataTransfer: { getData: (type: string) => (type === "application/herd-device" ? payload : "") },
+      });
+    });
+  }
+
+  it("a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back", async () => {
+    server.use(
+      http.get(`/api/cabling/topologies/${TOPO_ID}/versions`, () =>
+        HttpResponse.json({ items: [VERSION_1], total: 1, skip: 0, limit: 200 }),
+      ),
+      http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>
+        HttpResponse.json({
+          ...VERSION_1,
+          canvas_data: { nodes: [deviceNode("v1-node")], edges: [], selectedEdgeLayer: "L2" },
+        }),
+      ),
+    );
+    await renderReady([deviceNode("live")]);
+    expect(typeof browserProps.current!.onAddToCanvas).toBe("function");
+    expect(connectButton()).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByText("v1");
+    const v1Row = screen.getByText("v1").closest("div.px-4") as HTMLElement;
+    fireEvent.click(within(v1Row).getByRole("button", { name: "View" }));
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+
+    expect(browserProps.current!.onAddToCanvas).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Connect selected" })).not.toBeInTheDocument();
+    drop(JSON.stringify(device("d-dropped", "dropped")));
+    expect(storeNodes().map((n) => n.id)).toEqual(["v1-node"]);
+
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview/ }));
+    await waitFor(() => expect(storeNodes().map((n) => n.id)).toEqual(["live"]));
+    expect(typeof browserProps.current!.onAddToCanvas).toBe("function");
+    expect(connectButton()).toBeInTheDocument();
+    drop(JSON.stringify(device("d-dropped", "dropped")));
+    expect(storeNodes().map((n) => (n.data as { label: string }).label)).toEqual(["dev-live", "dropped"]);
   });
 });
 

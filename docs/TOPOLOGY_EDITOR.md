@@ -56,8 +56,10 @@ CSV export does not carry element attachments (see [BULK_IMPORT_EXPORT.md](BULK_
    leaves the palette once its device is on the canvas.
 
 The dynamic template and network element cards have the same `+` button. On a read-only
-canvas (an ended reservation's as-built record, a fork history preview) the palette shows
-no `+` buttons.
+canvas (an ended reservation's as-built record, a fork history preview) and while you
+view an older version of a topology, the palette shows no `+` buttons, the toolbar shows
+no **Connect selected**, and a drop adds nothing: Exit preview puts back the canvas you
+had, so anything added there would be lost.
 
 Nodes can be repositioned by dragging, or from the keyboard: Tab to a node, press Enter
 to select it, then use the arrow keys. Positions are saved with the topology when you
