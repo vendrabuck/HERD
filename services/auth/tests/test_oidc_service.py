@@ -1921,10 +1921,11 @@ async def test_misses_arriving_during_an_in_flight_fetch_older_than_the_floor_re
 # the stack size (3.14.3 parses about 52,000 levels in 8 MiB and 209,000 in 32 MiB,
 # 3.14.0 about 43,000 in 8 MiB). So no depth here is a constant: every case runs in a
 # thread whose stack the test sets (`_STACK_BYTES`), the deep shapes are built at the
-# shallowest depth `json.loads` refuses in that thread, found by search, and whether a
-# case's document parses is decided by parsing that very document there, never by a
-# flag in the table. The product call runs deeper in the same thread's stack than the
-# search, so it refuses at that depth too (it refuses no later than the search does).
+# shallowest depth `json.loads` refuses at the base of such a thread, found by search
+# in a fresh thread of its own, and whether a case's document parses is decided by
+# parsing that very document in the case's thread, never by a flag in the table. The
+# product call runs deeper in its thread's stack than the search ran in its fresh one,
+# so it refuses at that depth too (it refuses no later than the search does).
 
 # 4 MiB, not the 8 MiB of the herd_common tests: a deep object at the depth an 8 MiB
 # thread reaches on 3.14.3 (about 52,000 levels, 310 KB) is past the JWKS ceiling of
@@ -1968,12 +1969,32 @@ def _refuses_for_depth(document: bytes) -> bool:
 
 def _shallowest_depth_json_loads_refuses(kind: str) -> int:
     """The smallest nesting depth at which `json.loads` raises RecursionError for the
-    `kind` shape, in the calling thread. Call it only from a `_STACK_BYTES` thread; the
-    answer is cached per shape, since it depends only on the interpreter and the stack
-    size, which the thread fixes."""
+    `kind` shape at the base of a fresh `_STACK_BYTES` thread, cached per shape.
+
+    The search always runs in a fresh thread of its own, whatever thread calls this
+    and however deep its stack already is (a caller inside `asyncio.run`, or inside
+    another `_STACK_BYTES` thread, included): a fresh thread's base is the shallowest
+    stack any caller can have, so the depth found depends only on the interpreter and
+    the stack size, and every call site, which runs deeper than that base, refuses at
+    the cached depth too. Measured in the caller's own stack instead, a deep first
+    caller would cache a smaller depth that a shallower later caller parses."""
     key = (kind, _STACK_BYTES)
-    if key in _DEPTH_CACHE:
-        return _DEPTH_CACHE[key]
+    if key not in _DEPTH_CACHE:
+        _DEPTH_CACHE[key] = _depth_in_fresh_threads(kind)
+    return _DEPTH_CACHE[key]
+
+
+def _depth_in_fresh_threads(kind: str) -> int:
+    """`_search_depth(kind)` at the base of two fresh `_STACK_BYTES` threads, the larger
+    kept: on 3.14.0 the first such thread a process starts refuses a nested array one
+    level shallower than every later thread does (21,624 against 21,625), and the depth
+    kept must be the one the roomiest thread refuses."""
+    return max(_in_a_thread_with_a_fixed_stack(lambda: _search_depth(kind)) for _ in range(2))
+
+
+def _search_depth(kind: str) -> int:
+    """The search behind `_shallowest_depth_json_loads_refuses`, in the calling thread:
+    double until `json.loads` refuses the `kind` shape for depth, then bisect."""
     build = DEEP_BUILDERS[kind]
     fits, too_deep = 0, 1_000
     while not _refuses_for_depth(build(too_deep)):
@@ -1985,7 +2006,6 @@ def _shallowest_depth_json_loads_refuses(kind: str) -> int:
             too_deep = middle
         else:
             fits = middle
-    _DEPTH_CACHE[key] = too_deep
     return too_deep
 
 
@@ -2015,7 +2035,8 @@ def _in_a_thread_with_a_fixed_stack(check):
 
 
 def _deep(kind: str) -> bytes:
-    """The `kind` shape at the shallowest depth `json.loads` refuses, here."""
+    """The `kind` shape at the shallowest depth `json.loads` refuses at the base of a
+    fresh `_STACK_BYTES` thread."""
     return DEEP_BUILDERS[kind](_shallowest_depth_json_loads_refuses(kind))
 
 
@@ -2315,6 +2336,30 @@ def test_each_deep_shape_is_refused_at_its_depth_and_parses_one_level_shallower(
             assert _parses(build(depth - 1)), kind
 
     _in_a_thread_with_a_fixed_stack(check)
+
+
+def test_the_depth_found_does_not_depend_on_the_callers_stack():
+    """The first caller of the search can sit deep in a stack (inside `asyncio.run`,
+    inside a `_STACK_BYTES` thread, as the token-answer search does); the depth it
+    caches must still be the one a fresh thread finds, or a later caller with a
+    shallower stack parses the cached shape instead of refusing it. Mutation: measuring
+    in the calling thread (calling `_search_depth(kind)` directly in place of
+    `_depth_in_fresh_threads(kind)`) caches a smaller depth here and fails."""
+    saved = dict(_DEPTH_CACHE)
+    try:
+        fresh = {kind: _depth_in_fresh_threads(kind) for kind in DEEP_BUILDERS}
+
+        def check() -> dict[str, int]:
+            async def deep_in_a_loop() -> dict[str, int]:
+                _DEPTH_CACHE.clear()
+                return {kind: _shallowest_depth_json_loads_refuses(kind) for kind in DEEP_BUILDERS}
+
+            return asyncio.run(deep_in_a_loop())
+
+        assert _in_a_thread_with_a_fixed_stack(check) == fresh
+    finally:
+        _DEPTH_CACHE.clear()
+        _DEPTH_CACHE.update(saved)
 
 
 # Each JSON read in the module, with the real parser refusing for depth: the endpoint,
