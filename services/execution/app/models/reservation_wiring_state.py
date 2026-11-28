@@ -1,6 +1,7 @@
 import uuid
+from datetime import datetime
 
-from sqlalchemy import Boolean, Integer, Uuid, false
+from sqlalchemy import Boolean, DateTime, Integer, Uuid, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
@@ -20,6 +21,13 @@ class ReservationWiringState(Base):
     (reservation.cancelled/completed/failed) so that a wiring_changed event
     arriving after teardown is a safe no-op (Decision 7); phase 1 sets it as an
     inert write and nothing reads it yet.
+
+    `frozen_at` (issue #1501) is when `frozen` first became true, written by
+    `freeze_reservation_wiring` on that transition only, so a redelivered terminal event
+    does not move it. The retry tick's frozen-wiring warning
+    (`frozen_wiring.find_frozen_unsettled`) measures its threshold from it. NULL on a
+    frozen row means the row was frozen before the column existed (or by a replica
+    still running the code before it), and counts as past any threshold.
     """
 
     __tablename__ = "reservation_wiring_state"
@@ -30,3 +38,4 @@ class ReservationWiringState(Base):
     frozen: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()
     )
+    frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

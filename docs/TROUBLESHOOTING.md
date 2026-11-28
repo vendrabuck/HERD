@@ -672,6 +672,59 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
 `null` in place of a number means the count could not be read on that tick; the execution
 log carries a warning with the cause, and the tick still retried what it selected.
 
+### Log action `wiring_frozen_unsettled`
+
+Meaning: one or more reservations ended at least an hour ago (their wiring was frozen
+then) and still hold wiring rows that are not `RELEASED` (issue #1501). The line lists up
+to ten reservation ids in `reservation_ids`, oldest first, with the total in
+`reservations` and the rows per ledger in `l1_rows` (cross-connects), `l2_rows` (VLAN
+memberships), `l2_allocation_rows` (VLAN numbers still allocated), and `l3_rows` (route
+sets). The same line repeats on every retry tick (each minute at the defaults) until
+every such row is `RELEASED`; the tick reports these rows and never drives them for the
+warning. The switch may still carry what the row names: a cross-connect, a port in the
+VLAN, the VLAN definition, or routes, which the next reservation of that switch would
+inherit. `frozen_unsettled_reservations` on the `wiring_retry_tick` line is the same
+count, `null` when it could not be read.
+
+What to do, for each listed reservation:
+
+1. Read its rows with `GET /api/reservations/{id}/wiring-status` (owner or admin), which
+   lists every L1, L2, and L3 row with its switch, ports, status, intended direction,
+   attempts, and reason. VLAN allocations are not in that answer; read them in
+   `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"` (under
+   `make prod` add `-f docker-compose.yml` after `docker compose`):
+
+   ```sql
+   SELECT id, vlan_id, status, defined_switch_ids
+   FROM execution.vlan_assignments
+   WHERE reservation_id = '<id>' AND status <> 'RELEASED';
+   ```
+
+2. A `FAILED` row intended `RELEASED` whose reason is retryable and whose attempts are
+   below `WIRING_RETRY_MAX_ATTEMPTS` is still being retried by the tick: find out why its
+   removal fails (the execution log, the switch), and it settles once the removal
+   succeeds. At or past the cap, retry it by hand with
+   `POST /api/reservations/{id}/wiring/retry` (owner or admin; the reservations service
+   allows it on an ended reservation, while the Wiring tab shows its Retry button only
+   on an `ACTIVE` one): a manual retry ignores the cap and, on an ended reservation,
+   drives the release rows and reports the build rows `frozen` (WIRE-RETRY-3). A release
+   row whose reason is a broken driver package or a missing template is the admin
+   re-drive's (`excluded_not_retryable` above).
+3. Every other row (a `FAILED` row intended `ACTIVE`, an `ACTIVE` row, a pinned row of a
+   switch that is gone, an allocation still `ACTIVE`) is driven by no HERD channel. Check
+   the switch by hand, as described for `excluded_not_retryable` above: whether the
+   row's ports are still cross-connected (L1), still in the VLAN (L2), whether the VLAN
+   is still defined on the switches the allocation lists, or whether the routes are
+   still installed (L3), and remove what is left. HERD has no route that marks such a
+   row `RELEASED`, so the line keeps naming the reservation after the switch is clean;
+   note the ids you have checked.
+
+The line does not cover everything an ended reservation can leave behind: a row that
+reads `RELEASED` while the device still holds a route added after the release was
+planned (issue #1481), and a VLAN definition left on a switch under a released
+allocation (`vlan_delete_unjudged` and `vlan_delete_upstream_failed` above), are not in
+it. See WIRE-RETRY-25 and section 13 of `docs/specs/provisioning-and-wiring.md`.
+
 ### Log action `dynamic_instance_keyed_destroy_failed`
 
 Meaning: a reservation with a dynamic instance ended, and the instance's ledger row had

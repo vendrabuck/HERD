@@ -50,7 +50,7 @@ gated by execution itself. The endpoint matrix is in [ROLES.md](../ROLES.md).
 | VLAN allocation | The VLAN number one reservation uses in one fabric, plus the switches the VLAN must be defined on and has been defined on | execution | `vlan_assignments` (`VlanAssignment`); `fabric_id` comes from cabling, bare id, and is the component key at creation time only (WIRE-VLAN-2) |
 | L3 route pin | The route list this reservation installed on one L3 switch | execution | `route_assignments` (`RouteAssignment`) |
 | Assignment row fields | `status` (ACTIVE, FAILED, RELEASED), `intended` (ACTIVE or RELEASED: the direction the last write attempted), `attempts`, `last_error`, `claimed_until`, `created_at`, `released_at` | execution | the three ledger tables |
-| Wiring state | Per reservation: the last fork version applied and whether wiring is frozen | execution | `reservation_wiring_state` (`ReservationWiringState`) |
+| Wiring state | Per reservation: the last fork version applied, whether wiring is frozen, and when it was frozen (`frozen_at`, since #1501; NULL on a row frozen before the column existed) | execution | `reservation_wiring_state` (`ReservationWiringState`) |
 | Execution run | The audit row of one driver action | execution | `execution_runs` (`operations-and-observability.md`) |
 | Fabric | The connected component of the cabling graph a switch belongs to, transit included, as cabling computes it on the current graph | cabling | cabling (`GET /fabric/internal`) |
 | Switch config version | The latest stored config of an L3 switch (interfaces, virtual routers, routes) | inventory | inventory (`device-configuration.md`) |
@@ -109,7 +109,8 @@ These are the only two status writes on an allocation; no transition leaves `REL
 |---|---|---|---|---|---|
 | (none) | row with `last_applied_fork_version` set | `stamp_last_applied` after an apply | none | nothing | WIRE-ORDER-1 |
 | `last_applied_fork_version` = v | larger value | `stamp_last_applied` | new version greater than v | nothing | WIRE-ORDER-1 |
-| (none) or `frozen` false | `frozen` true | `freeze_reservation_wiring` on a terminal event | none | nothing | WIRE-FREEZE-1 |
+| (none) or `frozen` false | `frozen` true, `frozen_at` the current time | `freeze_reservation_wiring` on a terminal event | none | nothing | WIRE-FREEZE-1 |
+| `frozen` true | unchanged (`frozen_at` kept, NULL included) | `freeze_reservation_wiring` on a redelivered terminal event | none | nothing | WIRE-FREEZE-1 |
 
 **Claim stamp (`claimed_until` on an assignment row).**
 
@@ -518,9 +519,13 @@ the same lock (WIRE-VLAN-8, WIRE-VLAN-11).
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`stamp_last_applied`) \
   Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_stamp_last_applied_inserts_row_when_absent`, `test_stamp_last_applied_advances_existing_row`, `test_stamp_last_applied_never_regresses`, `test_stamp_last_applied_loses_race_does_not_regress_a_higher_winner_value`)
 - **WIRE-FREEZE-1.** `freeze_reservation_wiring` sets `frozen` true, inserting the row if
-  absent (an insert race flips the winner's row); no code sets it back to false. \
-  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`freeze_reservation_wiring`) \
-  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_freeze_inserts_row_when_absent`, `test_freeze_is_idempotent`, `test_freeze_loses_race_flips_winners_row_frozen`)
+  absent (an insert race flips the winner's row); no code sets it back to false. Since
+  #1501 it also sets `frozen_at` to the current time, only on the transition to frozen
+  (an insert, or a row it reads as not frozen, the insert race's winner included): a
+  row already frozen keeps its `frozen_at`, so a redelivered terminal event does not
+  move it, and a row frozen before the column existed keeps NULL. \
+  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`freeze_reservation_wiring`, `_set_frozen`) \
+  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_freeze_inserts_row_when_absent`, `test_freeze_is_idempotent`, `test_freeze_loses_race_flips_winners_row_frozen`); `services/execution/tests/test_frozen_wiring_warning.py` (`test_the_first_freeze_stamps_frozen_at_and_a_redelivery_keeps_it`, `test_freezing_a_row_that_was_not_frozen_stamps_it`, `test_a_row_frozen_before_the_column_existed_keeps_no_time`, `test_a_freeze_that_loses_its_insert_race_stamps_only_an_unfrozen_winner`)
 - **WIRE-CLAIM-1.** A claim is one `UPDATE` matching the row id, status `FAILED`, and
   `claimed_until` null or in the past, which sets `claimed_until` to now plus the
   budget (the pass's own, or the per-call budget the L3 apply passes, WIRE-CLAIM-3)
@@ -1628,7 +1633,8 @@ going; a build whose intent has gone is never retried.
 **Surfaces.** `reattempt_reservation`, `run_wiring_retry_tick`, and
 `run_wiring_retry_loop` in `services/execution/app/services/wiring_retry_service.py`;
 the tick's selection predicate `tick_would_drive` in
-`services/execution/app/services/wiring_due.py`;
+`services/execution/app/services/wiring_due.py`; the tick's frozen-wiring warning
+`find_frozen_unsettled` in `services/execution/app/services/frozen_wiring.py`;
 internal route `POST /internal/reservations/{reservation_id}/wiring/retry`; the user
 interface in section 8.15.
 
@@ -1778,8 +1784,8 @@ interface in section 8.15.
 - **WIRE-RETRY-16.** The tick returns and logs (`wiring_retry_tick`, at its end) the
   totals `rows_due`, `rows_retried`, `reconnected`, `released`, `superseded`,
   `still_failed`, `in_progress`, `skipped_upstream` (WIRE-RETRY-13), the two skip counts
-  (WIRE-RETRY-19), the two excluded counts (WIRE-RETRY-20), and per-layer retried
-  counts. \
+  (WIRE-RETRY-19), the two excluded counts (WIRE-RETRY-20),
+  `frozen_unsettled_reservations` (WIRE-RETRY-25), and per-layer retried counts. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`) \
   Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_tick_reports_released_stat_for_release_direction_rows`, `test_tick_reports_superseded_stat`); `services/execution/tests/test_wiring_retry_l2.py` (`test_tick_labels_layers_and_counts_per_layer`); `services/execution/tests/test_wiring_retry_l3.py` (`test_tick_labels_layers_and_counts_l3`)
 - **WIRE-RETRY-17.** The loop ticks every `WIRING_RETRY_INTERVAL_SECONDS` (at least 1); a
@@ -1861,6 +1867,31 @@ interface in section 8.15.
   (WIRE-DRIVER-5). \
   Enforced in: `services/execution/app/routers/executions.py` (`redrive_pinned_release_rows`) \
   Pinned by: `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_the_route_drives_the_rows_for_an_admin_and_relays_the_outcomes`, `test_the_route_refuses_anyone_but_an_admin`, `test_the_route_answers_503_when_an_inventory_read_fails`)
+- **WIRE-RETRY-25.** Each tick, before it drives any row, counts the reservations whose
+  wiring state row is frozen with `frozen_at` at or before the tick's time minus
+  `FROZEN_UNSETTLED_AFTER` (one hour), or with `frozen_at` NULL, and that hold a row
+  whose `status` is anything but `RELEASED` in any of the four ledgers: L1
+  cross-connects (`l1`), L2 memberships (`l2`), VLAN allocations (`l2_allocation`), and
+  L3 pins (`l3`). The direction, attempts, reason, and claim of a row are not read, and
+  a row's own age is not either: the threshold runs from the freeze (#1501, the owner's
+  piece 4). When the count is above zero the tick logs one WARNING line with the action
+  `wiring_frozen_unsettled`, carrying `reservations` (the count), `l1_rows`, `l2_rows`,
+  `l2_allocation_rows`, and `l3_rows` (the rows counted per ledger), `threshold_seconds`
+  (3600), and `reservation_ids`: at most `FROZEN_UNSETTLED_LIST_LIMIT` (10) of them,
+  a NULL `frozen_at` first, then the oldest freeze, ties by id. Nothing else reaches the
+  line: no reason text, port, or route. One line per tick whatever the number of rows,
+  repeated on every tick while they stay; the line drives, claims, and writes nothing.
+  The counts are one statement and the ids a second one, read only when the count is
+  above zero. Each reads the ledgers through their partial index on `reservation_id`
+  where `status <> 'RELEASED'` (migration 0022) and applies the frozen test once per
+  distinct reservation holding such a row, so the read costs in proportion to the rows
+  that are not `RELEASED` plus, per such reservation, one primary-key probe of
+  `reservation_wiring_state` (or one pass over that table where the planner finds the
+  pass cheaper), never a read of the released history. The count is reported as the
+  tick stat `frozen_unsettled_reservations`; a read that raises is logged as a warning,
+  reports None, and does not fail the tick. \
+  Enforced in: `services/execution/app/services/frozen_wiring.py` (`find_frozen_unsettled`, `counted_rows`, `frozen_past`, `log_frozen_unsettled`); `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`); `services/execution/app/models/l1_connection_assignment.py` (`_unreleased_l1_reservation`); `services/execution/app/models/l2_port_assignment.py` (`_unreleased_l2_reservation`); `services/execution/app/models/vlan_assignment.py` (`_unreleased_vlan_reservation`); `services/execution/app/models/route_assignment.py` (`_unreleased_route_reservation`); `services/execution/migrations/versions/0022_frozen_at_and_unreleased_indexes.py` (`upgrade`) \
+  Pinned by: `services/execution/tests/test_frozen_wiring_warning.py` (`test_every_row_state_is_reported_unless_released`, `test_the_table_covers_every_layer_and_every_status_the_ledgers_write`, `test_every_table_of_reservation_state_is_a_layer_or_named_not_wiring`, `test_the_threshold_is_measured_from_the_freeze`, `test_the_threshold_is_one_hour_and_the_list_ten`, `test_one_bounded_line_per_tick_with_ids_and_counts_only`, `test_no_line_when_no_reservation_qualifies`, `test_a_failed_read_reports_none_and_the_tick_still_drives`, `test_the_read_happens_before_the_tick_drives`, `test_each_layer_has_the_partial_index_the_read_goes_through`, `test_the_read_tests_the_settled_status_and_the_freeze_only`, `test_a_held_build_left_failed_by_the_teardown_is_reported_once_the_threshold_passes`, `test_a_reservation_whose_teardown_settles_every_row_is_never_reported`); `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py` (`test_frozen_unsettled_predicate_on_postgres`, `test_frozen_unsettled_read_runs_on_postgres_and_counts_its_own_rows`, `test_frozen_unsettled_read_can_use_the_partial_indexes`)
 
 **Out of scope.** Reservations' status gate on the proxy (`reservations.md`,
 RES-FORK-18).
@@ -2100,13 +2131,14 @@ check, and the device, template, latest config, hypervisor, secret, and fork rea
 `INTERNAL_READ_DEADLINE_SECONDS`, issue #1498), while the other calls (the fabric
 lookup, the dynamic device create and delete, and the provision-result post) have no
 total bound; VLAN range 2 to 4094 with five allocation
-attempts; the claim budget (WIRE-CLAIM-3).
+attempts; the claim budget (WIRE-CLAIM-3); the frozen-wiring warning's threshold of one
+hour after the freeze and its list of at most 10 reservation ids (WIRE-RETRY-25).
 
 ## 12. Test coverage map
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_frozen_wiring_settles.py`; `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
+| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`; `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
 | Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py` and `services/execution/tests/test_wiring_pinned_release_redrive.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, and `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_wiring_changed_reconcile.py`, `test_l1_provisioning.py`, `test_l2_reconcile.py`, `test_vlan_assignment.py`, `test_l3_reconcile.py`, `test_l3_route_provisioning.py`, `test_l3_intent_execution.py`, `test_l2_l3_result_gating.py`, `test_ledger_teardown.py`, `test_failed_teardown.py`, `test_event_verification_gate.py`, `test_dlq_and_idempotency.py`, `test_device_set_patch_wiring.py`, `test_nats_consumer_configs_live.py`, `test_wiring_pinned_release_redrive.py` (the admin re-drive's gate and 409 only) | Drive the checked-in mock drivers; the NOS lab tiers (`tests/nos_lab/`) drive real FRR and SR Linux and are covered in `device-configuration.md` |
 | Stress and load | None | No load test drives fork saves, wiring retries, or teardown; `tests/load/locustfile.py` covers reservations and topology validation only |
@@ -2130,6 +2162,10 @@ The admin re-drive (WIRE-RETRY-23, issue #1199) has two live-Postgres tests in t
 suite, run with the whole suite on a throwaway Postgres 16 against an empty execution
 schema and then against one seeded with foreign rows (a frozen reservation's pinned
 release rows at all three layers among them), which they left unchanged.
+The frozen-wiring warning (WIRE-RETRY-25, issue #1501) has three live-Postgres tests in
+`test_wiring_retry_due_predicate_live_pg.py`, run on a throwaway Postgres 16 migrated
+to head through migration 0022, against an empty execution schema and against one
+seeded with foreign rows.
 The in-line retry's attempt count (WIRE-DRIVER-2) is asserted through the real sandbox
 since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
 
@@ -2347,7 +2383,22 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   the re-drive only removes. Recorded in ADR 0007 (Decision 5), the comment on
   `NON_RETRYABLE_REASON_PREFIXES`, and the docstring of `redrive_pinned_releases`.
 - What is left of a frozen reservation's unsettled wiring after #1501 (WIRE-LEDGER-17,
-  WIRE-TEARDOWN-6), each recorded in issue #1501:
+  WIRE-TEARDOWN-6), each recorded in issue #1501. By the owner's decision (piece 4) no
+  further pass settles these; each one that leaves a row not `RELEASED` (all but the
+  second, whose row reads `RELEASED`) is reported, an hour after the freeze, on every
+  tick's `wiring_frozen_unsettled` line until the row settles (WIRE-RETRY-25;
+  `docs/TROUBLESHOOTING.md` has what an operator does next). The line does not see: a
+  row that reads `RELEASED` while the device disagrees (the second item below); a VLAN
+  definition left on a switch under a `RELEASED` allocation (`defined_switch_ids`,
+  WIRE-VLAN-11 and the `vlan_delete_*` lines; a delete skipped because the number was
+  re-allocated keeps the list by design, so the list cannot tell a leak from a
+  superseded definition); a reservation whose terminal event was never handled, so
+  never froze (a dead-lettered terminal event, "Inspecting the NATS DLQ" in
+  `docs/OPERATIONS.md`); and dynamic instances, which have
+  their own ledger. It has no acknowledgement: a row no channel can settle (a deleted
+  switch's pinned row, a held build left FAILED intended `ACTIVE`) is reported on every
+  tick for as long as it is not `RELEASED`, and no HERD route marks such a row
+  `RELEASED`.
   - A key-based build failure whose statement's snapshot predates the freeze and that
     commits after the teardown's read of FAILED rows records intended `ACTIVE`, which no
     pass drives (the frozen read inside the statement cannot see a freeze committed

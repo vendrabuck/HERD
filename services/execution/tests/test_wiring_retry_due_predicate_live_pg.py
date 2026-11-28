@@ -65,13 +65,15 @@ from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
-from app.services import nats_consumer, wiring_due, wiring_retry_service
+from app.services import frozen_wiring, nats_consumer, wiring_due, wiring_retry_service
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
 from herd_common.pg_live_suite import pg_live_target
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._frozen_wiring_cases import FREEZE_AGE_CASES, ROW_STATE_CASES, make_row
 from tests._wiring_due_cases import (
     BUILD,
     LEDGER_IDS,
@@ -511,3 +513,151 @@ async def test_due_select_locks_its_ledger_row_and_no_wiring_state_row(ledger, s
             for model in (ledger.model, ReservationWiringState):
                 await db.execute(delete(model).where(model.reservation_id == reservation_id))
             await db.commit()
+
+
+# --- The frozen-wiring warning (issue #1501, WIRE-RETRY-25) -------------------
+#
+# Every row these tests add sits inside a REPEATABLE READ transaction that is rolled
+# back, so the stack's own tick never sees them and nothing is left behind; where the
+# read is called twice it is in that one snapshot, so the difference is this test's
+# rows alone.
+
+
+async def _repeatable_read(db) -> None:
+    await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+
+
+def _add_state(db, reservation: uuid.UUID, frozen: bool, frozen_at) -> None:
+    _own(reservation)
+    db.add(ReservationWiringState(reservation_id=reservation, frozen=frozen, frozen_at=frozen_at))
+
+
+async def _own_reported(db, cutoff: datetime, own: set[uuid.UUID]) -> dict[str, set[uuid.UUID]]:
+    """Per layer, the own reservations among the rows the real read counts
+    (`counted_rows`, the selectable `find_frozen_unsettled` aggregates), narrowed to
+    this test's ids after the statement runs unmodified."""
+    out: dict[str, set[uuid.UUID]] = {layer: set() for layer, _ in frozen_wiring.LAYERS}
+    for layer, reservation in (await db.execute(frozen_wiring.counted_rows(cutoff))).all():
+        if reservation in own:
+            out[layer].add(reservation)
+    return out
+
+
+async def test_frozen_unsettled_predicate_on_postgres(session_factory):
+    """The row-state table and the freeze-age table of the SQLite suite, on the real
+    column types: a row counts exactly when its status is not RELEASED (a status no
+    code writes included) and its reservation was frozen at or before the cutoff, a
+    NULL `frozen_at` on a frozen row counting as before it."""
+    now = datetime.now(timezone.utc)
+    cutoff = now - frozen_wiring.FROZEN_UNSETTLED_AFTER
+    expected = {layer: set() for layer, _ in frozen_wiring.LAYERS}
+    own: set[uuid.UUID] = set()
+    async with session_factory() as db:
+        try:
+            await _repeatable_read(db)
+            for n, (layer, status, intended, reported) in enumerate(ROW_STATE_CASES):
+                reservation = uuid.uuid4()
+                own.add(reservation)
+                _add_state(db, reservation, True, now - 2 * frozen_wiring.FROZEN_UNSETTLED_AFTER)
+                db.add(make_row(layer, reservation, status, intended or "ACTIVE", n=n))
+                if reported:
+                    expected[layer].add(reservation)
+            for n, (_case, state, reported) in enumerate(FREEZE_AGE_CASES, start=1000):
+                reservation = uuid.uuid4()
+                own.add(reservation)
+                _own(reservation)
+                if state is not None:
+                    frozen, offset = state
+                    _add_state(db, reservation, frozen, None if offset is None else cutoff + offset)
+                for layer, _ in frozen_wiring.LAYERS:
+                    db.add(make_row(layer, reservation, "ACTIVE", n=n, created_at=ANCIENT))
+                    if reported:
+                        expected[layer].add(reservation)
+            await db.flush()
+
+            assert await _own_reported(db, cutoff, own) == expected
+        finally:
+            await db.rollback()
+
+
+async def test_frozen_unsettled_read_runs_on_postgres_and_counts_its_own_rows(session_factory):
+    """`find_frozen_unsettled` itself, unmodified, on a used ledger: its statements run
+    on Postgres (the union, the scalar subqueries, NULLS FIRST), adding three stuck
+    reservations raises the reservation count by three and each layer's count by
+    exactly this test's rows, a recent and a live reservation add nothing, and the ids
+    it lists are at most ten, ordered NULL freeze first, then oldest, then by id."""
+    now = datetime.now(timezone.utc)
+    async with session_factory() as db:
+        try:
+            await _repeatable_read(db)
+            before = await frozen_wiring.find_frozen_unsettled(db, now)
+
+            stuck = [uuid.uuid4() for _ in range(3)]
+            _add_state(db, stuck[0], True, None)
+            _add_state(db, stuck[1], True, now - timedelta(days=3))
+            _add_state(db, stuck[2], True, now - timedelta(hours=2))
+            recent, live = uuid.uuid4(), uuid.uuid4()
+            _add_state(db, recent, True, now - timedelta(minutes=5))
+            _add_state(db, live, False, None)
+            added = {"l1": 0, "l2": 0, "l2_allocation": 0, "l3": 0}
+            n = 2000
+            for i, reservation in enumerate(stuck):
+                for layer, _ in frozen_wiring.LAYERS[: i + 2]:
+                    n += 1
+                    status = "ACTIVE" if layer == "l2_allocation" else "FAILED"
+                    db.add(make_row(layer, reservation, status, n=n))
+                    added[layer] += 1
+                n += 1
+                db.add(make_row("l1", reservation, "RELEASED", "RELEASED", n=n))
+            for reservation in (recent, live):
+                for layer, _ in frozen_wiring.LAYERS:
+                    n += 1
+                    db.add(make_row(layer, reservation, "ACTIVE", n=n))
+            await db.flush()
+
+            after = await frozen_wiring.find_frozen_unsettled(db, now)
+
+            assert after.reservations - before.reservations == 3
+            assert {layer: after.rows[layer] - before.rows[layer] for layer in added} == added
+            assert len(after.reservation_ids) == min(
+                frozen_wiring.FROZEN_UNSETTLED_LIST_LIMIT, after.reservations
+            )
+            listed = [uuid.UUID(rid) for rid in after.reservation_ids]
+            states = {
+                state.reservation_id: state.frozen_at
+                for state in (
+                    await db.execute(
+                        select(ReservationWiringState).where(
+                            ReservationWiringState.reservation_id.in_(listed)
+                        )
+                    )
+                ).scalars()
+            }
+            order = [(states[rid] is not None, states[rid] or ANCIENT, str(rid)) for rid in listed]
+            assert order == sorted(order)
+            assert recent not in listed and live not in listed
+        finally:
+            await db.rollback()
+
+
+async def test_frozen_unsettled_read_can_use_the_partial_indexes(session_factory):
+    """Migration 0022's partial indexes serve the read: with sequential scans priced
+    out, the plan of the rows the read counts reaches each ledger through its
+    `ix_<table>_unreleased_reservation` index, so Postgres proves the read's status
+    test implies each index's predicate. With sequential scans allowed the planner may
+    still prefer them on a small table; that is its cost choice, not a missing index."""
+    now = datetime.now(timezone.utc)
+    cutoff = now - frozen_wiring.FROZEN_UNSETTLED_AFTER
+    sql = str(
+        frozen_wiring.counted_rows(cutoff).compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+    async with session_factory() as db:
+        try:
+            await db.execute(text("SET LOCAL enable_seqscan = off"))
+            plan = "\n".join(row[0] for row in (await db.execute(text(f"EXPLAIN {sql}"))).all())
+        finally:
+            await db.rollback()
+    for _, model in frozen_wiring.LAYERS:
+        assert f"ix_{model.__tablename__}_unreleased_reservation" in plan, plan

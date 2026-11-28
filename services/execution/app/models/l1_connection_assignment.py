@@ -49,6 +49,20 @@ _failed_l1_created_at = Index(
     postgresql_where=text("status = 'FAILED'"),
 )
 
+# Partial index for the retry tick's frozen-wiring warning (issue #1501,
+# frozen_wiring.find_frozen_unsettled): the rows that are not RELEASED, keyed by
+# reservation. RELEASED rows are the retained audit trail and the bulk of the table, so
+# the warning reads only the live and unsettled rows, never the table's history. The
+# predicate is the warning's own test, `status <> 'RELEASED'`, so a row in any status but
+# RELEASED is in the index. Declared here (not only in migration 0022) so
+# Base.metadata.create_all builds it for the SQLite unit-test DB.
+_unreleased_l1_reservation = Index(
+    "ix_l1_connection_assignments_unreleased_reservation",
+    "reservation_id",
+    sqlite_where=text("status <> 'RELEASED'"),
+    postgresql_where=text("status <> 'RELEASED'"),
+)
+
 
 class L1ConnectionAssignment(Base):
     """The applied L1 cross-connect state for one switch port pair.
@@ -83,9 +97,9 @@ class L1ConnectionAssignment(Base):
 
     __tablename__ = "l1_connection_assignments"
     __table_args__ = (
-        (_active_l1_unique, _failed_l1_created_at, {"schema": _schema})
+        (_active_l1_unique, _failed_l1_created_at, _unreleased_l1_reservation, {"schema": _schema})
         if _schema
-        else (_active_l1_unique, _failed_l1_created_at)
+        else (_active_l1_unique, _failed_l1_created_at, _unreleased_l1_reservation)
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
