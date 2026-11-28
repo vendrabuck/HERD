@@ -37,9 +37,15 @@ vi.mock("@xyflow/react", async () => {
   };
 });
 
+// A test that sets `hydrateGate.current` holds the canvas hydration (and so
+// the canvas-ready flip) until it resolves that promise.
+const hydrateGate = vi.hoisted(() => ({ current: null as Promise<void> | null }));
 vi.mock("@/api/inventory", async () => {
   const actual = await vi.importActual<typeof import("@/api/inventory")>("@/api/inventory");
-  return { ...actual, hydrateCanvasNodes: (d: unknown) => Promise.resolve(d) };
+  return {
+    ...actual,
+    hydrateCanvasNodes: (d: unknown) => (hydrateGate.current ? hydrateGate.current.then(() => d) : Promise.resolve(d)),
+  };
 });
 
 const browserProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
@@ -202,6 +208,7 @@ afterEach(() => {
   wiringProps.current = null;
   quickProps.current = null;
   attachProps.current = null;
+  hydrateGate.current = null;
   useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
 });
 
@@ -352,6 +359,47 @@ describe("TopologyEditorPage Connect selected (issue #1323)", () => {
       "Cannot connect PHYSICAL and CLOUD devices: topology types must match",
       { id: "topology-mismatch" },
     );
+  });
+});
+
+describe("TopologyEditorPage keyboard building waits for the canvas (issue #1323)", () => {
+  it("before the canvas is ready the add buttons are disabled and Connect selected is aria-disabled and inert; both open up once it is", async () => {
+    let release!: () => void;
+    hydrateGate.current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get(`/api/cabling/topologies/${TOPO_ID}`, () =>
+        HttpResponse.json({ ...TOPOLOGY, canvas_data: { nodes: [], edges: [], selectedEdgeLayer: "L2" } }),
+      ),
+    );
+    renderPage();
+    await screen.findByText("Keyboard topology");
+    expect(screen.getByText("Loading canvas...")).toBeInTheDocument();
+    expect(browserProps.current?.addDisabled).toBe(true);
+
+    // Two connectable devices selected while the load is still in flight.
+    const pair = [deviceNode("a", "PHYSICAL", true), deviceNode("b", "PHYSICAL", true)];
+    act(() => {
+      useTopologyStore.setState({ nodes: pair, edges: [], selectedEdgeLayer: "L2" });
+    });
+    expect(connectButton()).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(connectButton());
+    expect(wiringProps.current).toBeNull();
+    expect(screen.queryByTestId("wiring-dialog")).not.toBeInTheDocument();
+
+    await act(async () => {
+      release();
+    });
+    await waitFor(() => expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument());
+    expect(browserProps.current?.addDisabled).toBe(false);
+    // The load replaced the store; select the pair again on the ready canvas.
+    act(() => {
+      useTopologyStore.setState({ nodes: pair, edges: [], selectedEdgeLayer: "L2" });
+    });
+    expect(connectButton()).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(connectButton());
+    expect(await screen.findByTestId("wiring-dialog")).toBeInTheDocument();
   });
 });
 
