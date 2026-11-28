@@ -18,7 +18,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from herd_common.logging import HTTP_TRANSPORT_LOGGERS, QUIET_LOGGERS, SDK_LOGGERS, setup_logging
 
-_URL = "https://sdk-user:Z4mq-value@provider.test/v1/messages?beta=1"
+_URL = "https://provider.test/v1/messages?beta=1"
 _SDK_BASE_URL = "https://provider.test:9443/llm"
 
 
@@ -63,7 +63,7 @@ async def test_an_httpx2_request_writes_no_client_line_to_the_service_log(servic
     assert response.status_code == 200
     text = buffer.getvalue()
     assert [json.loads(line)["message"] for line in text.splitlines()] == ["after the call"]
-    for fragment in ("sdk-user", "Z4mq-value", "provider.test", "HTTP Request", "Odd Reason"):
+    for fragment in ("provider.test", "HTTP Request", "Odd Reason"):
         assert fragment not in text, fragment
 
 

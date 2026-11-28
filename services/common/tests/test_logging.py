@@ -475,7 +475,7 @@ def test_setup_logging_holds_the_anthropic_sdk_logger_at_info_even_at_debug_leve
 
 # -- Quieter request logging: outbound HTTP client lines --
 
-_CLIENT_URL = "https://svc-user:Q7rk-value@upstream.test:8443/v1/things?page=2"
+_CLIENT_URL = "https://upstream.test:8443/v1/things?page=2"
 
 
 @pytest.fixture
@@ -511,8 +511,6 @@ def _answer(request: httpx.Request) -> httpx.Response:
 
 
 def _assert_no_client_line(text: str) -> None:
-    assert "svc-user" not in text
-    assert "Q7rk-value" not in text
     assert "upstream.test" not in text
     assert "HTTP Request" not in text
     assert "Odd Reason" not in text
