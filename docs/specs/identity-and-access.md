@@ -2442,6 +2442,24 @@ skip list). Recovery: `POST /admin/federated-identities/rewrite-issuer` and
   lifetimes. \
   Enforced in: `services/auth/app/services/auth_service.py` (`_returning_federated_login`) \
   Pinned by: `services/auth/tests/test_federated_identity_routes.py` (`test_a_login_in_flight_when_a_relink_commits_is_refused`, `test_reactivating_an_account_restores_its_refresh_tokens`); `services/auth/tests/test_federated_identity_service.py` (`test_a_login_in_flight_when_a_rewrite_commits_is_refused`); `services/auth/tests/test_federated_identity_live_pg.py` (`test_a_login_in_flight_when_a_relink_commits_is_refused_on_postgres`)
+- **IAM-OIDC-40.** Every provider body auth reads is bounded in bytes as well as in time
+  (issue #1396): discovery and the token endpoint's answer at 1 MiB
+  (`DISCOVERY_MAX_BYTES`, `TOKEN_RESPONSE_MAX_BYTES`), the JWKS at 256 KiB
+  (`JWKS_MAX_BYTES`), fixed constants like the timeouts (ADR 0016 D8). Each request asks
+  for `Accept-Encoding: identity` and its body is read as a stream of raw bytes, never
+  decoded: a `Content-Encoding` other than identity refuses as `<prefix>_encoded`; a
+  `Content-Length` that is a decimal count over the ceiling refuses as
+  `<prefix>_too_large` before any byte is read; and more bytes than the ceiling refuse as
+  `<prefix>_too_large` whatever the header says (absent, smaller, not a count), so at
+  most the ceiling of body bytes, plus the one transport read in hand, is held. The
+  prefixes are `discovery`, `jwks`, and `token`; each is `OidcUnavailableError`
+  (`sso_error=unavailable`), logged with the ceiling as `max_bytes`, and never cached.
+  Only a 200 body is read, and for the token endpoint also a 4xx body, which the status
+  alone refuses as `token_refused`: one it cannot read is logged with the error code
+  `other`. A JWKS whose `keys` list holds more than 100 entries (`JWKS_MAX_KEYS`)
+  refuses as `jwks_too_many_keys` before any key is constructed. \
+  Enforced in: `services/auth/app/services/oidc_service.py` (`_read_body`, `_declares_more_than`, `_get_json`, `_fetch_jwks`, `_exchange_code`, `_oauth_error_code`, `DISCOVERY_MAX_BYTES`, `TOKEN_RESPONSE_MAX_BYTES`, `JWKS_MAX_BYTES`, `JWKS_MAX_KEYS`) \
+  Pinned by: `services/auth/tests/test_oidc_service.py` (`test_the_response_bounds_are_the_issue_values`, `test_a_body_at_the_ceiling_is_read_and_one_byte_over_is_refused`, `test_a_body_over_the_ceiling_is_refused_whatever_its_length_header_says`, `test_a_body_at_the_ceiling_is_read_whatever_its_length_header_says`, `test_a_declared_length_over_the_ceiling_is_refused_before_the_body_is_read`, `test_a_compressed_body_is_refused_and_never_decoded`, `test_an_identity_content_encoding_is_read`, `test_every_provider_request_asks_for_an_unencoded_body`, `test_a_token_refusal_whose_body_is_refused_is_still_token_refused`, `test_a_token_refusal_at_the_ceiling_still_reports_its_code`, `test_a_non_200_body_is_never_read`, `test_a_jwks_of_exactly_the_key_bound_is_accepted`, `test_a_jwks_over_the_key_bound_is_refused_before_any_key_is_built`); `services/auth/tests/test_oidc_routes.py` (`test_begin_when_discovery_fails_answers_unavailable`, `test_provider_unavailable_after_the_claim_answers_unavailable`)
 
 **Out of scope.** The live and stack-level tests (phase 5a's live service suite against
 the Dex lab; phase 5b's integration, load, and browser tests against a stack whose auth
@@ -2705,8 +2723,6 @@ the integration suite, the frontend tests, and the browser suite were read, not 
 
 ### Open defects
 
-- Issue #1396: the identity provider's responses have no size bound, and its JWKS no
-  key-count bound (hardening before OIDC mode is supported).
 - Issue #1400, the part IAM-OIDC-9 and IAM-REG-2 do not fix: a first single sign-on
   login whose email is ASCII is provisioned as a second account beside an account that
   already holds a non-ASCII look-alike of that email, since the collision check
@@ -2721,7 +2737,7 @@ the integration suite, the frontend tests, and the browser suite were read, not 
   account for the same mailbox. Registration now refuses such a domain in either form,
   so no new account of this kind is created. No follow-up is filed.
 
-(#1400 is resolved in part by IAM-OIDC-9 and IAM-REG-2, see the entry above; #1420 by IAM-OIDC-28, #1399 by IAM-OIDC-29 to
+(#1400 is resolved in part by IAM-OIDC-9 and IAM-REG-2, see the entry above; #1396 by IAM-OIDC-40; #1420 by IAM-OIDC-28, #1399 by IAM-OIDC-29 to
 IAM-OIDC-39, #1403 by IAM-LDAP-12 and IAM-LDAP-13, #1404 by IAM-LOGIN-6, and #1447 by
 IAM-LDAP-16.)
 

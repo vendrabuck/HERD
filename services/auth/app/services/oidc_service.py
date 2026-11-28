@@ -24,7 +24,8 @@ Two errors, and only these two leave either entry point for any input the
 provider shapes (`tests/test_oidc_service.py`, the hostile-shape table), neither
 carrying IdP text in its `str()`: `OidcUnavailableError` (the provider could not
 be asked or answered unusably: settings incomplete, transport error, timeout or
-the overall deadline, non-200, a body that is not usable JSON, a discovery or
+the overall deadline, non-200, a body over its byte ceiling or sent with a
+`Content-Encoding`, a body that is not usable JSON, a discovery or
 JWKS document that fails validation, a token endpoint 5xx or other non-200,
 non-4xx status) and `OidcRejectedError` (the provider answered and the answer is
 refused: a token endpoint 4xx, a JSON answer with no usable `id_token`, any
@@ -42,6 +43,17 @@ caller that is cancelled does not cancel it. A caller that joins a request in
 flight waits only for the rest of that request; a caller can still wait longer
 than 10 s in total because one sign-in can need more than one request (for
 example, the JWKS fetch reads discovery first).
+
+Response bounds (issue #1396, ADR 0016 D8): every request asks for
+`Accept-Encoding: identity`, and every body is read as a stream of raw bytes
+(`_read_body`), never decoded, at most `DISCOVERY_MAX_BYTES` (1 MiB),
+`TOKEN_RESPONSE_MAX_BYTES` (1 MiB), or `JWKS_MAX_BYTES` (256 KiB): a
+`Content-Encoding` other than identity is `<prefix>_encoded`, and a declared
+`Content-Length` over the ceiling (refused before reading) or more bytes than it
+(whatever was declared) is `<prefix>_too_large`. Only a 200 body is read, plus
+a token endpoint 4xx body for its error code. A JWKS of more than
+`JWKS_MAX_KEYS` (100) keys is `jwks_too_many_keys`, refused before any key is
+constructed.
 
 ID-token rules, every one required: the token is printable ASCII; its header
 names a `kid` and an `alg` equal to `OIDC_ID_TOKEN_ALGORITHM`, and its `typ`,
@@ -103,6 +115,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import secrets
 import ssl
@@ -132,6 +145,19 @@ JWKS_REFETCH_FLOOR_SECONDS = 60
 # timeout. HTTP_DEADLINE_SECONDS bounds each whole request, body included.
 HTTP_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 HTTP_DEADLINE_SECONDS = 10.0
+# Issue #1396: the deadline bounds time, not bytes. Each body is read as a
+# stream and refused past its ceiling, and a JWKS past JWKS_MAX_KEYS is refused
+# before any key is constructed (real providers publish a handful of keys).
+DISCOVERY_MAX_BYTES = 1024 * 1024
+TOKEN_RESPONSE_MAX_BYTES = 1024 * 1024
+JWKS_MAX_BYTES = 256 * 1024
+JWKS_MAX_KEYS = 100
+# Every provider request asks for the body as stored: httpx would otherwise
+# offer gzip, deflate, and br and decode a whole received chunk at once (a few
+# hundred bytes of brotli decode to a hundred MiB), so a ceiling on decoded
+# bytes could not bound what one chunk becomes. A body that arrives encoded
+# anyway is refused, never decoded.
+_REQUEST_HEADERS = {"Accept": "application/json", "Accept-Encoding": "identity"}
 STATE_BYTES = 32
 NONCE_BYTES = 32
 CODE_VERIFIER_LENGTH = 64
@@ -169,8 +195,8 @@ _KEY_TYPES: dict[str, tuple[str, str | None]] = {
 # RFC 9068 access-token `typ` values, refused in an ID-token header.
 _ACCESS_TOKEN_TYPES = frozenset({"at+jwt", "application/at+jwt"})
 
-# Raised by `response.json()` for a body that is not usable JSON: ValueError
-# covers invalid JSON, invalid UTF-8, and an integer over the digit limit;
+# Raised by `json.loads` for a body that is not usable JSON: ValueError covers
+# invalid JSON, invalid UTF-8, and an integer over the digit limit;
 # RecursionError is deeply nested JSON.
 _JSON_ERRORS = (ValueError, RecursionError)
 
@@ -355,12 +381,49 @@ def _endpoint_ok(value: object) -> bool:
     )
 
 
-async def _get_json(url: str, failure_prefix: str) -> Any:
-    """GET url and return its parsed JSON body, or a `_FetchFailure` (logged)."""
+def _declares_more_than(content_length: str, limit: int) -> bool:
+    """Whether a `Content-Length` value is a decimal count above `limit`. Any
+    other value (absent, a list, not digits) is not trusted either way: the
+    streamed count decides."""
+    digits = content_length.strip()
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return False
+    significant = digits.lstrip("0")
+    # Compared by length first, so a count past int()'s digit limit is still over.
+    return len(significant) > len(str(limit)) or int(significant or "0") > limit
+
+
+async def _read_body(response: httpx.Response, limit: int) -> bytes | str:
+    """The body exactly as received, at most `limit` bytes, or why it is
+    refused: "encoded" (a `Content-Encoding` other than identity, never
+    decoded) or "too_large" (a declared `Content-Length` over `limit`, refused
+    before any byte is read, or more than `limit` bytes received, whatever was
+    declared). Reads `aiter_raw`, so httpx decodes nothing: the bytes counted
+    are the bytes parsed, and at most `limit` of them plus the one transport
+    read in hand are held."""
+    encodings = response.headers.get_list("content-encoding", split_commas=True)
+    if any(value.strip().lower() not in ("", "identity") for value in encodings):
+        return "encoded"
+    declared = response.headers.get("content-length")
+    if declared is not None and _declares_more_than(declared, limit):
+        return "too_large"
+    body = bytearray()
+    async for chunk in response.aiter_raw():
+        if len(body) + len(chunk) > limit:
+            return "too_large"
+        body += chunk
+    return bytes(body)
+
+
+async def _get_json(url: str, failure_prefix: str, max_bytes: int) -> Any:
+    """GET url and return its parsed JSON body, or a `_FetchFailure` (logged).
+    The body is read only on a 200, and at most `max_bytes` of it."""
     try:
         async with asyncio.timeout(HTTP_DEADLINE_SECONDS):
             async with _client() as client:
-                response = await client.get(url, headers={"Accept": "application/json"})
+                async with client.stream("GET", url, headers=_REQUEST_HEADERS) as response:
+                    status = response.status_code
+                    body = await _read_body(response, max_bytes) if status == 200 else b""
     except TimeoutError:
         _log_failure("oidc_unavailable", f"{failure_prefix}_deadline", {})
         return _FetchFailure(f"{failure_prefix}_deadline")
@@ -371,15 +434,18 @@ async def _get_json(url: str, failure_prefix: str) -> Any:
             {"error_class": type(exc).__name__},
         )
         return _FetchFailure(f"{failure_prefix}_transport")
-    if response.status_code != 200:
+    if status != 200:
         _log_failure(
             "oidc_unavailable",
             f"{failure_prefix}_status",
-            {"status_code": response.status_code},
+            {"status_code": status},
         )
         return _FetchFailure(f"{failure_prefix}_status")
+    if isinstance(body, str):
+        _log_failure("oidc_unavailable", f"{failure_prefix}_{body}", {"max_bytes": max_bytes})
+        return _FetchFailure(f"{failure_prefix}_{body}")
     try:
-        return response.json()
+        return json.loads(body)
     except _JSON_ERRORS as exc:
         _log_failure(
             "oidc_unavailable",
@@ -431,7 +497,7 @@ def _validate_discovery(document: Any) -> _Discovery | str:
 
 
 async def _fetch_discovery() -> _Discovery | Uncached[_FetchFailure]:
-    document = await _get_json(_discovery_url(), "discovery")
+    document = await _get_json(_discovery_url(), "discovery", DISCOVERY_MAX_BYTES)
     if isinstance(document, _FetchFailure):
         return Uncached(document)
     validated = _validate_discovery(document)
@@ -457,10 +523,14 @@ async def _fetch_jwks() -> tuple[dict[str, Any], ...] | Uncached[_FetchFailure]:
         discovery = await _discovery()
     except OidcUnavailableError as exc:
         return Uncached(_FetchFailure(exc.reason))
-    document = await _get_json(discovery.jwks_uri, "jwks")
+    document = await _get_json(discovery.jwks_uri, "jwks", JWKS_MAX_BYTES)
     if isinstance(document, _FetchFailure):
         return Uncached(document)
     keys = document.get("keys") if isinstance(document, dict) else None
+    if isinstance(keys, list) and len(keys) > JWKS_MAX_KEYS:
+        # Before any key is constructed: PyJWKSet builds every key it is given.
+        _log_failure("oidc_unavailable", "jwks_too_many_keys", {"max_keys": JWKS_MAX_KEYS})
+        return Uncached(_FetchFailure("jwks_too_many_keys"))
     if not isinstance(keys, list) or not all(isinstance(key, dict) for key in keys):
         _log_failure("oidc_unavailable", "jwks_invalid", {})
         return Uncached(_FetchFailure("jwks_invalid"))
@@ -650,12 +720,16 @@ async def _verify_id_token(id_token: str, nonce: str) -> VerifiedIdToken:
 # --- the code exchange ---
 
 
-def _oauth_error_code(response: httpx.Response) -> str:
+def _oauth_error_code(body: bytes | str) -> str:
+    """The registered RFC 6749 error code of a 4xx answer, else "other" (also for
+    a body `_read_body` refused, which is never parsed)."""
+    if isinstance(body, str):
+        return "other"
     try:
-        body = response.json()
+        document = json.loads(body)
     except _JSON_ERRORS:
         return "other"
-    error = body.get("error") if isinstance(body, dict) else None
+    error = document.get("error") if isinstance(document, dict) else None
     return error if isinstance(error, str) and error in _OAUTH_ERROR_CODES else "other"
 
 
@@ -673,25 +747,30 @@ async def _exchange_code(token_endpoint: str, code: str, code_verifier: str) -> 
     try:
         async with asyncio.timeout(HTTP_DEADLINE_SECONDS):
             async with _client() as client:
-                response = await client.post(
-                    token_endpoint, data=form, auth=auth, headers={"Accept": "application/json"}
-                )
+                async with client.stream(
+                    "POST", token_endpoint, data=form, auth=auth, headers=_REQUEST_HEADERS
+                ) as response:
+                    status = response.status_code
+                    # Read only where it is used: the id_token of a 200, the
+                    # error code of a 4xx; never past the one ceiling.
+                    read = status == 200 or 400 <= status < 500
+                    body = await _read_body(response, TOKEN_RESPONSE_MAX_BYTES) if read else b""
     except TimeoutError:
         raise _unavailable("token_deadline") from None
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise _unavailable("token_transport", error_class=type(exc).__name__) from None
-    status = response.status_code
     if 400 <= status < 500:
-        raise _rejected(
-            "token_refused", status_code=status, oauth_error=_oauth_error_code(response)
-        )
+        # The status is the refusal; a body too large or encoded only loses the code.
+        raise _rejected("token_refused", status_code=status, oauth_error=_oauth_error_code(body))
     if status != 200:
         raise _unavailable("token_status", status_code=status)
+    if isinstance(body, str):
+        raise _unavailable(f"token_{body}", max_bytes=TOKEN_RESPONSE_MAX_BYTES)
     try:
-        body = response.json()
+        document = json.loads(body)
     except _JSON_ERRORS as exc:
         raise _unavailable("token_not_json", error_class=type(exc).__name__) from None
-    id_token = body.get("id_token") if isinstance(body, dict) else None
+    id_token = document.get("id_token") if isinstance(document, dict) else None
     if not isinstance(id_token, str) or not id_token:
         raise _rejected("no_id_token")
     return id_token

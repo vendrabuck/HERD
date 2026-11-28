@@ -674,6 +674,27 @@ in-repo HTTP client timeouts of 5 to 15 s (for example
   (`httpx.MockTransport`), the module-attribute seam pattern of
   `services/integration/app/services/destination.py` (`resolver`); no new test
   dependency.
+- Response bounds (added for issue #1396, the issue's suggested values taken as
+  decided): the deadline bounds time, not bytes, so each body also has a byte ceiling,
+  a fixed module constant like the timeouts, not a setting: 1 MiB for discovery
+  (`DISCOVERY_MAX_BYTES`) and for the token endpoint's answer
+  (`TOKEN_RESPONSE_MAX_BYTES`), 256 KiB for the JWKS (`JWKS_MAX_BYTES`), and at most
+  100 keys in the JWKS (`JWKS_MAX_KEYS`), checked before any key is constructed, since
+  `PyJWKSet.from_dict` builds every key it is given (refused as `jwks_too_many_keys`).
+  Every body is read through `client.stream` as raw bytes (`aiter_raw`): a declared
+  `Content-Length` over the ceiling is refused before the body is read, and the streamed
+  count refuses past the ceiling whatever was declared (absent, smaller, not a number),
+  as `<prefix>_too_large`. Compression is refused, not decoded: httpx by default offers
+  `gzip, deflate, br` and decodes each received chunk in full with no output bound (a
+  165-byte brotli body decodes to 100 MiB in one call, measured with httpx 0.28.1), so
+  counting decoded bytes after httpx could not bound memory. Auth sends
+  `Accept-Encoding: identity` and refuses any other `Content-Encoding` as
+  `<prefix>_encoded`, so the bytes counted are the bytes parsed. Both reasons join the
+  `_deadline`, `_transport`, `_status`, and `_not_json` family, unavailable and never
+  cached. Only a 200 body is read, and a token endpoint 4xx body, which only supplies
+  the logged error code (`other` when it cannot be read; the status alone refuses).
+  Real providers answer well inside these bounds; a provider that does not is
+  misbehaving.
 - Fail closed: an unreachable or invalid discovery document, JWKS, or token endpoint
   refuses the login. `GET /oidc/login` and the callback are browser navigations, so
   they answer 302 to `/login?sso_error=unavailable` (never a JSON 503 the user would
@@ -874,6 +895,7 @@ Not per PR: the live levels, exactly as LDAP's. Adding Dex to the advisory per-P
 | IdP mix-up | one configured IdP per deployment, plus the issuer checks above; multi-IdP is out of scope |
 | Algorithm confusion, `alg: none`, HS with the client secret | one pinned asymmetric algorithm, the guard's one-element list, `kty` check (D8) |
 | Signing-key rotation | `kid` miss triggers a rate-floored JWKS refetch (D8) |
+| Oversized or compressed provider responses | a byte ceiling per body read as raw bytes, compression refused, at most 100 JWKS keys before any is built (D8, issue #1396) |
 | `at_hash` | not checked, by decision: HERD never uses the IdP access token (no userinfo call, nothing forwarded), so the hash would bind nothing HERD consumes; it is recorded so a later userinfo call adds the check with it |
 | Expired or future tokens | `exp` and `iat` required, 60 s ID-token leeway (D8) |
 | Open redirect | `next` stored server-side and sanitized; `OIDC_REDIRECT_URI` fixed (D11) |

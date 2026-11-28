@@ -32,7 +32,6 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
-import httpx
 import pytest
 from app.config import _absolute_url_ok, settings
 from app.models.federated_identity import FederatedIdentity
@@ -55,6 +54,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
 from tests._harness import TestSessionLocal
+from tests._oidc_transport import StreamingMockTransport
 from tests.test_oidc_routes import (
     CLIENT_ID,
     CLIENT_SECRET,
@@ -653,7 +653,7 @@ def idp(monkeypatch, rsa_keys):
     }.items():
         monkeypatch.setattr(settings, name, value, raising=False)
     fake = FakeIdP(rsa_keys)
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(fake.handler))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(fake.handler))
     oidc_service.reset_caches()
     yield fake
     oidc_service.reset_caches()

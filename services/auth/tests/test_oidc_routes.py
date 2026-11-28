@@ -30,6 +30,7 @@ What is pinned:
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import logging
@@ -59,6 +60,7 @@ from herd_common.logging import JSONFormatter
 from sqlalchemy import func, select
 
 from tests._harness import TestSessionLocal
+from tests._oidc_transport import StreamingMockTransport
 
 ISSUER = "https://idp.test/realms/herd"
 DISCOVERY_URL = ISSUER + "/.well-known/openid-configuration"
@@ -240,7 +242,7 @@ def idp(monkeypatch, keys, caplog):
     }.items():
         monkeypatch.setattr(settings, name, value, raising=False)
     fake = FakeIdP(keys)
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(fake.handler))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(fake.handler))
     oidc_service.reset_caches()
     yield fake
     oidc_service.reset_caches()
@@ -566,6 +568,19 @@ DISCOVERY_FAILURES = {
     "no-code-flow": lambda idp: idp.discovery.update(response_types_supported=["id_token"]),
     "http-endpoint": lambda idp: idp.discovery.update(
         authorization_endpoint="http://idp.test/auth"
+    ),
+    # Issue #1396: one byte over the ceiling, and a body sent compressed.
+    "too-large": lambda idp: idp.overrides.update(
+        discovery=lambda r: httpx.Response(
+            200, content=b" " * (oidc_service.DISCOVERY_MAX_BYTES + 1)
+        )
+    ),
+    "encoded": lambda idp: idp.overrides.update(
+        discovery=lambda r: httpx.Response(
+            200,
+            content=gzip.compress(json.dumps(idp.discovery).encode()),
+            headers={"content-encoding": "gzip"},
+        )
     ),
 }
 
@@ -914,6 +929,20 @@ UNAVAILABLE_AFTER_CLAIM = {
         token=lambda r: httpx.Response(200, content=b"SENTINEL-not-json")
     ),
     "token-503": lambda idp, mp: idp.overrides.update(token=lambda r: httpx.Response(503)),
+    # Issue #1396: past a ceiling, and a JWKS past the key count.
+    "jwks-too-large": lambda idp, mp: idp.overrides.update(
+        jwks=lambda r: httpx.Response(200, content=b" " * (oidc_service.JWKS_MAX_BYTES + 1))
+    ),
+    "jwks-too-many-keys": lambda idp, mp: idp.overrides.update(
+        jwks=lambda r: httpx.Response(
+            200, json={"keys": [{} for _ in range(oidc_service.JWKS_MAX_KEYS + 1)]}
+        )
+    ),
+    "token-too-large": lambda idp, mp: idp.overrides.update(
+        token=lambda r: httpx.Response(
+            200, content=b" " * (oidc_service.TOKEN_RESPONSE_MAX_BYTES + 1)
+        )
+    ),
 }
 
 

@@ -19,6 +19,10 @@ What is pinned:
   feeds every endpoint every body shape and every field the code reads every
   hostile JSON value (856 cases, `test_the_hostile_shape_table_size`), each
   mapped to the outcome the documented rule names;
+- each body is bounded in bytes (issue #1396): at its ceiling it is read, one byte
+  over it is refused, whatever its Content-Length says, a declared length over
+  the ceiling is refused unread, a compressed body is refused undecoded, and a
+  JWKS over 100 keys is refused before any key is built;
 - each request is cut at the overall deadline even when the server never
   answers or stalls mid-body (`test_a_request_that_never_completes_is_cut_at_the_deadline`);
 - discovery and JWKS are cached for 3600 s, and an unknown `kid` refetches the
@@ -40,12 +44,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import hmac
 import json
 import logging
 import ssl
 import string
+import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -67,7 +73,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.x509.oid import NameOID
 from herd_common.logging import JSONFormatter
+from httpx import _decoders
 from jwt.warnings import InsecureKeyLengthWarning
+
+from tests._oidc_transport import StreamingMockTransport
 
 ISSUER = "https://idp.test/realms/herd"
 DISCOVERY_URL = ISSUER + "/.well-known/openid-configuration"
@@ -314,7 +323,7 @@ def idp(monkeypatch, keys, caplog):
     fake = FakeIdP(keys)
     fake.clock = FakeClock()
     fake.extra_secrets = []
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(fake.handler))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(fake.handler))
     monkeypatch.setattr(oidc_service, "clock", fake.clock)
     oidc_service.reset_caches()
     yield fake
@@ -940,7 +949,7 @@ async def test_a_discovery_outage_is_one_request_for_every_queued_sign_in(idp, m
         await asyncio.sleep(0.05)
         raise httpx.ConnectError(IDP_BODY_TEXT, request=request)
 
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(slow_outage))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(slow_outage))
 
     results = await asyncio.gather(
         *(oidc_service.build_authorization_request() for _ in range(8)),
@@ -951,7 +960,7 @@ async def test_a_discovery_outage_is_one_request_for_every_queued_sign_in(idp, m
     assert attempts["discovery"] == 1
 
     # Nothing was stored, so a later sign-in asks the provider again.
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(idp.handler))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(idp.handler))
     await oidc_service.build_authorization_request()
     assert idp.counts["discovery"] == 1
 
@@ -1001,7 +1010,7 @@ async def test_plain_http_is_accepted_only_when_https_is_not_required(idp, monke
             return httpx.Response(200, json=idp.jwks)
         return httpx.Response(200, json={"id_token": idp.id_token})
 
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(handler))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(handler))
     spec = TokenSpec()
     spec.claims["iss"] = http_issuer
     idp.use_token(spec)
@@ -1535,6 +1544,333 @@ async def test_a_request_that_never_completes_is_cut_at_the_deadline(
     # Not cached: the provider recovers and the next call succeeds.
     idp.overrides.clear()
     assert (await redeem()).subject == SUBJECT
+
+
+# --- response bounds (issue #1396) ---
+#
+# Each body is read as raw bytes and refused past its ceiling, whatever its
+# Content-Length says (absent, too small, unparsable); a declared length over the
+# ceiling is refused before the body is read; a body sent with a Content-Encoding
+# other than identity is refused, never decoded, so the bytes counted are the bytes
+# that would be parsed. The ceilings are fixed constants, pinned here.
+
+ENDPOINT_BOUNDS = {
+    "discovery": ("discovery", oidc_service.DISCOVERY_MAX_BYTES),
+    "jwks": ("jwks", oidc_service.JWKS_MAX_BYTES),
+    "token": ("token", oidc_service.TOKEN_RESPONSE_MAX_BYTES),
+}
+
+
+def test_the_response_bounds_are_the_issue_values():
+    assert oidc_service.DISCOVERY_MAX_BYTES == 1024 * 1024
+    assert oidc_service.TOKEN_RESPONSE_MAX_BYTES == 1024 * 1024
+    assert oidc_service.JWKS_MAX_BYTES == 256 * 1024
+    assert oidc_service.JWKS_MAX_KEYS == 100
+
+
+def _honest_document(idp, endpoint: str) -> bytes:
+    if endpoint == "discovery":
+        return json.dumps(idp.discovery).encode()
+    if endpoint == "jwks":
+        return json.dumps(idp.jwks).encode()
+    return json.dumps({"access_token": IDP_ACCESS_TOKEN, "id_token": idp.id_token}).encode()
+
+
+def _padded(document: bytes, size: int) -> bytes:
+    """`document` followed by JSON white space, `size` bytes in all: still the same
+    JSON value, so only its length decides the outcome."""
+    assert len(document) <= size
+    return document + b" " * (size - len(document))
+
+
+class _Body:
+    """A streamed body (no Content-Length unless the test sets one) that records
+    whether any of it was read."""
+
+    def __init__(self, raw: bytes, chunk: int = 4096):
+        self.raw = raw
+        self.chunk = chunk
+        self.read = False
+
+    async def stream(self):
+        self.read = True
+        for start in range(0, len(self.raw), self.chunk):
+            yield self.raw[start : start + self.chunk]
+
+
+def _streamed(body: _Body, headers: dict | None = None):
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers=headers or {}, content=body.stream())
+
+    return answer
+
+
+async def _redeem_outcome(idp, caplog, endpoint: str, expected_reason: str | None):
+    """Redeem a code; on `expected_reason` None it succeeds, else it is unavailable
+    with that reason and nothing was cached: with the override removed, the next
+    redeem fetches the endpoint again and succeeds."""
+    if expected_reason is None:
+        assert (await redeem()).subject == SUBJECT
+        return
+    before = idp.counts[endpoint]
+    await expect_unavailable(redeem, idp, caplog, expected_reason)
+    assert idp.counts[endpoint] == before + 1
+    idp.overrides.clear()
+    assert (await redeem()).subject == SUBJECT
+    assert idp.counts[endpoint] == before + 2
+
+
+@pytest.mark.parametrize("chunk", [65536, 4093], ids=["chunks-64k", "chunks-odd"])
+@pytest.mark.parametrize("over", [0, 1], ids=["at-the-ceiling", "one-byte-over"])
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_body_at_the_ceiling_is_read_and_one_byte_over_is_refused(
+    endpoint, over, chunk, idp, caplog, monkeypatch
+):
+    """With an honest Content-Length, through the streaming transport cut into
+    chunks of two sizes so the count is not aligned with a chunk boundary."""
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    monkeypatch.setattr(
+        oidc_service, "transport", StreamingMockTransport(idp.handler, chunk_size=chunk)
+    )
+    idp.use_token()
+    raw = _padded(_honest_document(idp, endpoint), limit + over)
+    idp.overrides[endpoint] = raw_answer(raw)
+    await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_too_large" if over else None)
+
+
+LYING_LENGTHS = {
+    "no-content-length": None,
+    "declares-zero": "0",
+    "declares-one-byte": "1",
+    "declares-the-ceiling": "CEILING",
+    "not-a-number": "SENTINEL",
+    "negative": "-5",
+    "a-list": "10, 10",
+}
+
+
+def _length_header(value: str | None, limit: int) -> dict:
+    if value is None:
+        return {}
+    return {"content-length": str(limit) if value == "CEILING" else value}
+
+
+@pytest.mark.parametrize("declared", sorted(LYING_LENGTHS))
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_body_over_the_ceiling_is_refused_whatever_its_length_header_says(
+    endpoint, declared, idp, caplog
+):
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    headers = _length_header(LYING_LENGTHS[declared], limit)
+    body = _Body(_padded(_honest_document(idp, endpoint), limit + 1))
+    idp.overrides[endpoint] = _streamed(body, headers)
+    await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_too_large")
+
+
+@pytest.mark.parametrize("declared", sorted(LYING_LENGTHS))
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_body_at_the_ceiling_is_read_whatever_its_length_header_says(
+    endpoint, declared, idp, caplog
+):
+    """A Content-Length at or under the ceiling, or one that is not a count, is not
+    trusted either way: the streamed count decides, and an honest body passes."""
+    _, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    headers = _length_header(LYING_LENGTHS[declared], limit)
+    body = _Body(_padded(_honest_document(idp, endpoint), limit))
+    idp.overrides[endpoint] = _streamed(body, headers)
+    await _redeem_outcome(idp, caplog, endpoint, None)
+    assert body.read
+
+
+@pytest.mark.parametrize(
+    "declared", ["CEILING+1", "9" * 5000, "0" * 50 + "CEILING+1"], ids=["one-over", "huge", "zeros"]
+)
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_declared_length_over_the_ceiling_is_refused_before_the_body_is_read(
+    endpoint, declared, idp, caplog
+):
+    """Even when the body itself is small: the declaration is refused as it stands,
+    and not one byte of the body is read."""
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    value = declared.replace("CEILING+1", str(limit + 1))
+    body = _Body(_honest_document(idp, endpoint))
+    idp.overrides[endpoint] = _streamed(body, {"content-length": value})
+    await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_too_large")
+    assert body.read is False
+
+
+def _brotli(data: bytes) -> bytes:
+    import brotli
+
+    return brotli.compress(data, quality=5)
+
+
+ENCODINGS = {
+    "gzip": gzip.compress,
+    "x-gzip": gzip.compress,
+    "deflate": zlib.compress,
+    "br": _brotli,
+    "identity, gzip": gzip.compress,
+    # A coding httpx does not know, carrying compressed bytes all the same.
+    "SENTINEL-unknown": gzip.compress,
+}
+
+
+@pytest.mark.parametrize("bomb", [False, True], ids=["honest-document", "decodes-past-the-ceiling"])
+@pytest.mark.parametrize("encoding", sorted(ENCODINGS))
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_compressed_body_is_refused_and_never_decoded(
+    endpoint, encoding, bomb, idp, caplog, monkeypatch
+):
+    """httpx would decode gzip, deflate, and br itself, one received chunk at a time
+    with no bound on what a chunk becomes; auth asks for identity and refuses any
+    other encoding before reading, so a small body that would decode to many times
+    the ceiling is never expanded. No decoder runs at all."""
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    document = _honest_document(idp, endpoint)
+    plain = _padded(document, 64 * limit) if bomb else document
+    encoded = ENCODINGS[encoding](plain)
+    assert len(encoded) <= limit
+
+    def no_decoding(self, data):
+        raise AssertionError("a provider body was decoded")
+
+    for decoder in (_decoders.GZipDecoder, _decoders.DeflateDecoder, _decoders.BrotliDecoder):
+        monkeypatch.setattr(decoder, "decode", no_decoding)
+    # Served as a stream: a Response built from bytes would be decoded by httpx
+    # in the test double itself, before auth ever saw it.
+    body = _Body(encoded)
+    headers = {"content-encoding": encoding, "content-length": str(len(encoded))}
+    idp.overrides[endpoint] = _streamed(body, headers)
+    await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_encoded")
+    assert body.read is False
+
+
+@pytest.mark.parametrize(
+    "encoding", ["identity", "IDENTITY", ""], ids=["identity", "upper", "empty"]
+)
+async def test_an_identity_content_encoding_is_read(encoding, idp):
+    idp.use_token()
+    for endpoint in ENDPOINT_BOUNDS:
+        document = _honest_document(idp, endpoint)
+        idp.overrides[endpoint] = (
+            lambda raw: (
+                lambda request: httpx.Response(
+                    200, content=raw, headers={"content-encoding": encoding}
+                )
+            )
+        )(document)
+    assert (await redeem()).subject == SUBJECT
+
+
+async def test_every_provider_request_asks_for_an_unencoded_body(idp):
+    idp.use_token()
+    await redeem()
+    assert len(idp.requests) == 3
+    assert {r.headers["accept-encoding"] for r in idp.requests} == {"identity"}
+    assert {r.headers["accept"] for r in idp.requests} == {"application/json"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda: httpx.Response(
+            400,
+            content=_padded(
+                b'{"error": "invalid_grant"}', oidc_service.TOKEN_RESPONSE_MAX_BYTES + 1
+            ),
+        ),
+        lambda: httpx.Response(
+            400,
+            content=gzip.compress(b'{"error": "invalid_grant"}'),
+            headers={"content-encoding": "gzip"},
+        ),
+    ],
+    ids=["over-the-ceiling", "compressed"],
+)
+async def test_a_token_refusal_whose_body_is_refused_is_still_token_refused(answer, idp, caplog):
+    """A 4xx refuses on its status; a body that cannot be read only loses the code."""
+    idp.overrides["token"] = lambda request: answer()
+    record = await expect_rejected(idp, caplog, "token_refused")
+    assert (record.status_code, record.oauth_error) == (400, "other")
+
+
+async def test_a_token_refusal_at_the_ceiling_still_reports_its_code(idp, caplog):
+    body = _padded(b'{"error": "invalid_grant"}', oidc_service.TOKEN_RESPONSE_MAX_BYTES)
+    idp.overrides["token"] = lambda request: httpx.Response(400, content=body)
+    record = await expect_rejected(idp, caplog, "token_refused")
+    assert (record.status_code, record.oauth_error) == (400, "invalid_grant")
+
+
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_non_200_body_is_never_read(endpoint, idp, caplog):
+    """A 5xx (and, for discovery and JWKS, any non-200) refuses on its status alone:
+    a body far past the ceiling, declared or not, is not read."""
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    body = _Body(b" " * (4 * limit))
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, content=body.stream())
+
+    idp.overrides[endpoint] = answer
+    await expect_unavailable(redeem, idp, caplog, f"{prefix}_status")
+    assert body.read is False
+
+
+def _keys(keys: dict, count: int) -> list[dict]:
+    """The provider's signing key and `count - 1` other loadable RSA keys."""
+    others = [public_jwk(keys["rsa_rotated"], f"other-{i}") for i in range(count - 1)]
+    return [public_jwk(keys["rsa"], KID), *others]
+
+
+async def test_a_jwks_of_exactly_the_key_bound_is_accepted(idp, keys):
+    idp.jwks = {"keys": _keys(keys, oidc_service.JWKS_MAX_KEYS)}
+    assert len(json.dumps(idp.jwks)) < oidc_service.JWKS_MAX_BYTES
+    idp.use_token()
+    assert (await redeem()).subject == SUBJECT
+
+
+@pytest.mark.parametrize(
+    "shape", ["loadable-keys", "empty-objects", "not-objects"], ids=lambda s: s
+)
+async def test_a_jwks_over_the_key_bound_is_refused_before_any_key_is_built(
+    shape, idp, keys, caplog, monkeypatch
+):
+    """One key over the bound is `jwks_too_many_keys`, before `PyJWKSet.from_dict`
+    or any `PyJWK` runs (each would build every key it is given), whatever the
+    entries are; nothing is cached."""
+    count = oidc_service.JWKS_MAX_KEYS + 1
+    entries = {
+        "loadable-keys": _keys(keys, count),
+        "empty-objects": [{} for _ in range(count)],
+        "not-objects": ["SENTINEL-entry"] * count,
+    }[shape]
+    idp.jwks = {"keys": entries}
+    built: list[str] = []
+    real_from_dict = jwt.PyJWKSet.from_dict
+    real_pyjwk_init = jwt.PyJWK.__init__
+
+    def from_dict(*args, **kwargs):
+        built.append("PyJWKSet.from_dict")
+        return real_from_dict(*args, **kwargs)
+
+    def pyjwk_init(self, *args, **kwargs):
+        built.append("PyJWK")
+        real_pyjwk_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(jwt.PyJWKSet, "from_dict", staticmethod(from_dict))
+    monkeypatch.setattr(jwt.PyJWK, "__init__", pyjwk_init)
+    idp.use_token()
+    await expect_unavailable(redeem, idp, caplog, "jwks_too_many_keys")
+    assert built == []
+    idp.jwks = {"keys": _keys(keys, 2)}
+    assert (await redeem()).subject == SUBJECT
+    assert idp.counts["jwks"] == 2
 
 
 # --- the refetch floor while a fetch is in flight ---
