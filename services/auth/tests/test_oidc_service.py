@@ -1704,17 +1704,10 @@ async def test_a_declared_length_over_the_ceiling_is_refused_before_the_body_is_
     assert body.read is False
 
 
-def _brotli(data: bytes) -> bytes:
-    import brotli
-
-    return brotli.compress(data, quality=5)
-
-
 ENCODINGS = {
     "gzip": gzip.compress,
     "x-gzip": gzip.compress,
     "deflate": zlib.compress,
-    "br": _brotli,
     "identity, gzip": gzip.compress,
     # A coding httpx does not know, carrying compressed bytes all the same.
     "SENTINEL-unknown": gzip.compress,
@@ -1727,10 +1720,12 @@ ENCODINGS = {
 async def test_a_compressed_body_is_refused_and_never_decoded(
     endpoint, encoding, bomb, idp, caplog, monkeypatch
 ):
-    """httpx would decode gzip, deflate, and br itself, one received chunk at a time
-    with no bound on what a chunk becomes; auth asks for identity and refuses any
-    other encoding before reading, so a small body that would decode to many times
-    the ceiling is never expanded. No decoder runs at all."""
+    """httpx by default offers `gzip, deflate` (and `br` or `zstd` when the brotli or
+    zstandard package is installed; the auth image installs neither) and decodes each
+    received chunk in full with no output bound: one 64 KiB read of a gzip body
+    decodes to about 64 MiB (measured with httpx 0.28.1). Auth asks for identity and
+    refuses any other encoding before reading, so a small body that would decode to
+    many times the ceiling is never expanded. No decoder runs at all."""
     prefix, limit = ENDPOINT_BOUNDS[endpoint]
     idp.use_token()
     document = _honest_document(idp, endpoint)

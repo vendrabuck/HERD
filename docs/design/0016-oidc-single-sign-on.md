@@ -685,9 +685,10 @@ in-repo HTTP client timeouts of 5 to 15 s (for example
   `Content-Length` over the ceiling is refused before the body is read, and the streamed
   count refuses past the ceiling whatever was declared (absent, smaller, not a number),
   as `<prefix>_too_large`. Compression is refused, not decoded: httpx by default offers
-  `gzip, deflate, br` and decodes each received chunk in full with no output bound (a
-  165-byte brotli body decodes to 100 MiB in one call, measured with httpx 0.28.1), so
-  counting decoded bytes after httpx could not bound memory. Auth sends
+  `gzip, deflate` (and `br` or `zstd` when the brotli or zstandard package is installed;
+  the auth image installs neither) and decodes each received chunk in full with no
+  output bound: one 64 KiB read of a gzip body decodes to about 64 MiB (measured with
+  httpx 0.28.1), so counting decoded bytes after httpx could not bound memory. Auth sends
   `Accept-Encoding: identity` and refuses any other `Content-Encoding` as
   `<prefix>_encoded`, so the bytes counted are the bytes parsed. Both reasons join the
   `_deadline`, `_transport`, `_status`, and `_not_json` family, unavailable and never

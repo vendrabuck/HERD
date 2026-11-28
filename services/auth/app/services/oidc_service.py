@@ -152,10 +152,12 @@ DISCOVERY_MAX_BYTES = 1024 * 1024
 TOKEN_RESPONSE_MAX_BYTES = 1024 * 1024
 JWKS_MAX_BYTES = 256 * 1024
 JWKS_MAX_KEYS = 100
-# Every provider request asks for the body as stored: httpx would otherwise
-# offer gzip, deflate, and br and decode a whole received chunk at once (a few
-# hundred bytes of brotli decode to a hundred MiB), so a ceiling on decoded
-# bytes could not bound what one chunk becomes. A body that arrives encoded
+# Every provider request asks for the body as stored. httpx by default offers
+# `gzip, deflate` (and `br` or `zstd` when the brotli or zstandard package is
+# installed; the auth image installs neither) and decodes each received chunk in
+# full with no output bound: one 64 KiB read of a gzip body decodes to about
+# 64 MiB (measured with httpx 0.28.1). So a ceiling on decoded bytes could not
+# bound what one chunk becomes. A body that arrives encoded
 # anyway is refused, never decoded.
 _REQUEST_HEADERS = {"Accept": "application/json", "Accept-Encoding": "identity"}
 STATE_BYTES = 32
