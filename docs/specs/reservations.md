@@ -1227,11 +1227,14 @@ reconcile on the expiration loop.
   taken, so rows that have already failed delay it by zero ticks; in #1528's case, 20
   failing rows older than a 21st, the 21st is taken on tick 2 at the latest (under the
   old order, `updated_at` alone, which a failed prune never moves, it was never taken).
-  Each marker that arrives meanwhile is never taken and goes ahead of the stamped rows,
-  costing one place once. The bound assumes the stamps are written (a stamp that fails
+  A marker that arrives meanwhile on a row never taken goes ahead of every stamped row;
+  a marker written again on a row whose earlier marker was taken keeps that row's old
+  stamp and goes ahead only of the rows stamped after it. Either costs each waiting row
+  at most one place, once. The bound assumes the stamps are written (a stamp that fails
   is logged at ERROR with `action` `reservation_fork_prune_attempt_stamp_failed` and the
   row is still handled, keeping its place) and that the service's clock does not step
-  back between ticks. An attempt that raises out of the tick ends that tick for the rows
+  back between ticks and, with more than one reservations instance, that their clocks
+  agree; the ticks counted are those of any one instance. An attempt that raises out of the tick ends that tick for the rows
   after it, which keep their places; it was stamped first, so it cannot end the next one.
   A marker on a non-ACTIVE reservation is
   cleared without a prune, and one holding nothing actionable is healed (RES-FORK-20).
