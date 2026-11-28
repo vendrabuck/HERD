@@ -140,7 +140,17 @@ reservations`). From this version the expiration sweep also repairs such a marke
 and any corrupt one, to SQL NULL: the reconciler repairs up to 20 such markers per
 tick, oldest first, so a backlog of n drains in ceil(n/20) ticks instead of occupying
 the batch forever (more ticks if older real markers whose prune keeps failing hold
-some of the 20 places).
+some of the 20 places; since revision 0020 each of those holds a place once per round,
+so s of them add at most ceil(s/20) ticks).
+`make migrate-reservations` revision 0020 (issue #1528) adds
+`reservations.pending_fork_prune_attempted_at`, nullable with no default, so Postgres
+adds it without rewriting any row. The expiration sweep's pending-prune step stamps it
+on each reservation it takes and orders its batch by it, never-stamped rows first, so
+reservations whose fork prune keeps failing no longer hold every batch (RES-FORK-17 in
+`docs/specs/reservations.md` states the bound). Rows that predate it read NULL and
+are taken first. Like any column add, the reservations service's reads of the table
+fail on the missing column from the recreate onto the new image until the migration
+runs, so run it right after (the upgrade order above).
 
 `make migrate-cabling` (part of a plain `make migrate`) includes a one-time data
 scrub (revision 0013, hardening): every stored canvas across `topologies`,

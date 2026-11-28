@@ -660,9 +660,11 @@ async def test_a_new_marker_is_pruned_behind_more_than_a_batch_of_emptied_rows()
 
 @pytest.mark.asyncio
 async def test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick():
-    """RES-FORK-17: a tick retries at most _PENDING_PRUNE_BATCH (20) markers, ordered
-    by updated_at ascending; the backlog past the cap waits for the next tick. The
-    rows are inserted newest first, so insertion order is the reverse of age."""
+    """RES-FORK-17: a tick retries at most _PENDING_PRUNE_BATCH (20) markers; among rows
+    the reconciler has never taken (all of them here) the order is updated_at
+    ascending; the backlog past the cap waits for the next tick. The rows are inserted
+    newest first, so insertion order is the reverse of age. The rotation by attempt
+    time (#1528) is pinned in test_pending_prune_rotation.py."""
     assert _PENDING_PRUNE_BATCH == 20
     count = _PENDING_PRUNE_BATCH + 5
     oldest = NOW - timedelta(days=1)

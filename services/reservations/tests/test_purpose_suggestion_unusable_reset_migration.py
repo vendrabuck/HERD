@@ -268,5 +268,7 @@ def test_reservations_chain_is_linear_and_0019_revises_0018():
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
 
-    assert script.get_heads() == ["0019"]
+    # One head; which revision it is belongs to the newest revision's own test
+    # (0020, test_pending_prune_attempt_time_migration.py).
+    assert len(script.get_heads()) == 1
     assert script.get_revision("0019").down_revision == "0018"
