@@ -265,3 +265,45 @@ async def test_lifespan_defers_consumer_on_managed_schema_missing_tables(monkeyp
 
     assert gate_task.cancelled()
     started.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_after_a_deferred_start_that_raised_still_stops_the_consumer(monkeypatch):
+    """OPS-SCHEMA-8, through the lifespan: the schema gate defers the consumer start,
+    the start raises once the tables exist, and shutdown still runs
+    stop_nats_consumer instead of ending at the gate's stop."""
+    import functools
+
+    import herd_common.consumer_schema_gate as gate_module
+    from herd_common.schema_init import SchemaInitOutcome, SchemaInitResult
+
+    _stub_lifespan_periphery(monkeypatch)
+    monkeypatch.setattr(
+        main_module,
+        "create_all_and_stamp",
+        AsyncMock(
+            return_value=SchemaInitOutcome(
+                SchemaInitResult.ALREADY_MANAGED, frozenset({"a_new_table"})
+            )
+        ),
+    )
+    # `make migrate` has run by the first poll: the tables exist.
+    monkeypatch.setattr(gate_module, "missing_model_tables", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        main_module,
+        "start_consumer_when_schema_ready",
+        functools.partial(gate_module.start_consumer_when_schema_ready, poll_interval_seconds=0.01),
+    )
+    monkeypatch.setattr(
+        main_module, "start_nats_consumer", AsyncMock(side_effect=RuntimeError("test start"))
+    )
+    stop = AsyncMock()
+    monkeypatch.setattr(main_module, "stop_nats_consumer", stop)
+    app = SimpleNamespace(state=SimpleNamespace())
+
+    async with main_module.lifespan(app):
+        gate_task = app.state.consumer_schema_gate_task
+        await asyncio.wait_for(asyncio.wait([gate_task]), timeout=10)
+        assert isinstance(gate_task.exception(), RuntimeError)
+
+    stop.assert_awaited_once_with(app)

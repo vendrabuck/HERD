@@ -363,6 +363,45 @@ async def test_a_deferred_start_that_raised_logs_the_class_only_and_never_starte
     assert "schema is ready" not in caplog.text
 
 
+async def test_stop_after_a_deferred_start_that_raised_returns_and_logs_the_class_only(
+    engine, metadata, caplog
+):
+    """Shutdown after a start that raised: `stop_consumer_schema_gate` returns
+    instead of raising the start's exception again, so a lifespan's next step
+    (its `stop_nats_consumer`) still runs; it logs the task's end by class name
+    through `background_tasks.await_stopped_task`."""
+    app = _app()
+    await _tables_ready(engine, metadata)
+
+    async def _raising_starter(app):
+        raise RuntimeError("start failed in a test")
+
+    with caplog.at_level(logging.INFO):
+        await _start(app, GATED, engine, metadata, _raising_starter, poll_interval_seconds=0.01)
+        task = app.state.consumer_schema_gate_task
+        await asyncio.wait_for(asyncio.wait([task]), timeout=2.0)
+        assert isinstance(task.exception(), RuntimeError)
+        caplog.clear()
+
+        await stop_consumer_schema_gate(app)
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (
+            logging.ERROR,
+            "Background task testsvc consumer schema gate had ended with RuntimeError; "
+            "shutdown continues",
+        )
+    ]
+    record = caplog.records[0]
+    assert (record.name, record.action, record.task_name, record.error_class) == (
+        "herd_common.consumer_schema_gate",
+        "background_task_failed_at_shutdown",
+        "testsvc consumer schema gate",
+        "RuntimeError",
+    )
+    assert "start failed in a test" not in caplog.text
+
+
 async def test_a_deferred_start_cancelled_at_shutdown_logs_nothing_after_the_deferral(
     engine, metadata, caplog
 ):

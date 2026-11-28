@@ -32,7 +32,7 @@ from typing import Any
 from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from herd_common.background_tasks import log_task_crash
+from herd_common.background_tasks import await_stopped_task, log_task_crash
 from herd_common.schema_init import SchemaInitOutcome, missing_model_tables
 
 logger = logging.getLogger(__name__)
@@ -70,8 +70,9 @@ async def start_consumer_when_schema_ready(
     returned anything else (the starter's own warning names those not
     running); and nothing of its own when the start raised or was cancelled.
     A start that raised ends the poll task with that exception, which
-    ``background_tasks.log_task_crash`` logs by class name; a cancellation
-    (shutdown) is not logged. The readiness-check retry line and the crash
+    ``background_tasks.log_task_crash`` logs by class name, and that
+    ``stop_consumer_schema_gate`` logs by class name once more and does not
+    raise; a cancellation (shutdown) is not logged. The readiness-check retry line and the crash
     line carry the exception's class name only, never its text.
 
     Cancellation safety (issue #534): ``stop_consumer_schema_gate`` cancels
@@ -162,8 +163,9 @@ async def start_consumer_when_schema_ready(
                 )
                 last_warned = now
 
-    task = asyncio.create_task(_poll_until_ready())
-    log_task_crash(task, name=f"{service} consumer schema gate", log=log)
+    gate_name = f"{service} consumer schema gate"
+    task = asyncio.create_task(_poll_until_ready(), name=gate_name)
+    log_task_crash(task, name=gate_name, log=log)
     setattr(app.state, _GATE_TASK_ATTR, task)
 
 
@@ -174,12 +176,14 @@ async def stop_consumer_schema_gate(app: Any) -> None:
     up to one in-flight ``missing_model_tables`` call to actually finish
     before the cancellation is observed here; that is deliberate; see
     ``_poll_until_ready``.
+
+    The task is awaited through ``background_tasks.await_stopped_task``, so a
+    gate whose deferred start raised is logged by class name and never raises
+    here: the service's later shutdown steps (its ``stop_nats_consumer``) still
+    run.
     """
     task = getattr(app.state, _GATE_TASK_ATTR, None)
     if task is None:
         return
     task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    await await_stopped_task(task, name=task.get_name(), log=logger)
