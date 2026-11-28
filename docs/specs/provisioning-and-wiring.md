@@ -1874,7 +1874,12 @@ interface in section 8.15.
   cross-connects (`l1`), L2 memberships (`l2`), VLAN allocations (`l2_allocation`), and
   L3 pins (`l3`). The direction, attempts, reason, and claim of a row are not read, and
   a row's own age is not either: the threshold runs from the freeze (#1501, the owner's
-  piece 4). The warning is one WARNING line with the action `wiring_frozen_unsettled`,
+  piece 4). One hour is past the teardown and the retry window for a reservation's own
+  rows at the default settings (`WIRING_RETRY_MAX_ATTEMPTS` 10 at
+  `WIRING_RETRY_INTERVAL_SECONDS` 60); a backlog larger than `WIRING_RETRY_BATCH_SIZE`,
+  slow drives, or a raised interval or cap can keep a release retrying past it, so the
+  line can name wiring the tick is still retrying (`docs/TROUBLESHOOTING.md`, step 2).
+  The threshold is a constant. The warning is one WARNING line with the action `wiring_frozen_unsettled`,
   carrying `reservations` (the count), `l1_rows`, `l2_rows`, `l2_allocation_rows`, and
   `l3_rows` (the rows counted per ledger), `threshold_seconds` (3600), and
   `reservation_ids`: at most `FROZEN_UNSETTLED_LIST_LIMIT` (10) of them, the newest

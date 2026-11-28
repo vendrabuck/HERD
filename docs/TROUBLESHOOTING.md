@@ -691,6 +691,12 @@ reservation of that switch would inherit. `frozen_unsettled_reservations` on the
 `wiring_retry_tick` line is the same count on every tick, `null` when it could not be
 read.
 
+The hour is past the teardown and the retry window for a reservation's own rows at the
+default settings (`WIRING_RETRY_MAX_ATTEMPTS` 10 at `WIRING_RETRY_INTERVAL_SECONDS` 60).
+A backlog larger than `WIRING_RETRY_BATCH_SIZE`, slow drives, or a raised interval or cap
+can keep a release retrying past it, so a listed reservation can hold rows the tick is
+still retrying (step 2 below).
+
 What to do, for each listed reservation:
 
 1. Read its rows with `GET /api/reservations/{id}/wiring-status` (owner or admin), which

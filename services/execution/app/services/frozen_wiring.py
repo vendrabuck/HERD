@@ -29,9 +29,12 @@ Why each piece is written the way it is:
     tick then retries the release rows for up to WIRING_RETRY_MAX_ATTEMPTS ticks. A
     row's age says nothing about that: a reservation booked for a week has week-old
     rows the moment it ends.
-  - The threshold is a constant, one hour: past the teardown and the retry window at the
-    default settings (10 attempts at 60 seconds), so a line names wiring that is no
-    longer converging on its own. It is not a setting.
+  - The threshold is a constant, one hour: past the teardown and the retry window for
+    a reservation's own rows at the default settings (10 attempts at 60 seconds); a
+    backlog larger than the batch (WIRING_RETRY_BATCH_SIZE), slow drives, or a raised
+    interval or cap can keep a release retrying past it, so a line can name wiring the
+    tick is still retrying (docs/TROUBLESHOOTING.md, step 2 of
+    `wiring_frozen_unsettled`). It is not a setting.
   - The status test is `status != "RELEASED"`, the one settled state, never a list of
     unsettled states: a status the code writes in the future is reported until someone
     decides otherwise. The intended direction, the attempts, the reason, and the claim
