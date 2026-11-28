@@ -15,12 +15,14 @@ import asyncio
 import functools
 import json
 import logging
+import re
 import socket
 import sys
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from app import docker_ctl
@@ -174,12 +176,15 @@ def test_any_other_200_body_is_the_unexpected_body_entry(restarter, body):
 #
 # `json.loads` raises RecursionError, which is not a ValueError, for a document nested
 # past the interpreter's bound. That bound is the interpreter's, not HERD's: about
-# 10,000 levels on 3.12 and 3.13 (the config image runs 3.12), about 43,000 on 3.14,
-# moving a few levels with the call stack it runs on. So no test pins a depth: the
-# bound is measured on the running interpreter, in a worker thread as POST /apply runs
-# the call, and the cases are either derived from it or are the deepest documents that
-# fit under MAX_RESPONSE_BYTES. A longer body is refused by its length before it is
-# parsed, so the deepest body that fits is the deepest the parser can ever be handed.
+# 10,000 levels on 3.12 and 3.13 (the config image runs 3.12), about 43,000 on 3.14.0
+# and 52,000 on 3.14.3, moving a few levels with the call stack it
+# runs on. So no test pins a depth: the bound is measured on the running interpreter,
+# in a worker thread as POST /apply runs the call, and the cases are either derived
+# from it or are the deepest documents that fit under MAX_RESPONSE_BYTES. A longer body
+# is refused by its length before it is parsed, so the deepest body that fits is the
+# deepest the parser can ever be handed. On 3.14 no body that fits reaches the bound:
+# the deep cases there are refused for their shape or their length, and
+# test_a_parser_recursion_error_is_the_unexpected_body_entry pins the catch itself.
 
 _DEPTH_MARGIN = 500
 _CAP = docker_ctl.MAX_RESPONSE_BYTES
@@ -228,12 +233,43 @@ def _deep_inside_the_shape() -> bytes:
     return (head + _nest(levels) + tail).encode()
 
 
+def _raise_recursion_error(_body):
+    raise RecursionError("maximum recursion depth exceeded")
+
+
+def test_a_parser_recursion_error_is_the_unexpected_body_entry(monkeypatch):
+    """The catch itself, on every interpreter: whatever depth the running parser
+    refuses at, a RecursionError out of `json.loads` is the unexpected-body entry.
+    Only the module's name is patched, never the shared `json` module."""
+    monkeypatch.setattr(docker_ctl, "json", SimpleNamespace(loads=_raise_recursion_error))
+
+    assert docker_ctl._validated(b"[]") is None
+
+
+def _image_python_minor() -> int:
+    """The minor version of the `FROM python:3.<minor>` line the config image runs."""
+    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
+    found = re.findall(r"^FROM python:3\.(\d+)", dockerfile.read_text(), re.MULTILINE)
+    assert len(found) == 1, f"expected one FROM python:3.<minor> line in {dockerfile}"
+    return int(found[0])
+
+
 def test_the_deep_bodies_are_past_the_parser_bound_here():
-    """The precondition of the deep cases, stated so an interpreter whose bound no
-    longer fits under the cap fails here, loudly, not by passing a case that never
-    reached the depth refusal."""
+    """The precondition of the deep cases, stated so the interpreter the config image
+    runs fails here, loudly, if its bound no longer fits under the cap, not by passing
+    a case that never reached the depth refusal. On another interpreter whose bound
+    does not fit it is a skip: test_a_parser_recursion_error_is_the_unexpected_body_entry
+    pins the catch there."""
     bound = _depth_bound_here()
-    assert bound + _DEPTH_MARGIN <= _CAP // 2, (
+    fits = bound + _DEPTH_MARGIN <= _CAP // 2
+    if not fits and sys.version_info[:2] != (3, _image_python_minor()):
+        pytest.skip(
+            f"json.loads refuses only past {bound} levels on this interpreter; no body "
+            f"under {_CAP} bytes reaches the depth refusal, so "
+            "test_a_parser_recursion_error_is_the_unexpected_body_entry alone pins the "
+            "catch here"
+        )
+    assert fits, (
         f"json.loads refuses only past {bound} levels here, so no body under "
         f"{_CAP} bytes reaches the depth refusal; the deep cases below no longer "
         "test the RecursionError catch in _validated"
