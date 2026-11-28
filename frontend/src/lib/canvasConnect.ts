@@ -132,13 +132,24 @@ export function multiSelectionKey(
 /**
  * The keyboard help React Flow attaches to every focusable node through
  * aria-describedby (its `ariaLabelConfig`), extended with how to select a
- * second node, which "Connect selected" needs.
+ * second node, which "Connect selected" needs. The multi-selection key plus
+ * Enter toggles: on a node already selected it takes the node out (React
+ * Flow's handleNodeClick).
  */
 export function nodeKeyboardHelp(key: "Meta" | "Control"): string {
   const keyName = key === "Meta" ? "Command" : "Control";
   return (
     "Press Enter or Space to select this node. " +
-    `Hold ${keyName} and press Enter to add it to the selection. ` +
+    `Hold ${keyName} and press Enter to add it to the selection, or to take it out. ` +
     "Arrow keys move a selected node. Press Delete to remove it and Escape to cancel."
   );
 }
+
+/**
+ * The node help on a read-only canvas (an archived fork, a history preview or
+ * diff). The editor turns off selecting, dragging, and deleting there, so
+ * Enter, the arrow keys, and Delete do nothing, and the help promises none of
+ * them.
+ */
+export const NODE_KEYBOARD_HELP_READ_ONLY =
+  "This canvas is read-only: its nodes cannot be selected, moved, or removed.";

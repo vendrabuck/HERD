@@ -62,6 +62,7 @@ vi.mock("@/components/topology-editor/edges/LayerEdge", () => ({ LayerEdge: () =
 import { server } from "../mocks/server";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
+import { NODE_KEYBOARD_HELP_READ_ONLY, nodeKeyboardHelp } from "@/lib/canvasConnect";
 
 const TOPO_ID = "topo-1";
 const RES_ID = "res-1";
@@ -430,6 +431,14 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     ).not.toBeInTheDocument();
   });
 
+  // The node help React Flow shows (its keyboardDisabled string while
+  // keyboard support is on; the editor sets both to the same text).
+  function nodeHelp(): string | undefined {
+    const config = rfProps.current?.ariaLabelConfig as Record<string, string> | undefined;
+    expect(config?.["node.a11yDescription.default"]).toBe(config?.["node.a11yDescription.keyboardDisabled"]);
+    return config?.["node.a11yDescription.keyboardDisabled"];
+  }
+
   it("an archived fork offers no Add to canvas and no Connect selected (issue #1323)", async () => {
     server.use(...baseHandlers(makeFork({ status: "ARCHIVED" })));
     renderPage();
@@ -441,6 +450,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     expect(browserProps.current).not.toBeNull();
     expect(browserProps.current!.onAddToCanvas).toBeUndefined();
     expect(screen.queryByRole("button", { name: "Connect selected" })).not.toBeInTheDocument();
+    expect(nodeHelp()).toBe(NODE_KEYBOARD_HELP_READ_ONLY);
   });
 
   it("an editable fork offers both, a fork history preview withdraws them, and exiting brings them back (issue #1323)", async () => {
@@ -462,17 +472,20 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() => expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument());
     expect(typeof browserProps.current!.onAddToCanvas).toBe("function");
     expect(screen.getByRole("button", { name: "Connect selected" })).toBeInTheDocument();
+    expect(nodeHelp()).toBe(nodeKeyboardHelp("Control"));
 
     fireEvent.click(screen.getByRole("button", { name: "History" }));
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
     await screen.findByText(/Previewing version 1/);
     expect(browserProps.current!.onAddToCanvas).toBeUndefined();
     expect(screen.queryByRole("button", { name: "Connect selected" })).not.toBeInTheDocument();
+    expect(nodeHelp()).toBe(NODE_KEYBOARD_HELP_READ_ONLY);
 
     fireEvent.click(screen.getByRole("button", { name: /Exit preview/ }));
     await screen.findByText("EDITING LIVE RESERVATION");
     expect(typeof browserProps.current!.onAddToCanvas).toBe("function");
     expect(screen.getByRole("button", { name: "Connect selected" })).toBeInTheDocument();
+    expect(nodeHelp()).toBe(nodeKeyboardHelp("Control"));
   });
 
   it("Add to canvas of a dynamic template in live edit is refused with the drop's toast (issue #1323)", async () => {

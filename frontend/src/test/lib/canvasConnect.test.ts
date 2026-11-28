@@ -9,6 +9,7 @@ import {
   multiSelectionKey,
   nodeAccessibleName,
   nodeKeyboardHelp,
+  NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
 import type { CanvasNodeData } from "@/types/topology.types";
 
@@ -157,9 +158,20 @@ describe("node keyboard naming and help (issue #1323)", () => {
 
   it("describes selecting a second node with the key React Flow listens for", () => {
     expect(nodeKeyboardHelp("Control")).toBe(
-      "Press Enter or Space to select this node. Hold Control and press Enter to add it to the selection. " +
+      "Press Enter or Space to select this node. Hold Control and press Enter to add it to the selection, or to take it out. " +
         "Arrow keys move a selected node. Press Delete to remove it and Escape to cancel.",
     );
-    expect(nodeKeyboardHelp("Meta")).toContain("Hold Command and press Enter to add it to the selection.");
+    expect(nodeKeyboardHelp("Meta")).toContain(
+      "Hold Command and press Enter to add it to the selection, or to take it out.",
+    );
+  });
+
+  it("the read-only help promises no key that a read-only canvas ignores", () => {
+    expect(NODE_KEYBOARD_HELP_READ_ONLY).toBe(
+      "This canvas is read-only: its nodes cannot be selected, moved, or removed.",
+    );
+    for (const promise of ["Enter", "Space", "Arrow", "Delete", "Escape", "Control", "Command"]) {
+      expect(NODE_KEYBOARD_HELP_READ_ONLY).not.toContain(promise);
+    }
   });
 });

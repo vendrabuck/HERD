@@ -51,6 +51,7 @@ import {
   multiSelectionKey,
   nodeAccessibleName,
   nodeKeyboardHelp,
+  NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
 import { findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
@@ -180,10 +181,16 @@ const edgeTypes = { layerEdge: LayerEdge, bundledEdge: BundledEdge };
 // nothing about selecting a second node. React Flow 13 shows its
 // `keyboardDisabled` string while keyboard support is ON (its two strings are
 // swapped), so both keys carry the same text.
+// A read-only canvas selects, moves, and deletes nothing, so its nodes carry
+// a help text that promises none of those keys.
 const MULTI_SELECTION_KEY = multiSelectionKey();
 const NODE_ARIA_LABEL_CONFIG = {
   "node.a11yDescription.default": nodeKeyboardHelp(MULTI_SELECTION_KEY),
   "node.a11yDescription.keyboardDisabled": nodeKeyboardHelp(MULTI_SELECTION_KEY),
+};
+const NODE_ARIA_LABEL_CONFIG_READ_ONLY = {
+  "node.a11yDescription.default": NODE_KEYBOARD_HELP_READ_ONLY,
+  "node.a11yDescription.keyboardDisabled": NODE_KEYBOARD_HELP_READ_ONLY,
 };
 
 // Issue #1323: an "Add to canvas" request for a dynamic template that already
@@ -2012,7 +2019,7 @@ function TopologyEditorInner() {
             fitViewOptions={V12_FIT_VIEW_OPTIONS}
             deleteKeyCode={isReadOnly || !canvasReady ? null : "Delete"}
             multiSelectionKeyCode={MULTI_SELECTION_KEY}
-            ariaLabelConfig={NODE_ARIA_LABEL_CONFIG}
+            ariaLabelConfig={isReadOnly ? NODE_ARIA_LABEL_CONFIG_READ_ONLY : NODE_ARIA_LABEL_CONFIG}
           >
             <Background gap={16} size={1} color="#e5e7eb" />
             <Controls fitViewOptions={V12_FIT_VIEW_OPTIONS} />
