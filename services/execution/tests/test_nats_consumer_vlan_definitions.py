@@ -1480,7 +1480,14 @@ async def test_a_define_undo_that_cannot_be_judged_is_skipped_and_logged(caplog)
         r for r in caplog.records if getattr(r, "action", None) == "vlan_define_undo_unjudged"
     ]
     assert record.error_class == "TransientUpstreamError"
-    assert "503" not in record.getMessage(), "class name only"
+    # The whole line, so the check is on the error part it means: the class name, never
+    # the upstream text ("cabling fabric lookup: 503"). A substring test on "503" over
+    # the whole message also matched the random allocation id about once in 140 runs.
+    assert record.getMessage() == (
+        f"Not undoing create_vlan for VLAN 100 on switch {SW_MID} (allocation {alloc} "
+        "released meanwhile): supersession could not be judged (TransientUpstreamError); "
+        "the definition lingers"
+    ), "class name only"
 
 
 async def test_a_failed_define_undo_is_logged_and_the_failures_stand(caplog):
