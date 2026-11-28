@@ -152,10 +152,15 @@ def test_keyboard_only_add_two_devices_connect_and_save(pw_page):
         pw_page.keyboard.press("Enter")
         expect(pw_page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
 
-        # --- Save from the keyboard. Save follows Connect selected in the
-        # toolbar, and Tab reaches it from wherever the closed dialog left
-        # focus.
-        _press_until(pw_page, "Tab", ("button", "", "Save"))
+        # --- Save from the keyboard. A dialog opened by Connect selected
+        # hands focus back to that button when it closes (TOPO-UI-16), and
+        # Save follows it in the toolbar: at most Use AI, Reserve Topology,
+        # and the version description lie between, so four Tab presses reach
+        # it (fewer when Use AI is off or Reserve is disabled).
+        expect(pw_page.get_by_role("button", name="Connect selected", exact=True)).to_be_focused(
+            timeout=WAIT_MS
+        )
+        _press_until(pw_page, "Tab", ("button", "", "Save"), limit=4)
         pw_page.keyboard.press("Enter")
         expect(pw_page.get_by_text("Topology saved", exact=True)).to_be_visible(timeout=WAIT_MS)
 

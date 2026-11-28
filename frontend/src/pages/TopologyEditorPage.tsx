@@ -1109,11 +1109,26 @@ function TopologyEditorInner() {
   // lines: React Flow draws such an edge from the node's first handle.
   const connectSelected = useMemo(() => connectSelectedState(nodes), [nodes]);
   const canConnectSelected = canvasReady && !isReadOnly && connectSelected.pair !== null;
+  // The wiring dialog, the quick-connect popover, and the attach dialog are
+  // unmounted (not closed) when their pending state goes null, and a removed
+  // <dialog> hands focus to nothing, so it would fall to <body> (WCAG 2.4.3).
+  // A surface opened by "Connect selected" therefore hands focus back to the
+  // button when it goes away, by confirm, Cancel, or Escape. One opened by a
+  // handle drag leaves focus alone: only handleConnectSelected sets the flag,
+  // and every surface it opens clears it on the way out.
+  const connectSelectedButtonRef = useRef<HTMLButtonElement>(null);
+  const returnFocusToConnectRef = useRef(false);
   const handleConnectSelected = useCallback(() => {
     if (!canConnectSelected || !connectSelected.pair) return;
     const [source, target] = connectSelected.pair;
+    returnFocusToConnectRef.current = true;
     handleConnect({ source: source.id, target: target.id, sourceHandle: null, targetHandle: null });
   }, [canConnectSelected, connectSelected, handleConnect]);
+  useEffect(() => {
+    if (pendingConnection || pendingElementAttach || !returnFocusToConnectRef.current) return;
+    returnFocusToConnectRef.current = false;
+    connectSelectedButtonRef.current?.focus();
+  }, [pendingConnection, pendingElementAttach]);
 
   // Quick-connect popover confirm: one line, same shape as the AI proposal
   // path and the wiring dialog's per-line data. Routed through
@@ -1795,6 +1810,7 @@ function TopologyEditorInner() {
           {!isReadOnly && (
             <>
               <button
+                ref={connectSelectedButtonRef}
                 type="button"
                 onClick={handleConnectSelected}
                 aria-disabled={!canConnectSelected || undefined}

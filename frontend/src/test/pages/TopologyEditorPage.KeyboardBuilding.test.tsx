@@ -355,6 +355,104 @@ describe("TopologyEditorPage Connect selected (issue #1323)", () => {
   });
 });
 
+describe("TopologyEditorPage Connect selected focus return (issue #1323)", () => {
+  const LINE = {
+    layer: "L2",
+    sourcePortId: "p1",
+    sourcePortName: "eth1",
+    targetPortId: "p2",
+    targetPortName: "eth2",
+    portsCabled: true,
+  };
+
+  async function openFromButton() {
+    const button = connectButton();
+    button.focus();
+    await userEvent.keyboard("{Enter}");
+    return button;
+  }
+
+  it("confirming the wiring dialog it opened hands focus back to the button", async () => {
+    await renderReady([deviceNode("a", "PHYSICAL", true), deviceNode("b", "PHYSICAL", true)]);
+    const button = await openFromButton();
+    await screen.findByTestId("wiring-dialog");
+    // The real dialog takes focus; the mock does not, so focus leaves here.
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      (wiringProps.current!.onConfirm as (lines: unknown[]) => void)([LINE]);
+    });
+    expect(screen.queryByTestId("wiring-dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("cancelling the wiring dialog it opened hands focus back to the button", async () => {
+    await renderReady([deviceNode("a", "PHYSICAL", true), deviceNode("b", "PHYSICAL", true)]);
+    const button = await openFromButton();
+    await screen.findByTestId("wiring-dialog");
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      (wiringProps.current!.onCancel as () => void)();
+    });
+    expect(screen.queryByTestId("wiring-dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("cancelling the quick-connect popover it opened hands focus back to the button", async () => {
+    await renderReady([deviceNode("a", "PHYSICAL", true), deviceNode("b", "PHYSICAL", true)]);
+    fireEvent.click(screen.getByRole("button", { name: "Quick connect" }));
+    const button = await openFromButton();
+    await screen.findByTestId("quick-connect");
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      (quickProps.current!.onCancel as () => void)();
+    });
+    expect(screen.queryByTestId("quick-connect")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("closing the attach dialog it opened hands focus back to the button", async () => {
+    await renderReady([deviceNode("a", "PHYSICAL", true), elementNode("v", true)]);
+    const button = await openFromButton();
+    await screen.findByTestId("element-attach-dialog");
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      (attachProps.current!.onCancel as () => void)();
+    });
+    expect(screen.queryByTestId("element-attach-dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("a dialog opened by a handle drag leaves focus alone when it closes, even after a Connect selected round", async () => {
+    await renderReady([deviceNode("a", "PHYSICAL", true), deviceNode("b", "PHYSICAL", true)]);
+    // One full Connect selected round first, so the drag below is not the
+    // first dialog this page has opened.
+    const button = await openFromButton();
+    await screen.findByTestId("wiring-dialog");
+    act(() => {
+      button.blur();
+      (wiringProps.current!.onCancel as () => void)();
+    });
+    expect(document.activeElement).toBe(button);
+
+    act(() => {
+      button.blur();
+      (rfProps.current!.onConnect as (c: Record<string, unknown>) => void)({
+        source: "a",
+        target: "b",
+        sourceHandle: null,
+        targetHandle: null,
+      });
+    });
+    await screen.findByTestId("wiring-dialog");
+    act(() => {
+      (wiringProps.current!.onCancel as () => void)();
+    });
+    expect(screen.queryByTestId("wiring-dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(button);
+    expect(document.activeElement).toBe(document.body);
+  });
+});
+
 describe("TopologyEditorPage canvas keyboard support (issue #1323)", () => {
   it("names every rendered node and keeps unchanged nodes as the same objects", async () => {
     await renderReady([deviceNode("a"), elementNode("v")]);
