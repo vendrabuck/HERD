@@ -1200,6 +1200,53 @@ async def _heal_non_actionable_prune_marker(reservation_id: uuid.UUID) -> bool:
         return False
 
 
+async def _stamp_pending_prune_attempt(reservation_id: uuid.UUID, attempted_at: datetime) -> bool:
+    """Record that the pending-prune reconciler took this row in a batch (issue #1528).
+
+    The reconciler orders its batch by `pending_fork_prune_attempted_at`, never-stamped
+    rows first, and calls this on each row it selects BEFORE it handles the row, so a
+    row whose prune keeps failing, raises, or never returns goes to the back of the
+    queue whatever happens next: stamped after the attempt, a row whose attempt raised
+    out of the tick or crashed the process would stay at the head and starve the rest
+    again.
+
+    A Core UPDATE keyed by id that sets the stamp and nothing else. `updated_at` is
+    assigned to itself only to suppress the model's `onupdate`: the stamp must not move
+    it (updated_at is the last change a user could see, which option 2 of the issue
+    would have broken). Neither the status nor the marker is read or written, so a
+    concurrent status compare-and-swap or device-set PATCH is never overwritten or
+    undone: on Postgres the UPDATE waits for that writer's row lock and then applies to
+    the row version it committed, and `updated_at = updated_at` keeps the value that
+    writer stored. Its own transaction commits before the prune's HTTP call, so no lock
+    is held across it. Best-effort like the clear and the heal: a failure is logged and
+    the reconciler goes on with the row. Returns True when it wrote one row.
+    """
+    try:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(Reservation)
+                .where(Reservation.id == reservation_id)
+                .values(
+                    pending_fork_prune_attempted_at=attempted_at,
+                    updated_at=Reservation.updated_at,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            return result.rowcount == 1
+    except Exception:
+        logger.error(
+            "Stamping the pending fork-prune attempt failed for reservation %s",
+            reservation_id,
+            extra={
+                "action": "reservation_fork_prune_attempt_stamp_failed",
+                "reservation_id": str(reservation_id),
+            },
+            exc_info=True,
+        )
+        return False
+
+
 async def _fork_may_still_appear(reservation_id: uuid.UUID) -> bool:
     """Whether a cabling 404 on the fork is temporary for this reservation.
 

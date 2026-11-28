@@ -38,6 +38,7 @@ from app.services.reservation_service import (
     _reservation_created_event,
     _reservation_failed_event,
     _revert_flipped_devices_best_effort,
+    _stamp_pending_prune_attempt,
     _update_device_statuses,
     is_fork_membership_refused,
     prune_fork_membership_refused,
@@ -895,18 +896,32 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
 
 # Per-tick cap on pending-prune retries, bounding the sweep's cabling fan-out the
 # same way the active-fork fetch bounds the other heals. A backlog past the cap is
-# picked up on later ticks (ordered by updated_at, so the oldest converge first).
+# picked up on later ticks, in the rotation `_pending_prune_stmt` describes.
 _PENDING_PRUNE_BATCH = 20
 
 
 def _pending_prune_stmt():
-    """The pending-prune reconciler's selection: marked rows, oldest updated_at first.
+    """The pending-prune reconciler's selection: marked rows, least recently taken first.
 
     `IS NOT NULL` is the whole "something is pending" test, so it holds only because
     the column stores SQL NULL, never a JSON "null", when nothing is pending
     (`none_as_null=True` on the model, migration 0018, and the reconciler's heal of
     any non-actionable marker it still selects; issue #1522). Split out so the tests
     run the REAL statement against rows produced by every write path.
+
+    Order (issue #1528): `pending_fork_prune_attempted_at` ascending with NULLS FIRST
+    spelled out (Postgres puts NULLs last on ASC; SQLite, which the unit suites use,
+    puts them first, so only the explicit clause makes the two agree), then
+    `updated_at`, then `id`, so ties are total. The reconciler stamps every row it takes
+    with the tick's time before handling it, so the batch is a rotation: each tick takes
+    the head 20 and they rejoin behind every row it did not take. A row that keeps
+    failing therefore holds one slot per round, never the batch, and a row never taken
+    is ahead of every row already taken. Before #1528 the order was `updated_at` alone,
+    which a failing prune never moves, so 20 such rows held every batch.
+
+    Cost: no index serves the filter or the order (none did before #1528 either), so
+    the query is one sequential scan of `reservations` and a top-20 sort of the marked
+    rows, linear in the table's rows.
     """
     return (
         select(
@@ -915,7 +930,11 @@ def _pending_prune_stmt():
             Reservation.pending_fork_prune_device_ids,
         )
         .where(Reservation.pending_fork_prune_device_ids.is_not(None))
-        .order_by(Reservation.updated_at)
+        .order_by(
+            Reservation.pending_fork_prune_attempted_at.asc().nulls_first(),
+            Reservation.updated_at,
+            Reservation.id,
+        )
         .limit(_PENDING_PRUNE_BATCH)
     )
 
@@ -942,11 +961,20 @@ async def _run_pending_prune_reconcile() -> None:
 
     A selected marker with nothing actionable (not a non-empty list) is healed to SQL
     NULL in any status, under its row lock, before the status branch (issue #1522).
+
+    Every selected row is stamped with this tick's time before anything else is done
+    with it (issue #1528), whichever branch follows: the attempt (which then fails,
+    raises, or converges), the heal, the terminal clear, or the bad-entry clear. So the
+    next tick's batch starts with the rows this one did not take, and a row whose
+    attempt raises out of the tick has still moved back. The bound this gives is
+    RES-FORK-17's.
     """
     async with AsyncSessionLocal() as db:
         rows = (await db.execute(_pending_prune_stmt())).all()
 
+    attempted_at = datetime.now(timezone.utc)
     for row in rows:
+        await _stamp_pending_prune_attempt(row.id, attempted_at)
         pending = row.pending_fork_prune_device_ids
         if not _prune_marker_actionable(pending):
             # Nothing to retry (issue #1522): a JSON "null" or an empty list from a
