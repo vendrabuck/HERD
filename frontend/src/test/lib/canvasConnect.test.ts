@@ -1,0 +1,165 @@
+import { describe, expect, it } from "vitest";
+import type { Node } from "@xyflow/react";
+import {
+  CONNECT_SELECTED_NONE,
+  CONNECT_SELECTED_ONE,
+  DEVICE_LESS_NODE_MESSAGE,
+  connectSelectedState,
+  connectionRefusal,
+  multiSelectionKey,
+  nodeAccessibleName,
+  nodeKeyboardHelp,
+} from "@/lib/canvasConnect";
+import type { CanvasNodeData } from "@/types/topology.types";
+
+function device(id: string, topology: "PHYSICAL" | "CLOUD" = "PHYSICAL", selected = false): Node<CanvasNodeData> {
+  return {
+    id,
+    type: "deviceNode",
+    position: { x: 0, y: 0 },
+    selected,
+    data: {
+      device: { id: `d-${id}`, name: `dev-${id}`, topology_type: topology, status: "AVAILABLE" },
+      label: `dev-${id}`,
+      topologyType: topology,
+    } as CanvasNodeData,
+  };
+}
+
+function element(id: string, selected = false): Node<CanvasNodeData> {
+  return {
+    id,
+    type: "networkElementNode",
+    position: { x: 0, y: 0 },
+    selected,
+    data: { element: { id: `e-${id}`, element_type: "vlan_segment", label: `VLAN ${id}`, attrs: {} } } as CanvasNodeData,
+  };
+}
+
+function placeholder(id: string, selected = false): Node<CanvasNodeData> {
+  return {
+    id,
+    type: "dynamicPlaceholderNode",
+    position: { x: 0, y: 0 },
+    selected,
+    data: { templateId: "t", templateName: "Ubuntu VM", templateIcon: null, count: 1 } as CanvasNodeData,
+  };
+}
+
+function deviceLess(id: string, selected = false): Node<CanvasNodeData> {
+  return { id, type: "deviceNode", position: { x: 0, y: 0 }, selected, data: {} as CanvasNodeData };
+}
+
+describe("connectionRefusal (issue #1323: one rule for a drag and for Connect selected)", () => {
+  it("allows two devices of one topology type and a device with a network element", () => {
+    expect(connectionRefusal(device("a"), device("b"))).toBeNull();
+    expect(connectionRefusal(device("a"), element("v"))).toBeNull();
+    expect(connectionRefusal(element("v"), device("a"))).toBeNull();
+  });
+
+  it("refuses a dynamic placeholder on either end, first of all", () => {
+    const refusal = {
+      message: "Dynamic placeholders have no ports until the reservation activates",
+      toastId: "dynamic-placeholder",
+    };
+    expect(connectionRefusal(placeholder("p"), device("a"))).toEqual(refusal);
+    expect(connectionRefusal(device("a"), placeholder("p"))).toEqual(refusal);
+    expect(connectionRefusal(placeholder("p"), element("v"))).toEqual(refusal);
+  });
+
+  it("refuses two network elements", () => {
+    expect(connectionRefusal(element("v"), element("w"))).toEqual({
+      message: "Network elements cannot be linked to each other",
+      toastId: "element-to-element",
+    });
+  });
+
+  it("refuses a node with no device, on either end", () => {
+    const refusal = { message: DEVICE_LESS_NODE_MESSAGE, toastId: "device-less-node" };
+    expect(connectionRefusal(deviceLess("x"), device("a"))).toEqual(refusal);
+    expect(connectionRefusal(element("v"), deviceLess("x"))).toEqual(refusal);
+    expect(DEVICE_LESS_NODE_MESSAGE).toBe(
+      "This node has no device: remove it or replace it with a device from the browser",
+    );
+  });
+
+  it("refuses two devices of different topology types, naming both", () => {
+    expect(connectionRefusal(device("a", "PHYSICAL"), device("b", "CLOUD"))).toEqual({
+      message: "Cannot connect PHYSICAL and CLOUD devices: topology types must match",
+      toastId: "topology-mismatch",
+    });
+  });
+});
+
+describe("connectSelectedState (issue #1323)", () => {
+  it("with nothing selected, asks for two devices", () => {
+    expect(connectSelectedState([device("a"), device("b")])).toEqual({ pair: null, note: CONNECT_SELECTED_NONE });
+    expect(CONNECT_SELECTED_NONE).toBe("Select two devices to connect them");
+  });
+
+  it("with one selected, asks for one more", () => {
+    expect(connectSelectedState([device("a", "PHYSICAL", true), device("b")])).toEqual({
+      pair: null,
+      note: CONNECT_SELECTED_ONE,
+    });
+    expect(CONNECT_SELECTED_ONE).toBe("Select one more device to connect");
+  });
+
+  it("with three selected, says how many and asks for only two", () => {
+    const nodes = [device("a", "PHYSICAL", true), device("b", "PHYSICAL", true), device("c", "PHYSICAL", true)];
+    expect(connectSelectedState(nodes)).toEqual({ pair: null, note: "3 selected: select only two to connect" });
+  });
+
+  it("with two connectable devices, returns the pair in canvas order and names it", () => {
+    const a = device("a", "PHYSICAL", true);
+    const b = device("b", "PHYSICAL", true);
+    const state = connectSelectedState([device("z"), b, a]);
+    expect(state.pair?.map((n) => n.id)).toEqual(["b", "a"]);
+    expect(state.note).toBe("Connects dev-b to dev-a");
+  });
+
+  it("with a device and a network element, returns the pair", () => {
+    const state = connectSelectedState([device("a", "PHYSICAL", true), element("v", true)]);
+    expect(state.pair?.map((n) => n.id)).toEqual(["a", "v"]);
+    expect(state.note).toBe("Connects dev-a to VLAN v");
+  });
+
+  it("with two selected that the drag would refuse, gives the drag's refusal as the reason", () => {
+    expect(connectSelectedState([device("a", "PHYSICAL", true), device("b", "CLOUD", true)])).toEqual({
+      pair: null,
+      note: "Cannot connect PHYSICAL and CLOUD devices: topology types must match",
+    });
+    expect(connectSelectedState([device("a", "PHYSICAL", true), placeholder("p", true)]).note).toBe(
+      "Dynamic placeholders have no ports until the reservation activates",
+    );
+    expect(connectSelectedState([element("v", true), element("w", true)]).note).toBe(
+      "Network elements cannot be linked to each other",
+    );
+    expect(connectSelectedState([device("a", "PHYSICAL", true), deviceLess("x", true)]).note).toBe(
+      DEVICE_LESS_NODE_MESSAGE,
+    );
+  });
+});
+
+describe("node keyboard naming and help (issue #1323)", () => {
+  it("names every node type for the focusable wrapper", () => {
+    expect(nodeAccessibleName(device("a"))).toBe("Device dev-a");
+    expect(nodeAccessibleName(element("v"))).toBe("Network element VLAN v");
+    expect(nodeAccessibleName(placeholder("p"))).toBe("Dynamic placeholder Ubuntu VM");
+    expect(nodeAccessibleName(deviceLess("x"))).toBe("Unknown device");
+  });
+
+  it("uses Meta on macOS and Control elsewhere, as React Flow does", () => {
+    expect(multiSelectionKey("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)")).toBe("Meta");
+    expect(multiSelectionKey("Mozilla/5.0 (X11; Linux x86_64)")).toBe("Control");
+    expect(multiSelectionKey("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe("Control");
+  });
+
+  it("describes selecting a second node with the key React Flow listens for", () => {
+    expect(nodeKeyboardHelp("Control")).toBe(
+      "Press Enter or Space to select this node. Hold Control and press Enter to add it to the selection. " +
+        "Arrow keys move a selected node. Press Delete to remove it and Escape to cancel.",
+    );
+    expect(nodeKeyboardHelp("Meta")).toContain("Hold Command and press Enter to add it to the selection.");
+  });
+});

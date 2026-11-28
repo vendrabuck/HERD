@@ -14,6 +14,7 @@ import {
   type EdgeChange,
   type Node,
   type OnConnect,
+  type XYPosition,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { isAxiosError } from "axios";
@@ -44,6 +45,15 @@ import {
   canvasHasL3Intent,
   persistableCanvasNodes,
 } from "@/lib/canvasNodes";
+import {
+  connectionRefusal,
+  connectSelectedState,
+  multiSelectionKey,
+  nodeAccessibleName,
+  nodeKeyboardHelp,
+} from "@/lib/canvasConnect";
+import { findFreeCanvasPosition } from "@/lib/canvasPlacement";
+import type { CanvasAddRequest } from "@/lib/canvasAdd";
 import {
   isBlockingRouteProblem,
   resolveRouteProblems,
@@ -114,6 +124,7 @@ import type {
 } from "@/types/reservation.types";
 import type {
   CanvasData,
+  CanvasNodeData,
   DeviceNodeData,
   DynamicPlaceholderNodeData,
   EdgeLayerType,
@@ -163,9 +174,22 @@ const nodeTypes = {
 };
 const edgeTypes = { layerEdge: LayerEdge, bundledEdge: BundledEdge };
 
-// Issue #989: the refusal shown when a connection touches a node with no device.
-const DEVICE_LESS_NODE_MESSAGE =
-  "This node has no device: remove it or replace it with a device from the browser";
+// Issue #1323: React Flow's multi-selection key, passed explicitly so the key
+// the node help text names (nodeKeyboardHelp) is the key React Flow listens
+// for. The help replaces React Flow's own node description, which says
+// nothing about selecting a second node. React Flow 13 shows its
+// `keyboardDisabled` string while keyboard support is ON (its two strings are
+// swapped), so both keys carry the same text.
+const MULTI_SELECTION_KEY = multiSelectionKey();
+const NODE_ARIA_LABEL_CONFIG = {
+  "node.a11yDescription.default": nodeKeyboardHelp(MULTI_SELECTION_KEY),
+  "node.a11yDescription.keyboardDisabled": nodeKeyboardHelp(MULTI_SELECTION_KEY),
+};
+
+// Issue #1323: an "Add to canvas" request for a dynamic template that already
+// has a placeholder. A drop of one stays silent, as it always was.
+const DUPLICATE_PLACEHOLDER_MESSAGE =
+  "This template already has a placeholder: change its instance count instead";
 
 // React Flow annotates edges it manages as a controlled component with its
 // own transient fields (selected, animated, style, zIndex); none of these
@@ -599,14 +623,29 @@ function TopologyEditorInner() {
     () => new Set(routeProblems.filter(isBlockingRouteProblem).map((p) => p.node_id)),
     [routeProblems],
   );
-  const renderNodes = useMemo(() => {
-    if (blockingRouteProblemNodeIds.size === 0) return nodes;
-    return nodes.map((n) =>
-      isDeviceNode(n) && blockingRouteProblemNodeIds.has(n.id)
-        ? { ...n, data: { ...n.data, l3ValidationInvalid: true } }
-        : n,
-    );
-  }, [nodes, blockingRouteProblemNodeIds]);
+  // Issue #1323: every rendered node also carries an `ariaLabel`, the
+  // accessible name of React Flow's focusable node wrapper (nodeAccessibleName),
+  // so a keyboard user hears which node has focus. Render-only like the badge
+  // overlay. Each unchanged store node keeps one cached copy (a WeakMap keyed
+  // on the store's object, which the store replaces whenever that node
+  // changes), so a drag that moves one node does not hand React Flow a new
+  // object for every other node on every frame.
+  const [labelledNodeCache] = useState(() => new WeakMap<Node<CanvasNodeData>, Node<CanvasNodeData>>());
+  const renderNodes = useMemo(
+    () =>
+      nodes.map((n) => {
+        if (isDeviceNode(n) && blockingRouteProblemNodeIds.has(n.id)) {
+          return { ...n, ariaLabel: nodeAccessibleName(n), data: { ...n.data, l3ValidationInvalid: true } };
+        }
+        let labelled = labelledNodeCache.get(n);
+        if (!labelled) {
+          labelled = { ...n, ariaLabel: nodeAccessibleName(n) };
+          labelledNodeCache.set(n, labelled);
+        }
+        return labelled;
+      }),
+    [nodes, blockingRouteProblemNodeIds, labelledNodeCache],
+  );
 
   // ADR 0014 phase 2 (issue #34) review fix F5: the reservations gate
   // validates the PERSISTED topology at create time, so a routing edit made
@@ -858,46 +897,14 @@ function TopologyEditorInner() {
 
       if (!sourceNode || !targetNode) return false;
 
-      if (isDynamicPlaceholder(sourceNode) || isDynamicPlaceholder(targetNode)) {
-        toast.error("Dynamic placeholders have no ports until the reservation activates", {
-          id: "dynamic-placeholder",
-        });
-        return false;
-      }
-
-      // ADR 0012 "Attachments": element-to-element is refused, since neither
-      // side has a device or a port. Device-to-element is the whole feature,
-      // so it is valid here (and skips the topology-type check below, which
-      // only makes sense between two devices) and branches in handleConnect
-      // to open ElementAttachDialog instead of the wiring dialogs.
-      if (isNetworkElement(sourceNode) && isNetworkElement(targetNode)) {
-        toast.error("Network elements cannot be linked to each other", {
-          id: "element-to-element",
-        });
-        return false;
-      }
-      // Issue #989: a stored node can carry no device (data without `device`).
-      // It has no ports, so nothing may be wired to it; refuse here rather than
-      // read `.device` below.
-      const deviceLess = [sourceNode, targetNode].some(
-        (n) => !isNetworkElement(n) && !isDeviceNode(n),
-      );
-      if (deviceLess) {
-        toast.error(DEVICE_LESS_NODE_MESSAGE, { id: "device-less-node" });
-        return false;
-      }
-      if (isNetworkElement(sourceNode) || isNetworkElement(targetNode)) {
-        return true;
-      }
-
-      const sourceType = (sourceNode.data as DeviceNodeData).device.topology_type;
-      const targetType = (targetNode.data as DeviceNodeData).device.topology_type;
-
-      if (sourceType !== targetType) {
-        toast.error(
-          `Cannot connect ${sourceType} and ${targetType} devices: topology types must match`,
-          { id: "topology-mismatch" }
-        );
+      // The refusal rules (a placeholder on either end; element-to-element,
+      // ADR 0012 "Attachments"; a node with no device, issue #989; a topology
+      // type mismatch) live in connectionRefusal, shared with the toolbar's
+      // "Connect selected" (issue #1323). Device-to-element is allowed and
+      // branches in handleConnect to ElementAttachDialog.
+      const refusal = connectionRefusal(sourceNode, targetNode);
+      if (refusal) {
+        toast.error(refusal.message, { id: refusal.toastId });
         return false;
       }
       return true;
@@ -905,28 +912,32 @@ function TopologyEditorInner() {
     [nodes]
   );
 
-  const onDrop = useCallback(
-    (event: React.DragEvent) => {
-      event.preventDefault();
-      if (isReadOnly || !canvasReady) return;
+  // Issue #1323: ONE placement path for a palette item, whether it arrived by
+  // a drop (at the pointer) or by a row's "Add to canvas" button (at the
+  // viewport centre). Returns whether a node was added. `notifyDuplicate`
+  // toasts when a dynamic template already has its placeholder; the button
+  // passes it so a keyboard press never fails silently, the drop does not.
+  const placeCanvasItem = useCallback(
+    (request: CanvasAddRequest, position: XYPosition, notifyDuplicate: boolean): boolean => {
+      if (isReadOnly || !canvasReady) return false;
 
-      const dynamicJson = event.dataTransfer.getData("application/herd-dynamic-template");
-      if (dynamicJson) {
+      if (request.kind === "dynamicTemplate") {
         // Dynamic requests are fixed at reservation create time; a live
         // reservation's fork cannot grow new instances.
         if (isLiveEdit) {
           toast.error("Dynamic instances are set when the reservation is created", {
             id: "dynamic-live-edit",
           });
-          return;
+          return false;
         }
-        const template: { id: string; name: string; icon?: string | null } =
-          JSON.parse(dynamicJson);
+        const template = request.template;
 
         // One placeholder per template; edit its count instead of stacking copies.
-        if (dynamicPrefill.some((entry) => entry.templateId === template.id)) return;
+        if (dynamicPrefill.some((entry) => entry.templateId === template.id)) {
+          if (notifyDuplicate) toast.error(DUPLICATE_PLACEHOLDER_MESSAGE, { id: "dynamic-duplicate" });
+          return false;
+        }
 
-        const position = screenToFlowPosition({ x: event.clientX, y: event.clientY });
         const placeholder: Node<DynamicPlaceholderNodeData> = {
           id: genId(),
           type: "dynamicPlaceholderNode",
@@ -939,17 +950,14 @@ function TopologyEditorInner() {
           },
         };
         addDeviceNode(placeholder);
-        return;
+        return true;
       }
 
-      const elementJson = event.dataTransfer.getData("application/herd-network-element");
-      if (elementJson) {
+      if (request.kind === "networkElement") {
         // Unlike the placeholder branch, multiple elements of the same type
         // are allowed (ADR 0012 "Editing surface"): a topology can carry two
         // distinct VLAN segments, so there is no "already on canvas" guard
         // here.
-        const dragged: { element_type: NetworkElementType; label: string } = JSON.parse(elementJson);
-        const position = screenToFlowPosition({ x: event.clientX, y: event.clientY });
         const node: Node<NetworkElementNodeData> = {
           id: genId(),
           type: "networkElementNode",
@@ -957,28 +965,20 @@ function TopologyEditorInner() {
           data: {
             element: {
               id: genId(),
-              element_type: dragged.element_type,
-              label: dragged.label,
+              element_type: request.element_type,
+              label: request.label,
               attrs: {},
             },
           },
         };
         addDeviceNode(node);
-        return;
+        return true;
       }
 
-      const deviceJson = event.dataTransfer.getData("application/herd-device");
-      if (!deviceJson) return;
-
-      const device: Device = JSON.parse(deviceJson);
+      const device = request.device;
 
       // Prevent adding the same device twice
-      if (allDeviceIds.includes(device.id)) return;
-
-      const position = screenToFlowPosition({
-        x: event.clientX,
-        y: event.clientY,
-      });
+      if (allDeviceIds.includes(device.id)) return false;
 
       const newNode: Node<DeviceNodeData> = {
         id: genId(),
@@ -992,8 +992,55 @@ function TopologyEditorInner() {
       };
 
       addDeviceNode(newNode);
+      return true;
     },
-    [isReadOnly, canvasReady, isLiveEdit, addDeviceNode, screenToFlowPosition, allDeviceIds, dynamicPrefill]
+    [isReadOnly, canvasReady, isLiveEdit, addDeviceNode, allDeviceIds, dynamicPrefill]
+  );
+
+  const onDrop = useCallback(
+    (event: React.DragEvent) => {
+      event.preventDefault();
+      if (isReadOnly || !canvasReady) return;
+
+      // The MIME types are checked in this order, as they always were.
+      const dynamicJson = event.dataTransfer.getData("application/herd-dynamic-template");
+      const elementJson = event.dataTransfer.getData("application/herd-network-element");
+      const deviceJson = event.dataTransfer.getData("application/herd-device");
+      let request: CanvasAddRequest;
+      if (dynamicJson) {
+        request = { kind: "dynamicTemplate", template: JSON.parse(dynamicJson) };
+      } else if (elementJson) {
+        const dragged: { element_type: NetworkElementType; label: string } = JSON.parse(elementJson);
+        request = { kind: "networkElement", element_type: dragged.element_type, label: dragged.label };
+      } else if (deviceJson) {
+        const device: Device = JSON.parse(deviceJson);
+        request = { kind: "device", device };
+      } else {
+        return;
+      }
+
+      const position = screenToFlowPosition({ x: event.clientX, y: event.clientY });
+      placeCanvasItem(request, position, false);
+    },
+    [isReadOnly, canvasReady, placeCanvasItem, screenToFlowPosition]
+  );
+
+  // Issue #1323: the equipment browser's "Add to canvas" button. With no
+  // pointer to drop at, the node is centred on the middle of the visible
+  // canvas, or on the nearest free grid slot around it when that spot is
+  // taken (findFreeCanvasPosition), so repeated adds never stack on one spot.
+  const canvasAreaRef = useRef<HTMLDivElement>(null);
+  const handleAddToCanvas = useCallback(
+    (request: CanvasAddRequest): boolean => {
+      const rect = canvasAreaRef.current?.getBoundingClientRect();
+      if (!rect) return false;
+      const centre = screenToFlowPosition({
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+      });
+      return placeCanvasItem(request, findFreeCanvasPosition(centre, nodes), true);
+    },
+    [nodes, placeCanvasItem, screenToFlowPosition]
   );
 
   const onDragOver = useCallback((event: React.DragEvent) => {
@@ -1052,6 +1099,21 @@ function TopologyEditorInner() {
     },
     [isReadOnly, canvasReady, nodes, quickConnectMode]
   );
+
+  // Issue #1323: the keyboard way to start a line. With exactly two nodes
+  // selected (Enter on one, the multi-selection key plus Enter on the other),
+  // the toolbar's "Connect selected" opens the same surface a handle drag
+  // between them would (the wiring dialog, the quick-connect popover, or the
+  // attach dialog), through handleConnect itself. The first selected node in
+  // canvas order is the source. Handles are null, as for an AI proposal's
+  // lines: React Flow draws such an edge from the node's first handle.
+  const connectSelected = useMemo(() => connectSelectedState(nodes), [nodes]);
+  const canConnectSelected = canvasReady && !isReadOnly && connectSelected.pair !== null;
+  const handleConnectSelected = useCallback(() => {
+    if (!canConnectSelected || !connectSelected.pair) return;
+    const [source, target] = connectSelected.pair;
+    handleConnect({ source: source.id, target: target.id, sourceHandle: null, targetHandle: null });
+  }, [canConnectSelected, connectSelected, handleConnect]);
 
   // Quick-connect popover confirm: one line, same shape as the AI proposal
   // path and the wiring dialog's per-line data. Routed through
@@ -1724,6 +1786,32 @@ function TopologyEditorInner() {
           >
             Quick connect
           </button>
+          {/* Issue #1323: hidden on a read-only canvas (nothing there can be
+              selected or wired). aria-disabled rather than disabled keeps it
+              in the tab order, so the note it is described by stays
+              reachable; the note is a polite live region (no status role,
+              which the canvas loading cover already holds), so selecting
+              nodes on the canvas announces the new state. */}
+          {!isReadOnly && (
+            <>
+              <button
+                type="button"
+                onClick={handleConnectSelected}
+                aria-disabled={!canConnectSelected || undefined}
+                aria-describedby="connect-selected-note"
+                className="text-sm px-3 py-1 rounded font-medium bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors aria-disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:hover:bg-gray-100"
+              >
+                Connect selected
+              </button>
+              <span
+                id="connect-selected-note"
+                aria-live="polite"
+                className="text-xs text-gray-500 max-w-[16rem] leading-tight"
+              >
+                {connectSelected.note}
+              </span>
+            </>
+          )}
           <div className="ml-auto flex items-center gap-2">
             {aiStatus?.enabled && (
               <button
@@ -1815,7 +1903,7 @@ function TopologyEditorInner() {
         </div>
 
         {/* React Flow canvas */}
-        <div className="flex-1 relative">
+        <div ref={canvasAreaRef} className="flex-1 relative">
           {/* Issue #1315: covers the canvas until this editor's load lands. */}
           {!canvasReady && (
             <div
@@ -1827,7 +1915,13 @@ function TopologyEditorInner() {
           )}
           {/* Floating Equipment Browser */}
           <FloatingPanel title="Equipment" defaultPosition={{ x: 16, y: 16 }}>
-            <EquipmentBrowser canvasDeviceIds={allDeviceIds} />
+            {/* Issue #1323: a read-only canvas (an archived fork, a fork
+                history view) offers no add buttons, as it takes no drop. */}
+            <EquipmentBrowser
+              canvasDeviceIds={allDeviceIds}
+              onAddToCanvas={isReadOnly ? undefined : handleAddToCanvas}
+              addDisabled={!canvasReady}
+            />
           </FloatingPanel>
 
           {selectedL3Node && (
@@ -1901,6 +1995,8 @@ function TopologyEditorInner() {
             fitView
             fitViewOptions={V12_FIT_VIEW_OPTIONS}
             deleteKeyCode={isReadOnly || !canvasReady ? null : "Delete"}
+            multiSelectionKeyCode={MULTI_SELECTION_KEY}
+            ariaLabelConfig={NODE_ARIA_LABEL_CONFIG}
           >
             <Background gap={16} size={1} color="#e5e7eb" />
             <Controls fitViewOptions={V12_FIT_VIEW_OPTIONS} />

@@ -1,0 +1,144 @@
+import type { Node } from "@xyflow/react";
+import type {
+  CanvasNodeData,
+  DeviceNodeData,
+  DynamicPlaceholderNodeData,
+  NetworkElementNodeData,
+} from "@/types/topology.types";
+import { isDeviceNode, isDynamicPlaceholder, isNetworkElement } from "@/lib/canvasNodes";
+
+// Issue #989: the refusal shown when a connection touches a node with no device.
+export const DEVICE_LESS_NODE_MESSAGE =
+  "This node has no device: remove it or replace it with a device from the browser";
+
+export interface ConnectionRefusal {
+  message: string;
+  // The react-hot-toast id the refusal is shown under, so a repeated attempt
+  // replaces the toast instead of stacking another.
+  toastId: string;
+}
+
+/**
+ * Why a line between these two canvas nodes is refused, or null when it is
+ * allowed. The ONE rule for both ways of starting a line (issue #1323): a
+ * handle drag (the page's isValidConnection, which toasts the refusal) and the
+ * toolbar's "Connect selected" (which shows it as the button's disabled
+ * reason), so the keyboard path can never allow a pair the pointer path
+ * refuses, or the reverse. Checked in this order: a dynamic placeholder on
+ * either end, two network elements, a node with no device, and two devices of
+ * different topology types. A device and a network element are allowed (the
+ * attach dialog, ADR 0012), as are two devices of one topology type (the
+ * wiring dialog).
+ */
+export function connectionRefusal(
+  source: Node<CanvasNodeData>,
+  target: Node<CanvasNodeData>,
+): ConnectionRefusal | null {
+  if (isDynamicPlaceholder(source) || isDynamicPlaceholder(target)) {
+    return {
+      message: "Dynamic placeholders have no ports until the reservation activates",
+      toastId: "dynamic-placeholder",
+    };
+  }
+  if (isNetworkElement(source) && isNetworkElement(target)) {
+    return { message: "Network elements cannot be linked to each other", toastId: "element-to-element" };
+  }
+  if ([source, target].some((n) => !isNetworkElement(n) && !isDeviceNode(n))) {
+    return { message: DEVICE_LESS_NODE_MESSAGE, toastId: "device-less-node" };
+  }
+  if (isNetworkElement(source) || isNetworkElement(target)) return null;
+  const sourceType = (source.data as DeviceNodeData).device.topology_type;
+  const targetType = (target.data as DeviceNodeData).device.topology_type;
+  if (sourceType !== targetType) {
+    return {
+      message: `Cannot connect ${sourceType} and ${targetType} devices: topology types must match`,
+      toastId: "topology-mismatch",
+    };
+  }
+  return null;
+}
+
+export interface ConnectSelectedState {
+  // The two selected nodes, in canvas order (the first becomes the line's
+  // source), when they can be connected; null otherwise.
+  pair: [Node<CanvasNodeData>, Node<CanvasNodeData>] | null;
+  // The line shown next to the button: why the action is unavailable, or,
+  // when pair is set, which two nodes it will connect.
+  note: string;
+}
+
+export const CONNECT_SELECTED_NONE = "Select two devices to connect them";
+export const CONNECT_SELECTED_ONE = "Select one more device to connect";
+export function connectSelectedTooMany(count: number): string {
+  return `${count} selected: select only two to connect`;
+}
+export function connectSelectedReady(source: string, target: string): string {
+  return `Connects ${source} to ${target}`;
+}
+
+/**
+ * Issue #1323: whether the toolbar's "Connect selected" can open a wiring
+ * surface for the current node selection, and if not, why. Exactly two
+ * selected nodes are needed, and the pair must pass connectionRefusal (two
+ * devices of one topology type, or a device and a network element).
+ */
+export function connectSelectedState(nodes: Node<CanvasNodeData>[]): ConnectSelectedState {
+  const selected = nodes.filter((n) => n.selected);
+  if (selected.length === 0) return { pair: null, note: CONNECT_SELECTED_NONE };
+  if (selected.length === 1) return { pair: null, note: CONNECT_SELECTED_ONE };
+  if (selected.length > 2) return { pair: null, note: connectSelectedTooMany(selected.length) };
+  const [source, target] = selected;
+  const refusal = connectionRefusal(source, target);
+  if (refusal) return { pair: null, note: refusal.message };
+  return {
+    pair: [source, target],
+    note: connectSelectedReady(nodeDisplayName(source), nodeDisplayName(target)),
+  };
+}
+
+// The name a node shows on the canvas: its device's name, its element's
+// label, or its placeholder's template name.
+export function nodeDisplayName(node: Node<CanvasNodeData>): string {
+  if (isDeviceNode(node)) return (node.data as DeviceNodeData).device.name;
+  if (isDynamicPlaceholder(node)) return (node.data as DynamicPlaceholderNodeData).templateName;
+  if (isNetworkElement(node)) return (node.data as NetworkElementNodeData).element.label;
+  return "Unknown device";
+}
+
+/**
+ * Issue #1323: the accessible name React Flow puts on a node's focusable
+ * wrapper (`ariaLabel`), so a keyboard or screen reader user knows which node
+ * has focus. React Flow gives the wrapper role "group", whose name never comes
+ * from its content.
+ */
+export function nodeAccessibleName(node: Node<CanvasNodeData>): string {
+  const name = nodeDisplayName(node);
+  if (isDeviceNode(node)) return `Device ${name}`;
+  if (isDynamicPlaceholder(node)) return `Dynamic placeholder ${name}`;
+  if (isNetworkElement(node)) return `Network element ${name}`;
+  return name;
+}
+
+// React Flow's own multi-selection key: Meta on macOS, Control elsewhere
+// (`multiSelectionKeyCode`'s default, chosen by the same user agent test). The
+// editor passes this value explicitly so the key it describes to the user and
+// the key React Flow listens for cannot drift apart.
+export function multiSelectionKey(
+  userAgent: string = typeof navigator === "undefined" ? "" : navigator.userAgent,
+): "Meta" | "Control" {
+  return userAgent.includes("Mac") ? "Meta" : "Control";
+}
+
+/**
+ * The keyboard help React Flow attaches to every focusable node through
+ * aria-describedby (its `ariaLabelConfig`), extended with how to select a
+ * second node, which "Connect selected" needs.
+ */
+export function nodeKeyboardHelp(key: "Meta" | "Control"): string {
+  const keyName = key === "Meta" ? "Command" : "Control";
+  return (
+    "Press Enter or Space to select this node. " +
+    `Hold ${keyName} and press Enter to add it to the selection. ` +
+    "Arrow keys move a selected node. Press Delete to remove it and Escape to cancel."
+  );
+}
