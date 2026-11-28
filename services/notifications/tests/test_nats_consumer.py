@@ -1,12 +1,16 @@
 import asyncio
+import functools
 import json
 import logging
 import sys
 import types
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import herd_common.consumer_schema_gate as gate_module
 import pytest
+from app import main as main_module
 from app.database import Base
 from app.models.notification import Notification
 from app.schemas.preferences import NotificationPreferences
@@ -14,6 +18,7 @@ from app.services import nats_consumer
 from app.services.dispatchers.base import DispatchMessage
 from app.services.preferences_client import PreferencesClient, set_preferences_client
 from herd_common.outbox import event_dedupe_key
+from herd_common.schema_init import SchemaInitOutcome, SchemaInitResult
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -1158,3 +1163,69 @@ async def test_process_message_non_object_json_goes_to_dlq(body):
     js.publish.assert_awaited_once_with(nats_consumer.NATS_DLQ_SUBJECT, body)
     msg.ack.assert_awaited_once()
     msg.nak.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["none", "connect", "reservations-setup", "health-setup"])
+async def test_start_nats_consumer_reports_whether_both_consumers_run(monkeypatch, failure):
+    """Issue #1592: the start answers True only when both consumers run, and False
+    after any failure it logged, a health setup failure that leaves the reservations
+    consumer running included; the schema gate words its line from this answer."""
+    js = {
+        "none": _FakeJetStream(),
+        "connect": _FakeJetStream(),
+        "reservations-setup": _FailingJetStream(fail_add_consumer_for=nats_consumer.NATS_DURABLE),
+        "health-setup": _FailingJetStream(fail_subscribe_for=nats_consumer.HEALTH_SUBJECT_PATTERN),
+    }[failure]
+    conn = _FakeNatsConn(js)
+
+    async def _connect(url, **kwargs):
+        if failure == "connect":
+            raise RuntimeError(_EXC_TEXT)
+        return conn
+
+    _install_fake_nats(monkeypatch, _connect)
+    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    app = _FakeApp()
+    try:
+        started = await nats_consumer.start_nats_consumer(app)
+    finally:
+        await nats_consumer.stop_nats_consumer(app)
+
+    assert started is (failure == "none")
+
+
+@pytest.mark.asyncio
+async def test_shutdown_after_a_deferred_start_that_raised_still_stops_the_consumer(monkeypatch):
+    """OPS-SCHEMA-8, through the lifespan: the schema gate defers the consumer start,
+    the start raises once the tables exist, and shutdown still runs
+    stop_nats_consumer instead of ending at the gate's stop."""
+    monkeypatch.setattr(
+        main_module,
+        "create_all_and_stamp",
+        AsyncMock(
+            return_value=SchemaInitOutcome(
+                SchemaInitResult.ALREADY_MANAGED, frozenset({"a_new_table"})
+            )
+        ),
+    )
+    # `make migrate` has run by the first poll: the tables exist.
+    monkeypatch.setattr(gate_module, "missing_model_tables", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        main_module,
+        "start_consumer_when_schema_ready",
+        functools.partial(gate_module.start_consumer_when_schema_ready, poll_interval_seconds=0.01),
+    )
+    monkeypatch.setattr(
+        main_module, "start_nats_consumer", AsyncMock(side_effect=RuntimeError("test start"))
+    )
+    stop = AsyncMock()
+    monkeypatch.setattr(main_module, "stop_nats_consumer", stop)
+    app = SimpleNamespace(state=SimpleNamespace())
+
+    async with main_module.lifespan(app):
+        gate_task = app.state.consumer_schema_gate_task
+        await asyncio.wait_for(asyncio.wait([gate_task]), timeout=10)
+        assert isinstance(gate_task.exception(), RuntimeError)
+
+    stop.assert_awaited_once_with(app)
