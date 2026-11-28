@@ -159,6 +159,16 @@ class Reservation(Base):
     pending_fork_prune_device_ids: Mapped[list | None] = mapped_column(
         JSON(none_as_null=True), nullable=True
     )
+    # When the pending-prune reconciler last took this row in a batch (issue #1528,
+    # migration 0020). Stamped with the tick's time on every row the reconciler
+    # selects, before it handles the row, by _stamp_pending_prune_attempt: a narrow
+    # UPDATE of this column alone that leaves updated_at where it is. The reconciler
+    # orders by it, never-stamped rows first, so a row whose prune keeps failing goes
+    # to the back of the queue instead of holding the batch. Never cleared: a stamp
+    # left from an earlier marker only sorts that row earlier among the stamped ones.
+    pending_fork_prune_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # Devices live in the `reservation_devices` join table (single source of truth).
     # selectin eager-loads them with the parent so reading `device_ids` during async

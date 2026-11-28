@@ -51,6 +51,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Outbox event | A lifecycle event written in the same transaction as the state change, published to NATS later | reservations | `outbox` (`OutboxEvent`) |
 | Purpose suggestion | The AI orchestrator's classification of a finished reservation, stored verbatim and reviewed by an admin | reservations (produced by ai-orchestrator) | `reservations.purpose_suggestion` |
 | Pending prune marker | Device ids removed from an ACTIVE reservation whose fork wiring release has not yet converged; SQL NULL when nothing is pending, otherwise a non-empty list (RES-FORK-20) | reservations | `reservations.pending_fork_prune_device_ids` |
+| Pending prune attempt stamp | When the pending-prune reconciler last took the row in a batch, stamped before it handles the row and never cleared; the batch is ordered by it, never-stamped rows first (RES-FORK-17). Null on rows the reconciler has never taken, including every row that predates migration 0020 | reservations | `reservations.pending_fork_prune_attempted_at` |
 | Provision clock | When the row last entered `PENDING_PROVISION`, written in the same statement as each entry (the create path's insert, the sweep's claim) and never cleared; the two provisioning backstops measure their timeout from it. Null on rows that predate migration 0017, which fall back to `updated_at` | reservations | `reservations.provision_started_at` |
 
 ## 4. State model
@@ -1205,11 +1206,37 @@ reconcile on the expiration loop.
   and, when it is true, an integer `version_number` and `released` absent, null, or a
   list of objects); it is logged at WARNING with `action`
   `reservation_fork_prune_answer_unusable` and the fixed `reason` only (issue #1577).
-  The every-tick retry of such a prune has no cap of its own (#1528). \
+  The every-tick retry of such a prune has no cap of its own; RES-FORK-17's rotation
+  bounds how long it can keep other markers waiting (#1528). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_prune_removed_devices_from_fork`, `_prune_removed_devices_from_fork_best_effort`, `_fork_may_still_appear`) \
   Pinned by: `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_prune_answer_it_cannot_use_keeps_the_marker_and_logs_a_fixed_action`); `services/reservations/tests/test_pending_fork_prune.py` (`test_wrapper_no_fork_keeps_marker_while_fork_may_appear`, `test_wrapper_archived_409_clears_marker`, `test_wrapper_failure_keeps_marker`); `services/reservations/tests/test_wiring_changed_staging.py` (`test_patch_remove_calls_prune_devices_and_stages_released_delta`)
-- **RES-FORK-17.** Each tick retries up to 20 reservations with a pending prune marker,
-  oldest `updated_at` first, one attempt each; a marker on a non-ACTIVE reservation is
+- **RES-FORK-17.** Each tick takes up to 20 reservations with a pending prune marker,
+  one attempt each, in a rotation (#1528): ordered by `pending_fork_prune_attempted_at`
+  ascending with NULLS FIRST (a row never taken comes first), then `updated_at`, then
+  `id`, and every row the tick takes is stamped with the tick's time before it is
+  handled, whatever follows (an attempt that fails, raises, or converges; the heal; the
+  terminal clear; the bad-entry clear). The stamp is one UPDATE of that column keyed by
+  id: it never moves `updated_at`, the status, or the marker, so a status
+  compare-and-swap committed meanwhile survives it. The bound, with M marked rows and
+  no new marker arriving: a row at place p in the order is taken no later than tick
+  ceil(p / 20) (on it exactly while no row ahead of it leaves), because each tick's 20
+  rejoin behind every row it did not take; so every marked row is
+  taken at least once in every ceil(M / 20) consecutive ticks, and S rows whose prune
+  keeps failing delay any other marked row by at most ceil(S / 20) ticks (each holds one
+  place per round, never the batch). A row never taken is ahead of every row already
+  taken, so rows that have already failed delay it by zero ticks; in #1528's case, 20
+  failing rows older than a 21st, the 21st is taken on tick 2 at the latest (under the
+  old order, `updated_at` alone, which a failed prune never moves, it was never taken).
+  A marker that arrives meanwhile on a row never taken goes ahead of every stamped row;
+  a marker written again on a row whose earlier marker was taken keeps that row's old
+  stamp and goes ahead only of the rows stamped after it. Either costs each waiting row
+  at most one place, once. The bound assumes the stamps are written (a stamp that fails
+  is logged at ERROR with `action` `reservation_fork_prune_attempt_stamp_failed` and the
+  row is still handled, keeping its place) and that the service's clock does not step
+  back between ticks and, with more than one reservations instance, that their clocks
+  agree; the ticks counted are those of any one instance. An attempt that raises out of the tick ends that tick for the rows
+  after it, which keep their places; it was stamped first, so it cannot end the next one.
+  A marker on a non-ACTIVE reservation is
   cleared without a prune, and one holding nothing actionable is healed (RES-FORK-20).
   On an `ACTIVE` row, marker entries that do not parse as a UUID are cleared in the
   same tick without a prune, and the row's other entries are retried as usual
@@ -1220,8 +1247,8 @@ reconcile on the expiration loop.
   to a pruned id, so the row leaves the batch; an entry that does not parse is cleared
   by its text. The clear rewrites only a non-empty list: any other stored value is left
   exactly as stored, for the heal (RES-FORK-20) (issue #1554). \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_pending_prune_reconcile`, `_pending_prune_stmt`, `_PENDING_PRUNE_BATCH`); `services/reservations/app/services/reservation_service.py` (`_clear_pending_fork_prune`, `_parse_prune_marker_entry`) \
-  Pinned by: `services/reservations/tests/test_pending_fork_prune.py` (`test_sweep_retries_pending_prune_and_clears_on_success`, `test_sweep_terminal_reservation_clears_marker_without_prune`, `test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick`, `test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pruned`, `test_a_spelled_entry_is_pruned_once_then_cleared_and_leaves_the_batch`, `test_the_clear_matches_entries_by_uuid_and_keeps_the_rest`, `test_a_terminal_row_with_spelled_entries_clears_to_sql_null`, `test_the_clear_leaves_a_marker_that_is_not_a_list_for_the_heal`)
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_pending_prune_reconcile`, `_pending_prune_stmt`, `_PENDING_PRUNE_BATCH`); `services/reservations/app/services/reservation_service.py` (`_clear_pending_fork_prune`, `_parse_prune_marker_entry`, `_stamp_pending_prune_attempt`); `services/reservations/app/models/reservation.py` (`Reservation`); `services/reservations/migrations/versions/0020_pending_fork_prune_attempted_at.py` (`upgrade`) \
+  Pinned by: `services/reservations/tests/test_pending_fork_prune.py` (`test_sweep_retries_pending_prune_and_clears_on_success`, `test_sweep_terminal_reservation_clears_marker_without_prune`, `test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick`, `test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pruned`, `test_a_spelled_entry_is_pruned_once_then_cleared_and_leaves_the_batch`, `test_the_clear_matches_entries_by_uuid_and_keeps_the_rest`, `test_a_terminal_row_with_spelled_entries_clears_to_sql_null`, `test_the_clear_leaves_a_marker_that_is_not_a_list_for_the_heal`); `services/reservations/tests/test_pending_prune_rotation.py` (`test_twenty_rows_that_keep_failing_cannot_hold_the_batch_from_a_newer_marker`, `test_rows_that_keep_failing_delay_another_marker_by_at_most_ceil_s_over_20_ticks`, `test_every_marked_row_is_taken_at_least_once_in_every_ceil_m_over_20_ticks`, `test_every_row_the_tick_takes_is_stamped_whatever_branch_follows`, `test_only_the_rows_the_tick_takes_are_stamped`, `test_the_stamp_writes_its_column_alone_and_leaves_updated_at`, `test_the_stamp_is_one_update_of_its_column_keyed_by_id`, `test_a_status_cas_committed_between_the_select_and_the_stamp_survives_it`, `test_a_failed_stamp_is_logged_and_the_row_is_still_attempted`, `test_the_order_is_attempt_time_nulls_first_then_updated_at_then_id`, `test_the_statement_spells_nulls_first_for_postgres`); `services/reservations/tests/test_pending_prune_attempt_time_migration.py` (`test_upgrade_adds_a_nullable_column_every_existing_row_reads_as_null`, `test_downgrade_drops_the_column_and_keeps_the_rows`, `test_offline_sql_on_postgres_is_one_add_and_one_drop_of_a_timestamptz`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0020_is_the_head_revising_0019`); `services/reservations/tests/test_pending_fork_prune_live_pg.py` (`test_the_rotation_order_and_the_starvation_case_on_postgres`, `test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`)
 - **RES-FORK-20.** The pending prune marker is SQL NULL exactly when nothing is pending,
   held by three parts. Every writer stores SQL NULL or a non-empty list, whichever path
   empties the marker (a full clear, a partial clear followed by a full one, a terminal or
