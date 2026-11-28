@@ -6,6 +6,7 @@ import type {
   NetworkElementNodeData,
 } from "@/types/topology.types";
 import { isDeviceNode, isDynamicPlaceholder, isNetworkElement } from "@/lib/canvasNodes";
+import { nodeFootprint } from "@/lib/canvasPlacement";
 
 // Issue #989: the refusal shown when a connection touches a node with no device.
 export const DEVICE_LESS_NODE_MESSAGE =
@@ -93,6 +94,59 @@ export function connectSelectedState(nodes: Node<CanvasNodeData>[]): ConnectSele
   return {
     pair: [source, target],
     note: connectSelectedReady(nodeDisplayName(source), nodeDisplayName(target)),
+  };
+}
+
+// The handle ids the node components declare. DeviceNode (with or without a
+// device) and DynamicPlaceholderNode have one handle on each side, all of
+// type "source" (a line between two of them resolves either end among them
+// under ConnectionMode.Loose); NetworkElementNode has one handle, of type
+// "target", on its top edge.
+export const SIDE_HANDLE_IDS = ["top", "right", "bottom", "left"] as const;
+export type SideHandleId = (typeof SIDE_HANDLE_IDS)[number];
+export const NETWORK_ELEMENT_HANDLE_ID = "element";
+
+export interface FacingHandles {
+  sourceHandle: string;
+  targetHandle: string;
+}
+
+function nodeCentre(node: Node<CanvasNodeData>): { x: number; y: number } {
+  const { width, height } = nodeFootprint(node);
+  return { x: node.position.x + width / 2, y: node.position.y + height / 2 };
+}
+
+/**
+ * Issue #1323: the handles a "Connect selected" line uses, so it runs between
+ * the two nodes' facing sides instead of from each node's first handle (with
+ * null handles React Flow resolves both ends to `top`, so a line between two
+ * stacked nodes loops round the upper one). The centres are compared and the
+ * axis with the larger distance wins: horizontally the source uses `right`
+ * and the target `left` when the target lies to the right, the reverse when
+ * it lies to the left; vertically `bottom` and `top` when the target lies
+ * below, the reverse when above. A tie, including two equal centres, takes
+ * the vertical axis, and a target at the same height counts as below. A
+ * network element has one handle, so its end always takes it, whichever role
+ * it plays in the connection (the store later turns a device-to-element line
+ * round so the device is the source).
+ */
+export function facingHandles(source: Node<CanvasNodeData>, target: Node<CanvasNodeData>): FacingHandles {
+  const from = nodeCentre(source);
+  const to = nodeCentre(target);
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  let towardsTarget: SideHandleId;
+  let towardsSource: SideHandleId;
+  if (Math.abs(dx) > Math.abs(dy)) {
+    towardsTarget = dx > 0 ? "right" : "left";
+    towardsSource = dx > 0 ? "left" : "right";
+  } else {
+    towardsTarget = dy >= 0 ? "bottom" : "top";
+    towardsSource = dy >= 0 ? "top" : "bottom";
+  }
+  return {
+    sourceHandle: isNetworkElement(source) ? NETWORK_ELEMENT_HANDLE_ID : towardsTarget,
+    targetHandle: isNetworkElement(target) ? NETWORK_ELEMENT_HANDLE_ID : towardsSource,
   };
 }
 

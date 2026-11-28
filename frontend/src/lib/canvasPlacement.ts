@@ -24,7 +24,9 @@ export const PLACEMENT_GAP = 24;
 // one viewport.
 export const PLACEMENT_MAX_RINGS = 8;
 
-function footprint(node: Node): CanvasSize {
+// A node's box size: measured by React Flow, else set on the node, else the
+// nominal size. Shared with canvasConnect's facingHandles.
+export function nodeFootprint(node: Node): CanvasSize {
   return {
     width: node.measured?.width ?? node.width ?? NOMINAL_NODE_SIZE.width,
     height: node.measured?.height ?? node.height ?? NOMINAL_NODE_SIZE.height,
@@ -75,7 +77,7 @@ export function findFreeCanvasPosition(
   const origin = { x: centre.x - size.width / 2, y: centre.y - size.height / 2 };
   const stepX = size.width + PLACEMENT_GAP;
   const stepY = size.height + PLACEMENT_GAP;
-  const boxes = nodes.map((n) => ({ at: n.position, size: footprint(n) }));
+  const boxes = nodes.map((n) => ({ at: n.position, size: nodeFootprint(n) }));
   for (let r = 0; r <= PLACEMENT_MAX_RINGS; r++) {
     for (const [i, j] of ringCells(r)) {
       const at = { x: origin.x + i * stepX, y: origin.y + j * stepY };

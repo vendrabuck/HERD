@@ -291,7 +291,9 @@ describe("TopologyEditorPage Connect selected (issue #1323)", () => {
   });
 
   it("with two devices selected, Enter on the button opens the wiring dialog for that pair", async () => {
-    await renderReady([deviceNode("a", "PHYSICAL", true), deviceNode("b", "PHYSICAL", true)]);
+    // b sits where a second add at the same centre lands: directly above a.
+    const b = { ...deviceNode("b", "PHYSICAL", true), position: { x: 0, y: -134 } };
+    await renderReady([deviceNode("a", "PHYSICAL", true), b]);
     const button = connectButton();
     expect(button).not.toHaveAttribute("aria-disabled");
     expect(button).toHaveAccessibleDescription("Connects dev-a to dev-b");
@@ -320,7 +322,8 @@ describe("TopologyEditorPage Connect selected (issue #1323)", () => {
       ]);
     });
     const [edge] = useTopologyStore.getState().edges;
-    expect(edge).toMatchObject({ source: "a", target: "b", sourceHandle: null, targetHandle: null });
+    // The line joins the facing sides: a's top to b's bottom.
+    expect(edge).toMatchObject({ source: "a", target: "b", sourceHandle: "top", targetHandle: "bottom" });
     expect(edge.data).toMatchObject({ source_port_name: "eth1", target_port_name: "eth2", layer: "L2" });
   });
 
@@ -338,6 +341,14 @@ describe("TopologyEditorPage Connect selected (issue #1323)", () => {
     fireEvent.click(connectButton());
     expect(await screen.findByTestId("element-attach-dialog")).toBeInTheDocument();
     expect(attachProps.current).toMatchObject({ deviceId: "d-a", elementLabel: "VLAN A" });
+
+    // The element (at x 300) lies right of the device: the device's right
+    // handle to the element's one handle.
+    act(() => {
+      (attachProps.current!.onConfirm as (s: unknown[]) => void)([{ portId: "p1", portName: "eth1" }]);
+    });
+    const [edge] = useTopologyStore.getState().edges;
+    expect(edge).toMatchObject({ source: "a", target: "v", sourceHandle: "right", targetHandle: "element" });
   });
 
   it("two selected devices the drag would refuse keep it disabled with the drag's reason, and opening nothing", async () => {

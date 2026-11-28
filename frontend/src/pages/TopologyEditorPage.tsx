@@ -48,6 +48,7 @@ import {
 import {
   connectionRefusal,
   connectSelectedState,
+  facingHandles,
   multiSelectionKey,
   nodeAccessibleName,
   nodeKeyboardHelp,
@@ -1112,8 +1113,8 @@ function TopologyEditorInner() {
   // the toolbar's "Connect selected" opens the same surface a handle drag
   // between them would (the wiring dialog, the quick-connect popover, or the
   // attach dialog), through handleConnect itself. The first selected node in
-  // canvas order is the source. Handles are null, as for an AI proposal's
-  // lines: React Flow draws such an edge from the node's first handle.
+  // canvas order is the source. The line uses the two nodes' facing handles
+  // (facingHandles), as a drag between facing sides would.
   const connectSelected = useMemo(() => connectSelectedState(nodes), [nodes]);
   const canConnectSelected = canvasReady && !isReadOnly && connectSelected.pair !== null;
   // The wiring dialog, the quick-connect popover, and the attach dialog are
@@ -1129,7 +1130,7 @@ function TopologyEditorInner() {
     if (!canConnectSelected || !connectSelected.pair) return;
     const [source, target] = connectSelected.pair;
     returnFocusToConnectRef.current = true;
-    handleConnect({ source: source.id, target: target.id, sourceHandle: null, targetHandle: null });
+    handleConnect({ source: source.id, target: target.id, ...facingHandles(source, target) });
   }, [canConnectSelected, connectSelected, handleConnect]);
   useEffect(() => {
     if (pendingConnection || pendingElementAttach || !returnFocusToConnectRef.current) return;

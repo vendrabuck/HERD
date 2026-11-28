@@ -6,6 +6,7 @@ import {
   DEVICE_LESS_NODE_MESSAGE,
   connectSelectedState,
   connectionRefusal,
+  facingHandles,
   multiSelectionKey,
   nodeAccessibleName,
   nodeKeyboardHelp,
@@ -176,5 +177,82 @@ describe("node keyboard naming and help (issue #1323)", () => {
     for (const promise of ["Enter", "Space", "Arrow", "Delete", "Escape", "Control", "Command"]) {
       expect(NODE_KEYBOARD_HELP_READ_ONLY).not.toContain(promise);
     }
+  });
+});
+
+describe("facingHandles (issue #1323: a Connect selected line joins facing sides)", () => {
+  // Unmeasured nodes count at the nominal 160 by 110, so the centre of a node
+  // at (x, y) is (x + 80, y + 55); placing both at the same size makes the
+  // centre difference equal the position difference.
+  function at(node: Node<CanvasNodeData>, x: number, y: number): Node<CanvasNodeData> {
+    return { ...node, position: { x, y } };
+  }
+
+  it("target to the right: source right, target left", () => {
+    expect(facingHandles(at(device("a"), 0, 0), at(device("b"), 300, 40))).toEqual({
+      sourceHandle: "right",
+      targetHandle: "left",
+    });
+  });
+
+  it("target to the left: source left, target right", () => {
+    expect(facingHandles(at(device("a"), 0, 0), at(device("b"), -300, -40))).toEqual({
+      sourceHandle: "left",
+      targetHandle: "right",
+    });
+  });
+
+  it("target below: source bottom, target top", () => {
+    expect(facingHandles(at(device("a"), 0, 0), at(device("b"), 40, 300))).toEqual({
+      sourceHandle: "bottom",
+      targetHandle: "top",
+    });
+  });
+
+  it("target above, as for the second of two adds at one centre: source top, target bottom", () => {
+    expect(facingHandles(at(device("a"), 0, 0), at(device("b"), 0, -134))).toEqual({
+      sourceHandle: "top",
+      targetHandle: "bottom",
+    });
+  });
+
+  it("an equal distance on both axes takes the vertical axis", () => {
+    expect(facingHandles(at(device("a"), 0, 0), at(device("b"), 200, 200))).toEqual({
+      sourceHandle: "bottom",
+      targetHandle: "top",
+    });
+    expect(facingHandles(at(device("a"), 0, 0), at(device("b"), -200, -200))).toEqual({
+      sourceHandle: "top",
+      targetHandle: "bottom",
+    });
+  });
+
+  it("two equal centres take the vertical axis with the target counted below", () => {
+    expect(facingHandles(at(device("a"), 50, 50), at(device("b"), 50, 50))).toEqual({
+      sourceHandle: "bottom",
+      targetHandle: "top",
+    });
+  });
+
+  it("compares centres, so a measured size moves the result", () => {
+    // Positions alone put b 100 to the right and 90 below a (horizontal), but
+    // a is measured 400 wide, so its centre lies right of b's: b is left and
+    // below, by 20 and 90 (vertical wins).
+    const wide = { ...at(device("a"), 0, 0), measured: { width: 400, height: 110 } };
+    expect(facingHandles(wide, at(device("b"), 100, 90))).toEqual({
+      sourceHandle: "bottom",
+      targetHandle: "top",
+    });
+  });
+
+  it("a network element end always takes its one handle, as source or target", () => {
+    expect(facingHandles(at(device("a"), 0, 0), at(element("v"), 300, 0))).toEqual({
+      sourceHandle: "right",
+      targetHandle: "element",
+    });
+    expect(facingHandles(at(element("v"), 300, 0), at(device("a"), 0, 0))).toEqual({
+      sourceHandle: "element",
+      targetHandle: "right",
+    });
   });
 });
