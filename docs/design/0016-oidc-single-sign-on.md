@@ -695,6 +695,26 @@ in-repo HTTP client timeouts of 5 to 15 s (for example
   the logged error code (`other` when it cannot be read; the status alone refuses).
   Real providers answer well inside these bounds; a provider that does not is
   misbehaving.
+- Trust boundary of the provider's URLs (issue #1398): the configured issuer is inside
+  the trust boundary, and so is every URL its discovery document names. Auth fetches
+  discovery from `OIDC_ISSUER` (the operator's setting), then fetches `jwks_uri` and
+  posts the code to `token_endpoint` wherever the document points, and sends the
+  browser to its `authorization_endpoint`. `_endpoint_ok` checks only the form of each
+  URL: printable ASCII, an absolute `https` URL (or `http` when
+  `OIDC_REQUIRE_HTTPS=false`) with a host, no userinfo, and no fragment. There is no
+  same-host rule (several real providers serve the JWKS or the token endpoint from
+  another host than the issuer) and no refusal of loopback, link-local, or private
+  addresses, unlike an outbound webhook destination (`SECURITY.md`, Outbound webhooks).
+  What bounds each such request is what bounds every provider request: TLS
+  verification, no redirect followed, the timeouts and the 10 s deadline, and the
+  response bounds above; no provider response body reaches the browser, which sees
+  only a fixed `sso_error` code (D9). So whoever controls the issuer's discovery
+  document (the provider, or an attacker who has compromised it) can make auth send a
+  GET and a POST to any address auth can reach, a service on the internal network
+  included, and with `OIDC_REQUIRE_HTTPS=false` in plain HTTP. An operator choosing a
+  provider accepts that; a later same-host or public-address rule is measured against
+  this statement. Whether to add one is the owner's decision on issue #1398 (option
+  (b), a same-host rule, or (c), the webhook destination check); none is built.
 - Fail closed: an unreachable or invalid discovery document, JWKS, or token endpoint
   refuses the login. `GET /oidc/login` and the callback are browser navigations, so
   they answer 302 to `/login?sso_error=unavailable` (never a JSON 503 the user would
@@ -895,6 +915,7 @@ Not per PR: the live levels, exactly as LDAP's. Adding Dex to the advisory per-P
 | IdP mix-up | one configured IdP per deployment, plus the issuer checks above; multi-IdP is out of scope |
 | Algorithm confusion, `alg: none`, HS with the client secret | one pinned asymmetric algorithm, the guard's one-element list, `kty` check (D8) |
 | Signing-key rotation | `kid` miss triggers a rate-floored JWKS refetch (D8) |
+| Server-side requests to URLs the provider names (SSRF) | not closed, by the trust boundary: the configured issuer and every endpoint its discovery document names are trusted, fetched wherever they point with TLS verification, no redirect, the deadline, and the response bounds, and no same-host or private-address rule; a compromised provider can make auth send requests to internal addresses (D8, issue #1398) |
 | Oversized or compressed provider responses | a byte ceiling per body read as raw bytes, compression refused, at most 100 JWKS keys before any is built (D8, issue #1396) |
 | `at_hash` | not checked, by decision: HERD never uses the IdP access token (no userinfo call, nothing forwarded), so the hash would bind nothing HERD consumes; it is recorded so a later userinfo call adds the check with it |
 | Expired or future tokens | `exp` and `iat` required, 60 s ID-token leeway (D8) |
