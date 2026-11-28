@@ -276,9 +276,11 @@ async def test_every_row_state_is_reported_unless_released(layer, status, intend
 
 
 def test_the_table_covers_every_layer_and_every_status_the_ledgers_write():
-    """The table's layers are exactly the warning's, and for each ledger every status
-    literal a writer stores (ACTIVE, FAILED, RELEASED; ACTIVE and RELEASED for an
-    allocation) is in it."""
+    """The table's layers are exactly the warning's, and for each ledger the table
+    holds the statuses ACTIVE, FAILED, RELEASED (ACTIVE, RELEASED for an allocation).
+    The statuses are a written list, not read from the writers, so a status a new
+    writer stores is not checked to be in the table; the table's unwritten status
+    (UNWRITTEN_STATUS) pins that any status but RELEASED is reported."""
     assert {layer for layer, *_ in ROW_STATE_CASES} == set(LAYER_NAMES)
     assert {(layer, model) for layer, model in LAYERS} == set(MODEL.items())
     for layer in ("l1", "l2", "l3"):
@@ -296,7 +298,12 @@ def test_the_table_covers_every_layer_and_every_status_the_ledgers_write():
 def test_every_table_of_reservation_state_is_a_layer_or_named_not_wiring():
     """A table on the service's metadata with both `reservation_id` and `status` is
     either a layer of the warning or listed in NOT_WIRING with its reason, so a new
-    wiring ledger cannot be left outside the warning by accident."""
+    wiring ledger with those two columns cannot be left outside the warning by
+    accident.
+
+    Its limits: it matches the two column names only, so a ledger whose status column
+    has another name, and a child ledger keyed only by a parent's id (no
+    `reservation_id` of its own), are not seen."""
     tables = {
         t.name
         for t in Base.metadata.tables.values()

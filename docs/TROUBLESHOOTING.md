@@ -675,7 +675,8 @@ log carries a warning with the cause, and the tick still retried what it selecte
 ### Log action `wiring_frozen_unsettled`
 
 Meaning: one or more reservations ended at least an hour ago (their wiring was frozen
-then) and still hold wiring rows that are not `RELEASED` (issue #1501). The line lists up
+then), or ended before the upgrade that added the freeze time (named from the first tick
+after it), and still hold wiring rows that are not `RELEASED` (issue #1501). The line lists up
 to ten reservation ids in `reservation_ids`, newest freeze first (a reservation that has
 just crossed the hour comes first, those frozen before the upgrade that added the freeze
 time come last), with the total in `reservations` and the rows per ledger in `l1_rows`

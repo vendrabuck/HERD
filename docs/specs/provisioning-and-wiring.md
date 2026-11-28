@@ -2399,8 +2399,8 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   `NON_RETRYABLE_REASON_PREFIXES`, and the docstring of `redrive_pinned_releases`.
 - What is left of a frozen reservation's unsettled wiring after #1501 (WIRE-LEDGER-17,
   WIRE-TEARDOWN-6), each recorded in issue #1501. By the owner's decision (piece 4) no
-  further pass settles these; each one that leaves a row not `RELEASED` (all but the
-  second, whose row reads `RELEASED`) is reported, an hour after the freeze, on the
+  further pass settles these; each one that leaves a row not `RELEASED` (the first,
+  third, fourth, and sixth) is reported, an hour after the freeze, on the
   `wiring_frozen_unsettled` line until the row settles (WIRE-RETRY-25;
   `docs/TROUBLESHOOTING.md` has what an operator does next). The line does not see: a
   row that reads `RELEASED` while the device disagrees (the second item below); a VLAN
