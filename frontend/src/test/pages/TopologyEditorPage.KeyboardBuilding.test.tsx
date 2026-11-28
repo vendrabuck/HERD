@@ -503,18 +503,49 @@ describe("TopologyEditorPage Connect selected focus return (issue #1323)", () =>
 
 describe("TopologyEditorPage canvas keyboard support (issue #1323)", () => {
   it("names every rendered node and keeps unchanged nodes as the same objects", async () => {
-    await renderReady([deviceNode("a"), elementNode("v")]);
+    // "s" is an L3 switch with a route, so a save validates it; the validate
+    // below reports a blocking problem on it, which renders it through the
+    // badge-overlay branch of renderNodes.
+    const l3Switch: Node<CanvasNodeData> = {
+      ...deviceNode("s"),
+      data: {
+        ...(deviceNode("s").data as object),
+        l3: { routes: [{ destination: "10.0.0.0/24", next_hop: null, interface: "eth0", virtual_router: null }] },
+      } as CanvasNodeData,
+    };
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(TOPOLOGY)),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/validate`, () =>
+        HttpResponse.json({
+          valid: false,
+          invalid_edges: [],
+          device_ids: [],
+          invalid_routes: [{ node_id: "s", device_id: "d-s", index: null, reason: "l3_switch_unattached", detail: null }],
+        }),
+      ),
+    );
+    await renderReady([deviceNode("a"), elementNode("v"), l3Switch]);
     const first = rfProps.current!.nodes as Array<Node & { ariaLabel?: string }>;
-    expect(first.map((n) => n.ariaLabel)).toEqual(["Device dev-a", "Network element VLAN A"]);
+    expect(first.map((n) => n.ariaLabel)).toEqual(["Device dev-a", "Network element VLAN A", "Device dev-s"]);
 
     act(() => {
-      const [a, v] = useTopologyStore.getState().nodes;
-      useTopologyStore.setState({ nodes: [a, { ...v, position: { x: 999, y: 0 } }] });
+      const [a, v, sw] = useTopologyStore.getState().nodes;
+      useTopologyStore.setState({ nodes: [a, { ...v, position: { x: 999, y: 0 } }, sw] });
     });
     const second = rfProps.current!.nodes as Array<Node & { ariaLabel?: string }>;
     expect(second[0]).toBe(first[0]);
     expect(second[1]).not.toBe(first[1]);
     // The label is render-only: the store never carries it.
+    expect(storeNodes().some((n) => "ariaLabel" in n)).toBe(false);
+
+    // A node with a blocking route problem keeps its name too.
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      const rendered = rfProps.current!.nodes as Array<Node & { ariaLabel?: string; data: { l3ValidationInvalid?: boolean } }>;
+      expect(rendered.find((n) => n.id === "s")?.data.l3ValidationInvalid).toBe(true);
+    });
+    const third = rfProps.current!.nodes as Array<Node & { ariaLabel?: string }>;
+    expect(third.map((n) => n.ariaLabel)).toEqual(["Device dev-a", "Network element VLAN A", "Device dev-s"]);
     expect(storeNodes().some((n) => "ariaLabel" in n)).toBe(false);
   });
 

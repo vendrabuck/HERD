@@ -154,6 +154,9 @@ describe("node keyboard naming and help (issue #1323)", () => {
     expect(multiSelectionKey("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)")).toBe("Meta");
     expect(multiSelectionKey("Mozilla/5.0 (X11; Linux x86_64)")).toBe("Control");
     expect(multiSelectionKey("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe("Control");
+    // React Flow's isMacOs is `userAgent.indexOf("Mac") >= 0`, so an iPhone
+    // or iPad user agent ("like Mac OS X") counts as macOS too.
+    expect(multiSelectionKey("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")).toBe("Meta");
   });
 
   it("describes selecting a second node with the key React Flow listens for", () => {

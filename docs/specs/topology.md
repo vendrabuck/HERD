@@ -1637,7 +1637,8 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   own node focus: Tab reaches each node, Enter or Space selects it alone, and the
   multi-selection key plus Enter adds it to the selection, or takes it out when it is
   already selected. The editor passes that key explicitly (`Meta` when the user agent
-  names a Mac, `Control` otherwise, React Flow's own default rule) and replaces React
+  contains `Mac`, an iPhone or iPad one included, `Control` otherwise, React Flow's own
+  default rule) and replaces React
   Flow's node description with one that names it and says the key also takes a node out.
   A read-only canvas selects, moves, and deletes nothing, so its nodes are described by
   `This canvas is read-only: its nodes cannot be selected, moved, or removed.` instead,
