@@ -54,9 +54,17 @@ Why each piece is written the way it is:
     rows that are not, and about 20,000 wiring state rows: 4.3 ms, one pass over the
     state table; with about 500,000 wiring state rows the planner switched to 203
     primary-key probes, 2.0 ms. Only when a reservation qualifies does one id read
-    follow. The line lists at most FROZEN_UNSETTLED_LIST_LIMIT reservation ids, oldest
-    freeze first, with the total, so its size does not grow with the number of
-    reservations.
+    follow. The line lists at most FROZEN_UNSETTLED_LIST_LIMIT reservation ids, newest
+    freeze first (a NULL `frozen_at` last, ties by id), with the total, so its size
+    does not grow with the number of reservations and a reservation that has just
+    crossed the threshold is named even when older ones fill the list.
+  - Bounded in time too (FrozenUnsettledReporter). The read runs on every tick and its
+    count is the tick stat on every tick, but the line is logged only when what it
+    would say differs from the last line logged (the count, the rows per layer, or the
+    listed ids) or FROZEN_UNSETTLED_REPEAT has passed since that line, and a tick that
+    finds nothing forgets the last line, so the same set coming back is logged again.
+    The state is in process: each replica that runs the tick keeps its own, and a
+    restart starts empty, so the first tick that finds something after a restart logs.
   - The line carries reservation ids, layer names, row counts, and the threshold in
     seconds; no reason text, no driver output, no route or port content.
 
@@ -64,13 +72,15 @@ What it does not see (known limits, stated in the specification's section 13): a
 that is RELEASED while the device disagrees (a frozen release that drove a stale plan,
 issue #1481), a VLAN definition left on a switch under a RELEASED allocation
 (`defined_switch_ids`; a superseded delete keeps that list by design), and a reservation
-whose terminal event never froze its wiring. It repeats on every tick while the rows
-stay as they are; there is no acknowledgement.
+whose terminal event never froze its wiring. There is no acknowledgement: while the
+rows stay as they are, the same line comes back once every FROZEN_UNSETTLED_REPEAT.
 """
 
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -87,6 +97,8 @@ from app.models.vlan_assignment import VlanAssignment
 FROZEN_UNSETTLED_AFTER = timedelta(hours=1)
 # At most this many reservation ids on one line; the line always carries the total.
 FROZEN_UNSETTLED_LIST_LIMIT = 10
+# How long an unchanged report stays quiet before its line is logged again.
+FROZEN_UNSETTLED_REPEAT = timedelta(hours=1)
 # The fixed log action of the warning line.
 FROZEN_UNSETTLED_ACTION = "wiring_frozen_unsettled"
 # The one settled status of every wiring ledger.
@@ -161,7 +173,7 @@ def counted_rows(cutoff: datetime):
 
 
 async def find_frozen_unsettled(db: AsyncSession, now: datetime) -> FrozenUnsettled:
-    """Count the rows the warning reports at `now`, by layer, and name the oldest.
+    """Count the rows the warning reports at `now`, by layer, and name the newest.
 
     Reads only; locks nothing. The counts are one statement, so they agree with each
     other; when the reservation count is above zero a second statement reads the ids,
@@ -186,26 +198,26 @@ async def find_frozen_unsettled(db: AsyncSession, now: datetime) -> FrozenUnsett
         return FrozenUnsettled(0, rows, [])
 
     counted = counted_rows(cutoff).subquery("counted")
-    oldest = await db.execute(
+    newest = await db.execute(
         select(ReservationWiringState.reservation_id)
         .where(ReservationWiringState.reservation_id.in_(select(counted.c.reservation_id)))
         .order_by(
-            ReservationWiringState.frozen_at.asc().nulls_first(),
+            ReservationWiringState.frozen_at.desc().nulls_last(),
             ReservationWiringState.reservation_id,
         )
         .limit(FROZEN_UNSETTLED_LIST_LIMIT)
     )
-    return FrozenUnsettled(total, rows, [str(rid) for rid in oldest.scalars().all()])
+    return FrozenUnsettled(total, rows, [str(rid) for rid in newest.scalars().all()])
 
 
 def log_frozen_unsettled(log: logging.Logger, found: FrozenUnsettled) -> None:
-    """The one warning line for `found`; the caller logs it only when a reservation
-    qualifies. Ids, layer names, counts, and the threshold only."""
+    """The one warning line for `found`; FrozenUnsettledReporter decides when it is
+    logged. Ids, layer names, counts, and the threshold only."""
     threshold = int(FROZEN_UNSETTLED_AFTER.total_seconds())
     log.warning(
         "wiring retry tick: %d ended reservation(s) hold wiring rows that are not RELEASED "
         "%d seconds or more after their wiring was frozen (rows: l1 %d, l2 %d, "
-        "l2_allocation %d, l3 %d); oldest freeze first, at most %d listed: %s",
+        "l2_allocation %d, l3 %d); newest freeze first, at most %d listed: %s",
         found.reservations,
         threshold,
         *(found.rows[layer] for layer, _ in LAYERS),
@@ -219,3 +231,57 @@ def log_frozen_unsettled(log: logging.Logger, found: FrozenUnsettled) -> None:
             **{f"{layer}_rows": found.rows[layer] for layer, _ in LAYERS},
         },
     )
+
+
+def report_signature(found: FrozenUnsettled) -> tuple:
+    """What a line says, for comparing two reports: the reservation count, the row
+    count of each layer in LAYERS order, and the listed ids in their order."""
+    return (
+        found.reservations,
+        tuple(found.rows[layer] for layer, _ in LAYERS),
+        tuple(found.reservation_ids),
+    )
+
+
+class FrozenUnsettledReporter:
+    """Decides, tick by tick, whether the warning line is logged.
+
+    Holds the signature of the last line logged (`last_signature`) and when it was
+    logged (`last_logged`, read from `clock`, `time.monotonic` by default, so a wall
+    clock step neither silences nor repeats the line). `report` is given each
+    successful read; a failed read is never passed to it, so it neither logs nor
+    forgets anything. The tick calls it from one task at a time, so it takes no lock.
+    In-process state: one instance per process (DEFAULT_REPORTER), empty after a
+    restart, never shared between replicas.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self.last_signature: tuple | None = None
+        self.last_logged: float | None = None
+
+    def report(self, log: logging.Logger, found: FrozenUnsettled) -> bool:
+        """Log the line for `found` and return True when a reservation qualifies and
+        either the signature differs from the last line logged or
+        FROZEN_UNSETTLED_REPEAT has passed since it; otherwise log nothing and return
+        False. A read that finds no reservation forgets the last line."""
+        if found.reservations == 0:
+            self.last_signature = None
+            self.last_logged = None
+            return False
+        signature = report_signature(found)
+        now = self.clock()
+        if (
+            signature == self.last_signature
+            and self.last_logged is not None
+            and now - self.last_logged < FROZEN_UNSETTLED_REPEAT.total_seconds()
+        ):
+            return False
+        log_frozen_unsettled(log, found)
+        self.last_signature = signature
+        self.last_logged = now
+        return True
+
+
+# The tick's reporter when its caller passes none; the module's only mutable state.
+DEFAULT_REPORTER = FrozenUnsettledReporter()

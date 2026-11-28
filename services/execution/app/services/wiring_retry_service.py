@@ -124,7 +124,8 @@ from app.config import settings
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
-from app.services.frozen_wiring import find_frozen_unsettled, log_frozen_unsettled
+from app.services import frozen_wiring
+from app.services.frozen_wiring import FrozenUnsettledReporter, find_frozen_unsettled
 from app.services.l1_assignment_service import (
     canonical_port_pair,
     due_failed_rows,
@@ -1475,7 +1476,9 @@ async def redrive_pinned_releases(reservation_id: uuid.UUID | str, get_db_sessio
 # --- Background auto-retry channel (Decision 6 item 2) -----------------------
 
 
-async def run_wiring_retry_tick(get_db_session) -> dict:
+async def run_wiring_retry_tick(
+    get_db_session, reporter: FrozenUnsettledReporter | None = None
+) -> dict:
     """One sweep of the background auto-retry channel; returns tick stats.
 
     Selects, per ledger, at most wiring_retry_batch_size FAILED rows still under
@@ -1518,10 +1521,12 @@ async def run_wiring_retry_tick(get_db_session) -> dict:
     that read fails, which never fails the tick. `frozen_unsettled_reservations`
     (issue #1501) counts the frozen reservations whose wiring was frozen at least
     `frozen_wiring.FROZEN_UNSETTLED_AFTER` ago and that still hold a row that is not
-    RELEASED on any layer (L1, L2 membership, VLAN allocation, L3); when it is above
-    zero the tick logs one warning line with the action `wiring_frozen_unsettled`. It
-    is read the same best-effort way, before any row is driven, and is None when the
-    read fails.
+    RELEASED on any layer (L1, L2 membership, VLAN allocation, L3). It is read the
+    same best-effort way, before any row is driven, and is None when the read fails.
+    When it is above zero, `reporter` (`frozen_wiring.DEFAULT_REPORTER` when None)
+    logs one warning line with the action `wiring_frozen_unsettled` if the line would
+    differ from the last one it logged or `frozen_wiring.FROZEN_UNSETTLED_REPEAT` has
+    passed since; a count of zero resets it, a failed read leaves it as it was.
 
     Per-row drive claim (issue #817): the three selects skip rows another channel already
     holds, and each row is claimed again by a compare-and-swap immediately before its own
@@ -1595,14 +1600,16 @@ async def run_wiring_retry_tick(get_db_session) -> dict:
     # Issue #1501, the owner's piece 4: wiring rows an ended reservation still holds,
     # not RELEASED, an hour or more after its freeze, reported in one warning line and
     # never driven (frozen_wiring). Read before anything is driven, on its own session
-    # and best-effort like the count above: a failed read is logged, reports None, and
-    # the tick goes on.
+    # and best-effort like the count above: a failed read is logged, reports None,
+    # never reaches the reporter, and the tick goes on. The reporter bounds the line's
+    # repeats; the stat carries the count on every tick.
+    if reporter is None:
+        reporter = frozen_wiring.DEFAULT_REPORTER
     try:
         async with get_db_session() as db:
             found = await find_frozen_unsettled(db, datetime.now(timezone.utc))
         stats["frozen_unsettled_reservations"] = found.reservations
-        if found.reservations:
-            log_frozen_unsettled(logger, found)
+        reporter.report(logger, found)
     except Exception:
         logger.warning(
             "wiring retry tick: could not read the unsettled wiring of frozen "

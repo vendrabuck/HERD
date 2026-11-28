@@ -582,20 +582,26 @@ async def test_frozen_unsettled_predicate_on_postgres(session_factory):
 
 async def test_frozen_unsettled_read_runs_on_postgres_and_counts_its_own_rows(session_factory):
     """`find_frozen_unsettled` itself, unmodified, on a used ledger: its statements run
-    on Postgres (the union, the scalar subqueries, NULLS FIRST), adding three stuck
-    reservations raises the reservation count by three and each layer's count by
+    on Postgres (the union, the scalar subqueries, NULLS LAST), adding four stuck
+    reservations raises the reservation count by four and each layer's count by
     exactly this test's rows, a recent and a live reservation add nothing, and the ids
-    it lists are at most ten, ordered NULL freeze first, then oldest, then by id."""
+    it lists are at most ten, ordered newest freeze first, then by id, a NULL freeze
+    after every timed one. The two frozen exactly at the cutoff are the newest any
+    reservation can be and still count, so they lead the list on a used ledger too; on
+    an empty schema the list is exactly this test's four."""
     now = datetime.now(timezone.utc)
+    cutoff = now - frozen_wiring.FROZEN_UNSETTLED_AFTER
     async with session_factory() as db:
         try:
             await _repeatable_read(db)
             before = await frozen_wiring.find_frozen_unsettled(db, now)
 
-            stuck = [uuid.uuid4() for _ in range(3)]
+            stuck = [uuid.uuid4() for _ in range(4)]
             _add_state(db, stuck[0], True, None)
             _add_state(db, stuck[1], True, now - timedelta(days=3))
-            _add_state(db, stuck[2], True, now - timedelta(hours=2))
+            _add_state(db, stuck[2], True, cutoff)
+            _add_state(db, stuck[3], True, cutoff)
+            tied = sorted(stuck[2:], key=str)
             recent, live = uuid.uuid4(), uuid.uuid4()
             _add_state(db, recent, True, now - timedelta(minutes=5))
             _add_state(db, live, False, None)
@@ -617,7 +623,7 @@ async def test_frozen_unsettled_read_runs_on_postgres_and_counts_its_own_rows(se
 
             after = await frozen_wiring.find_frozen_unsettled(db, now)
 
-            assert after.reservations - before.reservations == 3
+            assert after.reservations - before.reservations == 4
             assert {layer: after.rows[layer] - before.rows[layer] for layer in added} == added
             assert len(after.reservation_ids) == min(
                 frozen_wiring.FROZEN_UNSETTLED_LIST_LIMIT, after.reservations
@@ -633,8 +639,14 @@ async def test_frozen_unsettled_read_runs_on_postgres_and_counts_its_own_rows(se
                     )
                 ).scalars()
             }
-            order = [(states[rid] is not None, states[rid] or ANCIENT, str(rid)) for rid in listed]
+            order = [
+                (states[rid] is None, -(states[rid] or ANCIENT).timestamp(), str(rid))
+                for rid in listed
+            ]
             assert order == sorted(order)
+            assert listed[:2] == tied
+            if before.reservations == 0:
+                assert listed == [*tied, stuck[1], stuck[0]]
             assert recent not in listed and live not in listed
         finally:
             await db.rollback()

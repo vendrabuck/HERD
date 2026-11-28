@@ -1874,13 +1874,21 @@ interface in section 8.15.
   cross-connects (`l1`), L2 memberships (`l2`), VLAN allocations (`l2_allocation`), and
   L3 pins (`l3`). The direction, attempts, reason, and claim of a row are not read, and
   a row's own age is not either: the threshold runs from the freeze (#1501, the owner's
-  piece 4). When the count is above zero the tick logs one WARNING line with the action
-  `wiring_frozen_unsettled`, carrying `reservations` (the count), `l1_rows`, `l2_rows`,
-  `l2_allocation_rows`, and `l3_rows` (the rows counted per ledger), `threshold_seconds`
-  (3600), and `reservation_ids`: at most `FROZEN_UNSETTLED_LIST_LIMIT` (10) of them,
-  a NULL `frozen_at` first, then the oldest freeze, ties by id. Nothing else reaches the
-  line: no reason text, port, or route. One line per tick whatever the number of rows,
-  repeated on every tick while they stay; the line drives, claims, and writes nothing.
+  piece 4). The warning is one WARNING line with the action `wiring_frozen_unsettled`,
+  carrying `reservations` (the count), `l1_rows`, `l2_rows`, `l2_allocation_rows`, and
+  `l3_rows` (the rows counted per ledger), `threshold_seconds` (3600), and
+  `reservation_ids`: at most `FROZEN_UNSETTLED_LIST_LIMIT` (10) of them, the newest
+  freeze first, ties by id, a NULL `frozen_at` after every timed one, so a reservation
+  that has just crossed the threshold is listed however many older ones there are.
+  Nothing else reaches the line: no reason text, port, or route. A tick logs at most one
+  such line whatever the number of rows, and only when the count is above zero and
+  either the line's count, rows per ledger, or listed ids differ from the last line
+  logged, or `FROZEN_UNSETTLED_REPEAT` (one hour, on the monotonic clock) has passed
+  since that line. A tick whose count is zero forgets the last line, so the same set
+  coming back is logged again; a tick whose read fails neither logs nor forgets. That
+  state is in process (`FrozenUnsettledReporter`, one default instance per process): each
+  replica that runs the tick keeps its own and logs its own lines, and a restart starts
+  it empty. The line drives, claims, and writes nothing.
   The counts are one statement and the ids a second one, read only when the count is
   above zero. Each reads the ledgers through their partial index on `reservation_id`
   where `status <> 'RELEASED'` (migration 0022) and applies the frozen test once per
@@ -1889,9 +1897,10 @@ interface in section 8.15.
   `reservation_wiring_state` (or one pass over that table where the planner finds the
   pass cheaper), never a read of the released history. The count is reported as the
   tick stat `frozen_unsettled_reservations`; a read that raises is logged as a warning,
-  reports None, and does not fail the tick. \
-  Enforced in: `services/execution/app/services/frozen_wiring.py` (`find_frozen_unsettled`, `counted_rows`, `frozen_past`, `log_frozen_unsettled`); `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`); `services/execution/app/models/l1_connection_assignment.py` (`_unreleased_l1_reservation`); `services/execution/app/models/l2_port_assignment.py` (`_unreleased_l2_reservation`); `services/execution/app/models/vlan_assignment.py` (`_unreleased_vlan_reservation`); `services/execution/app/models/route_assignment.py` (`_unreleased_route_reservation`); `services/execution/migrations/versions/0022_frozen_at_and_unreleased_indexes.py` (`upgrade`) \
-  Pinned by: `services/execution/tests/test_frozen_wiring_warning.py` (`test_every_row_state_is_reported_unless_released`, `test_the_table_covers_every_layer_and_every_status_the_ledgers_write`, `test_every_table_of_reservation_state_is_a_layer_or_named_not_wiring`, `test_the_threshold_is_measured_from_the_freeze`, `test_the_threshold_is_one_hour_and_the_list_ten`, `test_one_bounded_line_per_tick_with_ids_and_counts_only`, `test_no_line_when_no_reservation_qualifies`, `test_a_failed_read_reports_none_and_the_tick_still_drives`, `test_the_read_happens_before_the_tick_drives`, `test_each_layer_has_the_partial_index_the_read_goes_through`, `test_the_read_tests_the_settled_status_and_the_freeze_only`, `test_a_held_build_left_failed_by_the_teardown_is_reported_once_the_threshold_passes`, `test_a_reservation_whose_teardown_settles_every_row_is_never_reported`); `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py` (`test_frozen_unsettled_predicate_on_postgres`, `test_frozen_unsettled_read_runs_on_postgres_and_counts_its_own_rows`, `test_frozen_unsettled_read_can_use_the_partial_indexes`)
+  reports None, and does not fail the tick. The count is reported on every tick, the
+  ticks that log no line included. \
+  Enforced in: `services/execution/app/services/frozen_wiring.py` (`find_frozen_unsettled`, `counted_rows`, `frozen_past`, `log_frozen_unsettled`, `FrozenUnsettledReporter`, `report_signature`); `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`); `services/execution/app/models/l1_connection_assignment.py` (`_unreleased_l1_reservation`); `services/execution/app/models/l2_port_assignment.py` (`_unreleased_l2_reservation`); `services/execution/app/models/vlan_assignment.py` (`_unreleased_vlan_reservation`); `services/execution/app/models/route_assignment.py` (`_unreleased_route_reservation`); `services/execution/migrations/versions/0022_frozen_at_and_unreleased_indexes.py` (`upgrade`) \
+  Pinned by: `services/execution/tests/test_frozen_wiring_warning.py` (`test_every_row_state_is_reported_unless_released`, `test_the_table_covers_every_layer_and_every_status_the_ledgers_write`, `test_every_table_of_reservation_state_is_a_layer_or_named_not_wiring`, `test_the_threshold_is_measured_from_the_freeze`, `test_the_threshold_is_one_hour_and_the_list_ten`, `test_the_repeat_interval_is_one_hour`, `test_one_bounded_line_per_tick_with_ids_and_counts_only`, `test_the_ids_are_newest_freeze_first_with_no_time_last_and_ties_by_id`, `test_the_same_report_on_three_ticks_is_logged_once`, `test_a_reservation_that_crosses_the_threshold_is_logged_at_once_and_named_first`, `test_a_changed_row_count_is_logged_at_once`, `test_an_unchanged_report_is_logged_again_once_the_repeat_interval_has_passed`, `test_a_tick_that_finds_nothing_resets_the_report`, `test_a_failed_read_between_two_identical_reports_neither_logs_nor_resets`, `test_the_tick_uses_the_module_reporter_when_given_none`, `test_every_part_of_the_line_is_in_the_signature`, `test_no_line_when_no_reservation_qualifies`, `test_a_failed_read_reports_none_and_the_tick_still_drives`, `test_the_read_happens_before_the_tick_drives`, `test_each_layer_has_the_partial_index_the_read_goes_through`, `test_the_read_tests_the_settled_status_and_the_freeze_only`, `test_a_held_build_left_failed_by_the_teardown_is_reported_once_the_threshold_passes`, `test_a_reservation_whose_teardown_settles_every_row_is_never_reported`); `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py` (`test_frozen_unsettled_predicate_on_postgres`, `test_frozen_unsettled_read_runs_on_postgres_and_counts_its_own_rows`, `test_frozen_unsettled_read_can_use_the_partial_indexes`)
 
 **Out of scope.** Reservations' status gate on the proxy (`reservations.md`,
 RES-FORK-18).
@@ -2132,7 +2141,8 @@ check, and the device, template, latest config, hypervisor, secret, and fork rea
 lookup, the dynamic device create and delete, and the provision-result post) have no
 total bound; VLAN range 2 to 4094 with five allocation
 attempts; the claim budget (WIRE-CLAIM-3); the frozen-wiring warning's threshold of one
-hour after the freeze and its list of at most 10 reservation ids (WIRE-RETRY-25).
+hour after the freeze, its list of at most 10 reservation ids, and its repeat interval
+of one hour for an unchanged line (WIRE-RETRY-25).
 
 ## 12. Test coverage map
 
@@ -2385,8 +2395,8 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
 - What is left of a frozen reservation's unsettled wiring after #1501 (WIRE-LEDGER-17,
   WIRE-TEARDOWN-6), each recorded in issue #1501. By the owner's decision (piece 4) no
   further pass settles these; each one that leaves a row not `RELEASED` (all but the
-  second, whose row reads `RELEASED`) is reported, an hour after the freeze, on every
-  tick's `wiring_frozen_unsettled` line until the row settles (WIRE-RETRY-25;
+  second, whose row reads `RELEASED`) is reported, an hour after the freeze, on the
+  `wiring_frozen_unsettled` line until the row settles (WIRE-RETRY-25;
   `docs/TROUBLESHOOTING.md` has what an operator does next). The line does not see: a
   row that reads `RELEASED` while the device disagrees (the second item below); a VLAN
   definition left on a switch under a `RELEASED` allocation (`defined_switch_ids`,
@@ -2396,9 +2406,9 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   never froze (a dead-lettered terminal event, "Inspecting the NATS DLQ" in
   `docs/OPERATIONS.md`); and dynamic instances, which have
   their own ledger. It has no acknowledgement: a row no channel can settle (a deleted
-  switch's pinned row, a held build left FAILED intended `ACTIVE`) is reported on every
-  tick for as long as it is not `RELEASED`, and no HERD route marks such a row
-  `RELEASED`.
+  switch's pinned row, a held build left FAILED intended `ACTIVE`) is reported for as
+  long as it is not `RELEASED`, on a line repeated once an hour while nothing changes,
+  and no HERD route marks such a row `RELEASED`.
   - A key-based build failure whose statement's snapshot predates the freeze and that
     commits after the teardown's read of FAILED rows records intended `ACTIVE`, which no
     pass drives (the frozen read inside the statement cannot see a freeze committed

@@ -676,15 +676,20 @@ log carries a warning with the cause, and the tick still retried what it selecte
 
 Meaning: one or more reservations ended at least an hour ago (their wiring was frozen
 then) and still hold wiring rows that are not `RELEASED` (issue #1501). The line lists up
-to ten reservation ids in `reservation_ids`, oldest first, with the total in
-`reservations` and the rows per ledger in `l1_rows` (cross-connects), `l2_rows` (VLAN
-memberships), `l2_allocation_rows` (VLAN numbers still allocated), and `l3_rows` (route
-sets). The same line repeats on every retry tick (each minute at the defaults) until
-every such row is `RELEASED`; the tick reports these rows and never drives them for the
-warning. The switch may still carry what the row names: a cross-connect, a port in the
-VLAN, the VLAN definition, or routes, which the next reservation of that switch would
-inherit. `frozen_unsettled_reservations` on the `wiring_retry_tick` line is the same
-count, `null` when it could not be read.
+to ten reservation ids in `reservation_ids`, newest freeze first (a reservation that has
+just crossed the hour comes first, those frozen before the upgrade that added the freeze
+time come last), with the total in `reservations` and the rows per ledger in `l1_rows`
+(cross-connects), `l2_rows` (VLAN memberships), `l2_allocation_rows` (VLAN numbers still
+allocated), and `l3_rows` (route sets). A new line is logged when the set or its counts
+change (the total, a ledger's rows, or the listed ids), and at most once an hour
+otherwise, until every such row is `RELEASED`. That is per replica that runs the retry
+tick, and a restart of execution logs the line again on its first tick, because the
+record of the last line is kept in the process. The tick reports these rows and never
+drives them for the warning. The switch may still carry what the row names: a
+cross-connect, a port in the VLAN, the VLAN definition, or routes, which the next
+reservation of that switch would inherit. `frozen_unsettled_reservations` on the
+`wiring_retry_tick` line is the same count on every tick, `null` when it could not be
+read.
 
 What to do, for each listed reservation:
 
@@ -716,8 +721,8 @@ What to do, for each listed reservation:
    row's ports are still cross-connected (L1), still in the VLAN (L2), whether the VLAN
    is still defined on the switches the allocation lists, or whether the routes are
    still installed (L3), and remove what is left. HERD has no route that marks such a
-   row `RELEASED`, so the line keeps naming the reservation after the switch is clean;
-   note the ids you have checked.
+   row `RELEASED`, so the line keeps counting the reservation after the switch is
+   clean, and names it while it is among the ten newest freezes.
 
 The line does not cover everything an ended reservation can leave behind: a row that
 reads `RELEASED` while the device still holds a route added after the release was

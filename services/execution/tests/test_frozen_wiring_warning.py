@@ -15,10 +15,16 @@ What this file pins, on in-memory SQLite:
   - every table holding reservation wiring is a layer of the warning or is named, with
     its reason, as not wiring (a new ledger cannot fall outside silently);
   - `freeze_reservation_wiring` stamps `frozen_at` on the transition to frozen only;
-  - the tick's line: one per tick, whatever the number of rows or reservations, at most
-    ten ids oldest freeze first with the total, ids and counts only (no reason text, no
-    route or port content), the rows unchanged and no driver call; no line when nothing
-    qualifies; a failed read reports None and does not fail the tick;
+  - the tick's line: at most one per tick, whatever the number of rows or reservations,
+    at most ten ids newest freeze first (no time last, ties by id) with the total, ids
+    and counts only (no reason text, no route or port content), the rows unchanged and
+    no driver call; no line when nothing qualifies; a failed read reports None and does
+    not fail the tick;
+  - the line's repeats (FrozenUnsettledReporter, each test with its own instance and
+    its own monotonic clock, never a sleep): logged when the count, a layer's rows, or
+    the listed ids change, again once FROZEN_UNSETTLED_REPEAT has passed, again after a
+    tick that found nothing, and not after a failed read; the tick stat carries the
+    count on every tick; the tick uses the module's default instance when given none;
   - end to end through `handle_reservation_event`: a reservation whose held build is
     left FAILED intended ACTIVE by the teardown is reported once the threshold passes,
     and one whose teardown settles every row is not.
@@ -45,7 +51,10 @@ from app.services.frozen_wiring import (
     FROZEN_UNSETTLED_ACTION,
     FROZEN_UNSETTLED_AFTER,
     FROZEN_UNSETTLED_LIST_LIMIT,
+    FROZEN_UNSETTLED_REPEAT,
     LAYERS,
+    FrozenUnsettled,
+    FrozenUnsettledReporter,
     find_frozen_unsettled,
 )
 from app.services.l1_assignment_service import freeze_reservation_wiring, stamp_last_applied
@@ -202,10 +211,31 @@ def _patches(execute_fn, stack: ExitStack) -> None:
         stack.enter_context(p)
 
 
-async def _tick(execute_fn) -> dict:
+class _MonotonicClock:
+    """A monotonic clock the test moves by hand; it starts at an arbitrary point."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, by: timedelta) -> None:
+        self.now += by.total_seconds()
+
+
+def _reporter() -> FrozenUnsettledReporter:
+    return FrozenUnsettledReporter(clock=_MonotonicClock())
+
+
+async def _tick(execute_fn, reporter: FrozenUnsettledReporter | None = None) -> dict:
+    """One tick; with no reporter given, a fresh one of its own, so no test reads or
+    leaves state in the module's default instance unless it means to."""
     with ExitStack() as stack:
         _patches(execute_fn, stack)
-        return await run_wiring_retry_tick(_db_session_factory())
+        return await run_wiring_retry_tick(
+            _db_session_factory(), reporter=reporter if reporter is not None else _reporter()
+        )
 
 
 # The attributes every LogRecord has, plus the two the formatter and caplog add.
@@ -312,6 +342,11 @@ def test_the_threshold_is_one_hour_and_the_list_ten():
     assert FROZEN_UNSETTLED_LIST_LIMIT == 10
 
 
+def test_the_repeat_interval_is_one_hour():
+    """Fixed in code (provisioning-and-wiring.md section 11), not a setting."""
+    assert FROZEN_UNSETTLED_REPEAT == timedelta(hours=1)
+
+
 # --- The freeze stamp -----------------------------------------------------------------
 
 
@@ -410,15 +445,16 @@ async def test_a_freeze_that_loses_its_insert_race_stamps_only_an_unfrozen_winne
 
 async def _seed_twelve_stuck(now: datetime) -> list[uuid.UUID]:
     """Twelve old frozen reservations holding rows no tick drives (ACTIVE rows, frozen
-    builds, a pinned release, ACTIVE allocations), in a known freeze order: two with no
-    time, then oldest first. Returns them in the order the line must list them."""
+    builds, a pinned release, ACTIVE allocations), in a known freeze order: ten timed,
+    newest first, then two with no time. Returns them in the order the line must list
+    them, so the ten listed are the timed ones."""
     no_time = sorted([uuid.uuid4(), uuid.uuid4()], key=str)
     timed = [uuid.uuid4() for _ in range(10)]
     for reservation in no_time:
         await _state(reservation, frozen_at=None)
     for i, reservation in enumerate(timed):
         await _state(reservation, frozen_at=now - timedelta(days=10) + timedelta(hours=i))
-    ordered = no_time + timed
+    ordered = list(reversed(timed)) + no_time
     for i, reservation in enumerate(ordered):
         await _seed("l1", reservation, "ACTIVE", n=i)
         await _seed("l1", reservation, "FAILED", "ACTIVE", n=100 + i)
@@ -450,22 +486,25 @@ async def _seed_not_reported(now: datetime) -> None:
 
 
 async def test_one_bounded_line_per_tick_with_ids_and_counts_only(caplog):
-    """Twelve stuck reservations, about forty rows: each tick logs exactly one warning,
-    naming the total, the per-layer row counts, the threshold, and the ten oldest
-    freezes (no time first, then oldest, ties by id). Nothing else is in it: no reason
-    text, no port, no route. The tick drives nothing and changes no row."""
+    """Twelve stuck reservations, about forty rows: the first tick logs exactly one
+    warning, naming the total, the per-layer row counts, the threshold, and the ten
+    newest freezes (newest first; the two with no time are past the ten). Nothing else
+    is in it: no reason text, no port, no route. The second tick, nothing changed,
+    logs no line and still reports the count. The tick drives nothing and changes no
+    row."""
     now = _clock()
     ordered = await _seed_twelve_stuck(now)
     await _seed_not_reported(now)
     before = await _snapshot()
 
     execute_fn, calls = _recorder()
+    reporter = _reporter()
     with caplog.at_level(logging.DEBUG, logger="app.services.wiring_retry_service"):
-        first = await _tick(execute_fn)
-        second = await _tick(execute_fn)
+        first = await _tick(execute_fn, reporter)
+        second = await _tick(execute_fn, reporter)
 
     records = _warnings(caplog)
-    assert len(records) == 2, "one line per tick"
+    assert len(records) == 1, "one line, and no repeat of an unchanged report"
     expected_rows = {"l1": 24, "l2": 6, "l2_allocation": 6, "l3": 4}
     listed = [str(r) for r in ordered[:FROZEN_UNSETTLED_LIST_LIMIT]]
     for record in records:
@@ -473,7 +512,7 @@ async def test_one_bounded_line_per_tick_with_ids_and_counts_only(caplog):
         assert record.getMessage() == (
             "wiring retry tick: 12 ended reservation(s) hold wiring rows that are not "
             "RELEASED 3600 seconds or more after their wiring was frozen (rows: l1 24, "
-            "l2 6, l2_allocation 6, l3 4); oldest freeze first, at most 10 listed: "
+            "l2 6, l2_allocation 6, l3 4); newest freeze first, at most 10 listed: "
             + ", ".join(listed)
         )
         # Every attribute the call added to the record (its `extra`), so a field added
@@ -561,6 +600,223 @@ async def test_the_read_happens_before_the_tick_drives():
         1,
         0,
     )
+
+
+async def test_the_ids_are_newest_freeze_first_with_no_time_last_and_ties_by_id():
+    """The listed ids: the newest freeze first, two freezes at the same time by id, and
+    the frozen rows with no time (frozen before the column existed) after every timed
+    one, also by id."""
+    now = _clock()
+    newest = uuid.uuid4()
+    tied = sorted([uuid.uuid4(), uuid.uuid4()], key=str)
+    older = uuid.uuid4()
+    no_time = sorted([uuid.uuid4(), uuid.uuid4()], key=str)
+    await _state(newest, frozen_at=now - timedelta(hours=2))
+    for reservation in tied:
+        await _state(reservation, frozen_at=now - timedelta(hours=3))
+    await _state(older, frozen_at=now - timedelta(days=5))
+    for reservation in no_time:
+        await _state(reservation, frozen_at=None)
+    for n, reservation in enumerate([*no_time, older, *reversed(tied), newest]):
+        await _seed("l1", reservation, "ACTIVE", n=n)
+
+    found = await _find(now)
+
+    assert found.reservation_ids == [str(r) for r in [newest, *tied, older, *no_time]]
+
+
+# --- The line's repeats ---------------------------------------------------------------
+
+
+async def _stuck(reservation, frozen_at, n: int) -> None:
+    """A frozen reservation holding one ACTIVE cross-connect, which no tick drives."""
+    await _state(reservation, frozen_at=frozen_at)
+    await _seed("l1", reservation, "ACTIVE", n=n)
+
+
+async def _set_freeze(reservation, frozen_at) -> None:
+    async with TestSessionLocal() as s:
+        await s.execute(
+            update(ReservationWiringState)
+            .where(ReservationWiringState.reservation_id == reservation)
+            .values(frozen_at=frozen_at)
+        )
+        await s.commit()
+
+
+async def _lines(caplog, execute_fn, reporter, ticks: int = 1) -> list[logging.LogRecord]:
+    """The warning lines `ticks` ticks log, with every tick's stat checked present."""
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.services.wiring_retry_service"):
+        for _ in range(ticks):
+            stats = await _tick(execute_fn, reporter)
+            assert stats["frozen_unsettled_reservations"] is not None
+    return _warnings(caplog)
+
+
+async def test_the_same_report_on_three_ticks_is_logged_once(caplog):
+    now = _clock()
+    for n in range(3):
+        await _stuck(uuid.uuid4(), now - timedelta(days=n + 1), n)
+    execute_fn, _calls = _recorder()
+    reporter = _reporter()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.services.wiring_retry_service"):
+        stats = [await _tick(execute_fn, reporter) for _ in range(3)]
+
+    assert len(_warnings(caplog)) == 1
+    assert [s["frozen_unsettled_reservations"] for s in stats] == [3, 3, 3]
+
+
+async def test_a_reservation_that_crosses_the_threshold_is_logged_at_once_and_named_first(
+    caplog,
+):
+    """Ten old stuck reservations fill the list; an eleventh, frozen just over the
+    threshold ago, is logged on the very next tick, first, and the oldest drops off."""
+    now = _clock()
+    old = [uuid.uuid4() for _ in range(FROZEN_UNSETTLED_LIST_LIMIT)]
+    for n, reservation in enumerate(old):
+        await _stuck(reservation, now - timedelta(days=30 - n), n)
+    execute_fn, _calls = _recorder()
+    reporter = _reporter()
+    (first,) = await _lines(caplog, execute_fn, reporter, ticks=2)
+    assert first.reservation_ids == [str(r) for r in reversed(old)]
+
+    new = uuid.uuid4()
+    await _stuck(new, now - FROZEN_UNSETTLED_AFTER - timedelta(minutes=1), 99)
+
+    (line,) = await _lines(caplog, execute_fn, reporter)
+    assert line.reservations == FROZEN_UNSETTLED_LIST_LIMIT + 1
+    assert line.reservation_ids[0] == str(new)
+    assert line.reservation_ids == [str(new)] + [str(r) for r in reversed(old)][:-1]
+
+
+async def test_a_changed_row_count_is_logged_at_once(caplog):
+    """The same reservations, one more row on one of them: a new line."""
+    now = _clock()
+    reservation = uuid.uuid4()
+    await _stuck(reservation, now - timedelta(days=1), 0)
+    execute_fn, _calls = _recorder()
+    reporter = _reporter()
+    assert len(await _lines(caplog, execute_fn, reporter, ticks=2)) == 1
+
+    await _seed("l2_allocation", reservation, "ACTIVE", n=1)
+
+    (line,) = await _lines(caplog, execute_fn, reporter)
+    assert (line.reservations, line.l1_rows, line.l2_allocation_rows) == (1, 1, 1)
+
+
+async def test_an_unchanged_report_is_logged_again_once_the_repeat_interval_has_passed(caplog):
+    """No line one second short of FROZEN_UNSETTLED_REPEAT after the last one; a line
+    at exactly the interval; then quiet again, counted from that line."""
+    now = _clock()
+    await _stuck(uuid.uuid4(), now - timedelta(days=1), 0)
+    execute_fn, _calls = _recorder()
+    clock = _MonotonicClock()
+    reporter = FrozenUnsettledReporter(clock=clock)
+    assert len(await _lines(caplog, execute_fn, reporter)) == 1
+
+    clock.advance(FROZEN_UNSETTLED_REPEAT - timedelta(seconds=1))
+    assert await _lines(caplog, execute_fn, reporter) == []
+    clock.advance(timedelta(seconds=1))
+    assert len(await _lines(caplog, execute_fn, reporter)) == 1
+    clock.advance(FROZEN_UNSETTLED_REPEAT - timedelta(seconds=1))
+    assert await _lines(caplog, execute_fn, reporter) == []
+
+
+async def test_a_tick_that_finds_nothing_resets_the_report(caplog):
+    """The set, then a tick on which nothing qualifies, then the same set again (no
+    time has passed on the reporter's clock): the set is logged again."""
+    now = _clock()
+    reservation = uuid.uuid4()
+    frozen_at = now - timedelta(days=1)
+    await _stuck(reservation, frozen_at, 0)
+    execute_fn, _calls = _recorder()
+    reporter = _reporter()
+    (first,) = await _lines(caplog, execute_fn, reporter)
+
+    await _set_freeze(reservation, _clock())
+    assert await _lines(caplog, execute_fn, reporter) == []
+    assert (reporter.last_signature, reporter.last_logged) == (None, None)
+    await _set_freeze(reservation, frozen_at)
+
+    (again,) = await _lines(caplog, execute_fn, reporter)
+    assert again.getMessage() == first.getMessage()
+
+
+async def test_a_failed_read_between_two_identical_reports_neither_logs_nor_resets(caplog):
+    now = _clock()
+    await _stuck(uuid.uuid4(), now - timedelta(days=1), 0)
+    execute_fn, _calls = _recorder()
+    reporter = _reporter()
+    assert len(await _lines(caplog, execute_fn, reporter)) == 1
+    remembered = (reporter.last_signature, reporter.last_logged)
+
+    caplog.clear()
+    with (
+        patch(
+            "app.services.wiring_retry_service.find_frozen_unsettled",
+            new=AsyncMock(side_effect=RuntimeError("read failed")),
+        ),
+        caplog.at_level(logging.WARNING, logger="app.services.wiring_retry_service"),
+    ):
+        failed = await _tick(execute_fn, reporter)
+    assert failed["frozen_unsettled_reservations"] is None
+    assert _warnings(caplog) == []
+    assert (reporter.last_signature, reporter.last_logged) == remembered
+
+    assert await _lines(caplog, execute_fn, reporter) == []
+
+
+async def test_the_tick_uses_the_module_reporter_when_given_none(caplog, monkeypatch):
+    """Without a reporter argument the tick reports through
+    `frozen_wiring.DEFAULT_REPORTER`, the same instance on every tick, so the bound
+    holds across the loop's ticks."""
+    now = _clock()
+    await _stuck(uuid.uuid4(), now - timedelta(days=1), 0)
+    default = _reporter()
+    monkeypatch.setattr(frozen_wiring, "DEFAULT_REPORTER", default)
+    execute_fn, _calls = _recorder()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.services.wiring_retry_service"):
+        for _ in range(2):
+            with ExitStack() as stack:
+                _patches(execute_fn, stack)
+                await run_wiring_retry_tick(_db_session_factory())
+
+    assert len(_warnings(caplog)) == 1
+    assert default.last_signature is not None
+
+
+def _found(reservations=2, rows=None, ids=("a", "b")) -> FrozenUnsettled:
+    rows = rows or {"l1": 1, "l2": 0, "l2_allocation": 0, "l3": 1}
+    return FrozenUnsettled(reservations, dict(rows), list(ids))
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        _found(reservations=3),
+        *[
+            _found(rows={**{"l1": 1, "l2": 0, "l2_allocation": 0, "l3": 1}, layer: 7})
+            for layer in ("l1", "l2", "l2_allocation", "l3")
+        ],
+        _found(ids=("a", "c")),
+        _found(ids=("b", "a")),
+    ],
+    ids=["count", "l1_rows", "l2_rows", "l2_allocation_rows", "l3_rows", "an_id", "id_order"],
+)
+def test_every_part_of_the_line_is_in_the_signature(changed):
+    """A report that differs from the last line in any one part (the count, one layer's
+    rows, an id, the order of the ids) is logged with no time passed; the same report
+    is not."""
+    log = logging.getLogger("test_frozen_wiring_signature")
+    reporter = _reporter()
+    assert reporter.report(log, _found()) is True
+    assert reporter.report(log, _found()) is False
+    assert reporter.report(log, changed) is True
 
 
 # --- The statement's shape ------------------------------------------------------------
