@@ -1,13 +1,14 @@
 import { render, screen, waitFor, within, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { describe, it, expect, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 
 import { server } from "../mocks/server";
 import { EquipmentBrowser } from "@/components/equipment-browser/EquipmentBrowser";
 import type { Device } from "@/types/device.types";
+import type { CanvasAddRequest } from "@/lib/canvasAdd";
 
 // EquipmentBrowser is data-driven through TanStack Query hooks:
 // useTemplates("device") and useTemplates("dynamic") read GET /api/inventory/templates,
@@ -437,5 +438,159 @@ describe("EquipmentBrowser", () => {
       await userEvent.click(toggle);
       expect(screen.getByText("VLAN segment")).toBeInTheDocument();
     });
+  });
+});
+
+// Issue #1323: the keyboard way to put an item on the canvas. Every row offers
+// an "Add to canvas" button while the canvas is editable; a read-only canvas
+// (no onAddToCanvas) offers none.
+describe("EquipmentBrowser Add to canvas (issue #1323)", () => {
+  function stubAll(devices: Device[]) {
+    stubTemplatesByType({
+      device: [],
+      dynamic: [{ id: "dyn-1", name: "Ubuntu VM", icon: null, template_type: "dynamic" }],
+    });
+    stubDevices(devices);
+  }
+
+  // Mirrors the editor: a device the canvas took is hidden from the list.
+  function Harness({ onAdd }: { onAdd: (r: CanvasAddRequest) => boolean }) {
+    const [ids, setIds] = useState<string[]>([]);
+    return (
+      <EquipmentBrowser
+        canvasDeviceIds={ids}
+        onAddToCanvas={(request) => {
+          const took = onAdd(request);
+          if (took && request.kind === "device") setIds((prev) => [...prev, request.device.id]);
+          return took;
+        }}
+      />
+    );
+  }
+
+  it("offers one named add button per device, dynamic template, and network element row", async () => {
+    stubAll([makeDevice({ id: "d1", name: "fw-1" }), makeDevice({ id: "d2", name: "fw-2" })]);
+    renderWithProviders(<EquipmentBrowser onAddToCanvas={() => true} />);
+
+    expect(await screen.findByRole("button", { name: "Add to canvas: fw-1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add to canvas: fw-2" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Add to canvas: Ubuntu VM" })).toBeInTheDocument();
+    for (const label of ["VLAN segment", "Subnet", "External cloud", "Patch trunk"]) {
+      expect(screen.getByRole("button", { name: `Add to canvas: ${label}` })).toHaveAttribute(
+        "title",
+        "Add to canvas",
+      );
+    }
+    expect(screen.getByText("Drag onto the canvas, or press + to add")).toBeInTheDocument();
+  });
+
+  it("renders no add button at all without onAddToCanvas (a read-only canvas)", async () => {
+    stubAll([makeDevice({ id: "d1", name: "fw-1" })]);
+    renderWithProviders(<EquipmentBrowser />);
+
+    expect(await screen.findByText("fw-1")).toBeInTheDocument();
+    await screen.findByText("Ubuntu VM");
+    expect(screen.queryAllByRole("button", { name: /^Add to canvas/ })).toHaveLength(0);
+    expect(screen.getByText("Drag devices onto canvas")).toBeInTheDocument();
+  });
+
+  it("Enter on a row's button sends that row's item, one request kind per section", async () => {
+    const device = makeDevice({ id: "d1", name: "fw-1" });
+    stubAll([device]);
+    const onAdd = vi.fn(() => true);
+    renderWithProviders(<EquipmentBrowser onAddToCanvas={onAdd} />);
+
+    const deviceButton = await screen.findByRole("button", { name: "Add to canvas: fw-1" });
+    deviceButton.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onAdd).toHaveBeenLastCalledWith({ kind: "device", device });
+
+    (await screen.findByRole("button", { name: "Add to canvas: Ubuntu VM" })).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onAdd).toHaveBeenLastCalledWith({
+      kind: "dynamicTemplate",
+      template: { id: "dyn-1", name: "Ubuntu VM", icon: null },
+    });
+
+    screen.getByRole("button", { name: "Add to canvas: Subnet" }).focus();
+    await userEvent.keyboard(" ");
+    expect(onAdd).toHaveBeenLastCalledWith({ kind: "networkElement", element_type: "subnet", label: "Subnet" });
+    expect(onAdd).toHaveBeenCalledTimes(3);
+  });
+
+  it("an unavailable device's button stays focusable, says why, and sends nothing", async () => {
+    stubAll([makeDevice({ id: "d1", name: "busy-fw", status: "RESERVED" })]);
+    const onAdd = vi.fn(() => true);
+    renderWithProviders(<EquipmentBrowser onAddToCanvas={onAdd} />);
+
+    const button = await screen.findByRole("button", { name: "Add to canvas: busy-fw" });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).not.toBeDisabled();
+    expect(button).toHaveAccessibleDescription("Not available: RESERVED");
+    button.focus();
+    expect(button).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await userEvent.click(button);
+    expect(onAdd).not.toHaveBeenCalled();
+  });
+
+  it("addDisabled disables every add button", async () => {
+    stubAll([makeDevice({ id: "d1", name: "fw-1" })]);
+    renderWithProviders(<EquipmentBrowser onAddToCanvas={() => true} addDisabled />);
+
+    expect(await screen.findByRole("button", { name: "Add to canvas: fw-1" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "Add to canvas: Ubuntu VM" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add to canvas: Subnet" })).toBeDisabled();
+  });
+
+  it("after a device is added, focus moves to the next row's button, then the last row's, then the search field", async () => {
+    stubAll([
+      makeDevice({ id: "d1", name: "fw-1" }),
+      makeDevice({ id: "d2", name: "fw-2" }),
+      makeDevice({ id: "d3", name: "fw-3" }),
+    ]);
+    renderWithProviders(<Harness onAdd={() => true} />);
+
+    (await screen.findByRole("button", { name: "Add to canvas: fw-1" })).focus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add to canvas: fw-2" })).toHaveFocus());
+    expect(screen.queryByText("fw-1")).not.toBeInTheDocument();
+
+    screen.getByRole("button", { name: "Add to canvas: fw-3" }).focus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add to canvas: fw-2" })).toHaveFocus());
+
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByLabelText("Search devices")).toHaveFocus());
+  });
+
+  it("when the canvas refuses the add, the row stays and focus stays on its button", async () => {
+    stubAll([makeDevice({ id: "d1", name: "fw-1" }), makeDevice({ id: "d2", name: "fw-2" })]);
+    renderWithProviders(<Harness onAdd={() => false} />);
+
+    const button = await screen.findByRole("button", { name: "Add to canvas: fw-1" });
+    button.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByText("fw-1")).toBeInTheDocument();
+    expect(button).toHaveFocus();
+  });
+
+  it("a refused add never moves focus later, when that device leaves the list some other way", async () => {
+    stubAll([makeDevice({ id: "d1", name: "fw-1" }), makeDevice({ id: "d2", name: "fw-2" })]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const ui = (ids: string[]) => (
+      <QueryClientProvider client={client}>
+        <EquipmentBrowser canvasDeviceIds={ids} onAddToCanvas={() => false} />
+      </QueryClientProvider>
+    );
+    const view = render(ui([]));
+
+    const button = await screen.findByRole("button", { name: "Add to canvas: fw-1" });
+    button.focus();
+    await userEvent.keyboard("{Enter}");
+    // The device reaches the canvas by a drag instead.
+    view.rerender(ui(["d1"]));
+    await waitFor(() => expect(screen.queryByText("fw-1")).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Add to canvas: fw-2" })).not.toHaveFocus();
   });
 });

@@ -1,11 +1,55 @@
-import { useState, useDeferredValue, useMemo } from "react";
-import type { LucideIcon } from "lucide-react";
+import { useState, useDeferredValue, useEffect, useId, useMemo, useRef } from "react";
+import { Plus, type LucideIcon } from "lucide-react";
 import { useAllDevices } from "@/api/inventory";
 import { useTemplates } from "@/api/templates";
 import { NETWORK_ELEMENT_TYPES } from "@/lib/networkElements";
 import type { Device, TopologyType } from "@/types/device.types";
 import type { DeviceTemplate } from "@/types/template.types";
 import type { NetworkElementType } from "@/types/topology.types";
+import { ADD_TO_CANVAS_HINT, addToCanvasLabel, type CanvasAddRequest } from "@/lib/canvasAdd";
+
+interface AddProps {
+  // Absent: the canvas is read-only, and no add button renders at all.
+  onAdd?: () => void;
+  // True while the canvas is not ready to take a node.
+  disabled?: boolean;
+}
+
+function AddToCanvasButton({
+  name,
+  onAdd,
+  disabled,
+  unavailableReason,
+  index,
+}: AddProps & { name: string; unavailableReason?: string; index?: number }) {
+  const reasonId = useId();
+  if (!onAdd) return null;
+  const blocked = Boolean(unavailableReason);
+  return (
+    <>
+      <button
+        type="button"
+        data-add-to-canvas={index}
+        onClick={() => {
+          if (!blocked) onAdd();
+        }}
+        disabled={disabled}
+        aria-disabled={blocked || undefined}
+        aria-describedby={blocked ? reasonId : undefined}
+        aria-label={addToCanvasLabel(name)}
+        title={blocked ? unavailableReason : "Add to canvas"}
+        className="shrink-0 inline-flex items-center justify-center w-6 h-6 rounded text-gray-600 hover:text-blue-700 hover:bg-white cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600 disabled:opacity-40 disabled:cursor-not-allowed aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
+      >
+        <Plus className="w-4 h-4" aria-hidden="true" />
+      </button>
+      {blocked && (
+        <span id={reasonId} className="sr-only">
+          {unavailableReason}
+        </span>
+      )}
+    </>
+  );
+}
 
 function TemplateIcon({ device }: { device: Device }) {
   if (device.template_icon) {
@@ -20,7 +64,7 @@ function TemplateIcon({ device }: { device: Device }) {
   return <span className="inline-block w-5 h-5 bg-gray-300 rounded" />;
 }
 
-function DeviceCard({ device }: { device: Device }) {
+function DeviceCard({ device, onAdd, disabled, index }: { device: Device; index: number } & AddProps) {
   const isAvailable = device.status === "AVAILABLE";
 
   const onDragStart = (e: React.DragEvent) => {
@@ -63,11 +107,22 @@ function DeviceCard({ device }: { device: Device }) {
       >
         {device.topology_type === "PHYSICAL" ? "PHY" : "CLD"}
       </span>
+      {/* Issue #1323: the keyboard way to do what the drag does. An
+          unavailable device refuses the add the way it refuses the drag,
+          and says why to assistive technology (aria-disabled keeps it
+          focusable so the reason is reachable). */}
+      <AddToCanvasButton
+        name={device.name}
+        onAdd={onAdd}
+        disabled={disabled}
+        index={index}
+        unavailableReason={isAvailable ? undefined : `Not available: ${device.status}`}
+      />
     </div>
   );
 }
 
-function DynamicTemplateCard({ template }: { template: DeviceTemplate }) {
+function DynamicTemplateCard({ template, onAdd, disabled }: { template: DeviceTemplate } & AddProps) {
   const onDragStart = (e: React.DragEvent) => {
     e.dataTransfer.setData(
       "application/herd-dynamic-template",
@@ -93,6 +148,7 @@ function DynamicTemplateCard({ template }: { template: DeviceTemplate }) {
         <p className="text-xs text-gray-500 truncate">Hypervisor-backed</p>
       </div>
       <span className="text-xs px-1 py-0.5 rounded shrink-0 bg-purple-200 text-purple-800">DYN</span>
+      <AddToCanvasButton name={template.name} onAdd={onAdd} disabled={disabled} />
     </div>
   );
 }
@@ -101,11 +157,13 @@ function NetworkElementCard({
   type,
   label,
   icon: Icon,
+  onAdd,
+  disabled,
 }: {
   type: NetworkElementType;
   label: string;
   icon: LucideIcon;
-}) {
+} & AddProps) {
   const onDragStart = (e: React.DragEvent) => {
     e.dataTransfer.setData(
       "application/herd-network-element",
@@ -128,6 +186,7 @@ function NetworkElementCard({
         <p className="text-sm font-medium truncate">{label}</p>
         <p className="text-xs text-gray-500 truncate">Reachability hub</p>
       </div>
+      <AddToCanvasButton name={label} onAdd={onAdd} disabled={disabled} />
     </div>
   );
 }
@@ -148,9 +207,19 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
 
 interface EquipmentBrowserProps {
   canvasDeviceIds?: string[];
+  // Issue #1323: places a row's item on the canvas without a drag, and says
+  // whether the canvas took it. Absent (a read-only canvas), no row offers an
+  // add button.
+  onAddToCanvas?: (request: CanvasAddRequest) => boolean;
+  // True while the canvas cannot take a node yet: every add button is disabled.
+  addDisabled?: boolean;
 }
 
-export function EquipmentBrowser({ canvasDeviceIds = [] }: EquipmentBrowserProps) {
+export function EquipmentBrowser({
+  canvasDeviceIds = [],
+  onAddToCanvas,
+  addDisabled = false,
+}: EquipmentBrowserProps) {
   const [templateFilter, setTemplateFilter] = useState("");
   const [topoFilter, setTopoFilter] = useState<TopologyType | "">("");
   const [search, setSearch] = useState("");
@@ -189,6 +258,31 @@ export function EquipmentBrowser({ canvasDeviceIds = [] }: EquipmentBrowserProps
     });
   }, [devices, canvasIdSet, showReserved]);
 
+  // Issue #1323: a device the add button placed leaves this list (the canvas
+  // hides it, TOPO-UI-3), and the button that had focus goes with it. Focus
+  // moves to the add button now at the same position (the next row), the last
+  // one when the list got shorter than that, or the search field when the
+  // list is empty, so a keyboard user can keep adding without starting over.
+  const listRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const pendingFocusRef = useRef<{ deviceId: string; index: number } | null>(null);
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    if (filteredDevices.some((d) => d.id === pending.deviceId)) return;
+    pendingFocusRef.current = null;
+    const buttons = listRef.current?.querySelectorAll<HTMLButtonElement>("button[data-add-to-canvas]") ?? [];
+    const next = buttons[Math.min(pending.index, buttons.length - 1)];
+    (next ?? searchRef.current)?.focus();
+  }, [filteredDevices]);
+
+  const addDevice = (device: Device, index: number) => {
+    if (!onAddToCanvas) return;
+    if (onAddToCanvas({ kind: "device", device })) {
+      pendingFocusRef.current = { deviceId: device.id, index };
+    }
+  };
+
   return (
     <div className="flex flex-col w-56 max-h-[70vh] bg-gray-50 rounded-lg overflow-hidden">
       {/* Header */}
@@ -199,6 +293,7 @@ export function EquipmentBrowser({ canvasDeviceIds = [] }: EquipmentBrowserProps
         <label htmlFor="eq-search" className="sr-only">Search devices</label>
         <input
           id="eq-search"
+          ref={searchRef}
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
@@ -248,7 +343,7 @@ export function EquipmentBrowser({ canvasDeviceIds = [] }: EquipmentBrowserProps
       </div>
 
       {/* Device list */}
-      <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+      <div ref={listRef} className="flex-1 overflow-y-auto p-2 space-y-1.5">
         {isLoading && (
           <p role="status" aria-live="polite" className="text-xs text-gray-500 text-center py-4">Loading devices...</p>
         )}
@@ -266,8 +361,14 @@ export function EquipmentBrowser({ canvasDeviceIds = [] }: EquipmentBrowserProps
           !(inventoryEmpty && !hasActiveFilter) && (
             <p className="text-xs text-gray-400 text-center py-4">No devices found</p>
           )}
-        {filteredDevices.map((device) => (
-          <DeviceCard key={device.id} device={device} />
+        {filteredDevices.map((device, index) => (
+          <DeviceCard
+            key={device.id}
+            device={device}
+            index={index}
+            onAdd={onAddToCanvas ? () => addDevice(device, index) : undefined}
+            disabled={addDisabled}
+          />
         ))}
       </div>
 
@@ -287,7 +388,20 @@ export function EquipmentBrowser({ canvasDeviceIds = [] }: EquipmentBrowserProps
           {showDynamic && (
             <div className="px-2 pb-2 space-y-1.5 max-h-40 overflow-y-auto">
               {dynamicTemplates.map((t) => (
-                <DynamicTemplateCard key={t.id} template={t} />
+                <DynamicTemplateCard
+                  key={t.id}
+                  template={t}
+                  onAdd={
+                    onAddToCanvas
+                      ? () =>
+                          onAddToCanvas({
+                            kind: "dynamicTemplate",
+                            template: { id: t.id, name: t.name, icon: t.icon },
+                          })
+                      : undefined
+                  }
+                  disabled={addDisabled}
+                />
               ))}
             </div>
           )}
@@ -310,7 +424,23 @@ export function EquipmentBrowser({ canvasDeviceIds = [] }: EquipmentBrowserProps
         {showNetworkElements && (
           <div className="px-2 pb-2 space-y-1.5">
             {NETWORK_ELEMENT_TYPES.map((entry) => (
-              <NetworkElementCard key={entry.type} type={entry.type} label={entry.label} icon={entry.icon} />
+              <NetworkElementCard
+                key={entry.type}
+                type={entry.type}
+                label={entry.label}
+                icon={entry.icon}
+                onAdd={
+                  onAddToCanvas
+                    ? () =>
+                        onAddToCanvas({
+                          kind: "networkElement",
+                          element_type: entry.type,
+                          label: entry.label,
+                        })
+                    : undefined
+                }
+                disabled={addDisabled}
+              />
             ))}
           </div>
         )}
@@ -318,7 +448,9 @@ export function EquipmentBrowser({ canvasDeviceIds = [] }: EquipmentBrowserProps
 
       {/* Legend */}
       <div className="px-3 py-2 border-t border-gray-200 bg-white">
-        <p className="text-xs text-gray-400 mb-1">Drag devices onto canvas</p>
+        <p className="text-xs text-gray-500 mb-1">
+          {onAddToCanvas ? ADD_TO_CANVAS_HINT : "Drag devices onto canvas"}
+        </p>
         <div className="flex gap-2">
           <span className="flex items-center gap-1 text-xs">
             <span className="w-2 h-2 rounded-full bg-blue-400 inline-block" />

@@ -121,6 +121,12 @@ one per area; all ten areas are written.
   distinct wires (issue #531). The per-line layer is a canvas annotation only, by
   decision (ADR 0009 option C): provisioning derives L2 VLAN membership and L3 route
   adjacency from the resolved path hops, not from the layer recorded on the line.
+  Building needs no pointer (issue #1323): each palette card has an "Add to canvas"
+  button that places it at the canvas centre (or the nearest free spot), nodes are
+  selected from the keyboard (Enter, then Control or Command plus Enter for a second),
+  and a toolbar "Connect selected" opens the wiring dialog for the two selected nodes.
+  Line labels meet the WCAG 4.5:1 text contrast, and the layer badge keeps its layer
+  color.
 - **Physical and cloud topology separation** (Shipped): physical and cloud devices
   cannot be mixed in a single topology, enforced at database, service, and UI
   layers.
