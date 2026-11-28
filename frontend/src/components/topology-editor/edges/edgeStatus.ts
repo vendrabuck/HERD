@@ -5,6 +5,31 @@ import { invalidEdgeReasonText } from "@/lib/edgeProblems";
 export const INVALID_STROKE = "#ef4444";
 const VALID_PATH_STROKE = "#22c55e";
 
+// Issue #1323: the colors of the TEXT a canvas line's labels render, kept
+// apart from the stroke colors above. The strokes are the Tailwind 500 tones
+// (2.3:1 to 3.8:1 on white), which fail the 4.5:1 that small text needs (WCAG
+// 1.4.3); every label text takes a 700 or darker tone instead, and the stroke
+// stays on the line itself. EDGE_LABEL_TEXT_COLORS below lists every one, and
+// the contrast test checks each against EDGE_LABEL_BACKGROUND.
+export const EDGE_LABEL_BACKGROUND = "#ffffff";
+export const EDGE_STATUS_TEXT = { valid: "#15803d", invalid: "#b91c1c" } as const;
+// A fork version diff overlay (issue #622) colors the line and its status
+// label "added" or "removed".
+export const EDGE_DIFF_STROKE = { added: "#16a34a", removed: "#dc2626" } as const;
+export const EDGE_DIFF_TEXT = { added: "#15803d", removed: "#b91c1c" } as const;
+// The port-pair label carries no state, so it is neutral gray-700.
+export const EDGE_PORT_LABEL_TEXT = "#374151";
+// The bundle's count badge when no member is invalid (gray-900).
+export const EDGE_NEUTRAL_TEXT = "#111827";
+
+export const EDGE_LABEL_TEXT_COLORS: readonly string[] = [
+  ...Object.values(LAYER_STYLES).map((s) => s.labelText),
+  ...Object.values(EDGE_STATUS_TEXT),
+  ...Object.values(EDGE_DIFF_TEXT),
+  EDGE_PORT_LABEL_TEXT,
+  EDGE_NEUTRAL_TEXT,
+];
+
 export interface EdgeStrokeInfo {
   stroke: string;
   // True when the edge fails validation (an uncabled port or an unreachable
@@ -13,6 +38,9 @@ export interface EdgeStrokeInfo {
   // Matches the inline label LayerEdge renders under the layer badge: null
   // when there is nothing to say yet (pathValid unresolved).
   statusLabel: string | null;
+  // The status label's text color (issue #1323), null exactly when
+  // statusLabel is null.
+  statusTextColor: string | null;
   // Hover text for the status label (issue #1066), set only when the reason
   // came from the server's check of the draft rather than the client's own.
   statusTitle?: string;
@@ -37,7 +65,12 @@ export function resolveEdgeStroke(data: LayerEdgeData | undefined): EdgeStrokeIn
   const baseStroke = (LAYER_STYLES[layer] ?? LAYER_STYLES.L2).stroke;
 
   if (data?.portsCabled === false) {
-    return { stroke: INVALID_STROKE, isInvalid: true, statusLabel: "uncabled port" };
+    return {
+      stroke: INVALID_STROKE,
+      isInvalid: true,
+      statusLabel: "uncabled port",
+      statusTextColor: EDGE_STATUS_TEXT.invalid,
+    };
   }
   // Issue #1066: the fork canvas PUT's own verdict on this line. It ranks
   // above pathValid because a reachable device pair says nothing about the
@@ -49,6 +82,7 @@ export function resolveEdgeStroke(data: LayerEdgeData | undefined): EdgeStrokeIn
       stroke: INVALID_STROKE,
       isInvalid: true,
       statusLabel: text,
+      statusTextColor: EDGE_STATUS_TEXT.invalid,
       statusTitle: `The last draft check reported this line: ${text}. Committing does not wire it.`,
     };
   }
@@ -57,10 +91,63 @@ export function resolveEdgeStroke(data: LayerEdgeData | undefined): EdgeStrokeIn
       stroke: VALID_PATH_STROKE,
       isInvalid: false,
       statusLabel: `${data?.pathHopCount ?? 0} hops`,
+      statusTextColor: EDGE_STATUS_TEXT.valid,
     };
   }
   if (data?.pathValid === false) {
-    return { stroke: INVALID_STROKE, isInvalid: true, statusLabel: "no path" };
+    return {
+      stroke: INVALID_STROKE,
+      isInvalid: true,
+      statusLabel: "no path",
+      statusTextColor: EDGE_STATUS_TEXT.invalid,
+    };
   }
-  return { stroke: baseStroke, isInvalid: false, statusLabel: null };
+  return { stroke: baseStroke, isInvalid: false, statusLabel: null, statusTextColor: null };
+}
+
+export interface LayerEdgeLabel {
+  // The line's stroke: the status (or diff) color, else the layer's.
+  stroke: string;
+  layerLabel: string;
+  // Always the layer's own text color, whatever the status (issue #1323).
+  layerTextColor: string;
+  portTextColor: string;
+  statusLabel: string | null;
+  statusTextColor: string | null;
+  statusTitle?: string;
+}
+
+/**
+ * What LayerEdge paints for a line: the stroke and every label's text and
+ * color. A fork version diff overlay (issue #622) takes over the stroke and
+ * the status label: path validity is not meaningful for a historical
+ * snapshot, and green or red says "changed" more directly there than the
+ * layer's usual color would. The layer badge keeps the layer's color in every
+ * case (issue #1323).
+ */
+export function resolveLayerEdgeLabel(data: LayerEdgeData | undefined): LayerEdgeLabel {
+  const layer: EdgeLayerType = data?.layer ?? "L2";
+  const layerStyle = LAYER_STYLES[layer] ?? LAYER_STYLES.L2;
+  const path = resolveEdgeStroke(data);
+  const diffStatus = data?.diffStatus;
+  const base = {
+    layerLabel: layerStyle.label,
+    layerTextColor: layerStyle.labelText,
+    portTextColor: EDGE_PORT_LABEL_TEXT,
+  };
+  if (diffStatus === "added" || diffStatus === "removed") {
+    return {
+      ...base,
+      stroke: EDGE_DIFF_STROKE[diffStatus],
+      statusLabel: diffStatus,
+      statusTextColor: EDGE_DIFF_TEXT[diffStatus],
+    };
+  }
+  return {
+    ...base,
+    stroke: path.stroke,
+    statusLabel: path.statusLabel,
+    statusTextColor: path.statusTextColor,
+    statusTitle: path.statusTitle,
+  };
 }

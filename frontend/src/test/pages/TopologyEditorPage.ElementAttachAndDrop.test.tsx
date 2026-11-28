@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, waitFor, fireEvent, act } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, act, createEvent } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -163,12 +163,23 @@ async function renderPageWithCanvas(nodes: Node<CanvasNodeData>[]) {
   return view;
 }
 
+// Every drop lands at the pointer (321, 123). The mocked ReactFlow registers
+// no DOM node, so screenToFlowPosition returns the screen point as is, and the
+// node's position is exactly the pointer's (TOPO-UI-4: a drop goes where it is
+// dropped, never through the keyboard add's free-slot search).
+const DROP_POINT = { x: 321, y: 123 };
+
 function dropDevice(payload: string) {
-  fireEvent.drop(screen.getByTestId("react-flow"), {
+  const target = screen.getByTestId("react-flow");
+  const ev = createEvent.drop(target, {
     dataTransfer: {
       getData: (type: string) => (type === "application/herd-device" ? payload : ""),
     },
   });
+  // jsdom's DragEvent ignores clientX and clientY in its init dict.
+  Object.defineProperty(ev, "clientX", { value: DROP_POINT.x });
+  Object.defineProperty(ev, "clientY", { value: DROP_POINT.y });
+  fireEvent(target, ev);
 }
 
 // A device dropped after a drop that must add nothing: its node is the sign
@@ -228,6 +239,21 @@ describe("TopologyEditorPage plain device drag-drop", () => {
     });
     const node = useTopologyStore.getState().nodes.find((n) => n.type === "deviceNode")!;
     expect((node.data as { label: string }).label).toBe("new-switch");
+    expect(node.position).toEqual(DROP_POINT);
+  });
+
+  it("a device dropped onto an occupied spot still lands exactly on the pointer", async () => {
+    server.use(...baseHandlers());
+    const occupant = { ...deviceNode("n-occupant", "d-occupant"), position: { ...DROP_POINT } };
+    await renderPageWithCanvas([occupant]);
+
+    dropDevice(SENTINEL_DEVICE);
+    await waitFor(() => expect(nodeDeviceIds()).toContain("d-sentinel"));
+
+    const dropped = useTopologyStore
+      .getState()
+      .nodes.find((n) => (n.data as { device?: { id?: string } }).device?.id === "d-sentinel")!;
+    expect(dropped.position).toEqual(DROP_POINT);
   });
 
   it("dropping a device already on the canvas is a no-op (no duplicate node)", async () => {

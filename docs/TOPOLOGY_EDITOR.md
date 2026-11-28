@@ -33,8 +33,8 @@ A network element models infrastructure that is not a device with ports and not 
 
 The palette's **Network elements** section holds four fixed types, each its own drag card: **VLAN segment**, **Subnet**, **External cloud**, **Patch trunk**. Unlike dynamic templates, this section is not fetched from anything, so it is never absent and never needs an admin to publish something first.
 
-1. Drag a type card onto the canvas. It drops in as a dashed, neutral-gray node with an editable label (double-click to rename) and exactly one connection point. Dropping the same type twice is fine; a topology can carry two distinct VLAN segments, each its own node.
-2. Draw a line from a device's handle to the element to open the **Attach** dialog, a single port column for that one device (there is no second device-shaped side, since an element has no ports of its own). Select one or more ports, then **Attach**; every selected port becomes its own attachment line to the element, added in one step.
+1. Drag a type card onto the canvas, or press its `+` button. It drops in as a dashed, neutral-gray node with an editable label (double-click to rename) and exactly one connection point. Dropping the same type twice is fine; a topology can carry two distinct VLAN segments, each its own node.
+2. Draw a line from a device's handle to the element (or select the device and the element and press **Connect selected**) to open the **Attach** dialog, a single port column for that one device (there is no second device-shaped side, since an element has no ports of its own). Select one or more ports, then **Attach**; every selected port becomes its own attachment line to the element, added in one step.
 3. Ports already used elsewhere on the canvas, by a device-to-device line or by another attachment, are unavailable here too, same rule as the wiring dialog.
 4. Multiple attachments to the same element bundle into one edge with a count badge, exactly like multiple device-to-device connections do.
 5. An element-to-element line is refused with a toast; two segments have no device or port between them, so a line drawn between them would not mean anything.
@@ -47,13 +47,31 @@ CSV export does not carry element attachments (see [BULK_IMPORT_EXPORT.md](BULK_
 
 ## Adding devices
 
-1. Drag a device card from the palette onto the canvas.
-2. The device appears as a node labeled with its name and a small device-type icon.
-3. Drop duplicates are prevented: dropping the same device twice is a no-op.
+1. Drag a device card from the palette onto the canvas, or press the card's `+` button
+   (named `Add to canvas: <device>`), which works from the keyboard too.
+2. The device appears as a node labeled with its name and a small device-type icon. A
+   `+` add lands at the centre of the visible canvas, or on the nearest free spot
+   around it, so adding several in a row never stacks them on one spot.
+3. Drop duplicates are prevented: dropping the same device twice is a no-op, and a card
+   leaves the palette once its device is on the canvas.
 
-Nodes can be repositioned by dragging. Positions are saved with the topology when you save.
+The dynamic template and network element cards have the same `+` button. On a read-only
+canvas (an ended reservation's as-built record, a fork history preview) and while you
+view an older version of a topology, the palette shows no `+` buttons, the toolbar shows
+no **Connect selected**, and a drop adds nothing: Exit preview puts back the canvas you
+had, so anything added there would be lost.
+
+Nodes can be repositioned by dragging, or from the keyboard: Tab to a node, press Enter
+to select it, then use the arrow keys. Positions are saved with the topology when you
+save.
 
 ## Drawing connections
+
+Without a pointer, select the two nodes (Tab to the first and press Enter, Tab to the
+second and press Control+Enter, Command+Enter on macOS) and press **Connect selected** in
+the toolbar. It opens the same surface a drag between them would. The note beside it says
+why it is unavailable (for example "Select one more device to connect" or the topology
+type mismatch) or which pair it will connect.
 
 Click-and-drag from one device's handle to another's to open the **wiring dialog**, titled
 "Wire {source} to {target}". It shows the source device's ports as a column on the left,
@@ -282,12 +300,16 @@ If the AI orchestrator is configured, the toolbar includes a **Use AI** button. 
 ## Keyboard and mouse reference
 
 - Pan: drag empty canvas
-- Select node: click
-- Multi-select: shift-click or drag-box
+- Add to canvas: drag a palette card, or press its `+` button
+- Select node: click, or Tab to it and press Enter or Space
+- Multi-select: Control-click (Command-click on macOS) or Shift-drag a box; from the
+  keyboard, Control+Enter (Command+Enter on macOS) on a focused node
+- Move a selected node: arrow keys (Shift moves further)
 - Delete selected: `Delete` (the editor binds only `Delete`; `Backspace` does not delete)
-- Connect: drag from node handle to another node, opening the wiring dialog; inside the
-  dialog, wire a port pair by dragging between the two columns or clicking a port on each
-  side in turn
+- Connect: drag from node handle to another node, or select two nodes and press
+  **Connect selected**, opening the wiring dialog; inside the dialog, wire a port pair by
+  dragging between the two columns or clicking a port on each side in turn (Tab to a port
+  and press Enter works the same way)
 - Zoom: mouse wheel, or the `+`/`-` controls in the bottom-left of the canvas. The mini-map sits in the bottom-right and is view-only (no zoom buttons of its own).
 
 ## Common issues

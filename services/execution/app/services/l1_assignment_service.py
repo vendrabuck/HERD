@@ -370,18 +370,25 @@ async def freeze_reservation_wiring(
     nothing reads frozen yet, but the marker is durable for the phase 3
     wiring_changed no-op guard. Upsert is read-then-insert with an IntegrityError
     fallback so two terminal events for one reservation cannot both insert.
+
+    `frozen_at` (issue #1501) is stamped with the current time only on the transition
+    to frozen (an insert, or a row read as not frozen): a redelivered terminal event
+    finds the row frozen and leaves the stamp as it was, and a row frozen before the
+    column existed keeps NULL. Two freezes racing on one row that both read it as not
+    frozen each stamp their own time, the later commit's standing.
     """
     res_uuid = _as_uuid(reservation_id)
+    now = datetime.now(timezone.utc)
     result = await db.execute(
         select(ReservationWiringState).where(ReservationWiringState.reservation_id == res_uuid)
     )
     row = result.scalar_one_or_none()
     if row is not None:
-        row.frozen = True
+        _set_frozen(row, now)
         await db.commit()
         return row
 
-    row = ReservationWiringState(reservation_id=res_uuid, frozen=True)
+    row = ReservationWiringState(reservation_id=res_uuid, frozen=True, frozen_at=now)
     db.add(row)
     try:
         await db.commit()
@@ -391,9 +398,16 @@ async def freeze_reservation_wiring(
             select(ReservationWiringState).where(ReservationWiringState.reservation_id == res_uuid)
         )
         row = result.scalar_one()
-        row.frozen = True
+        _set_frozen(row, now)
         await db.commit()
     return row
+
+
+def _set_frozen(row: ReservationWiringState, now: datetime) -> None:
+    """Freeze a loaded wiring state row; stamp `frozen_at` only when it was not frozen."""
+    if not row.frozen:
+        row.frozen_at = now
+    row.frozen = True
 
 
 async def get_wiring_state(

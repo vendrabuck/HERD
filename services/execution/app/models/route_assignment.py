@@ -27,6 +27,20 @@ _active_route_unique = Index(
     postgresql_where=text("status = 'ACTIVE'"),
 )
 
+# Partial index for the retry tick's frozen-wiring warning (issue #1501,
+# frozen_wiring.find_frozen_unsettled): the rows that are not RELEASED, keyed by
+# reservation. RELEASED rows are the retained audit trail and the bulk of the table, so
+# the warning reads only the live and unsettled rows, never the table's history. The
+# predicate is the warning's own test, `status <> 'RELEASED'`, so a row in any status but
+# RELEASED is in the index. Declared here (not only in migration 0022) so
+# Base.metadata.create_all builds it for the SQLite unit-test DB.
+_unreleased_route_reservation = Index(
+    "ix_route_assignments_unreleased_reservation",
+    "reservation_id",
+    sqlite_where=text("status <> 'RELEASED'"),
+    postgresql_where=text("status <> 'RELEASED'"),
+)
+
 
 class RouteAssignment(Base):
     """The provisioned route set for one L3 switch in one reservation.
@@ -58,7 +72,9 @@ class RouteAssignment(Base):
 
     __tablename__ = "route_assignments"
     __table_args__ = (
-        (_active_route_unique, {"schema": _schema}) if _schema else (_active_route_unique,)
+        (_active_route_unique, _unreleased_route_reservation, {"schema": _schema})
+        if _schema
+        else (_active_route_unique, _unreleased_route_reservation)
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
