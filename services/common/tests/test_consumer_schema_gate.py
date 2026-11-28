@@ -309,13 +309,15 @@ def _gate_records(caplog):
     ]
 
 
-@pytest.mark.parametrize("outcome", [False, None], ids=["failed", "no-answer"])
+@pytest.mark.parametrize(
+    "outcome", [False, None, 1], ids=["failed", "no-answer", "truthy-not-True"]
+)
 async def test_a_deferred_start_that_did_not_start_every_consumer_never_logs_started(
     engine, metadata, caplog, outcome
 ):
     """The starter logged its own warning and reported the failure; the gate's last
     word is that the start ran without starting every consumer, never `started`. Only
-    a starter that answers True is reported as started."""
+    a starter that answers exactly True is reported as started, not a truthy other."""
     app = _app()
     starter = _Starter(outcome=outcome)
     await _tables_ready(engine, metadata)
