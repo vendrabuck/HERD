@@ -395,14 +395,15 @@ def _declares_more_than(content_length: str, limit: int) -> bool:
     return len(significant) > len(str(limit)) or int(significant or "0") > limit
 
 
-async def _read_body(response: httpx.Response, limit: int) -> bytes | str:
+async def _read_body(response: httpx.Response, limit: int) -> bytearray | str:
     """The body exactly as received, at most `limit` bytes, or why it is
     refused: "encoded" (a `Content-Encoding` other than identity, never
     decoded) or "too_large" (a declared `Content-Length` over `limit`, refused
     before any byte is read, or more than `limit` bytes received, whatever was
     declared). Reads `aiter_raw`, so httpx decodes nothing: the bytes counted
     are the bytes parsed, and at most `limit` of them plus the one transport
-    read in hand are held."""
+    read in hand are held. The body is returned as the bytearray it was read
+    into, never copied (`json.loads` takes a bytearray), so it is held once."""
     encodings = response.headers.get_list("content-encoding", split_commas=True)
     if any(value.strip().lower() not in ("", "identity") for value in encodings):
         return "encoded"
@@ -414,7 +415,7 @@ async def _read_body(response: httpx.Response, limit: int) -> bytes | str:
         if len(body) + len(chunk) > limit:
             return "too_large"
         body += chunk
-    return bytes(body)
+    return body
 
 
 async def _get_json(url: str, failure_prefix: str, max_bytes: int) -> Any:
@@ -722,7 +723,7 @@ async def _verify_id_token(id_token: str, nonce: str) -> VerifiedIdToken:
 # --- the code exchange ---
 
 
-def _oauth_error_code(body: bytes | str) -> str:
+def _oauth_error_code(body: bytes | bytearray | str) -> str:
     """The registered RFC 6749 error code of a 4xx answer, else "other" (also for
     a body `_read_body` refused, which is never parsed)."""
     if isinstance(body, str):

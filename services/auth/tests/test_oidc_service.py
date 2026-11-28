@@ -52,6 +52,7 @@ import logging
 import ssl
 import string
 import threading
+import tracemalloc
 import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -77,7 +78,7 @@ from herd_common.logging import JSONFormatter
 from httpx import _decoders
 from jwt.warnings import InsecureKeyLengthWarning
 
-from tests._oidc_transport import StreamingMockTransport
+from tests._oidc_transport import TRANSPORT_READ_BYTES, StreamingMockTransport
 
 ISSUER = "https://idp.test/realms/herd"
 DISCOVERY_URL = ISSUER + "/.well-known/openid-configuration"
@@ -1638,6 +1639,40 @@ async def test_a_body_at_the_ceiling_is_read_and_one_byte_over_is_refused(
     raw = _padded(_honest_document(idp, endpoint), limit + over)
     idp.overrides[endpoint] = raw_answer(raw)
     await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_too_large" if over else None)
+
+
+class _SameChunk(httpx.AsyncByteStream):
+    """`count` reads of one bytes object made before the measurement starts, so the
+    only allocations traced are the reader's own."""
+
+    def __init__(self, chunk: bytes, count: int) -> None:
+        self.chunk = chunk
+        self.count = count
+
+    async def __aiter__(self):
+        for _ in range(self.count):
+            yield self.chunk
+
+
+async def test_a_body_read_at_the_ceiling_is_held_once():
+    """IAM-OIDC-40's "at most the ceiling of body bytes, plus the one transport read in
+    hand, is held": a body of exactly the ceiling, in 64 KiB reads, peaks under 1.5
+    times the ceiling (1.06 times on 3.12.12 and 3.14.3), so `_read_body` hands back
+    the buffer it read into and no copy of it. Measured by tracemalloc, which counts
+    allocation sizes, not time. Mutation: returning `bytes(body)` holds the buffer and
+    its copy at once, 2.06 times the ceiling, and fails."""
+    limit = oidc_service.TOKEN_RESPONSE_MAX_BYTES
+    chunk = b" " * TRANSPORT_READ_BYTES
+    assert limit % len(chunk) == 0
+    response = httpx.Response(200, stream=_SameChunk(chunk, limit // len(chunk)))
+    tracemalloc.start()
+    try:
+        body = await oidc_service._read_body(response, limit)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(body) == limit
+    assert peak < limit + limit // 2, peak
 
 
 LYING_LENGTHS = {
