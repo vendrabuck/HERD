@@ -33,7 +33,8 @@ uses StaticPool, which refuses `pool_size` and `max_overflow`).
 
 Statement parameters: every engine is built with `hide_parameters=True`, so the
 text of a database error (and so any log line or traceback that prints it) names
-the statement but not its bound parameters.
+the statement and leaves out SQLAlchemy's list of its bound parameters. The
+driver's own message text is unchanged.
 """
 
 from collections.abc import AsyncGenerator

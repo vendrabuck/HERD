@@ -1063,15 +1063,17 @@ download, delete); routes under `/drivers`. The package format is in
   header names; a POST (the start or the completion of a multipart upload) is tried
   again only when its connection fails (issue #1416). Those are the bounds of one
   request. A storage call is one request, except an upload over 5 MiB, which the
-  MinIO client sends as a multipart upload: a POST to start it, its parts of 5 MiB as
+  MinIO client sends as a multipart upload: a POST to start it, its parts of 5 MiB, the last one smaller, as
   parallel PUTs, a POST to complete it, and, after a failure once it has started, a
   DELETE to abort it. Against a store that accepts connections and never answers, a
-  download, a delete, or an upload of at most 5 MiB ends within 90.4 s (three 30 s
-  attempts and the 0.4 s backoff); a download whose answer stops after its headers
+  download or a delete ends within 90.4 s (three 30 s attempts and the 0.4 s backoff);
+  an upload of at most 5 MiB ends within 135.4 s over plain HTTP (three attempts of a
+  body send of at most 15 s and a 30 s wait, and the 0.4 s backoff); a download whose answer stops after its headers
   ends 30 s after its last bytes (a body read is not tried again); and a multipart
-  upload ends within 30 s when its start goes unanswered, within about 181 s when the
-  start is answered and its parts are not (the parts' 90.4 s, then the abort's
-  90.4 s), and about 120 s after its parts are stored when its completion goes
+  upload ends within 30 s when its start goes unanswered, within about 226 s when the
+  start is answered and its parts are not (the parts' 135.4 s, then the abort's
+  90.4 s) at the default `DRIVER_MAX_SIZE_BYTES` (two parts; with more than three, the
+  parts go in rounds), and about 120 s after its parts are stored when its completion goes
   unanswered (30 s, then the abort's 90.4 s). Apart from a body send over plain HTTP,
   the bounds are on each wait for progress, not on a whole transfer. Execution's
   internal download client (`download_driver_package`) gives up after 30 s without

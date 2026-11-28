@@ -35,18 +35,22 @@ POST again only when its connection fails.
 
 Those bound one request. A storage call is one request, except an upload over 5 MiB
 (minio's MIN_PART_SIZE), which minio sends as a multipart upload: a POST to start it,
-its 5 MiB parts as PUTs in parallel on minio's own threads, a POST to complete it,
-and, after any failure once it has started, a DELETE to abort it. Against a store
+its parts of 5 MiB (the last one smaller) as PUTs in parallel on minio's own threads,
+a POST to complete it, and, after any failure once it has started, a DELETE to abort
+it. Against a store
 that accepts connections and never answers:
 
-- a download, a delete, or an upload of at most 5 MiB ends within three 30 s attempts
-  and the 0.4 s backoff, 90.4 s;
+- a download or a delete ends within three 30 s attempts and the 0.4 s backoff,
+  90.4 s;
+- an upload of at most 5 MiB ends within 135.4 s over plain HTTP: three attempts of a
+  body send of at most 15 s and a 30 s wait, and the 0.4 s backoff;
 - a download whose answer stops after its headers ends 30 s after its last bytes (a
   body read is not tried again);
 - a multipart upload ends within 30 s when its start goes unanswered; within about
-  181 s when the start is answered and the parts are not (the parts' 90.4 s, then the
-  abort's 90.4 s); and about 120 s after its parts are stored when the completion goes
-  unanswered (30 s, then the abort's 90.4 s).
+  226 s when the start is answered and the parts are not (the parts' 135.4 s, then the
+  abort's 90.4 s), at the default `DRIVER_MAX_SIZE_BYTES` (two parts; with more than
+  three, the parts go in rounds); and about 120 s after its parts are stored when the
+  completion goes unanswered (30 s, then the abort's 90.4 s).
 
 Apart from a body send over plain HTTP, these are bounds on each wait for progress,
 not on a whole transfer: a store that keeps sending a few bytes at a time is not cut
