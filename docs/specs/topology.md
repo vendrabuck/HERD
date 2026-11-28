@@ -1528,10 +1528,12 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`excludes devices already placed on the canvas`, `hides exclusive reserved devices when the show-reserved toggle is off`, `refuses to start a drag for an unavailable device card`, `renders dynamic templates in their own section as drag sources`, `drags a card with the application/herd-network-element MIME carrying element_type and a default label`)
 - **TOPO-UI-4.** Dropping a device already on the canvas adds nothing; a dynamic template
   adds one placeholder per template (a re-drop is a no-op, and none in live edit); a
-  network element always adds a new node with a fresh element id. A drop and an "Add to
-  canvas" press go through the same placement function (TOPO-UI-15). \
+  network element always adds a new node with a fresh element id. A drop places its node
+  exactly at the pointer, even onto another node (only an "Add to canvas" press searches
+  for a free slot), and a template re-drop toasts nothing. A drop and an "Add to canvas"
+  press go through the same placement function (TOPO-UI-15). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`onDrop`, `placeCanvasItem`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `a device dropped onto an occupied spot still lands exactly on the pointer`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
 - **TOPO-UI-5.** A line is refused with a toast when either end is a dynamic placeholder,
   when both ends are network elements, or when two devices differ in topology type; a
   device-to-element line opens the attach dialog instead of the wiring dialog. One

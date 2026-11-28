@@ -192,6 +192,7 @@ describe("TopologyEditorPage dynamic placeholders", () => {
     server.use(...baseHandlers());
     renderPage();
     await screen.findByTestId("react-flow");
+    await waitFor(() => expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument());
 
     const payload = JSON.stringify({ id: "dt-1", name: "Ubuntu VM", icon: null });
     dropDynamicTemplate(payload);
@@ -205,6 +206,12 @@ describe("TopologyEditorPage dynamic placeholders", () => {
     // One placeholder per template: the count is edited on the node instead.
     dropDynamicTemplate(payload);
     expect(placeholders()).toHaveLength(1);
+    // A re-drop stays silent; only the keyboard "Add to canvas" says why
+    // (TOPO-UI-15).
+    expect(toastError).not.toHaveBeenCalledWith(
+      "This template already has a placeholder: change its instance count instead",
+      expect.anything(),
+    );
   });
 
   it("refuses a connection to a placeholder with a toast and creates no edge", async () => {
