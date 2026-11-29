@@ -29,11 +29,12 @@ assertion names the rule it pins. Label colors are judged by the 4.5:1
 contrast TOPO-UI-19 promises, measured from the computed styles, never by a
 color copied from the product.
 
-Budgets (each test's timeout marker; expected time on the CI stack in
-brackets): pointer build 60 s [about 10 s], reopen 45 s [about 4 s], bundle
-45 s [about 5 s], live edit 90 s [about 15 s, most of it the reservation
-reaching ACTIVE]; the module teardown waits at most 6 s for the cancelled
-reservation's devices.
+Budgets (each test's timeout marker; the time measured on the CI stack in
+run 46224403113 in brackets): pointer build 60 s [1.9 s, the lab build
+included], reopen 45 s [0.3 s], bundle 45 s [0.4 s], live edit 90 s [0.6 s;
+a booking that starts now is ACTIVE once its POST succeeds, RES-CREATE-14, so
+the poll reads ACTIVE at once]; the module teardown waits at most 6 s for the
+cancelled reservation's devices.
 
 Cleanup: each test's topologies and reservations go in its `cleanup`
 (reservations cancelled first, then topologies deleted, checked); the pointer
