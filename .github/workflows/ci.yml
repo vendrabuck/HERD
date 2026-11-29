@@ -55,14 +55,14 @@ jobs:
       # Scope mirrors the Makefile's lint/format targets: services/ plus the
       # repo-root Python in ROOT_PY (the seedtools package, the image-vs-lock
       # guard script, the manual search index generator, all of tests/, the
-      # driver packages under drivers/, and the restarter under infra/restarter/),
-      # so a style violation there fails CI the same way it fails `make lint`
-      # locally.
+      # driver packages under drivers/, the restarter under infra/restarter/, and the
+      # AI mock under infra/ai-mock/), so a style violation there fails CI the same
+      # way it fails `make lint` locally.
       - name: Lint
-        run: uv run ruff check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/
+        run: uv run ruff check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
       - name: Format check
-        run: uv run ruff format --check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/
+        run: uv run ruff format --check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
       # herd-common's declared closure (issue #1415): every herd_common module
       # imports in an environment of only what services/common/pyproject.toml
@@ -102,7 +102,8 @@ jobs:
 
       # Single pass: pytest runs once with coverage across every service in the
       # Makefile's SERVICES list (plus the repo-root tests/unit suite and the
-      # restarter's suite via the test-root and coverage-restarter prerequisites).
+      # restarter's and the AI mock's suites via the test-root, coverage-restarter,
+      # and coverage-ai-mock prerequisites).
       # This is the pass/fail signal AND the artifact source, so a new service is
       # covered automatically with no edit here.
       # -j4 matches the 4 vCPUs on ubuntu-latest; -Otarget keeps each suite's
@@ -177,10 +178,17 @@ jobs:
   # routed page on the same stack (issue #1303). The rest of e2e and the load
   # test stay in nightly.yml. This job is advisory (not a required status
   # check): requiring it is a one-line ruleset toggle, no workflow change.
+  #
+  # COMPOSE_FILE layers docker-compose.ai-mock.yml over the two default files for
+  # every step (issue #1408): the stack's ai-orchestrator answers from the scripted
+  # AI mock, so the AI tests run, deterministically, instead of skipping, and no
+  # result depends on a model. The value is the Makefile's TEST_STACK_COMPOSE_FILE,
+  # pinned equal by tests/unit/test_ai_mock_wiring.py.
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.override.yml:docker-compose.ai-mock.yml
       # Per-test e2e failure artifacts (screenshot, page, console, traceback) are
       # written under this directory by tests/e2e/conftest.py; pointing it into
       # the workspace lets the failure upload below carry them, as in nightly.yml.

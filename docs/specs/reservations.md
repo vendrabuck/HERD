@@ -1636,7 +1636,7 @@ the full list.
 | `EXPIRY_REMINDER_LEAD_SECONDS` | `3600` | Reminder lead window; `0` disables |
 | `CALENDAR_MAX_SPAN_DAYS` | `366` | Widest calendar window; `0` disables |
 | `PURPOSE_CATEGORIES` | `qa_regression,support_case_replication,feature_development,customer_demo_poc,training,performance_benchmark,other` | Category list, comma-separated |
-| `PURPOSE_CLASSIFY_INTERVAL_SECONDS` | `60` | Purpose loop period (the dev and test override pins `5`) |
+| `PURPOSE_CLASSIFY_INTERVAL_SECONDS` | `60` | Purpose loop period (the dev and test override pins `5`; the AI mock stacks of the gates, CI, and the nightly pin `86400`, issue #1408) |
 | `PURPOSE_CLASSIFY_BATCH_SIZE` | `20` | Rows classified per tick |
 | `PURPOSE_CLASSIFY_MAX_ATTEMPTS` | `3` | Per-row attempt cap for the sweep |
 | `PURPOSE_CLASSIFY_TIMEOUT_SECONDS` | `30.0` | Per-call classifier timeout |

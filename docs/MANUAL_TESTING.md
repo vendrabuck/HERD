@@ -62,8 +62,11 @@ port over ssh (`ssh -L 7900:127.0.0.1:7900 <host>`) and open
 
 - Why manual: output is nondeterministic; quality judgment (sensible
   wiring, plausible port choices) is a human call. The pipeline mechanics
-  (gating, ghost-node review, commit) ARE automated with the AI configured
-  gate skipped when no provider is present.
+  (gating, uploads, resolution, the assistant's tool loop) ARE automated
+  against the scripted AI mock in the gates, CI, and the nightly (issue #1408),
+  which proves the plumbing and nothing about a model's choices; the
+  model-dependent assistant tests are the opt-in `make test-integration-ai`
+  against a stack whose `.env` names a real provider.
 - Cadence: on change to services/ai-orchestrator/ prompts or tools; before
   a demo.
 - Preconditions: vLLM (or hosted key) configured; `/api/ai/status` reports

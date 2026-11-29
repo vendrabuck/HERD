@@ -1,0 +1,75 @@
+# The test stacks' AI provider (issue #1408): a third compose file, layered over
+# docker-compose.yml and docker-compose.override.yml only by the stacks that decide a
+# result. The gates (`make master`, `make everything`) export COMPOSE_FILE with all
+# three for their stack phase, and ci.yml's integration job and nightly.yml's
+# full-stack job set the same COMPOSE_FILE in their env block, so every
+# `docker compose` call those stacks make, test code included, reads this file too.
+# `make up`, `make prod`, and the demo never name it. The three spellings are pinned
+# equal by tests/unit/test_ai_mock_wiring.py.
+#
+# What it changes: the ai-orchestrator talks to ai-mock (infra/ai-mock/ai_mock.py), a
+# scripted server that answers every AI request at once with a fixed reply, instead of
+# whatever provider `.env` names; the AI settings a test's outcome depends on are
+# fixed here as literals, so `.env` cannot change them (the assistant's tool loop cap
+# among them: the scripted write flow needs four rounds); the reservations
+# purpose-classify reconciler wakes once a day, so it cannot classify a terminal
+# reservation behind a test that still needs it unclassified (classification in these
+# stacks runs only through the on-demand trigger); and the purpose categories are the
+# default list, since the mock picks the category a purpose text names and the tests
+# expect `qa_regression` and `other`. The values are literals, not ${VAR} lines: no
+# environment variable reaches them, nor does a first-boot config.json (a config.json
+# saved through the config UI outranks them for the keys it holds).
+#
+# Relative paths here resolve from the project directory (the repository root, where
+# docker-compose.yml is), as in every compose file layered over it.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  ai-mock:
+    logging: *default-logging
+    build:
+      context: ./infra/ai-mock
+    networks:
+      - herd-net
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 2s
+
+  ai-orchestrator:
+    logging: *default-logging
+    environment:
+      AI_PROVIDER: anthropic
+      AI_BASE_URL: http://ai-mock:8000
+      AI_API_KEY: ""
+      AI_MODEL: herd-ai-mock
+      AI_CA_CERT: ""
+      AI_TLS_VERIFY: "true"
+      AI_DAILY_TOKEN_QUOTA: "0"
+      AI_PURPOSE_CLASSIFICATION_ENABLED: "true"
+      AI_WRITE_TOOLS_ENABLED: "true"
+      AI_RECIPE_AUTHORING_ENABLED: "false"
+      AI_DOCS_MANUAL_ENABLED: "true"
+      AI_DOCS_WEB_ENABLED: "false"
+      ASSISTANT_MAX_TOOL_ITERATIONS: "8"
+    depends_on:
+      ai-mock:
+        condition: service_healthy
+
+  reservations:
+    logging: *default-logging
+    environment:
+      PURPOSE_CLASSIFY_INTERVAL_SECONDS: "86400"
+      PURPOSE_CATEGORIES: "qa_regression,support_case_replication,feature_development,customer_demo_poc,training,performance_benchmark,other"

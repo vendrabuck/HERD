@@ -2,8 +2,9 @@
 
 Before #1326 the config service image had no `USER` line, so the gateway-routed config
 service ran as root; the other eleven service images switch to `appuser`. This guard
-reads every `services/*/Dockerfile` and the restarter's `infra/restarter/Dockerfile`
-and fails when the user the final stage runs as is root.
+reads every `services/*/Dockerfile`, the restarter's `infra/restarter/Dockerfile`, and
+the AI mock's `infra/ai-mock/Dockerfile` (issue #1408), and fails when the user the final
+stage runs as is root.
 
 The user of a stage is the argument of its last `USER` instruction. A stage with no
 `USER` inherits the user of the stage its `FROM` names when that is an earlier stage of
@@ -22,7 +23,7 @@ still run as root, so an exemption that no longer applies fails until it is remo
 Limits: the user is judged from the Dockerfile text, not a built image, so a base image
 whose default user is not root, a compose `user:` key, and an ENTRYPOINT that drops
 privileges are not seen. The frontend image (nginx, `frontend/Dockerfile`) and the lab
-images under `infra/` other than the restarter are outside the scan.
+images under `infra/` other than the restarter and the AI mock are outside the scan.
 """
 
 from __future__ import annotations
@@ -36,7 +37,8 @@ from tests.unit.test_build_args_wiring import dockerfile_stages
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVICE_DOCKERFILES = sorted((REPO_ROOT / "services").glob("*/Dockerfile"))
 RESTARTER_DOCKERFILE = REPO_ROOT / "infra" / "restarter" / "Dockerfile"
-SCANNED = SERVICE_DOCKERFILES + [RESTARTER_DOCKERFILE]
+AI_MOCK_DOCKERFILE = REPO_ROOT / "infra" / "ai-mock" / "Dockerfile"
+SCANNED = SERVICE_DOCKERFILES + [RESTARTER_DOCKERFILE, AI_MOCK_DOCKERFILE]
 
 ROOT_EXEMPT = {
     "infra/restarter/Dockerfile": (
@@ -97,6 +99,7 @@ def _relative(path: Path) -> str:
 def test_every_service_dockerfile_is_scanned():
     assert len(SERVICE_DOCKERFILES) == 12, [_relative(p) for p in SERVICE_DOCKERFILES]
     assert RESTARTER_DOCKERFILE.is_file()
+    assert AI_MOCK_DOCKERFILE.is_file()
 
 
 @pytest.mark.parametrize("path", SCANNED, ids=_relative)

@@ -107,6 +107,7 @@ LAB = "lab"
 SUITES = {
     "tests/unit": UNIT,
     "infra/restarter/tests": UNIT,
+    "infra/ai-mock/tests": UNIT,
     "services/*/tests": UNIT,
     "services/*/tests/*_live_pg.py": PG_LIVE,
     "services/*/tests/*_live.py": LAB,
@@ -527,7 +528,9 @@ def test_every_table_entry_classifies_a_run():
 
 def test_ordered_unit_suites_are_real_unit_suites_with_a_reason():
     services = _variables()["SERVICES"]
-    real = {"tests/unit", "infra/restarter/tests"} | {f"services/{s}/tests" for s in services}
+    real = {"tests/unit", "infra/restarter/tests", "infra/ai-mock/tests"} | {
+        f"services/{s}/tests" for s in services
+    }
     for suite, remains in ORDERED_UNIT_SUITES.items():
         assert suite in real, suite
         assert remains.strip(), f"{suite} is listed with no reason"

@@ -140,7 +140,7 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   `provider`, `model`, `recipe_authoring`, `degraded`, `reason`, and
   `purpose_classification`. \
   Enforced in: `services/ai-orchestrator/app/main.py` (`ai_status`) \
-  Pinned by: `tests/integration/test_ai_provider_wiring.py` (`test_ai_status_is_unauthenticated`, `test_ai_status_payload_shape_is_stable`)
+  Pinned by: `tests/integration/test_ai_provider_wiring.py` (`test_ai_status_is_unauthenticated`, `test_ai_status_payload_shape_is_stable`, `test_ai_status_on_the_mock_reports_the_configured_provider_exactly`)
 - **AI-PROV-6.** When the settings look configured, the status route probes provider
   construction; a failed probe reports `enabled: false`, `degraded: true`, and `reason`
   set to the exception's class name only, never its message. Unconfigured settings report
@@ -326,12 +326,12 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
 - **AI-UPLOAD-1.** More than `UPLOAD_MAX_FILES` (default 5) file parts answers 400
   `Too many files: ...` before any part is read. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_rejects_too_many_files_without_reading_any`)
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_rejects_too_many_files_without_reading_any`); `tests/integration/test_ai_generate_uploads.py` (`test_files_past_the_count_cap_are_refused`)
 - **AI-UPLOAD-2.** Each part is read in 64 KiB chunks; the read stops with 400 at the chunk
   that takes the part past `UPLOAD_MAX_FILE_BYTES` (default 5 MiB) or the request past
   that size times the file cap. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`, `_UPLOAD_READ_CHUNK_BYTES`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_aborts_streaming_read_past_the_per_file_cap`, `test_generate_rejects_oversized_upload`)
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_aborts_streaming_read_past_the_per_file_cap`, `test_generate_rejects_oversized_upload`); `tests/integration/test_ai_generate_uploads.py` (`test_a_file_at_the_per_file_cap_is_read_and_one_byte_more_is_refused`)
 - **AI-UPLOAD-3.** A part with no filename or no bytes is skipped silently. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_skips_nameless_and_empty_parts`)
@@ -354,7 +354,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
 - **AI-UPLOAD-7.** Extracted text goes to the model ahead of the prompt, framed as
   untrusted context; with no files the prompt is sent alone. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`propose_topology`) \
-  Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_propose_topology_prepends_file_context_when_present`, `test_propose_topology_omits_file_context_wrapper_when_absent`)
+  Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_propose_topology_prepends_file_context_when_present`, `test_propose_topology_omits_file_context_wrapper_when_absent`); `tests/integration/test_ai_generate_uploads.py` (`test_an_honest_pdf_is_read_in_the_container_and_reaches_the_provider`, `test_an_honest_tgz_and_a_text_file_are_read_and_reach_the_provider`)
 - **AI-UPLOAD-8.** A tgz is opened through `herd_common.bounded_tar.open_bounded_tar`
   with `_BoundedTarInfo`, a subclass of the shared `BoundedTarInfo` (the driver readers'
   rules are CFG-LOAD-3 in `device-configuration.md` and INV-DRV-7 in `inventory.md`). A
@@ -411,7 +411,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   members before that one still count and the members after it are never reached
   (issue #1195). \
   Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `MAX_TGZ_ENTRIES`, `TGZ_ENTRY_LIMIT_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_with_exactly_the_entry_ceiling_extracts`, `test_tgz_one_entry_over_the_ceiling_is_refused`, `test_tgz_one_entry_over_the_ceiling_is_refused_whatever_the_members_are`, `test_tgz_entry_flood_is_refused_at_the_member_past_the_ceiling`, `test_tgz_walk_ends_at_a_text_member_after_the_budget_and_not_before`, `test_tgz_ceilings_and_their_refusals_are_the_pinned_values`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_over_the_entry_ceiling_answers_400`)
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_with_exactly_the_entry_ceiling_extracts`, `test_tgz_one_entry_over_the_ceiling_is_refused`, `test_tgz_one_entry_over_the_ceiling_is_refused_whatever_the_members_are`, `test_tgz_entry_flood_is_refused_at_the_member_past_the_ceiling`, `test_tgz_walk_ends_at_a_text_member_after_the_budget_and_not_before`, `test_tgz_ceilings_and_their_refusals_are_the_pinned_values`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_over_the_entry_ceiling_answers_400`); `tests/integration/test_ai_generate_uploads.py` (`test_a_tgz_past_the_entry_ceiling_is_refused`)
 - **AI-UPLOAD-12.** The reader never moves a tgz's decompressed stream past
   `MAX_TGZ_DECOMPRESSED_BYTES` (104,857,600, a fixed ceiling with no setting). The bound is
   on the stream position, so it covers every kind of record: member data that is read,
@@ -562,7 +562,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   allocation fails under RLIMIT_AS. The child does not catch SIGXCPU, so the CPU soft
   limit normally ends it first with the CPU answer. \
   Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`classify`, `Outcome`); `services/ai-orchestrator/app/services/_pdf_child.py` (`_finish`, `caused_by_memory`, `EXIT_CODES`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`); `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_the_status_is_read_strictly`, `test_a_child_that_exits_zero_with_a_malformed_status_is_a_reader_failure`, `test_a_child_that_cannot_start_is_a_reader_failure`, `test_a_child_without_pdfplumber_answers_the_unavailable_400`, `test_a_refusal_logs_its_outcome_word_and_no_file_text`, `test_caused_by_memory_follows_the_chain`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_hostile_pdf_answers_400_with_the_fixed_reason`, `test_read_uploads_maps_the_pdf_reader_outcomes`)
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_the_status_is_read_strictly`, `test_a_child_that_exits_zero_with_a_malformed_status_is_a_reader_failure`, `test_a_child_that_cannot_start_is_a_reader_failure`, `test_a_child_without_pdfplumber_answers_the_unavailable_400`, `test_a_refusal_logs_its_outcome_word_and_no_file_text`, `test_caused_by_memory_follows_the_chain`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_hostile_pdf_answers_400_with_the_fixed_reason`, `test_read_uploads_maps_the_pdf_reader_outcomes`); `tests/integration/test_ai_generate_uploads.py` (`test_a_hostile_pdf_ends_with_the_memory_refusal_and_the_service_stays_up`)
 - **AI-UPLOAD-22.** Every extraction runs under a concurrency cap, in one of two pools of
   the same shape, each service-wide (the service runs one uvicorn process). The `pdf`
   pool runs at most `MAX_CONCURRENT_PDF_READS` (2) children; the `file` pool runs at most
@@ -593,7 +593,10 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   bodies, which hold up to 25 MiB each and whose number nothing caps; the memory limit is
   the backstop for them. If the container reaches the limit, the kernel kills a process in
   it: a child, which answers the "ended by the kernel" 400, or the service, which compose
-  restarts. No test exercises the memory limit or the restart policy. \
+  restarts. No test drives the container to the memory limit, so the kill and the
+  restart policy are exercised by no test; the stack tests of the hostile PDF, the tgz
+  past the entry ceiling, and the upload caps assert that the container is the same one,
+  never restarted, after each refusal (issue #1408). \
   Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`acquire`, `acquire_slot`, `pool_state`, `ReaderBusy`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `_extract_in_thread`, `MAX_CONCURRENT_PDF_READS`, `PDF_SLOT_WAIT_SECONDS`, `MAX_PDF_READ_WAITERS`, `MAX_CONCURRENT_FILE_READS`, `FILE_SLOT_WAIT_SECONDS`, `MAX_FILE_READ_WAITERS`); `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`, `generate`); `docker-compose.yml` (`mem_limit`, `restart`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_at_most_the_cap_of_children_run_at_once`, `test_one_pdf_read_at_a_time_per_user`, `test_every_way_out_of_a_pdf_read_gives_back_its_slot_and_its_user`, `test_a_cancelled_wait_for_a_slot_gives_back_its_place_and_its_user`, `test_in_process_reads_are_capped_and_a_cancelled_one_holds_its_slot`, `test_a_full_waiting_line_is_refused_at_once`, `test_a_second_cancellation_during_cleanup_still_reaps_the_child`, `test_cancellation_at_any_stage_logs_no_unretrieved_exception`); `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_maps_the_pdf_reader_outcomes`)
 - **AI-UPLOAD-23.** An honest PDF reads as it did before issue #1202: the text and the
@@ -1936,16 +1939,23 @@ the upload read chunk (64 KiB).
 |---|---|---|
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
 | Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
-| Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | CI and nightly set no `AI_*` provider, so every test that needs a live model skips there; only the gates, auth, commit, and unconfigured paths run. The tests that judge the model's own tool-call choices carry `@pytest.mark.ai_model` and run in `make test-integration-ai` without `-x`, apart from the fail-fast `make test-integration` (issue #1270), pinned by `tests/unit/test_ai_model_marker_wiring.py` |
-| Stress and load | None | No locust task calls an AI route; a load test would need a provider or a stub provider in the stack. The PDF reader's concurrency cap (AI-UPLOAD-22) is exercised at unit level only |
-| Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_recipe_panel_gate.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`) | The dialog and stream tests skip when the stack has no provider; the gates run |
+| Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_generate_uploads.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
+| Stress and load | None | No locust task calls an AI route. The PDF reader's concurrency cap (AI-UPLOAD-22) is exercised at unit level only; a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
+| Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack the dialog tests run, the classify test asserts the mock's category exactly, and the chat and stream tests need a frontend built with `VITE_AI_CHAT_ENABLED` (off in CI and the nightly) |
 | Measurement | `tests/ai_eval/` (`make ai-eval`) | Opt-in, in no gate (AI-EVAL-1) |
 
-The upload readers (AI-UPLOAD-1 to AI-UPLOAD-25) are reached only by the unit tests and the
-in-process route tests: the gate and CI stacks configure no AI provider, so `/generate`
-answers 503 there before it reads an upload (AI-GEN-2), and no functional test on a running
-stack, integration, load, or browser test reaches them. The compose memory limit and
-restart policy (AI-UPLOAD-22) are exercised by no test.
+The service's provider classes and AIClient are also driven against the mock module itself,
+over real HTTP with each provider's SDK and no stack, by
+`services/ai-orchestrator/tests/test_ai_mock_round_trip.py`.
+
+The upload readers (AI-UPLOAD-1 to AI-UPLOAD-25) were reached only by the unit tests and the
+in-process route tests until issue #1408: the stacks that decided a result configured no AI
+provider, so `/generate` answered 503 there before it read an upload (AI-GEN-2). On the AI
+mock stack `tests/integration/test_ai_generate_uploads.py` sends an honest PDF, an honest
+tgz, a hostile PDF, a tgz past the entry ceiling, a file at and one byte past the per-file
+cap, and one file past the count cap through the gateway to the built image. The aggregate
+cap (AI-UPLOAD-2) cannot be passed through the route without first passing the count or
+the per-file cap, so it stays a unit-level rule.
 
 Not run for this document: nothing was run against a running stack or a real provider. The
 integration, browser, and evaluation suites were read, not run. `test_vllm_live.py` under

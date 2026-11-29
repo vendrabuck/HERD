@@ -508,8 +508,8 @@ def _parse_stream_conversation_id(sse_text: str) -> str | None:
 
 
 @pytest.mark.seeded_skip_ok(
-    "AI provider is not configured on the gate or nightly stack; an environmental "
-    "gate no seed can satisfy"
+    "the streaming chat UI is built only with VITE_AI_CHAT_ENABLED, which the CI and "
+    "nightly frontends leave off; an environmental gate no seed can satisfy"
 )
 def test_assistant_stream_token_by_token(pw_page):
     pw_login(pw_page)

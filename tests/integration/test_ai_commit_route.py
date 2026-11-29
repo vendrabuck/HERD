@@ -113,8 +113,9 @@ async def test_commit_does_not_gate_on_ai_provider(
     admin_client, base_url, user_token, visible_fresh_device
 ):
     """The commit endpoint is data-only; whether or not the AI provider is
-    configured (the CI and gate stacks have no AI_* settings), an authenticated
-    caller's valid proposal commits: 200 with the topology and reservation ids.
+    configured (the CI, nightly, and gate stacks run the AI mock, issue #1408), an
+    authenticated caller's valid proposal commits: 200 with the topology and reservation
+    ids.
 
     Issue #1147: this used to assert only "not 503", which a commit refused for
     any other reason (or a crash answering 500) also satisfied. The device is

@@ -1,0 +1,5 @@
+# Build context of the AI mock image (docker-compose.ai-mock.yml builds it with
+# `context: ./infra/ai-mock`). The image copies one file; everything else here,
+# its tests included, stays out of the context.
+*
+!ai_mock.py

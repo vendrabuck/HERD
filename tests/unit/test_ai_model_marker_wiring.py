@@ -10,9 +10,12 @@ Why (issue #1270): the assistant integration tests that judge a live model's own
 tool-call choices run only on a host with an AI provider, where a small local
 model does not make the same choice every time. `make test-integration` runs
 pytest with `-x`, so one such miss stopped the whole integration suite and the
-gate. Those tests now carry `@pytest.mark.ai_model`; `test-integration` leaves them
-out and `test-integration-ai` runs them without fail-fast, and both gates run both
-targets, so a model miss still fails the gate but no longer hides the rest.
+gate. Those tests carry `@pytest.mark.ai_model`; `test-integration` leaves them out
+and `test-integration-ai` runs them without fail-fast. Since issue #1408 the gate
+stacks run on the scripted AI mock, where the deterministic tests cover the
+product's AI code paths and the `ai_model` tests skip, so `test-integration-ai` is
+an opt-in run against a real provider and no gate runs it: a model's choice can no
+longer turn a gate red.
 
 What it pins:
 
@@ -44,12 +47,15 @@ What it pins:
   `--sw`, `--stepwise-skip`, `--sw-skip` are refused.
 - Each of those two pytest commands passes its failure on (no `;`, `||`, `|`, `&`
   after it, no `-` line prefix) and has no `exit` or `exec` word ahead of it.
-- `master` and `everything` each call `test-integration` and, LATER in the recipe,
-  `test-integration-ai`, through `$(MAKE)`, `$(SUBMAKE)`, or `make`; each call passes
-  its failure on, has no `exit` or `exec` word ahead of it and no variable assigned
-  ahead of it, and carries only its target, options that neither stop it running nor
-  hide its failure, and `COMPOSE_PROJECT_NAME=<value>` (the gate project the
-  neighbouring sub-makes pass). Neither gate may carry a target-specific `SHELL`.
+- `master` and `everything` each call `test-integration` through `$(MAKE)`,
+  `$(SUBMAKE)`, or `make`; the call passes its failure on, has no `exit` or `exec`
+  word ahead of it and no variable assigned ahead of it, and carries only its
+  target, options that neither stop it running nor hide its failure, and
+  `COMPOSE_PROJECT_NAME=<value>` (the gate project the neighbouring sub-makes pass).
+  Neither gate has any command holding a `$(MAKE)`, `$(SUBMAKE)`, or `make` word
+  with `test-integration-ai` among the words after it, whatever else the command
+  carries (a dropped failure, a dry run, a variable, a `{` group). An `echo` of the
+  name is not a call. Neither gate may carry a target-specific `SHELL`.
 
 Limits:
 
@@ -308,6 +314,14 @@ def _calls(command: ShellCommand, target: str) -> bool:
     return command.failure_fails_the_recipe and not command.after_an_exit
 
 
+def _mentions(command: ShellCommand, target: str) -> bool:
+    """Whether a command holds a sub-make word with `target` among the words after it,
+    however it is called (a leading `{`, `(`, or `!` word included)."""
+    words = command.words
+    starts = [i for i, word in enumerate(words) if word in _MAKE_WORDS]
+    return bool(starts) and target in words[starts[0] + 1 :]
+
+
 def gate_problems(makefile_text: str) -> list[str]:
     problems = []
     for gate in GATES:
@@ -315,14 +329,13 @@ def gate_problems(makefile_text: str) -> list[str]:
             problems.append(f"{gate} has a target-specific SHELL")
             continue
         commands = recipe_commands(makefile_text, gate)
-        deterministic = [i for i, c in enumerate(commands) if _calls(c, DETERMINISTIC_TARGET)]
-        ai = [i for i, c in enumerate(commands) if _calls(c, AI_TARGET)]
-        if not deterministic:
+        if not any(_calls(c, DETERMINISTIC_TARGET) for c in commands):
             problems.append(f"{gate} does not run {DETERMINISTIC_TARGET}")
-        if not ai:
-            problems.append(f"{gate} does not run {AI_TARGET}")
-        if deterministic and ai and max(ai) < min(deterministic):
-            problems.append(f"{gate} runs {AI_TARGET} before {DETERMINISTIC_TARGET}")
+        if any(_mentions(c, AI_TARGET) for c in commands):
+            problems.append(
+                f"{gate} runs {AI_TARGET}, the opt-in real-model run; a gate's result must "
+                "not depend on a model's choices (issue #1408)"
+            )
     return problems
 
 
@@ -382,7 +395,7 @@ def test_the_marker_is_registered():
     )
 
 
-def test_the_makefile_splits_the_integration_suite_and_both_gates_run_both_halves():
+def test_the_makefile_splits_the_integration_suite_and_no_gate_runs_the_real_model_half():
     problems = all_makefile_problems(MAKEFILE_PATH.read_text())
     assert not problems, problems
 
@@ -482,14 +495,13 @@ master: gate-clean
 \t@trap '$(MAKE) _master-stack-down' EXIT INT TERM; \\
 \t\t$(MAKE) _master-stack-up && \\
 \t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
-\t\techo "" && echo "=== AI ===" && \\
-\t\t$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
+\t\techo "" && echo "=== E2E ===" && \\
 \t\t$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT)
 
 everything: gate-clean
 \t@ok=0; trap 'true' EXIT INT TERM; \\
 \t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
-\t\t$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
+\t\techo "make test-integration-ai is opt-in" && \\
 \t\tok=1
 
 test-integration:  ## help
@@ -552,55 +564,59 @@ def test_scan_refuses_a_broken_target(old: str, new: str):
     assert all_makefile_problems(text), new
 
 
+_MASTER_E2E = "\t\t$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT)"
+
+
 @pytest.mark.parametrize(
-    ("gate_line", "replacement"),
+    "inserted",
     [
-        # The AI call removed from master.
+        # The opt-in run called the way the gates call their other phases.
+        "$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT)",
+        "make test-integration-ai",
+        "$(SUBMAKE) test-integration-ai",
+        # Called so that its failure is dropped, dry, or with a variable: still run.
+        "{ $(MAKE) test-integration-ai || true; }",
+        "$(MAKE) -n test-integration-ai",
+        "$(MAKE) test-integration-ai SHELL=true",
+        "$(MAKE) test-integration test-integration-ai",
+    ],
+)
+def test_gate_scan_refuses_a_gate_that_runs_the_real_model_half(inserted: str):
+    assert _MASTER_E2E in _SOUND_MAKEFILE
+    text = _SOUND_MAKEFILE.replace(_MASTER_E2E, f"\t\t{inserted} && \\\n{_MASTER_E2E}", 1)
+    assert (
+        "master runs test-integration-ai, the opt-in real-model run; a gate's result must "
+        "not depend on a model's choices (issue #1408)"
+    ) in gate_problems(text), inserted
+
+
+def test_gate_scan_reads_an_echo_of_the_opt_in_target_as_no_run():
+    """The sound everything recipe echoes the target's name; that is not a call."""
+    assert 'echo "make test-integration-ai is opt-in"' in _SOUND_MAKEFILE
+    assert gate_problems(_SOUND_MAKEFILE) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # The deterministic call removed from master.
         (
-            "\t\t$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
-            "\t\t$(MAKE) test-e2e",
-            "\t\t$(MAKE) test-e2e",
+            "\t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
+            '\t\techo "" && echo "=== E2E ==="',
+            '\t\techo "" && echo "=== E2E ==="',
         ),
-        # The AI call in everything made unable to fail the gate.
+        # The deterministic call in everything made unable to fail the gate.
         (
-            "\t\t$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n\t\tok=1",
-            "\t\t{ $(MAKE) test-integration-ai || true; } && \\\n\t\tok=1",
-        ),
-        # A dry run, or a variable that changes what runs.
-        (
-            "$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
-            "\t\t$(MAKE) test-e2e",
-            "$(MAKE) -n test-integration-ai && \\\n\t\t$(MAKE) test-e2e",
-        ),
-        (
-            "$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
-            "\t\t$(MAKE) test-e2e",
-            "$(MAKE) test-integration-ai SHELL=true && \\\n\t\t$(MAKE) test-e2e",
-        ),
-        # The AI call only in an echo.
-        (
-            "$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
-            "\t\t$(MAKE) test-e2e",
-            'echo "$(MAKE) test-integration-ai" && \\\n\t\t$(MAKE) test-e2e',
+            "\t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
+            '\t\techo "make',
+            '\t\t{ $(MAKE) test-integration || true; } && \\\n\t\techo "make',
         ),
     ],
 )
-def test_gate_scan_refuses_a_gate_that_does_not_run_the_ai_half(gate_line: str, replacement: str):
-    assert gate_line in _SOUND_MAKEFILE
-    text = _SOUND_MAKEFILE.replace(gate_line, replacement, 1)
-    assert gate_problems(text), replacement
-
-
-def test_gate_scan_refuses_the_ai_half_before_the_deterministic_half():
-    text = _SOUND_MAKEFILE.replace(
-        "\t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
-        "\t\t$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
-        "\t\tok=1",
-        "\t\t$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
-        "\t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
-        "\t\tok=1",
-    )
-    assert gate_problems(text) == ["everything runs test-integration-ai before test-integration"]
+def test_gate_scan_refuses_a_gate_that_does_not_run_the_deterministic_half(old: str, new: str):
+    assert old in _SOUND_MAKEFILE
+    text = _SOUND_MAKEFILE.replace(old, new, 1)
+    assert any("does not run test-integration" in p for p in gate_problems(text)), new
 
 
 def test_registered_markers_reads_the_name_before_the_colon_and_any_argument():
