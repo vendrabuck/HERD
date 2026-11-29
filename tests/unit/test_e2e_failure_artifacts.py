@@ -1016,6 +1016,11 @@ def test_the_hook_and_the_fixtures_in_a_real_pytest_run(tmp_path, tb_args):
             "pytest",
             "-p",
             "no:cacheprovider",
+            # The inner run models the e2e suite, which runs in file and definition
+            # order (`-p no:randomly` on every e2e command, issue #1568): its
+            # test_b_after file reads what test_a_scenarios left, by design.
+            "-p",
+            "no:randomly",
             "-q",
             "-W",
             "error",
