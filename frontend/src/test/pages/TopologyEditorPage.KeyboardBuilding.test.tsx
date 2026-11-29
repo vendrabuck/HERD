@@ -81,6 +81,7 @@ vi.mock("@/components/topology-editor/ElementAttachDialog", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { NOMINAL_NODE_SIZE, PLACEMENT_GAP } from "@/lib/canvasPlacement";
@@ -155,7 +156,7 @@ function renderPage() {
 async function renderReady(nodes: Node<CanvasNodeData>[] = []) {
   renderPage();
   await screen.findByText("Keyboard topology");
-  await waitFor(() => expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument());
+  await waitForCanvasReady();
   if (nodes.length > 0) {
     act(() => {
       useTopologyStore.setState({ nodes, edges: [], selectedEdgeLayer: "L2" });
@@ -402,7 +403,7 @@ describe("TopologyEditorPage keyboard building waits for the canvas (issue #1323
     await act(async () => {
       release();
     });
-    await waitFor(() => expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument());
+    await waitForCanvasReady();
     expect(browserProps.current?.addDisabled).toBe(false);
     // The load replaced the store; select the pair again on the ready canvas.
     act(() => {

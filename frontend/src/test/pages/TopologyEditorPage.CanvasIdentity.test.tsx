@@ -500,7 +500,8 @@ describe("TopologyEditorPage canvas identity (issue #1315)", () => {
     releaseFork();
     expect(await screen.findByRole("button", { name: "Commit to reservation" })).toBeEnabled();
     expect(canvasNodeIds()).toEqual(["fork-node"]);
-    expect(screen.getByRole("button", { name: "Clear canvas" })).toBeEnabled();
+    // The fork's nodes reach the store before the canvas-ready flag flips. Commit enables in the same render as the flag (both are set in one callback), so this wait matters only under the issue #1588 probe, which delays the flag alone.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Clear canvas" })).toBeEnabled());
     expect(puts).toEqual([]);
   });
 

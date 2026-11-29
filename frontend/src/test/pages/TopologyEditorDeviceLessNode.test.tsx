@@ -59,6 +59,7 @@ vi.mock("@/components/equipment-browser/EquipmentBrowser", () => ({
 
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { CanvasNodeData } from "@/types/topology.types";
@@ -163,6 +164,10 @@ async function openHalfWiredChain() {
   await screen.findByText("Parent topology");
   await waitFor(() => expect(useTopologyStore.getState().nodes).toHaveLength(3));
   await screen.findByTestId("react-flow");
+  // onConnect and the other handlers return at once while the canvas is not
+  // ready, so without this wait a test about a guard behind that check passes
+  // without ever reaching the guard (issue #1588).
+  await waitForCanvasReady();
 }
 
 describe("TopologyEditorPage with a device-less node (issue #989)", () => {

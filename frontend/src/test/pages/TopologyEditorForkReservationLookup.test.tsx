@@ -69,6 +69,7 @@ vi.mock("@/components/topology-editor/LiveEditBar", async () => {
 });
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 
@@ -200,6 +201,8 @@ async function canvasLoaded() {
   await waitFor(() =>
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("new-node"),
   );
+  // The fork's nodes reach the store before the editor accepts input (#1588).
+  await waitForCanvasReady();
 }
 
 beforeAll(() => {
