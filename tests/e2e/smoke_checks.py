@@ -5,8 +5,10 @@ found, as text, empty when the page is sound. It fails a page when:
 
 - the load did not reach network idle (no request for 500 ms) within
   PAGE_TIMEOUT_MS, or the browser ended on another path (a guard redirect);
-- the page's landmark (its heading, or the control that defines it) is not
-  visible within PAGE_TIMEOUT_MS;
+- the page's landmark (its heading, or the control that defines it), or
+  any of the further landmarks the caller names (`also`: on a parameter page,
+  the loaded object's name), is not visible within PAGE_TIMEOUT_MS, or a
+  landmark that names a `value` does not show it within that time;
 - a console message of type `error` or `assert`, or an uncaught exception
   (`pageerror`), arrived between the start of the navigation and the end of
   the checks. Warnings and the other levels do not count. A message is
@@ -17,7 +19,9 @@ found, as text, empty when the page is sound. It fails a page when:
   above, in the same window; a caller excuses one by method, path, and status
   (`AllowedResponse`, each with a reason);
 - the page's last control cannot be brought into view with the mouse wheel,
-  the invariant #1260 pinned at unit level in
+  or a control whose centre is below the viewport has no scroll container
+  around it in a document that does not scroll, the invariant #1260 pinned
+  at unit level in
   `frontend/src/test/pages/pageScrollContainer.test.tsx` (see
   `last_control_problem`), unless the caller names why the page is exempt.
 
@@ -52,7 +56,8 @@ FAILED_RESOURCE_PREFIX = "Failed to load resource: the server responded with a s
 
 # Mouse-wheel driving for the last-control check: one wheel step's delta in
 # pixels, the most steps before giving up, and how many steps in a row may
-# leave the control where it was before the page counts as stuck.
+# scroll nothing (the control stays where it was and no scroll offset on the
+# page changes) before the page counts as stuck.
 WHEEL_DELTA_PX = 400
 MAX_WHEEL_STEPS = 80
 STILL_STEPS = 6
@@ -134,6 +139,8 @@ class LoadProbe:
 def locate(page, landmark: Landmark):
     if landmark.kind == "css":
         return page.locator(landmark.name)
+    if landmark.kind == "text":
+        return page.get_by_text(landmark.name, exact=True)
     if landmark.pattern:
         return page.get_by_role(landmark.kind, name=re.compile(rf"^(?:{landmark.name})$"))
     return page.get_by_role(landmark.kind, name=landmark.name, exact=True)
@@ -147,14 +154,23 @@ def _first_line(exc: BaseException) -> str:
 # Marks the page's last control with data-smoke-last and describes it. A
 # control is a link, button, form field, summary, or an element with a
 # control role or a non-negative tabindex, inside the root, at least 2x2 px,
-# visible, and not inside a dialog, an inert or aria-hidden subtree, or a
-# fixed-position box. A control inside a scroll container nested in the page's
+# visible (`checkVisibility`, so not inside a closed <details>), and not inside
+# a dialog, an inert or aria-hidden subtree, or a fixed-position box. A
+# control inside a scroll container nested in the page's
 # own scroll container stands for that nested container instead (it is
 # reached by scrolling the nested box, a different check): the nested box is
 # then the candidate, and its bottom edge is what must come into view. The
 # last control is the candidate whose bottom edge is lowest at load. A scroll
 # container here is an element whose computed overflow-y is auto or scroll and
 # whose content is taller than its box.
+#
+# Before it marks anything it returns an error when a control's centre is
+# below the viewport while none of the control's ancestors (inside the root or
+# not) is a scroll container and the document does not scroll: nothing can
+# bring that control into view, so the page fails without the wheel being
+# turned, even when an inner list elsewhere on the page holds a lower control
+# and scrolls (the #1260 defect beside a long list, #1303 review). The lowest
+# such control is the one named.
 _MARK_LAST_CONTROL_JS = r"""
 (rootSelector) => {
   const root = rootSelector ? document.querySelector(rootSelector) : document.body;
@@ -175,9 +191,14 @@ _MARK_LAST_CONTROL_JS = r"""
     return (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
       el.scrollHeight > el.clientHeight + 1;
   };
+  // checkVisibility is false inside a closed <details> (its content is
+  // content-visibility: hidden) and for a visibility of hidden or collapse.
+  // content-visibility: auto is not asked about: it skips content merely
+  // because it is off screen, which is exactly where a last control sits.
   const shown = (el) => {
     const box = el.getBoundingClientRect();
-    return box.width >= 2 && box.height >= 2 && getComputedStyle(el).visibility === 'visible';
+    return box.width >= 2 && box.height >= 2 && getComputedStyle(el).visibility === 'visible' &&
+      el.checkVisibility({ visibilityProperty: true });
   };
   const outOfFlow = (el) => {
     for (let a = el; a && a !== root; a = a.parentElement) {
@@ -194,9 +215,46 @@ _MARK_LAST_CONTROL_JS = r"""
     }
     return chain;
   };
+  // Whether the document itself scrolls: the viewport takes the root
+  // element's overflow, or the body's when the root element's is visible.
+  const documentScrolls = () => {
+    const doc = document.scrollingElement || document.documentElement;
+    const html = document.documentElement;
+    const source = getComputedStyle(html).overflowY === 'visible' && document.body
+      ? document.body : html;
+    const overflow = getComputedStyle(source).overflowY;
+    return overflow !== 'hidden' && overflow !== 'clip' && doc.scrollHeight > doc.clientHeight + 1;
+  };
+  const heldByAScroller = (el) => {
+    for (let a = el.parentElement; a; a = a.parentElement) {
+      if (scrolls(a)) return true;
+    }
+    return documentScrolls();
+  };
+  const controls = [...root.querySelectorAll(CONTROLS)].filter((el) => shown(el) && !outOfFlow(el));
+  // A control whose centre is below the viewport, with no scroll container
+  // among its ancestors and a document that does not scroll, can never be
+  // scrolled to, whatever else the wheel moves (an inner list under the wheel
+  // point can hold the lowest control and still scroll). The lowest such
+  // control is reported.
+  let stranded = null;
+  for (const el of controls) {
+    if (heldByAScroller(el)) continue;
+    const box = el.getBoundingClientRect();
+    const centre = box.top + box.height / 2;
+    if (centre >= window.innerHeight && (!stranded || centre > stranded.centre)) {
+      stranded = { el, centre };
+    }
+  }
+  if (stranded) {
+    return {
+      error: `the control ${describe(stranded.el)} cannot be reached with the mouse wheel: ` +
+        `its centre is at y=${Math.round(stranded.centre)}, below the ${window.innerHeight} px ` +
+        'viewport, and no scroll container holds it',
+    };
+  }
   const candidates = new Map();
-  for (const el of root.querySelectorAll(CONTROLS)) {
-    if (!shown(el) || outOfFlow(el)) continue;
+  for (const el of controls) {
     const chain = scrollChain(el);
     if (chain.length >= 2) {
       const nested = chain[chain.length - 2];
@@ -233,11 +291,30 @@ _MARK_LAST_CONTROL_JS = r"""
 # centre (a nested scroll container: 4 px above its bottom edge) is inside the
 # viewport and `elementFromPoint` there returns the control or something inside
 # it. Its own pointer-events are forced on for the probe, so a disabled control
-# styled `pointer-events: none` is still found under the point.
+# styled `pointer-events: none` is still found under the point. Before it
+# measures, it scrolls each overflow-x auto or scroll ancestor sideways so the
+# control is horizontally inside it (a wide table's last column); it never
+# scrolls vertically. It also returns `scrolled`, the summed vertical scroll
+# offset the wheel loop compares.
 _REACH_JS = r"""
 () => {
   const el = document.querySelector('[data-smoke-last]');
   if (!el) return { gone: true };
+  // Sideways only: each overflow-x auto or scroll ancestor that has room to
+  // scroll and holds the control outside its box is scrolled to centre it
+  // (innermost first), as a user would with the horizontal scrollbar; the
+  // vertical position is left to the wheel.
+  for (let a = el.parentElement; a; a = a.parentElement) {
+    const overflowX = getComputedStyle(a).overflowX;
+    if ((overflowX !== 'auto' && overflowX !== 'scroll') || a.scrollWidth <= a.clientWidth) {
+      continue;
+    }
+    const inner = el.getBoundingClientRect();
+    const left = a.getBoundingClientRect().left + a.clientLeft;
+    if (inner.left < left || inner.right > left + a.clientWidth) {
+      a.scrollLeft += inner.left + inner.width / 2 - (left + a.clientWidth / 2);
+    }
+  }
   const box = el.getBoundingClientRect();
   const x = box.left + box.width / 2;
   const y = el.getAttribute('data-smoke-last') === 'scroller'
@@ -253,11 +330,21 @@ _REACH_JS = r"""
   const label = hit
     ? `${hit.tagName.toLowerCase()} "${(hit.textContent || '').trim().slice(0, 40)}"`
     : null;
+  // How far everything on the page has scrolled: the document's offset plus
+  // that of every element whose overflow-y is auto or scroll (an element at
+  // offset 0 adds nothing, so its style is not read).
+  let scrolled = (document.scrollingElement || document.documentElement).scrollTop;
+  for (const e of document.querySelectorAll('*')) {
+    if (e.scrollTop === 0) continue;
+    const overflow = getComputedStyle(e).overflowY;
+    if (overflow === 'auto' || overflow === 'scroll') scrolled += e.scrollTop;
+  }
   return {
     reachable: hit !== null && (hit === el || el.contains(hit)),
     top: box.top,
     bottom: box.bottom,
     hit: label,
+    scrolled,
   };
 }
 """
@@ -289,8 +376,16 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     programmatically, so they cannot prove a scroll defect, see
     docs/specs/TESTING.md), one WHEEL_DELTA_PX step at a time with two
     animation frames after each, until the control is reachable (_REACH_JS),
-    or STILL_STEPS steps in a row leave it where it was, or MAX_WHEEL_STEPS
-    steps have run. `root_selector` None measures the whole document.
+    or STILL_STEPS steps in a row scroll nothing (the control's top and the
+    summed scroll offset of the document and of every overflow-y auto or
+    scroll element are both unchanged, so a step that scrolls an inner list
+    under the wheel point is not still), or MAX_WHEEL_STEPS steps have run.
+    `root_selector` None measures the whole document.
+
+    A control no scroll container holds and whose centre is below the viewport
+    fails the page before the wheel is turned (_MARK_LAST_CONTROL_JS). When the
+    marked control leaves the page during the scroll, it is marked again once;
+    a second departure, or no control left to mark, fails the page.
     """
     info = page.evaluate(_MARK_LAST_CONTROL_JS, root_selector)
     if info.get("error"):
@@ -307,18 +402,24 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
         if state.get("gone"):
             if remarked:
                 return f"the last control, {info['label']}, left the page while it was scrolled"
+            label = info["label"]
             info = page.evaluate(_MARK_LAST_CONTROL_JS, root_selector)
+            if info.get("error"):
+                return info["error"]
+            if info.get("none"):
+                return f"the last control, {label}, left the page while it was scrolled"
             remarked = True
             continue
         if state["reachable"]:
             return None
-        if state["top"] == previous:
+        position = (state["top"], state["scrolled"])
+        if position == previous:
             still += 1
             if still >= STILL_STEPS:
                 break
         else:
             still = 0
-        previous = state["top"]
+        previous = position
         page.mouse.wheel(0, WHEEL_DELTA_PX)
         page.evaluate(_TWO_FRAMES_JS)
     scrollers = ", ".join(info["scrollers"]) or "none"
@@ -331,6 +432,33 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     )
 
 
+def landmark_problem(page, landmark: Landmark) -> str | None:
+    """None when the landmark is visible (and shows its `value`, when it names one).
+
+    A landmark must match exactly one element (the visibility wait fails at
+    once on a strict-mode violation). When the wait fails and the landmark
+    matches more than one element, the problem says how many, rather than the
+    wait's own first line, which hides that cause.
+    """
+    locator = locate(page, landmark)
+    try:
+        expect(locator).to_be_visible(timeout=PAGE_TIMEOUT_MS)
+    except (AssertionError, PlaywrightError) as exc:
+        count = locator.count()
+        if count > 1:
+            return f"{landmark.kind} {landmark.name!r} matches {count} elements, not one"
+        return f"{landmark.kind} {landmark.name!r} did not render: {_first_line(exc)}"
+    if landmark.value:
+        try:
+            expect(locator).to_have_value(landmark.value, timeout=PAGE_TIMEOUT_MS)
+        except (AssertionError, PlaywrightError) as exc:
+            return (
+                f"{landmark.kind} {landmark.name!r} did not show {landmark.value!r}: "
+                f"{_first_line(exc)}"
+            )
+    return None
+
+
 def check_page(
     page,
     url: str,
@@ -339,8 +467,13 @@ def check_page(
     in_layout: bool,
     scroll_exempt: str = "",
     allowed: tuple[AllowedResponse, ...] = (),
+    also: tuple[Landmark, ...] = (),
 ) -> list[str]:
-    """Open `url` in `page` and return every problem found (empty: the page is sound)."""
+    """Open `url` in `page` and return every problem found (empty: the page is sound).
+
+    The last-control check runs only once every landmark rendered: a page
+    that did not render has no last control worth judging.
+    """
     problems: list[str] = []
     probe = LoadProbe(origin_of(url))
     probe.attach(page)
@@ -354,15 +487,16 @@ def check_page(
             )
         if urlsplit(page.url).path != urlsplit(url).path:
             problems.append(f"the browser ended at {page.url}, not at the page it opened")
-        try:
-            expect(locate(page, landmark)).to_be_visible(timeout=PAGE_TIMEOUT_MS)
-        except (AssertionError, PlaywrightError) as exc:
-            problems.append(f"{landmark.kind} {landmark.name!r} did not render: {_first_line(exc)}")
-        else:
-            if not scroll_exempt:
-                problem = last_control_problem(page, LAYOUT_ROOT if in_layout else None)
-                if problem:
-                    problems.append(problem)
+        rendered = True
+        for mark in (landmark, *also):
+            problem = landmark_problem(page, mark)
+            if problem:
+                problems.append(problem)
+                rendered = False
+        if rendered and not scroll_exempt:
+            problem = last_control_problem(page, LAYOUT_ROOT if in_layout else None)
+            if problem:
+                problems.append(problem)
     finally:
         probe.detach(page)
     problems.extend(probe.problems(allowed))

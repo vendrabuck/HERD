@@ -46,6 +46,7 @@ vi.mock("@/components/equipment-browser/EquipmentBrowser", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { useTopologyStore } from "@/stores/topologyStore";
@@ -133,6 +134,9 @@ async function renderEditor() {
     </QueryClientProvider>,
   );
   await screen.findByText("Validation topology");
+  // The editor ignores input, and the load clears the store, until the canvas
+  // is ready (issue #1588).
+  await waitForCanvasReady();
   act(() => {
     useTopologyStore.setState({ nodes: [deviceNode("d-1")], edges: [], selectedEdgeLayer: "L2" });
   });

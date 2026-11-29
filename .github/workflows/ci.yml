@@ -238,13 +238,17 @@ jobs:
 
       # The smoke pass (issue #1303) runs whenever the stack came up healthy,
       # even after a red contract or integration step, so one PR run reports
-      # both. Same browser install as nightly.yml's e2e step.
+      # both. Same browser install as nightly.yml's e2e step. The smoke step
+      # has its own timeout: a step timeout fails the step and the job goes on
+      # to the failure() diagnostics and upload below, while the job's own
+      # timeout cancels the job and they never run.
       - name: Install Playwright browser deps
         if: ${{ !cancelled() && steps.stack-healthy.outcome == 'success' }}
         run: uv run playwright install --with-deps chromium
 
       - name: Smoke pass (Playwright, every routed page)
         if: ${{ !cancelled() && steps.stack-healthy.outcome == 'success' }}
+        timeout-minutes: 10
         run: make test-smoke
 
       # Issue #648: a flake that shows only pytest's assertion (the polled
