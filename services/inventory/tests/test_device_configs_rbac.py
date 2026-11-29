@@ -14,6 +14,7 @@ Two flavors of denial are covered:
 """
 
 import io
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -118,11 +119,16 @@ ANON_ENDPOINTS: list[tuple[str, str, dict | None]] = [
 ]
 
 
+# A UUID left in a route id would change on every collection (issue #1555).
+_UUID_START = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-")
+
+
 def _route_id(method: str, path: str) -> str:
     """The route template as a test id: the random UUIDs above are swapped for their names,
     so the id is the same on every collection (issue #1555)."""
     for value, name in ((_DEV, "{device_id}"), (_VER, "{version_id}"), (_JOB, "{job_id}")):
         path = path.replace(value, name)
+    assert not _UUID_START.search(path), f"a random value has no name in _route_id: {path}"
     return f"{method}-{path}"
 
 
