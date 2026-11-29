@@ -12,15 +12,17 @@ def async_client():
 
 
 @pytest.fixture(autouse=True)
-def _fresh_construction_cache():
+def _fresh_construction_cache(monkeypatch):
     """Each test gets an isolated, expired provider-construction cache.
 
     Without this, the module-level cache (issue #606's rate limit) would
     carry a construction result from one test's settings into the next
-    within the same 30s TTL window.
+    within the same 30s TTL window. monkeypatch puts the module's own cache
+    back after each test, so the last test's verdict does not outlive the
+    file (issue #1568).
     """
     cache = ai_client_module._ProviderConstructionCache()
-    ai_client_module._provider_construction_cache = cache
+    monkeypatch.setattr(ai_client_module, "_provider_construction_cache", cache)
     yield cache
 
 
