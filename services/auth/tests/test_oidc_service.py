@@ -19,6 +19,10 @@ What is pinned:
   feeds every endpoint every body shape and every field the code reads every
   hostile JSON value (856 cases, `test_the_hostile_shape_table_size`), each
   mapped to the outcome the documented rule names;
+- each body is bounded in bytes (issue #1396): at its ceiling it is read, one byte
+  over it is refused, whatever its Content-Length says, a declared length over
+  the ceiling is refused unread, a compressed body is refused undecoded, and a
+  JWKS over 100 keys is refused before any key is built;
 - each request is cut at the overall deadline even when the server never
   answers or stalls mid-body (`test_a_request_that_never_completes_is_cut_at_the_deadline`);
 - discovery and JWKS are cached for 3600 s, and an unknown `kid` refetches the
@@ -40,12 +44,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import hmac
 import json
 import logging
 import ssl
 import string
+import threading
+import tracemalloc
+import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -67,7 +75,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.x509.oid import NameOID
 from herd_common.logging import JSONFormatter
+from httpx import _decoders
 from jwt.warnings import InsecureKeyLengthWarning
+
+from tests._oidc_transport import TRANSPORT_READ_BYTES, StreamingMockTransport
 
 ISSUER = "https://idp.test/realms/herd"
 DISCOVERY_URL = ISSUER + "/.well-known/openid-configuration"
@@ -217,6 +228,14 @@ class TokenSpec:
         return token
 
 
+def token_answer(id_token: str | None) -> bytes:
+    """The fake provider's 200 token answer, exactly as `FakeIdP.handler` sends it.
+    json.dumps escapes non-ASCII (a lone surrogate included) as httpx's json= would
+    not."""
+    body = {"access_token": IDP_ACCESS_TOKEN, "token_type": "Bearer", "id_token": id_token}
+    return json.dumps(body).encode()
+
+
 def json_response(document: Any, status: int = 200) -> httpx.Response:
     """A JSON answer encoded with json.dumps (ASCII-escaped), so a lone surrogate
     in a test document reaches the code under test instead of failing here."""
@@ -272,16 +291,9 @@ class FakeIdP:
         if name == "jwks":
             return json_response(self.jwks)
         if name == "token":
-            # json.dumps escapes non-ASCII (a lone surrogate included) as httpx's
-            # json= would not.
-            body = {
-                "access_token": IDP_ACCESS_TOKEN,
-                "token_type": "Bearer",
-                "id_token": self.id_token,
-            }
             return httpx.Response(
                 200,
-                content=json.dumps(body).encode(),
+                content=token_answer(self.id_token),
                 headers={"content-type": "application/json"},
             )
         return httpx.Response(404, text=IDP_BODY_TEXT)
@@ -314,7 +326,7 @@ def idp(monkeypatch, keys, caplog):
     fake = FakeIdP(keys)
     fake.clock = FakeClock()
     fake.extra_secrets = []
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(fake.handler))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(fake.handler))
     monkeypatch.setattr(oidc_service, "clock", fake.clock)
     oidc_service.reset_caches()
     yield fake
@@ -648,13 +660,15 @@ REFUSALS: dict[str, tuple[Any, str, str | None]] = {
     "token-not-ascii": (_raw_token(lambda keys: "SENTINEL-\u00e9.a.b"), "malformed_token", None),
     "token-lone-surrogate": (_raw_token(lambda keys: "\ud800.a.b"), "malformed_token", None),
     "token-with-space": (_raw_token(lambda keys: "SENTINEL a.b.c"), "malformed_token", None),
-    "header-deeply-nested": (
-        _raw_token(lambda keys: _b64(b"[" * 100_000 + b"]" * 100_000) + ".e30.c2ln"),
+    # Too deep to parse: `test_an_id_token_too_deep_to_parse_is_refused`, at the depth
+    # found on the interpreter that runs it (issue #1538).
+    "header-not-json": (
+        _raw_token(lambda keys: _b64(b"SENTINEL-not-json") + ".e30.c2ln"),
         "malformed_token",
         "DecodeError",
     ),
-    "payload-deeply-nested-and-signed": (
-        _raw_token(lambda keys: signed_raw(keys, b"[" * 100_000 + b"]" * 100_000)),
+    "payload-not-json-and-signed": (
+        _raw_token(lambda keys: signed_raw(keys, b"SENTINEL-not-json")),
         "id_token_invalid",
         "DecodeError",
     ),
@@ -814,10 +828,6 @@ DISCOVERY_FAILURES = {
         _discovery_change(token_endpoint="https://idp.test/\ud800"),
         "discovery_endpoint_invalid",
     ),
-    "status-200-deeply-nested": (
-        _discovery_answer(answers(200, content=b"[" * 100_000 + b"]" * 100_000)),
-        "discovery_not_json",
-    ),
     "connect-error": (_discovery_answer(raises(httpx.ConnectError)), "discovery_transport"),
     "connect-timeout": (_discovery_answer(raises(httpx.ConnectTimeout)), "discovery_transport"),
     "read-timeout": (_discovery_answer(raises(httpx.ReadTimeout)), "discovery_transport"),
@@ -940,7 +950,7 @@ async def test_a_discovery_outage_is_one_request_for_every_queued_sign_in(idp, m
         await asyncio.sleep(0.05)
         raise httpx.ConnectError(IDP_BODY_TEXT, request=request)
 
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(slow_outage))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(slow_outage))
 
     results = await asyncio.gather(
         *(oidc_service.build_authorization_request() for _ in range(8)),
@@ -951,7 +961,7 @@ async def test_a_discovery_outage_is_one_request_for_every_queued_sign_in(idp, m
     assert attempts["discovery"] == 1
 
     # Nothing was stored, so a later sign-in asks the provider again.
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(idp.handler))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(idp.handler))
     await oidc_service.build_authorization_request()
     assert idp.counts["discovery"] == 1
 
@@ -1001,7 +1011,7 @@ async def test_plain_http_is_accepted_only_when_https_is_not_required(idp, monke
             return httpx.Response(200, json=idp.jwks)
         return httpx.Response(200, json={"id_token": idp.id_token})
 
-    monkeypatch.setattr(oidc_service, "transport", httpx.MockTransport(handler))
+    monkeypatch.setattr(oidc_service, "transport", StreamingMockTransport(handler))
     spec = TokenSpec()
     spec.claims["iss"] = http_issuer
     idp.use_token(spec)
@@ -1539,6 +1549,362 @@ async def test_a_request_that_never_completes_is_cut_at_the_deadline(
     assert (await redeem()).subject == SUBJECT
 
 
+# --- response bounds (issue #1396) ---
+#
+# Each body is read as raw bytes and refused past its ceiling, whatever its
+# Content-Length says (absent, too small, unparsable); a declared length over the
+# ceiling is refused before the body is read; a body sent with a Content-Encoding
+# other than identity is refused, never decoded, so the bytes counted are the bytes
+# that would be parsed. The ceilings are fixed constants, pinned here.
+
+ENDPOINT_BOUNDS = {
+    "discovery": ("discovery", oidc_service.DISCOVERY_MAX_BYTES),
+    "jwks": ("jwks", oidc_service.JWKS_MAX_BYTES),
+    "token": ("token", oidc_service.TOKEN_RESPONSE_MAX_BYTES),
+}
+
+
+def test_the_response_bounds_are_the_issue_values():
+    assert oidc_service.DISCOVERY_MAX_BYTES == 1024 * 1024
+    assert oidc_service.TOKEN_RESPONSE_MAX_BYTES == 1024 * 1024
+    assert oidc_service.JWKS_MAX_BYTES == 256 * 1024
+    assert oidc_service.JWKS_MAX_KEYS == 100
+
+
+def _honest_document(idp, endpoint: str) -> bytes:
+    if endpoint == "discovery":
+        return json.dumps(idp.discovery).encode()
+    if endpoint == "jwks":
+        return json.dumps(idp.jwks).encode()
+    return json.dumps({"access_token": IDP_ACCESS_TOKEN, "id_token": idp.id_token}).encode()
+
+
+def _padded(document: bytes, size: int) -> bytes:
+    """`document` followed by JSON white space, `size` bytes in all: still the same
+    JSON value, so only its length decides the outcome."""
+    assert len(document) <= size
+    return document + b" " * (size - len(document))
+
+
+class _Body:
+    """A streamed body (no Content-Length unless the test sets one) that records
+    whether any of it was read."""
+
+    def __init__(self, raw: bytes, chunk: int = 4096):
+        self.raw = raw
+        self.chunk = chunk
+        self.read = False
+
+    async def stream(self):
+        self.read = True
+        for start in range(0, len(self.raw), self.chunk):
+            yield self.raw[start : start + self.chunk]
+
+
+def _streamed(body: _Body, headers: dict | None = None):
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers=headers or {}, content=body.stream())
+
+    return answer
+
+
+async def _redeem_outcome(idp, caplog, endpoint: str, expected_reason: str | None):
+    """Redeem a code; on `expected_reason` None it succeeds, else it is unavailable
+    with that reason and nothing was cached: with the override removed, the next
+    redeem fetches the endpoint again and succeeds."""
+    if expected_reason is None:
+        assert (await redeem()).subject == SUBJECT
+        return
+    before = idp.counts[endpoint]
+    await expect_unavailable(redeem, idp, caplog, expected_reason)
+    assert idp.counts[endpoint] == before + 1
+    idp.overrides.clear()
+    assert (await redeem()).subject == SUBJECT
+    assert idp.counts[endpoint] == before + 2
+
+
+@pytest.mark.parametrize("chunk", [65536, 4093], ids=["chunks-64k", "chunks-odd"])
+@pytest.mark.parametrize("over", [0, 1], ids=["at-the-ceiling", "one-byte-over"])
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_body_at_the_ceiling_is_read_and_one_byte_over_is_refused(
+    endpoint, over, chunk, idp, caplog, monkeypatch
+):
+    """With an honest Content-Length, through the streaming transport cut into
+    chunks of two sizes so the count is not aligned with a chunk boundary."""
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    monkeypatch.setattr(
+        oidc_service, "transport", StreamingMockTransport(idp.handler, chunk_size=chunk)
+    )
+    idp.use_token()
+    raw = _padded(_honest_document(idp, endpoint), limit + over)
+    idp.overrides[endpoint] = raw_answer(raw)
+    await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_too_large" if over else None)
+
+
+class _SameChunk(httpx.AsyncByteStream):
+    """`count` reads of one bytes object made before the measurement starts, so the
+    only allocations traced are the reader's own."""
+
+    def __init__(self, chunk: bytes, count: int) -> None:
+        self.chunk = chunk
+        self.count = count
+
+    async def __aiter__(self):
+        for _ in range(self.count):
+            yield self.chunk
+
+
+async def test_a_body_read_at_the_ceiling_is_held_once():
+    """IAM-OIDC-40's "at most the ceiling of body bytes, plus the one transport read in
+    hand, is held": a body of exactly the ceiling, in 64 KiB reads, peaks under 1.5
+    times the ceiling (1.06 times on 3.12.12 and 3.14.3), so `_read_body` hands back
+    the buffer it read into and no copy of it. Measured by tracemalloc, which counts
+    allocation sizes, not time. Mutation: returning `bytes(body)` holds the buffer and
+    its copy at once, 2.06 times the ceiling, and fails."""
+    limit = oidc_service.TOKEN_RESPONSE_MAX_BYTES
+    chunk = b" " * TRANSPORT_READ_BYTES
+    assert limit % len(chunk) == 0
+    response = httpx.Response(200, stream=_SameChunk(chunk, limit // len(chunk)))
+    tracemalloc.start()
+    try:
+        body = await oidc_service._read_body(response, limit)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(body) == limit
+    assert peak < limit + limit // 2, peak
+
+
+LYING_LENGTHS = {
+    "no-content-length": None,
+    "declares-zero": "0",
+    "declares-one-byte": "1",
+    "declares-the-ceiling": "CEILING",
+    "not-a-number": "SENTINEL",
+    "negative": "-5",
+    "a-list": "10, 10",
+}
+
+
+def _length_header(value: str | None, limit: int) -> dict:
+    if value is None:
+        return {}
+    return {"content-length": str(limit) if value == "CEILING" else value}
+
+
+@pytest.mark.parametrize("declared", sorted(LYING_LENGTHS))
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_body_over_the_ceiling_is_refused_whatever_its_length_header_says(
+    endpoint, declared, idp, caplog
+):
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    headers = _length_header(LYING_LENGTHS[declared], limit)
+    body = _Body(_padded(_honest_document(idp, endpoint), limit + 1))
+    idp.overrides[endpoint] = _streamed(body, headers)
+    await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_too_large")
+
+
+@pytest.mark.parametrize("declared", sorted(LYING_LENGTHS))
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_body_at_the_ceiling_is_read_whatever_its_length_header_says(
+    endpoint, declared, idp, caplog
+):
+    """A Content-Length at or under the ceiling, or one that is not a count, is not
+    trusted either way: the streamed count decides, and an honest body passes."""
+    _, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    headers = _length_header(LYING_LENGTHS[declared], limit)
+    body = _Body(_padded(_honest_document(idp, endpoint), limit))
+    idp.overrides[endpoint] = _streamed(body, headers)
+    await _redeem_outcome(idp, caplog, endpoint, None)
+    assert body.read
+
+
+@pytest.mark.parametrize(
+    "declared", ["CEILING+1", "9" * 5000, "0" * 50 + "CEILING+1"], ids=["one-over", "huge", "zeros"]
+)
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_declared_length_over_the_ceiling_is_refused_before_the_body_is_read(
+    endpoint, declared, idp, caplog
+):
+    """Even when the body itself is small: the declaration is refused as it stands,
+    and not one byte of the body is read."""
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    value = declared.replace("CEILING+1", str(limit + 1))
+    body = _Body(_honest_document(idp, endpoint))
+    idp.overrides[endpoint] = _streamed(body, {"content-length": value})
+    await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_too_large")
+    assert body.read is False
+
+
+ENCODINGS = {
+    "gzip": gzip.compress,
+    "x-gzip": gzip.compress,
+    "deflate": zlib.compress,
+    "identity, gzip": gzip.compress,
+    # A coding httpx does not know, carrying compressed bytes all the same.
+    "SENTINEL-unknown": gzip.compress,
+}
+
+
+@pytest.mark.parametrize("bomb", [False, True], ids=["honest-document", "decodes-past-the-ceiling"])
+@pytest.mark.parametrize("encoding", sorted(ENCODINGS))
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_compressed_body_is_refused_and_never_decoded(
+    endpoint, encoding, bomb, idp, caplog, monkeypatch
+):
+    """httpx by default offers `gzip, deflate` (and `br` or `zstd` when the brotli or
+    zstandard package is installed; the auth image installs neither) and decodes each
+    received chunk in full with no output bound: one 64 KiB read of a gzip body
+    decodes to about 64 MiB (measured with httpx 0.28.1). Auth asks for identity and
+    refuses any other encoding before reading, so a small body that would decode to
+    many times the ceiling is never expanded. No decoder runs at all."""
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    document = _honest_document(idp, endpoint)
+    plain = _padded(document, 64 * limit) if bomb else document
+    encoded = ENCODINGS[encoding](plain)
+    assert len(encoded) <= limit
+
+    def no_decoding(self, data):
+        raise AssertionError("a provider body was decoded")
+
+    for decoder in (_decoders.GZipDecoder, _decoders.DeflateDecoder, _decoders.BrotliDecoder):
+        monkeypatch.setattr(decoder, "decode", no_decoding)
+    # Served as a stream: a Response built from bytes would be decoded by httpx
+    # in the test double itself, before auth ever saw it.
+    body = _Body(encoded)
+    headers = {"content-encoding": encoding, "content-length": str(len(encoded))}
+    idp.overrides[endpoint] = _streamed(body, headers)
+    await _redeem_outcome(idp, caplog, endpoint, f"{prefix}_encoded")
+    assert body.read is False
+
+
+@pytest.mark.parametrize(
+    "encoding", ["identity", "IDENTITY", ""], ids=["identity", "upper", "empty"]
+)
+async def test_an_identity_content_encoding_is_read(encoding, idp):
+    idp.use_token()
+    for endpoint in ENDPOINT_BOUNDS:
+        document = _honest_document(idp, endpoint)
+        idp.overrides[endpoint] = (
+            lambda raw: (
+                lambda request: httpx.Response(
+                    200, content=raw, headers={"content-encoding": encoding}
+                )
+            )
+        )(document)
+    assert (await redeem()).subject == SUBJECT
+
+
+async def test_every_provider_request_asks_for_an_unencoded_body(idp):
+    idp.use_token()
+    await redeem()
+    assert len(idp.requests) == 3
+    assert {r.headers["accept-encoding"] for r in idp.requests} == {"identity"}
+    assert {r.headers["accept"] for r in idp.requests} == {"application/json"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda: httpx.Response(
+            400,
+            content=_padded(
+                b'{"error": "invalid_grant"}', oidc_service.TOKEN_RESPONSE_MAX_BYTES + 1
+            ),
+        ),
+        lambda: httpx.Response(
+            400,
+            content=gzip.compress(b'{"error": "invalid_grant"}'),
+            headers={"content-encoding": "gzip"},
+        ),
+    ],
+    ids=["over-the-ceiling", "compressed"],
+)
+async def test_a_token_refusal_whose_body_is_refused_is_still_token_refused(answer, idp, caplog):
+    """A 4xx refuses on its status; a body that cannot be read only loses the code."""
+    idp.overrides["token"] = lambda request: answer()
+    record = await expect_rejected(idp, caplog, "token_refused")
+    assert (record.status_code, record.oauth_error) == (400, "other")
+
+
+async def test_a_token_refusal_at_the_ceiling_still_reports_its_code(idp, caplog):
+    body = _padded(b'{"error": "invalid_grant"}', oidc_service.TOKEN_RESPONSE_MAX_BYTES)
+    idp.overrides["token"] = lambda request: httpx.Response(400, content=body)
+    record = await expect_rejected(idp, caplog, "token_refused")
+    assert (record.status_code, record.oauth_error) == (400, "invalid_grant")
+
+
+@pytest.mark.parametrize("endpoint", sorted(ENDPOINT_BOUNDS))
+async def test_a_non_200_body_is_never_read(endpoint, idp, caplog):
+    """A 5xx (and, for discovery and JWKS, any non-200) refuses on its status alone:
+    a body far past the ceiling, declared or not, is not read."""
+    prefix, limit = ENDPOINT_BOUNDS[endpoint]
+    idp.use_token()
+    body = _Body(b" " * (4 * limit))
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, content=body.stream())
+
+    idp.overrides[endpoint] = answer
+    await expect_unavailable(redeem, idp, caplog, f"{prefix}_status")
+    assert body.read is False
+
+
+def _keys(keys: dict, count: int) -> list[dict]:
+    """The provider's signing key and `count - 1` other loadable RSA keys."""
+    others = [public_jwk(keys["rsa_rotated"], f"other-{i}") for i in range(count - 1)]
+    return [public_jwk(keys["rsa"], KID), *others]
+
+
+async def test_a_jwks_of_exactly_the_key_bound_is_accepted(idp, keys):
+    idp.jwks = {"keys": _keys(keys, oidc_service.JWKS_MAX_KEYS)}
+    assert len(json.dumps(idp.jwks)) < oidc_service.JWKS_MAX_BYTES
+    idp.use_token()
+    assert (await redeem()).subject == SUBJECT
+
+
+@pytest.mark.parametrize(
+    "shape", ["loadable-keys", "empty-objects", "not-objects"], ids=lambda s: s
+)
+async def test_a_jwks_over_the_key_bound_is_refused_before_any_key_is_built(
+    shape, idp, keys, caplog, monkeypatch
+):
+    """One key over the bound is `jwks_too_many_keys`, before `PyJWKSet.from_dict`
+    or any `PyJWK` runs (each would build every key it is given), whatever the
+    entries are; nothing is cached."""
+    count = oidc_service.JWKS_MAX_KEYS + 1
+    entries = {
+        "loadable-keys": _keys(keys, count),
+        "empty-objects": [{} for _ in range(count)],
+        "not-objects": ["SENTINEL-entry"] * count,
+    }[shape]
+    idp.jwks = {"keys": entries}
+    built: list[str] = []
+    real_from_dict = jwt.PyJWKSet.from_dict
+    real_pyjwk_init = jwt.PyJWK.__init__
+
+    def from_dict(*args, **kwargs):
+        built.append("PyJWKSet.from_dict")
+        return real_from_dict(*args, **kwargs)
+
+    def pyjwk_init(self, *args, **kwargs):
+        built.append("PyJWK")
+        real_pyjwk_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(jwt.PyJWKSet, "from_dict", staticmethod(from_dict))
+    monkeypatch.setattr(jwt.PyJWK, "__init__", pyjwk_init)
+    idp.use_token()
+    await expect_unavailable(redeem, idp, caplog, "jwks_too_many_keys")
+    assert built == []
+    idp.jwks = {"keys": _keys(keys, 2)}
+    assert (await redeem()).subject == SUBJECT
+    assert idp.counts["jwks"] == 2
+
+
 # --- the refetch floor while a fetch is in flight ---
 
 
@@ -1574,57 +1940,186 @@ async def test_misses_arriving_during_an_in_flight_fetch_older_than_the_floor_re
 # every hostile JSON value, spliced in as raw JSON bytes so shapes json.dumps
 # cannot produce (depth, numbers past the digit limit) reach the code. The
 # outcome must be the one the documented rule names: unavailable when the
-# provider could not be read (no usable JSON, a document that fails
-# validation, a 5xx or other non-200, non-4xx status), rejected when it
-# answered and was refused (a 4xx, an answer or token that breaks a rule), and
-# never any other exception.
+# provider could not be read (no usable JSON, a body past its byte ceiling, a
+# document that fails validation, a 5xx or other non-200, non-4xx status),
+# rejected when it answered and was refused (a 4xx, an answer or token that
+# breaks a rule), and never any other exception.
+#
+# Depth (issue #1538, the docs/specs/TESTING.md rule from #1487): where `json.loads`
+# stops is the interpreter's. 3.12 and 3.13 count nesting against a fixed limit
+# (about 10,000); 3.14 checks the real C stack, so its depth moves with the build and
+# the stack size (3.14.3 parses about 52,000 levels in 8 MiB and 209,000 in 32 MiB,
+# 3.14.0 about 43,000 in 8 MiB). So no depth here is a constant: every case runs in a
+# thread whose stack the test sets (`_STACK_BYTES`), the deep shapes are built at the
+# shallowest depth `json.loads` refuses at the base of such a thread, found by search
+# in a fresh thread of its own, and whether a case's document parses is decided by
+# parsing that very document in the case's thread, never by a flag in the table. The
+# product call runs deeper in its thread's stack than the search ran in its fresh one,
+# so it refuses at that depth too (it refuses no later than the search does).
 
-DEEP = b"[" * 100_000 + b"]" * 100_000
+# 4 MiB, not the 8 MiB of the herd_common tests: a deep object at the depth an 8 MiB
+# thread reaches on 3.14.3 (about 52,000 levels, 310 KB) is past the JWKS ceiling of
+# 256 KiB, so the JWKS read would refuse it for size and never reach the parser.
+_STACK_BYTES = 4 * 1024 * 1024
+# The deepest nesting the search tries: far above any depth a 4 MiB thread reaches on
+# the interpreters measured, so reaching it means `json.loads` stopped refusing deep
+# values, and the search fails instead of going further.
+_DEEPEST_SEARCHED = 2_048_000
+_DEPTH_CACHE: dict[tuple[str, int], int] = {}
 
-# name: (raw bytes, whether json.loads accepts it)
-BODY_SHAPES: dict[str, tuple[bytes, bool]] = {
-    "empty": (b"", False),
-    "not-json": (b"SENTINEL-not-json", False),
-    "non-utf8": (b"\xff\xfe\xfd", False),
+
+def _deep_array(depth: int) -> bytes:
+    return b"[" * depth + b"]" * depth
+
+
+def _deep_object(depth: int) -> bytes:
+    return b'{"a":' * depth + b"1" + b"}" * depth
+
+
+DEEP_BUILDERS = {"array": _deep_array, "object": _deep_object}
+
+
+def _parses(document: bytes) -> bool:
+    """Whether `json.loads` accepts `document` here. Only RecursionError and the
+    ValueError family refuse; anything else is a fault in the test."""
+    try:
+        json.loads(document)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _refuses_for_depth(document: bytes) -> bool:
+    try:
+        json.loads(document)
+    except RecursionError:
+        return True
+    return False
+
+
+def _shallowest_depth_json_loads_refuses(kind: str) -> int:
+    """The smallest nesting depth at which `json.loads` raises RecursionError for the
+    `kind` shape at the base of a fresh `_STACK_BYTES` thread, cached per shape.
+
+    The search always runs in a fresh thread of its own, whatever thread calls this
+    and however deep its stack already is (a caller inside `asyncio.run`, or inside
+    another `_STACK_BYTES` thread, included): a fresh thread's base is the shallowest
+    stack any caller can have, so the depth found depends only on the interpreter and
+    the stack size, and every call site, which runs deeper than that base, refuses at
+    the cached depth too. Measured in the caller's own stack instead, a deep first
+    caller would cache a smaller depth that a shallower later caller parses."""
+    key = (kind, _STACK_BYTES)
+    if key not in _DEPTH_CACHE:
+        _DEPTH_CACHE[key] = _depth_in_fresh_threads(kind)
+    return _DEPTH_CACHE[key]
+
+
+def _depth_in_fresh_threads(kind: str) -> int:
+    """`_search_depth(kind)` at the base of two fresh `_STACK_BYTES` threads, the larger
+    kept: on 3.14.0 the first such thread a process starts refuses a nested array one
+    level shallower than every later thread does (21,624 against 21,625), and the depth
+    kept must be the one the roomiest thread refuses."""
+    return max(_in_a_thread_with_a_fixed_stack(lambda: _search_depth(kind)) for _ in range(2))
+
+
+def _search_depth(kind: str) -> int:
+    """The search behind `_shallowest_depth_json_loads_refuses`, in the calling thread:
+    double until `json.loads` refuses the `kind` shape for depth, then bisect."""
+    build = DEEP_BUILDERS[kind]
+    fits, too_deep = 0, 1_000
+    while not _refuses_for_depth(build(too_deep)):
+        fits, too_deep = too_deep, too_deep * 2
+        assert too_deep <= _DEEPEST_SEARCHED, "json.loads parsed every depth searched"
+    while too_deep - fits > 1:
+        middle = (fits + too_deep) // 2
+        if _refuses_for_depth(build(middle)):
+            too_deep = middle
+        else:
+            fits = middle
+    return too_deep
+
+
+def _in_a_thread_with_a_fixed_stack(check):
+    """Run `check()` in a thread with a `_STACK_BYTES` stack and return its result;
+    re-raise what it raised (the `services/common/tests/test_validation_errors.py`
+    pattern, so `ulimit -s` cannot move a depth either)."""
+    results: list = []
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            results.append(check())
+        except BaseException as exc:  # handed back to the test's own thread
+            raised.append(exc)
+
+    previous = threading.stack_size(_STACK_BYTES)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+    finally:
+        threading.stack_size(previous)
+    thread.join()
+    if raised:
+        raise raised[0]
+    return results[0]
+
+
+def _deep(kind: str) -> bytes:
+    """The `kind` shape at the shallowest depth `json.loads` refuses at the base of a
+    fresh `_STACK_BYTES` thread."""
+    return DEEP_BUILDERS[kind](_shallowest_depth_json_loads_refuses(kind))
+
+
+# name: raw bytes, or the name of a deep shape built at run time. Whether json.loads
+# accepts each is decided at run time, never recorded here.
+BODY_SHAPES: dict[str, bytes | str] = {
+    "empty": b"",
+    "not-json": b"SENTINEL-not-json",
+    "non-utf8": b"\xff\xfe\xfd",
     # json.loads decodes bytes with "surrogatepass": this parses to a string.
-    "utf8-encoded-surrogate": (b'"\xed\xa0\x80"', True),
-    "deeply-nested-array": (DEEP, False),
-    "deeply-nested-object": (b'{"a":' * 50_000 + b"1" + b"}" * 50_000, False),
-    "integer-past-the-digit-limit": (b"1" * 5000, False),
-    "object-with-an-integer-past-the-limit": (b'{"x": ' + b"1" * 5000 + b"}", False),
-    "json-null": (b"null", True),
-    "json-true": (b"true", True),
-    "json-number": (b"7", True),
-    "json-string": (b'"SENTINEL-scalar"', True),
-    "json-lone-surrogate-string": (b'"\\ud800"', True),
-    "json-nan": (b"NaN", True),
-    "json-array": (b"[]", True),
-    "json-array-of-objects": (b"[{}]", True),
-    "json-empty-object": (b"{}", True),
+    "utf8-encoded-surrogate": b'"\xed\xa0\x80"',
+    "deeply-nested-array": "array",
+    "deeply-nested-object": "object",
+    "integer-past-the-digit-limit": b"1" * 5000,
+    "object-with-an-integer-past-the-limit": b'{"x": ' + b"1" * 5000 + b"}",
+    "json-null": b"null",
+    "json-true": b"true",
+    "json-number": b"7",
+    "json-string": b'"SENTINEL-scalar"',
+    "json-lone-surrogate-string": b'"\\ud800"',
+    "json-nan": b"NaN",
+    "json-array": b"[]",
+    "json-array-of-objects": b"[{}]",
+    "json-empty-object": b"{}",
 }
 
-# name: (raw JSON value, whether json.loads accepts a document holding it)
-VALUE_SHAPES: dict[str, tuple[bytes, bool]] = {
-    "null": (b"null", True),
-    "true": (b"true", True),
-    "false": (b"false", True),
-    "number": (b"7", True),
-    "negative": (b"-1", True),
-    "float": (b"1.5", True),
-    "float-overflow": (b"1e999", True),
-    "huge-integer": (b"9" * 400, True),
-    "integer-past-the-digit-limit": (b"9" * 5000, False),
-    "empty-list": (b"[]", True),
-    "list-of-strings": (b'["SENTINEL-x"]', True),
-    "list-of-objects": (b"[{}]", True),
-    "empty-object": (b"{}", True),
-    "nested-object": (b'{"a": {"b": []}}', True),
-    "empty-string": (b'""', True),
-    "lone-surrogate": (b'"\\ud800"', True),
-    "control-character": (b'"SENTINEL-a\\u0000b"', True),
-    "non-ascii": (b'"SENTINEL-\\u00e9t\\u00e9"', True),
-    "deeply-nested": (DEEP, False),
+# name: raw JSON value, or the name of a deep shape built at run time.
+VALUE_SHAPES: dict[str, bytes | str] = {
+    "null": b"null",
+    "true": b"true",
+    "false": b"false",
+    "number": b"7",
+    "negative": b"-1",
+    "float": b"1.5",
+    "float-overflow": b"1e999",
+    "huge-integer": b"9" * 400,
+    "integer-past-the-digit-limit": b"9" * 5000,
+    "empty-list": b"[]",
+    "list-of-strings": b'["SENTINEL-x"]',
+    "list-of-objects": b"[{}]",
+    "empty-object": b"{}",
+    "nested-object": b'{"a": {"b": []}}',
+    "empty-string": b'""',
+    "lone-surrogate": b'"\\ud800"',
+    "control-character": b'"SENTINEL-a\\u0000b"',
+    "non-ascii": b'"SENTINEL-\\u00e9t\\u00e9"',
+    "deeply-nested": "array",
 }
+
+
+def _materialize(shape: bytes | str) -> bytes:
+    return _deep(shape) if isinstance(shape, str) else shape
+
 
 PLACEHOLDER = "SENTINEL-PLACEHOLDER-VALUE"
 
@@ -1703,72 +2198,46 @@ def _claim_expectation(field_name: str, value_name: str, parses: bool) -> frozen
 
 
 def _hostile_cases() -> dict[str, tuple]:
+    """name: (kind, shape name, detail). The shape's bytes and the expected outcome
+    are worked out when the case runs (`_arrange`)."""
     cases: dict[str, tuple] = {}
-    for name, (body, _) in BODY_SHAPES.items():
-        cases[f"discovery-body-{name}"] = ("discovery-body", body, None, UNAVAILABLE)
-        cases[f"jwks-body-{name}"] = ("jwks-body", body, None, UNAVAILABLE)
-    for name, (body, parses) in BODY_SHAPES.items():
-        cases[f"token-200-body-{name}"] = (
-            "token-body",
-            body,
-            200,
-            REJECTED if parses else UNAVAILABLE,
-        )
-        cases[f"token-400-body-{name}"] = ("token-body", body, 400, REJECTED)
-        cases[f"token-503-body-{name}"] = ("token-body", body, 503, UNAVAILABLE)
-        cases[f"id-token-header-{name}"] = ("header-bytes", body, None, REJECTED)
-        cases[f"id-token-payload-{name}"] = ("payload-bytes", body, None, REJECTED)
+    for name in BODY_SHAPES:
+        cases[f"discovery-body-{name}"] = ("discovery-body", name, None)
+        cases[f"jwks-body-{name}"] = ("jwks-body", name, None)
+    for name in BODY_SHAPES:
+        cases[f"token-200-body-{name}"] = ("token-body", name, 200)
+        cases[f"token-400-body-{name}"] = ("token-body", name, 400)
+        cases[f"token-503-body-{name}"] = ("token-body", name, 503)
+        cases[f"id-token-header-{name}"] = ("header-bytes", name, None)
+        cases[f"id-token-payload-{name}"] = ("payload-bytes", name, None)
     for status in STATUS_CODES:
-        cases[f"token-status-{status}"] = (
-            "token-status",
-            b"",
-            status,
-            REJECTED if 400 <= status < 500 else UNAVAILABLE,
-        )
-    for value_name, (raw, parses) in VALUE_SHAPES.items():
+        cases[f"token-status-{status}"] = ("token-status", None, status)
+    for value_name in VALUE_SHAPES:
         for field_name in DISCOVERY_FIELDS:
             cases[f"discovery-{field_name}-{value_name}"] = (
                 "discovery-field",
-                raw,
+                value_name,
                 field_name,
-                UNAVAILABLE,
             )
-        cases[f"jwks-keys-{value_name}"] = ("jwks-keys", raw, None, UNAVAILABLE)
+        cases[f"jwks-keys-{value_name}"] = ("jwks-keys", value_name, None)
         for field_name in JWK_FIELDS:
             for beside in ("alone", "beside-a-valid-key"):
                 cases[f"jwk-{field_name}-{value_name}-{beside}"] = (
                     f"jwk-field-{beside}",
-                    raw,
+                    value_name,
                     field_name,
-                    UNAVAILABLE_OR_REJECTED if parses else UNAVAILABLE,
                 )
-        cases[f"token-id-token-{value_name}"] = (
-            "token-field",
-            raw,
-            "id_token",
-            REJECTED if parses else UNAVAILABLE,
-        )
+        cases[f"token-id-token-{value_name}"] = ("token-field", value_name, "id_token")
         for field_name in ("error", "error_description"):
             cases[f"token-400-{field_name}-{value_name}"] = (
                 "token-error-field",
-                raw,
+                value_name,
                 field_name,
-                REJECTED,
             )
         for field_name in CLAIM_FIELDS:
-            cases[f"claim-{field_name}-{value_name}"] = (
-                "claim",
-                raw,
-                field_name,
-                _claim_expectation(field_name, value_name, parses),
-            )
+            cases[f"claim-{field_name}-{value_name}"] = ("claim", value_name, field_name)
         for field_name in HEADER_FIELDS:
-            cases[f"header-{field_name}-{value_name}"] = (
-                "header-field",
-                raw,
-                field_name,
-                OK_OR_REJECTED if field_name == "typ" else REJECTED,
-            )
+            cases[f"header-{field_name}-{value_name}"] = ("header-field", value_name, field_name)
     return cases
 
 
@@ -1785,48 +2254,231 @@ def test_the_hostile_shape_table_size():
     assert len(HOSTILE_CASES) == expected == 856
 
 
-@pytest.mark.parametrize("name", sorted(HOSTILE_CASES))
-async def test_a_hostile_shape_yields_only_the_two_error_classes(name, idp, keys):
-    kind, raw, detail, expected = HOSTILE_CASES[name]
+def _fits(body: bytes, limit: int) -> bool:
+    return len(body) <= limit
+
+
+def _arrange(idp, keys, kind: str, shape_name: str | None, detail) -> frozenset:
+    """Install the case's answers on the fake provider and return the outcomes the
+    documented rule allows for exactly the bytes installed: each document is parsed
+    here, in the case's thread, and each body is measured against its endpoint's
+    ceiling (IAM-OIDC-40)."""
     header = {"alg": "RS256", "typ": "JWT", "kid": KID}
+    token_limit = oidc_service.TOKEN_RESPONSE_MAX_BYTES
+    jwks_limit = oidc_service.JWKS_MAX_BYTES
+    if kind == "token-status":
+        idp.overrides["token"] = raw_answer(b"", detail)
+        return REJECTED if 400 <= detail < 500 else UNAVAILABLE
+    body_kinds = ("discovery-body", "jwks-body", "token-body", "header-bytes", "payload-bytes")
+    raw = _materialize((BODY_SHAPES if kind in body_kinds else VALUE_SHAPES)[shape_name])
     if kind == "discovery-body":
         idp.overrides["discovery"] = raw_answer(raw)
-    elif kind == "discovery-field":
+        return UNAVAILABLE  # no body shape is a valid discovery document
+    if kind == "discovery-field":
         idp.overrides["discovery"] = raw_answer(splice(idp.discovery, detail, raw))
-    elif kind == "jwks-body":
+        return UNAVAILABLE  # every hostile value breaks a discovery rule
+    if kind == "jwks-body":
         idp.overrides["jwks"] = raw_answer(raw)
-    elif kind == "jwks-keys":
+        return UNAVAILABLE
+    if kind == "jwks-keys":
         idp.overrides["jwks"] = raw_answer(splice({}, "keys", raw))
-    elif kind.startswith("jwk-field-"):
+        return UNAVAILABLE
+    if kind.startswith("jwk-field-"):
         key = json.loads(splice(public_jwk(keys["rsa"], KID), detail, b'"SENTINEL-slot"'))
+        assert key[detail] == "SENTINEL-slot"
         others = (
             [json.dumps(public_jwk(keys["rsa_rotated"], "SENTINEL-other")).encode()]
             if kind.endswith("beside-a-valid-key")
             else []
         )
         hostile = splice(public_jwk(keys["rsa"], KID), detail, raw)
-        assert key[detail] == "SENTINEL-slot"
-        idp.overrides["jwks"] = raw_answer(b'{"keys": [' + b", ".join([hostile, *others]) + b"]}")
-    elif kind == "token-body":
+        body = b'{"keys": [' + b", ".join([hostile, *others]) + b"]}"
+        idp.overrides["jwks"] = raw_answer(body)
+        if not _fits(body, jwks_limit) or not _parses(body):
+            return UNAVAILABLE
+        return UNAVAILABLE_OR_REJECTED
+    if kind == "token-body":
         idp.overrides["token"] = raw_answer(raw, detail)
-    elif kind == "token-status":
-        idp.overrides["token"] = raw_answer(raw, detail)
-    elif kind == "token-field":
-        idp.overrides["token"] = raw_answer(splice({"access_token": "x"}, detail, raw))
-    elif kind == "token-error-field":
+        if detail == 400:
+            return REJECTED  # the status refuses, whatever the body
+        if detail == 503:
+            return UNAVAILABLE
+        if not _fits(raw, token_limit) or not _parses(raw):
+            return UNAVAILABLE
+        return REJECTED  # JSON with no usable id_token
+    if kind == "token-field":
+        body = splice({"access_token": "x"}, detail, raw)
+        idp.overrides["token"] = raw_answer(body)
+        if not _fits(body, token_limit) or not _parses(body):
+            return UNAVAILABLE
+        return REJECTED  # no hostile value is a usable ID token
+    if kind == "token-error-field":
         idp.overrides["token"] = raw_answer(splice({"error": "invalid_grant"}, detail, raw), 400)
-    elif kind == "claim":
-        idp.id_token = signed_raw(keys, splice(base_claims(), detail, raw))
+        return REJECTED
+    if kind == "claim":
+        payload = splice(base_claims(), detail, raw)
+        idp.id_token = signed_raw(keys, payload)
+        expected = _claim_expectation(detail, shape_name, _parses(payload))
     elif kind == "header-field":
         idp.id_token = signed_raw(
             keys, json.dumps(base_claims()).encode(), splice(header, detail, raw)
         )
+        expected = OK_OR_REJECTED if detail == "typ" else REJECTED
     elif kind == "header-bytes":
         idp.id_token = signed_raw(keys, json.dumps(base_claims()).encode(), raw)
+        expected = REJECTED
     elif kind == "payload-bytes":
         idp.id_token = signed_raw(keys, raw)
+        expected = REJECTED
     else:
         raise AssertionError(kind)
-    if idp.id_token is None:
+    # The ID token rides in the token answer, which has its own ceiling.
+    return expected if _fits(token_answer(idp.id_token), token_limit) else UNAVAILABLE
+
+
+@pytest.mark.parametrize("name", sorted(HOSTILE_CASES))
+def test_a_hostile_shape_yields_only_the_two_error_classes(name, idp, keys):
+    kind, shape_name, detail = HOSTILE_CASES[name]
+
+    def check() -> tuple[str, frozenset]:
+        expected = _arrange(idp, keys, kind, shape_name, detail)
+        if idp.id_token is None:
+            idp.use_token()
+        return asyncio.run(outcome_of(redeem, idp)), expected
+
+    outcome, expected = _in_a_thread_with_a_fixed_stack(check)
+    assert outcome in expected
+
+
+# --- the real parser's RecursionError, at the depth found here (issue #1538) ---
+
+
+def test_each_deep_shape_is_refused_at_its_depth_and_parses_one_level_shallower():
+    """The search is right: at the depth found `json.loads` raises RecursionError
+    (twice, so the answer is stable), and one level shallower it parses."""
+
+    def check() -> None:
+        for kind, build in DEEP_BUILDERS.items():
+            depth = _shallowest_depth_json_loads_refuses(kind)
+            for _ in range(2):
+                with pytest.raises(RecursionError):
+                    json.loads(build(depth))
+            assert _parses(build(depth - 1)), kind
+
+    _in_a_thread_with_a_fixed_stack(check)
+
+
+def test_the_depth_found_does_not_depend_on_the_callers_stack():
+    """The first caller of the search can sit deep in a stack (inside `asyncio.run`,
+    inside a `_STACK_BYTES` thread, as the token-answer search does); the depth it
+    caches must still be the one a fresh thread finds, or a later caller with a
+    shallower stack parses the cached shape instead of refusing it. Mutation: measuring
+    in the calling thread (calling `_search_depth(kind)` directly in place of
+    `_depth_in_fresh_threads(kind)`) caches a smaller depth here and fails."""
+    saved = dict(_DEPTH_CACHE)
+    try:
+        fresh = {kind: _depth_in_fresh_threads(kind) for kind in DEEP_BUILDERS}
+
+        def check() -> dict[str, int]:
+            async def deep_in_a_loop() -> dict[str, int]:
+                _DEPTH_CACHE.clear()
+                return {kind: _shallowest_depth_json_loads_refuses(kind) for kind in DEEP_BUILDERS}
+
+            return asyncio.run(deep_in_a_loop())
+
+        assert _in_a_thread_with_a_fixed_stack(check) == fresh
+    finally:
+        _DEPTH_CACHE.clear()
+        _DEPTH_CACHE.update(saved)
+
+
+# Each JSON read in the module, with the real parser refusing for depth: the endpoint,
+# its answer, and the outcome and logged reason.
+DEEP_READS = {
+    "discovery": ("discovery", 200, "unavailable", "discovery_not_json"),
+    "jwks": ("jwks", 200, "unavailable", "jwks_not_json"),
+    "token-200": ("token", 200, "unavailable", "token_not_json"),
+    "token-400": ("token", 400, "rejected", "token_refused"),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(DEEP_BUILDERS))
+@pytest.mark.parametrize("read", sorted(DEEP_READS))
+def test_every_json_read_maps_the_real_parsers_recursion_error(read, kind, idp, caplog):
+    """`_get_json` (discovery, JWKS), `_exchange_code`, and `_oauth_error_code`, each
+    handed a body the real `json.loads` refuses with RecursionError in this thread:
+    the fixed reason of the documented rule, the class logged where the module logs
+    one, nothing else escaping. Mutation: dropping RecursionError from `_JSON_ERRORS`
+    lets it escape every one of these."""
+    endpoint, status, outcome, reason = DEEP_READS[read]
+
+    def check() -> None:
+        body = _deep(kind)
+        assert len(body) <= ENDPOINT_BOUNDS[endpoint][1], "the depth path, not the size"
+        idp.overrides[endpoint] = raw_answer(body, status)
         idp.use_token()
-    assert await outcome_of(redeem, idp) in expected
+        assert asyncio.run(outcome_of(redeem, idp)) == outcome
+
+    _in_a_thread_with_a_fixed_stack(check)
+    action = "oidc_unavailable" if outcome == "unavailable" else "oidc_rejected"
+    [record] = failure_records(caplog, action)
+    assert record.reason == reason
+    if outcome == "unavailable":
+        assert record.error_class == "RecursionError"
+    else:
+        assert (record.status_code, record.oauth_error) == (400, "other")
+
+
+def test_the_token_answer_maps_both_sides_of_the_depth_the_product_refuses(idp, caplog):
+    """Both sides of the mapping, on this interpreter, at the depth where the product
+    itself stops parsing the token answer (found by search through `redeem_code`,
+    which runs deeper in the stack than a bare `json.loads`): at that depth the answer
+    is `token_not_json` (unavailable, RecursionError logged); one level shallower it
+    parses and is judged on its content (`no_id_token`, rejected)."""
+
+    def check() -> tuple[int, int, str, str]:
+        async def outcome_at(depth: int) -> str:
+            idp.overrides["token"] = raw_answer(_deep_array(depth))
+            return await outcome_of(redeem, idp)
+
+        async def search() -> tuple[int, str, str]:
+            fits, too_deep = 0, _shallowest_depth_json_loads_refuses("array")
+            assert await outcome_at(too_deep) == "unavailable"
+            while too_deep - fits > 1:
+                middle = (fits + too_deep) // 2
+                if await outcome_at(middle) == "unavailable":
+                    too_deep = middle
+                else:
+                    fits = middle
+            return too_deep, await outcome_at(too_deep), await outcome_at(too_deep - 1)
+
+        idp.use_token()
+        product_depth, at, shallower = asyncio.run(search())
+        return product_depth, _shallowest_depth_json_loads_refuses("array"), at, shallower
+
+    product_depth, bare_depth, at, shallower = _in_a_thread_with_a_fixed_stack(check)
+    assert 0 < product_depth <= bare_depth
+    assert (at, shallower) == ("unavailable", "rejected")
+    last_two = [r for r in caplog.records if getattr(r, "action", "").startswith("oidc_")][-2:]
+    assert [r.reason for r in last_two] == ["token_not_json", "no_id_token"]
+    assert last_two[0].error_class == "RecursionError"
+
+
+@pytest.mark.parametrize("kind", sorted(DEEP_BUILDERS))
+def test_an_id_token_too_deep_to_parse_is_refused(kind, idp, keys, caplog):
+    """The two JSON reads inside PyJWT, each at the depth found here: a header PyJWT
+    cannot parse is `malformed_token`, a signed payload it cannot parse
+    `id_token_invalid`, both DecodeError (PyJWT maps the RecursionError itself)."""
+
+    def check() -> None:
+        deep = _deep(kind)
+        for token in (_b64(deep) + ".e30.c2ln", signed_raw(keys, deep)):
+            idp.id_token = token
+            assert asyncio.run(outcome_of(redeem, idp)) == "rejected"
+
+    _in_a_thread_with_a_fixed_stack(check)
+    records = failure_records(caplog, "oidc_rejected")
+    assert [(r.reason, r.error_class) for r in records] == [
+        ("malformed_token", "DecodeError"),
+        ("id_token_invalid", "DecodeError"),
+    ]

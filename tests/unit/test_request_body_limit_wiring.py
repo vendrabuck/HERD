@@ -466,7 +466,11 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         'post POST f"{settings.inventory_service_url.rstrip("/")}/devices'
         '/{device_id}/config-versions/{version_id}/schedule"',
     ): ("bounded", (300, "a timestamp, a flag, and a reservation id")),
-    ("services/auth/app/services/oidc_service.py", "_exchange_code", "post POST token_endpoint"): (
+    (
+        "services/auth/app/services/oidc_service.py",
+        "_exchange_code",
+        "stream POST token_endpoint",
+    ): (
         "external",
         "the identity provider's token endpoint",
     ),

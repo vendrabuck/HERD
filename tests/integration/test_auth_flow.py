@@ -98,6 +98,30 @@ async def test_unauthenticated_returns_401(base_url):
         assert resp.status_code in (401, 403)
 
 
+async def test_register_with_a_non_ascii_email_is_422_through_the_gateway(base_url):
+    """Issue #1400 through Traefik (IAM-REG-2): an email whose stored form would hold a
+    character outside ASCII, a Cyrillic look-alike or a punycode domain that `EmailStr`
+    decodes, answers the pinned 422 with no submitted value in the body. Validation runs
+    before the route's mode check, so the answer is the same on a local- or LDAP-mode
+    stack."""
+    import httpx
+
+    expected = {
+        "type": "value_error",
+        "loc": ["body", "email"],
+        "msg": "Value error, Email must contain only ASCII characters",
+    }
+    async with httpx.AsyncClient(base_url=base_url, verify=False, timeout=30.0) as client:
+        for email in ("\u0430scii-refused@herd.example", "ascii-refused@xn--bcher-kva.example"):
+            resp = await client.post(
+                "/auth/register",
+                json={"email": email, "username": "ascii-refused", "password": "password123"},
+            )
+            assert resp.status_code == 422, resp.text
+            assert resp.json() == {"detail": [expected]}
+            assert "ascii-refused" not in resp.text
+
+
 async def test_register_with_a_refused_password_is_422_through_the_gateway(base_url):
     """Issue #1426 through Traefik: a lone surrogate and a NUL in the password,
     sent as raw JSON escapes, reach auth unchanged and answer 422 (not 500), with

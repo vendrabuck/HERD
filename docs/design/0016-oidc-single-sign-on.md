@@ -305,7 +305,14 @@ login (IAM-LDAP-8).
   form. Option (a) was chosen over a TR39 confusable skeleton, so an all-ASCII
   look-alike (`rn` for `m`, `1` or `I` for `l`) and a punycode `xn--` domain are
   accepted and compare as written; these are limits by that choice. A returning login
-  never reads the email, so the rule does not apply there. The
+  never reads the email, so the rule does not apply there. The owner extended the rule
+  to local registration on 2026-11-28 ("build the same ASCII rule on local
+  registration, checked after `EmailStr` decodes the domain. LDAP is left out: the
+  directory is trusted the way the provider is"): one predicate,
+  `auth_service.email_is_ascii`, judges both paths, each on the value its row will
+  hold, the claim as sent here and the address `EmailStr` normalized there, whose
+  punycode domain is decoded to Unicode and so refused (identity-and-access spec,
+  IAM-REG-2). The startup superadmin seed and LDAP provisioning have no such rule. The
   username follows the owner's option C (an owner decision, amended into this record
   in phase 3): the configured claim (default `preferred_username`) when it matches the
   ASCII allowlist `^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$` in full (1 to 100 characters,
@@ -667,6 +674,53 @@ in-repo HTTP client timeouts of 5 to 15 s (for example
   (`httpx.MockTransport`), the module-attribute seam pattern of
   `services/integration/app/services/destination.py` (`resolver`); no new test
   dependency.
+- Response bounds (added for issue #1396, the issue's suggested values taken as
+  decided): the deadline bounds time, not bytes, so each body also has a byte ceiling,
+  a fixed module constant like the timeouts, not a setting: 1 MiB for discovery
+  (`DISCOVERY_MAX_BYTES`) and for the token endpoint's answer
+  (`TOKEN_RESPONSE_MAX_BYTES`), 256 KiB for the JWKS (`JWKS_MAX_BYTES`), and at most
+  100 keys in the JWKS (`JWKS_MAX_KEYS`), checked before any key is constructed, since
+  `PyJWKSet.from_dict` builds every key it is given (refused as `jwks_too_many_keys`).
+  Every body is read through `client.stream` as raw bytes (`aiter_raw`): a declared
+  `Content-Length` over the ceiling is refused before the body is read, and the streamed
+  count refuses past the ceiling whatever was declared (absent, smaller, not a number),
+  as `<prefix>_too_large`. Compression is refused, not decoded: httpx by default offers
+  `gzip, deflate` (and `br` or `zstd` when the brotli or zstandard package is installed;
+  the auth image installs neither) and decodes each received chunk in full with no
+  output bound: one 64 KiB read of a gzip body decodes to about 64 MiB (measured with
+  httpx 0.28.1), so counting decoded bytes after httpx could not bound memory. Auth sends
+  `Accept-Encoding: identity` and refuses any other `Content-Encoding` as
+  `<prefix>_encoded`, so the bytes counted are the bytes parsed. Both reasons join the
+  `_deadline`, `_transport`, `_status`, and `_not_json` family, unavailable and never
+  cached. Only a 200 body is read, and a token endpoint 4xx body, which only supplies
+  the logged error code (`other` when it cannot be read; the status alone refuses).
+  Real providers answer well inside these bounds; a provider that does not is
+  misbehaving.
+- Trust boundary of the provider's URLs (issue #1398): the configured issuer is inside
+  the trust boundary, and so is every URL its discovery document names. Auth fetches
+  discovery from `OIDC_ISSUER` (the operator's setting), then fetches `jwks_uri` and
+  posts the code to `token_endpoint` wherever the document points, and sends the
+  browser to its `authorization_endpoint`. `_endpoint_ok` checks only the form of each
+  URL: printable ASCII, an absolute `https` URL (or `http` when
+  `OIDC_REQUIRE_HTTPS=false`) with a host, no userinfo, and no fragment. There is no
+  same-host rule (several real providers serve the JWKS or the token endpoint from
+  another host than the issuer) and no refusal of loopback, link-local, or private
+  addresses, unlike an outbound webhook destination (`SECURITY.md`, Outbound webhooks).
+  What bounds each such request is what bounds every provider request: TLS
+  verification, no redirect followed, the timeouts and the 10 s deadline, and the
+  response bounds above; no provider response body reaches the browser, which sees
+  only a fixed `sso_error` code (D9). So whoever controls the issuer's discovery
+  document (the provider, or an attacker who has compromised it) can make auth send a
+  GET and a POST to any address auth can reach, a service on the internal network
+  included, and with `OIDC_REQUIRE_HTTPS=false` in plain HTTP. That POST carries HERD's
+  client credentials (`client_secret_basic`: the client id and secret in the
+  Authorization header) with the authorization code, the PKCE verifier, and the
+  redirect URI, so whoever controls the discovery document receives the client secret
+  at whatever host its `token_endpoint` names; and its `authorization_endpoint` decides
+  where every user's browser is sent to sign in, with `state`, `nonce`, and the PKCE
+  challenge. An operator choosing a provider accepts that; a later same-host or public-address rule is measured against
+  this statement. Whether to add one is the owner's decision on issue #1398 (option
+  (b), a same-host rule, or (c), the webhook destination check); none is built.
 - Fail closed: an unreachable or invalid discovery document, JWKS, or token endpoint
   refuses the login. `GET /oidc/login` and the callback are browser navigations, so
   they answer 302 to `/login?sso_error=unavailable` (never a JSON 503 the user would
@@ -867,6 +921,8 @@ Not per PR: the live levels, exactly as LDAP's. Adding Dex to the advisory per-P
 | IdP mix-up | one configured IdP per deployment, plus the issuer checks above; multi-IdP is out of scope |
 | Algorithm confusion, `alg: none`, HS with the client secret | one pinned asymmetric algorithm, the guard's one-element list, `kty` check (D8) |
 | Signing-key rotation | `kid` miss triggers a rate-floored JWKS refetch (D8) |
+| Server-side requests to URLs the provider names (SSRF) | not closed, by the trust boundary: the configured issuer and every endpoint its discovery document names are trusted, fetched wherever they point with TLS verification, no redirect, the deadline, and the response bounds, and no same-host or private-address rule; a compromised provider can make auth send requests to internal addresses and receives the client credentials (D8, issue #1398) |
+| Oversized or compressed provider responses | a byte ceiling per body read as raw bytes, compression refused, at most 100 JWKS keys before any is built (D8, issue #1396) |
 | `at_hash` | not checked, by decision: HERD never uses the IdP access token (no userinfo call, nothing forwarded), so the hash would bind nothing HERD consumes; it is recorded so a later userinfo call adds the check with it |
 | Expired or future tokens | `exp` and `iat` required, 60 s ID-token leeway (D8) |
 | Open redirect | `next` stored server-side and sanitized; `OIDC_REDIRECT_URI` fixed (D11) |
@@ -1458,8 +1514,9 @@ The first draft put five questions to the owner. All five were decided by the ow
 2026-11-11, each as recommended; no owner question remains open. A sixth owner decision,
 the username rule (option C), was made before phase 3; two more, the early `auth_method`
 widening and the lab's templated redirect URIs, were made in phase 5b; a ninth, the
-recovery routes of issue #1399 and their three refinements, on 2026-11-18; and a tenth,
-the ASCII email rule of issue #1400, on 2026-11-25. They are the last five rows below. The one condition
+recovery routes of issue #1399 and their three refinements, on 2026-11-18; a tenth,
+the ASCII email rule of issue #1400, on 2026-11-25; and an eleventh, the same rule at local
+registration, on 2026-11-28. They are the last six rows below. The one condition
 that could return D12 to the owner, the phase 5a measurement, is met: Dex was the
 smallest and fastest of the three, and it passed the issuer-reachability proof, refused
 a wrong `code_verifier` (`invalid_grant`), accepted the right one, and echoed the
@@ -1477,3 +1534,4 @@ a wrong `code_verifier` (`invalid_grant`), accepted the right one, and echoed th
 | Lab redirect URIs (added in phase 5b, 2026-11-14) | templated from `HERD_GATEWAY_BIND`, no host address in a tracked file | phase 5b |
 | D4 recovery (added 2026-11-18, issue #1399) | option (a): superadmin-only routes, API only, a bulk issuer rewrite and a single-identity relink (the "unlink so the next login links afresh" done in one step that names the new subject, since a bare unlink plus the next login cannot link without matching by email); from the review the same day, (A) refused identities kept as relink candidates, confirmed out of band, (B) colliding account ids named by the rewrite, (C) keyed fingerprints in the audit lines | the recovery routes, between phases 5b and 6 |
 | D4 email, option (a) (added 2026-11-25, issue #1400) | a first login's email must be ASCII, else `email_invalid` (`email_missing` when the callback drops a claim holding a control character); chosen over a TR39 confusable skeleton (option (b)) and over recording the gap (option (c)), for symmetry with option C; an ASCII email imitating an account that already holds a non-ASCII one is not decided and stays open | the fix for issue #1400 |
+| D4 email at local registration (added 2026-11-28, issue #1400) | the same ASCII rule on `POST /register`, judged by the same predicate after `EmailStr` decodes the domain; LDAP left out, since the directory is trusted the way the provider is | the second fix for issue #1400 |
