@@ -11,14 +11,20 @@ its wake-ups, and every bcrypt computation records how many of them landed while
 it ran. A computation on the loop thread sees none, since the loop is the thread
 busy in it, and one on a worker thread that keeps the GIL sees at most one; one
 that releases the GIL sees the loop run throughout, about one beat per 10 ms.
-Two forms: one replaces bcrypt with a GIL-free 0.3 s sleep, and one uses real
-bcrypt. The real form once bounded the loop's longest gap by half of a hash timed
-just before the logins, so any stall of that length anywhere in the logins failed
-it, whatever caused it; it failed so twice in CI on 2026-11-29 with the product
-unchanged, and a pause of the whole process (SIGSTOP for 0.25 s) failed it on
-most runs here. A pause of the whole process lengthens the computation it falls
-in by as long as it holds the loop, so the count of beats during the computation
-holds. Run pinned to one core with `taskset -c 0` too.
+Two forms. One replaces bcrypt with a GIL-free 0.3 s sleep taken in 30 steps of
+10 ms (`hashpw` first makes a real hash at cost 4, about a millisecond) and
+requires the loop to run for at least half of every computation, 15 beats, so a
+loop held for more than about half of a computation while the stand-in's thread
+steps on fails too. The
+other uses real bcrypt and requires 2 beats, which tell a check that releases
+the GIL from one that keeps it. The real form once bounded the loop's longest
+gap by half of a hash timed just before the logins, so any stall of that length
+anywhere in the logins failed it, whatever caused it; it failed so twice in CI
+on 2026-11-29 with the product unchanged, and a pause of the whole process
+(SIGSTOP for 0.25 s) failed it on most runs here. A pause of the whole process
+lengthens the computation it falls in by as long as it holds the loop, so the
+count of beats during the computation holds. Run pinned to one core with
+`taskset -c 0` too.
 """
 
 from __future__ import annotations
@@ -68,11 +74,15 @@ def pool(monkeypatch):
 def slow_bcrypt(monkeypatch) -> dict[str, int]:
     """bcrypt's two computations replaced by a 0.3 s sleep that releases the GIL,
     as bcrypt does; records the most that ran at once and on which threads.
+    `checkpw` returns False. `hashpw` first makes a real hash at cost 4 (about a
+    millisecond, a hash any later check still reads), not at the salt's cost 12,
+    so the computation is the sleep and the loop's beats during it count steps.
 
-    The sleep is taken in 10 ms steps, so a pause of the whole process lengthens
-    it as it lengthens a real computation: one 0.3 s sleep ends on the wall clock
-    however long the process was stopped inside it (with the process stopped for
-    0.25 s at random moments the loop saw as few as 5 beats during one)."""
+    The sleep is taken in `STAND_IN_STEPS` steps of 10 ms, so a pause of the
+    whole process lengthens it as it lengthens a real computation: one 0.3 s
+    sleep ends on the wall clock however long the process was stopped inside it
+    (with the process stopped for 0.25 s at random moments the loop saw as few
+    as 5 beats during one)."""
     state = {"running": 0, "peak": 0, "calls": 0}
     threads: set[int] = set()
     lock = threading.Lock()
@@ -92,22 +102,35 @@ def slow_bcrypt(monkeypatch) -> dict[str, int]:
     real_hashpw = bcrypt.hashpw
     monkeypatch.setattr(passwords.bcrypt, "checkpw", lambda secret, hashed: _slow(False))
     monkeypatch.setattr(
-        passwords.bcrypt, "hashpw", lambda secret, salt: _slow(real_hashpw(secret, salt))
+        passwords.bcrypt,
+        "hashpw",
+        lambda secret, salt: _slow(real_hashpw(secret, bcrypt.gensalt(4))),
     )
     state["threads"] = threads  # type: ignore[assignment]
     return state
 
 
-# A computation that let the loop run sees at least this many heartbeats. Measured
-# 2026-11-29 on Python 3.12, 200 runs of each test per condition (alone, pinned to
-# one core, pinned beside three CPU hogs on that core, under coverage, under
-# coverage pinned beside three hogs, with the process stopped for 0.25 s at random
-# moments, and that stall under coverage pinned beside one hog): a cost-12 check
-# never saw under 21 and the 0.3 s stand-in never under 28. One on the loop thread
+# A real bcrypt computation that let the loop run sees at least this many
+# heartbeats. Measured 2026-11-29 on Python 3.12, 200 runs of each test per
+# condition (alone, pinned to one core, pinned beside three CPU hogs on that core,
+# under coverage, under coverage pinned beside three hogs, with the process
+# stopped for 0.25 s at random moments, and that stall under coverage pinned
+# beside one hog): a cost-12 check never saw under 21. One on the loop thread
 # sees 0. One on a worker thread that keeps the GIL saw 1 in 1,048 of 1,050 and 0
 # twice: the loop can take the GIL only once the computation ends, between the C
 # call returning and the closing count, and runs one beat before it sleeps again.
 MIN_BEATS_WHILE_HASHING = 2
+# The stand-in's length is a count of steps, so its bound is a share of them: a
+# free loop lands about one beat per 10 ms step, and every stand-in computation
+# must see at least half of its steps. A loop held for more than about half of a
+# computation while the stand-in's thread steps on fails this. A pause of the whole process, or the
+# GIL held by another thread, stops the stand-in's steps as it stops the loop, so
+# it moves the count by at most about one beat. Measured 2026-11-29 on Python
+# 3.12, 100 runs of the four loop tests per condition (alone, pinned to one core
+# beside three CPU hogs, under coverage, with the process stopped for 0.25 s at
+# random moments, and that stall under coverage pinned beside one hog): no
+# stand-in computation saw under 28 of its 30 steps, against the 15 required.
+MIN_BEATS_WHILE_STAND_IN = STAND_IN_STEPS // 2
 
 
 class LoopWatch:
@@ -160,12 +183,12 @@ class LoopWatch:
         for name, compute in self._installed.items():
             setattr(passwords.bcrypt, name, compute)
 
-    def assert_the_loop_ran_through_every_computation(self, expected: int) -> None:
+    def assert_the_loop_ran_through_every_computation(
+        self, expected: int, min_beats: int = MIN_BEATS_WHILE_STAND_IN
+    ) -> None:
         assert len(self.computations) == expected, self.computations
         assert all(not on_loop for on_loop, _ in self.computations), self.computations
-        assert min(beats for _, beats in self.computations) >= MIN_BEATS_WHILE_HASHING, (
-            self.computations
-        )
+        assert min(beats for _, beats in self.computations) >= min_beats, self.computations
 
 
 async def _account(email="known@example.com") -> None:
@@ -375,10 +398,10 @@ async def test_a_slot_is_released_when_its_section_raises(pool):
 
 
 async def test_concurrent_logins_never_block_the_event_loop(client, pool, slow_bcrypt):
-    """Four logins, each one 0.3 s computation, two threads: the loop runs through
-    every computation, and a cheap route answers while one is in progress. With
-    the check on the loop thread no computation sees a beat, and none is in
-    progress whenever code on the loop looks."""
+    """Four logins, each one 0.3 s computation, two threads: the loop runs for at
+    least half of every computation, and a cheap route answers while one is in
+    progress. With the check on the loop thread no computation sees a beat, and
+    none is in progress whenever code on the loop looks."""
     pool(2)
     async with LoopWatch() as watch:
         logins = [asyncio.create_task(client.post("/login", json=_login(n))) for n in range(4)]
@@ -426,7 +449,13 @@ async def test_real_bcrypt_releases_the_event_loop(client, pool):
     its worker thread, so the loop runs through each of three cost-12 checks.
 
     The control, in the same run: one check called on the loop thread itself is
-    recorded with no beat, so the watch can tell a held loop from a free one."""
+    recorded with no beat, so the watch can tell a held loop from a free one.
+
+    This test's job is that bcrypt releases the GIL, so its bound is
+    `MIN_BEATS_WHILE_HASHING` (2), above the at most 1 of a check that keeps
+    it: a real check has no step count to take half of, and its length moves
+    with the host. A loop held for more than half of each computation is the
+    stand-in tests' case."""
     async with LoopWatch() as control:
         bcrypt.checkpw(b"x", passwords.DUMMY_HASH.encode())
     assert control.computations == [(True, 0)]
@@ -434,7 +463,7 @@ async def test_real_bcrypt_releases_the_event_loop(client, pool):
     async with LoopWatch() as watch:
         answers = await asyncio.gather(*(client.post("/login", json=_login(n)) for n in range(3)))
     assert [a.status_code for a in answers] == [401] * 3
-    watch.assert_the_loop_ran_through_every_computation(3)
+    watch.assert_the_loop_ran_through_every_computation(3, MIN_BEATS_WHILE_HASHING)
 
 
 async def test_another_route_answers_while_every_slot_is_taken(client, pool):
