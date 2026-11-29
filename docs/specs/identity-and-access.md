@@ -1710,9 +1710,20 @@ settings when the auth service starts.
 - **IAM-BOOT-1.** At startup, when all three settings are non-empty and no superadmin
   account exists, a local, active superadmin account is created from them (and joins
   "Not Grouped" like any new account), unless IAM-BOOT-2, IAM-BOOT-3, or IAM-BOOT-7
-  refuses it; otherwise nothing happens. \
-  Enforced in: `services/auth/app/main.py` (`_seed_superadmin`, `lifespan`) \
-  Pinned by: `services/auth/tests/test_main.py` (`test_seed_superadmin_creates_new_superadmin`, `test_seed_superadmin_skips_when_env_vars_empty`, `test_seed_superadmin_skips_partial_env_vars`, `test_seed_superadmin_skips_when_already_exists`, `test_lifespan_runs_seeding`)
+  refuses it; otherwise nothing happens. When the insert itself loses to a unique
+  value (the username, which is not checked beforehand, held by an account under
+  another email; or a row another auth instance inserted after the existence check),
+  the seed rolls back, creates nothing, and logs exactly one WARNING, `The superadmin
+  account was not created: <reason>. If another auth instance created it at the same
+  moment, nothing needs doing; otherwise set a value no account holds and recreate
+  auth.`, with action `superadmin_seed_conflict` and a fixed `reason` read from the
+  rows present after the rollback (id-only reads), never from the error: `email_taken`
+  (`SUPERADMIN_EMAIL is already held by an account`, the email in either form
+  IAM-BOOT-2 looks up), else `username_taken` (`SUPERADMIN_USERNAME is already held by
+  an account`), else `other` (`a value it needs is already held by an account`). No
+  value and no driver or exception text is logged, and startup continues. \
+  Enforced in: `services/auth/app/main.py` (`_seed_superadmin`, `lifespan`, `SEED_CONFLICT_LOG`, `SEED_CONFLICT_TEXT`, `_seed_conflict_code`); `services/auth/app/services/auth_service.py` (`username_registered`) \
+  Pinned by: `services/auth/tests/test_main.py` (`test_seed_superadmin_creates_new_superadmin`, `test_seed_superadmin_skips_when_env_vars_empty`, `test_seed_superadmin_skips_partial_env_vars`, `test_seed_superadmin_skips_when_already_exists`, `test_lifespan_runs_seeding`); `services/auth/tests/test_seed_superadmin_email.py` (`test_the_conflict_log_text_is_pinned`, `test_a_username_held_under_another_email_is_one_warning_not_a_crash`, `test_an_insert_that_loses_a_race_is_one_warning_not_a_crash`, `test_a_loss_on_no_known_value_is_the_generic_warning`, `test_the_seed_rolls_back_a_lost_insert_itself`)
 - **IAM-BOOT-2.** When `SUPERADMIN_EMAIL` already belongs to an account, no superadmin is
   created and a warning is logged. The check runs after IAM-BOOT-7 has accepted the
   value and looks for an account holding exactly either the trimmed value as

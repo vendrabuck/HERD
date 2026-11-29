@@ -36,10 +36,12 @@ from app.schemas.auth import (
     RegisterRequest,
     registration_email_verdict,
 )
+from app.services import auth_service
 from app.services.auth_service import create_user
 from herd_common.logging import JSONFormatter
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._harness import TestSessionLocal
@@ -547,6 +549,161 @@ async def test_the_part_before_the_at_compares_exactly_as_registration_does(capl
         ("Root@corp.example", Role.USER),
         ("root@corp.example", Role.SUPERADMIN),
     ]
+
+
+# --- the insert loses to a unique constraint ---
+
+CONFLICT_EMAIL = "zqxj@corp.example"
+CONFLICT_USERNAME = "zqxjadmin"
+
+
+class _RecordingSessions:
+    """A session factory that hands out harness sessions and keeps each one, so a
+    test can use the seed's own session after the seed has returned."""
+
+    def __init__(self):
+        self.sessions = []
+
+    def __call__(self):
+        session = TestSessionLocal()
+        self.sessions.append(session)
+        return session
+
+
+async def _seed_conflict(caplog, sessions) -> None:
+    with caplog.at_level(logging.DEBUG):
+        await _seed(CONFLICT_EMAIL, session_factory=sessions, username=CONFLICT_USERNAME)
+
+
+def _assert_one_conflict_warning(caplog, code: str) -> None:
+    """Exactly one seed record: the fixed WARNING with its code, carrying neither
+    configured value nor any exception or driver text."""
+    from app.main import SEED_CONFLICT_LOG, SEED_CONFLICT_TEXT
+
+    records = _seed_records(caplog)
+    assert len(records) == 1
+    (record,) = records
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == SEED_CONFLICT_LOG % SEED_CONFLICT_TEXT[code]
+    assert record.args == (SEED_CONFLICT_TEXT[code],)
+    assert (record.action, record.reason) == ("superadmin_seed_conflict", code)
+    assert record.exc_info is None
+    for every in (r for r in caplog.records if r.name == "app.main"):
+        for text in _record_texts(every):
+            for value in (CONFLICT_EMAIL, CONFLICT_USERNAME, "UNIQUE", "IntegrityError"):
+                assert value not in text, (value, text)
+
+
+async def _session_still_answers(sessions) -> None:
+    """The seed's session answers a query after the rollback: it is not left in a
+    failed transaction."""
+    assert sessions.sessions
+    rows = (await sessions.sessions[-1].execute(select(User.id))).scalars().all()
+    assert rows
+
+
+def test_the_conflict_log_text_is_pinned():
+    from app.main import SEED_CONFLICT_LOG, SEED_CONFLICT_TEXT
+
+    assert SEED_CONFLICT_LOG == (
+        "The superadmin account was not created: %s. If another auth instance created "
+        "it at the same moment, nothing needs doing; otherwise set a value no account "
+        "holds and recreate auth."
+    )
+    assert SEED_CONFLICT_TEXT == {
+        "email_taken": "SUPERADMIN_EMAIL is already held by an account",
+        "username_taken": "SUPERADMIN_USERNAME is already held by an account",
+        "other": "a value it needs is already held by an account",
+    }
+
+
+async def test_a_username_held_under_another_email_is_one_warning_not_a_crash(caplog):
+    """The seed checks the email, not the username, beforehand: a regular account
+    holding SUPERADMIN_USERNAME under another email makes the insert lose to the
+    unique username. The seed rolls back, logs the fixed WARNING, and returns, so
+    startup continues instead of restarting into the same loss."""
+    async with TestSessionLocal() as db:
+        await create_user(db, "someone@corp.example", CONFLICT_USERNAME, PASSWORD, Role.USER)
+    sessions = _RecordingSessions()
+
+    await _seed_conflict(caplog, sessions)
+
+    assert await _rows() == [("someone@corp.example", Role.USER)]
+    _assert_one_conflict_warning(caplog, "username_taken")
+    await _session_still_answers(sessions)
+
+
+async def test_an_insert_that_loses_a_race_is_one_warning_not_a_crash(caplog, monkeypatch):
+    """Two auth instances start at once: the other one inserts the superadmin
+    between this one's existence check and its insert (simulated inside the
+    check). The loser rolls back, logs the fixed WARNING naming the email, and
+    returns; the winner's account is the only one."""
+    real_email_registered = auth_service.email_registered
+    calls = []
+
+    async def check_then_lose(db, *emails):
+        calls.append(emails)
+        answer = await real_email_registered(db, *emails)
+        if len(calls) == 1:
+            async with TestSessionLocal() as other:
+                await create_user(
+                    other, CONFLICT_EMAIL, CONFLICT_USERNAME, PASSWORD, Role.SUPERADMIN
+                )
+        return answer
+
+    monkeypatch.setattr(auth_service, "email_registered", check_then_lose)
+    sessions = _RecordingSessions()
+
+    await _seed_conflict(caplog, sessions)
+
+    assert await _rows() == [(CONFLICT_EMAIL, Role.SUPERADMIN)]
+    _assert_one_conflict_warning(caplog, "email_taken")
+    assert len(calls) == 2  # the existence check, then the reading of the loss
+    await _session_still_answers(sessions)
+
+
+async def test_a_loss_on_no_known_value_is_the_generic_warning(caplog, monkeypatch):
+    """An IntegrityError after which neither the email nor the username is held
+    (no other unique column exists today) is the fallback code, still one WARNING
+    and no exception."""
+
+    async def lose(*args, **kwargs):
+        raise IntegrityError("INSERT INTO users", {}, Exception("zqxj driver text"))
+
+    monkeypatch.setattr(auth_service, "create_user", lose)
+    async with TestSessionLocal() as db:
+        await create_user(db, "someone@corp.example", "someone", PASSWORD, Role.USER)
+    sessions = _RecordingSessions()
+
+    await _seed_conflict(caplog, sessions)
+
+    assert await _rows() == [("someone@corp.example", Role.USER)]
+    _assert_one_conflict_warning(caplog, "other")
+    for record in caplog.records:
+        assert "zqxj driver text" not in record.getMessage()
+    await _session_still_answers(sessions)
+
+
+async def test_the_seed_rolls_back_a_lost_insert_itself(caplog, monkeypatch):
+    """The seed does not rely on `create_user` rolling back: a stand-in that loses
+    the insert and leaves the session in its failed transaction still gives one
+    WARNING with the right code, because the seed rolls back before it reads the
+    rows."""
+
+    async def lose_without_rollback(db, *, email, username, password, role):
+        db.add(User(email=email, username=username, full_name=username, role=role))
+        await db.commit()
+
+    monkeypatch.setattr(auth_service, "create_user", lose_without_rollback)
+    async with TestSessionLocal() as db:
+        await create_user(db, "someone@corp.example", CONFLICT_USERNAME, PASSWORD, Role.USER)
+    sessions = _RecordingSessions()
+
+    await _seed_conflict(caplog, sessions)
+
+    assert await _rows() == [("someone@corp.example", Role.USER)]
+    _assert_one_conflict_warning(caplog, "username_taken")
+    await _session_still_answers(sessions)
 
 
 # --- through the real startup path ---

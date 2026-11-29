@@ -9,6 +9,7 @@ from herd_common.logging import RequestLoggingMiddleware, setup_logging
 from herd_common.schema_init import create_all_and_stamp
 from herd_common.validation_errors import install_validation_errors
 from herd_common.version import add_version_route, service_version
+from sqlalchemy.exc import IntegrityError
 
 from app.config import log_oidc_startup_warnings, settings
 from app.database import AsyncSessionLocal, Base, engine
@@ -96,6 +97,37 @@ SEED_EMAIL_STORED_NORMALIZED_LOG = (
 )
 
 
+# The one WARNING the seed logs when its insert loses to a unique constraint
+# (issue #1400 review): the username is held by an account under another email,
+# or another auth instance created the account between the existence check and
+# the insert. The argument is a fixed text from SEED_CONFLICT_TEXT, looked up by
+# a code read from the database's state after the rollback, never from the
+# error: no value and no driver text reach the line.
+SEED_CONFLICT_LOG = (
+    "The superadmin account was not created: %s. If another auth instance created "
+    "it at the same moment, nothing needs doing; otherwise set a value no account "
+    "holds and recreate auth."
+)
+SEED_CONFLICT_TEXT = {
+    "email_taken": "SUPERADMIN_EMAIL is already held by an account",
+    "username_taken": "SUPERADMIN_USERNAME is already held by an account",
+    "other": "a value it needs is already held by an account",
+}
+
+
+async def _seed_conflict_code(db, lookup: list[str], username: str) -> str:
+    """Which unique value the lost insert collided with, read from the rows now
+    present (id-only reads, issue #1261): the email, in either form the
+    existence check uses, before the username; "other" when neither is held."""
+    from app.services.auth_service import email_registered, username_registered
+
+    if await email_registered(db, *lookup):
+        return "email_taken"
+    if await username_registered(db, username):
+        return "username_taken"
+    return "other"
+
+
 def _refuse_seed_email(code: str) -> None:
     """What a SUPERADMIN_EMAIL that registration would refuse does at startup
     (issue #1400): log SEED_EMAIL_REFUSED_LOG once, with the fixed reason code,
@@ -126,7 +158,10 @@ async def _seed_superadmin() -> None:
     the password after it, so an email already held by an account (as
     configured, or in the stored form) is the WARNING below and the password
     is not judged. Each refused value logs its own ERROR once (the email's
-    first, then the password's), creates nothing, and startup continues.
+    first, then the password's), creates nothing, and startup continues. An
+    insert that loses to a unique value after all (the username, or a
+    concurrent auth instance's row) is rolled back and logged once as
+    SEED_CONFLICT_LOG, and startup continues too.
 
     Its two existence checks read ids only (issue #1261): this runs before
     `make migrate` can, so a release that adds a column to users must not
@@ -183,9 +218,23 @@ async def _seed_superadmin() -> None:
         if stored_email is None or refusal_code is not None:
             return
 
-        await create_user(
-            db, email=stored_email, username=username, password=password, role=Role.SUPERADMIN
-        )
+        try:
+            await create_user(
+                db, email=stored_email, username=username, password=password, role=Role.SUPERADMIN
+            )
+        except IntegrityError:
+            # A unique value is taken after all (issue #1400 review): the
+            # username, which the seed does not check beforehand, or a row
+            # another auth instance inserted after the existence check.
+            # Escaping here would stop auth and restart it into the same loss.
+            await db.rollback()
+            code = await _seed_conflict_code(db, lookup, username)
+            logger.warning(
+                SEED_CONFLICT_LOG,
+                SEED_CONFLICT_TEXT[code],
+                extra={"action": "superadmin_seed_conflict", "reason": code},
+            )
+            return
         logger.info("Superadmin account created for '%s'.", username)
         if stored_email != email:
             logger.warning(

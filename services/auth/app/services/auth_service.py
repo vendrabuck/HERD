@@ -159,6 +159,17 @@ async def email_registered(db: AsyncSession, *emails: str) -> bool:
     return result.scalar_one_or_none() is not None
 
 
+async def username_registered(db: AsyncSession, username: str) -> bool:
+    """Whether an account holds exactly this username, reading the id only.
+
+    The startup seed's reading of an insert it lost (issue #1400 review): the
+    username column is unique and compared exactly, as the constraint compares.
+    Id only for the reason superadmin_exists gives (issue #1261).
+    """
+    result = await db.execute(select(User.id).where(User.username == username).limit(1))
+    return result.scalar_one_or_none() is not None
+
+
 class NotGroupedResolver:
     """Lazily resolves and caches the "Not Grouped" group id for the whole
     run (issue #513 items 4, 6; round-3 item 3).
