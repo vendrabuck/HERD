@@ -17,7 +17,10 @@ the two workflow files only. What it pins:
   line would turn a red smoke pass green); it points HERD_E2E_ARTIFACT_DIR
   into the workspace, its "Collect stack diagnostics" step and its failure
   upload both run on exactly `if: failure()`, and the upload carries
-  `e2e-artifacts/**`.
+  `e2e-artifacts/**`;
+- the smoke step has `timeout-minutes: 10`, below the job's own timeout (a
+  step that times out fails, and the failure() steps still run; a job that
+  times out is cancelled, and they do not).
 
 Limits: the gate condition is matched as the exact expression the workflow
 uses, so an equivalent spelling is refused; what the smoke tests assert is
@@ -119,6 +122,16 @@ def test_no_smoke_step_and_not_the_job_may_continue_on_error():
     for run in (_nightly_install(), "make test-smoke"):
         step = steps[_index(steps, run)]
         assert "continue-on-error" not in step, step
+
+
+SMOKE_STEP_TIMEOUT_MINUTES = 10
+
+
+def test_the_smoke_step_times_out_before_the_job_does():
+    job = yaml.safe_load(CI.read_text())["jobs"]["integration"]
+    step = job["steps"][_index(job["steps"], "make test-smoke")]
+    assert step.get("timeout-minutes") == SMOKE_STEP_TIMEOUT_MINUTES, step
+    assert job["timeout-minutes"] > SMOKE_STEP_TIMEOUT_MINUTES, job["timeout-minutes"]
 
 
 def test_ci_keeps_the_smoke_failure_artifacts():
