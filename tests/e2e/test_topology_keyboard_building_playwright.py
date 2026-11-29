@@ -34,6 +34,8 @@ from playwright.sync_api import expect
 from .conftest import HOST_BASE_URL, log_cleanup_failure, pw_api, pw_login
 
 WAIT_MS = 15_000
+# Slack for comparing node corners where the product compares node centres.
+_AXIS_MARGIN_PX = 80
 
 # Matches the focused element against one of: an id, an attribute value, or
 # a button's exact text.
@@ -196,10 +198,24 @@ def test_keyboard_only_add_two_devices_connect_and_save(pw_page):
         edge = edges[0]
         assert {edge["source"], edge["target"]} == {node_a["id"], node_b["id"]}
         assert edge["source"] == node_a["id"]
-        # B's add found A on the centre slot and took the free slot directly
-        # above it, so the line joins A's top to B's bottom (TOPO-UI-16).
-        assert node_b["position"]["y"] < node_a["position"]["y"], (node_a, node_b)
-        assert (edge["sourceHandle"], edge["targetHandle"]) == ("top", "bottom"), edge
+        # B's add found A on the centre slot and took a free slot beside it. Which
+        # slot depends on the nodes' measured sizes, so the expected handles come
+        # from the two saved positions: the line joins the nodes' facing sides
+        # along the axis on which they lie further apart (TOPO-UI-16).
+        handles = (edge["sourceHandle"], edge["targetHandle"])
+        facing_pairs = {("top", "bottom"), ("bottom", "top"), ("left", "right"), ("right", "left")}
+        assert handles in facing_pairs, edge
+        dx = node_b["position"]["x"] - node_a["position"]["x"]
+        dy = node_b["position"]["y"] - node_a["position"]["y"]
+        # The handles compare node centres and these are top-left corners; the
+        # two differ by half the difference of the node sizes, so the axis is
+        # only asserted when one distance leads the other by a clear margin.
+        if abs(abs(dx) - abs(dy)) > _AXIS_MARGIN_PX:
+            if abs(dx) > abs(dy):
+                expected = ("right", "left") if dx > 0 else ("left", "right")
+            else:
+                expected = ("bottom", "top") if dy > 0 else ("top", "bottom")
+            assert handles == expected, (handles, node_a["position"], node_b["position"])
         assert edge["data"]["source_port_name"] == port_a["name"]
         assert edge["data"]["target_port_name"] == port_b["name"]
     finally:
