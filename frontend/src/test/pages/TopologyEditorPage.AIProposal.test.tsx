@@ -69,6 +69,7 @@ vi.mock("@/components/topology-editor/AICommitDialog", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { CanvasNodeData } from "@/types/topology.types";
@@ -159,6 +160,9 @@ function renderPage() {
 async function renderPageWithCanvas(nodes: Node<CanvasNodeData>[]) {
   const view = renderPage();
   await screen.findByText("Parent topology");
+  // Seeding the store before the load lands would race the load's own clear of
+  // the store, and the editor ignores input until then (issue #1588).
+  await waitForCanvasReady();
   act(() => {
     useTopologyStore.setState({ nodes, edges: [], selectedEdgeLayer: "L2" });
   });

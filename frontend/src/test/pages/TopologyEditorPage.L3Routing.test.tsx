@@ -48,6 +48,7 @@ vi.mock("@/components/equipment-browser/EquipmentBrowser", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { CanvasNodeData, DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
@@ -204,6 +205,9 @@ function renderPageWithNav() {
 async function renderPageWithCanvas(nodes: Node<CanvasNodeData>[]) {
   const view = renderPage();
   await screen.findByText("Parent topology");
+  // Seeding the store before the load lands would race the load's own clear of
+  // the store, and the editor ignores input until then (issue #1588).
+  await waitForCanvasReady();
   act(() => {
     useTopologyStore.setState({ nodes, edges: [], selectedEdgeLayer: "L2" });
   });
@@ -439,6 +443,7 @@ describe("TopologyEditorPage plain save: L3 routing intent (ADR 0014 phase 2, is
     );
     renderPageWithNav();
     await screen.findByText("Parent topology");
+    await waitForCanvasReady();
     act(() => {
       useTopologyStore.setState({
         nodes: [l3Node("n1", "d-1", [route()])],

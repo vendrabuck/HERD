@@ -68,6 +68,7 @@ vi.mock("@/components/topology-editor/nodes/DeviceNode", () => ({ DeviceNode: ()
 vi.mock("@/components/topology-editor/edges/LayerEdge", () => ({ LayerEdge: () => null }));
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 
@@ -221,6 +222,8 @@ async function loadEditor() {
     expect(useTopologyStore.getState().edges.map((e) => e.id)).toContain("e-unjoined"),
   );
   await waitFor(() => expect(autosaveCapture.onDraftValidated).not.toBeNull());
+  // The fork's edges reach the store before the editor accepts input (#1588).
+  await waitForCanvasReady();
 }
 
 function answerDraft(invalidEdges: unknown[]) {
