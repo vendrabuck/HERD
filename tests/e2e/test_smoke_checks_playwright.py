@@ -1,0 +1,248 @@
+"""Stack-free proof of the smoke pass's page checks (issue #1303).
+
+`tests/e2e/smoke_checks.py` decides what fails a page in the smoke pass. These
+tests run its `check_page` in a real Chromium against pages served by a
+Playwright route on a made-up origin, so no request leaves the browser and no
+stack is needed: each problem class is shown to fail a page and its sound
+counterpart to pass. The scroll pages copy the shape that matters from the app:
+AppLayout's `h-screen overflow-hidden` column with `#main-content` set to
+`flex-1 overflow-hidden`, and a page whose own wrapper is (`h-full
+overflow-y-auto`) or is not (the #1260 defect) its scroll container.
+
+Marked `smoke`, so `make test-smoke` and ci.yml's integration job run them
+beside the stack pages; a change to the checks that stops them catching a
+defect fails here first. The conftest's session-scoped autouse
+`_ensure_config_seeded` is shadowed by a no-op of the same name, as in
+`tests/e2e/test_manual_search_playwright.py`, so this file run alone sends
+nothing to any stack.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from . import smoke_checks
+from .smoke_checks import check_page
+from .smoke_routes import AllowedResponse, Landmark
+
+pytestmark = [pytest.mark.smoke, pytest.mark.timeout(120)]
+
+ORIGIN = "https://smoke-checks.invalid"
+SETTINGS = Landmark("heading", "Settings")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_config_seeded():
+    """Shadow tests/e2e/conftest.py's fixture of this name for this module only:
+    these tests use no stack, so for them it does nothing."""
+    yield
+
+
+def _layout(page_html: str) -> str:
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'></head>"
+        "<body style='margin:0'>"
+        "<div style='display:flex;flex-direction:column;height:100vh;overflow:hidden'>"
+        "<header style='height:48px;flex:none'><a href='/topology'>HERD</a></header>"
+        f"<main id='main-content' style='flex:1;overflow:hidden'>{page_html}</main>"
+        "</div></body></html>"
+    )
+
+
+def _settings(wrapper_style: str, *, tail: str = "<button>Save</button>") -> str:
+    return _layout(
+        f"<div style='{wrapper_style}'><div style='padding:24px'>"
+        "<h1>Settings</h1><label><input type='checkbox'> In-app</label>"
+        f"<div style='height:1500px'></div>{tail}</div></div>"
+    )
+
+
+SCROLLS = "height:100%;overflow-y:auto"
+NO_SCROLL = ""
+
+
+def _serve(page, html: str, api: dict[str, int] | None = None, abort: tuple[str, ...] = ()):
+    """Answer every request to ORIGIN: `api` paths with their status, `abort`
+    paths with a network failure, anything else with `html`."""
+    api = api or {}
+
+    def handle(route):
+        path = route.request.url[len(ORIGIN) :].split("?", 1)[0]
+        if path in abort:
+            route.abort()
+        elif path in api:
+            route.fulfill(status=api[path], body="{}", content_type="application/json")
+        else:
+            route.fulfill(status=200, body=html, content_type="text/html")
+
+    page.route(f"{ORIGIN}/**", handle)
+
+
+def _check(page, landmark: Landmark = SETTINGS, **kwargs) -> list[str]:
+    kwargs.setdefault("in_layout", True)
+    return check_page(page, f"{ORIGIN}/settings", landmark, **kwargs)
+
+
+def test_a_page_that_owns_its_scroll_container_passes(pw_page):
+    _serve(pw_page, _settings(SCROLLS))
+    assert _check(pw_page) == []
+
+
+def test_the_1260_shape_fails_on_the_unreachable_last_control(pw_page):
+    _serve(pw_page, _settings(NO_SCROLL))
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(
+        'the last control, button "Save", cannot be reached with the mouse wheel: '
+    ), problems
+    assert problems[0].endswith("its scroll containers are: none"), problems
+
+
+def test_a_disabled_last_control_without_pointer_events_is_still_found(pw_page):
+    tail = "<button disabled style='pointer-events:none'>Save</button>"
+    _serve(pw_page, _settings(SCROLLS, tail=tail))
+    assert _check(pw_page) == []
+    _serve(pw_page, _settings(NO_SCROLL, tail=tail))
+    assert len(_check(pw_page)) == 1
+
+
+def test_dialogs_fixed_boxes_and_hidden_controls_are_not_the_last_control(pw_page):
+    # Every control after the spacer sits below Save, so each would be the last
+    # control if its exclusion were dropped; none counts, so Save stays last and
+    # the page without a scroll container still fails on Save.
+    tail = (
+        "<button>Save</button><div style='height:2000px'></div>"
+        "<dialog><button>In a closed dialog</button></dialog>"
+        "<dialog open style='position:static'><button>In an open dialog</button></dialog>"
+        "<div style='position:fixed;top:3000px'><button>Fixed</button></div>"
+        "<button style='display:none'>Not displayed</button>"
+        "<button style='visibility:hidden'>Invisible</button>"
+        "<div aria-hidden='true'><button>Aria hidden</button></div>"
+        "<div inert><button>Inert</button></div>"
+        "<button style='width:1px;height:1px;padding:0;border:0'>Tiny</button>"
+    )
+    _serve(pw_page, _settings(NO_SCROLL, tail=tail))
+    problems = _check(pw_page)
+    assert len(problems) == 1 and 'the last control, button "Save",' in problems[0], problems
+
+
+def test_a_nested_scroll_container_stands_for_its_controls(pw_page):
+    rows = "".join(f"<button>Row {i}</button><br>" for i in range(60))
+    nested = f"<div style='height:300px;overflow-y:auto'>{rows}</div>"
+    # Last on the page: the nested list, inside a page that scrolls.
+    _serve(pw_page, _settings(SCROLLS, tail=nested))
+    assert _check(pw_page) == []
+    # The same list below the fold of a page that does not scroll: the list is
+    # then the only scroll container, so it counts as the page's, its last row
+    # is the last control, and the wheel over the page cannot reach it.
+    _serve(pw_page, _settings(NO_SCROLL, tail=nested))
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith('the last control, button "Row 59", cannot be reached'), problems
+    assert 'its scroll containers are: div "Row 0' in problems[0], problems
+
+
+def test_a_page_outside_the_layout_scrolls_with_the_document(pw_page):
+    html = (
+        "<!doctype html><html><body style='margin:0'><h1>Settings</h1>"
+        "<div style='height:2000px'></div><button>Sign in</button></body></html>"
+    )
+    _serve(pw_page, html)
+    assert _check(pw_page, in_layout=False) == []
+    clipped = html.replace("<body style='margin:0'>", "<body style='margin:0;overflow:hidden'>")
+    _serve(pw_page, clipped)
+    problems = _check(pw_page, in_layout=False)
+    assert len(problems) == 1 and 'button "Sign in"' in problems[0], problems
+
+
+def test_a_scroll_exempt_page_is_not_scrolled(pw_page):
+    _serve(pw_page, _settings(NO_SCROLL))
+    assert _check(pw_page, scroll_exempt="the canvas pans; no page scroll") == []
+
+
+def _with_script(script: str) -> str:
+    return _settings(SCROLLS, tail=f"<button>Save</button><script>{script}</script>")
+
+
+def test_a_failing_same_origin_response_fails_the_page(pw_page):
+    _serve(pw_page, _with_script("fetch('/api/thing')"), api={"/api/thing": 500})
+    problems = _check(pw_page)
+    assert "GET /api/thing answered 500" in problems, problems
+    assert any(
+        p.startswith(f"console error: {smoke_checks.FAILED_RESOURCE_PREFIX}500") for p in problems
+    ), problems
+    _serve(pw_page, _with_script("fetch('/api/thing')"), api={"/api/thing": 400})
+    assert "GET /api/thing answered 400" in _check(pw_page)
+
+
+def test_an_allowed_response_excuses_it_and_its_console_line_only(pw_page):
+    allowed = (AllowedResponse("GET", r"/api/thing", 500, "test"),)
+    _serve(pw_page, _with_script("fetch('/api/thing')"), api={"/api/thing": 500})
+    assert _check(pw_page, allowed=allowed) == []
+    # Another status, method, or path is not excused.
+    _serve(pw_page, _with_script("fetch('/api/thing')"), api={"/api/thing": 503})
+    assert "GET /api/thing answered 503" in _check(pw_page, allowed=allowed)
+    _serve(pw_page, _with_script("fetch('/api/thing2')"), api={"/api/thing2": 500})
+    assert "GET /api/thing2 answered 500" in _check(pw_page, allowed=allowed)
+    _serve(
+        pw_page,
+        _with_script("fetch('/api/thing', {method: 'POST'})"),
+        api={"/api/thing": 500},
+    )
+    assert "POST /api/thing answered 500" in _check(pw_page, allowed=allowed)
+
+
+def test_a_network_failure_fails_the_page(pw_page):
+    _serve(pw_page, _with_script("fetch('/api/gone').catch(() => {})"), abort=("/api/gone",))
+    problems = _check(pw_page)
+    assert any(p.startswith("request failed: GET /api/gone: ") for p in problems), problems
+
+
+def test_console_errors_and_uncaught_exceptions_fail_the_page_and_warnings_do_not(pw_page):
+    script = (
+        "console.warn('only a warning'); console.info('info'); console.error('boom');"
+        "console.assert(false, 'asserted'); setTimeout(() => { throw new Error('kaput'); });"
+    )
+    _serve(pw_page, _with_script(script))
+    problems = _check(pw_page)
+    assert f"console error: boom (at {ORIGIN}/settings)" in problems, problems
+    assert any(p.startswith("console assert: ") and "asserted" in p for p in problems), problems
+    assert any(p.startswith("uncaught exception: ") and "kaput" in p for p in problems), problems
+    assert not any("warning" in p or "info" in p for p in problems), problems
+
+
+def test_a_known_console_error_is_excused_by_its_exact_text_only(pw_page, monkeypatch):
+    monkeypatch.setitem(smoke_checks.KNOWN_CONSOLE_ERRORS, "boom", "test")
+    _serve(pw_page, _with_script("console.error('boom'); console.error('boom!')"))
+    assert _check(pw_page) == [f"console error: boom! (at {ORIGIN}/settings)"]
+
+
+def test_a_missing_landmark_fails_the_page(pw_page, monkeypatch):
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
+    _serve(pw_page, _settings(SCROLLS))
+    problems = _check(pw_page, Landmark("heading", "Setting"))
+    assert len(problems) == 1 and problems[0].startswith("heading 'Setting' did not render"), (
+        problems
+    )
+
+
+def test_a_counted_heading_matches_with_and_without_its_count(pw_page):
+    counted = Landmark("heading", r"All Devices\s*(\(\d+\))?", pattern=True)
+    for heading in ("All Devices", "All Devices<span>(3)</span>"):
+        _serve(pw_page, _layout(f"<div style='{SCROLLS}'><h2>{heading}</h2></div>"))
+        assert _check(pw_page, counted) == [], heading
+
+
+def test_a_counted_heading_must_match_its_whole_name(pw_page, monkeypatch):
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
+    counted = Landmark("heading", r"All Devices\s*(\(\d+\))?", pattern=True)
+    for heading in ("Not All Devices", "All Devices (3) archived"):
+        _serve(pw_page, _layout(f"<div style='{SCROLLS}'><h2>{heading}</h2></div>"))
+        problems = _check(pw_page, counted)
+        assert len(problems) == 1 and "did not render" in problems[0], (heading, problems)
+
+
+def test_a_redirect_away_fails_the_page(pw_page):
+    _serve(pw_page, _with_script("history.replaceState(null, '', '/topology')"))
+    problems = _check(pw_page)
+    assert problems == [f"the browser ended at {ORIGIN}/topology, not at the page it opened"]

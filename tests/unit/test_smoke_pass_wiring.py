@@ -1,0 +1,120 @@
+"""Static pins for the per-PR Playwright smoke pass (issue #1303).
+
+No stack, no Docker, no network: this reads pyproject.toml, the Makefile, and
+the two workflow files only. What it pins:
+
+- the `smoke` marker is registered (the root pytest config turns the
+  unknown-marker warning into an error) and the smoke module carries it in its
+  module-level `pytestmark`;
+- `make test-smoke` runs `uv run pytest tests/e2e/ -m smoke` with
+  `HERD_E2E_REQUIRE_NO_SKIP=1` assigned on that command, and a failure of the
+  command fails the recipe (the recipe scanner of
+  tests/unit/test_pg_live_gate_wiring.py);
+- ci.yml's integration job runs, after its integration tests, the same
+  Playwright install command as nightly.yml's e2e install step and then
+  `make test-smoke`, both gated on the stack's healthy-wait step having
+  succeeded; it points HERD_E2E_ARTIFACT_DIR into the workspace and its
+  failure upload carries `e2e-artifacts/**`.
+
+Limits: the gate condition is matched as the exact expression the workflow
+uses, so an equivalent spelling is refused; what the smoke tests assert is
+not judged here; that the steps run on a real runner is proven only by CI.
+"""
+
+from __future__ import annotations
+
+import ast
+import tomllib
+from pathlib import Path
+
+import yaml
+
+from .test_pg_live_gate_wiring import recipe_commands
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CI = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+NIGHTLY = REPO_ROOT / ".github" / "workflows" / "nightly.yml"
+MAKEFILE = REPO_ROOT / "Makefile"
+PYPROJECT = REPO_ROOT / "pyproject.toml"
+SMOKE_MODULE = REPO_ROOT / "tests" / "e2e" / "test_smoke_playwright.py"
+
+HEALTHY_STEP_ID = "stack-healthy"
+GATE = f"${{{{ !cancelled() && steps.{HEALTHY_STEP_ID}.outcome == 'success' }}}}"
+
+
+def _ci_steps() -> list[dict]:
+    return yaml.safe_load(CI.read_text())["jobs"]["integration"]["steps"]
+
+
+def _index(steps: list[dict], run: str) -> int:
+    matches = [i for i, step in enumerate(steps) if str(step.get("run", "")).strip() == run]
+    assert len(matches) == 1, f"expected one integration step running {run!r}, found {matches}"
+    return matches[0]
+
+
+def test_the_smoke_marker_is_registered():
+    markers = tomllib.loads(PYPROJECT.read_text())["tool"]["pytest"]["ini_options"]["markers"]
+    names = [entry.split(":", 1)[0].split("(", 1)[0].strip() for entry in markers]
+    assert "smoke" in names, markers
+
+
+def test_the_smoke_module_carries_the_marker():
+    tree = ast.parse(SMOKE_MODULE.read_text())
+    values = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets)
+    ]
+    assert len(values) == 1, "the smoke module needs exactly one module-level pytestmark"
+    marks = values[0].elts if isinstance(values[0], ast.List | ast.Tuple) else [values[0]]
+    assert "pytest.mark.smoke" in [ast.unparse(mark) for mark in marks]
+
+
+def test_make_test_smoke_runs_the_marked_e2e_tests_with_no_skip_allowed():
+    commands = [
+        c for c in recipe_commands(MAKEFILE.read_text(), "test-smoke") if "pytest" in c.words
+    ]
+    assert len(commands) == 1, commands
+    command = commands[0]
+    assert command.words[:4] == ("uv", "run", "pytest", "tests/e2e/"), command.words
+    assert "-m" in command.words, command.words
+    assert command.words[command.words.index("-m") + 1] == "smoke", command.words
+    assert ("HERD_E2E_REQUIRE_NO_SKIP", "1") in command.env, command.env
+    assert command.failure_fails_the_recipe and not command.after_an_exit, command
+
+
+def test_ci_runs_the_smoke_pass_after_the_integration_tests():
+    steps = _ci_steps()
+    nightly_install = [
+        step["run"].strip()
+        for step in yaml.safe_load(NIGHTLY.read_text())["jobs"]["full-stack"]["steps"]
+        if "playwright install" in str(step.get("run", ""))
+    ]
+    assert len(nightly_install) == 1, nightly_install
+    integration = _index(steps, "make test-integration")
+    install = _index(steps, nightly_install[0])
+    smoke = _index(steps, "make test-smoke")
+    assert integration < install < smoke, (integration, install, smoke)
+    healthy = [i for i, step in enumerate(steps) if step.get("id") == HEALTHY_STEP_ID]
+    assert len(healthy) == 1, healthy
+    assert steps[healthy[0]]["run"].strip() == "make _master-wait-healthy"
+    assert healthy[0] < integration
+    assert steps[install].get("if") == GATE, steps[install]
+    assert steps[smoke].get("if") == GATE, steps[smoke]
+
+
+def test_ci_keeps_the_smoke_failure_artifacts():
+    job = yaml.safe_load(CI.read_text())["jobs"]["integration"]
+    value = (job.get("env") or {}).get("HERD_E2E_ARTIFACT_DIR", "")
+    assert "github.workspace" in value and value.endswith("/e2e-artifacts"), value
+    uploads = [
+        step
+        for step in job["steps"]
+        if str(step.get("uses", "")).startswith("actions/upload-artifact")
+        and step.get("if") == "failure()"
+    ]
+    assert len(uploads) == 1, uploads
+    assert "e2e-artifacts/**" in uploads[0]["with"]["path"].split()
+    smoke = _index(job["steps"], "make test-smoke")
+    assert job["steps"].index(uploads[0]) > smoke

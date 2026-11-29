@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -905,6 +906,31 @@ def pw_page(pw_browser):
     finally:
         _pw_console_log.pop(id(page), None)
         context.close()
+
+
+@contextmanager
+def pw_tracked_page(context):
+    """A new page in an existing `context`, with pw_page's bookkeeping (issue #1303).
+
+    For a module that keeps ONE signed-in context for many tests (the smoke
+    pass signs in once, not once per page, because of the shared login
+    allowance, IAM-LOGIN-7): the page gets the console and pageerror
+    listeners and is registered for the setup-failure artifacts, as pw_page's
+    is; on exit its console entry is dropped and the page, not the context,
+    is closed. A fixture that yields from inside this block keeps the page
+    open until its own teardown, which runs after the failure-artifact hook,
+    so a failing test's page is still there to capture. The hook finds a call
+    failure's page only under the fixture name `pw_page`, so such a fixture
+    must be named that.
+    """
+    page = context.new_page()
+    try:
+        register_setup_browser("playwright", page)
+        _register_console_listeners(page)
+        yield page
+    finally:
+        _pw_console_log.pop(id(page), None)
+        page.close()
 
 
 # The address the OIDC test provider (infra/oidc-test) publishes on, which the

@@ -166,12 +166,18 @@ jobs:
   # Stack-backed gate: builds the compose images, boots the full stack, and
   # runs the contract + integration suites that local `make master` covers but
   # PR CI historically skipped (a 502-to-409 contract change once broke an
-  # integration test no PR check ran). E2E and load stay in nightly.yml. This
-  # job is advisory (not a required status check): requiring it later is a
-  # one-line ruleset toggle, no workflow change.
+  # integration test no PR check ran), then the Playwright smoke pass over every
+  # routed page on the same stack (issue #1303). The rest of e2e and the load
+  # test stay in nightly.yml. This job is advisory (not a required status
+  # check): requiring it is a one-line ruleset toggle, no workflow change.
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Per-test e2e failure artifacts (screenshot, page, console, traceback) are
+      # written under this directory by tests/e2e/conftest.py; pointing it into
+      # the workspace lets the failure upload below carry them, as in nightly.yml.
+      HERD_E2E_ARTIFACT_DIR: ${{ github.workspace }}/e2e-artifacts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -221,6 +227,7 @@ jobs:
         run: docker compose up -d
 
       - name: Wait for stack healthy
+        id: stack-healthy
         run: make _master-wait-healthy
 
       - name: Contract tests
@@ -228,6 +235,17 @@ jobs:
 
       - name: Integration tests
         run: make test-integration
+
+      # The smoke pass (issue #1303) runs whenever the stack came up healthy,
+      # even after a red contract or integration step, so one PR run reports
+      # both. Same browser install as nightly.yml's e2e step.
+      - name: Install Playwright browser deps
+        if: ${{ !cancelled() && steps.stack-healthy.outcome == 'success' }}
+        run: uv run playwright install --with-deps chromium
+
+      - name: Smoke pass (Playwright, every routed page)
+        if: ${{ !cancelled() && steps.stack-healthy.outcome == 'success' }}
+        run: make test-smoke
 
       # Issue #648: a flake that shows only pytest's assertion (the polled
       # notification never arrived) gives no way to tell an ordering bug at
@@ -252,6 +270,7 @@ jobs:
             docker-ps-a.txt
             compose-logs.txt
             logs-*.txt
+            e2e-artifacts/**
           retention-days: 7
 
   # Driver-dialect gate against the checked-in emulated-gear lab

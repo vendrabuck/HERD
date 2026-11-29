@@ -1,0 +1,375 @@
+"""The page checks of the Playwright smoke pass (issue #1303).
+
+`check_page` opens one URL in a Playwright page and returns every problem it
+found, as text, empty when the page is sound. It fails a page when:
+
+- the load did not reach network idle (no request for 500 ms) within
+  PAGE_TIMEOUT_MS, or the browser ended on another path (a guard redirect);
+- the page's landmark (its heading, or the control that defines it) is not
+  visible within PAGE_TIMEOUT_MS;
+- a console message of type `error` or `assert`, or an uncaught exception
+  (`pageerror`), arrived between the start of the navigation and the end of
+  the checks. Warnings and the other levels do not count. A message is
+  excused only by its exact text in KNOWN_CONSOLE_ERRORS, with a reason, or
+  when it is Chromium's own report of an excused response (below): a line
+  that starts with FAILED_RESOURCE_PREFIX and names that response's URL;
+- a same-origin request failed at the network level, or answered 400 or
+  above, in the same window; a caller excuses one by method, path, and status
+  (`AllowedResponse`, each with a reason);
+- the page's last control cannot be brought into view with the mouse wheel,
+  the invariant #1260 pinned at unit level in
+  `frontend/src/test/pages/pageScrollContainer.test.tsx` (see
+  `last_control_problem`), unless the caller names why the page is exempt.
+
+Used by `tests/e2e/test_smoke_playwright.py` against the stack and proven
+without a stack by `tests/e2e/test_smoke_checks_playwright.py`.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import expect
+
+from .smoke_routes import AllowedResponse, Landmark
+
+# The budget for the navigation to reach network idle, and again for the
+# landmark to show: the repo's usual e2e wait (WAIT_MS in sibling modules).
+PAGE_TIMEOUT_MS = 15_000
+
+CONSOLE_ERROR_TYPES = ("error", "assert")
+
+# Exact console texts a page load may log, each with the reason it is benign.
+# Empty: no page load logs one today. Add an entry only with its reason, and
+# only as an exact text, never a prefix or a pattern.
+KNOWN_CONSOLE_ERRORS: dict[str, str] = {}
+
+# How Chromium reports, as a console error, a response of status 400 or above.
+FAILED_RESOURCE_PREFIX = "Failed to load resource: the server responded with a status of "
+
+# Mouse-wheel driving for the last-control check: one wheel step's delta in
+# pixels, the most steps before giving up, and how many steps in a row may
+# leave the control where it was before the page counts as stuck.
+WHEEL_DELTA_PX = 400
+MAX_WHEEL_STEPS = 80
+STILL_STEPS = 6
+
+# The root a page under AppLayout renders in (AppLayout.tsx's <main>).
+LAYOUT_ROOT = "#main-content"
+
+
+def origin_of(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+@dataclass
+class LoadProbe:
+    """Everything a page reported between attach and detach, same-origin
+    requests only for the network side."""
+
+    origin: str
+    console: list[tuple[str, str, str]] = field(default_factory=list)
+    page_errors: list[str] = field(default_factory=list)
+    failed_requests: list[str] = field(default_factory=list)
+    error_responses: list[tuple[str, str, int, str]] = field(default_factory=list)
+
+    def _on_console(self, msg) -> None:
+        if msg.type in CONSOLE_ERROR_TYPES:
+            location = msg.location or {}
+            self.console.append((msg.type, msg.text, location.get("url", "")))
+
+    def _on_page_error(self, exc) -> None:
+        self.page_errors.append(str(exc))
+
+    def _on_request_failed(self, request) -> None:
+        if origin_of(request.url) == self.origin:
+            path = urlsplit(request.url).path
+            self.failed_requests.append(f"{request.method} {path}: {request.failure}")
+
+    def _on_response(self, response) -> None:
+        if response.status >= 400 and origin_of(response.url) == self.origin:
+            path = urlsplit(response.url).path
+            self.error_responses.append(
+                (response.request.method, path, response.status, response.url)
+            )
+
+    def attach(self, page) -> None:
+        page.on("console", self._on_console)
+        page.on("pageerror", self._on_page_error)
+        page.on("requestfailed", self._on_request_failed)
+        page.on("response", self._on_response)
+
+    def detach(self, page) -> None:
+        page.remove_listener("console", self._on_console)
+        page.remove_listener("pageerror", self._on_page_error)
+        page.remove_listener("requestfailed", self._on_request_failed)
+        page.remove_listener("response", self._on_response)
+
+    def problems(self, allowed: tuple[AllowedResponse, ...] = ()) -> list[str]:
+        out: list[str] = []
+        excused_urls: set[str] = set()
+        for method, path, status, url in self.error_responses:
+            if any(
+                a.method == method and a.status == status and re.fullmatch(a.path, path)
+                for a in allowed
+            ):
+                excused_urls.add(url)
+            else:
+                out.append(f"{method} {path} answered {status}")
+        out.extend(f"request failed: {line}" for line in self.failed_requests)
+        out.extend(f"uncaught exception: {text}" for text in self.page_errors)
+        for kind, text, url in self.console:
+            if text in KNOWN_CONSOLE_ERRORS:
+                continue
+            if text.startswith(FAILED_RESOURCE_PREFIX) and url in excused_urls:
+                continue
+            out.append(f"console {kind}: {text}" + (f" (at {url})" if url else ""))
+        return out
+
+
+def locate(page, landmark: Landmark):
+    if landmark.kind == "css":
+        return page.locator(landmark.name)
+    if landmark.pattern:
+        return page.get_by_role(landmark.kind, name=re.compile(rf"^(?:{landmark.name})$"))
+    return page.get_by_role(landmark.kind, name=landmark.name, exact=True)
+
+
+def _first_line(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return text.splitlines()[0] if text else type(exc).__name__
+
+
+# Marks the page's last control with data-smoke-last and describes it. A
+# control is a link, button, form field, summary, or an element with a
+# control role or a non-negative tabindex, inside the root, at least 2x2 px,
+# visible, and not inside a dialog, an inert or aria-hidden subtree, or a
+# fixed-position box. A control inside a scroll container nested in the page's
+# own scroll container stands for that nested container instead (it is
+# reached by scrolling the nested box, a different check): the nested box is
+# then the candidate, and its bottom edge is what must come into view. The
+# last control is the candidate whose bottom edge is lowest at load. A scroll
+# container here is an element whose computed overflow-y is auto or scroll and
+# whose content is taller than its box.
+_MARK_LAST_CONTROL_JS = r"""
+(rootSelector) => {
+  const root = rootSelector ? document.querySelector(rootSelector) : document.body;
+  if (!root) return { error: `the page has no ${rootSelector} element` };
+  for (const old of document.querySelectorAll('[data-smoke-last]')) {
+    old.removeAttribute('data-smoke-last');
+  }
+  const CONTROLS = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, ' +
+    '[role="button"], [role="link"], [role="checkbox"], [role="switch"], [role="tab"], ' +
+    '[tabindex]:not([tabindex="-1"])';
+  const describe = (el) => {
+    const label = el.getAttribute('aria-label') || (el.textContent || '').trim().slice(0, 60) ||
+      el.getAttribute('name') || el.id || el.getAttribute('type') || '';
+    return `${el.tagName.toLowerCase()} "${label}"`;
+  };
+  const scrolls = (el) => {
+    const style = getComputedStyle(el);
+    return (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+      el.scrollHeight > el.clientHeight + 1;
+  };
+  const shown = (el) => {
+    const box = el.getBoundingClientRect();
+    return box.width >= 2 && box.height >= 2 && getComputedStyle(el).visibility === 'visible';
+  };
+  const outOfFlow = (el) => {
+    for (let a = el; a && a !== root; a = a.parentElement) {
+      if (a.tagName === 'DIALOG' || a.hasAttribute('inert') ||
+          a.getAttribute('aria-hidden') === 'true') return true;
+      if (getComputedStyle(a).position === 'fixed') return true;
+    }
+    return false;
+  };
+  const scrollChain = (el) => {
+    const chain = [];
+    for (let a = el.parentElement; a && root.contains(a); a = a.parentElement) {
+      if (scrolls(a)) chain.push(a);
+    }
+    return chain;
+  };
+  const candidates = new Map();
+  for (const el of root.querySelectorAll(CONTROLS)) {
+    if (!shown(el) || outOfFlow(el)) continue;
+    const chain = scrollChain(el);
+    if (chain.length >= 2) {
+      const nested = chain[chain.length - 2];
+      if (!candidates.has(nested)) candidates.set(nested, 'scroller');
+    } else {
+      candidates.set(el, 'control');
+    }
+  }
+  if (candidates.size === 0) return { none: true };
+  let last = null;
+  let lastBottom = -Infinity;
+  for (const el of candidates.keys()) {
+    const bottom = el.getBoundingClientRect().bottom;
+    if (bottom > lastBottom) {
+      last = el;
+      lastBottom = bottom;
+    }
+  }
+  const kind = candidates.get(last);
+  last.setAttribute('data-smoke-last', kind);
+  const box = last.getBoundingClientRect();
+  return {
+    label: describe(last),
+    kind,
+    top: box.top,
+    bottom: box.bottom,
+    viewport: window.innerHeight,
+    scrollers: scrollChain(last).map(describe),
+  };
+}
+"""
+
+# Whether the marked control can be hit where a user would point at it: its
+# centre (a nested scroll container: 4 px above its bottom edge) is inside the
+# viewport and `elementFromPoint` there returns the control or something inside
+# it. Its own pointer-events are forced on for the probe, so a disabled control
+# styled `pointer-events: none` is still found under the point.
+_REACH_JS = r"""
+() => {
+  const el = document.querySelector('[data-smoke-last]');
+  if (!el) return { gone: true };
+  const box = el.getBoundingClientRect();
+  const x = box.left + box.width / 2;
+  const y = el.getAttribute('data-smoke-last') === 'scroller'
+    ? box.bottom - Math.min(4, box.height / 2)
+    : box.top + box.height / 2;
+  let hit = null;
+  if (x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight) {
+    const before = el.style.pointerEvents;
+    el.style.pointerEvents = 'auto';
+    hit = document.elementFromPoint(x, y);
+    el.style.pointerEvents = before;
+  }
+  const label = hit
+    ? `${hit.tagName.toLowerCase()} "${(hit.textContent || '').trim().slice(0, 40)}"`
+    : null;
+  return {
+    reachable: hit !== null && (hit === el || el.contains(hit)),
+    top: box.top,
+    bottom: box.bottom,
+    hit: label,
+  };
+}
+"""
+
+_TWO_FRAMES_JS = (
+    "() => new Promise((resolve) => "
+    "requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))"
+)
+
+
+def _wheel_point(page, root_selector: str | None) -> tuple[float, float]:
+    """The centre of the visible part of the root, where the wheel is turned."""
+    size = page.viewport_size or {"width": 1280, "height": 720}
+    width, height = size["width"], size["height"]
+    box = page.locator(root_selector).bounding_box() if root_selector else None
+    if not box:
+        return width / 2, height / 2
+    left, top = max(box["x"], 0), max(box["y"], 0)
+    right = min(box["x"] + box["width"], width)
+    bottom = min(box["y"] + box["height"], height)
+    return (left + right) / 2, (top + bottom) / 2
+
+
+def last_control_problem(page, root_selector: str | None) -> str | None:
+    """None when the mouse wheel brings the page's last control into reach.
+
+    The wheel is turned over the page as a user would (Playwright's
+    scroll_into_view_if_needed and click scroll even an `overflow: hidden` box
+    programmatically, so they cannot prove a scroll defect, see
+    docs/specs/TESTING.md), one WHEEL_DELTA_PX step at a time with two
+    animation frames after each, until the control is reachable (_REACH_JS),
+    or STILL_STEPS steps in a row leave it where it was, or MAX_WHEEL_STEPS
+    steps have run. `root_selector` None measures the whole document.
+    """
+    info = page.evaluate(_MARK_LAST_CONTROL_JS, root_selector)
+    if info.get("error"):
+        return info["error"]
+    if info.get("none"):
+        return None
+    page.mouse.move(*_wheel_point(page, root_selector))
+    previous = None
+    still = 0
+    remarked = False
+    state: dict = {}
+    for _ in range(MAX_WHEEL_STEPS):
+        state = page.evaluate(_REACH_JS)
+        if state.get("gone"):
+            if remarked:
+                return f"the last control, {info['label']}, left the page while it was scrolled"
+            info = page.evaluate(_MARK_LAST_CONTROL_JS, root_selector)
+            remarked = True
+            continue
+        if state["reachable"]:
+            return None
+        if state["top"] == previous:
+            still += 1
+            if still >= STILL_STEPS:
+                break
+        else:
+            still = 0
+        previous = state["top"]
+        page.mouse.wheel(0, WHEEL_DELTA_PX)
+        page.evaluate(_TWO_FRAMES_JS)
+    scrollers = ", ".join(info["scrollers"]) or "none"
+    return (
+        f"the last control, {info['label']}, cannot be reached with the mouse wheel: "
+        f"it ends at y={state.get('bottom', info['bottom']):.0f} in a {info['viewport']} px "
+        f"viewport (y={info['bottom']:.0f} at load), the point under its centre is "
+        f"{state.get('hit') or 'outside the viewport'}, and its scroll containers are: "
+        f"{scrollers}"
+    )
+
+
+def check_page(
+    page,
+    url: str,
+    landmark: Landmark,
+    *,
+    in_layout: bool,
+    scroll_exempt: str = "",
+    allowed: tuple[AllowedResponse, ...] = (),
+) -> list[str]:
+    """Open `url` in `page` and return every problem found (empty: the page is sound)."""
+    problems: list[str] = []
+    probe = LoadProbe(origin_of(url))
+    probe.attach(page)
+    try:
+        try:
+            page.goto(url, wait_until="networkidle", timeout=PAGE_TIMEOUT_MS)
+        except PlaywrightError as exc:
+            problems.append(
+                f"the load did not reach network idle within {PAGE_TIMEOUT_MS} ms: "
+                f"{_first_line(exc)}"
+            )
+        if urlsplit(page.url).path != urlsplit(url).path:
+            problems.append(f"the browser ended at {page.url}, not at the page it opened")
+        try:
+            expect(locate(page, landmark)).to_be_visible(timeout=PAGE_TIMEOUT_MS)
+        except (AssertionError, PlaywrightError) as exc:
+            problems.append(f"{landmark.kind} {landmark.name!r} did not render: {_first_line(exc)}")
+        else:
+            if not scroll_exempt:
+                problem = last_control_problem(page, LAYOUT_ROOT if in_layout else None)
+                if problem:
+                    problems.append(problem)
+    finally:
+        probe.detach(page)
+    problems.extend(probe.problems(allowed))
+    return problems
+
+
+def report(label: str, page, problems: list[str]) -> str:
+    lines = [f"{label} ({page.url}): {len(problems)} problem(s)"]
+    lines.extend(f"- {problem}" for problem in problems)
+    return "\n".join(lines)
