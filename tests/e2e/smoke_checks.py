@@ -59,8 +59,10 @@ FAILED_RESOURCE_PREFIX = "Failed to load resource: the server responded with a s
 # - WHEEL_DELTA_PX: the smallest wheel step in pixels. A step is larger only
 #   while the control's point is further than that below the viewport, and
 #   then that far (rounded down to a whole pixel), so no step carries the
-#   control past the viewport and a page scroller of any length takes a few
-#   steps.
+#   control past the viewport while the control moves with the content its
+#   scroll containers scroll (a scroll-linked transform, such as a parallax
+#   effect, can move it further; HERD has none), and a page scroller of any
+#   length takes a few steps.
 # - STILL_STEPS: how many steps in a row may scroll nothing (the control
 #   stays where it was and no scroll offset on the page changes) before the
 #   page counts as stuck.
@@ -444,8 +446,10 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     the control is further than that below the viewport, that far (rounded
     down): a step moves the control by at most the step's own delta, so a long
     step leaves the control at or below the viewport's bottom edge, never past
-    the viewport, and a long page takes a few steps instead of one per
-    WHEEL_DELTA_PX. A step over an inner list scrolls the list alone, the step
+    the viewport, while the control moves with the content its scroll
+    containers scroll (a scroll-linked transform, such as a parallax effect,
+    can move it further; HERD has none), and a long page takes a few steps
+    instead of one per WHEEL_DELTA_PX. A step over an inner list scrolls the list alone, the step
     that takes it to its end included, and the step after that chains to the
     container around it (proven stack-free for a step over sixty times the
     viewport's height).
