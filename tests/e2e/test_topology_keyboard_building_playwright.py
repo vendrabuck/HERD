@@ -103,8 +103,9 @@ def _first_free_port(dialog, side: str, ports: list) -> dict:
     """The first port row on `side` that joins the tab order, as its port record.
 
     A row is tabindex 0 only when its port is free and the cabling query has
-    answered (TOPO-WIRE-4); on a reused stack a device's first port can be
-    taken, so the port is read from the dialog, not assumed to be ports[0].
+    answered (TOPO-WIRE-4). The devices are fresh and uncabled, so every port
+    is free; reading the row from the dialog still waits for that query and
+    pins which port the journey wires.
     """
     row = dialog.locator(f'[data-side="{side}"][tabindex="0"]').first
     expect(row).to_be_visible(timeout=WAIT_MS)
@@ -125,63 +126,69 @@ def test_keyboard_only_add_two_devices_connect_and_save(pw_page, device_pair):
     try:
         name = f"e2e-pw-keyboard-{int(time.time() * 1000)}"
         topology_id = cleanup.topology(name)
-        watch = JourneyWatch(pw_page, HOST_BASE_URL)
-        pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
-        wait_canvas_ready(pw_page)
+        with JourneyWatch(pw_page, HOST_BASE_URL):
+            pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+            wait_canvas_ready(pw_page)
 
-        # Reach the palette search from the top of the page with Tab only.
-        _press_until(pw_page, "Tab", ("id", "", "eq-search"))
+            # Reach the palette search from the top of the page with Tab only.
+            _press_until(pw_page, "Tab", ("id", "", "eq-search"))
 
-        # --- Add both devices through their "Add to canvas" buttons.
-        _add_from_palette(pw_page, a_name, key)
-        _add_from_palette(pw_page, b_name, key)
+            # --- Add both devices through their "Add to canvas" buttons.
+            _add_from_palette(pw_page, a_name, key)
+            _add_from_palette(pw_page, b_name, key)
 
-        # --- Select A with Enter, then add B with the multi-selection key
-        # plus Enter.
-        _press_until(pw_page, "Tab", ("attr", "aria-label", f"Device {a_name}"))
-        # A node reached by Tab shows a focus outline (WCAG 2.4.7).
-        assert pw_page.evaluate("getComputedStyle(document.activeElement).outlineStyle") == "solid"
-        pw_page.keyboard.press("Enter")
-        note = pw_page.locator("#connect-selected-note")
-        expect(note).to_have_text("Select one more device to connect", timeout=WAIT_MS)
-        _press_until(pw_page, "Tab", ("attr", "aria-label", f"Device {b_name}"))
-        pw_page.keyboard.down(key)
-        # Give React Flow's key listener a beat to record the held key.
-        pw_page.wait_for_timeout(100)
-        pw_page.keyboard.press("Enter")
-        pw_page.keyboard.up(key)
-        expect(note).to_have_text(f"Connects {a_name} to {b_name}", timeout=WAIT_MS)
+            # --- Select A with Enter, then add B with the multi-selection key
+            # plus Enter.
+            _press_until(pw_page, "Tab", ("attr", "aria-label", f"Device {a_name}"))
+            # A node reached by Tab shows a focus outline (WCAG 2.4.7).
+            assert (
+                pw_page.evaluate("getComputedStyle(document.activeElement).outlineStyle") == "solid"
+            )
+            pw_page.keyboard.press("Enter")
+            note = pw_page.locator("#connect-selected-note")
+            expect(note).to_have_text("Select one more device to connect", timeout=WAIT_MS)
+            _press_until(pw_page, "Tab", ("attr", "aria-label", f"Device {b_name}"))
+            pw_page.keyboard.down(key)
+            # A beat for React Flow to see the held key: its key listener sets
+            # React state, and only an effect on the next render copies it to
+            # the store's multiSelectionActive, which the node's Enter reads
+            # (@xyflow/react 13: useKeyPress, useGlobalKeyHandler). Nothing in
+            # the DOM shows that effect has run, so there is no state to wait
+            # for instead.
+            pw_page.wait_for_timeout(100)
+            pw_page.keyboard.press("Enter")
+            pw_page.keyboard.up(key)
+            expect(note).to_have_text(f"Connects {a_name} to {b_name}", timeout=WAIT_MS)
 
-        # --- Connect selected opens the wiring dialog for the pair.
-        _press_until(pw_page, "Shift+Tab", ("button", "", "Connect selected"))
-        pw_page.keyboard.press("Enter")
-        dialog = pw_page.locator("dialog[open]")
-        expect(dialog).to_have_accessible_name(f"Wire {a_name} to {b_name}", timeout=WAIT_MS)
+            # --- Connect selected opens the wiring dialog for the pair.
+            _press_until(pw_page, "Shift+Tab", ("button", "", "Connect selected"))
+            pw_page.keyboard.press("Enter")
+            dialog = pw_page.locator("dialog[open]")
+            expect(dialog).to_have_accessible_name(f"Wire {a_name} to {b_name}", timeout=WAIT_MS)
 
-        # --- Arm a free source port and pair it with a free target port by
-        # Enter.
-        port_a = _first_free_port(dialog, "source", ports_a)
-        port_b = _first_free_port(dialog, "target", ports_b)
-        _press_until(pw_page, "Tab", ("attr", "data-testid", f"port-row-{port_a['id']}"))
-        pw_page.keyboard.press("Enter")
-        _press_until(pw_page, "Tab", ("attr", "data-testid", f"port-row-{port_b['id']}"))
-        pw_page.keyboard.press("Enter")
-        _press_until(pw_page, "Tab", ("button", "", "Add 1 connection"))
-        pw_page.keyboard.press("Enter")
-        expect(pw_page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
+            # --- Arm a free source port and pair it with a free target port by
+            # Enter.
+            port_a = _first_free_port(dialog, "source", ports_a)
+            port_b = _first_free_port(dialog, "target", ports_b)
+            _press_until(pw_page, "Tab", ("attr", "data-testid", f"port-row-{port_a['id']}"))
+            pw_page.keyboard.press("Enter")
+            _press_until(pw_page, "Tab", ("attr", "data-testid", f"port-row-{port_b['id']}"))
+            pw_page.keyboard.press("Enter")
+            _press_until(pw_page, "Tab", ("button", "", "Add 1 connection"))
+            pw_page.keyboard.press("Enter")
+            expect(pw_page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
 
-        # --- Save from the keyboard. A dialog opened by Connect selected
-        # hands focus back to that button when it closes (TOPO-UI-16), and
-        # Save follows it in the toolbar: at most Use AI, Reserve Topology,
-        # and the version description lie between, so four Tab presses reach
-        # it (fewer when Use AI is off or Reserve is disabled).
-        expect(pw_page.get_by_role("button", name="Connect selected", exact=True)).to_be_focused(
-            timeout=WAIT_MS
-        )
-        _press_until(pw_page, "Tab", ("button", "", "Save"), limit=4)
-        pw_page.keyboard.press("Enter")
-        expect(pw_page.get_by_text("Topology saved", exact=True)).to_be_visible(timeout=WAIT_MS)
-        watch.assert_clean("keyboard journey")
+            # --- Save from the keyboard. A dialog opened by Connect selected
+            # hands focus back to that button when it closes (TOPO-UI-16), and
+            # Save follows it in the toolbar: at most Use AI, Reserve Topology,
+            # and the version description lie between, so four Tab presses reach
+            # it (fewer when Use AI is off or Reserve is disabled).
+            expect(
+                pw_page.get_by_role("button", name="Connect selected", exact=True)
+            ).to_be_focused(timeout=WAIT_MS)
+            _press_until(pw_page, "Tab", ("button", "", "Save"), limit=4)
+            pw_page.keyboard.press("Enter")
+            expect(pw_page.get_by_text("Topology saved", exact=True)).to_be_visible(timeout=WAIT_MS)
 
         # --- Effect: the stored canvas.
         saved = pw_api(pw_page, "GET", f"/cabling/topologies/{topology_id}").json()
