@@ -73,8 +73,9 @@ SEED_EMAIL_REFUSED_LOG = (
     "accepts and recreate auth."
 )
 # The text logged for each code registration_email_verdict answers; the code
-# itself goes out as the line's `reason`. tests/test_main.py requires a text
-# for every code and pins the ASCII one to registration's own message.
+# itself goes out as the line's `reason`. tests/test_seed_superadmin_email.py
+# (test_every_email_refusal_code_has_its_text) requires a text for every code
+# and pins the ASCII one to registration's own message.
 SEED_EMAIL_RULE_TEXT = {
     "not_an_email": "Email must be a valid email address",
     "not_ascii": "Email must contain only ASCII characters",
