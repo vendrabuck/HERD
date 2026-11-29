@@ -56,7 +56,8 @@ FAILED_RESOURCE_PREFIX = "Failed to load resource: the server responded with a s
 
 # Mouse-wheel driving for the last-control check: one wheel step's delta in
 # pixels, the most steps before giving up, and how many steps in a row may
-# leave the control where it was before the page counts as stuck.
+# scroll nothing (the control stays where it was and no scroll offset on the
+# page changes) before the page counts as stuck.
 WHEEL_DELTA_PX = 400
 MAX_WHEEL_STEPS = 80
 STILL_STEPS = 6
@@ -284,7 +285,8 @@ _MARK_LAST_CONTROL_JS = r"""
 # centre (a nested scroll container: 4 px above its bottom edge) is inside the
 # viewport and `elementFromPoint` there returns the control or something inside
 # it. Its own pointer-events are forced on for the probe, so a disabled control
-# styled `pointer-events: none` is still found under the point.
+# styled `pointer-events: none` is still found under the point. It also
+# returns `scrolled`, the summed scroll offset the wheel loop compares.
 _REACH_JS = r"""
 () => {
   const el = document.querySelector('[data-smoke-last]');
@@ -304,11 +306,21 @@ _REACH_JS = r"""
   const label = hit
     ? `${hit.tagName.toLowerCase()} "${(hit.textContent || '').trim().slice(0, 40)}"`
     : null;
+  // How far everything on the page has scrolled: the document's offset plus
+  // that of every element whose overflow-y is auto or scroll (an element at
+  // offset 0 adds nothing, so its style is not read).
+  let scrolled = (document.scrollingElement || document.documentElement).scrollTop;
+  for (const e of document.querySelectorAll('*')) {
+    if (e.scrollTop === 0) continue;
+    const overflow = getComputedStyle(e).overflowY;
+    if (overflow === 'auto' || overflow === 'scroll') scrolled += e.scrollTop;
+  }
   return {
     reachable: hit !== null && (hit === el || el.contains(hit)),
     top: box.top,
     bottom: box.bottom,
     hit: label,
+    scrolled,
   };
 }
 """
@@ -340,8 +352,11 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     programmatically, so they cannot prove a scroll defect, see
     docs/specs/TESTING.md), one WHEEL_DELTA_PX step at a time with two
     animation frames after each, until the control is reachable (_REACH_JS),
-    or STILL_STEPS steps in a row leave it where it was, or MAX_WHEEL_STEPS
-    steps have run. `root_selector` None measures the whole document.
+    or STILL_STEPS steps in a row scroll nothing (the control's top and the
+    summed scroll offset of the document and of every overflow-y auto or
+    scroll element are both unchanged, so a step that scrolls an inner list
+    under the wheel point is not still), or MAX_WHEEL_STEPS steps have run.
+    `root_selector` None measures the whole document.
 
     A control no scroll container holds and whose centre is below the viewport
     fails the page before the wheel is turned (_MARK_LAST_CONTROL_JS). When the
@@ -373,13 +388,14 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
             continue
         if state["reachable"]:
             return None
-        if state["top"] == previous:
+        position = (state["top"], state["scrolled"])
+        if position == previous:
             still += 1
             if still >= STILL_STEPS:
                 break
         else:
             still = 0
-        previous = state["top"]
+        previous = position
         page.mouse.wheel(0, WHEEL_DELTA_PX)
         page.evaluate(_TWO_FRAMES_JS)
     scrollers = ", ".join(info["scrollers"]) or "none"

@@ -150,17 +150,17 @@ def test_a_nested_scroll_container_stands_for_its_controls(pw_page):
     assert 'its scroll containers are: div "Row 0' in problems[0], problems
 
 
-def _transfer_list(wrapper_style: str) -> str:
+def _transfer_list(wrapper_style: str, rows: int = 120) -> str:
     """A page with TransferList's shape (frontend/src/components/ui/TransferList.tsx,
-    `overflow-y-auto max-h-64`): a 256 px list of 120 rows under the wheel
-    point, and Save below the fold."""
-    rows = "".join(
-        f"<button style='display:block;height:32px'>Device {i}</button>" for i in range(120)
+    `overflow-y-auto max-h-64`): a 256 px list of `rows` 32 px rows under the
+    wheel point, and Save below the fold."""
+    buttons = "".join(
+        f"<button style='display:block;height:32px'>Device {i}</button>" for i in range(rows)
     )
     return _layout(
         f"<div style='{wrapper_style}'><div style='padding:24px'><h1>Settings</h1>"
         "<div style='height:150px'></div>"
-        f"<div style='max-height:256px;overflow-y:auto'>{rows}</div>"
+        f"<div id='list' style='max-height:256px;overflow-y:auto'>{buttons}</div>"
         "<div style='height:600px'></div><button>Save</button></div></div>"
     )
 
@@ -173,6 +173,48 @@ def test_an_inner_list_under_the_wheel_does_not_hide_the_1260_shape(pw_page):
     problems = _check(pw_page)
     assert len(problems) == 1, problems
     assert _stranded('button "Save"').fullmatch(problems[0]), problems
+
+
+@pytest.mark.parametrize("rows", [100, 120])
+def test_a_long_inner_list_under_the_wheel_does_not_stop_a_page_that_scrolls(pw_page, rows):
+    # The wheel scrolls the list first while Save stays put; those steps are
+    # not still, so the wheel keeps turning until the scroll chains to the
+    # page's own container and Save comes into view.
+    _serve(pw_page, _transfer_list(SCROLLS, rows))
+    pw_page.goto(f"{ORIGIN}/settings")
+    under_wheel = pw_page.evaluate(
+        "([x, y]) => document.getElementById('list').contains(document.elementFromPoint(x, y))",
+        list(smoke_checks._wheel_point(pw_page, smoke_checks.LAYOUT_ROOT)),
+    )
+    assert under_wheel, "the list must sit under the wheel point at load for this test to hold"
+    assert _check(pw_page) == []
+
+
+def _swallowing(count: str) -> str:
+    """A page that scrolls, whose wrapper cancels its first `count` wheel
+    events (a JS expression), as a widget that takes the wheel for a moment
+    would."""
+    return _layout(
+        f"<div id='w' style='{SCROLLS}'><div style='padding:24px'><h1>Settings</h1>"
+        "<div style='height:1500px'></div><button>Save</button></div></div>"
+        "<script>let seen = 0; document.getElementById('w').addEventListener('wheel', (e) => {"
+        f"if (seen++ < {count}) e.preventDefault(); }}, {{ passive: false }});</script>"
+    )
+
+
+def test_a_few_wheel_steps_that_scroll_nothing_do_not_stop_the_wheel(pw_page):
+    # Five steps in a row that scroll nothing are tolerated (STILL_STEPS is
+    # 6): the sixth wheel step scrolls and Save comes into view.
+    _serve(pw_page, _swallowing("5"))
+    assert _check(pw_page) == []
+    # A page that never lets the wheel scroll fails once the steps run out.
+    _serve(pw_page, _swallowing("Infinity"))
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(
+        'the last control, button "Save", cannot be reached with the mouse wheel: '
+    ), problems
+    assert problems[0].endswith('its scroll containers are: div "SettingsSave"'), problems
 
 
 def test_a_control_only_a_scroll_container_outside_the_root_holds_is_not_stranded(pw_page):
