@@ -1,9 +1,9 @@
 """Static pin: stack, Postgres-live, and lab pytest runs stay ordered; unit runs shuffle.
 
-No stack, no Docker: this parses the Makefile and `.github/workflows/*.yml` with the
-recipe scanner of tests/unit/test_pg_live_gate_wiring.py (`recipe_commands`), so a
-name in a comment or an `echo` is read the same way here as there, and the root and
-service `pyproject.toml` files with `tomllib`.
+No stack, no Docker: this parses the Makefile and `.github/workflows/*.yml` and
+`*.yaml` with the recipe scanner of tests/unit/test_pg_live_gate_wiring.py
+(`recipe_commands`), so a name in a comment or an `echo` is read the same way here as
+there, and the root and service `pyproject.toml` files with `tomllib`.
 
 Why (issue #1568): `pytest-randomly` is in the root dev dependency group, so it loads
 by entry point into every pytest run of the workspace's one virtual environment and
@@ -53,6 +53,10 @@ Limits (the scanner's own Limits in test_pg_live_gate_wiring.py apply too):
   or `demo/`, or by hand is not seen; such an inner run inherits the plugin and
   passes `-p no:randomly` itself when it models an ordered suite
   (tests/unit/test_e2e_failure_artifacts.py does).
+- A pytest inside `sh -c` or `bash -c` is not seen: the quoted command is one word,
+  read as a pytest word only when its text after the last `/` is exactly `pytest`
+  (`sh -c pytest`, `sh -c 'cd x && .venv/bin/pytest'`), and then the shell's own
+  words after it are misread as pytest's arguments.
 - pytest named through a variable (`$(PYTEST) tests/e2e/`) is not seen at all; a
   make function in a recipe (`$(if ...)`, `$(@:test-%=%)`) is read as one opaque word,
   so a test path built by one is classified by its literal text.
@@ -97,15 +101,15 @@ PG_LIVE = "Postgres-live"
 LAB = "lab"
 
 # The guard's table: a suite path pattern (fnmatch per path component; a `.py` entry
-# matches that file, any other entry matches the directory and everything under it)
-# and its kind. The most specific match (the most components) decides.
+# matches the files it names at its own depth, any other entry matches the directory
+# and everything under it) and its kind. The most specific match (the most components)
+# decides.
 SUITES = {
     "tests/unit": UNIT,
     "infra/restarter/tests": UNIT,
     "services/*/tests": UNIT,
     "services/*/tests/*_live_pg.py": PG_LIVE,
-    "services/auth/tests/test_ldap_service_live.py": LAB,
-    "services/auth/tests/test_oidc_service_live.py": LAB,
+    "services/*/tests/*_live.py": LAB,
     "tests/nos_lab": LAB,
     "tests/integration": STACK,
     "tests/contract": STACK,
@@ -316,7 +320,21 @@ def real_runs() -> tuple[list[PytestRun], list[str]]:
     makefile_text = MAKEFILE_PATH.read_text()
     runs, addopts = makefile_scan(makefile_text)
     addopts += [f"Makefile line {n}" for n in addopts_lines(makefile_text)]
-    for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+    found, env_addopts = workflows_scan(WORKFLOWS_DIR)
+    return runs + found, addopts + env_addopts
+
+
+def workflow_files(directory) -> list:
+    """Every workflow file of a directory, `.yml` and `.yaml` alike (GitHub reads
+    both), sorted and each once."""
+    return sorted(set(directory.glob("*.yml")) | set(directory.glob("*.yaml")))
+
+
+def workflows_scan(directory) -> tuple[list[PytestRun], list[str]]:
+    """(the pytest invocations of every workflow file of a directory, the steps that
+    set PYTEST_ADDOPTS)."""
+    runs, addopts = [], []
+    for path in workflow_files(directory):
         found, env_addopts = workflow_runs(path.name, path.read_text())
         runs += found
         addopts += env_addopts
@@ -561,6 +579,8 @@ SOUND = {
     "a new pg-live suite": "\tcd services/z && uv run pytest tests/test_new_live_pg.py "
     "-p no:randomly",
     "a lab run through a := variable": "\tuv run pytest $(LAB_TESTS) -v -p no:randomly",
+    "a new lab suite in a service": "\tcd services/auth && uv run pytest "
+    "tests/test_new_live.py -v -p no:randomly",
     "a shuffled unit suite": "\tuv run pytest tests/unit/ -v",
     "a shuffled service suite": "\tcd services/alpha && uv run pytest tests/ -v",
     "a new service suite": "\tcd services/gamma && uv run pytest tests/ -v",
@@ -590,6 +610,8 @@ BROKEN = {
     "a lab file in a service": "\tcd services/auth && uv run pytest "
     "tests/test_ldap_service_live.py",
     "pg-live without the flag": "\tcd services/a && uv run pytest tests/test_x_live_pg.py",
+    "a new lab suite in a service without the flag": "\tcd services/auth && uv run pytest "
+    "tests/test_new_live.py -v",
     "lab through a variable": "\tuv run pytest $(LAB_TESTS) -v",
     "uv run with options": "\tuv run --frozen pytest tests/e2e/",
     "timeout and env wrappers": "\ttimeout 900 env -u X uv run python3 -m pytest tests/e2e/",
@@ -613,6 +635,36 @@ BROKEN = {
 @pytest.mark.parametrize("case", sorted(BROKEN))
 def test_scan_flags_a_broken_run(case: str):
     assert _problems(BROKEN[case]) != [], case
+
+
+@pytest.mark.parametrize(
+    ("path", "entry"),
+    [
+        ("services/auth/tests/test_new_live.py", "services/*/tests/*_live.py"),
+        ("services/auth/tests/test_ldap_service_live.py", "services/*/tests/*_live.py"),
+        ("services/a/tests/test_x_live_pg.py", "services/*/tests/*_live_pg.py"),
+        ("services/a/tests/test_x.py", "services/*/tests"),
+        # A `.py` entry here names files directly under a service's tests/ only.
+        ("services/a/tests/integration/test_x_live.py", "services/*/tests"),
+    ],
+)
+def test_the_most_specific_entry_classifies_a_path(path: str, entry: str):
+    assert suite_of(path, SUITES) == entry
+
+
+def test_scan_does_not_see_a_pytest_inside_sh_c():
+    """Pins the Limits sentence: the quoted command is one word."""
+    for recipe in (
+        "\tsh -c 'uv run pytest tests/e2e/'",
+        '\tbash -c "cd services/a && uv run pytest tests/"',
+        "\tbash -ec 'python -m pytest tests/e2e/'",
+    ):
+        assert makefile_runs(f"some-target:\n{recipe}\n") == [], recipe
+    for recipe, arguments in (
+        ("\tsh -c pytest", ()),
+        ("\tsh -c 'cd x && .venv/bin/pytest' tests/e2e/", ("tests/e2e/",)),
+    ):
+        assert _one_run(f"some-target:\n{recipe}\n").arguments == arguments, recipe
 
 
 def test_scan_reads_the_ordered_unit_table_both_ways():
@@ -687,6 +739,23 @@ def test_scan_reads_workflow_steps():
     assert [run_problems(run, _VARIABLES, ordered={}) for run in sound] == [[], []]
     broken, _ = workflow_runs("w.yml", _WORKFLOW.format(flag=""))
     assert run_problems(broken[0], _VARIABLES, ordered={}) != []
+
+
+def test_scan_reads_yml_and_yaml_workflow_files(tmp_path):
+    (tmp_path / "a.yml").write_text(_WORKFLOW.format(flag=" -p no:randomly"))
+    (tmp_path / "b.yaml").write_text(_WORKFLOW.format(flag=""))
+    (tmp_path / "c.txt").write_text(_WORKFLOW.format(flag=""))
+    assert [path.name for path in workflow_files(tmp_path)] == ["a.yml", "b.yaml"]
+    runs, _ = workflows_scan(tmp_path)
+    broken = {
+        run.where: problems
+        for run in runs
+        if (problems := run_problems(run, _VARIABLES, ordered={}))
+    }
+    assert list(broken) == ["b.yaml job job step 'Stack'"], broken
+    assert broken["b.yaml job job step 'Stack'"] == [
+        "a stack run must carry -p no:randomly (issue #1568)"
+    ]
 
 
 @pytest.mark.parametrize(
