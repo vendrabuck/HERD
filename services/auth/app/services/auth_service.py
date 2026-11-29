@@ -598,10 +598,15 @@ def email_is_ascii(email: str) -> bool:
     IDNA-decoded, so a punycode `xn--` domain is judged in its Unicode form). The
     startup superadmin seed (owner decision of 2026-11-29) reaches it through
     `RegisterRequest`'s email field (`registration_email_verdict`), so it judges
-    and stores what registration would. Each path judges the value its row will
-    hold. A non-ASCII email could be a visible look-alike of another account's (a
-    Cyrillic or fullwidth letter, a combining mark), which the case-insensitive
-    collision checks would not catch. LDAP provisioning and every path that does
+    and stores what registration would; its fallback for a reserved or dotless
+    domain (`_seed_fallback_address`, owner option C) also calls it directly on
+    the configured value, which must be ASCII as typed, so a character
+    registration would fold to ASCII is refused there. The fallback's stored
+    address is then ASCII too. Each path judges the value its row will hold,
+    the fallback judging the value it was given. A non-ASCII email could be a
+    visible look-alike of another account's (a Cyrillic or fullwidth letter, a
+    combining mark), which the case-insensitive collision checks would not
+    catch. LDAP provisioning and every path that does
     not create an account (a login, a profile edit) do not call it."""
     return email.isascii()
 

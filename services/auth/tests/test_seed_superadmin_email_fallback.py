@@ -55,8 +55,8 @@ LOCAL_PARTS = {
     "leading-dot": (".admin", None, None),
     "two-dots": ("ad..min", None, None),
     "space": ("ad min", None, None),
-    "non-ascii-cyrillic": ("аdmin", None, None),
-    "non-ascii-folded-kelvin-sign": ("Kelvin", "Kelvin", None),
+    "non-ascii-cyrillic": ("\u0430dmin", None, None),
+    "non-ascii-folded-kelvin-sign": ("\u212aelvin", "Kelvin", None),
     "empty": ("", None, None),
     "overlong-250": ("a" * 250, None, None),
 }
@@ -83,8 +83,17 @@ DOMAINS = {
     "reserved-label-of-63": ("a" * 63 + ".local", "fallback", "a" * 63 + ".local"),
     "dotless": ("intranet", "fallback", "intranet"),
     "dotless-upper-case": ("LocalHost", "fallback", "localhost"),
-    "dotless-ending-in-a-digit": ("server01", "fallback", "server01"),
+    "dotless-upper-case-not-special-use": ("Intranet", "fallback", "intranet"),
     "dotless-single-character": ("h", "fallback", "h"),
+    "dotless-four-letters": ("herd", "fallback", "herd"),
+    # Registration refuses these for two reasons, no dot and a last character
+    # that is not a letter (email-validator's top-level rule), so the fallback,
+    # which covers a value refused only for being reserved or dotless, does not
+    # take them.
+    "dotless-ending-in-a-digit": ("server01", "refused", None),
+    "dotless-letter-then-digit": ("a1", "refused", None),
+    "dotless-exponent-form": ("1e5", "refused", None),
+    "dotless-hex-ipv4": ("0x7f000001", "refused", None),
     "dotless-all-digits": ("123", "refused", None),
     "numeric-top-level-label": ("corp.123", "refused", None),
     # Dotted, ASCII labels, not special-use, and refused by registration (its last
@@ -97,9 +106,9 @@ DOMAINS = {
     "dotted-ipv4": ("192.0.2.1", "refused", None),
     "ipv4-literal": ("[192.0.2.1]", "refused", None),
     "ipv6-literal": ("[IPv6:2001:db8::1]", "refused", None),
-    "non-ascii-reserved": ("cоrp.local", "refused", None),
-    "non-ascii-routable": ("bücher.example", "refused", None),
-    "fullwidth-full-stop-reserved": ("corp．local", "refused", None),
+    "non-ascii-reserved": ("c\u043erp.local", "refused", None),
+    "non-ascii-routable": ("b\u00fccher.example", "refused", None),
+    "fullwidth-full-stop-reserved": ("corp\uff0elocal", "refused", None),
     "punycode-reserved": ("xn--bcher-kva.local", "refused", None),
     "punycode-upper-case-reserved": ("XN--BCHER-KVA.local", "refused", None),
     "punycode-routable": ("xn--bcher-kva.example", "refused", None),
@@ -234,8 +243,8 @@ REFUSED_SHAPES = {
     "delete-control": "ad\x7fmin@corp.local",
     "unit-separator": "ad\x1fmin@corp.local",
     "lone-surrogate": "ad\udcffmin@corp.local",
-    "fullwidth-at-sign": "admin＠corp.local",
-    "zero-width-space": "ad​min@corp.local",
+    "fullwidth-at-sign": "admin\uff20corp.local",
+    "zero-width-space": "ad\u200bmin@corp.local",
 }
 
 
@@ -308,7 +317,7 @@ def test_the_fallback_is_a_subset_of_first_login_over_a_generated_space():
     special-use name or dotless, and OIDC first login accepts it, as configured
     and as stored. No counterexample is allowed."""
     rng = random.Random(1400)
-    alphabet = ["a", "B", "7", "-", ".", "@", '"', "[", "]", " ", "+", "_", "а", "x", "n"]
+    alphabet = ["a", "B", "7", "-", ".", "@", '"', "[", "]", " ", "+", "_", "\u0430", "x", "n"]
     endings = ["", ".local", ".test", ".example", "localhost", ".onion", ".123", "."]
     fallback_hits = 0
     for _ in range(4000):
@@ -351,8 +360,16 @@ async def client(make_client):
         ("admin@lab.test", "admin@lab.test"),
         ("Admin@CORP.Local", "Admin@corp.local"),
         ("Postmaster@corp.local", "postmaster@corp.local"),
+        ("admin@HERD", "admin@herd"),
     ],
-    ids=["corp-local", "localhost", "lab-test", "upper-case-domain", "role-mailbox-name"],
+    ids=[
+        "corp-local",
+        "localhost",
+        "lab-test",
+        "upper-case-domain",
+        "role-mailbox-name",
+        "upper-case-dotless-not-special-use",
+    ],
 )
 async def test_a_reserved_or_dotless_domain_seeds_the_superadmin(raw, stored, caplog):
     """The account holds the fallback's stored form; no ERROR, and the fixed
@@ -369,7 +386,12 @@ async def test_a_reserved_or_dotless_domain_seeds_the_superadmin(raw, stored, ca
 
 @pytest.mark.parametrize(
     "raw",
-    ['"admin"@corp.local', "admin@corp.local.", "admin@xn--bcher-kva.local", "Kelvin@corp.local"],
+    [
+        '"admin"@corp.local',
+        "admin@corp.local.",
+        "admin@xn--bcher-kva.local",
+        "\u212aelvin@corp.local",
+    ],
     ids=["quoted-local-part", "trailing-dot", "punycode-domain", "non-ascii-local-part"],
 )
 async def test_a_reserved_domain_value_outside_the_shape_is_the_seed_error(raw, caplog):

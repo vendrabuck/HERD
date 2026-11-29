@@ -1805,7 +1805,11 @@ settings when the auth service starts.
   full stops (no empty label, no leading or trailing dot); each label 1 to 63
   characters of ASCII letters, digits, and hyphens, neither starting nor ending with a
   hyphen, and not with hyphens in both its third and fourth places, so a punycode
-  `xn--` label is refused; the last label not all digits. Special-use means the domain,
+  `xn--` label is refused; the domain's last character an ASCII letter
+  (email-validator's own top-level rule, `DOMAIN_NAME_REGEX`, which registration applies
+  too, so the fallback covers only a value registration refuses for being reserved or
+  dotless alone: `admin@server01` and `admin@a1` stay refused, `admin@h` and
+  `admin@herd` are accepted). Special-use means the domain,
   in lower case, is one of email-validator's `SPECIAL_USE_DOMAIN_NAMES` (`arpa`,
   `invalid`, `local`, `localhost`, `onion`, `test`) or ends with a full stop and one of
   them, so `admin@corp.local`, `admin@lab.test`, and `admin@localhost` are accepted.

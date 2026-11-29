@@ -4,7 +4,11 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from email_validator import SPECIAL_USE_DOMAIN_NAMES
-from email_validator.rfc_constants import DNS_LABEL_LENGTH_LIMIT, EMAIL_MAX_LENGTH
+from email_validator.rfc_constants import (
+    DNS_LABEL_LENGTH_LIMIT,
+    DOMAIN_NAME_REGEX,
+    EMAIL_MAX_LENGTH,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -203,8 +207,12 @@ def _seed_fallback_domain(domain: str) -> str | None:
     digits, and hyphens, neither starting nor ending with a hyphen, and without
     hyphens in both its third and fourth places (RFC 5891 4.2.3.1: a punycode
     `xn--` label, which registration decodes and then refuses as not ASCII, is
-    refused here too); the last label not all digits (RFC 3696 2). Letters
-    compare and are stored in lower case. Reserved means the domain is one of
+    refused here too); the domain's last character an ASCII letter
+    (email-validator's own top-level rule, DOMAIN_NAME_REGEX, which registration
+    applies too, so the fallback covers a value registration refuses only for
+    being reserved or dotless: `admin@server01` and `admin@a1` stay refused,
+    `admin@h` and `admin@herd` are taken). Letters compare and are stored in
+    lower case. Reserved means the domain is one of
     email-validator's SPECIAL_USE_DOMAIN_NAMES or ends with a full stop and one
     of them; dotless means it holds no full stop."""
     labels = domain.split(".")
@@ -213,7 +221,7 @@ def _seed_fallback_domain(domain: str) -> str | None:
             return None
         if label[2:4] == "--":
             return None
-    if labels[-1].isdigit():
+    if not DOMAIN_NAME_REGEX.search(domain):
         return None
     lowered = domain.lower()
     dotless = len(labels) == 1
