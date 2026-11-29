@@ -217,6 +217,29 @@ def test_a_few_wheel_steps_that_scroll_nothing_do_not_stop_the_wheel(pw_page):
     assert problems[0].endswith('its scroll containers are: div "SettingsSave"'), problems
 
 
+def _covered(overlay_height: int) -> str:
+    """A page that scrolls inside a non-scrolling `position: relative` box
+    whose in-flow absolute overlay covers the bottom `overlay_height` px,
+    where the wheel leaves Save."""
+    return _layout(
+        "<div style='position:relative;height:100%'>"
+        f"<div style='{SCROLLS}'><div style='padding:24px'><h1>Settings</h1>"
+        "<div style='height:1500px'></div><button>Save</button></div></div>"
+        "<div style='position:absolute;bottom:0;left:0;right:0;"
+        f"height:{overlay_height}px;background:#eee'>Footer</div></div>"
+    )
+
+
+def test_a_last_control_covered_at_its_final_position_fails(pw_page):
+    _serve(pw_page, _covered(120))
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    assert 'the point under its centre is div "Footer"' in problems[0], problems
+    # The same page with the overlay too short to reach Save passes.
+    _serve(pw_page, _covered(10))
+    assert _check(pw_page) == []
+
+
 def test_a_control_only_a_scroll_container_outside_the_root_holds_is_not_stranded(pw_page):
     # The column around #main-content scrolls instead of the page's wrapper:
     # Save is held by a scroll container, just not one inside the root.
