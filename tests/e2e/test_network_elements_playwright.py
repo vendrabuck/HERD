@@ -188,7 +188,7 @@ def test_drop_attach_save_reload_validate(pw_page):
         # unconditional and expanded by default (showNetworkElements starts
         # true, unlike the dynamic-templates section), so no toggle click is
         # needed; clicking the header here would instead COLLAPSE it.
-        elements_toggle = pw_page.get_by_role("button", name="Network elements")
+        elements_toggle = pw_page.get_by_role("button", name="Network elements", exact=True)
         expect(elements_toggle).to_be_visible(timeout=10_000)
         expect(elements_toggle).to_have_attribute("aria-expanded", "true")
         _drop_network_element(pw_page, "vlan_segment", "VLAN segment", x=500, y=200)
@@ -235,7 +235,7 @@ def test_drop_attach_save_reload_validate(pw_page):
         # --- The canvas renders one bundled edge (two attachments to the
         # same element) with a count badge, per the render-only-bundling
         # decision this ADR reuses unchanged.
-        expect(pw_page.get_by_role("button", name="2 connections")).to_be_visible()
+        expect(pw_page.get_by_role("button", name="2 connections", exact=True)).to_be_visible()
 
         # --- Save, then reload the page fresh (a real navigation, not just
         # re-fetch) to prove the element and its edges round-trip through a

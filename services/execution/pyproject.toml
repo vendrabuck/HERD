@@ -17,7 +17,7 @@ dependencies = [
     # is gated off in the driver sandbox, so the SSH client must live in the
     # execution image, not in a driver package zip.
     "netmiko>=4.3.0",
-    "herd-common",
+    "herd-common[nats]",
 ]
 
 [project.optional-dependencies]
