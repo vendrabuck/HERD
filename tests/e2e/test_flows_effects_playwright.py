@@ -33,6 +33,7 @@ concurrent agent could move under us.
 
 import io
 import json
+import re
 import tarfile
 import time
 import uuid
@@ -643,7 +644,11 @@ def test_reservation_create_dynamic_via_modal(pw_page):
         pw_page.fill("#res-purpose", purpose)
 
         pw_page.get_by_role("button", name="Create", exact=True).click()
-        expect(pw_page.get_by_text("Reservation created", exact=True)).to_be_visible()
+        expect(
+            pw_page.locator("[data-rht-toaster] [role='status']").filter(
+                has_text=re.compile(r"^Reservation created$")
+            )
+        ).to_be_visible()
 
         # --- Effect assertion: the reservation exists and activates via API.
         # A dynamic reservation stays PENDING_PROVISION until the execution
