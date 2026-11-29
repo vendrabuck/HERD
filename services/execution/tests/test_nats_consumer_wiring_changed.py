@@ -284,7 +284,7 @@ async def _run(event, execute_fn, device_fetch=None, fork_wires=None, fork_raise
     try:
         await handle_reservation_event(event, _db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
 
@@ -853,7 +853,7 @@ async def test_driver_load_raise_parks_pairs_failed_without_nak(
         # Should not raise (a load failure is a per-switch failure, not an upstream NAK).
         await handle_reservation_event(_event(1, released=[], built=PAIR_12), _db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
     assert calls == [], "no driver call may fire when the driver cannot be loaded"
@@ -972,7 +972,7 @@ async def test_inventory_auth_error_on_switch_read_raises_and_pins_nothing(resou
                 _event(1, released=[], built=PAIR_12), _db_session_factory()
             )
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
     what = (
@@ -992,7 +992,7 @@ async def test_inventory_auth_error_on_switch_read_raises_and_pins_nothing(resou
     try:
         await handle_reservation_event(_event(1, released=[], built=PAIR_12), _db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
     active = await _assignments("ACTIVE")
@@ -1108,7 +1108,7 @@ async def test_fork_fetch_403_naks_heal_and_preserves_wiring():
                 _event(5, released=None, built=None), _db_session_factory()
             )
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
     assert calls == [], "no driver action may fire when the intended set is unreadable"

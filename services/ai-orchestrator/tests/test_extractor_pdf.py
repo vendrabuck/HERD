@@ -88,7 +88,8 @@ def live_children() -> set[int]:
         try:
             with open(f"/proc/self/task/{tid}/children") as f:
                 pids |= {int(p) for p in f.read().split()}
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # A thread that ended between the listing and the read.
             continue
     return pids
 
@@ -110,11 +111,16 @@ def _reset_peak() -> int:
 
 
 def _process_gone(pid: int) -> bool:
-    """Whether `pid` no longer runs: absent, or a zombie waiting for its reaper."""
+    """Whether `pid` no longer runs: absent, or a zombie waiting for its reaper.
+
+    A process reaped between the open and the read makes the read raise
+    ProcessLookupError (ESRCH), which means gone as surely as a missing file does
+    (issue #1568: in 4 of 5 shuffled runs of the suite and about 4 in 10 shuffled runs
+    of this file, never in file order; a race with the reaper)."""
     try:
         with open(f"/proc/{pid}/stat") as f:
             return f.read().rsplit(")", 1)[1].split()[0] == "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return True
 
 

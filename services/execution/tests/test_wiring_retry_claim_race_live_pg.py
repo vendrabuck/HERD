@@ -527,7 +527,7 @@ async def test_l1_row_is_driven_exactly_once_across_both_channels(session_factor
     try:
         manual, stats = await _race(session_factory, reservation_id, entered, release, state)
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -590,7 +590,7 @@ async def test_l2_row_is_driven_exactly_once_across_both_channels(session_factor
     try:
         manual, stats = await _race(session_factory, reservation_id, entered, release, state)
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -637,7 +637,7 @@ async def test_l3_pin_is_driven_exactly_once_across_both_channels(session_factor
     try:
         manual, stats = await _race(session_factory, reservation_id, entered, release, state)
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -693,7 +693,7 @@ async def test_the_manual_channel_reports_in_progress_when_the_tick_wins(session
             release,
         )
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -785,7 +785,7 @@ async def test_a_row_selected_before_it_was_claimed_loses_the_drive_time_cas(ses
             release,
         )
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -887,7 +887,7 @@ async def test_a_load_failure_from_an_early_pass_must_not_rewrite_a_held_row(ses
         release.set()
         if holder is not None:
             await holder
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -939,7 +939,7 @@ async def test_a_login_failure_from_an_early_pass_must_not_free_a_held_row(sessi
         release.set()
         if holder is not None:
             await holder
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -1189,7 +1189,7 @@ async def test_a_stale_tick_cannot_park_a_row_the_manual_channel_is_driving(sess
             release,
         )
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -1295,7 +1295,7 @@ async def test_a_park_between_a_pass_plan_and_its_claim_refuses_the_build(sessio
             next_copy = await db.get(L1ConnectionAssignment, row_id)
         next_outcomes = await _reattempt_rows([next_copy], _session_ctx(session_factory))
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -1506,7 +1506,7 @@ async def test_teardown_during_a_held_l3_provision_leaves_its_routes_recorded_fo
                 .all()
             )
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -1594,7 +1594,7 @@ async def test_a_reconcile_failure_write_during_a_held_l1_connect_still_records_
             final = await db.get(L1ConnectionAssignment, row_id)
             final_state = (final.status, final.intended, final.last_error)
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -1845,7 +1845,7 @@ async def test_a_build_failure_landing_after_the_freeze_and_teardown_is_released
         assert await _foreign_ledger_snapshot(session_factory, reservation_id) == foreign_before
         assert await _every_ledger_row(session_factory, foreign) == frozen_foreign_before
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
         await _cleanup(session_factory, foreign)
@@ -2109,7 +2109,7 @@ async def test_two_concurrent_pinned_release_redrives_drive_the_row_once(session
         async with session_factory() as db:
             final = (await db.execute(select(model.status).where(model.id == row_id))).scalar_one()
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
@@ -2161,7 +2161,7 @@ async def test_a_redrive_that_read_the_row_before_the_others_claim_loses_in_the_
             release,
         )
     finally:
-        for p in patches:
+        for p in reversed(patches):
             p.stop()
         await _cleanup(session_factory, reservation_id)
 

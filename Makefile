@@ -699,17 +699,17 @@ test-frontend-tz:  ## Run the frontend vitest suite under TZ=America/Los_Angeles
 # gates run both targets and fail on either; the split isolates, it does not
 # forgive. Pinned by tests/unit/test_ai_model_marker_wiring.py.
 test-integration:  ## Run cross-service integration tests, model-dependent AI tests excluded (needs a running stack)
-	uv run pytest tests/integration/ -v --timeout=30 -x -m "not ai_model"
+	uv run pytest tests/integration/ -v --timeout=30 -x -m "not ai_model" -p no:randomly
 
 test-integration-ai:  ## Run the model-dependent AI integration tests (marker ai_model), no fail-fast (needs a running stack)
-	uv run pytest tests/integration/ -v --timeout=30 -m ai_model
+	uv run pytest tests/integration/ -v --timeout=30 -m ai_model -p no:randomly
 
 # Contract: OpenAPI shape-signature snapshots. Each service's /openapi.json is
 # fetched from the live stack and compared against tests/contract/snapshots/<svc>.json.
 # Requires the stack to be up (master/everything trap blocks handle that).
 # Regenerate snapshots intentionally with HERD_UPDATE_OPENAPI_SNAPSHOTS=1.
 test-contract:  ## Run OpenAPI contract snapshot tests (needs a running stack)
-	uv run pytest tests/contract/ -v
+	uv run pytest tests/contract/ -v -p no:randomly
 
 # Locust's --host is the gateway root (the locustfile's paths start with /api),
 # so a trailing `/api` (or `/api/`) on HERD_BASE_URL is dropped: the exported
@@ -730,7 +730,7 @@ test-load-ui:  ## Run locust with its web UI (needs a running stack)
 # itself skips unless HERD_AI_EVAL=1 is set. This is a measurement, not a
 # gate, so it is deliberately NOT wired into master, everything, or CI.
 ai-eval:  ## Run the opt-in AI generate wireability measurement (needs a seeded stack + AI provider)
-	HERD_AI_EVAL=1 uv run pytest tests/ai_eval/ -v -s
+	HERD_AI_EVAL=1 uv run pytest tests/ai_eval/ -v -s -p no:randomly
 
 # Shared body for test-e2e and test-e2e-seeded (issue #629), so the two
 # cannot drift apart. HERD_E2E_REQUIRE_NO_SKIP is whatever the caller's
@@ -749,7 +749,7 @@ _test-e2e-run:
 	docker compose --profile e2e up -d --force-recreate --wait --wait-timeout 120 selenium
 	uv run playwright install chromium  # no-op once cached; on a fresh host, missing OS libs need: uv run playwright install --with-deps chromium (sudo)
 	@uv run python -c "import os, tempfile; print('e2e failure artifacts (if any) go to: ' + (os.environ.get('HERD_E2E_ARTIFACT_DIR') or os.path.join(tempfile.gettempdir(), 'herd-e2e-artifacts')))"
-	uv run pytest tests/e2e/ -v --tb=short
+	uv run pytest tests/e2e/ -v --tb=short -p no:randomly
 
 test-e2e: _test-e2e-run  ## Run e2e tests, Selenium + Playwright (needs a running stack)
 
@@ -770,7 +770,7 @@ test-e2e-stop:  ## Stop and remove the e2e Selenium container
 test-smoke:  ## Run the Playwright smoke pass over every routed page (needs a running stack)
 	uv run playwright install chromium  # no-op once cached; on a fresh host, missing OS libs need: uv run playwright install --with-deps chromium (sudo)
 	@uv run python -c "import os, tempfile; print('e2e failure artifacts (if any) go to: ' + (os.environ.get('HERD_E2E_ARTIFACT_DIR') or os.path.join(tempfile.gettempdir(), 'herd-e2e-artifacts')))"
-	HERD_E2E_REQUIRE_NO_SKIP=1 uv run pytest tests/e2e/ -m smoke -v --tb=short
+	HERD_E2E_REQUIRE_NO_SKIP=1 uv run pytest tests/e2e/ -m smoke -v --tb=short -p no:randomly
 
 # Failure diagnostics collector (issue #648), shared by ci.yml's integration
 # job and nightly.yml's full-stack job so the collection logic lives once and
@@ -886,7 +886,7 @@ ldap-reset:  ## Recreate the LDAP test server and reseed it from the checked-in 
 # first.
 test-auth-ldap:  ## Run the live-LDAP auth tests (no skips; needs ldap-up)
 	cd services/auth && HERD_TEST_LDAP_HOST=$(HERD_TEST_LDAP_HOST) HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) \
-		HERD_TEST_LDAP_REQUIRED=1 uv run pytest tests/test_ldap_service_live.py -v
+		HERD_TEST_LDAP_REQUIRED=1 uv run pytest tests/test_ldap_service_live.py -v -p no:randomly
 
 # Gate phase used by master and everything: boot the server if (and only if)
 # it is not already running, run the hard-required tests, then tear down only
@@ -944,7 +944,7 @@ oidc-status:  ## Show the OIDC test provider's container status
 # skipping. `make oidc-up test-auth-oidc` starts the provider first.
 test-auth-oidc:  ## Run the live OIDC auth tests against Dex (no skips; needs oidc-up)
 	cd services/auth && HERD_TEST_OIDC_HOST=$(HERD_TEST_OIDC_HOST) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) \
-		HERD_TEST_OIDC_REQUIRED=1 uv run pytest tests/test_oidc_service_live.py -v
+		HERD_TEST_OIDC_REQUIRED=1 uv run pytest tests/test_oidc_service_live.py -v -p no:randomly
 
 # Gate phase used by master and everything, the _gate-ldap-tests shape: boot
 # the provider if (and only if) it is not already running, run the
@@ -1122,7 +1122,7 @@ nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not
 		$(SUBMAKE) nos-up; started=1; \
 	fi; \
 	trap 'if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' EXIT INT TERM; \
-	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_DIALECT_TESTS) -v
+	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_DIALECT_TESTS) -v -p no:randomly
 
 # The via-stack half. Unlike nos-test-dialect this one does NOT boot
 # anything by itself beyond the attachment: it needs a running HERD stack
@@ -1154,7 +1154,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	trap '$(SUBMAKE) nos-detach' EXIT INT TERM; \
 	$(SUBMAKE) nos-attach && \
 	$(SUBMAKE) seed-nos && \
-	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v
+	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly
 
 # Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-five today,
 # in auth, common, cabling, execution, reservations, and inventory), each run
@@ -1256,55 +1256,55 @@ _gate-pg-live-tests:
 	dsn="postgresql+asyncpg://$${pguser:-herd}:$${pgpass:-herd}@127.0.0.1:$${pgport}/$${pgdb:-herd}"; \
 	echo "Postgres-live suites against 127.0.0.1:$${pgport}/$${pgdb:-herd}"; \
 	(cd services/auth && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_ldap_sync_service_live_pg.py -v) && \
+		uv run pytest tests/test_ldap_sync_service_live_pg.py -v -p no:randomly) && \
 	(cd services/auth && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_oidc_flow_service_live_pg.py -v) && \
+		uv run pytest tests/test_oidc_flow_service_live_pg.py -v -p no:randomly) && \
 	(cd services/auth && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_federated_identity_live_pg.py -v) && \
+		uv run pytest tests/test_federated_identity_live_pg.py -v -p no:randomly) && \
 	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_advisory_lock_live_pg.py -v) && \
+		uv run pytest tests/test_advisory_lock_live_pg.py -v -p no:randomly) && \
 	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_outbox_wake_live_pg.py -v) && \
+		uv run pytest tests/test_outbox_wake_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_fork_restore_save_race_live_pg.py -v) && \
+		uv run pytest tests/test_fork_restore_save_race_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_fork_port_claim_race_live_pg.py -v) && \
+		uv run pytest tests/test_fork_port_claim_race_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_l3_route_key_width_live_pg.py -v) && \
+		uv run pytest tests/test_l3_route_key_width_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_topology_list_order_live_pg.py -v) && \
+		uv run pytest tests/test_topology_list_order_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_connection_list_order_live_pg.py -v) && \
+		uv run pytest tests/test_connection_list_order_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_wiring_retry_claim_race_live_pg.py -v) && \
+		uv run pytest tests/test_wiring_retry_claim_race_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_wiring_retry_due_predicate_live_pg.py -v) && \
+		uv run pytest tests/test_wiring_retry_due_predicate_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_vlan_release_cas_live_pg.py -v) && \
+		uv run pytest tests/test_vlan_release_cas_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_vlan_join_release_race_live_pg.py -v) && \
+		uv run pytest tests/test_vlan_join_release_race_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_reservation_wide_allocation_check_live_pg.py -v) && \
+		uv run pytest tests/test_reservation_wide_allocation_check_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_reservation_status_cas_live_pg.py -v) && \
+		uv run pytest tests/test_reservation_status_cas_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_reservation_patch_race_live_pg.py -v) && \
+		uv run pytest tests/test_reservation_patch_race_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_reservation_patch_end_time_live_pg.py -v) && \
+		uv run pytest tests/test_reservation_patch_end_time_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_reservation_sort_live_pg.py -v) && \
+		uv run pytest tests/test_reservation_sort_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_reservation_list_filters_live_pg.py -v) && \
+		uv run pytest tests/test_reservation_list_filters_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_sweep_claim_cancel_race_live_pg.py -v) && \
+		uv run pytest tests/test_sweep_claim_cancel_race_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_pending_fork_prune_live_pg.py -v) && \
+		uv run pytest tests/test_pending_fork_prune_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_purpose_suggestion_reset_live_pg.py -v) && \
+		uv run pytest tests/test_purpose_suggestion_reset_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_config_apply_races_live_pg.py -v) && \
+		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v)
+		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly)
 
 # Gate phase used by master and everything, run after test-e2e (issue #572):
 # proves the STACK, not just the directory, can authenticate against LDAP.
@@ -1422,7 +1422,7 @@ _gate-ldap-stack-tests:
 		HERD_TEST_LDAP_HOST=$(HERD_TEST_LDAP_HOST) \
 		HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) \
 		uv run pytest tests/integration/test_ldap_auth.py tests/integration/test_ldap_sync_admin.py \
-			-v --timeout=60
+			-v --timeout=60 -p no:randomly
 
 # Gate phase used by master and everything right after _gate-ldap-stack-tests,
 # and by nightly.yml (ADR 0016 phase 5b, D12): proves the STACK signs users in
@@ -1539,7 +1539,7 @@ _gate-oidc-stack-tests:
 	HERD_INTEGRATION_OIDC=1 \
 		HERD_TEST_OIDC_HOST=$(HERD_TEST_OIDC_HOST) \
 		HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) \
-		uv run pytest tests/integration/test_oidc_auth.py -v --timeout=60 && \
+		uv run pytest tests/integration/test_oidc_auth.py -v --timeout=60 -p no:randomly && \
 	if [ "$(OIDC_STACK_LOAD)" != "0" ]; then \
 		echo "" && echo "=== OIDC sign-in load (locust OidcLoginUser, 30 s) ===" && \
 		(cd tests/load && HERD_LOAD_OIDC=1 \
@@ -1553,7 +1553,7 @@ _gate-oidc-stack-tests:
 	echo "" && echo "=== OIDC browser e2e against the gate stack ===" && \
 	HERD_E2E_OIDC=1 \
 		HERD_TEST_OIDC_HOST=$(HERD_TEST_OIDC_HOST) \
-		uv run pytest tests/e2e/test_oidc_login_playwright.py -v --tb=short
+		uv run pytest tests/e2e/test_oidc_login_playwright.py -v --tb=short -p no:randomly
 
 ## --- Coverage ---
 
