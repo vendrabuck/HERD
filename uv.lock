@@ -26,6 +26,7 @@ members = [
 [manifest.dependency-groups]
 dev = [
     { name = "locust", specifier = ">=2.47.0" },
+    { name = "packaging", specifier = ">=24.0" },
     { name = "pip-audit", specifier = ">=2.10.1" },
     { name = "playwright", specifier = ">=1.65.2" },
     { name = "pytest-randomly", specifier = ">=5.1.0" },
@@ -1079,7 +1080,7 @@ dependencies = [
     { name = "asyncpg" },
     { name = "bcrypt" },
     { name = "fastapi" },
-    { name = "herd-common" },
+    { name = "herd-common", extra = ["crypto"] },
     { name = "httpx" },
     { name = "ldap3" },
     { name = "pydantic", extra = ["email"] },
@@ -1106,7 +1107,7 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.29.0" },
     { name = "bcrypt", specifier = ">=5.0.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
-    { name = "herd-common", editable = "services/common" },
+    { name = "herd-common", extras = ["crypto"], editable = "services/common" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "ldap3", specifier = ">=2.9" },
@@ -1173,28 +1174,52 @@ name = "herd-common"
 version = "0.8.0.dev0"
 source = { editable = "services/common" }
 dependencies = [
+    { name = "alembic" },
+    { name = "anyio" },
+    { name = "asyncpg" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "jsonschema" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
     { name = "pyjwt" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "starlette" },
 ]
 
 [package.optional-dependencies]
+crypto = [
+    { name = "pyjwt", extra = ["crypto"] },
+]
 dev = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
+nats = [
+    { name = "nats-py" },
+]
 
 [package.metadata]
 requires-dist = [
+    { name = "alembic", specifier = ">=1.13.0" },
+    { name = "anyio", specifier = ">=4.1.0" },
+    { name = "asyncpg", specifier = ">=0.29.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
+    { name = "httpx", specifier = ">=0.27.0" },
     { name = "jsonschema", specifier = ">=4.21.0" },
+    { name = "nats-py", marker = "extra == 'nats'", specifier = ">=2.6.0" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "pydantic-settings", specifier = ">=2.3.0" },
     { name = "pyjwt", specifier = ">=2.15.0" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'crypto'", specifier = ">=2.15.1" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'dev'", specifier = ">=2.15.1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.9" },
+    { name = "starlette", specifier = ">=1.6.0" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["nats", "crypto", "dev"]
 
 [[package]]
 name = "herd-config"
@@ -1236,7 +1261,7 @@ dependencies = [
     { name = "alembic" },
     { name = "asyncpg" },
     { name = "fastapi" },
-    { name = "herd-common" },
+    { name = "herd-common", extra = ["nats"] },
     { name = "httpx" },
     { name = "nats-py" },
     { name = "netmiko" },
@@ -1260,7 +1285,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.13.0" },
     { name = "asyncpg", specifier = ">=0.29.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
-    { name = "herd-common", editable = "services/common" },
+    { name = "herd-common", extras = ["nats"], editable = "services/common" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "nats-py", specifier = ">=2.7.0" },
@@ -1282,7 +1307,7 @@ dependencies = [
     { name = "alembic" },
     { name = "asyncpg" },
     { name = "fastapi" },
-    { name = "herd-common" },
+    { name = "herd-common", extra = ["nats"] },
     { name = "httpx" },
     { name = "nats-py" },
     { name = "pydantic-settings" },
@@ -1306,7 +1331,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.13.0" },
     { name = "asyncpg", specifier = ">=0.29.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
-    { name = "herd-common", editable = "services/common" },
+    { name = "herd-common", extras = ["nats"], editable = "services/common" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "nats-py", specifier = ">=2.6.0" },
@@ -1374,7 +1399,7 @@ dependencies = [
     { name = "alembic" },
     { name = "asyncpg" },
     { name = "fastapi" },
-    { name = "herd-common" },
+    { name = "herd-common", extra = ["nats"] },
     { name = "httpx" },
     { name = "nats-py" },
     { name = "pydantic-settings" },
@@ -1398,7 +1423,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.13.0" },
     { name = "asyncpg", specifier = ">=0.29.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
-    { name = "herd-common", editable = "services/common" },
+    { name = "herd-common", extras = ["nats"], editable = "services/common" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "nats-py", specifier = ">=2.6.0" },
@@ -1420,7 +1445,7 @@ dependencies = [
     { name = "alembic" },
     { name = "asyncpg" },
     { name = "fastapi" },
-    { name = "herd-common" },
+    { name = "herd-common", extra = ["nats"] },
     { name = "httpx" },
     { name = "nats-py" },
     { name = "pydantic-settings" },
@@ -1444,7 +1469,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.13.0" },
     { name = "asyncpg", specifier = ">=0.29.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
-    { name = "herd-common", editable = "services/common" },
+    { name = "herd-common", extras = ["nats"], editable = "services/common" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "nats-py", specifier = ">=2.7.0" },
