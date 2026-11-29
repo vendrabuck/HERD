@@ -14,9 +14,10 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # index generator (issue #1298), all of tests/ (the e2e, integration, contract,
 # load, NOS lab, AI eval, and repo-root unit suites; issue #1557), the driver
 # packages under drivers/ (issue #1557), and the restarter with its tests
-# (infra/restarter/, issue #1326). The same list is spelled out in CI's two ruff
-# steps (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/
+# (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
+# issue #1408). The same list is spelled out in CI's two ruff steps
+# (.github/workflows/ci.yml); keep them identical.
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -39,6 +40,17 @@ ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_s
 # dev stack as before.
 GATE_PROJECT := $(shell printf '%s' '$(notdir $(CURDIR))' | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-\n' '-' | sed 's/^[^a-z0-9]*//')-gate
 GATE_COMPOSE := docker compose -p $(GATE_PROJECT)
+
+# The compose files of a stack that decides a result (issue #1408): the two every
+# stack reads, plus docker-compose.ai-mock.yml, which points the ai-orchestrator at the
+# scripted AI mock (infra/ai-mock) and fixes the AI settings a test's outcome depends
+# on, whatever `.env` says. master's and everything's stack phase export it as
+# COMPOSE_FILE, so every `docker compose` call in that phase (the gate's own, the
+# sub-makes', and the test code's) reads all three; ci.yml's integration job and
+# nightly.yml's full-stack job set the same value in their env block. `make up`,
+# `make prod`, and a standalone `make test-integration` never set it. Pinned by
+# tests/unit/test_ai_mock_wiring.py.
+TEST_STACK_COMPOSE_FILE := docker-compose.yml:docker-compose.override.yml:docker-compose.ai-mock.yml
 
 # The dev stack's own compose project name, same derivation as GATE_PROJECT
 # minus the "-gate" suffix. This equals docker compose's own default only when
@@ -117,14 +129,14 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix migrate-,$(DB_SERVICES)) \
 	$(addprefix shell-,$(DB_SERVICES)) \
 	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
-	test-root test-restarter coverage-restarter coverage-parallel coverage-frontend \
+	test-root test-restarter test-ai-mock coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend \
 	install frontend-install frontend-dev manual-index lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos \
 	ldap-up ldap-down ldap-status ldap-logs ldap-reset _gate-ldap-tests \
 	oidc-up oidc-down oidc-status _gate-oidc-tests \
 	nos-up nos-down nos-status nos-logs nos-reset nos-attach nos-detach \
 	nos-test-dialect nos-test-feature \
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
-	_master-stack-up _master-wait-healthy _master-stack-down _everything-seed _clean-images _test-e2e-run \
+	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _everything-seed _clean-images _test-e2e-run \
 	_assert-gateway-ports-free _assert-gate-ports-free \
 	_collect-stack-diagnostics
 
@@ -244,16 +256,16 @@ master: gate-clean master-quick  ## Full gate: master-quick + live LDAP + live O
 	$(MAKE) _gate-oidc-tests
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e ==="
-	@# Always tear the stack down, even if integration or e2e fails.
+	@# Always tear the stack down, even if integration or e2e fails. The stack runs on
+	@# the AI mock (TEST_STACK_COMPOSE_FILE, issue #1408).
 	@trap '$(MAKE) _master-stack-down' EXIT INT TERM; \
+		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		$(MAKE) _master-stack-up && \
 		$(MAKE) _master-wait-healthy && \
 		echo "" && echo "=== Contract tests ===" && \
 		$(MAKE) test-contract && \
 		echo "" && echo "=== Integration tests ===" && \
 		$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== Model-dependent AI integration tests (no fail-fast) ===" && \
-		$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		echo "" && echo "=== E2E tests ===" && \
 		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
@@ -390,14 +402,13 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e + load ==="
 	@ok=0; trap 'if [ "$$ok" != 1 ]; then $(MAKE) _master-stack-down; fi' EXIT INT TERM; \
+		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		$(MAKE) _master-stack-up && \
 		$(MAKE) _master-wait-healthy && \
 		echo "" && echo "=== Contract tests ===" && \
 		$(MAKE) test-contract && \
 		echo "" && echo "=== Integration tests ===" && \
 		$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== Model-dependent AI integration tests (no fail-fast) ===" && \
-		$(MAKE) test-integration-ai COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		echo "" && echo "=== E2E tests ===" && \
 		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
@@ -417,6 +428,8 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 			echo "" && echo "=== Skipping load tests (EVERYTHING_LOAD=0) ==="; \
 		fi && \
 		$(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
+		echo "" && echo "=== Taking the stack off the AI mock (the stack left up uses .env's provider) ===" && \
+		$(MAKE) _gate-ai-mock-off && \
 		ok=1
 	@echo ""
 	@echo "=== everything complete: gate stack left running and seeded at $(GATEWAY_URL) ==="
@@ -529,6 +542,16 @@ _master-stack-down:
 	@echo "=== Tearing down ephemeral gate stack ==="
 	-$(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT)
 	-$(GATE_COMPOSE) --profile e2e down -v --remove-orphans
+
+# The end of a successful `everything` (issue #1408): the gate stack it leaves up
+# serves the demo, so its ai-orchestrator and reservations are recreated from the two
+# compose files `make up` reads (explicit -f wins over the phase's COMPOSE_FILE),
+# taking `.env`'s AI provider and purpose-classify interval again, and the ai-mock
+# container, no service of those files, is removed as an orphan. A failed run needs
+# none of this: _master-stack-down removes the whole stack, ai-mock included (an
+# orphan to a `down` without the mock file, a service to one with it).
+_gate-ai-mock-off:
+	$(GATE_COMPOSE) -f docker-compose.yml -f docker-compose.override.yml up -d --no-deps --remove-orphans ai-orchestrator reservations
 
 ## --- Docker Compose ---
 
@@ -663,7 +686,13 @@ test-root:  ## Run the repo-root unit tests (tests/unit, no stack needed)
 test-restarter:  ## Run the restarter's suite (infra/restarter/tests, no stack needed)
 	uv run pytest infra/restarter/tests/ -v
 
-test: test-root test-restarter  ## Run every backend service's unit suite (plus tests/unit and the restarter)
+# The AI mock (infra/ai-mock/, issue #1408) is test infrastructure outside services/,
+# wired the same way as the restarter: test depends on test-ai-mock, and coverage
+# and coverage-parallel on coverage-ai-mock.
+test-ai-mock:  ## Run the AI mock's suite (infra/ai-mock/tests, no stack needed)
+	uv run pytest infra/ai-mock/tests/ -v
+
+test: test-root test-restarter test-ai-mock  ## Run every backend service's unit suite (plus tests/unit, the restarter, and the AI mock)
 	@for svc in $(SERVICES); do \
 		echo ">>> test $$svc"; \
 		(cd services/$$svc && uv run pytest tests/ -v) || exit $$?; \
@@ -694,14 +723,17 @@ test-frontend-tz:  ## Run the frontend vitest suite under TZ=America/Los_Angeles
 # The assistant tests marked `ai_model` assert a live model's own tool-call
 # choices (issue #1270): a small local model does not make the same choice every
 # time, so they run in their own invocation, test-integration-ai, without -x.
-# test-integration keeps -x and leaves them out, so one model miss cannot stop
-# the deterministic suite, and the AI run reports every model-dependent test. Both
-# gates run both targets and fail on either; the split isolates, it does not
-# forgive. Pinned by tests/unit/test_ai_model_marker_wiring.py.
+# test-integration keeps -x and leaves them out. Since issue #1408 no gate runs
+# test-integration-ai: the gate, CI, and nightly stacks answer AI requests from the
+# scripted mock (TEST_STACK_COMPOSE_FILE), where the deterministic tests cover the
+# product's AI code paths, and a real model's choices are an opt-in measurement,
+# run against a stack whose `.env` names a real provider (`make up`, then
+# `make test-integration-ai`); on the mock those tests skip. Pinned by
+# tests/unit/test_ai_model_marker_wiring.py.
 test-integration:  ## Run cross-service integration tests, model-dependent AI tests excluded (needs a running stack)
 	uv run pytest tests/integration/ -v --timeout=30 -x -m "not ai_model" -p no:randomly
 
-test-integration-ai:  ## Run the model-dependent AI integration tests (marker ai_model), no fail-fast (needs a running stack)
+test-integration-ai:  ## Opt-in: run the real-model AI integration tests (marker ai_model), no fail-fast (needs a stack with a real AI provider)
 	uv run pytest tests/integration/ -v --timeout=30 -m ai_model -p no:randomly
 
 # Contract: OpenAPI shape-signature snapshots. Each service's /openapi.json is
@@ -1565,7 +1597,7 @@ _gate-oidc-stack-tests:
 # Set COV_XML=1 to additionally emit a coverage-<svc>.xml report at the repo
 # root for each service (used by CI as both the test gate and artifact source).
 
-coverage: test-root coverage-restarter  ## Run every backend suite under coverage (COV_XML=1 emits xml)
+coverage: test-root coverage-restarter coverage-ai-mock  ## Run every backend suite under coverage (COV_XML=1 emits xml)
 	@for svc in $(SERVICES); do \
 		pkg=app; [ "$$svc" = "common" ] && pkg=herd_common; \
 		echo ">>> coverage $$svc ($$pkg)"; \
@@ -1577,7 +1609,7 @@ coverage: test-root coverage-restarter  ## Run every backend suite under coverag
 # `make -j4 coverage-parallel COV_XML=1` runs four suites at once (each suite
 # runs in its own service dir, so .coverage data files never collide). CI uses
 # this; `coverage` keeps the sequential loop for readable local output.
-coverage-parallel: test-root coverage-restarter $(addprefix coverage-,$(SERVICES))  ## coverage, parallel-safe via make -j (CI)
+coverage-parallel: test-root coverage-restarter coverage-ai-mock $(addprefix coverage-,$(SERVICES))  ## coverage, parallel-safe via make -j (CI)
 
 # Per-service coverage. Default emits an html report for local browsing;
 # COV_XML=1 swaps it for the xml report CI uploads (coverage-<svc>.xml at the
@@ -1593,6 +1625,11 @@ $(addprefix coverage-,$(SERVICES)):
 coverage-restarter:  ## Run the restarter's suite under coverage (COV_XML=1 emits xml)
 	cd infra/restarter && uv run pytest tests/ -v --cov=restarter --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-restarter.xml,--cov-report=html)
+
+# The AI mock's suite under coverage of its one module, the same way.
+coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xml)
+	cd infra/ai-mock && uv run pytest tests/ -v --cov=ai_mock --cov-report=term \
+		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-ai-mock.xml,--cov-report=html)
 
 coverage-frontend:  ## Run the frontend suite under coverage
 	cd frontend && npx vitest run --coverage

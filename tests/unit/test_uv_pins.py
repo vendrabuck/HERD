@@ -11,8 +11,9 @@ What is checked, as text and YAML only:
 - every `services/*/Dockerfile` has exactly one `FROM` naming
   `ghcr.io/astral-sh/uv`, and all twelve name the same reference (tag and digest);
 - the final stage of every service Dockerfile starts from the same `python`
-  reference (tag and digest), and so does the final stage of the restarter's
-  `infra/restarter/Dockerfile` (issue #1326), which installs nothing and takes no uv;
+  reference (tag and digest), and so do the final stages of the restarter's
+  `infra/restarter/Dockerfile` (issue #1326) and the AI mock's `infra/ai-mock/Dockerfile`
+  (issue #1408), which install nothing and take no uv;
 - every workflow step under `.github/workflows/` that uses `astral-sh/setup-uv`
   passes `with: version:` equal to the tag of that uv reference.
 
@@ -38,6 +39,7 @@ UV_IMAGE = "ghcr.io/astral-sh/uv"
 SERVICE_DOCKERFILES = sorted((REPO_ROOT / "services").glob("*/Dockerfile"))
 WORKFLOWS = sorted((REPO_ROOT / ".github" / "workflows").glob("*.y*ml"))
 RESTARTER_DOCKERFILE = REPO_ROOT / "infra" / "restarter" / "Dockerfile"
+AI_MOCK_DOCKERFILE = REPO_ROOT / "infra" / "ai-mock" / "Dockerfile"
 
 
 def uv_references(text: str) -> list[str]:
@@ -91,12 +93,15 @@ def pin_problems(dockerfiles: dict[str, str], workflows: dict[str, dict]) -> lis
     return problems
 
 
-def restarter_base_problems(service_dockerfiles: dict[str, str], restarter: str) -> list[str]:
-    """The restarter's final base must be the one base every service image starts from."""
+def restarter_base_problems(
+    service_dockerfiles: dict[str, str], restarter: str, name: str = "the restarter"
+) -> list[str]:
+    """An image's final base (the restarter's, by default) must be the one base every
+    service image starts from."""
     bases = sorted({final_base(text) for text in service_dockerfiles.values()})
     mine = final_base(restarter)
     if bases != [mine]:
-        return [f"the restarter starts from {mine}, the service images from {bases}"]
+        return [f"{name} starts from {mine}, the service images from {bases}"]
     return []
 
 
@@ -148,6 +153,20 @@ def test_detector_refuses_a_split_uv_a_split_base_and_a_drifted_ci():
 def test_the_restarter_starts_from_the_service_images_python_base():
     dockerfiles = {str(p.relative_to(REPO_ROOT)): p.read_text() for p in SERVICE_DOCKERFILES}
     assert restarter_base_problems(dockerfiles, RESTARTER_DOCKERFILE.read_text()) == []
+
+
+def test_the_ai_mock_starts_from_the_service_images_python_base():
+    dockerfiles = {str(p.relative_to(REPO_ROOT)): p.read_text() for p in SERVICE_DOCKERFILES}
+    problems = restarter_base_problems(dockerfiles, AI_MOCK_DOCKERFILE.read_text(), "the AI mock")
+    assert problems == []
+
+
+def test_detector_names_the_image_it_judges():
+    services = {"a": _dockerfile()}
+    other = "python:3.12.15-slim"
+    assert restarter_base_problems(services, f"FROM {other}\n", "the AI mock") == [
+        f"the AI mock starts from {other}, the service images from {[_PY]}"
+    ]
 
 
 def test_detector_refuses_a_restarter_on_another_base():

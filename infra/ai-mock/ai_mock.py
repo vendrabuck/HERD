@@ -1,0 +1,761 @@
+"""HERD AI mock: a scripted, deterministic AI provider for the test stacks (issue #1408).
+
+The gates, the CI integration job, and the nightly start the stack with
+docker-compose.ai-mock.yml, which points the ai-orchestrator at this server instead
+of a real model. A test of the product's AI code paths then gets a fixed answer, at
+once, every time; whether a real model chooses well is a separate, opt-in question
+(`make test-integration-ai`). Standard library only, one file, no state kept between
+requests: every answer is a function of the request alone.
+
+The wire formats, both answered on the same port:
+
+- Anthropic Messages: `POST /v1/messages`, buffered or `"stream": true` (server-sent
+  events in the order the Anthropic SDK accumulates: message_start, then per block
+  content_block_start, its deltas, content_block_stop, then message_delta and
+  message_stop). Text streams as one delta per word, STREAM_DELTA_SECONDS apart, so
+  a streamed answer always arrives in several pieces, over time.
+- OpenAI chat completions: `POST /v1/chat/completions`, buffered only.
+- `GET /health` answers 200 `{"status": "ok", "model": "herd-ai-mock"}`.
+
+The scripts, chosen from the request:
+
+- A forced tool call (Anthropic `tool_choice` of type `tool`, OpenAI `tool_choice`
+  naming a function) is answered by the builder of that tool: `propose_topology`
+  (one device of the first template, in sorted order, the system prompt lists with at
+  least one available device; `notes` names the attached files and every
+  `HERDMARK-...` token the user message carries), `classify_purpose` (0.8 on the
+  first category, in sorted order, whose name appears as a whole word in the
+  `<purpose_text>` element, or in the whole message when it has none, else on
+  `other`, else on the first category; 0.2 on the first other category), and
+  `suggest_identity` (vendor `HERD AI Mock`, the template name as the model,
+  confidence `low`). Any other forced tool is unscripted.
+- A request that offers tools without forcing one is the reservation assistant. The
+  last line of the current question that holds `herd-ai-mock:<script> <arguments>`
+  picks the script; with none, the answer is DEFAULT_ANSWER and no tool is called.
+  `read <device uuid>` calls get_device, then answers with the name the result
+  carries. `write <device uuid> <hostname>` calls get_device_config_schema, then,
+  when `hostname` is an allowed key, propose_config_change, then, when that
+  validated, schedule_config_apply, then answers. `docs <query>` calls search_docs,
+  then read_doc of the first hit, then answers with its title. A script answers in
+  text, never calls a tool, as soon as a step it needs failed or a tool it needs is
+  not offered, and after MAX_TOOL_CALLS_PER_TURN calls in the current turn. An
+  unknown script name is unscripted.
+- A request that offers no tools is answered with PLAIN_ANSWER.
+
+Unscripted means HTTP 400 with UNSCRIPTED_DETAIL in the provider's error shape: a
+fixed, recognizable refusal, never a guess and never a hang. A body that is not a
+JSON object is 400, a body over MAX_BODY_BYTES is 413 (not read), an unknown path is
+404, another method is 405. Token usage is a deterministic estimate: a quarter of
+the request body's length for input, of the answer's JSON for output, at least 1.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+logger = logging.getLogger("ai_mock")
+
+LISTEN_PORT = 8000
+MODEL = "herd-ai-mock"
+MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_TOOL_CALLS_PER_TURN = 6
+# The pause after each streamed text delta: a streamed answer of n words takes n
+# tenths of a second, so a browser test can watch it grow (a whole answer arriving in
+# one network read renders only as the final bubble). Buffered answers do not wait.
+STREAM_DELTA_SECONDS = 0.1
+
+DEFAULT_ANSWER = "herd-ai-mock answer: this reply is scripted and makes no tool call."
+PLAIN_ANSWER = "herd-ai-mock answer: no tools were offered, so this is the fixed text reply."
+UNSCRIPTED_DETAIL = "herd-ai-mock has no script for this request"
+DIRECTIVE = re.compile(r"herd-ai-mock:([a-z-]+)[ \t]*([^\n]*)")
+UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+MARKER = re.compile(r"HERDMARK-[A-Za-z0-9-]+")
+FILE_HEADER = re.compile(r"^=== FILE: (.+?)(?: \(truncated\))? ===$", re.MULTILINE)
+PURPOSE_TEXT = re.compile(r"<purpose_text>(.*?)</purpose_text>", re.DOTALL)
+TEMPLATE_NAME = re.compile(r"<template_name>(.*?)</template_name>", re.DOTALL)
+AVAILABLE_LINE = re.compile(r": (\d+) available$")
+
+
+class Unscripted(Exception):
+    """The request matches no script; answered with UNSCRIPTED_DETAIL."""
+
+
+class BadRequest(Exception):
+    """The request is not a well-formed provider request; the message is fixed text."""
+
+
+@dataclass
+class ToolCall:
+    name: str
+    input: dict[str, Any]
+
+
+@dataclass
+class ToolResult:
+    content: str
+    is_error: bool
+
+
+@dataclass
+class Exchange:
+    """One assistant tool call of the current turn and the result it got back."""
+
+    name: str
+    result: ToolResult | None
+
+
+@dataclass
+class Conversation:
+    """A provider request, as the scripts read it."""
+
+    system: str
+    tools: dict[str, dict[str, Any]]
+    forced_tool: str | None
+    question: str
+    exchanges: list[Exchange] = field(default_factory=list)
+    assistant_turns: int = 0
+
+
+@dataclass
+class Reply:
+    text: str | None = None
+    calls: list[ToolCall] = field(default_factory=list)
+
+
+# --- The scripts ----------------------------------------------------------------
+
+
+def reply_for(conversation: Conversation) -> tuple[str, Reply]:
+    """(script name, reply) for a request; raises Unscripted when none applies."""
+    if conversation.forced_tool is not None:
+        builder = FORCED_TOOL_BUILDERS.get(conversation.forced_tool)
+        if builder is None or conversation.forced_tool not in conversation.tools:
+            raise Unscripted
+        tool_input = builder(conversation)
+        return conversation.forced_tool, Reply(
+            calls=[ToolCall(conversation.forced_tool, tool_input)]
+        )
+    if not conversation.tools:
+        return "plain", Reply(text=PLAIN_ANSWER)
+    return assistant_reply(conversation)
+
+
+def _schema_enum(schema: dict[str, Any], *path: str) -> list[str]:
+    node: Any = schema
+    for key in path:
+        node = node.get(key) if isinstance(node, dict) else None
+    enum = node.get("enum") if isinstance(node, dict) else None
+    return sorted(str(v) for v in enum) if isinstance(enum, list) else []
+
+
+def available_templates(system: str, names: list[str]) -> list[str]:
+    """The names, sorted, whose line in the generator's inventory block shows at least
+    one available device (`- <name>: <n> available`, or with a vendor and model in
+    parentheses before the colon)."""
+    found = []
+    lines = system.splitlines()
+    for name in sorted(names):
+        for line in lines:
+            if not line.startswith(f"- {name}:") and not line.startswith(f"- {name} ("):
+                continue
+            count = AVAILABLE_LINE.search(line)
+            if count and int(count.group(1)) > 0:
+                found.append(name)
+                break
+    return found
+
+
+def build_topology(conversation: Conversation) -> dict[str, Any]:
+    schema = conversation.tools["propose_topology"]
+    names = _schema_enum(schema, "properties", "devices", "items", "properties", "template_name")
+    if not names:
+        names = [
+            line[2:].split(":", 1)[0].split(" (", 1)[0]
+            for line in conversation.system.splitlines()
+            if line.startswith("- ") and AVAILABLE_LINE.search(line)
+        ]
+    usable = available_templates(conversation.system, names)
+    files = FILE_HEADER.findall(conversation.question)
+    markers = list(dict.fromkeys(MARKER.findall(conversation.question)))
+    notes = (
+        f"herd-ai-mock saw {len(files)} attached file(s): {', '.join(files) or 'none'}; "
+        f"markers: {', '.join(markers) or 'none'}"
+    )
+    devices = [{"role": "mock-device-1", "template_name": usable[0]}] if usable else []
+    return {
+        "purpose": "herd-ai-mock topology",
+        "devices": devices,
+        "edges": [],
+        "notes": notes,
+    }
+
+
+def _names(text: str, word: str) -> bool:
+    """Whether `text` holds `word` as a whole word (letters, digits, `_` around it end
+    it), so `other` is not found in `another`."""
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])", text) is not None
+
+
+def build_classification(conversation: Conversation) -> dict[str, Any]:
+    schema = conversation.tools["classify_purpose"]
+    categories = _schema_enum(
+        schema, "properties", "distribution", "items", "properties", "category"
+    )
+    if not categories:
+        raise Unscripted
+    found = PURPOSE_TEXT.search(conversation.question)
+    purpose = found.group(1) if found else conversation.question
+    named = [c for c in categories if _names(purpose, c)]
+    if named:
+        top, reason = named[0], f"the purpose text names {named[0]}"
+    elif "other" in categories:
+        top, reason = "other", "the purpose text names no category"
+    else:
+        top, reason = categories[0], "the purpose text names no category"
+    distribution = [{"category": top, "probability": 0.8}]
+    second = [c for c in categories if c != top]
+    if second:
+        distribution.append({"category": second[0], "probability": 0.2})
+    return {"distribution": distribution, "rationale": f"herd-ai-mock: {reason}"}
+
+
+def build_identity(conversation: Conversation) -> dict[str, Any]:
+    found = TEMPLATE_NAME.search(conversation.question)
+    name = found.group(1).strip() if found else ""
+    return {
+        "vendor": "HERD AI Mock",
+        "model": name or "unknown",
+        "part_number": None,
+        "confidence": "low",
+        "reasoning": "herd-ai-mock: a fixed identity for every template",
+    }
+
+
+FORCED_TOOL_BUILDERS = {
+    "propose_topology": build_topology,
+    "classify_purpose": build_classification,
+    "suggest_identity": build_identity,
+}
+
+
+def _result_json(exchange: Exchange) -> dict[str, Any] | None:
+    """The tool result as a JSON object, or None for an error or an unreadable one."""
+    if exchange.result is None or exchange.result.is_error:
+        return None
+    try:
+        value = json.loads(exchange.result.content)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _answer(text: str) -> Reply:
+    return Reply(text=f"herd-ai-mock answer: {text}")
+
+
+def _call(conversation: Conversation, name: str, tool_input: dict[str, Any]) -> Reply:
+    if name not in conversation.tools:
+        return _answer(f"the tool {name} is not offered")
+    return Reply(calls=[ToolCall(name, tool_input)])
+
+
+def _directive(question: str) -> tuple[str, str] | None:
+    found = DIRECTIVE.findall(question)
+    return (found[-1][0], found[-1][1].strip()) if found else None
+
+
+def assistant_reply(conversation: Conversation) -> tuple[str, Reply]:
+    directive = _directive(conversation.question)
+    if directive is None:
+        return "assistant", Reply(text=DEFAULT_ANSWER)
+    script, arguments = directive
+    steps = ASSISTANT_SCRIPTS.get(script)
+    if steps is None:
+        raise Unscripted
+    if len(conversation.exchanges) >= MAX_TOOL_CALLS_PER_TURN:
+        return script, _answer("the tool call budget of this turn is spent")
+    return script, steps(conversation, arguments)
+
+
+def read_script(conversation: Conversation, arguments: str) -> Reply:
+    device = UUID.search(arguments)
+    if device is None:
+        return _answer("read needs a device id")
+    if not conversation.exchanges:
+        return _call(conversation, "get_device", {"device_id": device.group(0)})
+    result = _result_json(conversation.exchanges[-1])
+    if result is None:
+        return _answer("get_device failed")
+    return _answer(f"the device is named {result.get('name')}")
+
+
+def write_script(conversation: Conversation, arguments: str) -> Reply:
+    device = UUID.search(arguments)
+    rest = arguments[device.end() :].split() if device else []
+    if device is None or not rest:
+        return _answer("write needs a device id and a hostname")
+    device_id, hostname = device.group(0), rest[0]
+    done = [e.name for e in conversation.exchanges]
+    if not done:
+        return _call(conversation, "get_device_config_schema", {"device_id": device_id})
+    last = _result_json(conversation.exchanges[-1])
+    if done == ["get_device_config_schema"]:
+        if last is None or "hostname" not in (last.get("allowed_keys") or []):
+            return _answer("the device schema does not allow a hostname")
+        return _call(
+            conversation,
+            "propose_config_change",
+            {
+                "device_id": device_id,
+                "config_payload": {"hostname": hostname},
+                "description": "herd-ai-mock hostname change",
+            },
+        )
+    if done == ["get_device_config_schema", "propose_config_change"]:
+        if last is None or last.get("validation") != "ok" or not last.get("version_id"):
+            return _answer("the config change did not validate")
+        return _call(
+            conversation,
+            "schedule_config_apply",
+            {"device_id": device_id, "version_id": str(last["version_id"])},
+        )
+    if last is None:
+        return _answer("the dry run could not be scheduled")
+    return _answer("the dry run is scheduled; confirm it in the assistant tab")
+
+
+def docs_script(conversation: Conversation, arguments: str) -> Reply:
+    if not arguments:
+        return _answer("docs needs a query")
+    done = [e.name for e in conversation.exchanges]
+    if not done:
+        return _call(conversation, "search_docs", {"query": arguments})
+    last = _result_json(conversation.exchanges[-1])
+    if done == ["search_docs"]:
+        hits = (last or {}).get("hits") or []
+        if not hits or not isinstance(hits[0], dict):
+            return _answer("the documentation search found nothing")
+        hit = hits[0]
+        return _call(
+            conversation, "read_doc", {"source": hit.get("source"), "path": hit.get("path")}
+        )
+    if last is None:
+        return _answer("the documentation page could not be read")
+    return _answer(f"according to the manual page {last.get('title')}")
+
+
+ASSISTANT_SCRIPTS = {
+    "read": read_script,
+    "write": write_script,
+    "docs": docs_script,
+}
+
+
+# --- Reading a request ------------------------------------------------------------
+
+
+def _text_of(content: Any) -> str:
+    """The text of an Anthropic or OpenAI content value: a string, or a list of parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return ""
+
+
+def _current_turn(turns: list[tuple[str, Any]]) -> tuple[str, int]:
+    """(question, index of the first message after it) for the last plain user text."""
+    for index in range(len(turns) - 1, -1, -1):
+        kind, value = turns[index]
+        if kind == "question":
+            return value, index + 1
+    return "", 0
+
+
+def _exchanges(turns: list[tuple[str, Any]]) -> list[Exchange]:
+    """The current turn's tool calls, each with its result when one came back."""
+    calls: list[tuple[str, Exchange]] = []
+    for kind, value in turns:
+        if kind == "calls":
+            calls.extend((call_id, Exchange(name=name, result=None)) for call_id, name in value)
+        elif kind == "result":
+            call_id, result = value
+            for known_id, exchange in calls:
+                if known_id == call_id:
+                    exchange.result = result
+    return [exchange for _, exchange in calls]
+
+
+def _require_list(value: Any, what: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise BadRequest(f"{what} must be a list")
+    return value
+
+
+def read_anthropic(body: dict[str, Any]) -> Conversation:
+    system = body.get("system")
+    system_text = _text_of(system)
+    tools = {
+        str(t.get("name")): t.get("input_schema") or {}
+        for t in _require_list(body.get("tools"), "tools")
+        if isinstance(t, dict)
+    }
+    choice = body.get("tool_choice")
+    forced = None
+    if isinstance(choice, dict) and choice.get("type") == "tool":
+        forced = str(choice.get("name"))
+    turns: list[tuple[str, Any]] = []
+    assistant_turns = 0
+    for message in _require_list(body.get("messages"), "messages"):
+        if not isinstance(message, dict):
+            raise BadRequest("every message must be an object")
+        content = message.get("content")
+        parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        if message.get("role") == "assistant":
+            assistant_turns += 1
+            calls = [
+                (str(p.get("id")), str(p.get("name")))
+                for p in parts
+                if isinstance(p, dict) and p.get("type") == "tool_use"
+            ]
+            if calls:
+                turns.append(("calls", calls))
+            continue
+        results = [p for p in parts if isinstance(p, dict) and p.get("type") == "tool_result"]
+        for part in results:
+            turns.append(
+                (
+                    "result",
+                    (
+                        str(part.get("tool_use_id")),
+                        ToolResult(_text_of(part.get("content")), bool(part.get("is_error"))),
+                    ),
+                )
+            )
+        if not results:
+            turns.append(("question", _text_of(parts)))
+    question, start = _current_turn(turns)
+    return Conversation(
+        system=system_text,
+        tools=tools,
+        forced_tool=forced,
+        question=question,
+        exchanges=_exchanges(turns[start:]),
+        assistant_turns=assistant_turns,
+    )
+
+
+# The OpenAI provider marks a failed tool result with this prefix, having no flag.
+OPENAI_TOOL_ERROR_PREFIX = "[tool error] "
+
+
+def read_openai(body: dict[str, Any]) -> Conversation:
+    tools: dict[str, dict[str, Any]] = {}
+    for tool in _require_list(body.get("tools"), "tools"):
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(function, dict):
+            tools[str(function.get("name"))] = function.get("parameters") or {}
+    choice = body.get("tool_choice")
+    forced = None
+    if isinstance(choice, dict) and isinstance(choice.get("function"), dict):
+        forced = str(choice["function"].get("name"))
+    system_parts: list[str] = []
+    turns: list[tuple[str, Any]] = []
+    assistant_turns = 0
+    for message in _require_list(body.get("messages"), "messages"):
+        if not isinstance(message, dict):
+            raise BadRequest("every message must be an object")
+        role = message.get("role")
+        content = _text_of(message.get("content"))
+        if role == "system":
+            system_parts.append(content)
+        elif role == "assistant":
+            assistant_turns += 1
+            calls = [
+                (str(c.get("id")), str((c.get("function") or {}).get("name")))
+                for c in _require_list(message.get("tool_calls"), "tool_calls")
+                if isinstance(c, dict)
+            ]
+            if calls:
+                turns.append(("calls", calls))
+        elif role == "tool":
+            is_error = content.startswith(OPENAI_TOOL_ERROR_PREFIX)
+            if is_error:
+                content = content[len(OPENAI_TOOL_ERROR_PREFIX) :]
+            turns.append(
+                ("result", (str(message.get("tool_call_id")), ToolResult(content, is_error)))
+            )
+        else:
+            turns.append(("question", content))
+    question, start = _current_turn(turns)
+    return Conversation(
+        system="\n".join(system_parts),
+        tools=tools,
+        forced_tool=forced,
+        question=question,
+        exchanges=_exchanges(turns[start:]),
+        assistant_turns=assistant_turns,
+    )
+
+
+# --- Writing a reply -------------------------------------------------------------
+
+
+def _tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+def _call_id(prefix: str, conversation: Conversation, index: int) -> str:
+    return f"{prefix}_mock_{conversation.assistant_turns}_{index}"
+
+
+def anthropic_message(conversation: Conversation, reply: Reply, input_tokens: int) -> dict:
+    content: list[dict[str, Any]] = []
+    if reply.text:
+        content.append({"type": "text", "text": reply.text})
+    for index, call in enumerate(reply.calls):
+        content.append(
+            {
+                "type": "tool_use",
+                "id": _call_id("toolu", conversation, index),
+                "name": call.name,
+                "input": call.input,
+            }
+        )
+    return {
+        "id": f"msg_mock_{conversation.assistant_turns}",
+        "type": "message",
+        "role": "assistant",
+        "model": MODEL,
+        "content": content,
+        "stop_reason": "tool_use" if reply.calls else "end_turn",
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": _tokens(json.dumps(content)),
+        },
+    }
+
+
+def _words(text: str) -> list[str]:
+    """The text cut after each space, so the pieces join back to the text exactly."""
+    pieces = re.findall(r"\S+\s*|\s+", text)
+    return pieces or [text]
+
+
+def anthropic_events(message: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The server-sent events of `message`, streamed."""
+    start = dict(message, content=[], stop_reason=None)
+    start["usage"] = {"input_tokens": message["usage"]["input_tokens"], "output_tokens": 1}
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("message_start", {"type": "message_start", "message": start})
+    ]
+    for index, block in enumerate(message["content"]):
+        if block["type"] == "text":
+            opening = {"type": "text", "text": ""}
+            deltas = [{"type": "text_delta", "text": piece} for piece in _words(block["text"])]
+        else:
+            opening = {**block, "input": {}}
+            encoded = json.dumps(block["input"])
+            half = len(encoded) // 2
+            deltas = [
+                {"type": "input_json_delta", "partial_json": part}
+                for part in (encoded[:half], encoded[half:])
+                if part
+            ]
+        events.append(
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": index, "content_block": opening},
+            )
+        )
+        events.extend(
+            ("content_block_delta", {"type": "content_block_delta", "index": index, "delta": d})
+            for d in deltas
+        )
+        events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+    events.append(
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": message["stop_reason"], "stop_sequence": None},
+                "usage": {"output_tokens": message["usage"]["output_tokens"]},
+            },
+        )
+    )
+    events.append(("message_stop", {"type": "message_stop"}))
+    return events
+
+
+def openai_completion(conversation: Conversation, reply: Reply, input_tokens: int) -> dict:
+    message: dict[str, Any] = {"role": "assistant", "content": reply.text}
+    if reply.calls:
+        message["tool_calls"] = [
+            {
+                "id": _call_id("call", conversation, index),
+                "type": "function",
+                "function": {"name": call.name, "arguments": json.dumps(call.input)},
+            }
+            for index, call in enumerate(reply.calls)
+        ]
+    output_tokens = _tokens(json.dumps(message))
+    return {
+        "id": f"chatcmpl-mock-{conversation.assistant_turns}",
+        "object": "chat.completion",
+        "created": 0,
+        "model": MODEL,
+        "choices": [
+            {
+                "index": 0,
+                "message": message,
+                "finish_reason": "tool_calls" if reply.calls else "stop",
+                "logprobs": None,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        },
+    }
+
+
+def anthropic_error(message: str) -> dict[str, Any]:
+    return {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+
+
+def openai_error(message: str) -> dict[str, Any]:
+    return {"error": {"message": message, "type": "invalid_request_error", "code": None}}
+
+
+# --- The HTTP surface ------------------------------------------------------------
+
+ANTHROPIC_PATH = "/v1/messages"
+OPENAI_PATH = "/v1/chat/completions"
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "herd-ai-mock"
+    sys_version = ""
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        """Silenced: each request is logged once, by _log, with no request content."""
+
+    def _log(self, status: int, script: str) -> None:
+        logger.info("%s %s %d script=%s", self.command, self.path, status, script)
+
+    def _send_json(self, status: int, payload: dict[str, Any], script: str) -> None:
+        body = json.dumps(payload).encode()
+        # Logged before the answer is written, so the line is there once a client
+        # has the answer.
+        self._log(status, script)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_events(self, events: list[tuple[str, dict[str, Any]]], script: str) -> None:
+        self._log(200, script)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        for name, data in events:
+            self.wfile.write(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
+            self.wfile.flush()
+            if data.get("delta", {}).get("type") == "text_delta":
+                time.sleep(STREAM_DELTA_SECONDS)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/health":
+            self._send_json(200, {"status": "ok", "model": MODEL}, "health")
+        elif self.path in (ANTHROPIC_PATH, OPENAI_PATH):
+            self._send_json(405, openai_error("method not allowed"), "none")
+        else:
+            self._send_json(404, openai_error("not found"), "none")
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path == ANTHROPIC_PATH:
+            reader, error = read_anthropic, anthropic_error
+        elif self.path == OPENAI_PATH:
+            reader, error = read_openai, openai_error
+        elif self.path == "/health":
+            self._send_json(405, openai_error("method not allowed"), "none")
+            return
+        else:
+            self._send_json(404, openai_error("not found"), "none")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._send_json(400, error("a Content-Length is required"), "none")
+            return
+        if length > MAX_BODY_BYTES:
+            self.close_connection = True
+            self._send_json(413, error("the request body is too large"), "none")
+            return
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise BadRequest("the body must be a JSON object")
+            conversation = reader(body)
+            script, reply = reply_for(conversation)
+        except (ValueError, BadRequest):
+            self._send_json(400, error("the body is not a valid request"), "none")
+            return
+        except Unscripted:
+            self._send_json(400, error(UNSCRIPTED_DETAIL), "unscripted")
+            return
+        input_tokens = _tokens(raw.decode("utf-8", "replace"))
+        if reader is read_openai:
+            self._send_json(200, openai_completion(conversation, reply, input_tokens), script)
+            return
+        message = anthropic_message(conversation, reply, input_tokens)
+        if body.get("stream") is True:
+            self._send_events(anthropic_events(message), script)
+        else:
+            self._send_json(200, message, script)
+
+
+class MockServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address: tuple[str, int]) -> None:
+        super().__init__(address, Handler)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        stream=sys.stdout,
+    )
+    server = MockServer(("0.0.0.0", LISTEN_PORT))
+    logger.info("herd-ai-mock listening on port %d", LISTEN_PORT)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -16,6 +16,10 @@
 # through HERD's own reservation path. The cheaper dialect suites, which need
 # no stack, run on every PR in ci.yml's nos-dialect job instead.
 #
+# The stack runs on the scripted AI mock (issue #1408): the job's COMPOSE_FILE
+# layers docker-compose.ai-mock.yml over the default files, so every AI request the
+# suites make gets a fixed answer at once and no step depends on a model.
+#
 # Also runs the LDAP-mode stack coverage the master/everything gates run
 # (issue #572): infra/ldap-test boots alongside the stack, and after e2e the
 # stack's auth service is switched to LDAP mode, tests/integration/
@@ -59,6 +63,11 @@ jobs:
       # all read it. The NOS and LDAP labs are unaffected: the Makefile pins
       # their projects with -p.
       COMPOSE_PROJECT_NAME: herd
+      # The stack's compose files (issue #1408): docker-compose.ai-mock.yml over the
+      # two default files, so the ai-orchestrator answers from the scripted AI mock
+      # and no step's result depends on a model. The Makefile's
+      # TEST_STACK_COMPOSE_FILE, pinned equal by tests/unit/test_ai_mock_wiring.py.
+      COMPOSE_FILE: docker-compose.yml:docker-compose.override.yml:docker-compose.ai-mock.yml
       # Per-test e2e failure artifacts (screenshot, page, console, traceback) are
       # written under this directory by tests/e2e/conftest.py; pointing it into the
       # workspace lets the failure upload below carry them. Without this they land
@@ -123,9 +132,11 @@ jobs:
         run: make test-contract
 
       # No -x here (unlike make test-integration): nightly should surface
-      # every failure in one run, not stop at the first.
+      # every failure in one run, not stop at the first. The real-model tests
+      # (marker ai_model) are left out as make test-integration leaves them out:
+      # they are the opt-in make test-integration-ai (issue #1408).
       - name: Integration tests (full failure set)
-        run: uv run pytest tests/integration/ -v --timeout=60 -p no:randomly
+        run: uv run pytest tests/integration/ -v --timeout=60 -m "not ai_model" -p no:randomly
 
       - name: Install Playwright browser deps
         run: uv run playwright install --with-deps chromium

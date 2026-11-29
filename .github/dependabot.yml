@@ -42,7 +42,7 @@ updates:
           - "minor"
           - "patch"
 
-  # Base images of the service, restarter, and frontend Dockerfiles. Dependabot
+  # Base images of the service, restarter, AI mock, and frontend Dockerfiles. Dependabot
   # reads FROM lines only, which is why the service Dockerfiles take the uv binary
   # from a named stage. infra/nos-test/frr is left out: its digest-only FRR image is
   # bumped by hand with a live lab check (see the Dockerfile's header).
@@ -50,6 +50,7 @@ updates:
     directories:
       - "/services/*"
       - "/infra/restarter"
+      - "/infra/ai-mock"
       - "/frontend"
     schedule:
       interval: "weekly"

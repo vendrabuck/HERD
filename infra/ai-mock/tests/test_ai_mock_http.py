@@ -1,0 +1,202 @@
+"""The AI mock's HTTP surface, driven through the real server on a loopback port.
+
+Raw sockets, so a test can send what an SDK never would (no Content-Length, a body
+that is not JSON). The provider SDKs themselves are driven against the mock by
+services/ai-orchestrator/tests/test_ai_mock_round_trip.py, through the
+ai-orchestrator's own provider classes.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import time
+
+import ai_mock
+import pytest
+
+
+def _send(server, raw: bytes) -> tuple[int, dict, bytes]:
+    host, port = server.server_address[:2]
+    with socket.create_connection((host, port), timeout=10) as sock:
+        sock.sendall(raw)
+        data = b""
+        while chunk := sock.recv(65536):
+            data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            length = next(
+                (
+                    int(line.split(b":", 1)[1])
+                    for line in head.split(b"\r\n")
+                    if line.lower().startswith(b"content-length:")
+                ),
+                None,
+            )
+            if length is not None and len(body) >= length:
+                break
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return status, headers, body
+
+
+def _request(server, method: str, path: str, body: bytes | None = None, length: bool = True):
+    head = f"{method} {path} HTTP/1.1\r\nHost: ai-mock\r\nConnection: close\r\n"
+    if body is not None and length:
+        head += f"Content-Length: {len(body)}\r\n"
+    return _send(server, head.encode() + b"\r\n" + (body or b""))
+
+
+def _post_json(server, path: str, payload) -> tuple[int, dict, bytes]:
+    return _request(server, "POST", path, json.dumps(payload).encode())
+
+
+def _user(text: str) -> dict:
+    return {"role": "user", "content": text}
+
+
+def test_health_answers_ok(server):
+    status, headers, body = _request(server, "GET", "/health")
+    assert status == 200
+    assert headers["content-type"] == "application/json"
+    assert json.loads(body) == {"status": "ok", "model": "herd-ai-mock"}
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status"),
+    [
+        ("GET", "/v1/messages", 405),
+        ("GET", "/v1/chat/completions", 405),
+        ("POST", "/health", 405),
+        ("GET", "/nope", 404),
+        ("POST", "/v1/other", 404),
+    ],
+)
+def test_other_paths_and_methods_are_refused(server, method, path, status):
+    body = b"{}" if method == "POST" else None
+    assert _request(server, method, path, body)[0] == status
+
+
+def test_an_anthropic_request_gets_a_message(server):
+    status, headers, body = _post_json(
+        server, "/v1/messages", {"model": "m", "max_tokens": 5, "messages": [_user("hi")]}
+    )
+    assert status == 200
+    assert headers["content-type"] == "application/json"
+    message = json.loads(body)
+    assert message["content"] == [{"type": "text", "text": ai_mock.PLAIN_ANSWER}]
+    assert message["stop_reason"] == "end_turn"
+    assert message["usage"]["input_tokens"] >= 1
+
+
+def test_a_streamed_anthropic_request_gets_server_sent_events(server):
+    status, headers, body = _post_json(
+        server,
+        "/v1/messages",
+        {"model": "m", "max_tokens": 5, "stream": True, "messages": [_user("hi")]},
+    )
+    assert status == 200
+    assert headers["content-type"] == "text/event-stream"
+    frames = [f for f in body.decode().split("\n\n") if f]
+    names = [f.split("\n", 1)[0].removeprefix("event: ") for f in frames]
+    assert names[0] == "message_start" and names[-1] == "message_stop"
+    text = "".join(
+        json.loads(f.split("data: ", 1)[1])["delta"]["text"]
+        for f in frames
+        if f.startswith("event: content_block_delta")
+    )
+    assert text == ai_mock.PLAIN_ANSWER
+    assert names.count("content_block_delta") >= 2
+
+
+def test_a_stream_spaces_its_text_deltas(server, monkeypatch):
+    """Each text delta is followed by the pause, so the stream takes at least one pause
+    per word (a lower bound only: a slow host only makes it longer)."""
+    monkeypatch.setattr(ai_mock, "STREAM_DELTA_SECONDS", 0.05)
+    words = len(ai_mock.PLAIN_ANSWER.split())
+    start = time.monotonic()
+    status, _, _ = _post_json(server, "/v1/messages", {"stream": True, "messages": [_user("hi")]})
+    assert status == 200
+    assert time.monotonic() - start >= words * 0.05
+
+
+def test_an_openai_request_gets_a_completion(server):
+    status, _, body = _post_json(
+        server, "/v1/chat/completions", {"model": "m", "messages": [_user("hi")]}
+    )
+    assert status == 200
+    completion = json.loads(body)
+    assert completion["choices"][0]["message"]["content"] == ai_mock.PLAIN_ANSWER
+    assert completion["object"] == "chat.completion"
+
+
+@pytest.mark.parametrize(
+    ("path", "error_of"),
+    [
+        ("/v1/messages", lambda b: b["error"]["message"]),
+        ("/v1/chat/completions", lambda b: b["error"]["message"]),
+    ],
+    ids=["anthropic", "openai"],
+)
+def test_an_unscripted_request_is_a_400_with_the_fixed_detail(server, path, error_of):
+    payload = {
+        "model": "m",
+        "max_tokens": 5,
+        "messages": [_user("herd-ai-mock:dance")],
+        "tools": [{"name": "get_device", "input_schema": {}}]
+        if path == "/v1/messages"
+        else [{"type": "function", "function": {"name": "get_device"}}],
+    }
+    status, _, body = _post_json(server, path, payload)
+    assert status == 400
+    assert error_of(json.loads(body)) == ai_mock.UNSCRIPTED_DETAIL
+
+
+def test_the_anthropic_error_shape(server):
+    status, _, body = _request(server, "POST", "/v1/messages", b"not json")
+    assert status == 400
+    assert json.loads(body) == {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "the body is not a valid request"},
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"not json", b"[1, 2]", b'{"messages": "x"}', b"\xff\xfe"],
+    ids=["not-json", "not-an-object", "bad-messages", "not-utf8"],
+)
+def test_a_malformed_body_is_a_400(server, body):
+    status, _, answer = _request(server, "POST", "/v1/chat/completions", body)
+    assert status == 400
+    assert json.loads(answer)["error"]["message"] == "the body is not a valid request"
+
+
+def test_a_body_without_a_length_is_refused(server):
+    status, _, answer = _request(server, "POST", "/v1/messages", b"{}", length=False)
+    assert status == 400
+    assert json.loads(answer)["error"]["message"] == "a Content-Length is required"
+
+
+def test_a_body_over_the_cap_is_refused_unread(server, monkeypatch):
+    monkeypatch.setattr(ai_mock, "MAX_BODY_BYTES", 10)
+    status, _, answer = _request(server, "POST", "/v1/messages", b"x" * 11)
+    assert status == 413
+    assert json.loads(answer)["error"]["message"] == "the request body is too large"
+
+
+def test_a_body_at_the_cap_is_read(server, monkeypatch):
+    payload = json.dumps({"messages": [_user("hi")]}).encode()
+    monkeypatch.setattr(ai_mock, "MAX_BODY_BYTES", len(payload))
+    assert _request(server, "POST", "/v1/messages", payload)[0] == 200
+
+
+def test_each_request_is_logged_once_without_its_content(server, caplog):
+    caplog.set_level("INFO", logger="ai_mock")
+    _post_json(server, "/v1/messages", {"messages": [_user("secret-looking words")]})
+    records = [r.getMessage() for r in caplog.records if r.name == "ai_mock"]
+    assert records == ["POST /v1/messages 200 script=plain"]
