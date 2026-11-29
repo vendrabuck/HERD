@@ -349,7 +349,7 @@ def test_two_session_port_conflict(pw_contexts):
         # empty would reconcile nothing and never trigger the conflict; this was
         # the source of an order-dependent flake under a loaded shared stack.
         expect(page_a.get_by_text("2 devices")).to_be_visible(timeout=20000)
-        commit = page_a.get_by_role("button", name="Commit to reservation")
+        commit = page_a.get_by_role("button", name="Commit to reservation", exact=True)
         expect(commit).to_be_enabled(timeout=20000)
         commit.click()
 
@@ -468,7 +468,7 @@ def test_bulk_export_topologies_download(pw_page):
             created.append(topo)
 
         pw_page.goto(f"{HOST_BASE_URL}/topology")
-        export_btn = pw_page.get_by_role("button", name="Export JSON")
+        export_btn = pw_page.get_by_role("button", name="Export JSON", exact=True)
         expect(export_btn).to_be_visible(timeout=20000)
         with pw_page.expect_download() as dl_info:
             export_btn.click()

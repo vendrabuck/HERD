@@ -131,7 +131,10 @@ def test_sort_by_start_time_desc_matches_api_readback(pw_page, pw_two_future_res
     _set_sort_preference(pw_page, None)
     try:
         pw_page.goto(f"{HOST_BASE_URL}/reservations")
-        period_heading = pw_page.get_by_role("button", name="Period")
+        # Exact: each row's open button is named "<id>, open reservation:
+        # <purpose>" (issue #1317), so a loose "Period" also matches a listed
+        # reservation whose purpose contains the word (issue #1411).
+        period_heading = pw_page.get_by_role("button", name="Period", exact=True)
         expect(period_heading).to_be_visible(timeout=WAIT_MS)
 
         # First click: ascending. Second click: descending. The default is
@@ -143,7 +146,7 @@ def test_sort_by_start_time_desc_matches_api_readback(pw_page, pw_two_future_res
         with pw_page.expect_response(_is_sort_desc_patch, timeout=WAIT_MS):
             period_heading.click()
 
-        period_header_cell = pw_page.get_by_role("columnheader", name="Period")
+        period_header_cell = pw_page.get_by_role("columnheader", name="Period", exact=True)
         expect(period_header_cell).to_have_attribute("aria-sort", "descending", timeout=WAIT_MS)
 
         # Effect assertion: read the identical query back through the API

@@ -170,7 +170,7 @@ def test_wiring_dialog_two_pairs_persist_as_distinct_edges(pw_page):
         # --- The canvas renders one bundled edge (two connections between
         # the same device pair) with a count badge, per the ratified
         # render-only-bundling decision.
-        expect(pw_page.get_by_role("button", name="2 connections")).to_be_visible()
+        expect(pw_page.get_by_role("button", name="2 connections", exact=True)).to_be_visible()
 
         # --- Save the parent topology.
         pw_page.get_by_role("button", name="Save", exact=True).click()

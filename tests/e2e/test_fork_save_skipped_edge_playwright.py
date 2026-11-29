@@ -247,7 +247,7 @@ def test_fork_save_toast_names_a_line_on_unjoined_ports(pw_page):
         pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}?reservationId={reservation_id}")
         expect(pw_page.locator(".react-flow")).to_be_visible(timeout=WAIT_MS)
         expect(pw_page.locator('[data-id="n-a"]')).to_be_visible(timeout=WAIT_MS)
-        commit = pw_page.get_by_role("button", name="Commit to reservation")
+        commit = pw_page.get_by_role("button", name="Commit to reservation", exact=True)
         expect(commit).to_be_enabled(timeout=WAIT_MS)
 
         # --- UI-driven (issue #1066): an edit sends a draft PUT whose answer
@@ -265,7 +265,7 @@ def test_fork_save_toast_names_a_line_on_unjoined_ports(pw_page):
             ("e-unjoined", "no_port_path")
         ], put_body
         # Both lines share the device pair, so they render as one bundle.
-        bundle = pw_page.get_by_role("button", name="2 connections")
+        bundle = pw_page.get_by_role("button", name="2 connections", exact=True)
         expect(bundle).to_be_visible(timeout=WAIT_MS)
         # The badge text of a bundle holding an invalid line is EDGE_STATUS_TEXT.invalid
         # (#b91c1c, issue #1323); the line itself keeps the #ef4444 stroke.
@@ -328,7 +328,7 @@ def test_fork_save_toast_names_a_line_on_unjoined_ports(pw_page):
         )
 
         # The toast stays until dismissed when it carries a not-wired line.
-        pw_page.get_by_role("button", name="Dismiss").first.click()
+        pw_page.get_by_role("button", name="Dismiss", exact=True).first.click()
         expect(pw_page.get_by_text(NOT_WIRED_HEADING, exact=True)).to_have_count(0)
 
         # The save skipped the line, so it stays marked after the commit.

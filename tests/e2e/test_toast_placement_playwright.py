@@ -245,7 +245,7 @@ def test_inventory_list_toasts_cover_no_control_at_the_bottom(pw_page):
                 panel_clear.click()
             duplicate = pw_page.get_by_role("button", name="Duplicate device")
             expect(duplicate.first).to_be_visible(timeout=WAIT_MS)
-            expect(pw_page.get_by_label("Rows per page")).to_be_visible()
+            expect(pw_page.get_by_label("Rows per page", exact=True)).to_be_visible()
             target = duplicate.last
             name_cell = target.locator("xpath=ancestor::tr").locator("td.font-medium")
             copy_name = f"Copy of {name_cell.inner_text(timeout=WAIT_MS).strip()}"
@@ -261,7 +261,7 @@ def test_inventory_list_toasts_cover_no_control_at_the_bottom(pw_page):
                 expect(pw_page.locator(TOAST_BARS)).to_have_count(count, timeout=WAIT_MS)
                 _park_on_toast(pw_page)
                 pw_page.evaluate(_SCROLL_TO_END_JS)
-                expect(pw_page.get_by_label("Rows per page")).to_be_in_viewport()
+                expect(pw_page.get_by_label("Rows per page", exact=True)).to_be_in_viewport()
                 _assert_no_control_covered(
                     pw_page, toasts=count, where=f"{where}, {count} toast(s), scrolled to end"
                 )
