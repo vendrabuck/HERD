@@ -150,10 +150,10 @@ def test_a_nested_scroll_container_stands_for_its_controls(pw_page):
     assert 'its scroll containers are: div "Row 0' in problems[0], problems
 
 
-def _transfer_list(wrapper_style: str, rows: int = 120) -> str:
+def _transfer_list(wrapper_style: str, rows: int = 120, gap: int = 600) -> str:
     """A page with TransferList's shape (frontend/src/components/ui/TransferList.tsx,
     `overflow-y-auto max-h-64`): a 256 px list of `rows` 32 px rows under the
-    wheel point, and Save below the fold."""
+    wheel point, and Save `gap` px below the list, below the fold."""
     buttons = "".join(
         f"<button style='display:block;height:32px'>Device {i}</button>" for i in range(rows)
     )
@@ -161,7 +161,23 @@ def _transfer_list(wrapper_style: str, rows: int = 120) -> str:
         f"<div style='{wrapper_style}'><div style='padding:24px'><h1>Settings</h1>"
         "<div style='height:150px'></div>"
         f"<div id='list' style='max-height:256px;overflow-y:auto'>{buttons}</div>"
-        "<div style='height:600px'></div><button>Save</button></div></div>"
+        f"<div style='height:{gap}px'></div><button>Save</button></div></div>"
+    )
+
+
+def _list_under_wheel(page) -> bool:
+    """Whether the list sits under the wheel point of the page as loaded."""
+    page.goto(f"{ORIGIN}/settings")
+    return page.evaluate(
+        "([x, y]) => document.getElementById('list').contains(document.elementFromPoint(x, y))",
+        list(smoke_checks._wheel_point(page, smoke_checks.LAYOUT_ROOT)),
+    )
+
+
+def _list_at_its_end(page) -> bool:
+    return page.evaluate(
+        "() => { const l = document.getElementById('list');"
+        " return l.scrollTop + l.clientHeight >= l.scrollHeight - 1; }"
     )
 
 
@@ -181,12 +197,9 @@ def test_a_long_inner_list_under_the_wheel_does_not_stop_a_page_that_scrolls(pw_
     # not still, so the wheel keeps turning until the scroll chains to the
     # page's own container and Save comes into view.
     _serve(pw_page, _transfer_list(SCROLLS, rows))
-    pw_page.goto(f"{ORIGIN}/settings")
-    under_wheel = pw_page.evaluate(
-        "([x, y]) => document.getElementById('list').contains(document.elementFromPoint(x, y))",
-        list(smoke_checks._wheel_point(pw_page, smoke_checks.LAYOUT_ROOT)),
+    assert _list_under_wheel(pw_page), (
+        "the list must sit under the wheel point at load for this test to hold"
     )
-    assert under_wheel, "the list must sit under the wheel point at load for this test to hold"
     assert _check(pw_page) == []
 
 
@@ -207,14 +220,166 @@ def test_a_few_wheel_steps_that_scroll_nothing_do_not_stop_the_wheel(pw_page):
     # 6): the sixth wheel step scrolls and Save comes into view.
     _serve(pw_page, _swallowing("5"))
     assert _check(pw_page) == []
-    # A page that never lets the wheel scroll fails once the steps run out.
-    _serve(pw_page, _swallowing("Infinity"))
+    # A page that never lets the wheel scroll fails once STILL_STEPS steps in
+    # a row scrolled nothing, and promptly: after exactly that many steps.
+    _serve(pw_page, _swallowing("Infinity") + COUNT_WHEELS)
     problems = _check(pw_page)
     assert len(problems) == 1, problems
     assert problems[0].startswith(
         'the last control, button "Save", cannot be reached with the mouse wheel: '
     ), problems
     assert problems[0].endswith('its scroll containers are: div "SettingsSave"'), problems
+    assert _wheels(pw_page) == smoke_checks.STILL_STEPS
+
+
+# Counts the wheel events the page receives, in window.wheels: the number of
+# wheel steps the check turned.
+COUNT_WHEELS = (
+    "<script>window.wheels = 0; window.addEventListener('wheel', () => { window.wheels++; },"
+    " { capture: true, passive: true });</script>"
+)
+
+
+def _wheels(page) -> int:
+    return page.evaluate("window.wheels")
+
+
+def _long_page(height: int) -> str:
+    """A correct page whose content is `height` px tall: its wrapper is its
+    scroll container and Save is the bottom 40 px."""
+    return _layout(
+        f"<div style='{SCROLLS}'><h1 style='height:40px;margin:0'>Settings</h1>"
+        f"<div style='height:{height - 80}px'></div>"
+        "<button style='display:block;height:40px;margin:0'>Save</button></div>" + COUNT_WHEELS
+    )
+
+
+@pytest.mark.parametrize("height", [45_000, 200_000])
+def test_a_correct_page_of_any_length_reaches_its_last_control(pw_page, height):
+    # 45,000 px is the seeded gate's /reporting (41,532 px to Download CSV),
+    # past the old fixed ceiling of 80 steps of 400 px (32,000 px); 200,000 px
+    # is nearly five times that page.
+    _serve(pw_page, _long_page(height))
+    assert _check(pw_page) == []
+    # One long step brings Save's centre to the viewport's bottom edge and one
+    # WHEEL_DELTA_PX step brings it in: two steps, where 400 px steps would
+    # take one per 400 px of the wrapper's range (height - 672 px).
+    assert _wheels(pw_page) == 2
+
+
+def _tail_below(control_at: int, tail: int) -> str:
+    """A correct page whose Save sits `control_at` px down with `tail` px of
+    page below it, so the wrapper's end leaves Save far above the viewport."""
+    return _layout(
+        f"<div style='{SCROLLS}'><h1 style='height:40px;margin:0'>Settings</h1>"
+        f"<div style='height:{control_at - 40}px'></div>"
+        "<button style='display:block;height:40px;margin:0'>Save</button>"
+        f"<div style='height:{tail}px'>Footer text</div></div>" + COUNT_WHEELS
+    )
+
+
+def test_a_long_step_never_carries_the_control_past_the_viewport(pw_page):
+    # A step that crossed the 672 px the wrapper shows would leave Save above
+    # the viewport, and every later step would scroll it further away.
+    _serve(pw_page, _tail_below(40_000, 20_000))
+    assert _check(pw_page) == []
+    assert _wheels(pw_page) == 2
+
+
+def test_a_very_long_inner_list_under_the_wheel_does_not_stop_a_page_that_scrolls(pw_page):
+    # 2,000 rows of 32 px in the 256 px list: a 63,744 px range the wheel
+    # scrolls a step at a time while Save stays put (each step is the 430 px
+    # or so Save starts below the viewport), then the wheel chains to the
+    # wrapper. That is well past the 80 steps the old fixed ceiling allowed.
+    _serve(pw_page, _transfer_list(SCROLLS, 2_000) + COUNT_WHEELS)
+    assert _list_under_wheel(pw_page)
+    assert _check(pw_page) == []
+    assert _list_at_its_end(pw_page)
+    assert _wheels(pw_page) > 80
+
+
+def test_a_step_longer_than_the_viewport_still_chains_from_an_inner_list_to_the_page(pw_page):
+    # Save sits 45,000 px below the 120-row list under the wheel point, so the
+    # first step is about 45,000 px, over sixty times the 720 px viewport. The
+    # list takes that step alone (it scrolls to its end, and the rest of the
+    # step is not passed on to the wrapper), the next step chains to the
+    # wrapper and leaves Save's centre at the viewport's bottom edge, and one
+    # WHEEL_DELTA_PX step brings it in: three steps, where 400 px steps would
+    # take over a hundred.
+    _serve(pw_page, _transfer_list(SCROLLS, gap=45_000) + COUNT_WHEELS)
+    assert _list_under_wheel(pw_page)
+    assert _check(pw_page) == []
+    assert _list_at_its_end(pw_page)
+    assert _wheels(pw_page) == 3
+
+
+def _wheel_trap() -> str:
+    """A page that scrolls whose list under the wheel point jumps back to its
+    top whenever it reaches its end, so the wheel never chains to the page and
+    Save, below the list, never comes into view; the page never grows."""
+    return (
+        _transfer_list(SCROLLS) + "<script>const list = document.getElementById('list');"
+        "list.addEventListener('scroll', () => {"
+        "if (list.scrollTop + list.clientHeight >= list.scrollHeight - 1) list.scrollTop = 0; });"
+        "</script>" + COUNT_WHEELS
+    )
+
+
+def test_a_page_that_scrolls_forever_without_growing_stops_at_its_derived_bound(pw_page):
+    # Every step scrolls the list, so no step is still: the bound derived from
+    # the scrollable distance (twice the steps it needs, plus STILL_STEPS)
+    # stops the wheel long before the backstop.
+    _serve(pw_page, _wheel_trap())
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    stopped = re.fullmatch(
+        r'the last control, button "Save", cannot be reached with the mouse wheel: it ends at '
+        r"y=\d+ in a 720 px viewport \(y=\d+ at load\), the point under its centre is outside "
+        r"the viewport, and its scroll containers are: div \"Settings.*\"; the wheel stopped "
+        r"after (\d+) steps, the bound for \d+ px of scrollable distance",
+        problems[0],
+    )
+    assert stopped, problems
+    # The steps the problem names are the steps turned, about 30 (the list's
+    # 3,584 px range is 9 steps), far below the backstop.
+    assert int(stopped.group(1)) == _wheels(pw_page) < 100
+
+
+def _feed(pages: str) -> str:
+    """A feed: a page that scrolls whose Load more button sits below a feed
+    that grows by 2,000 px on each of its first `pages` scrolls (a JS
+    expression; Infinity is an infinite feed)."""
+    return _layout(
+        f"<div id='w' style='{SCROLLS}'><h1>Settings</h1>"
+        "<div id='feed'><div style='height:2000px'></div></div><button>Load more</button></div>"
+        "<script>let loaded = 0; document.getElementById('w').addEventListener('scroll', () => {"
+        f"if (loaded++ >= {pages}) return;"
+        "const row = document.createElement('div'); row.style.height = '2000px';"
+        "document.getElementById('feed').append(row); });</script>" + COUNT_WHEELS
+    )
+
+
+def test_a_page_that_loads_more_as_it_scrolls_and_then_stops_passes(pw_page):
+    # The page starts with about 1,400 px to scroll (4 steps, a bound of 2 x 4
+    # + STILL_STEPS = 14 steps); it then grows 2,000 px on each of 30 scrolls
+    # and needs more steps than that, so it passes only because the bound is
+    # re-read as the page grows.
+    _serve(pw_page, _feed("30"))
+    assert _check(pw_page) == []
+    assert _wheels(pw_page) > 2 * 4 + smoke_checks.STILL_STEPS
+
+
+def test_a_page_that_keeps_growing_fails_at_the_backstop(pw_page):
+    _serve(pw_page, _feed("Infinity"))
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    assert re.fullmatch(
+        r'the last control, button "Load more", cannot be reached with the mouse wheel: .*; '
+        r"the scrollable distance grew from \d+ px to \d+ px while the wheel turned, and the "
+        rf"wheel stopped at the backstop of {smoke_checks.MAX_WHEEL_STEPS} steps",
+        problems[0],
+    ), problems
+    assert _wheels(pw_page) == smoke_checks.MAX_WHEEL_STEPS
 
 
 def _covered(overlay_height: int) -> str:
@@ -231,10 +396,15 @@ def _covered(overlay_height: int) -> str:
 
 
 def test_a_last_control_covered_at_its_final_position_fails(pw_page):
-    _serve(pw_page, _covered(120))
+    _serve(pw_page, _covered(120) + COUNT_WHEELS)
     problems = _check(pw_page)
     assert len(problems) == 1, problems
     assert 'the point under its centre is div "Footer"' in problems[0], problems
+    assert problems[0].endswith('its scroll containers are: div "SettingsSave"'), problems
+    # Promptly: a long step brings Save's centre to the viewport's bottom edge,
+    # a WHEEL_DELTA_PX step takes the wrapper to its end with Save under the
+    # footer, then STILL_STEPS steps scroll nothing.
+    assert _wheels(pw_page) == 2 + smoke_checks.STILL_STEPS
     # The same page with the overlay too short to reach Save passes.
     _serve(pw_page, _covered(10))
     assert _check(pw_page) == []
