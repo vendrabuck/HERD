@@ -173,6 +173,24 @@ async def test_seed_email_check_selects_the_id_only():
     assert await _user_rows() == [("taken@test.com", "USER")]
 
 
+@pytest.mark.asyncio
+async def test_seed_email_check_of_both_forms_is_one_id_only_select():
+    """Issue #1400: a configured email that registration would store in another
+    form (here an upper-case domain) is looked up in both forms, still in one
+    statement that selects the id only."""
+    from app.main import _seed_superadmin
+
+    async with TestSessionLocal() as db:
+        await create_user(db, "taken@test.com", "takenuser", "password123", Role.USER)
+
+    with _seed_env(email="taken@TEST.com"):
+        with _statements() as seen:
+            await _seed_superadmin()
+
+    assert _select_lists(seen) == ["users.id", "users.id"], seen
+    assert await _user_rows() == [("taken@test.com", "USER")]
+
+
 # --- the previous release's schema ---
 
 

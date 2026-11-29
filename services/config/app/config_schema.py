@@ -356,7 +356,12 @@ CONFIG_SCHEMA = [
         "required": False,
         "group": "Superadmin",
         "secret": False,
-        "description": "Email for the initial superadmin account (only used on first startup)",
+        "description": (
+            "Email for the initial superadmin account (only used on first startup). It "
+            "must be an ASCII address registration accepts, or an ASCII address on a "
+            "reserved or dotless domain such as admin@corp.local or admin@localhost; a "
+            "value outside that creates no account"
+        ),
     },
     {
         "key": "SUPERADMIN_USERNAME",
