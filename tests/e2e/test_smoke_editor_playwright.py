@@ -424,6 +424,11 @@ def test_a_bundle_opens_from_the_keyboard_and_lists_its_lines(pw_page, lab, clea
                 (a.ports[2], b.ports[2], "L3"),
             ],
         )
+        # Each member's status line renders once pathfind has answered
+        # (TOPO-UI-6); wait for all three, so every one is measured below.
+        hops = container.get_by_text(re.compile(r"^\d+ hops$"))
+        expect(hops).to_have_count(2, timeout=WAIT_MS)
+        expect(container.get_by_text("uncabled port", exact=True)).to_have_count(1)
         # TOPO-UI-19: the badge and every listed text meet 4.5:1, in a bundle too.
         problems = contrast_problems(container)
         assert not problems, problems
