@@ -444,6 +444,65 @@ async def test_the_break_glass_login_never_blocks_the_event_loop(
         watch.assert_the_loop_ran_through_every_computation(1)
 
 
+@pytest.mark.parametrize(
+    "mode, account",
+    [
+        ("local", "wrong-password"),
+        ("local", "ldap-sourced"),
+        ("oidc", "eligible-superadmin-wrong-password"),
+    ],
+    ids=["local-stored-hash", "local-wrong-source-dummy", "oidc-break-glass-stored-hash"],
+)
+async def test_every_check_of_a_stored_account_runs_off_the_loop(
+    mode, account, client, pool, slow_bcrypt, monkeypatch
+):
+    """The check of a stored hash, the dummy check of a wrong-source account, and
+    the break-glass check of an eligible superadmin each run off the loop. The
+    other login tests here use an unknown email, so they reach only the dummy
+    check of an unknown account and the two of a refused single sign-on login."""
+    from app.models.user import Role, User
+
+    role = Role.SUPERADMIN if account.startswith("eligible") else Role.USER
+    async with TestSessionLocal() as db:
+        await create_user(db, "known@example.com", "known", PASSWORD, role=role)
+        if account == "ldap-sourced":
+            user = (await db.execute(select(User))).scalar_one()
+            user.auth_source = "ldap"
+            await db.commit()
+    monkeypatch.setattr(settings, "auth_method", mode)
+    monkeypatch.setattr(settings, "oidc_break_glass_local_superadmin", mode == "oidc")
+    pool(1)
+    slow_bcrypt["calls"] = 0
+    async with LoopWatch() as watch:
+        response = await client.post(
+            "/login", json={"email": "known@example.com", "password": "wrong-password"}
+        )
+    assert response.status_code == 401
+    assert slow_bcrypt["calls"] == 1
+    watch.assert_the_loop_ran_through_every_computation(1)
+
+
+async def test_the_startup_seed_hashes_off_the_loop(pool, slow_bcrypt, monkeypatch):
+    """The superadmin seed hashes on the pool's threads without a slot: with the
+    only slot held it still runs its one computation off the loop, and the loop
+    runs for at least half of it."""
+    from app import main
+    from app.models.user import Role, User
+
+    monkeypatch.setattr(main, "AsyncSessionLocal", TestSessionLocal)
+    monkeypatch.setattr(settings, "superadmin_email", "seed@example.com")
+    monkeypatch.setattr(settings, "superadmin_username", "seedadmin")
+    monkeypatch.setattr(settings, "superadmin_password", PASSWORD)
+    installed = pool(1, wait_seconds=0.05)
+    async with installed.slot(), LoopWatch() as watch:
+        await main._seed_superadmin()
+    assert slow_bcrypt["calls"] == 1
+    watch.assert_the_loop_ran_through_every_computation(1)
+    async with TestSessionLocal() as db:
+        users = (await db.execute(select(User.email, User.role))).all()
+    assert users == [("seed@example.com", Role.SUPERADMIN)]
+
+
 async def test_real_bcrypt_releases_the_event_loop(client, pool):
     """The same proof with the real computation: bcrypt must release the GIL in
     its worker thread, so the loop runs through each of three cost-12 checks.
