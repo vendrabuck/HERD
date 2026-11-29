@@ -248,10 +248,13 @@ def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
         expect(layer_l1).to_have_attribute("aria-pressed", "true")
 
         pane = pw_page.locator(".react-flow__pane")
-        box = pane.bounding_box()
-        assert box, "the canvas pane has no box"
         expected: dict[str, dict] = {}
         for device in (a, b):
+            # The pane is read again for each drop: anything that moves it
+            # once the first node is on the canvas (a toolbar note wrapping, a
+            # banner) must not shift the expected drop point.
+            box = pane.bounding_box()
+            assert box, "the canvas pane has no box"
             if device is a:
                 # Right of the equipment panel (16 px in, 224 px wide), above
                 # the minimap.
@@ -267,6 +270,9 @@ def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
             pw_page.locator("#eq-search").fill(device.name)
             card = _palette_card(pw_page, device)
             expect(card).to_have_count(1, timeout=WAIT_MS)
+            # drag_to aims at the pane's box as it is now; so does the expectation.
+            box = pane.bounding_box()
+            assert box, "the canvas pane has no box"
             expected[device.id] = flow_position(pw_page, box["x"] + x, box["y"] + y)
             drag_to_canvas(card, pane, x, y)
             expect(_device_group(pw_page, device)).to_be_visible(timeout=WAIT_MS)
