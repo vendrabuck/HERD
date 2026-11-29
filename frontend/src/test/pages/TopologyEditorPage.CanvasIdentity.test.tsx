@@ -500,7 +500,10 @@ describe("TopologyEditorPage canvas identity (issue #1315)", () => {
     releaseFork();
     expect(await screen.findByRole("button", { name: "Commit to reservation" })).toBeEnabled();
     expect(canvasNodeIds()).toEqual(["fork-node"]);
-    expect(screen.getByRole("button", { name: "Clear canvas" })).toBeEnabled();
+    // Commit and the fork's nodes appear before the canvas-ready flag flips
+    // (issue #1588), so wait for the flag's own effect instead of asserting it
+    // at once.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Clear canvas" })).toBeEnabled());
     expect(puts).toEqual([]);
   });
 

@@ -66,6 +66,7 @@ vi.mock("@/components/topology-editor/ElementAttachDialog", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { CanvasNodeData, NetworkElementNodeData } from "@/types/topology.types";
@@ -143,6 +144,9 @@ function renderPage() {
 async function renderPageWithCanvas(nodes: Node<CanvasNodeData>[]) {
   const view = renderPage();
   await screen.findByText("Parent topology");
+  // Seeding the store before the load lands would race the load's own clear of
+  // the store, and the editor ignores input until then (issue #1588).
+  await waitForCanvasReady();
   act(() => {
     useTopologyStore.setState({ nodes, edges: [], selectedEdgeLayer: "L2" });
   });
@@ -186,6 +190,7 @@ describe("TopologyEditorPage network elements (ADR 0012 phase 2)", () => {
     server.use(...baseHandlers());
     renderPage();
     await screen.findByTestId("react-flow");
+    await waitForCanvasReady();
 
     const payload = JSON.stringify({ element_type: "vlan_segment", label: "VLAN segment" });
     dropNetworkElement(payload);
@@ -202,6 +207,7 @@ describe("TopologyEditorPage network elements (ADR 0012 phase 2)", () => {
     server.use(...baseHandlers());
     renderPage();
     await screen.findByTestId("react-flow");
+    await waitForCanvasReady();
 
     const payload = JSON.stringify({ element_type: "vlan_segment", label: "VLAN segment" });
     dropNetworkElement(payload);

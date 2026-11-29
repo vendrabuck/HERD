@@ -78,6 +78,7 @@ vi.mock("@/components/topology-editor/AIDialog", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { CanvasNodeData } from "@/types/topology.types";
@@ -137,18 +138,6 @@ function renderPage() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-}
-
-// Issue #1566: the editor ignores a drop, a connection, and an AI proposal
-// until its own canvas load has landed (`canvasReady`, issue #1315). That flag
-// flips in a promise callback AFTER the render that first shows the topology's
-// name and the canvas, so a test that acts as soon as either appears races the
-// flip: on a slow runner the event reaches the handler while it still reads
-// false and is dropped, and a later wait for its effect times out. The
-// "Loading canvas..." cover is rendered exactly while the flag is false, so its
-// removal is the condition to wait for.
-async function waitForCanvasReady() {
-  await waitFor(() => expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument());
 }
 
 async function renderPageWithCanvas(nodes: Node<CanvasNodeData>[]) {
