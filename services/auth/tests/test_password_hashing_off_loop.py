@@ -15,16 +15,15 @@ Two forms. One replaces bcrypt with a GIL-free 0.3 s sleep taken in 30 steps of
 10 ms (`hashpw` first makes a real hash at cost 4, about a millisecond) and
 requires the loop to run for at least half of every computation, 15 beats, so a
 loop held for more than about half of a computation while the stand-in's thread
-steps on fails too. The
-other uses real bcrypt and requires 2 beats, which tell a check that releases
-the GIL from one that keeps it. The real form once bounded the loop's longest
-gap by half of a hash timed just before the logins, so any stall of that length
-anywhere in the logins failed it, whatever caused it; it failed so twice in CI
-on 2026-11-29 with the product unchanged, and a pause of the whole process
-(SIGSTOP for 0.25 s) failed it on most runs here. A pause of the whole process
-lengthens the computation it falls in by as long as it holds the loop, so the
-count of beats during the computation holds. Run pinned to one core with
-`taskset -c 0` too.
+steps on fails too. The other uses real bcrypt and requires 2 beats, which tell
+a check that releases the GIL from one that keeps it. The real form once
+bounded the loop's longest gap by half of a hash timed just before the logins,
+so any stall of that length anywhere in the logins failed it, whatever caused
+it; it failed so twice in CI on 2026-11-29 with the product unchanged, and a
+pause of the whole process (SIGSTOP for 0.25 s) failed it on most runs here. A
+pause of the whole process lengthens the computation it falls in by as long as
+it holds the loop, so it moves the count of beats during the computation by at
+most about one beat. Run pinned to one core with `taskset -c 0` too.
 """
 
 from __future__ import annotations
@@ -82,7 +81,7 @@ def slow_bcrypt(monkeypatch) -> dict[str, int]:
     whole process lengthens it as it lengthens a real computation: one 0.3 s
     sleep ends on the wall clock however long the process was stopped inside it
     (with the process stopped for 0.25 s at random moments the loop saw as few
-    as 5 beats during one)."""
+    as 4 beats during one, and 29 of 30 runs of this file failed)."""
     state = {"running": 0, "peak": 0, "calls": 0}
     threads: set[int] = set()
     lock = threading.Lock()
@@ -123,12 +122,12 @@ MIN_BEATS_WHILE_HASHING = 2
 # The stand-in's length is a count of steps, so its bound is a share of them: a
 # free loop lands about one beat per 10 ms step, and every stand-in computation
 # must see at least half of its steps. A loop held for more than about half of a
-# computation while the stand-in's thread steps on fails this. A pause of the whole process, or the
-# GIL held by another thread, stops the stand-in's steps as it stops the loop, so
-# it moves the count by at most about one beat. Measured 2026-11-29 on Python
-# 3.12, 100 runs of the four loop tests per condition (alone, pinned to one core
-# beside three CPU hogs, under coverage, with the process stopped for 0.25 s at
-# random moments, and that stall under coverage pinned beside one hog): no
+# computation while the stand-in's thread steps on fails this. A pause of the
+# whole process, or the GIL held by another thread, stops the stand-in's steps as
+# it stops the loop, so it moves the count by at most about one beat. Measured
+# 2026-11-29 on Python 3.12, 100 runs of this file per condition (alone, pinned
+# to one core beside three CPU hogs, with the process stopped for 0.25 s at
+# random moments, and under coverage as `make coverage-auth` runs it): no
 # stand-in computation saw under 28 of its 30 steps, against the 15 required.
 MIN_BEATS_WHILE_STAND_IN = STAND_IN_STEPS // 2
 
@@ -461,8 +460,9 @@ async def test_every_check_of_a_stored_account_runs_off_the_loop(
 ):
     """The check of a stored hash, the dummy check of a wrong-source account, and
     the break-glass check of an eligible superadmin each run off the loop. The
-    other login tests here use an unknown email, so they reach only the dummy
-    check of an unknown account and the two of a refused single sign-on login."""
+    other loop tests that log in use an unknown email, so they reach only the
+    dummy check of an unknown account and the two dummy checks of a refused single
+    sign-on login."""
     from app.models.user import Role, User
 
     role = Role.SUPERADMIN if account.startswith("eligible") else Role.USER
