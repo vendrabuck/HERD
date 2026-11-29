@@ -1,0 +1,425 @@
+"""Playwright smoke pass: the topology editor's core journeys (issue #1303).
+
+On 2026-11-28 one frontend PR (#1618) merged green and broke three e2e tests
+that only full-stack runs found hours later: an asserted badge color the PR
+had changed, a click on a bundle badge that landed under the live-edit bar
+once the toolbar grew, and a keyboard journey that assumed where the second
+added device lands. Page-load checks catch none of these, so this module puts
+the editor's core journeys into the smoke pass that ci.yml's `integration`
+job runs on every PR (marker `smoke`, `make test-smoke`). The keyboard-only
+journey is `tests/e2e/test_topology_keyboard_building_playwright.py`, also
+marked `smoke`.
+
+One browser context and ONE admin sign-in serve the module, as in
+`tests/e2e/test_smoke_playwright.py` (every stack suite shares one login
+allowance, IAM-LOGIN-7); each test opens a fresh 1280x720 page in it. The
+first test that needs the stack signs in and builds the module's `Lab`
+(`tests/e2e/editor_lab.py`: a driver, two templates, devices `a` and `b` with
+three ports each, and cables joining port 1 to port 1 and port 2 to port 2);
+when either fails, that test fails with the error and every later test skips
+naming it. Each journey runs under a `JourneyWatch`
+(`tests/e2e/editor_checks.py`), so a console error, an uncaught exception, or
+a failed or 4xx/5xx same-origin request at any step fails it, and acts only
+once the canvas is ready (`wait_canvas_ready`, TOPO-UI-13). No test waits on
+a timer; the one poll is the API read of a reservation until it is ACTIVE.
+
+Nothing here asserts a layout the product does not promise: no direction, no
+pixel position but the drop point TOPO-UI-4 promises, no free slot. Every
+assertion names the rule it pins. Label colors are judged by the 4.5:1
+contrast TOPO-UI-19 promises, measured from the computed styles, never by a
+color copied from the product.
+
+Budgets (each test's timeout marker; expected time on the CI stack in
+brackets): pointer build 60 s [about 10 s], reopen 45 s [about 4 s], bundle
+45 s [about 5 s], live edit 90 s [about 15 s, most of it the reservation
+reaching ACTIVE]; the module teardown waits at most 6 s for the cancelled
+reservation's devices.
+
+Cleanup: each test's topologies and reservations go in its `cleanup`
+(reservations cancelled first, then topologies deleted, checked); the pointer
+build's topology is kept for the reopen test and removed at the module's end
+before the lab, whose teardown deletes cables before devices through the
+checked helpers. A run leaves one CANCELLED reservation row.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from playwright.sync_api import expect
+
+from .conftest import HOST_BASE_URL, pw_click_for_response, pw_login, pw_token, pw_tracked_page
+from .editor_checks import (
+    JourneyWatch,
+    contrast_problems,
+    drag_to_canvas,
+    flow_position,
+    wait_canvas_ready,
+)
+from .editor_lab import Cleanup, Lab, StackApi, device_node, line
+
+pytestmark = [pytest.mark.smoke, pytest.mark.timeout(120)]
+
+VIEWPORT = {"width": 1280, "height": 720}
+WAIT_MS = 15_000
+# A drop lands exactly at the pointer (TOPO-UI-4); this absorbs float rounding
+# between the pointer's screen point and the stored canvas position.
+DROP_TOLERANCE_PX = 2.0
+# The lab's two cables join port index 0 to 0 and 1 to 1 of devices a and b.
+LAB_CABLES = 2
+
+
+class EditorSession:
+    """The module's one context, its one admin sign-in, and its one lab."""
+
+    def __init__(self, context) -> None:
+        self.context = context
+        self.failed_in: str | None = None
+        self.lab: Lab | None = None
+        self.held: Cleanup | None = None
+        # The pointer build's topology id and its saved line, for the reopen test.
+        self.saved: tuple[str, dict] | None = None
+
+    def begin(self, page, nodeid: str) -> Lab:
+        """Sign in and build the lab once; after a failure, skip every later caller."""
+        if self.lab is not None and self.held is not None:
+            return self.lab
+        if self.failed_in is not None:
+            pytest.skip(
+                f"not run: the admin sign-in or the lab build failed in {self.failed_in}, "
+                "which reports the failure once for the module"
+            )
+        try:
+            pw_login(page)
+            token = pw_token(page)
+            assert token, "no access token in localStorage after the sign-in"
+            # Leave the topologies page the sign-in landed on before any watch
+            # is attached, so its loads are not aborted inside a journey.
+            page.goto("about:blank")
+            self.lab = Lab(StackApi(token), "ed")
+            self.lab.build(cables=LAB_CABLES)
+            self.held = Cleanup(self.lab.api)
+        except Exception:
+            self.failed_in = nodeid
+            raise
+        return self.lab
+
+    def close(self) -> None:
+        """The held topologies first (they name the lab's devices), then the lab."""
+        failures = []
+        steps = [self.held.close if self.held else None, self.lab.teardown if self.lab else None]
+        for step in steps:
+            if step is None:
+                continue
+            try:
+                step()
+            except Exception as exc:
+                failures.append(f"{type(exc).__name__}: {exc}")
+        if failures:
+            raise AssertionError("; ".join(failures))
+
+
+@pytest.fixture(scope="module")
+def editor_session(pw_browser):
+    context = pw_browser.new_context(ignore_https_errors=True, viewport=VIEWPORT)
+    session = EditorSession(context)
+    try:
+        yield session
+    finally:
+        try:
+            session.close()
+        finally:
+            context.close()
+
+
+@pytest.fixture
+def pw_page(editor_session):
+    """A fresh page in the module's context, named pw_page so the e2e failure
+    hook finds it (tests/e2e/conftest.py)."""
+    with pw_tracked_page(editor_session.context) as page:
+        yield page
+
+
+@pytest.fixture
+def lab(pw_page, editor_session, request) -> Lab:
+    return editor_session.begin(pw_page, request.node.nodeid)
+
+
+@pytest.fixture
+def cleanup(lab):
+    held = Cleanup(lab.api)
+    try:
+        yield held
+    finally:
+        held.close()
+
+
+def _device_group(page, device):
+    # TOPO-UI-17: each rendered device node is named `Device <name>`.
+    return page.get_by_role("group", name=f"Device {device.name}", exact=True)
+
+
+def _palette_card(page, device):
+    return page.locator("div[draggable='true']").filter(
+        has=page.get_by_text(device.name, exact=True)
+    )
+
+
+def _open(page, path: str) -> None:
+    page.goto(f"{HOST_BASE_URL}{path}")
+    wait_canvas_ready(page)
+
+
+def _draw_line(page, source_id: str, source_side: str, target_id: str, target_side: str):
+    """Drag with the pointer from one node's handle to another's."""
+    source = page.locator(f'[data-id="{source_id}"] .react-flow__handle-{source_side}')
+    target = page.locator(f'[data-id="{target_id}"] .react-flow__handle-{target_side}')
+    sbox, tbox = source.bounding_box(), target.bounding_box()
+    assert sbox and tbox, "the node handles did not render"
+    sx, sy = sbox["x"] + sbox["width"] / 2, sbox["y"] + sbox["height"] / 2
+    tx, ty = tbox["x"] + tbox["width"] / 2, tbox["y"] + tbox["height"] / 2
+    page.mouse.move(sx, sy)
+    page.mouse.down()
+    page.mouse.move((sx + tx) / 2, (sy + ty) / 2, steps=5)
+    page.mouse.move(tx, ty, steps=5)
+    page.mouse.up()
+
+
+def _edge_label(page, port_label: str):
+    """The label block of the one line whose port pair reads `port_label`."""
+    return page.locator(".react-flow__edgelabel-renderer > div").filter(
+        has=page.get_by_text(port_label, exact=True)
+    )
+
+
+def _open_bundle(page, count: int):
+    """Open the `<count> connections` badge from the keyboard; its label block.
+
+    Focus and Enter, not a click: the badge sits where the lines' arc puts it,
+    which can be under a floating bar (the live-edit bar on a short canvas,
+    #1618's second failure) or the equipment panel, where a pointer click is
+    intercepted. A focused button opened by Enter works in every layout and is
+    the keyboard path the badge must offer (WCAG 2.1.1).
+    """
+    badge = page.get_by_role("button", name=f"{count} connections", exact=True)
+    expect(badge).to_have_count(1, timeout=WAIT_MS)
+    badge.focus()
+    page.keyboard.press("Enter")
+    return page.locator(".react-flow__edgelabel-renderer > div").filter(has=badge)
+
+
+def _two_line_canvas(lab: Lab) -> dict:
+    """Devices a and b with two lines, one each way (an unordered pair), on
+    the lab's two cabled port pairs."""
+    a, b = lab.a, lab.b
+    return {
+        "nodes": [device_node("n-a", a, 100, 150), device_node("n-b", b, 500, 150)],
+        "edges": [
+            line("e-1", ("n-a", a.ports[0], "right"), ("n-b", b.ports[0], "left"), "L1"),
+            line("e-2", ("n-b", b.ports[1], "left"), ("n-a", a.ports[1], "right"), "L2"),
+        ],
+    }
+
+
+def _assert_bundle_lists(container, lines: list[tuple[dict, dict, str]]) -> None:
+    """The opened bundle lists every member with its layer and a remove control."""
+    for source_port, target_port, layer in lines:
+        text = f"{source_port['name']} to {target_port['name']}"
+        # TOPO-WIRE-6: the bundle stands for every member, each listed.
+        expect(container.get_by_text(text, exact=True)).to_be_visible(timeout=WAIT_MS)
+        # TOPO-WIRE-7: per-member delete on an editable canvas.
+        expect(container.get_by_role("button", name=f"Remove {text}", exact=True)).to_be_visible()
+    pills = [layer for _, _, layer in lines]
+    for layer in sorted(set(pills)):
+        expect(container.get_by_text(layer, exact=True)).to_have_count(pills.count(layer))
+
+
+@pytest.mark.timeout(60)
+def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
+    """Drag two devices from the equipment browser, wire them, save, read back."""
+    a, b = lab.a, lab.b
+    port_a, port_b = a.ports[0], b.ports[0]
+    topology_id = editor_session.held.topology(lab.name("pointer"))
+
+    with JourneyWatch(pw_page, HOST_BASE_URL):
+        _open(pw_page, f"/topology/{topology_id}")
+        # TOPO-UI-13: a topology just created opens empty.
+        expect(pw_page.locator(".react-flow__node")).to_have_count(0)
+        layer_l1 = pw_page.get_by_role("button", name=re.compile(r"^L1: "))
+        layer_l1.click()
+        expect(layer_l1).to_have_attribute("aria-pressed", "true")
+
+        pane = pw_page.locator(".react-flow__pane")
+        box = pane.bounding_box()
+        assert box, "the canvas pane has no box"
+        # Right of the equipment panel (16 px in, 224 px wide), above the
+        # minimap, 360 px apart so the two nodes do not overlap.
+        drops = [(box["width"] * 0.35, box["height"] * 0.3)]
+        drops.append((drops[0][0] + 360, drops[0][1]))
+        expected: dict[str, dict] = {}
+        for device, (x, y) in zip((a, b), drops, strict=True):
+            pw_page.locator("#eq-search").fill(device.name)
+            card = _palette_card(pw_page, device)
+            expect(card).to_have_count(1, timeout=WAIT_MS)
+            expected[device.id] = flow_position(pw_page, box["x"] + x, box["y"] + y)
+            drag_to_canvas(card, pane, x, y)
+            expect(_device_group(pw_page, device)).to_be_visible(timeout=WAIT_MS)
+            # TOPO-UI-3: a device on the canvas leaves the palette.
+            expect(card).to_have_count(0, timeout=WAIT_MS)
+        node_of = {d.id: _device_group(pw_page, d).get_attribute("data-id") for d in (a, b)}
+
+        # TOPO-WIRE-1: drawing a line between two devices opens the wiring dialog.
+        _draw_line(pw_page, node_of[a.id], "right", node_of[b.id], "left")
+        dialog = pw_page.locator("dialog[open]")
+        expect(dialog).to_have_accessible_name(
+            re.compile(
+                rf"^Wire ({re.escape(a.name)} to {re.escape(b.name)}|"
+                rf"{re.escape(b.name)} to {re.escape(a.name)})$"
+            ),
+            timeout=WAIT_MS,
+        )
+        for port in (port_a, port_b):
+            row = dialog.locator(f'[data-testid="port-row-{port["id"]}"]')
+            # TOPO-WIRE-4: a port joins the tab order once the cabling query answered.
+            expect(row).to_have_attribute("tabindex", "0", timeout=WAIT_MS)
+            row.click()
+        dialog.get_by_role("button", name="Add 1 connection", exact=True).click()
+        expect(pw_page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
+        expect(pw_page.locator(".react-flow__edge")).to_have_count(1, timeout=WAIT_MS)
+
+        pw_click_for_response(
+            pw_page,
+            pw_page.get_by_role("button", name="Save", exact=True),
+            "PUT",
+            f"/cabling/topologies/{topology_id}",
+        )
+
+    canvas = lab.api.call("GET", f"/cabling/topologies/{topology_id}").json()["canvas_data"]
+    nodes = [n for n in canvas["nodes"] if n.get("type") == "deviceNode"]
+    assert len(nodes) == len(canvas["nodes"]) == 2, canvas["nodes"]
+    device_of = {n["id"]: n["data"]["device"]["id"] for n in nodes}
+    assert set(device_of.values()) == {a.id, b.id}, nodes
+    for node in nodes:
+        # TOPO-UI-4: a drop places its node exactly at the pointer.
+        want = expected[device_of[node["id"]]]
+        got = node["position"]
+        assert abs(got["x"] - want["x"]) <= DROP_TOLERANCE_PX, (got, want)
+        assert abs(got["y"] - want["y"]) <= DROP_TOLERANCE_PX, (got, want)
+    assert len(canvas["edges"]) == 1, canvas["edges"]
+    edge = canvas["edges"][0]
+    data = edge["data"]
+    ends = {
+        device_of[edge["source"]]: (data["source_port_id"], data["source_port_name"]),
+        device_of[edge["target"]]: (data["target_port_id"], data["target_port_name"]),
+    }
+    # TOPO-WIRE-2: the line carries its ports, its layer, and its cabled flag.
+    assert ends == {
+        a.id: (port_a["id"], port_a["name"]),
+        b.id: (port_b["id"], port_b["name"]),
+    }, edge
+    assert data["layer"] == "L1", edge
+    # TOPO-WIRE-3: both ports are cabled (the lab's first cable joins them).
+    assert data["portsCabled"] is True, edge
+    editor_session.saved = (topology_id, edge)
+
+
+@pytest.mark.timeout(45)
+def test_reopen_shows_the_saved_canvas_with_readable_labels(pw_page, lab, editor_session):
+    """A fresh page loads the pointer-built topology: its nodes, its line, its labels."""
+    if editor_session.saved is None:
+        pytest.skip(
+            "not run: test_build_and_save_a_topology_by_pointer saved no topology, and reports why"
+        )
+    topology_id, edge = editor_session.saved
+
+    with JourneyWatch(pw_page, HOST_BASE_URL):
+        _open(pw_page, f"/topology/{topology_id}")
+        # TOPO-UI-1 and TOPO-UI-13: the canvas shown is this topology's own,
+        # each node hydrated from inventory.
+        for device in (lab.a, lab.b):
+            expect(_device_group(pw_page, device)).to_be_visible(timeout=WAIT_MS)
+        expect(pw_page.locator(".react-flow__node")).to_have_count(2)
+        expect(pw_page.locator(".react-flow__edge")).to_have_count(1)
+        port_label = f"{edge['data']['source_port_name']} - {edge['data']['target_port_name']}"
+        label = _edge_label(pw_page, port_label)
+        expect(label).to_have_count(1, timeout=WAIT_MS)
+        expect(label.get_by_text("L1", exact=True)).to_be_visible()
+        # TOPO-UI-6: a line whose devices a path joins is green with its hop count.
+        expect(label.get_by_text(re.compile(r"^\d+ hops$"))).to_be_visible(timeout=WAIT_MS)
+        # TOPO-UI-19: every label text meets 4.5:1 against its background.
+        problems = contrast_problems(label)
+        assert not problems, problems
+
+
+@pytest.mark.timeout(45)
+def test_a_bundle_opens_from_the_keyboard_and_lists_its_lines(pw_page, lab, cleanup):
+    """Two lines between one pair render as one badge that opens and lists both."""
+    canvas = _two_line_canvas(lab)
+    topology_id = cleanup.topology(lab.name("bundle"), canvas)
+    a, b = lab.a, lab.b
+
+    with JourneyWatch(pw_page, HOST_BASE_URL):
+        _open(pw_page, f"/topology/{topology_id}")
+        expect(_device_group(pw_page, a)).to_be_visible(timeout=WAIT_MS)
+        # TOPO-WIRE-6: two lines of one unordered device pair draw as one line.
+        expect(pw_page.locator(".react-flow__edge")).to_have_count(1, timeout=WAIT_MS)
+        container = _open_bundle(pw_page, 2)
+        _assert_bundle_lists(
+            container, [(a.ports[0], b.ports[0], "L1"), (b.ports[1], a.ports[1], "L2")]
+        )
+        # TOPO-UI-19: the badge and every listed text meet 4.5:1, in a bundle too.
+        problems = contrast_problems(container)
+        assert not problems, problems
+        pw_click_for_response(
+            pw_page,
+            pw_page.get_by_role("button", name="Save", exact=True),
+            "PUT",
+            f"/cabling/topologies/{topology_id}",
+        )
+
+    # TOPO-WIRE-6: bundling is render-only; the saved canvas keeps both lines.
+    saved = lab.api.call("GET", f"/cabling/topologies/{topology_id}").json()["canvas_data"]
+    assert sorted(e["id"] for e in saved["edges"]) == ["e-1", "e-2"], saved["edges"]
+
+
+@pytest.mark.timeout(90)
+def test_the_live_edit_canvas_opens_on_the_fork(pw_page, lab, cleanup):
+    """A live reservation's editor shows its banner and the fork, and offers Commit."""
+    a, b = lab.a, lab.b
+    parent = {"nodes": [device_node("n-a", a, 100, 150), device_node("n-b", b, 500, 150)]}
+    parent["edges"] = []
+    topology_id = cleanup.topology(lab.name("fork"), parent)
+    purpose = f"e2e smoke live edit {lab.suffix}"
+    reservation_id = cleanup.reservation([a.id, b.id], topology_id, purpose)
+    status = lab.wait_active(reservation_id)
+    assert status == "ACTIVE", f"the reservation never reached ACTIVE (last status: {status})"
+    # The fork's draft gains two lines the parent does not have, so a canvas
+    # showing them can only be the fork's.
+    lab.api.call(
+        "PUT",
+        f"/reservations/{reservation_id}/fork/canvas",
+        json={"canvas_data": _two_line_canvas(lab)},
+    )
+
+    with JourneyWatch(pw_page, HOST_BASE_URL):
+        _open(pw_page, f"/topology/{topology_id}?reservationId={reservation_id}")
+        expect(pw_page.get_by_text("EDITING LIVE RESERVATION", exact=True)).to_be_visible()
+        # TOPO-UIFORK-11: the header's purpose comes from the reservation read by id.
+        expect(pw_page.get_by_text(f"Editing reservation ({purpose})", exact=True)).to_be_visible(
+            timeout=WAIT_MS
+        )
+        # TOPO-UIFORK-1: live edit loads the fork's canvas, never the parent's.
+        for device in (a, b):
+            expect(_device_group(pw_page, device)).to_be_visible(timeout=WAIT_MS)
+        expect(pw_page.locator(".react-flow__edge")).to_have_count(1, timeout=WAIT_MS)
+        container = _open_bundle(pw_page, 2)
+        _assert_bundle_lists(
+            container, [(a.ports[0], b.ports[0], "L1"), (b.ports[1], a.ports[1], "L2")]
+        )
+        # TOPO-UIFORK-1 and TOPO-UIFORK-11: Commit opens once the fork and the
+        # reservation have loaded. TOPO-UIFORK-2 would block it while a line
+        # failed the editor's checks; here none does, as the lab's cables join
+        # the two devices.
+        commit = pw_page.get_by_role("button", name="Commit to reservation", exact=True)
+        expect(commit).to_be_enabled(timeout=WAIT_MS)
