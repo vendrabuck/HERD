@@ -57,6 +57,7 @@ from .editor_checks import (
     contrast_problems,
     drag_to_canvas,
     drop_point_beside,
+    floating_box,
     flow_position,
     pointer_drag,
     wait_canvas_ready,
@@ -70,6 +71,8 @@ WAIT_MS = 15_000
 # A drop lands exactly at the pointer (TOPO-UI-4); this absorbs float rounding
 # between the pointer's screen point and the stored canvas position.
 DROP_TOLERANCE_PX = 2.0
+# The first drop lands at least this far right of the equipment panel.
+PANEL_CLEARANCE_PX = 40
 # The lab's two cables join port index 0 to 0 and 1 to 1 of devices a and b.
 LAB_CABLES = 2
 
@@ -256,9 +259,12 @@ def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
             box = pane.bounding_box()
             assert box, "the canvas pane has no box"
             if device is a:
-                # Right of the equipment panel (16 px in, 224 px wide), above
+                # Clear of the equipment panel, whatever its width, and above
                 # the minimap.
-                x, y = box["width"] * 0.35, box["height"] * 0.3
+                panel = floating_box(pw_page.locator("#eq-search"))
+                panel_right = panel["x"] + panel["width"] - box["x"]
+                x = max(box["width"] * 0.35, panel_right + PANEL_CLEARANCE_PX)
+                y = box["height"] * 0.3
             else:
                 # The canvas fits its view when the first node appears on an
                 # empty canvas, zoomed in as far as it goes around that node,

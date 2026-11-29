@@ -28,6 +28,9 @@ served inside the browser.
 - `drag_to_canvas` drags a palette card onto the canvas with the pointer
   (Playwright's `drag_to`, a real HTML5 drag in Chromium, its dataTransfer
   carried to the drop).
+- `floating_box` is the box of the nearest absolutely or fixed positioned
+  ancestor of an element: for the equipment browser's search field, the
+  floating panel that holds the browser, which has no role or test id.
 - `wait_viewport_still` returns once the canvas's viewport transform has
   stayed the same for a few animation frames, so a box or a drop point read
   next is not one a pan or zoom is still moving.
@@ -243,6 +246,28 @@ _FLOW_POSITION_JS = r"""
 def flow_position(page, x: float, y: float) -> dict:
     """The canvas coordinates of the screen point (x, y), as React Flow stores them."""
     return page.evaluate(_FLOW_POSITION_JS, [x, y])
+
+
+_FLOATING_BOX_JS = r"""
+(el) => {
+  for (let a = el.parentElement; a; a = a.parentElement) {
+    const position = getComputedStyle(a).position;
+    if (position === 'absolute' || position === 'fixed') {
+      const r = a.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height };
+    }
+  }
+  return null;
+}
+"""
+
+
+def floating_box(locator) -> dict:
+    """The box of the nearest ancestor of `locator`'s element positioned
+    `absolute` or `fixed`; fails when there is none."""
+    box = locator.evaluate(_FLOATING_BOX_JS)
+    assert box, "no absolutely or fixed positioned ancestor"
+    return box
 
 
 def drag_to_canvas(card, pane, x: float, y: float) -> None:

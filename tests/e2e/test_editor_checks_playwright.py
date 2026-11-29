@@ -37,6 +37,7 @@ from .editor_checks import (
     contrast_ratio,
     drag_to_canvas,
     drop_point_beside,
+    floating_box,
     flow_position,
     label_contrasts,
     pointer_drag,
@@ -437,6 +438,28 @@ def test_wait_viewport_still_times_out_while_the_viewport_keeps_moving(pw_page):
     pw_page.set_content(_MOVING_VIEWPORT_PAGE.replace("FRAMES", "100000"))
     with pytest.raises(PlaywrightTimeoutError):
         wait_viewport_still(pw_page, timeout=800)
+
+
+@pytest.mark.parametrize("position", ["absolute", "fixed"])
+def test_floating_box_is_the_nearest_absolute_or_fixed_ancestor(pw_page, position):
+    # The editor's shape: a floating panel, a relative wrapper inside it (not
+    # a float), then the search field.
+    pw_page.set_content(
+        "<!doctype html><html><body style='margin:0'>"
+        "<div style='position:relative;left:5px;top:5px'>"
+        f"<div id='panel' style='position:{position};left:16px;top:20px;width:226px'>"
+        "<div style='position:relative;width:100px'><input id='eq-search'></div>"
+        "</div></div></body></html>"
+    )
+    box = floating_box(pw_page.locator("#eq-search"))
+    assert box == pytest.approx(pw_page.locator("#panel").bounding_box())
+    assert box["width"] == 226
+
+
+def test_floating_box_fails_without_a_floating_ancestor(pw_page):
+    pw_page.set_content("<div style='position:relative'><input id='eq-search'></div>")
+    with pytest.raises(AssertionError, match="no absolutely or fixed positioned ancestor"):
+        floating_box(pw_page.locator("#eq-search"))
 
 
 # --- console and request watching over a journey ----------------------------
