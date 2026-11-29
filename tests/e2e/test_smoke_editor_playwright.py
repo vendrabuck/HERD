@@ -46,6 +46,7 @@ leaves one CANCELLED reservation row.
 
 from __future__ import annotations
 
+import math
 import re
 
 import pytest
@@ -68,9 +69,12 @@ pytestmark = [pytest.mark.smoke, pytest.mark.timeout(120)]
 
 VIEWPORT = {"width": 1280, "height": 720}
 WAIT_MS = 15_000
-# A drop lands exactly at the pointer (TOPO-UI-4); this absorbs float rounding
-# between the pointer's screen point and the stored canvas position.
-DROP_TOLERANCE_PX = 2.0
+# A drop lands exactly at the pointer (TOPO-UI-4). Chromium delivers integer
+# drag coordinates; expected is taken at the floored point. What is left, in
+# canvas units, is the rounding of the computed transform `flow_position`
+# reads (about six significant digits; at most 0.002 on a React Flow 13.0.3
+# stand-in at three window sizes).
+DROP_TOLERANCE = 0.05
 # The first drop lands at least this far right of the equipment panel.
 PANEL_CLEARANCE_PX = 40
 # The lab's two cables join port index 0 to 0 and 1 to 1 of devices a and b.
@@ -279,7 +283,9 @@ def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
             # drag_to aims at the pane's box as it is now; so does the expectation.
             box = pane.bounding_box()
             assert box, "the canvas pane has no box"
-            expected[device.id] = flow_position(pw_page, box["x"] + x, box["y"] + y)
+            expected[device.id] = flow_position(
+                pw_page, math.floor(box["x"] + x), math.floor(box["y"] + y)
+            )
             drag_to_canvas(card, pane, x, y)
             expect(_device_group(pw_page, device)).to_be_visible(timeout=WAIT_MS)
             # TOPO-UI-3: a device on the canvas leaves the palette.
@@ -321,8 +327,8 @@ def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
         # TOPO-UI-4: a drop places its node exactly at the pointer.
         want = expected[device_of[node["id"]]]
         got = node["position"]
-        assert abs(got["x"] - want["x"]) <= DROP_TOLERANCE_PX, (got, want)
-        assert abs(got["y"] - want["y"]) <= DROP_TOLERANCE_PX, (got, want)
+        assert abs(got["x"] - want["x"]) <= DROP_TOLERANCE, (got, want)
+        assert abs(got["y"] - want["y"]) <= DROP_TOLERANCE, (got, want)
     assert len(canvas["edges"]) == 1, canvas["edges"]
     edge = canvas["edges"][0]
     data = edge["data"]
