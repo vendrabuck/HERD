@@ -23,7 +23,7 @@ import pytest
 
 from . import smoke_checks
 from .smoke_checks import check_page
-from .smoke_routes import AllowedResponse, Landmark
+from .smoke_routes import ROUTES, AllowedResponse, Landmark
 
 pytestmark = [pytest.mark.smoke, pytest.mark.timeout(120)]
 
@@ -246,3 +246,93 @@ def test_a_redirect_away_fails_the_page(pw_page):
     _serve(pw_page, _with_script("history.replaceState(null, '', '/topology')"))
     problems = _check(pw_page)
     assert problems == [f"the browser ended at {ORIGIN}/topology, not at the page it opened"]
+
+
+def test_every_further_landmark_must_render_and_a_failed_one_skips_the_scroll_check(
+    pw_page, monkeypatch
+):
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
+    page_html = _settings(SCROLLS, tail="<h3>smoke-1303-device-ab12</h3><button>Save</button>")
+    _serve(pw_page, page_html)
+    assert _check(pw_page, also=(Landmark("heading", "smoke-1303-device-ab12"),)) == []
+    problems = _check(pw_page, also=(Landmark("heading", "smoke-1303-device-cd34"),))
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("heading 'smoke-1303-device-cd34' did not render: "), problems
+    # The #1260 shape with a missing further landmark reports the landmark
+    # alone: the last-control check runs only on a page that rendered.
+    _serve(pw_page, _settings(NO_SCROLL))
+    problems = _check(pw_page, also=(Landmark("heading", "smoke-1303-device-cd34"),))
+    assert len(problems) == 1 and "did not render" in problems[0], problems
+
+
+def test_a_landmark_value_must_be_the_fields_value(pw_page, monkeypatch):
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
+    field = "<label for='group-name'>Name</label><input id='group-name' value='{}'>"
+    name = Landmark("textbox", "Name", value="smoke-1303-group-ab12")
+    _serve(pw_page, _settings(SCROLLS, tail=field.format("smoke-1303-group-ab12")))
+    assert _check(pw_page, also=(name,)) == []
+    for shown in ("", "smoke-1303-group-ab1", "smoke-1303-group-ab123"):
+        _serve(pw_page, _settings(SCROLLS, tail=field.format(shown)))
+        problems = _check(pw_page, also=(name,))
+        assert len(problems) == 1, (shown, problems)
+        assert problems[0].startswith("textbox 'Name' did not show 'smoke-1303-group-ab12': "), (
+            shown,
+            problems,
+        )
+
+
+def test_a_text_landmark_matches_the_whole_text_only(pw_page, monkeypatch):
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
+    topology = Landmark("text", "smoke-1303-topology-ab12")
+    _serve(pw_page, _settings(SCROLLS, tail="<span>smoke-1303-topology-ab12</span>"))
+    assert _check(pw_page, also=(topology,)) == []
+    _serve(pw_page, _settings(SCROLLS, tail="<span>smoke-1303-topology-ab12-copy</span>"))
+    problems = _check(pw_page, also=(topology,))
+    assert len(problems) == 1 and problems[0].startswith(
+        "text 'smoke-1303-topology-ab12' did not render: "
+    ), problems
+
+
+def _route(path: str):
+    (route,) = [r for r in ROUTES if r.route == path]
+    return route
+
+
+GROUP_VALUES = {
+    "group_id": "1f0c",
+    "group_name": "smoke-1303-group-ab12",
+    "device_group_id": "2e1d",
+    "device_group_name": "smoke-1303-device-group-ab12",
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "heading", "name_key"),
+    [
+        ("/admin/groups/:id", "Edit User Group", "group_name"),
+        ("/admin/device-groups/:id", "Edit Device Group", "device_group_name"),
+    ],
+)
+def test_a_group_page_error_state_with_the_same_heading_fails(
+    pw_page, monkeypatch, path, heading, name_key
+):
+    """The table's own group entries: GroupDetailPage and DeviceGroupDetailPage
+    keep the edit heading in their load-error state, so only the loaded name
+    tells the two apart."""
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
+    target, landmark, also = _route(path).resolve(GROUP_VALUES)
+    assert target.endswith(GROUP_VALUES[name_key.replace("_name", "_id")]), target
+    loaded = (
+        f"<div style='{SCROLLS}'><h2>{heading}</h2><label for='n'>Name</label>"
+        f"<input id='n' value='{GROUP_VALUES[name_key]}'><button>Save</button></div>"
+    )
+    errored = (
+        f"<div style='{SCROLLS}'><button>Back</button><h2>{heading}</h2>"
+        "<p role='alert'>Could not load this group.</p><button>Retry</button></div>"
+    )
+    url = f"{ORIGIN}{target}"
+    _serve(pw_page, _layout(loaded))
+    assert check_page(pw_page, url, landmark, in_layout=True, also=also) == []
+    _serve(pw_page, _layout(errored))
+    problems = check_page(pw_page, url, landmark, in_layout=True, also=also)
+    assert problems and all("textbox 'Name' did not render" in p for p in problems), problems

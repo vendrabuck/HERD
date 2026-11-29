@@ -5,8 +5,10 @@ found, as text, empty when the page is sound. It fails a page when:
 
 - the load did not reach network idle (no request for 500 ms) within
   PAGE_TIMEOUT_MS, or the browser ended on another path (a guard redirect);
-- the page's landmark (its heading, or the control that defines it) is not
-  visible within PAGE_TIMEOUT_MS;
+- the page's landmark (its heading, or the control that defines it), or
+  any of the further landmarks the caller names (`also`: on a parameter page,
+  the loaded object's name), is not visible within PAGE_TIMEOUT_MS, or a
+  landmark that names a `value` does not show it within that time;
 - a console message of type `error` or `assert`, or an uncaught exception
   (`pageerror`), arrived between the start of the navigation and the end of
   the checks. Warnings and the other levels do not count. A message is
@@ -134,6 +136,8 @@ class LoadProbe:
 def locate(page, landmark: Landmark):
     if landmark.kind == "css":
         return page.locator(landmark.name)
+    if landmark.kind == "text":
+        return page.get_by_text(landmark.name, exact=True)
     if landmark.pattern:
         return page.get_by_role(landmark.kind, name=re.compile(rf"^(?:{landmark.name})$"))
     return page.get_by_role(landmark.kind, name=landmark.name, exact=True)
@@ -331,6 +335,24 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     )
 
 
+def landmark_problem(page, landmark: Landmark) -> str | None:
+    """None when the landmark is visible (and shows its `value`, when it names one)."""
+    locator = locate(page, landmark)
+    try:
+        expect(locator).to_be_visible(timeout=PAGE_TIMEOUT_MS)
+    except (AssertionError, PlaywrightError) as exc:
+        return f"{landmark.kind} {landmark.name!r} did not render: {_first_line(exc)}"
+    if landmark.value:
+        try:
+            expect(locator).to_have_value(landmark.value, timeout=PAGE_TIMEOUT_MS)
+        except (AssertionError, PlaywrightError) as exc:
+            return (
+                f"{landmark.kind} {landmark.name!r} did not show {landmark.value!r}: "
+                f"{_first_line(exc)}"
+            )
+    return None
+
+
 def check_page(
     page,
     url: str,
@@ -339,8 +361,13 @@ def check_page(
     in_layout: bool,
     scroll_exempt: str = "",
     allowed: tuple[AllowedResponse, ...] = (),
+    also: tuple[Landmark, ...] = (),
 ) -> list[str]:
-    """Open `url` in `page` and return every problem found (empty: the page is sound)."""
+    """Open `url` in `page` and return every problem found (empty: the page is sound).
+
+    The last-control check runs only once every landmark rendered: a page
+    that did not render has no last control worth judging.
+    """
     problems: list[str] = []
     probe = LoadProbe(origin_of(url))
     probe.attach(page)
@@ -354,15 +381,16 @@ def check_page(
             )
         if urlsplit(page.url).path != urlsplit(url).path:
             problems.append(f"the browser ended at {page.url}, not at the page it opened")
-        try:
-            expect(locate(page, landmark)).to_be_visible(timeout=PAGE_TIMEOUT_MS)
-        except (AssertionError, PlaywrightError) as exc:
-            problems.append(f"{landmark.kind} {landmark.name!r} did not render: {_first_line(exc)}")
-        else:
-            if not scroll_exempt:
-                problem = last_control_problem(page, LAYOUT_ROOT if in_layout else None)
-                if problem:
-                    problems.append(problem)
+        rendered = True
+        for mark in (landmark, *also):
+            problem = landmark_problem(page, mark)
+            if problem:
+                problems.append(problem)
+                rendered = False
+        if rendered and not scroll_exempt:
+            problem = last_control_problem(page, LAYOUT_ROOT if in_layout else None)
+            if problem:
+                problems.append(problem)
     finally:
         probe.detach(page)
     problems.extend(probe.problems(allowed))
