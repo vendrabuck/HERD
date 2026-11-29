@@ -13,8 +13,11 @@ the two workflow files only. What it pins:
 - ci.yml's integration job runs, after its integration tests, the same
   Playwright install command as nightly.yml's e2e install step and then
   `make test-smoke`, both gated on the stack's healthy-wait step having
-  succeeded; it points HERD_E2E_ARTIFACT_DIR into the workspace and its
-  failure upload carries `e2e-artifacts/**`.
+  succeeded; neither step, nor the job, sets `continue-on-error` (one such
+  line would turn a red smoke pass green); it points HERD_E2E_ARTIFACT_DIR
+  into the workspace, its "Collect stack diagnostics" step and its failure
+  upload both run on exactly `if: failure()`, and the upload carries
+  `e2e-artifacts/**`.
 
 Limits: the gate condition is matched as the exact expression the workflow
 uses, so an equivalent spelling is refused; what the smoke tests assert is
@@ -52,6 +55,17 @@ def _index(steps: list[dict], run: str) -> int:
     return matches[0]
 
 
+def _nightly_install() -> str:
+    """The run line of nightly.yml's one Playwright install step."""
+    runs = [
+        step["run"].strip()
+        for step in yaml.safe_load(NIGHTLY.read_text())["jobs"]["full-stack"]["steps"]
+        if "playwright install" in str(step.get("run", ""))
+    ]
+    assert len(runs) == 1, runs
+    return runs[0]
+
+
 def test_the_smoke_marker_is_registered():
     markers = tomllib.loads(PYPROJECT.read_text())["tool"]["pytest"]["ini_options"]["markers"]
     names = [entry.split(":", 1)[0].split("(", 1)[0].strip() for entry in markers]
@@ -86,14 +100,8 @@ def test_make_test_smoke_runs_the_marked_e2e_tests_with_no_skip_allowed():
 
 def test_ci_runs_the_smoke_pass_after_the_integration_tests():
     steps = _ci_steps()
-    nightly_install = [
-        step["run"].strip()
-        for step in yaml.safe_load(NIGHTLY.read_text())["jobs"]["full-stack"]["steps"]
-        if "playwright install" in str(step.get("run", ""))
-    ]
-    assert len(nightly_install) == 1, nightly_install
     integration = _index(steps, "make test-integration")
-    install = _index(steps, nightly_install[0])
+    install = _index(steps, _nightly_install())
     smoke = _index(steps, "make test-smoke")
     assert integration < install < smoke, (integration, install, smoke)
     healthy = [i for i, step in enumerate(steps) if step.get("id") == HEALTHY_STEP_ID]
@@ -102,6 +110,15 @@ def test_ci_runs_the_smoke_pass_after_the_integration_tests():
     assert healthy[0] < integration
     assert steps[install].get("if") == GATE, steps[install]
     assert steps[smoke].get("if") == GATE, steps[smoke]
+
+
+def test_no_smoke_step_and_not_the_job_may_continue_on_error():
+    job = yaml.safe_load(CI.read_text())["jobs"]["integration"]
+    steps = job["steps"]
+    assert "continue-on-error" not in job, job.get("continue-on-error")
+    for run in (_nightly_install(), "make test-smoke"):
+        step = steps[_index(steps, run)]
+        assert "continue-on-error" not in step, step
 
 
 def test_ci_keeps_the_smoke_failure_artifacts():
@@ -118,3 +135,6 @@ def test_ci_keeps_the_smoke_failure_artifacts():
     assert "e2e-artifacts/**" in uploads[0]["with"]["path"].split()
     smoke = _index(job["steps"], "make test-smoke")
     assert job["steps"].index(uploads[0]) > smoke
+    diagnostics = _index(job["steps"], "make _collect-stack-diagnostics")
+    assert job["steps"][diagnostics].get("if") == "failure()", job["steps"][diagnostics]
+    assert smoke < diagnostics < job["steps"].index(uploads[0])
