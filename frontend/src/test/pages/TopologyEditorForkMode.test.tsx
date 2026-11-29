@@ -234,6 +234,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
     const readyCommit = await screen.findByRole("button", { name: "Commit to reservation" });
     expect(readyCommit).toBeEnabled();
 
@@ -272,6 +273,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -323,6 +325,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("new-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -362,6 +365,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("new-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -406,6 +410,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -708,6 +713,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     const commitButton = await screen.findByRole("button", { name: "Commit to reservation" });
     expect(commitButton).toBeDisabled();
@@ -736,6 +742,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -763,6 +770,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -935,6 +943,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -970,6 +979,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -1073,6 +1083,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -1124,6 +1135,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -1145,6 +1157,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
@@ -1171,6 +1184,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
