@@ -116,7 +116,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix coverage-,$(SERVICES)) \
 	$(addprefix migrate-,$(DB_SERVICES)) \
 	$(addprefix shell-,$(DB_SERVICES)) \
-	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-auth-ldap test-auth-oidc ai-eval \
+	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
 	test-root test-restarter coverage-restarter coverage-parallel coverage-frontend \
 	install frontend-install frontend-dev manual-index lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos \
 	ldap-up ldap-down ldap-status ldap-logs ldap-reset _gate-ldap-tests \
@@ -758,6 +758,19 @@ test-e2e-seeded:  ## Run e2e tests against a seeded stack; fails if any test ski
 
 test-e2e-stop:  ## Stop and remove the e2e Selenium container
 	-docker compose --profile e2e rm -fsv selenium
+
+# The Playwright smoke pass (issue #1303): every routed page loaded as an admin,
+# its landmark rendered, no console error and no failed same-origin request
+# during the load, and its last control reachable with the mouse wheel
+# (tests/e2e/test_smoke_playwright.py, marker `smoke`). Playwright only, so it
+# needs no Selenium container, and ci.yml's integration job runs it on every PR
+# after the integration tests. HERD_E2E_REQUIRE_NO_SKIP=1 because the smoke
+# tests create what they need and never skip on a working stack, seeded or
+# not. The full e2e runs (test-e2e, test-e2e-seeded) collect the same tests.
+test-smoke:  ## Run the Playwright smoke pass over every routed page (needs a running stack)
+	uv run playwright install chromium  # no-op once cached; on a fresh host, missing OS libs need: uv run playwright install --with-deps chromium (sudo)
+	@uv run python -c "import os, tempfile; print('e2e failure artifacts (if any) go to: ' + (os.environ.get('HERD_E2E_ARTIFACT_DIR') or os.path.join(tempfile.gettempdir(), 'herd-e2e-artifacts')))"
+	HERD_E2E_REQUIRE_NO_SKIP=1 uv run pytest tests/e2e/ -m smoke -v --tb=short
 
 # Failure diagnostics collector (issue #648), shared by ci.yml's integration
 # job and nightly.yml's full-stack job so the collection logic lives once and

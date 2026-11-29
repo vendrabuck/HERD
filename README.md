@@ -528,6 +528,7 @@ make coverage-frontend   # vitest with coverage
 make test-e2e            # starts Selenium container, installs Playwright's Chromium, runs tests
 make test-e2e-seeded     # same suite against a seeded stack; fails the run if anything still skips
 make test-e2e-stop       # stops the Selenium container
+make test-smoke          # the Playwright smoke pass over every routed page (needs a running stack; no Selenium container)
 
 # Integration tests (requires running stack + seed data)
 make test-integration    # cross-service integration tests via httpx
@@ -542,9 +543,9 @@ make test-load-ui        # Locust with web UI
 Four jobs run on push/PR to main, plus a scheduled nightly workflow:
 - **backend**: lockfile drift check (uv lock --check), install deps (uv sync), lint (ruff check), format check (ruff format --check), test the 13 backend suites, the repo-root guards, and the restarter (pytest), coverage report
 - **frontend**: install deps (npm ci), lint (eslint), test (vitest, run twice: under the runner's UTC clock and under `TZ=America/Los_Angeles`), build (vite)
-- **integration** (advisory): boots the full ephemeral stack and runs the contract and integration suites
+- **integration** (advisory): boots the full ephemeral stack and runs the contract and integration suites, then a Playwright smoke pass that loads every routed page and checks it renders, logs no console error, and scrolls to its last control
 - **nos-dialect** (advisory): boots the checked-in emulated-gear lab (a real Nokia SR Linux node and a real FRRouting node, `infra/nos-test/`) and runs the four driver-dialect suites against them; no HERD stack involved
-- **nightly** (scheduled, not on every PR): the heavier suites PR CI skips, contract, integration, e2e, a seeded headless locust load run, and the NOS lab's two via-stack feature suites (a real device driven through HERD's own reservation path). On failure it uploads compose and stack diagnostics plus any e2e failure artifacts (screenshot, page HTML, console log, traceback) as the `nightly-failure-artifacts` GitHub Actions artifact, 7-day retention.
+- **nightly** (scheduled, not on every PR): contract and integration again (the PR `integration` job runs them too), plus the heavier suites PR CI skips: the full e2e suite (PR CI runs only its smoke pass), a seeded headless locust load run, and the NOS lab's two via-stack feature suites (a real device driven through HERD's own reservation path). On failure it uploads compose and stack diagnostics plus any e2e failure artifacts (screenshot, page HTML, console log, traceback) as the `nightly-failure-artifacts` GitHub Actions artifact, 7-day retention.
 
 ## Documentation
 
