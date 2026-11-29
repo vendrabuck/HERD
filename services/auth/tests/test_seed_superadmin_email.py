@@ -142,14 +142,30 @@ def _record_texts(record: logging.LogRecord) -> list[str]:
     return [record.getMessage(), JSONFormatter("auth").format(record), repr(record.__dict__)]
 
 
-def _carries_none_of(value: str, record: logging.LogRecord) -> None:
-    """Neither the value, nor its stored form, nor any of its non-ASCII or
-    control characters appears in anything the record carries."""
+def _carries_none_of(value: str, record: logging.LogRecord, stored: str | None = None) -> None:
+    """Neither the value, nor its stored form when one is given, nor any of the
+    value's non-ASCII or control characters appears in anything the record
+    carries."""
     marks = {c for c in value if not c.isascii() or not c.isprintable()}
     for text in _record_texts(record):
         assert value not in text
+        if stored is not None:
+            assert stored not in text, (stored, text)
         for mark in marks:
             assert mark not in text, (mark, text)
+
+
+def _no_seed_record_names_the_email(caplog, raw: str, stored: str) -> None:
+    """The seed's own records (app.main) carry neither the configured value nor the
+    stored form. Every other service record leaves out the configured value when it
+    differs from the stored one; `create_user`'s INFO `User registered` line names
+    the stored email by design, as for every account registration creates, so the
+    stored form is not checked there."""
+    for record in _service_records(caplog):
+        if record.name == "app.main":
+            _carries_none_of(raw, record, stored=stored)
+        elif raw != stored:
+            _carries_none_of(raw, record)
 
 
 # --- the judge ---
@@ -346,8 +362,7 @@ async def test_an_accepted_value_is_seeded_in_the_form_registration_stores(kind,
         assert messages == []
     else:
         assert messages == [SEED_EMAIL_STORED_NORMALIZED_LOG]
-        for record in _service_records(caplog):
-            _carries_none_of(raw, record)
+    _no_seed_record_names_the_email(caplog, raw, stored)
 
 
 async def test_surrounding_white_space_is_trimmed_without_a_warning(caplog):
@@ -593,3 +608,4 @@ async def test_auth_starts_and_seeds_a_folded_email_in_its_stored_form(
 
     assert await _rows(private_db[1]) == [("root@corp.example", Role.SUPERADMIN)]
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    _no_seed_record_names_the_email(caplog, "root@corp\u3002example", "root@corp.example")
