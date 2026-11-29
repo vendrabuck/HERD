@@ -2,12 +2,14 @@
 
 Mirrors test_ai_status.py: skips when no AI provider is configured, asserts
 the structured response shape when one is and the stack reports the AI as
-enabled. Also covers the 503 (unconfigured) and 403 (non-admin) branches.
+enabled. Also covers the 503 (unconfigured) and 403 (non-admin) branches. On the
+AI mock stack (issue #1408) the answer is the mock's fixed identity, asserted
+exactly.
 """
 
 import httpx
 import pytest
-from _ai_helpers import ai_provider_configured
+from _ai_helpers import ai_provider_configured, require_ai_mock
 
 
 @pytest.mark.asyncio
@@ -75,3 +77,25 @@ async def test_template_identity_returns_shape_when_provider_configured(base_url
     assert isinstance(body["model"], str) and body["model"]
     assert body["confidence"] in ("low", "medium", "high")
     assert isinstance(body["reasoning"], str) and body["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_template_identity_on_the_mock_returns_the_scripted_identity(base_url, admin_token):
+    """The forced suggest_identity call through the real route: the template name
+    reaches the provider (the mock returns it as the model) and the tool input comes
+    back as the response body, field for field."""
+    require_ai_mock()
+    async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+        resp = await client.post(
+            f"{base_url}/ai/templates/suggest-identity",
+            json={"name": "EX4300", "description": "Juniper Networks EX Series switch"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "vendor": "HERD AI Mock",
+        "model": "EX4300",
+        "part_number": None,
+        "confidence": "low",
+        "reasoning": "herd-ai-mock: a fixed identity for every template",
+    }

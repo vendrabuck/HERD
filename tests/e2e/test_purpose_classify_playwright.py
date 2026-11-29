@@ -6,13 +6,18 @@ The button renders only on a terminal reservation with no suggestion, so each
 test books a reservation through the API and cancels it through the API, then
 drives the UI.
 
-What the real-stack test can prove depends on the stack: the gate and nightly
-stacks have the classifier off (the endpoint answers 503), a stack with an AI
-provider and AI_PURPOSE_CLASSIFICATION_ENABLED may answer 200 with any outcome.
-So the test captures the REAL response with expect_response and asserts the UI
-and an API read-back against whatever the backend actually said. It passes on
-either kind of stack and never skips on a seeded one (on an unseeded stack there is no device
-to book, so every test here skips, like the other device-gated e2e tests).
+What the real-stack test can prove depends on the stack. The gate, CI, and nightly
+stacks run the AI mock with the classifier on (issue #1408), so there the answer is
+known in advance and asserted exactly: a 200 `ok` whose top category is
+`qa_regression`, the category the fixture's purpose text names, which the mock picks
+(infra/ai-mock/ai_mock.py), shown as "QA and regression". It arrives at once, where
+a local model once took longer than this test's 15-second wait and failed the gate
+(2026-11-29). On any other stack the classifier may be off (503) or a real model may
+answer 200 with any outcome, so the test captures the REAL response with
+expect_response and asserts the UI and an API read-back against whatever the
+backend actually said. It never skips on a seeded stack (on an unseeded stack there
+is no device to book, so every test here skips, like the other device-gated e2e
+tests).
 
 The intercepted-response tests below fulfill the classify call in the browser
 with page.route, so the stack cannot be asked to produce a 200 ok. They assert
@@ -31,9 +36,14 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from playwright.sync_api import expect
 
+from tests.integration._ai_helpers import ai_mock_active
+
 from .conftest import HOST_BASE_URL, log_cleanup_failure, pw_api, pw_login
 
 WAIT_MS = 15000
+
+# The category the fixture's purpose text names, which the AI mock picks.
+MOCK_CATEGORY = "qa_regression"
 
 # Hand-mirrored from frontend/src/lib/purposeClassify.ts. A wording change
 # there must change these in the same PR; that is the point of asserting them.
@@ -104,7 +114,7 @@ def pw_cancelled_reservation(pw_page):
     now = datetime.now(timezone.utc)
     body = {
         "device_ids": [device["id"]],
-        "purpose": f"e2e classify now {uuid.uuid4().hex[:8]}",
+        "purpose": f"e2e classify now {MOCK_CATEGORY} {uuid.uuid4().hex[:8]}",
         "start_time": now.isoformat(),
         "end_time": (now + timedelta(minutes=30)).isoformat(),
     }
@@ -173,6 +183,20 @@ def test_classify_now_matches_the_real_backend_answer(pw_page, pw_cancelled_rese
     response = response_info.value
 
     readback = pw_api(pw_page, "GET", f"/reservations/{rid}").json()
+
+    if ai_mock_active():
+        assert response.status == 200, f"{response.status} {response.text()}"
+        body = response.json()
+        assert body["outcome"] == "ok", body
+        assert body["purpose_suggestion"]["top_category"] == MOCK_CATEGORY, body
+        expect(
+            pw_page.get_by_text(
+                f"Suggested category: {_category_label(MOCK_CATEGORY)}.", exact=True
+            )
+        ).to_be_visible(timeout=WAIT_MS)
+        assert readback["purpose_suggestion"]["top_category"] == MOCK_CATEGORY
+        expect(pw_page.get_by_role("button", name="Classify now", exact=True)).to_have_count(0)
+        return
 
     if response.status == 503:
         assert response.json()["detail"] == {"error": "purpose_classification_disabled"}

@@ -28,7 +28,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from _ai_helpers import ai_provider_configured
+from _ai_helpers import ai_mock_active, ai_mock_settings, ai_provider_configured
 from conftest import _psql
 
 pytestmark = pytest.mark.asyncio
@@ -54,17 +54,18 @@ def _reservation_body(device_id: str, *, future: bool = False) -> dict:
     }
 
 
-@pytest.mark.seeded_skip_ok("needs AI_* env")
+@pytest.mark.seeded_skip_ok("needs an AI provider; the AI mock stacks have one")
 @pytest.mark.timeout(60)
 async def test_cancelled_reservation_gets_a_suggestion_visible_in_admin_review(
     admin_client, fresh_device
 ):
     """A cancelled reservation is stamped eligible, the on-demand trigger
-    (issue #808) classifies it synchronously via the live AI provider, and
+    (issue #808) classifies it synchronously via the AI provider, and
     the suggestion surfaces on the admin review list (ADR 0013 point 10).
-    Skipped when no AI provider is configured on this host (nightly and the
-    plain gate stack have no AI_* env): the trigger would otherwise always
-    answer feature_off.
+    Skipped when no AI provider is configured on this host: the trigger would
+    otherwise always answer feature_off. On the AI mock stack (issue #1408: the
+    gates, CI, the nightly) the suggestion is the mock's scripted one: the purpose
+    text names no category, so the top category is `other`, from the mock model.
 
     `@pytest.mark.timeout(60)` overrides the suite's global `--timeout=30`:
     the trigger's own call to the orchestrator is bounded by
@@ -96,6 +97,13 @@ async def test_cancelled_reservation_gets_a_suggestion_visible_in_admin_review(
             "container"
         )
         assert trigger_body["purpose_suggestion"]["top_category"]
+        if ai_mock_active():
+            suggestion = trigger_body["purpose_suggestion"]
+            assert suggestion["top_category"] == "other", suggestion
+            assert suggestion["model"] == ai_mock_settings()["AI_MODEL"], suggestion
+            assert suggestion["rationale"] == (
+                "herd-ai-mock: the purpose text names no category"
+            ), suggestion
 
         deadline = asyncio.get_event_loop().time() + POLL_TIMEOUT_SECONDS
         found = None

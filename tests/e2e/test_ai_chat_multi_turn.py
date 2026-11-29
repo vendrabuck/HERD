@@ -17,6 +17,8 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from tests.integration._ai_helpers import ai_provider_configured
+
 WAIT = 30
 
 
@@ -28,12 +30,10 @@ def _chat_ui_enabled() -> bool:
 
 
 def _ai_provider_configured() -> bool:
-    """Same gate as tests/integration/_ai_helpers.py: anthropic needs a key OR a
+    """The gate of tests/integration/_ai_helpers.py: anthropic needs a key OR a
     base URL (a local Anthropic-compatible endpoint needs only the base URL);
-    openai_compat needs a base URL."""
-    if os.environ.get("AI_PROVIDER", "anthropic") == "openai_compat":
-        return bool(os.environ.get("AI_BASE_URL"))
-    return bool(os.environ.get("AI_API_KEY") or os.environ.get("AI_BASE_URL"))
+    openai_compat needs a base URL; the AI mock stack (issue #1408) has one."""
+    return ai_provider_configured()
 
 
 def _open_reservations(driver, base_url):
@@ -53,8 +53,8 @@ def _click_reservation_row(driver):
 
 
 @pytest.mark.seeded_skip_ok(
-    "AI provider is not configured on the gate or nightly stack; an environmental "
-    "gate no seed can satisfy"
+    "the chat UI is built only with VITE_AI_CHAT_ENABLED, which the CI and nightly "
+    "frontends leave off; an environmental gate no seed can satisfy"
 )
 def test_chat_tab_renders_thread_and_input(admin_browser, base_url, transient_reservation):
     """Open the AI Assistant tab, type a question, send it, and assert a

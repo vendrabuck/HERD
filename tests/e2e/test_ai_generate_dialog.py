@@ -81,8 +81,8 @@ def _open_ai_dialog(driver):
 
 
 @pytest.mark.seeded_skip_ok(
-    "AI provider is not configured on the gate or nightly stack; an environmental "
-    "gate no seed can satisfy"
+    "skips only on a stack with no AI provider; the gate, CI, and nightly stacks run "
+    "the AI mock (issue #1408)"
 )
 def test_use_ai_opens_dialog(logged_in_browser, base_url, ai_topology):
     """Clicking Use AI opens a dialog with a prompt textarea."""
@@ -93,8 +93,8 @@ def test_use_ai_opens_dialog(logged_in_browser, base_url, ai_topology):
 
 
 @pytest.mark.seeded_skip_ok(
-    "AI provider is not configured on the gate or nightly stack; an environmental "
-    "gate no seed can satisfy"
+    "skips only on a stack with no AI provider; the gate, CI, and nightly stacks run "
+    "the AI mock (issue #1408)"
 )
 def test_ai_generate_button_disabled_when_prompt_empty(logged_in_browser, base_url, ai_topology):
     """The Generate button is disabled until a prompt is typed."""
@@ -114,8 +114,8 @@ def test_ai_generate_button_disabled_when_prompt_empty(logged_in_browser, base_u
 
 
 @pytest.mark.seeded_skip_ok(
-    "AI provider is not configured on the gate or nightly stack; an environmental "
-    "gate no seed can satisfy"
+    "skips only on a stack with no AI provider; the gate, CI, and nightly stacks run "
+    "the AI mock (issue #1408)"
 )
 def test_ai_dialog_closes_via_escape(logged_in_browser, base_url, ai_topology):
     """Pressing Escape dismisses the AI dialog.

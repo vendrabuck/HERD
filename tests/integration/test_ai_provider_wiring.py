@@ -20,6 +20,13 @@ of the new config surface itself:
   mutate the running container's env, so we run this assertion conditionally:
   only when the env truly uses the keyless-local path on this host. On a host
   configured with a hosted-API key, the test skips with an informative message.
+  The AI mock stack (issue #1408) is such a keyless-local configuration.
+- On the AI mock stack the whole status payload is known in advance, from
+  docker-compose.ai-mock.yml, and is asserted exactly (issue #1408).
+
+The expected provider, model, and key are what the ai-orchestrator was started
+with: docker-compose.ai-mock.yml's literals on the AI mock stack, `.env` and the
+environment otherwise (_ai_helpers.stack_ai_setting).
 
 All tests run against the live stack at https://localhost; tests that need
 the live AI follow the same gating idiom as test_ai_assistant_tools.py.
@@ -27,12 +34,17 @@ the live AI follow the same gating idiom as test_ai_assistant_tools.py.
 
 from __future__ import annotations
 
-import os
 import uuid
 
 import httpx
 import pytest
-from _ai_helpers import ai_provider_configured
+from _ai_helpers import (
+    ai_mock_settings,
+    ai_provider_configured,
+    require_ai_mock,
+    stack_ai_setting,
+    stack_flag,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -88,7 +100,7 @@ async def test_ai_status_payload_shape_is_stable(base_url):
 
 
 async def test_ai_status_provider_matches_env(base_url):
-    """Compares the stack's reported provider against the .env value.
+    """Compares the stack's reported provider against the configured value.
 
     Drift here means the ai-orchestrator container has stale env (it reads
     AI_PROVIDER at compose-up time, not on /status request). This is the
@@ -96,11 +108,12 @@ async def test_ai_status_provider_matches_env(base_url):
     ai-orchestrator` does NOT re-read .env; `docker compose up -d
     ai-orchestrator` does.
     """
-    expected = (os.getenv("AI_PROVIDER", "").strip() or "anthropic").lower()
+    expected = (stack_ai_setting("AI_PROVIDER").strip() or "anthropic").lower()
     async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
         body = (await client.get(f"{base_url}/ai/status")).json()
     assert body["provider"] == expected, (
-        f"provider drift: .env says {expected!r}, /api/ai/status says {body['provider']!r}. "
+        f"provider drift: the stack was configured with {expected!r}, /api/ai/status says "
+        f"{body['provider']!r}. "
         "Recreate the ai-orchestrator container: docker compose up -d ai-orchestrator. "
         "If config.json was saved via the config UI it outranks env; update or clear "
         "the AI settings there instead."
@@ -109,13 +122,14 @@ async def test_ai_status_provider_matches_env(base_url):
 
 async def test_ai_status_model_matches_env(base_url):
     """Same drift detector as above, for AI_MODEL."""
-    expected_model = os.getenv("AI_MODEL", "").strip()
+    expected_model = stack_ai_setting("AI_MODEL").strip()
     if not expected_model:
         pytest.skip("AI_MODEL not set in env; cannot compare against status payload")
     async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
         body = (await client.get(f"{base_url}/ai/status")).json()
     assert body["model"] == expected_model, (
-        f"model drift: .env says {expected_model!r}, /api/ai/status says {body['model']!r}. "
+        f"model drift: the stack was configured with {expected_model!r}, /api/ai/status "
+        f"says {body['model']!r}. "
         "Recreate the ai-orchestrator container: docker compose up -d ai-orchestrator. "
         "If config.json was saved via the config UI it outranks env; update or clear "
         "the AI settings there instead."
@@ -199,12 +213,12 @@ async def test_anthropic_enabled_with_base_url_and_no_key(base_url):
     The .env on this stack may supply a key (hosted API) instead; in that case
     the keyless-local path is not exercised and we skip with a clear message.
     """
-    provider = (os.getenv("AI_PROVIDER", "").strip() or "anthropic").lower()
+    provider = (stack_ai_setting("AI_PROVIDER").strip() or "anthropic").lower()
     if provider != "anthropic":
         pytest.skip("Stack is not in anthropic mode; keyless-local only applies there")
 
-    key = os.getenv("AI_API_KEY", "").strip()
-    base = os.getenv("AI_BASE_URL", "").strip()
+    key = stack_ai_setting("AI_API_KEY").strip()
+    base = stack_ai_setting("AI_BASE_URL").strip()
     if key:
         pytest.skip(
             "AI_API_KEY is set on this host; the keyless-local path is not "
@@ -221,3 +235,23 @@ async def test_anthropic_enabled_with_base_url_and_no_key(base_url):
         "Anthropic against a local endpoint should be enabled on base_url alone."
     )
     assert body["provider"] == "anthropic"
+
+
+async def test_ai_status_on_the_mock_reports_the_configured_provider_exactly(base_url):
+    """The issue #1408 regression: on the AI mock stack, /api/ai/status reports the
+    provider, model, and feature flags docker-compose.ai-mock.yml configures, enabled
+    and not degraded (the provider constructed against the mock's base URL)."""
+    require_ai_mock()
+    settings = ai_mock_settings()
+    async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
+        body = (await client.get(f"{base_url}/ai/status")).json()
+    assert body == {
+        "enabled": True,
+        "provider": settings["AI_PROVIDER"],
+        "model": settings["AI_MODEL"],
+        "recipe_authoring": stack_flag("AI_RECIPE_AUTHORING_ENABLED"),
+        "degraded": False,
+        "reason": None,
+        "purpose_classification": stack_flag("AI_PURPOSE_CLASSIFICATION_ENABLED"),
+    }
+    assert body["purpose_classification"] is True

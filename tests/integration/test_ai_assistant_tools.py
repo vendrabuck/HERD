@@ -23,6 +23,15 @@ and `make test-integration-ai` runs them without -x, so one miss by a small
 local model cannot stop the rest of the integration suite. The non-owner 404
 test is not marked: its answer is decided before any model call.
 tests/unit/test_ai_model_marker_wiring.py pins the marking rule.
+
+Since issue #1408 the stacks that decide a result run on the scripted AI mock
+(tests/integration/_ai_helpers.py). There the `ai_model` tests skip (a script has
+no choices to judge), and the three `*_on_the_mock` tests below drive the same
+loop deterministically: the question carries a `herd-ai-mock:` directive, the mock
+makes the scripted tool calls, the product dispatches each to the real services,
+and the mock's next step reads the real tool result, so the exact tool sequence and
+answer prove that every result made the round trip. No gate runs the `ai_model`
+tests any more; they are the opt-in `make test-integration-ai`.
 """
 
 import uuid
@@ -30,7 +39,13 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from _ai_helpers import ai_provider_configured
+from _ai_helpers import (
+    ai_mock_module,
+    ai_mock_settings,
+    ai_provider_configured,
+    require_ai_mock,
+    skip_on_ai_mock,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -107,6 +122,7 @@ async def test_assistant_loop_response_shape_against_live_stack(
     assertion is on the response shape, not on model wording or tool count
     (the model is non-deterministic).
     """
+    skip_on_ai_mock()
     if not ai_provider_configured():
         pytest.skip("AI provider not configured on this host; live assistant loop not exercised")
 
@@ -188,6 +204,7 @@ async def test_assistant_write_flow_discovers_schema_first(
     """
     import os
 
+    skip_on_ai_mock()
     if not ai_provider_configured():
         pytest.skip("AI provider not configured on this host")
     if os.environ.get("AI_WRITE_TOOLS_ENABLED", "").lower() not in {"1", "true", "yes"}:
@@ -326,6 +343,7 @@ async def test_assistant_answers_a_herd_how_to_from_the_manual(
     more and the second answer is judged by the same assertions. A second miss
     in a row fails. Any other shape fails on the first turn.
     """
+    skip_on_ai_mock()
     if not ai_provider_configured():
         pytest.skip("AI provider not configured on this host; live docs lookup not exercised")
 
@@ -389,3 +407,116 @@ async def test_assistant_answers_a_herd_how_to_from_the_manual(
         f"documentation tool calls must not error: {calls}"
     )
     assert isinstance(body["answer"], str) and body["answer"].strip()
+
+
+# --- The same loop on the AI mock: scripted tool calls, real tools (issue #1408) ---
+
+
+async def _ask_on_the_mock(base_url, admin_token, reservation_id, question) -> dict:
+    async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+        resp = await client.post(
+            f"{base_url}/ai/reservations/{reservation_id}/assistant",
+            json={"question": question},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
+    body = resp.json()
+    assert body["model"] == ai_mock_settings()["AI_MODEL"]
+    assert body["stop_reason"] == "end_turn"
+    assert body["input_tokens"] > 0 and body["output_tokens"] > 0
+    return body
+
+
+async def test_assistant_tool_loop_on_the_mock_reads_the_device(
+    base_url, admin_token, admin_reservation
+):
+    """One scripted get_device call: dispatched to the real inventory, and its result
+    carried back, since the mock answers with the name it finds in that result."""
+    require_ai_mock()
+    reservation, device = admin_reservation
+
+    body = await _ask_on_the_mock(
+        base_url, admin_token, reservation["id"], f"herd-ai-mock:read {device['id']}"
+    )
+
+    assert [(c["name"], c["error"]) for c in body["tool_calls"]] == [("get_device", None)]
+    assert body["tool_iterations"] == 2
+    assert body["answer"] == f"herd-ai-mock answer: the device is named {device['name']}"
+    assert body["pending_apply"] is None
+    assert body["conversation_id"]
+
+
+async def test_assistant_write_flow_on_the_mock_runs_schema_propose_schedule(
+    base_url, admin_token, admin_reservation
+):
+    """The write tools end to end: the schema tool's allowed_keys (from inventory) let
+    the script propose a hostname, the proposal's version id (from inventory) is what
+    the script schedules, and pending_apply is set exactly when that schedule
+    succeeded. The fixture device's driver decides whether the dry run may be
+    scheduled; either answer is the scripted one for it."""
+    require_ai_mock()
+    if ai_mock_settings()["AI_WRITE_TOOLS_ENABLED"] != "true":
+        pytest.fail("docker-compose.ai-mock.yml must enable the write tools for this test")
+    reservation, device = admin_reservation
+
+    body = await _ask_on_the_mock(
+        base_url, admin_token, reservation["id"], f"herd-ai-mock:write {device['id']} demo-fw-1"
+    )
+
+    calls = body["tool_calls"]
+    assert [c["name"] for c in calls] == [
+        "get_device_config_schema",
+        "propose_config_change",
+        "schedule_config_apply",
+    ], body
+    assert calls[0]["error"] is None and calls[1]["error"] is None, calls
+    pending = body["pending_apply"]
+    if calls[2]["error"] is None:
+        assert body["answer"] == (
+            "herd-ai-mock answer: the dry run is scheduled; confirm it in the assistant tab"
+        )
+        assert pending is not None, "a scheduled dry run must surface pending_apply"
+        assert pending["dry_run"] is True
+        assert pending["device_id"] == device["id"]
+    else:
+        assert body["answer"] == "herd-ai-mock answer: the dry run could not be scheduled"
+        assert pending is None, "pending_apply set though the schedule was refused"
+
+
+async def test_assistant_docs_lookup_on_the_mock_reads_the_manual(
+    base_url, admin_token, admin_reservation
+):
+    """search_docs then read_doc of the first hit, against the manual the image
+    carries: an empty source registry in the container would answer no hit, a missing
+    page an error, and the answer names the title read_doc returned."""
+    require_ai_mock()
+    reservation, _device = admin_reservation
+
+    body = await _ask_on_the_mock(
+        base_url, admin_token, reservation["id"], "herd-ai-mock:docs ldap group sync"
+    )
+
+    calls = body["tool_calls"]
+    assert [(c["name"], c["error"]) for c in calls] == [
+        ("search_docs", None),
+        ("read_doc", None),
+    ], calls
+    assert "herd-manual" in calls[1]["arguments_summary"], calls
+    prefix = "herd-ai-mock answer: according to the manual page "
+    assert body["answer"].startswith(prefix), body["answer"]
+    assert body["answer"] != prefix + "None"
+
+
+async def test_assistant_without_a_directive_on_the_mock_gets_the_default_answer(
+    base_url, admin_token, admin_reservation
+):
+    require_ai_mock()
+    reservation, _device = admin_reservation
+
+    body = await _ask_on_the_mock(
+        base_url, admin_token, reservation["id"], "What devices are in this reservation?"
+    )
+
+    assert body["tool_calls"] == []
+    assert body["tool_iterations"] == 1
+    assert body["answer"] == ai_mock_module().DEFAULT_ANSWER
