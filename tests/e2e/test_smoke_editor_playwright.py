@@ -389,8 +389,9 @@ def test_reopen_shows_the_saved_canvas_with_readable_labels(pw_page, lab, editor
         expect(label.get_by_text("L1", exact=True)).to_be_visible()
         # TOPO-UI-6: a line whose devices a path joins is green with its hop count.
         expect(label.get_by_text(re.compile(r"^\d+ hops$"))).to_be_visible(timeout=WAIT_MS)
-        # TOPO-UI-19: every label text meets 4.5:1 against its background.
-        problems = contrast_problems(label)
+        # TOPO-UI-19: every label text meets 4.5:1 against its background:
+        # the layer badge, the port pair, and the status, three texts.
+        problems = contrast_problems(label, min_texts=3)
         assert not problems, problems
 
 
@@ -429,8 +430,10 @@ def test_a_bundle_opens_from_the_keyboard_and_lists_its_lines(pw_page, lab, clea
         hops = container.get_by_text(re.compile(r"^\d+ hops$"))
         expect(hops).to_have_count(2, timeout=WAIT_MS)
         expect(container.get_by_text("uncabled port", exact=True)).to_have_count(1)
-        # TOPO-UI-19: the badge and every listed text meet 4.5:1, in a bundle too.
-        problems = contrast_problems(container)
+        # TOPO-UI-19: the badge and every listed text meet 4.5:1, in a bundle
+        # too: the badge's count and word, and each member's port pair, layer
+        # pill, and status, eleven texts.
+        problems = contrast_problems(container, min_texts=11)
         assert not problems, problems
         pw_click_for_response(
             pw_page,

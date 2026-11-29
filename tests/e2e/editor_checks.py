@@ -15,13 +15,20 @@ served inside the browser.
   `Loading canvas...` cover gone.
 - `label_contrasts` and `contrast_problems` measure what TOPO-UI-19 promises,
   each canvas label text at 4.5:1 or better against what is behind it, from
-  the computed styles: the text color, and the background colors from the
-  text's element up to the first opaque one, composited over white when none
-  is opaque. Colors are converted by the browser's own canvas, so any CSS
-  color syntax (`rgb`, `oklch`, a keyword) reads the same. Limits: `opacity`,
-  filters, background images, and text shadows are not taken into account;
-  each element with its own text is judged by its own color, so a child span
-  with another color is judged on its own.
+  the computed styles: the text's fill color (`-webkit-text-fill-color`,
+  which computes to `color` unless set), its alpha multiplied by the
+  `opacity` of the element and of every ancestor, and the background colors
+  from the text's element up to the first opaque one, composited over white
+  when none is opaque. Colors are converted by the browser's own canvas, so
+  any CSS color syntax (`rgb`, `oklch`, a keyword) reads the same. A `filter`
+  other than `none` on the element or an ancestor is reported as a problem,
+  not measured. `contrast_problems` also fails when it measured fewer texts
+  than the caller expects (`min_texts`). Limits: `opacity` fades the text
+  only, not the backgrounds it is judged against; background images and text
+  shadows are not taken into account; a covering element is not looked for
+  (labels may sit under a floating bar); each element with its own text is
+  judged by its own color, so a child span with another color is judged on
+  its own.
 - `flow_position` converts a point on the screen to the canvas coordinates
   React Flow stores, from the canvas's box and its viewport transform, the way
   React Flow's `screenToFlowPosition` does.
@@ -154,7 +161,18 @@ _LABEL_COLORS_JS = r"""
       if (bg[3] > 0) backgrounds.push(bg);
       if (bg[3] === 255) break;
     }
-    out.push({ text, color: rgba(getComputedStyle(el).color), backgrounds });
+    let alpha = 1;
+    for (let a = el; a; a = a.parentElement) alpha *= Number(getComputedStyle(a).opacity);
+    const filtered = [];
+    for (let a = el; a; a = a.parentElement) {
+      const f = getComputedStyle(a).filter;
+      if (f !== 'none') filtered.push(`${f} on ${a.tagName.toLowerCase()}`);
+    }
+    const style = getComputedStyle(el);
+    const fill = style.webkitTextFillColor;
+    const color = rgba(fill);
+    color[3] = color[3] * alpha;
+    out.push({ text, color, backgrounds, filters: filtered });
   }
   return out;
 }
@@ -202,6 +220,8 @@ class LabelContrast:
     color: RGB
     background: RGB
     ratio: float
+    # Each `filter` other than none on the text's element or an ancestor.
+    filters: tuple[str, ...] = ()
 
 
 def label_contrasts(locator) -> list[LabelContrast]:
@@ -210,9 +230,8 @@ def label_contrasts(locator) -> list[LabelContrast]:
     for entry in locator.evaluate(_LABEL_COLORS_JS):
         background = backdrop(entry["backgrounds"])
         color = over(entry["color"], background)
-        out.append(
-            LabelContrast(entry["text"], color, background, contrast_ratio(color, background))
-        )
+        ratio = contrast_ratio(color, background)
+        out.append(LabelContrast(entry["text"], color, background, ratio, tuple(entry["filters"])))
     return out
 
 
@@ -220,16 +239,28 @@ def _hex(rgb: RGB) -> str:
     return "#" + "".join(f"{round(v):02x}" for v in rgb)
 
 
-def contrast_problems(locator, minimum: float = MIN_TEXT_CONTRAST) -> list[str]:
-    """Every text inside `locator` under `minimum`, or one problem when there is no text."""
+def contrast_problems(locator, minimum: float = MIN_TEXT_CONTRAST, min_texts: int = 1) -> list[str]:
+    """Every text inside `locator` under `minimum` or under a filter, and a
+    problem when fewer than `min_texts` texts were measured (one alone, when
+    there is no text at all)."""
     contrasts = label_contrasts(locator)
     if not contrasts:
         return ["no rendered text to measure"]
-    return [
-        f"{c.text!r}: {_hex(c.color)} on {_hex(c.background)} is {c.ratio:.2f}:1, under {minimum}:1"
-        for c in contrasts
-        if c.ratio < minimum
-    ]
+    problems = []
+    if len(contrasts) < min_texts:
+        problems.append(
+            f"measured {len(contrasts)} texts, expected at least {min_texts}: "
+            f"{[c.text for c in contrasts]}"
+        )
+    for c in contrasts:
+        if c.ratio < minimum:
+            problems.append(
+                f"{c.text!r}: {_hex(c.color)} on {_hex(c.background)} is {c.ratio:.2f}:1, "
+                f"under {minimum}:1"
+            )
+        for f in c.filters:
+            problems.append(f"{c.text!r}: under filter {f}, which this check cannot measure")
+    return problems
 
 
 _FLOW_POSITION_JS = r"""

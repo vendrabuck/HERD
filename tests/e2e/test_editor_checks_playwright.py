@@ -173,6 +173,74 @@ def test_hidden_text_is_skipped_and_nested_text_is_judged_by_its_own_color(pw_pa
     assert len(problems) == 1 and problems[0].startswith("'2': #d1d5db on #ffffff"), problems
 
 
+def _wrapped(page, outer: str, inner: str):
+    """A black-on-white `x` inside #root, with style `inner` on #root and
+    style `outer` on a wrapper above it, outside the measured element."""
+    return _labels(
+        page,
+        f"<div style='background:#ffffff;{outer}'><div id='root' style='{inner}'>"
+        "<span style='color:#000000'>x</span></div></div>",
+    )
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner", "faded"),
+    [
+        pytest.param("opacity:0.1", "", True, id="faint-ancestor-outside-the-root"),
+        pytest.param("opacity:0.5", "opacity:0.5", True, id="two-halves-multiply"),
+        pytest.param("", "opacity:0.1", True, id="faint-root"),
+        pytest.param("opacity:0.9", "", False, id="slightly-faded-still-readable"),
+        pytest.param("", "", False, id="opaque"),
+    ],
+)
+def test_opacity_up_the_ancestor_chain_fades_the_text(pw_page, outer, inner, faded):
+    problems = contrast_problems(_wrapped(pw_page, outer, inner))
+    if faded:
+        assert len(problems) == 1 and problems[0].startswith("'x': #"), problems
+    else:
+        assert problems == [], problems
+    # Two halves are a quarter: black at alpha 0.25 over white is #bfbfbf.
+    if outer == inner == "opacity:0.5":
+        [measured] = label_contrasts(_wrapped(pw_page, outer, inner))
+        assert measured.color == pytest.approx((191.25,) * 3, abs=0.6)
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner"),
+    [
+        pytest.param("filter:opacity(0)", "", id="ancestor-filter"),
+        pytest.param("", "filter:blur(2px)", id="root-filter"),
+    ],
+)
+def test_a_filter_is_reported_not_measured(pw_page, outer, inner):
+    problems = contrast_problems(_wrapped(pw_page, outer, inner))
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("'x': under filter "), problems
+    assert problems[0].endswith(", which this check cannot measure"), problems
+    assert contrast_problems(_wrapped(pw_page, "filter:none", "")) == []
+
+
+def test_the_text_fill_color_is_what_is_judged(pw_page):
+    white_fill = (
+        "<div id='root' style='background:#ffffff'>"
+        "<span style='color:#000000;-webkit-text-fill-color:#ffffff'>x</span></div>"
+    )
+    problems = contrast_problems(_labels(pw_page, white_fill))
+    assert problems == ["'x': #ffffff on #ffffff is 1.00:1, under 4.5:1"], problems
+    black_fill = (
+        "<div id='root' style='background:#ffffff'>"
+        "<span style='color:#ffffff;-webkit-text-fill-color:#000000'>x</span></div>"
+    )
+    assert contrast_problems(_labels(pw_page, black_fill)) == []
+
+
+def test_fewer_texts_than_expected_is_a_problem(pw_page):
+    two = "<div id='root'><span style='color:#000'>a</span><span style='color:#000'>b</span></div>"
+    assert contrast_problems(_labels(pw_page, two), min_texts=2) == []
+    problems = contrast_problems(_labels(pw_page, two), min_texts=3)
+    assert problems == ["measured 2 texts, expected at least 3: ['a', 'b']"], problems
+
+
 def test_a_label_without_text_is_a_problem(pw_page):
     root = _labels(pw_page, "<div id='root'><span style='color:#000'></span></div>")
     assert contrast_problems(root) == ["no rendered text to measure"]
