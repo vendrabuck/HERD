@@ -56,6 +56,10 @@ Limits (the scanner's own Limits in test_pg_live_gate_wiring.py apply too):
 - pytest named through a variable (`$(PYTEST) tests/e2e/`) is not seen at all; a
   make function in a recipe (`$(if ...)`, `$(@:test-%=%)`) is read as one opaque word,
   so a test path built by one is classified by its literal text.
+- A word that still holds a variable after `:=` expansion (`$$TESTS`, `$(FILES)`
+  assigned with `=`, a make function) is not read as a test path; a run whose only
+  paths are such words fails as unclassified (read conservatively), and one with a
+  literal path beside them is classified by the literal path alone.
 - A loop variable or a make function as a service name is taken to mean every entry
   of `SERVICES`; which list the loop iterates is not read.
 - A word that only mentions pytest (`grep -r pytest`, `pip install pytest`) is read
