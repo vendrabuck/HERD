@@ -2,7 +2,8 @@
 
 `tests/e2e/editor_checks.py` decides what fails a topology editor journey in
 the smoke pass (console and request watching, the canvas-ready wait, the label
-contrast, the drop-point conversion, the pointer drag), and
+contrast, the drop-point conversion, the room beside a node, the pointer drag
+and its covered-handle check), and
 `tests/e2e/editor_lab.py` how the journeys' stack objects are torn down. These
 tests run each against pages served inside a real Chromium (a Playwright
 route on a made-up origin, or `set_content`) and against `httpx.MockTransport`,
@@ -23,18 +24,27 @@ import json
 
 import httpx
 import pytest
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from tests.integration._topology_teardown import TopologyTeardownError, delete_topology_checked
 
 from .editor_checks import (
+    BESIDE_GAP_PX,
+    EDGE_MARGIN_PX,
     JourneyWatch,
     backdrop,
     contrast_problems,
     contrast_ratio,
     drag_to_canvas,
+    drop_point_beside,
     flow_position,
     label_contrasts,
+    pointer_drag,
+    pointer_target,
+    viewport_scale,
+    viewport_transform,
     wait_canvas_ready,
+    wait_viewport_still,
 )
 from .editor_lab import Cleanup, Lab, LabDevice, StackApi
 from .smoke_routes import AllowedResponse
@@ -250,6 +260,183 @@ def test_drag_to_canvas_drops_the_cards_data_at_the_point(pw_page):
     assert json.loads(dropped["data"]) == {"id": "dev-1"}
     assert dropped["x"] == pytest.approx(300 + 120, abs=1)
     assert dropped["y"] == pytest.approx(100 + 80, abs=1)
+
+
+# Two React Flow-like nodes with a 10x10 handle each (a handle carries its own
+# data-id, as React Flow's do); with `cover`, node b is painted over node a's
+# handle, the overlap #1303's first CI run hit. The page records every mouse
+# event as (type, x, y, the target's id).
+_HANDLES_PAGE = """<!doctype html><html><body style='margin:0'>
+<div class='react-flow__node' data-id='a' style='position:absolute;left:100px;top:100px;
+  width:200px;height:100px;background:#dbeafe'>
+  <div id='ha' class='react-flow__handle' data-id='1-a-right-source' style='position:absolute;
+    left:195px;top:45px;width:10px;height:10px;background:#555'></div></div>
+<div class='react-flow__node' data-id='b' style='position:absolute;left:{b_left}px;top:100px;
+  width:200px;height:100px;background:#e0e7ff'>
+  <div id='hb' class='react-flow__handle' data-id='1-b-left-source' style='position:absolute;
+    left:-5px;top:45px;width:10px;height:10px;background:#555'></div></div>
+<script>
+  window.events = [];
+  for (const type of ['mousedown', 'mousemove', 'mouseup']) {{
+    document.addEventListener(type, (e) => {{
+      window.events.push([type, e.clientX, e.clientY, e.target.id || e.target.dataset.id]);
+    }});
+  }}
+</script></body></html>"""
+
+
+def _handles(page, *, cover: bool):
+    page.set_content(_HANDLES_PAGE.format(b_left=250 if cover else 400))
+    return page.locator("#ha"), page.locator("#hb")
+
+
+def test_pointer_target_is_the_center_of_an_uncovered_element(pw_page):
+    ha, hb = _handles(pw_page, cover=False)
+    assert pointer_target(ha) == pytest.approx((300, 150))
+    assert pointer_target(hb) == pytest.approx((400, 150))
+
+
+def test_pointer_target_names_the_element_covering_the_center(pw_page):
+    ha, _ = _handles(pw_page, cover=True)
+    with pytest.raises(AssertionError) as info:
+        pointer_target(ha)
+    assert str(info.value).startswith(
+        'the pointer at (300, 150) would press div.react-flow__node in [data-id="b"], '
+        'not div.react-flow__handle in [data-id="a"], which it covers'
+    ), str(info.value)
+
+
+def test_pointer_drag_presses_the_source_moves_in_steps_and_releases_on_the_target(pw_page):
+    ha, hb = _handles(pw_page, cover=False)
+    pointer_drag(pw_page, ha, hb, steps=5)
+    events = pw_page.evaluate("window.events")
+    pressed = [e for e in events if e[0] == "mousedown"]
+    released = [e for e in events if e[0] == "mouseup"]
+    assert pressed == [["mousedown", 300, 150, "ha"]], events
+    assert released == [["mouseup", 400, 150, "hb"]], events
+    # React Flow starts a connection only after the pointer moves past its
+    # drag threshold: two stepped legs of 5 moves each, none a jump.
+    moves = [e for e in events if e[0] == "mousemove"]
+    assert len(moves) >= 10, events
+    xs = [e[1] for e in events[events.index(pressed[0]) : events.index(released[0])]]
+    assert max(b - a for a, b in zip(xs, xs[1:], strict=False)) <= 10, xs
+
+
+def test_pointer_drag_on_a_covered_handle_fails_before_pressing(pw_page):
+    ha, hb = _handles(pw_page, cover=True)
+    with pytest.raises(
+        AssertionError, match=r'would press div.react-flow__node in \[data-id="b"\]'
+    ):
+        pointer_drag(pw_page, ha, hb)
+    assert [e for e in pw_page.evaluate("window.events") if e[0] != "mousemove"] == []
+
+
+# A canvas whose viewport zooms on the wheel the way d3-zoom does for React
+# Flow: by 2 ** (-deltaY * 0.002) around the pointer, clamped to 0.5..2. The
+# node sits at canvas (100, 50), 200x100; the pane is 800x400 at (0, 100).
+_ZOOM_PAGE = """<!doctype html><html><body style='margin:0'>
+<div class='react-flow' style='position:absolute;left:0;top:100px;width:800px;height:400px;
+  overflow:hidden'>
+  <div class='react-flow__pane' style='position:absolute;inset:0'></div>
+  <div class='react-flow__viewport' style='position:absolute;left:0;top:0;
+    transform-origin:0 0'>
+    <div id='node' style='position:absolute;left:100px;top:50px;width:{width}px;height:100px;
+      background:#dbeafe'></div></div></div>
+<script>
+  const flow = document.querySelector('.react-flow');
+  const viewport = document.querySelector('.react-flow__viewport');
+  let k = {zoom}, tx = 0, ty = 0;
+  const apply = () => {{
+    viewport.style.transform = `translate(${{tx}}px, ${{ty}}px) scale(${{k}})`;
+  }};
+  apply();
+  window.wheels = 0;
+  flow.addEventListener('wheel', (e) => {{
+    e.preventDefault();
+    window.wheels += 1;
+    const r = flow.getBoundingClientRect();
+    const px = e.clientX - r.left, py = e.clientY - r.top;
+    const next = Math.min(2, Math.max(0.5, k * Math.pow(2, -e.deltaY * 0.002)));
+    tx = px - (px - tx) * next / k;
+    ty = py - (py - ty) * next / k;
+    k = next;
+    apply();
+  }}, {{ passive: false }});
+</script></body></html>"""
+
+
+def _zoom_canvas(page, *, zoom: float, width: int = 200):
+    page.set_content(_ZOOM_PAGE.format(zoom=zoom, width=width))
+    return page.locator("#node"), page.locator(".react-flow__pane")
+
+
+def _assert_room_beside(node, pane, point, gap=BESIDE_GAP_PX):
+    nbox, pbox = node.bounding_box(), pane.bounding_box()
+    x, y = point
+    assert x == pytest.approx(nbox["x"] + nbox["width"] + gap - pbox["x"])
+    assert y == pytest.approx(nbox["y"] - pbox["y"])
+    # A node of the same size dropped there is wholly inside the pane.
+    assert x + nbox["width"] + EDGE_MARGIN_PX <= pbox["width"], (point, nbox, pbox)
+
+
+def test_drop_point_beside_zooms_out_with_the_wheel_until_a_node_fits(pw_page):
+    node, pane = _zoom_canvas(pw_page, zoom=2)
+    point = drop_point_beside(pw_page, node, pane)
+    # At zoom 2 the node is 400 px wide: no room for another beside it in
+    # 800 px. 2 * 0.758 ** 3 = 0.871 is the first zoom with room.
+    assert pw_page.evaluate("window.wheels") == 3
+    assert viewport_scale(pw_page) == pytest.approx(2 * 2**-1.2, abs=0.001)
+    _assert_room_beside(node, pane, point)
+
+
+def test_drop_point_beside_leaves_the_zoom_alone_when_there_is_room(pw_page):
+    node, pane = _zoom_canvas(pw_page, zoom=1)
+    point = drop_point_beside(pw_page, node, pane)
+    assert pw_page.evaluate("window.wheels") == 0
+    _assert_room_beside(node, pane, point)
+
+
+@pytest.mark.parametrize(
+    "zoom",
+    [
+        # 5 wheel steps take 2 exactly to the minimum, the step budget.
+        pytest.param(2, id="from-the-maximum-zoom"),
+        # The third step reaches the minimum; a fourth would change nothing,
+        # so the helper must stop there rather than wait for a change.
+        pytest.param(1, id="from-zoom-1"),
+    ],
+)
+def test_drop_point_beside_fails_when_even_the_minimum_zoom_has_no_room(pw_page, zoom):
+    node, pane = _zoom_canvas(pw_page, zoom=zoom, width=900)
+    with pytest.raises(AssertionError, match=r"^no room beside the node after \d wheel zoom-outs"):
+        drop_point_beside(pw_page, node, pane)
+    assert viewport_scale(pw_page) == pytest.approx(0.5)
+
+
+_MOVING_VIEWPORT_PAGE = """<!doctype html><html><body style='margin:0'>
+<div class='react-flow'><div class='react-flow__viewport'></div></div>
+<script>
+  const viewport = document.querySelector('.react-flow__viewport');
+  let frame = 0;
+  const step = () => {
+    frame += 1;
+    viewport.style.transform = `translate(${frame}px, 0px)`;
+    if (frame < FRAMES) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+</script></body></html>"""
+
+
+def test_wait_viewport_still_returns_after_the_viewport_stops_moving(pw_page):
+    pw_page.set_content(_MOVING_VIEWPORT_PAGE.replace("FRAMES", "30"))
+    wait_viewport_still(pw_page, timeout=5_000)
+    assert viewport_transform(pw_page) == "matrix(1, 0, 0, 1, 30, 0)"
+
+
+def test_wait_viewport_still_times_out_while_the_viewport_keeps_moving(pw_page):
+    pw_page.set_content(_MOVING_VIEWPORT_PAGE.replace("FRAMES", "100000"))
+    with pytest.raises(PlaywrightTimeoutError):
+        wait_viewport_still(pw_page, timeout=800)
 
 
 # --- console and request watching over a journey ----------------------------

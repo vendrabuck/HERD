@@ -39,7 +39,9 @@ Cleanup: each test's topologies and reservations go in its `cleanup`
 (reservations cancelled first, then topologies deleted, checked); the pointer
 build's topology is kept for the reopen test and removed at the module's end
 before the lab, whose teardown deletes cables before devices through the
-checked helpers. A run leaves one CANCELLED reservation row.
+checked helpers. When the pointer build saved nothing, the reopen test saves
+its own copy of that canvas through the API, in its own `cleanup`. A run
+leaves one CANCELLED reservation row.
 """
 
 from __future__ import annotations
@@ -54,7 +56,9 @@ from .editor_checks import (
     JourneyWatch,
     contrast_problems,
     drag_to_canvas,
+    drop_point_beside,
     flow_position,
+    pointer_drag,
     wait_canvas_ready,
 )
 from .editor_lab import Cleanup, Lab, StackApi, device_node, line
@@ -172,18 +176,11 @@ def _open(page, path: str) -> None:
 
 
 def _draw_line(page, source_id: str, source_side: str, target_id: str, target_side: str):
-    """Drag with the pointer from one node's handle to another's."""
+    """Drag with the pointer from one node's handle to another's; fails first,
+    naming the element on top, when something covers either handle."""
     source = page.locator(f'[data-id="{source_id}"] .react-flow__handle-{source_side}')
     target = page.locator(f'[data-id="{target_id}"] .react-flow__handle-{target_side}')
-    sbox, tbox = source.bounding_box(), target.bounding_box()
-    assert sbox and tbox, "the node handles did not render"
-    sx, sy = sbox["x"] + sbox["width"] / 2, sbox["y"] + sbox["height"] / 2
-    tx, ty = tbox["x"] + tbox["width"] / 2, tbox["y"] + tbox["height"] / 2
-    page.mouse.move(sx, sy)
-    page.mouse.down()
-    page.mouse.move((sx + tx) / 2, (sy + ty) / 2, steps=5)
-    page.mouse.move(tx, ty, steps=5)
-    page.mouse.up()
+    pointer_drag(page, source, target)
 
 
 def _edge_label(page, port_label: str):
@@ -253,12 +250,20 @@ def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
         pane = pw_page.locator(".react-flow__pane")
         box = pane.bounding_box()
         assert box, "the canvas pane has no box"
-        # Right of the equipment panel (16 px in, 224 px wide), above the
-        # minimap, 360 px apart so the two nodes do not overlap.
-        drops = [(box["width"] * 0.35, box["height"] * 0.3)]
-        drops.append((drops[0][0] + 360, drops[0][1]))
         expected: dict[str, dict] = {}
-        for device, (x, y) in zip((a, b), drops, strict=True):
+        for device in (a, b):
+            if device is a:
+                # Right of the equipment panel (16 px in, 224 px wide), above
+                # the minimap.
+                x, y = box["width"] * 0.35, box["height"] * 0.3
+            else:
+                # The canvas fits its view when the first node appears on an
+                # empty canvas, zoomed in as far as it goes around that node,
+                # so a fixed offset from the first drop can land the second
+                # device on top of the first and over its handle (#1303's
+                # first CI run). Drop it beside the first, clear of it, after
+                # zooming out as a user would until there is room.
+                x, y = drop_point_beside(pw_page, _device_group(pw_page, a), pane)
             pw_page.locator("#eq-search").fill(device.name)
             card = _palette_card(pw_page, device)
             expect(card).to_have_count(1, timeout=WAIT_MS)
@@ -324,14 +329,33 @@ def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
     editor_session.saved = (topology_id, edge)
 
 
+def _saved_line_canvas(lab: Lab) -> tuple[dict, dict]:
+    """The devices and the line the pointer journey saves, at fixed positions:
+    devices a and b and one L1 line on the lab's first cable, both ports
+    cabled (TOPO-WIRE-3). Returns the canvas and its line."""
+    edge = line("e-1", ("n-a", lab.a.ports[0], "right"), ("n-b", lab.b.ports[0], "left"), "L1")
+    edge["data"]["portsCabled"] = True
+    nodes = [device_node("n-a", lab.a, 100, 150), device_node("n-b", lab.b, 500, 150)]
+    return {"nodes": nodes, "edges": [edge]}, edge
+
+
 @pytest.mark.timeout(45)
-def test_reopen_shows_the_saved_canvas_with_readable_labels(pw_page, lab, editor_session):
-    """A fresh page loads the pointer-built topology: its nodes, its line, its labels."""
-    if editor_session.saved is None:
-        pytest.skip(
-            "not run: test_build_and_save_a_topology_by_pointer saved no topology, and reports why"
-        )
-    topology_id, edge = editor_session.saved
+def test_reopen_shows_the_saved_canvas_with_readable_labels(pw_page, lab, editor_session, cleanup):
+    """A fresh page loads a saved topology: its nodes, its line, its labels.
+
+    It reopens the topology `test_build_and_save_a_topology_by_pointer` saved
+    when that journey got as far as its read-back. When it did not (it failed,
+    or this test runs alone), this test first saves a topology with the same
+    devices and the same line through the API (`_saved_line_canvas`) instead
+    of skipping: the pointer journey reports its own failure once, and a skip
+    would fail the smoke step a second time while hiding what a reopen shows.
+    Only the source of the topology differs; the checks below are the same.
+    """
+    if editor_session.saved is not None:
+        topology_id, edge = editor_session.saved
+    else:
+        canvas, edge = _saved_line_canvas(lab)
+        topology_id = cleanup.topology(lab.name("reopen"), canvas)
 
     with JourneyWatch(pw_page, HOST_BASE_URL):
         _open(pw_page, f"/topology/{topology_id}")
