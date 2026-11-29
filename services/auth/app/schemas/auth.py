@@ -136,6 +136,50 @@ def registration_refusal_code(candidate: str) -> str | None:
     return None
 
 
+# The codes registration_email_verdict answers for a refused address (issue
+# #1400, startup seed). "not_an_email" is every refusal of `EmailStr` itself
+# (no `@`, a reserved domain such as `.local` or `.test`, an unsafe character, a
+# value over its length bound); "not_ascii" is the ASCII rule of
+# `_email_is_ascii_as_stored`; "other" is the fallback for a refusal this
+# function does not know: no input reaches it today, and it appears only if the
+# email field gains a rule not listed here.
+REGISTRATION_EMAIL_REFUSAL_CODES = ("not_an_email", "not_ascii", "other")
+
+# The start of every message `EmailStr` refuses an address with (pydantic's
+# `validate_email`).
+_EMAILSTR_REFUSAL_PREFIX = "value is not a valid email address"
+
+
+def registration_email_verdict(candidate: str) -> tuple[str | None, str | None]:
+    """How RegisterRequest's email field judges `candidate` (issue #1400, startup
+    seed): `(stored, None)` when it takes it, `stored` being the address the field
+    produces and `create_user` stores, else `(None, code)` with one of
+    REGISTRATION_EMAIL_REFUSAL_CODES.
+
+    Run through RegisterRequest's validator on that one field, as
+    registration_refusal_code does for the password, so the seed and
+    registration cannot drift: `EmailStr` normalizes first (surrounding white
+    space trimmed, a "Name <address>" form reduced to the address, the domain
+    lower-cased and IDNA-processed, so a punycode `xn--` domain is decoded to
+    Unicode and a fullwidth letter or full stop is mapped to ASCII, and the local
+    part NFC-normalized), and then `_email_is_ascii_as_stored` judges the
+    normalized address with `email_is_ascii`. A model-level validator is not run;
+    tests/test_main.py fails if RegisterRequest gains one."""
+    try:
+        validated = RegisterRequest.__pydantic_validator__.validate_assignment(
+            RegisterRequest.model_construct(), "email", candidate
+        )
+    except ValidationError as exc:
+        error = exc.errors(include_url=False, include_input=False)[0]
+        if error["type"] == "value_error":
+            if str(error.get("ctx", {}).get("error", "")) == EMAIL_NOT_ASCII_MESSAGE:
+                return None, "not_ascii"
+            if error["msg"].startswith(_EMAILSTR_REFUSAL_PREFIX):
+                return None, "not_an_email"
+        return None, "other"
+    return validated.email, None
+
+
 def login_password_max_length(auth_method: AuthMethod) -> int:
     """The longest login password, in characters, the mode's judge takes (IAM-LOGIN-3).
 

@@ -146,13 +146,16 @@ async def superadmin_exists(db: AsyncSession) -> bool:
     return result.scalar_one_or_none() is not None
 
 
-async def email_registered(db: AsyncSession, email: str) -> bool:
-    """Whether an account with this login email exists, reading the id only.
+async def email_registered(db: AsyncSession, *emails: str) -> bool:
+    """Whether an account holds any of these login emails, reading the id only.
 
     The startup seed's existence check (issue #1261); see superadmin_exists.
-    Callers that need the account itself use get_user_by_email.
+    Each email is compared exactly, as registration's pre-check compares
+    (get_user_by_email). The seed passes the value as configured and the
+    address registration would store (issue #1400), so it finds an account
+    holding either. Callers that need the account itself use get_user_by_email.
     """
-    result = await db.execute(select(User.id).where(User.email == email))
+    result = await db.execute(select(User.id).where(User.email.in_(emails)).limit(1))
     return result.scalar_one_or_none() is not None
 
 
@@ -578,15 +581,17 @@ def email_is_ascii(email: str) -> bool:
     part and domain, is ASCII (issue #1400; owner decisions of 2026-11-25 for a
     single sign-on first login and of 2026-11-28 for local registration).
 
-    The ONE predicate for both paths: `_first_login_refusal` calls it on the
-    email claim exactly as it will be stored, and `RegisterRequest` on the
-    address `EmailStr` produced, which is also what is stored (its domain is
-    IDNA-decoded, so a punycode `xn--` domain is judged in its Unicode form).
-    Each path judges the value its row will hold. A non-ASCII email could be a
-    visible look-alike of another account's (a Cyrillic or fullwidth letter, a
-    combining mark), which the case-insensitive collision checks would not
-    catch. LDAP provisioning, the startup seed, and every path that does not
-    create an account (a login, a profile edit) do not call it."""
+    The ONE predicate for every path that applies the rule: `_first_login_refusal`
+    calls it on the email claim exactly as it will be stored, and `RegisterRequest`
+    on the address `EmailStr` produced, which is also what is stored (its domain is
+    IDNA-decoded, so a punycode `xn--` domain is judged in its Unicode form). The
+    startup superadmin seed (owner decision of 2026-11-29) reaches it through
+    `RegisterRequest`'s email field (`registration_email_verdict`), so it judges
+    and stores what registration would. Each path judges the value its row will
+    hold. A non-ASCII email could be a visible look-alike of another account's (a
+    Cyrillic or fullwidth letter, a combining mark), which the case-insensitive
+    collision checks would not catch. LDAP provisioning and every path that does
+    not create an account (a login, a profile edit) do not call it."""
     return email.isascii()
 
 
