@@ -433,11 +433,20 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
 
 
 def landmark_problem(page, landmark: Landmark) -> str | None:
-    """None when the landmark is visible (and shows its `value`, when it names one)."""
+    """None when the landmark is visible (and shows its `value`, when it names one).
+
+    A landmark must match exactly one element (the visibility wait fails at
+    once on a strict-mode violation). When the wait fails and the landmark
+    matches more than one element, the problem says how many, rather than the
+    wait's own first line, which hides that cause.
+    """
     locator = locate(page, landmark)
     try:
         expect(locator).to_be_visible(timeout=PAGE_TIMEOUT_MS)
     except (AssertionError, PlaywrightError) as exc:
+        count = locator.count()
+        if count > 1:
+            return f"{landmark.kind} {landmark.name!r} matches {count} elements, not one"
         return f"{landmark.kind} {landmark.name!r} did not render: {_first_line(exc)}"
     if landmark.value:
         try:

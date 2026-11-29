@@ -429,6 +429,32 @@ def test_a_missing_landmark_fails_the_page(pw_page, monkeypatch):
     )
 
 
+def test_a_landmark_that_matches_twice_says_so(pw_page, monkeypatch):
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
+    page_html = _layout(
+        f"<div style='{SCROLLS}'><h1>Settings</h1><h2>Settings</h2><button>Save</button></div>"
+    )
+    _serve(pw_page, page_html)
+    assert _check(pw_page) == ["heading 'Settings' matches 2 elements, not one"]
+    # Two headings that render 1.5 s in, well after network idle (500 ms
+    # without a request), while the visibility wait is running.
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 4_000)
+    late = _layout(
+        f"<div id='w' style='{SCROLLS}'><button>Save</button></div>"
+        "<script>setTimeout(() => { for (const tag of ['h1', 'h2']) {"
+        "const h = document.createElement(tag); h.textContent = 'Settings';"
+        "document.getElementById('w').prepend(h); } }, 1500);</script>"
+    )
+    _serve(pw_page, late)
+    assert _check(pw_page) == ["heading 'Settings' matches 2 elements, not one"]
+    # One match that is not visible did not render; it is not a duplicate.
+    monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
+    _serve(pw_page, _settings(SCROLLS, tail="<div class='canvas' style='display:none'></div>"))
+    problems = _check(pw_page, Landmark("css", ".canvas"))
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("css '.canvas' did not render: "), problems
+
+
 def test_a_counted_heading_matches_with_its_count(pw_page):
     counted = _route("/inventory").landmark
     for heading in (
