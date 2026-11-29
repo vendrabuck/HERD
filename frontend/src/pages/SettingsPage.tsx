@@ -145,7 +145,7 @@ export function SettingsPage() {
   return (
     // The app shell clips the Outlet (AppLayout: flex-1 overflow-hidden), so the
     // page owns its scroll container like every other content page (#1260).
-    <div className="h-full overflow-y-auto">
+    <div>
       <div className="p-6 max-w-2xl">
         <h1 className="text-xl font-semibold mb-4">Settings</h1>
 
