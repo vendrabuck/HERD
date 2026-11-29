@@ -88,7 +88,8 @@ def live_children() -> set[int]:
         try:
             with open(f"/proc/self/task/{tid}/children") as f:
                 pids |= {int(p) for p in f.read().split()}
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # A thread that ended between the listing and the read.
             continue
     return pids
 
