@@ -55,6 +55,7 @@ from playwright.sync_api import expect
 from .conftest import HOST_BASE_URL, pw_click_for_response, pw_login, pw_token, pw_tracked_page
 from .editor_checks import (
     JourneyWatch,
+    boxes_intersect,
     contrast_problems,
     drag_to_canvas,
     drop_point_beside,
@@ -75,6 +76,11 @@ WAIT_MS = 15_000
 # reads (about six significant digits; at most 0.002 on a React Flow 13.0.3
 # stand-in at three window sizes).
 DROP_TOLERANCE = 0.05
+# A drawn line is longer than this, in canvas units (the path's own
+# coordinates). The reopen canvas's line spans at least the gap between its
+# nodes: 80 screen px at zoom 2 or less for the pointer journey's, so 40 or
+# more, and about 184 for `_saved_line_canvas`'s (nodes 216 wide in CI).
+MIN_LINE_LENGTH = 10
 # The first drop lands at least this far right of the equipment panel.
 PANEL_CLEARANCE_PX = 40
 # The lab's two cables join port index 0 to 0 and 1 to 1 of devices a and b.
@@ -383,6 +389,16 @@ def test_reopen_shows_the_saved_canvas_with_readable_labels(pw_page, lab, editor
             expect(_device_group(pw_page, device)).to_be_visible(timeout=WAIT_MS)
         expect(pw_page.locator(".react-flow__node")).to_have_count(2)
         expect(pw_page.locator(".react-flow__edge")).to_have_count(1)
+        # The line is drawn: a path with no NaN in it and a real length.
+        path = pw_page.locator(".react-flow__edge-path").first
+        drawn = path.get_attribute("d")
+        assert drawn and "NaN" not in drawn, drawn
+        length = path.evaluate("(p) => p.getTotalLength()")
+        assert length > MIN_LINE_LENGTH, (drawn, length)
+        # The saved positions are far apart, so the nodes do not stack.
+        box_a, box_b = (_device_group(pw_page, d).bounding_box() for d in (lab.a, lab.b))
+        assert box_a and box_b, "a device node has no box"
+        assert not boxes_intersect(box_a, box_b), (box_a, box_b)
         port_label = f"{edge['data']['source_port_name']} - {edge['data']['target_port_name']}"
         label = _edge_label(pw_page, port_label)
         expect(label).to_have_count(1, timeout=WAIT_MS)

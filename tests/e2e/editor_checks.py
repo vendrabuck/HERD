@@ -301,6 +301,17 @@ def floating_box(locator) -> dict:
     return box
 
 
+def boxes_intersect(one: dict, other: dict) -> bool:
+    """Whether two boxes (x, y, width, height) share any area; boxes that only
+    touch along an edge do not."""
+    return (
+        one["x"] < other["x"] + other["width"]
+        and other["x"] < one["x"] + one["width"]
+        and one["y"] < other["y"] + other["height"]
+        and other["y"] < one["y"] + one["height"]
+    )
+
+
 def drag_to_canvas(card, pane, x: float, y: float) -> None:
     """Drag `card` with the pointer and drop it at (x, y) inside `pane`'s box."""
     card.drag_to(pane, target_position={"x": x, "y": y})

@@ -33,6 +33,7 @@ from .editor_checks import (
     EDGE_MARGIN_PX,
     JourneyWatch,
     backdrop,
+    boxes_intersect,
     contrast_problems,
     contrast_ratio,
     drag_to_canvas,
@@ -300,6 +301,24 @@ def test_flow_position_inverts_the_viewport_transform(pw_page):
     # Canvas point (100, 50) is drawn at 40 + 10 + 2*100, 30 + 20 + 2*50.
     assert flow_position(pw_page, 250, 150) == pytest.approx({"x": 100, "y": 50})
     assert flow_position(pw_page, 50, 50) == pytest.approx({"x": 0, "y": 0})
+
+
+@pytest.mark.parametrize(
+    ("other", "overlap"),
+    [
+        pytest.param({"x": 150, "y": 50, "width": 100, "height": 100}, True, id="corner-overlap"),
+        pytest.param({"x": 120, "y": 20, "width": 10, "height": 10}, True, id="inside"),
+        pytest.param({"x": 0, "y": 0, "width": 400, "height": 400}, True, id="around"),
+        pytest.param({"x": 200, "y": 0, "width": 100, "height": 100}, False, id="touching-right"),
+        pytest.param({"x": 100, "y": 100, "width": 100, "height": 100}, False, id="touching-below"),
+        pytest.param({"x": 300, "y": 0, "width": 100, "height": 100}, False, id="apart-in-x"),
+        pytest.param({"x": 150, "y": 150, "width": 100, "height": 100}, False, id="apart-in-y"),
+    ],
+)
+def test_boxes_intersect_only_on_shared_area(other, overlap):
+    box = {"x": 100, "y": 0, "width": 100, "height": 100}
+    assert boxes_intersect(box, other) is overlap
+    assert boxes_intersect(other, box) is overlap
 
 
 _DRAG_PAGE = """<!doctype html><html><body style='margin:0'>
