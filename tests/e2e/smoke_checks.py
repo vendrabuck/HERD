@@ -19,7 +19,9 @@ found, as text, empty when the page is sound. It fails a page when:
   above, in the same window; a caller excuses one by method, path, and status
   (`AllowedResponse`, each with a reason);
 - the page's last control cannot be brought into view with the mouse wheel,
-  the invariant #1260 pinned at unit level in
+  or a control whose centre is below the viewport has no scroll container
+  around it in a document that does not scroll, the invariant #1260 pinned
+  at unit level in
   `frontend/src/test/pages/pageScrollContainer.test.tsx` (see
   `last_control_problem`), unless the caller names why the page is exempt.
 
@@ -159,6 +161,14 @@ def _first_line(exc: BaseException) -> str:
 # last control is the candidate whose bottom edge is lowest at load. A scroll
 # container here is an element whose computed overflow-y is auto or scroll and
 # whose content is taller than its box.
+#
+# Before it marks anything it returns an error when a control's centre is
+# below the viewport while none of the control's ancestors (inside the root or
+# not) is a scroll container and the document does not scroll: nothing can
+# bring that control into view, so the page fails without the wheel being
+# turned, even when an inner list elsewhere on the page holds a lower control
+# and scrolls (the #1260 defect beside a long list, #1303 review). The lowest
+# such control is the one named.
 _MARK_LAST_CONTROL_JS = r"""
 (rootSelector) => {
   const root = rootSelector ? document.querySelector(rootSelector) : document.body;
@@ -198,9 +208,46 @@ _MARK_LAST_CONTROL_JS = r"""
     }
     return chain;
   };
+  // Whether the document itself scrolls: the viewport takes the root
+  // element's overflow, or the body's when the root element's is visible.
+  const documentScrolls = () => {
+    const doc = document.scrollingElement || document.documentElement;
+    const html = document.documentElement;
+    const source = getComputedStyle(html).overflowY === 'visible' && document.body
+      ? document.body : html;
+    const overflow = getComputedStyle(source).overflowY;
+    return overflow !== 'hidden' && overflow !== 'clip' && doc.scrollHeight > doc.clientHeight + 1;
+  };
+  const heldByAScroller = (el) => {
+    for (let a = el.parentElement; a; a = a.parentElement) {
+      if (scrolls(a)) return true;
+    }
+    return documentScrolls();
+  };
+  const controls = [...root.querySelectorAll(CONTROLS)].filter((el) => shown(el) && !outOfFlow(el));
+  // A control whose centre is below the viewport, with no scroll container
+  // among its ancestors and a document that does not scroll, can never be
+  // scrolled to, whatever else the wheel moves (an inner list under the wheel
+  // point can hold the lowest control and still scroll). The lowest such
+  // control is reported.
+  let stranded = null;
+  for (const el of controls) {
+    if (heldByAScroller(el)) continue;
+    const box = el.getBoundingClientRect();
+    const centre = box.top + box.height / 2;
+    if (centre >= window.innerHeight && (!stranded || centre > stranded.centre)) {
+      stranded = { el, centre };
+    }
+  }
+  if (stranded) {
+    return {
+      error: `the control ${describe(stranded.el)} cannot be reached with the mouse wheel: ` +
+        `its centre is at y=${Math.round(stranded.centre)}, below the ${window.innerHeight} px ` +
+        'viewport, and no scroll container holds it',
+    };
+  }
   const candidates = new Map();
-  for (const el of root.querySelectorAll(CONTROLS)) {
-    if (!shown(el) || outOfFlow(el)) continue;
+  for (const el of controls) {
     const chain = scrollChain(el);
     if (chain.length >= 2) {
       const nested = chain[chain.length - 2];
@@ -295,6 +342,11 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     animation frames after each, until the control is reachable (_REACH_JS),
     or STILL_STEPS steps in a row leave it where it was, or MAX_WHEEL_STEPS
     steps have run. `root_selector` None measures the whole document.
+
+    A control no scroll container holds and whose centre is below the viewport
+    fails the page before the wheel is turned (_MARK_LAST_CONTROL_JS). When the
+    marked control leaves the page during the scroll, it is marked again once;
+    a second departure, or no control left to mark, fails the page.
     """
     info = page.evaluate(_MARK_LAST_CONTROL_JS, root_selector)
     if info.get("error"):
@@ -311,7 +363,12 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
         if state.get("gone"):
             if remarked:
                 return f"the last control, {info['label']}, left the page while it was scrolled"
+            label = info["label"]
             info = page.evaluate(_MARK_LAST_CONTROL_JS, root_selector)
+            if info.get("error"):
+                return info["error"]
+            if info.get("none"):
+                return f"the last control, {label}, left the page while it was scrolled"
             remarked = True
             continue
         if state["reachable"]:

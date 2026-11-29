@@ -19,6 +19,8 @@ nothing to any stack.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from . import smoke_checks
@@ -88,14 +90,19 @@ def test_a_page_that_owns_its_scroll_container_passes(pw_page):
     assert _check(pw_page) == []
 
 
+def _stranded(label: str) -> re.Pattern[str]:
+    """The exact problem for a control nothing can scroll into view."""
+    return re.compile(
+        rf"the control {re.escape(label)} cannot be reached with the mouse wheel: its centre "
+        r"is at y=\d+, below the 720 px viewport, and no scroll container holds it"
+    )
+
+
 def test_the_1260_shape_fails_on_the_unreachable_last_control(pw_page):
     _serve(pw_page, _settings(NO_SCROLL))
     problems = _check(pw_page)
     assert len(problems) == 1, problems
-    assert problems[0].startswith(
-        'the last control, button "Save", cannot be reached with the mouse wheel: '
-    ), problems
-    assert problems[0].endswith("its scroll containers are: none"), problems
+    assert _stranded('button "Save"').fullmatch(problems[0]), problems
 
 
 def test_a_disabled_last_control_without_pointer_events_is_still_found(pw_page):
@@ -123,7 +130,8 @@ def test_dialogs_fixed_boxes_and_hidden_controls_are_not_the_last_control(pw_pag
     )
     _serve(pw_page, _settings(NO_SCROLL, tail=tail))
     problems = _check(pw_page)
-    assert len(problems) == 1 and 'the last control, button "Save",' in problems[0], problems
+    assert len(problems) == 1, problems
+    assert _stranded('button "Save"').fullmatch(problems[0]), problems
 
 
 def test_a_nested_scroll_container_stands_for_its_controls(pw_page):
@@ -142,6 +150,91 @@ def test_a_nested_scroll_container_stands_for_its_controls(pw_page):
     assert 'its scroll containers are: div "Row 0' in problems[0], problems
 
 
+def _transfer_list(wrapper_style: str) -> str:
+    """A page with TransferList's shape (frontend/src/components/ui/TransferList.tsx,
+    `overflow-y-auto max-h-64`): a 256 px list of 120 rows under the wheel
+    point, and Save below the fold."""
+    rows = "".join(
+        f"<button style='display:block;height:32px'>Device {i}</button>" for i in range(120)
+    )
+    return _layout(
+        f"<div style='{wrapper_style}'><div style='padding:24px'><h1>Settings</h1>"
+        "<div style='height:150px'></div>"
+        f"<div style='max-height:256px;overflow-y:auto'>{rows}</div>"
+        "<div style='height:600px'></div><button>Save</button></div></div>"
+    )
+
+
+def test_an_inner_list_under_the_wheel_does_not_hide_the_1260_shape(pw_page):
+    # Without the page's own scroll container the list's last row is the
+    # lowest control and the wheel scrolls the list to it, but Save, which no
+    # scroll container holds, can never come into view.
+    _serve(pw_page, _transfer_list(NO_SCROLL))
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    assert _stranded('button "Save"').fullmatch(problems[0]), problems
+
+
+def test_a_control_only_a_scroll_container_outside_the_root_holds_is_not_stranded(pw_page):
+    # The column around #main-content scrolls instead of the page's wrapper:
+    # Save is held by a scroll container, just not one inside the root.
+    html = (
+        _settings(NO_SCROLL)
+        .replace("height:100vh;overflow:hidden", "height:100vh;overflow-y:auto")
+        .replace("id='main-content' style='flex:1;overflow:hidden'", "id='main-content'")
+    )
+    _serve(pw_page, html)
+    assert _check(pw_page) == []
+
+
+def test_a_control_cut_by_the_fold_is_judged_by_its_centre(pw_page):
+    # Nothing scrolls. The 40 px Save straddles the 720 px bottom edge (the
+    # 48 px header and 40 px heading sit above the spacer): with its centre at
+    # y=710 it can be pointed at and passes; at y=730 it fails.
+    for centre, fails in ((710, False), (730, True)):
+        spacer = centre - 20 - 48 - 40
+        html = _layout(
+            "<div><h1 style='height:40px;margin:0'>Settings</h1>"
+            f"<div style='height:{spacer}px'></div>"
+            "<button style='display:block;height:40px;margin:0'>Save</button></div>"
+        )
+        _serve(pw_page, html)
+        problems = _check(pw_page)
+        if fails:
+            assert len(problems) == 1, problems
+            assert _stranded('button "Save"').fullmatch(problems[0]), problems
+        else:
+            assert problems == [], problems
+
+
+def _swapped_on_scroll(swap: str) -> str:
+    """A scrolling page whose only control, Save, is changed by `swap` (a
+    script statement on `save`, the button) on the wrapper's first scroll."""
+    return _layout(
+        f"<div id='w' style='{SCROLLS}'><h1>Settings</h1><div style='height:1500px'></div>"
+        "<button id='save'>Save</button></div>"
+        "<script>const w = document.getElementById('w'); let done = false;"
+        "w.addEventListener('scroll', () => { if (done) return; done = true;"
+        f"const save = document.getElementById('save'); {swap} }});</script>"
+    )
+
+
+def test_a_last_control_replaced_while_scrolling_is_marked_again(pw_page):
+    # A re-render that swaps the control for a new element (which does not
+    # carry the old one's mark): it is marked again and reached.
+    replace = (
+        "const again = document.createElement('button'); again.textContent = 'Save';"
+        "save.replaceWith(again);"
+    )
+    _serve(pw_page, _swapped_on_scroll(replace))
+    assert _check(pw_page) == []
+    # Removed with no control left to mark: the page fails.
+    _serve(pw_page, _swapped_on_scroll("save.remove();"))
+    assert _check(pw_page) == [
+        'the last control, button "Save", left the page while it was scrolled'
+    ]
+
+
 def test_a_page_outside_the_layout_scrolls_with_the_document(pw_page):
     html = (
         "<!doctype html><html><body style='margin:0'><h1>Settings</h1>"
@@ -152,7 +245,8 @@ def test_a_page_outside_the_layout_scrolls_with_the_document(pw_page):
     clipped = html.replace("<body style='margin:0'>", "<body style='margin:0;overflow:hidden'>")
     _serve(pw_page, clipped)
     problems = _check(pw_page, in_layout=False)
-    assert len(problems) == 1 and 'button "Sign in"' in problems[0], problems
+    assert len(problems) == 1, problems
+    assert _stranded('button "Sign in"').fullmatch(problems[0]), problems
 
 
 def test_a_scroll_exempt_page_is_not_scrolled(pw_page):
