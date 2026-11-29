@@ -170,6 +170,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
     // The parent topology's node must never reach the canvas in live-edit mode.
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).not.toContain("parent-node");
     // The live-edit bar is shown for an editable (ACTIVE) fork.
@@ -427,6 +428,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
     );
+    await waitForCanvasReady();
 
     // The read-only as-built bar and toolbar badge are shown, and the editable
     // commit affordance is absent.
