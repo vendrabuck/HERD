@@ -414,6 +414,37 @@ def test_console_errors_and_uncaught_exceptions_fail_the_page_and_warnings_do_no
     assert not any("warning" in p or "info" in p for p in problems), problems
 
 
+def test_an_error_logged_while_the_wheel_turns_fails_the_page(pw_page):
+    # The listeners stay attached through the last-control check: the page
+    # logs its error only once the wheel scrolls it.
+    script = (
+        "document.querySelector('main > div').addEventListener('scroll', () => "
+        "console.error('scrolled boom'), { once: true });"
+    )
+    _serve(pw_page, _with_script(script))
+    assert _check(pw_page) == [f"console error: scrolled boom (at {ORIGIN}/settings)"]
+    # Not scrolled (an exempt page), the same page logs nothing.
+    assert _check(pw_page, scroll_exempt="not scrolled in this test") == []
+
+
+def test_a_request_that_fails_after_the_load_event_still_fails_the_page(pw_page):
+    # The data request starts 250 ms after `load`: the wait for network idle
+    # (no request for 500 ms) is still running then, so its 500 lands inside
+    # the checks' window; a wait for `load` alone would end the checks first
+    # on this short page, whose Save needs no scrolling.
+    script = (
+        "window.addEventListener('load', () => "
+        "setTimeout(() => fetch('/api/late').catch(() => {}), 250));"
+    )
+    page_html = _layout(
+        f"<div style='{SCROLLS}'><h1>Settings</h1><button>Save</button>"
+        f"<script>{script}</script></div>"
+    )
+    _serve(pw_page, page_html, api={"/api/late": 500})
+    problems = _check(pw_page)
+    assert "GET /api/late answered 500" in problems, problems
+
+
 def test_a_known_console_error_is_excused_by_its_exact_text_only(pw_page, monkeypatch):
     monkeypatch.setitem(smoke_checks.KNOWN_CONSOLE_ERRORS, "boom", "test")
     _serve(pw_page, _with_script("console.error('boom'); console.error('boom!')"))

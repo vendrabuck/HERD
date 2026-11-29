@@ -81,6 +81,17 @@ class FakeStack:
         return [r.url.path for r in self.requests if r.method == method]
 
 
+def _form_fields(content: bytes) -> dict[str, str]:
+    """The plain (non-file) fields of a multipart/form-data body."""
+    fields = {}
+    for part in content.split(b"\r\n--"):
+        head, _, body = part.partition(b"\r\n\r\n")
+        if b"Content-Disposition: form-data;" in head and b"filename=" not in head:
+            name = head.split(b'name="', 1)[1].split(b'"', 1)[0].decode()
+            fields[name] = body.decode()
+    return fields
+
+
 def _objects(stack: FakeStack) -> SmokeObjects:
     return SmokeObjects(
         API, PACKAGE, transport=httpx.MockTransport(stack.handle), in_use_wait_seconds=0.0
@@ -98,8 +109,14 @@ def test_ensure_creates_each_object_once_and_fills_every_placeholder():
     for kind in ("device", "template", "topology", "group", "device_group"):
         assert values[f"{kind}_id"] == f"id-{kind}"
         assert values[f"{kind}_name"] == (f"smoke-1303-{kind.replace('_', '-')}-{objects.suffix}")
-    # Each object links the one it depends on, and the driver is the package given.
+    # Each object links the one it depends on, and the driver is the package
+    # given, uploaded as a Management driver.
     assert PACKAGE in stack.bodies["driver"]
+    assert _form_fields(stack.bodies["driver"]) == {
+        "name": f"smoke-1303-driver-{objects.suffix}",
+        "connection_type": "Management",
+        "description": "smoke pass driver (issue #1303)",
+    }
     assert stack.bodies["template"]["driver_id"] == "id-driver"
     assert stack.bodies["template"]["template_type"] == "device"
     assert stack.bodies["device"]["template_id"] == "id-template"
