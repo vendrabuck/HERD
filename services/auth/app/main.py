@@ -32,7 +32,7 @@ from app.routers.internal import router as internal_router
 from app.routers.ldap_sync import router as ldap_sync_router
 from app.routers.oidc import router as oidc_router
 from app.routers.tokens import router as tokens_router
-from app.schemas.auth import registration_email_verdict, registration_refusal_code
+from app.schemas.auth import registration_refusal_code, superadmin_seed_email_verdict
 from app.services.ldap_service import log_ldap_startup_problems
 from app.tasks.ldap_sync_loop import (
     effective_interval_seconds,
@@ -73,7 +73,7 @@ SEED_EMAIL_REFUSED_LOG = (
     "The superadmin account was not created; set a value that registration "
     "accepts and recreate auth."
 )
-# The text logged for each code registration_email_verdict answers; the code
+# The text logged for each code superadmin_seed_email_verdict answers; the code
 # itself goes out as the line's `reason`. tests/test_seed_superadmin_email.py
 # (test_every_email_refusal_code_has_its_text) requires a text for every code
 # and pins the ASCII one to registration's own message.
@@ -86,14 +86,16 @@ SEED_EMAIL_RULE_TEXT = {
 
 # The one WARNING the seed logs when it creates the superadmin with an email
 # that differs from the configured value (issue #1400): the account holds the
-# address registration would store, and login compares emails exactly
+# address registration would store (or, for a reserved or dotless domain, the
+# seed's fallback stores in the same way), and login compares emails exactly
 # (IAM-LOGIN-1), so the configured spelling is not the one to sign in with.
 # Fixed text, never the value.
 SEED_EMAIL_STORED_NORMALIZED_LOG = (
     "SUPERADMIN_EMAIL was stored as registration stores it, which differs from "
     "the configured value (the domain in lower case and IDNA-mapped, the part "
-    "before the @ NFC-normalized, a display name dropped). Sign in with that "
-    "form, and set SUPERADMIN_EMAIL to it for the tools that read the setting."
+    "before the @ NFC-normalized and a role name such as Postmaster in lower "
+    "case, a display name dropped). Sign in with that form, and set "
+    "SUPERADMIN_EMAIL to it for the tools that read the setting."
 )
 
 
@@ -150,10 +152,13 @@ async def _seed_superadmin() -> None:
 
     The email and the password are held to registration's rules (issues #1400
     and #1450), so the account is one `POST /register` would have created and
-    the configured password is one `POST /login` takes. The email is judged and
-    stored in the form registration stores (registration_email_verdict). The
-    checks run only while no superadmin exists: a stack that already has its
-    superadmin, whatever its email, never judges the values and never logs
+    the configured password is one `POST /login` takes, with one exception by
+    owner decision (option C, 2026-11-29): an otherwise acceptable ASCII address
+    on a reserved or dotless domain such as `corp.local` or `localhost`, which
+    registration refuses. The email is judged and stored in the form
+    registration stores (superadmin_seed_email_verdict). The checks run only
+    while no superadmin exists: a stack that already has its superadmin,
+    whatever its email, never judges the values and never logs
     about them. The email is judged before the existence check of the email,
     the password after it, so an email already held by an account (as
     configured, or in the stored form) is the WARNING below and the password
@@ -187,9 +192,10 @@ async def _seed_superadmin() -> None:
             return
 
         # Issue #1400: judged first, as registration judges its schema before
-        # the collision pre-check, so only a value EmailStr accepted (no NUL,
-        # no lone surrogate, no control character) ever reaches a query.
-        stored_email, email_refusal = registration_email_verdict(email)
+        # the collision pre-check, so only a value EmailStr or the fallback's
+        # ASCII label rule accepted (no NUL, no lone surrogate, no control
+        # character) ever reaches a query.
+        stored_email, email_refusal = superadmin_seed_email_verdict(email)
         if email_refusal is not None:
             _refuse_seed_email(email_refusal)
         else:

@@ -315,7 +315,11 @@ login (IAM-LDAP-8).
   IAM-REG-2). On 2026-11-29 the owner extended it to the startup superadmin seed
   ("the startup superadmin seed (`SUPERADMIN_EMAIL`) must get the same ASCII email rule
   as registration and OIDC first login"): the seed judges and stores the value through
-  registration's own email field (IAM-BOOT-7). LDAP provisioning has no such rule. The
+  registration's own email field (IAM-BOOT-7), and, by the owner's option C the same
+  day, also accepts an ASCII address on a reserved or dotless domain such as
+  `corp.local`, which registration refuses, when the part before the `@` passes that
+  field and the domain is made of ASCII host-name labels; every such address is one
+  first login accepts too. LDAP provisioning has no such rule. The
   username follows the owner's option C (an owner decision, amended into this record
   in phase 3): the configured claim (default `preferred_username`) when it matches the
   ASCII allowlist `^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$` in full (1 to 100 characters,
@@ -1539,4 +1543,4 @@ a wrong `code_verifier` (`invalid_grant`), accepted the right one, and echoed th
 | D4 recovery (added 2026-11-18, issue #1399) | option (a): superadmin-only routes, API only, a bulk issuer rewrite and a single-identity relink (the "unlink so the next login links afresh" done in one step that names the new subject, since a bare unlink plus the next login cannot link without matching by email); from the review the same day, (A) refused identities kept as relink candidates, confirmed out of band, (B) colliding account ids named by the rewrite, (C) keyed fingerprints in the audit lines | the recovery routes, between phases 5b and 6 |
 | D4 email, option (a) (added 2026-11-25, issue #1400) | a first login's email must be ASCII, else `email_invalid` (`email_missing` when the callback drops a claim holding a control character); chosen over a TR39 confusable skeleton (option (b)) and over recording the gap (option (c)), for symmetry with option C; an ASCII email imitating an account that already holds a non-ASCII one is not decided and stays open | the fix for issue #1400 |
 | D4 email at local registration (added 2026-11-28, issue #1400) | the same ASCII rule on `POST /register`, judged by the same predicate after `EmailStr` decodes the domain; LDAP left out, since the directory is trusted the way the provider is | the second fix for issue #1400 |
-| D4 email at the startup seed (added 2026-11-29, issue #1400) | `SUPERADMIN_EMAIL` judged by registration's own email field and stored in the form registration stores; a refused value seeds no superadmin and logs one ERROR, and auth still starts (the supervisor's choice of behavior the same day) | the third fix for issue #1400 |
+| D4 email at the startup seed (added 2026-11-29, issue #1400) | `SUPERADMIN_EMAIL` judged by registration's own email field and stored in the form registration stores, except that an ASCII address on a reserved or dotless domain (`corp.local`, `localhost`) is accepted when its part before the `@` passes that field and its domain is ASCII host-name labels (owner option C, the same day); a refused value seeds no superadmin and logs one ERROR, and auth still starts (the supervisor's choice of behavior the same day) | the third fix for issue #1400 |

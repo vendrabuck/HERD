@@ -2,12 +2,16 @@
 (issue #1400, owner decision 2026-11-29; IAM-BOOT-7).
 
 The invariant: the seed never creates an account whose email `POST /register` would
-have refused, and the account it creates holds the address registration would
-store. The seed judges the value through RegisterRequest's own email field
-(`registration_email_verdict`), so `EmailStr` normalizes it first (a punycode
+have refused, but for one narrow fallback (owner option C, 2026-11-29: an ASCII
+address on a reserved or dotless domain such as `corp.local`, tested over its space
+in tests/test_seed_superadmin_email_fallback.py), and the account it creates holds
+the address registration would store. The seed judges the value through
+RegisterRequest's own email field (`registration_email_verdict`, inside
+`superadmin_seed_email_verdict`), so `EmailStr` normalizes it first (a punycode
 domain decoded to Unicode, a fullwidth domain letter or full stop mapped to ASCII,
-the domain lower-cased, the part before the `@` NFC-normalized) and then the one
-ASCII predicate, `auth_service.email_is_ascii`, judges the normalized form.
+the domain lower-cased, the part before the `@` NFC-normalized and a role mailbox
+name such as `Postmaster` lower-cased) and then the one ASCII predicate,
+`auth_service.email_is_ascii`, judges the normalized form.
 
 A refused value creates nothing, logs one fixed ERROR naming the setting and a
 fixed reason code (never the value), and startup continues. The rule judges only
@@ -35,6 +39,7 @@ from app.schemas.auth import (
     REGISTRATION_EMAIL_REFUSAL_CODES,
     RegisterRequest,
     registration_email_verdict,
+    superadmin_seed_email_verdict,
 )
 from app.services import auth_service
 from app.services.auth_service import create_user
@@ -65,15 +70,21 @@ NOT_AN_EMAIL = {
     "two-at-signs": "a@b@corp.example",
     "no-local-part": "@corp.example",
     "no-domain": "admin@",
-    "dotless-domain": "admin@localhost",
-    "reserved-local-domain": "admin@herd.local",
-    "reserved-test-domain": "admin@lab.test",
     "trailing-dot": "admin@corp.example.",
     "ip-literal": "admin@[192.0.2.1]",
     "quoted-local-part": '"admin"@corp.example',
     "embedded-newline": "admin@corp.example\nx",
     "lone-surrogate": "ad\udcffmin@corp.example",
     "over-2048-characters": "a" * 2049 + "@corp.example",
+}
+
+# Values registration refuses for a reserved or dotless domain alone, which the
+# seed's fallback takes (owner option C, 2026-11-29), with the address it stores.
+# tests/test_seed_superadmin_email_fallback.py tests the fallback over its space.
+RESERVED_OR_DOTLESS = {
+    "dotless-domain": ("admin@localhost", "admin@localhost"),
+    "reserved-local-domain": ("admin@herd.local", "admin@herd.local"),
+    "reserved-test-domain": ("admin@lab.test", "admin@lab.test"),
 }
 
 # What each accepted value is stored as: registration's tables, plus the forms the
@@ -83,6 +94,7 @@ ACCEPTED = {
     **ASCII_ACCEPTED,
     "display-name-form": ("Root <root@corp.example>", "root@corp.example"),
     "upper-case-domain-only": ("root@CORP.EXAMPLE", "root@corp.example"),
+    "role-mailbox-name": ("Postmaster@corp.example", "postmaster@corp.example"),
 }
 
 REFUSED = {
@@ -184,8 +196,9 @@ def test_the_email_refusal_log_text_is_pinned():
     assert SEED_EMAIL_STORED_NORMALIZED_LOG == (
         "SUPERADMIN_EMAIL was stored as registration stores it, which differs from "
         "the configured value (the domain in lower case and IDNA-mapped, the part "
-        "before the @ NFC-normalized, a display name dropped). Sign in with that "
-        "form, and set SUPERADMIN_EMAIL to it for the tools that read the setting."
+        "before the @ NFC-normalized and a role name such as Postmaster in lower "
+        "case, a display name dropped). Sign in with that form, and set "
+        "SUPERADMIN_EMAIL to it for the tools that read the setting."
     )
 
 
@@ -207,7 +220,11 @@ def _register_stores(raw: str) -> str | None:
         return None
 
 
-SPACE = sorted({raw for raw, _ in ACCEPTED.values()} | {raw for raw, _ in REFUSED.values()})
+SPACE = sorted(
+    {raw for raw, _ in ACCEPTED.values()}
+    | {raw for raw, _ in REFUSED.values()}
+    | {raw for raw, _ in RESERVED_OR_DOTLESS.values()}
+)
 
 
 def test_the_seed_email_judge_is_registration():
@@ -222,6 +239,19 @@ def test_the_seed_email_judge_is_registration():
         assert code is None or code in REGISTRATION_EMAIL_REFUSAL_CODES, (repr(raw), code)
         seen.add(code)
     assert seen == {None, *REGISTRATION_EMAIL_REFUSAL_CODES} - {"other"}
+
+
+def test_the_seed_judge_is_registration_but_for_the_reserved_domain_fallback():
+    """Over the same space, the seed's verdict is registration's for every value
+    but the reserved or dotless ones, which registration refuses as not an email
+    and the seed takes in the stated stored form."""
+    fallback = dict(RESERVED_OR_DOTLESS.values())
+    for raw in SPACE:
+        if raw in fallback:
+            assert registration_email_verdict(raw) == (None, "not_an_email"), repr(raw)
+            assert superadmin_seed_email_verdict(raw) == (fallback[raw], None), repr(raw)
+        else:
+            assert superadmin_seed_email_verdict(raw) == registration_email_verdict(raw), repr(raw)
 
 
 @pytest.mark.parametrize("kind", sorted(REFUSED))
@@ -304,8 +334,8 @@ async def test_a_value_registration_refuses_creates_nothing_and_logs_one_error(k
 
 @pytest.mark.parametrize(
     "value",
-    ["zqxjzqxj", "zqxj@zqxj.local", "zq\u0430xj@zqxj.example", "zqxj@xn--zqxj-sed.example"],
-    ids=["not-an-email", "reserved-domain", "cyrillic-letter", "punycode-domain"],
+    ["zqxjzqxj", "zqxj@zqxj.local.", "zq\u0430xj@zqxj.example", "zqxj@xn--zqxj-sed.example"],
+    ids=["not-an-email", "reserved-domain-trailing-dot", "cyrillic-letter", "punycode-domain"],
 )
 async def test_the_error_carries_no_run_of_the_value(value, caplog):
     """Values built from "zqxj", so no run of 4 or more of their characters can
@@ -347,14 +377,17 @@ async def test_a_refused_password_with_a_good_email_still_logs_only_the_password
 # --- the seed: values that create the account ---
 
 
-@pytest.mark.parametrize("kind", sorted(ACCEPTED))
+SEED_ACCEPTED = {**ACCEPTED, **RESERVED_OR_DOTLESS}
+
+
+@pytest.mark.parametrize("kind", sorted(SEED_ACCEPTED))
 async def test_an_accepted_value_is_seeded_in_the_form_registration_stores(kind, caplog):
     """IAM-BOOT-7: the account holds the address registration would store, never
     the configured spelling; no ERROR, and the fixed WARNING exactly when the two
     differ (login compares emails exactly, IAM-LOGIN-1)."""
     from app.main import SEED_EMAIL_STORED_NORMALIZED_LOG
 
-    raw, stored = ACCEPTED[kind]
+    raw, stored = SEED_ACCEPTED[kind]
     with caplog.at_level(logging.DEBUG):
         await _seed(raw)
 

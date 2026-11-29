@@ -1,7 +1,10 @@
+import re
 import uuid
 from datetime import datetime
 from typing import Annotated, Any
 
+from email_validator import SPECIAL_USE_DOMAIN_NAMES
+from email_validator.rfc_constants import DNS_LABEL_LENGTH_LIMIT, EMAIL_MAX_LENGTH
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -178,6 +181,101 @@ def registration_email_verdict(candidate: str) -> tuple[str | None, str | None]:
                 return None, "not_an_email"
         return None, "other"
     return validated.email, None
+
+
+# The routable domain that stands in for the configured one when the seed asks
+# registration's own email field about the part before the `@` (issue #1400,
+# owner option C). It is not on email-validator's special-use list.
+SEED_STAND_IN_DOMAIN = "example.com"
+
+# One domain label of the seed's fallback: ASCII letters, digits, and hyphens,
+# neither first nor last a hyphen. Its length bound is email-validator's.
+_SEED_DOMAIN_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+
+
+def _seed_fallback_domain(domain: str) -> str | None:
+    """`domain` in lower case when it is a reserved or dotless host name the
+    seed's fallback takes, else None (issue #1400, owner option C).
+
+    The label rule: labels separated by single full stops, so no empty label and
+    no leading or trailing full stop (a trailing dot is refused); each label 1 to
+    63 characters (email-validator's DNS_LABEL_LENGTH_LIMIT) of ASCII letters,
+    digits, and hyphens, neither starting nor ending with a hyphen, and without
+    hyphens in both its third and fourth places (RFC 5891 4.2.3.1: a punycode
+    `xn--` label, which registration decodes and then refuses as not ASCII, is
+    refused here too); the last label not all digits (RFC 3696 2). Letters
+    compare and are stored in lower case. Reserved means the domain is one of
+    email-validator's SPECIAL_USE_DOMAIN_NAMES or ends with a full stop and one
+    of them; dotless means it holds no full stop."""
+    labels = domain.split(".")
+    for label in labels:
+        if len(label) > DNS_LABEL_LENGTH_LIMIT or not _SEED_DOMAIN_LABEL.fullmatch(label):
+            return None
+        if label[2:4] == "--":
+            return None
+    if labels[-1].isdigit():
+        return None
+    lowered = domain.lower()
+    dotless = len(labels) == 1
+    reserved = any(
+        lowered == name or lowered.endswith("." + name) for name in SPECIAL_USE_DOMAIN_NAMES
+    )
+    return lowered if dotless or reserved else None
+
+
+def superadmin_seed_email_verdict(candidate: str) -> tuple[str | None, str | None]:
+    """How the startup seed judges SUPERADMIN_EMAIL (issue #1400, IAM-BOOT-7):
+    registration_email_verdict, plus one narrow fallback (owner option C,
+    2026-11-29) for a domain that is a reserved or dotless name, such as
+    `corp.local` or `localhost`, which registration refuses and an Active
+    Directory site commonly uses.
+
+    A value registration's field takes is answered exactly as that field
+    answers it. A value it refuses as `not_an_email` is accepted after all when,
+    and only when, it is ASCII (`email_is_ascii`), holds no white space and
+    exactly one `@`, its domain passes `_seed_fallback_domain` (a reserved or
+    dotless name made of ASCII labels), the part before the `@` is one
+    registration's field accepts with SEED_STAND_IN_DOMAIN after it (so that
+    part is at most 242 characters, the 254 of email-validator's
+    EMAIL_MAX_LENGTH less `@example.com`), and the address stored is at most
+    EMAIL_MAX_LENGTH characters, registration's bound. What is stored is the
+    part before the `@` as registration's field produced it (unchanged, but for
+    a role mailbox name such as `Postmaster`, which registration lower-cases
+    too) joined to the domain in lower case, so a restart with the same value
+    computes the same address. Every other refusal stands, with registration's
+    code: a quoted part before the `@`, an IP literal, a character outside
+    ASCII before or after the `@` (even one registration would fold to ASCII),
+    a punycode `xn--` label, an empty label, a trailing dot, a display name.
+    Everything the fallback accepts, OIDC first login would accept too
+    (`_first_login_refusal`); tests/test_seed_superadmin_email_fallback.py
+    pins both directions of the rule.
+    """
+    stored, code = registration_email_verdict(candidate)
+    if code != "not_an_email":
+        return stored, code
+    fallback = _seed_fallback_address(candidate)
+    if fallback is None:
+        return None, code
+    return fallback, None
+
+
+def _seed_fallback_address(candidate: str) -> str | None:
+    """The address the fallback of superadmin_seed_email_verdict stores, or None."""
+    if not email_is_ascii(candidate) or any(c.isspace() for c in candidate):
+        return None
+    if candidate.count("@") != 1:
+        return None
+    local, domain = candidate.split("@")
+    domain = _seed_fallback_domain(domain)
+    if domain is None:
+        return None
+    stand_in, code = registration_email_verdict(local + "@" + SEED_STAND_IN_DOMAIN)
+    if code is not None:
+        return None
+    address = stand_in.rpartition("@")[0] + "@" + domain
+    if len(address) > EMAIL_MAX_LENGTH:
+        return None
+    return address
 
 
 def login_password_max_length(auth_method: AuthMethod) -> int:

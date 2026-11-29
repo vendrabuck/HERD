@@ -483,7 +483,8 @@ account with an email, a username, and a password, then sign in with it.
   409. Zero-width characters, a no-break space, C1 controls, and bidi controls never
   reach the rule: `EmailStr` refuses them with its own `value_error` (`value is not a
   valid email address: ...`). The startup superadmin seed applies the same field to
-  `SUPERADMIN_EMAIL` (IAM-BOOT-7). The rule applies to creating an account only: login
+  `SUPERADMIN_EMAIL`, with a narrow fallback for an ASCII address on a reserved or
+  dotless domain such as `corp.local` (IAM-BOOT-7). The rule applies to creating an account only: login
   takes the email as a plain string, so an existing account whose email is not ASCII
   still signs in. \
   Enforced in: `services/auth/app/schemas/auth.py` (`RegisterRequest`, `EMAIL_NOT_ASCII_MESSAGE`); `services/auth/app/services/auth_service.py` (`email_is_ascii`); `services/auth/app/services/passwords.py` (`validate_password`, `PASSWORD_NUL_MESSAGE`); `services/common/herd_common/validation_errors.py` (`RefuseLoneSurrogates`) \
@@ -1727,14 +1728,16 @@ settings when the auth service starts.
 - **IAM-BOOT-2.** When `SUPERADMIN_EMAIL` already belongs to an account, no superadmin is
   created and a warning is logged. The check runs after IAM-BOOT-7 has accepted the
   value and looks for an account holding exactly either the trimmed value as
-  configured or the address registration would store (IAM-BOOT-7), the same exact
+  configured or the address IAM-BOOT-7 stores (registration's form, or the fallback's
+  for a reserved or dotless domain), the same exact
   comparison as registration's pre-check (IAM-REG-3): so a value that differs from an
   account's email only by that normalization (a fullwidth domain letter, an upper-case
   domain, a display name) finds that account, never a second one or a unique-constraint
   failure, and an account holding the configured spelling exactly is found as before
-  the rule. The part before the `@` is compared exactly, as registration compares it. \
+  the rule. The part before the `@` is compared exactly, as registration compares it,
+  on the fallback path too. \
   Enforced in: `services/auth/app/main.py` (`_seed_superadmin`); `services/auth/app/services/auth_service.py` (`email_registered`) \
-  Pinned by: `services/auth/tests/test_main.py` (`test_seed_superadmin_skips_when_email_already_registered`); `services/auth/tests/test_seed_superadmin_email.py` (`test_a_value_that_normalizes_to_an_existing_email_finds_that_account`, `test_an_account_holding_the_value_as_configured_is_still_found`, `test_accounts_holding_both_forms_are_one_warning_not_a_crash`, `test_the_part_before_the_at_compares_exactly_as_registration_does`)
+  Pinned by: `services/auth/tests/test_main.py` (`test_seed_superadmin_skips_when_email_already_registered`); `services/auth/tests/test_seed_superadmin_email.py` (`test_a_value_that_normalizes_to_an_existing_email_finds_that_account`, `test_an_account_holding_the_value_as_configured_is_still_found`, `test_accounts_holding_both_forms_are_one_warning_not_a_crash`, `test_the_part_before_the_at_compares_exactly_as_registration_does`); `services/auth/tests/test_seed_superadmin_email_fallback.py` (`test_a_regular_account_holding_the_stored_form_is_found`, `test_the_part_before_the_at_compares_exactly_on_the_fallback_path`)
 - **IAM-BOOT-3.** The three values are trimmed of leading and trailing white space as
   Python's `str.strip()` defines it, the password included, so the account's password
   is the trimmed value and the untrimmed one is a wrong password at login. The trimmed
@@ -1779,41 +1782,68 @@ settings when the auth service starts.
   Enforced in: `services/auth/app/services/auth_service.py` (`superadmin_exists`, `email_registered`); `services/auth/app/services/group_service.py` (`group_name_exists`); `services/auth/app/main.py` (`_seed_superadmin`, `_seed_not_grouped`) \
   Pinned by: `services/auth/tests/test_startup_seed_schema.py` (`test_superadmin_existence_check_selects_the_id_only`, `test_startup_seeds_on_an_existing_stack_select_ids_only`, `test_seed_email_check_selects_the_id_only`, `test_seed_email_check_of_both_forms_is_one_id_only_select`, `test_seed_completes_on_a_users_table_without_the_profile_columns`, `test_seed_email_check_completes_on_a_users_table_without_the_profile_columns`)
 - **IAM-BOOT-7.** The trimmed `SUPERADMIN_EMAIL` is held to registration's email rule
-  (issue #1400, owner decision 2026-11-29), so the seed never creates an account whose
-  email `POST /register` would refuse. It is judged by `RegisterRequest`'s own email
-  field, run through that model's validator on that one field
-  (`registration_email_verdict`): `EmailStr` normalizes the value first (a "Name
-  <address>" form reduced to the address, the domain lower-cased and IDNA-processed, so
-  a punycode `xn--` domain is decoded to Unicode and a fullwidth letter or fullwidth or
-  ideographic full stop is mapped to ASCII, the part before the `@` NFC-normalized), and
-  then `email_is_ascii` judges the normalized address, as in IAM-REG-2. An accepted value
-  is stored in that normalized form, the form registration would store; when it differs
-  from the configured value the seed logs one WARNING, `SUPERADMIN_EMAIL was stored as
-  registration stores it, which differs from the configured value (the domain in lower
-  case and IDNA-mapped, the part before the @ NFC-normalized, a display name dropped).
-  Sign in with that form, and set SUPERADMIN_EMAIL to it for the tools that read the
-  setting.`, since login compares emails exactly (IAM-LOGIN-1) and the configured
-  spelling is then an unknown email. A refused value creates no account and logs
-  exactly one ERROR, `SUPERADMIN_EMAIL breaks a registration email rule: <rule>. The
-  superadmin account was not created; set a value that registration accepts and
-  recreate auth.`, with the fixed reason code as the line's `reason` and `setting`
-  `SUPERADMIN_EMAIL`; neither carries the value. `<rule>` is `Email must be a valid
-  email address` (code `not_an_email`: anything `EmailStr` refuses, such as a value
-  without one `@`, a reserved domain such as `.local` or `.test`, a dotless domain, a
-  NUL, a lone surrogate, or a control or invisible character) or `Email must contain
-  only ASCII characters` (code `not_ascii`); the fallback `Email must be one
-  registration accepts` (code `other`) appears only if the email field gains a rule
-  this list does not know. Startup continues, by decision (the supervisor's on
-  2026-11-29, in the one function `_refuse_seed_email`), as for a refused password. The
-  email is judged before the existence check of IAM-BOOT-2, as registration judges
-  before its collision pre-check, so a refused value is never sent in a query and is the
-  ERROR even when an account holds it; the password is then judged too, so a boot with
-  both values refused logs the email's ERROR and then the password's. Only while no
-  superadmin exists: an existing superadmin, whatever its email (one seeded with a
-  non-ASCII email before the rule included), is never judged, changed, or logged about,
-  and signs in as before. \
-  Enforced in: `services/auth/app/main.py` (`_seed_superadmin`, `_refuse_seed_email`, `SEED_EMAIL_REFUSED_LOG`, `SEED_EMAIL_RULE_TEXT`, `SEED_EMAIL_STORED_NORMALIZED_LOG`); `services/auth/app/schemas/auth.py` (`registration_email_verdict`, `REGISTRATION_EMAIL_REFUSAL_CODES`, `RegisterRequest`); `services/auth/app/services/auth_service.py` (`email_is_ascii`) \
-  Pinned by: `services/auth/tests/test_seed_superadmin_email.py` (`test_the_email_refusal_log_text_is_pinned`, `test_every_email_refusal_code_has_its_text`, `test_the_seed_email_judge_is_registration`, `test_the_verdict_names_the_rule_each_refused_value_breaks`, `test_the_verdict_answers_the_stored_form_of_each_accepted_value`, `test_the_verdict_consults_the_shared_predicate_at_call_time`, `test_a_refusal_the_judge_does_not_know_is_other`, `test_an_unset_or_blank_email_skips_the_seed_silently`, `test_a_value_registration_refuses_creates_nothing_and_logs_one_error`, `test_the_error_carries_no_run_of_the_value`, `test_a_refused_email_and_a_refused_password_log_one_error_each`, `test_a_refused_password_with_a_good_email_still_logs_only_the_password`, `test_an_accepted_value_is_seeded_in_the_form_registration_stores`, `test_surrounding_white_space_is_trimmed_without_a_warning`, `test_the_seeded_superadmin_signs_in_with_the_stored_form`, `test_an_existing_non_ascii_superadmin_is_untouched_and_signs_in`, `test_a_refused_value_held_by_an_account_is_the_error_and_the_account_is_untouched`, `test_a_value_no_database_can_hold_never_reaches_a_query`, `test_auth_starts_with_a_refused_email_and_creates_no_superadmin`, `test_auth_starts_and_seeds_a_folded_email_in_its_stored_form`)
+  (issue #1400, owner decision 2026-11-29), with one narrow fallback (owner option C,
+  the same day), so the seed creates an account only with an email `POST /register`
+  would accept or one of the fallback's shape. It is judged by `RegisterRequest`'s own
+  email field, run through that model's validator on that one field
+  (`registration_email_verdict`, called by `superadmin_seed_email_verdict`): `EmailStr`
+  normalizes the value first (a "Name <address>" form reduced to the address, the domain
+  lower-cased and IDNA-processed, so a punycode `xn--` domain is decoded to Unicode and
+  a fullwidth letter or fullwidth or ideographic full stop is mapped to ASCII, the part
+  before the `@` NFC-normalized and a role mailbox name such as `Postmaster`
+  lower-cased), and then `email_is_ascii` judges the normalized address, as in
+  IAM-REG-2. An accepted value is stored in that normalized form, the form registration
+  would store. The fallback: a value the field refuses as `not_an_email` is accepted
+  after all exactly when it is ASCII (`email_is_ascii` on the value as configured), holds
+  no white space and exactly one `@`, the part before the `@` is one the same field
+  accepts with `example.com` after it (`SEED_STAND_IN_DOMAIN`; so that part is at most
+  242 characters, and a quoted or empty part, a leading, trailing, or doubled dot, or a
+  character outside ASCII is refused even where registration would fold it to ASCII),
+  the domain is made of ASCII host-name labels and is a special-use name or has no
+  full stop, and the address stored is at most 254 characters (email-validator's
+  `EMAIL_MAX_LENGTH`, registration's bound). The label rule: labels separated by single
+  full stops (no empty label, no leading or trailing dot); each label 1 to 63
+  characters of ASCII letters, digits, and hyphens, neither starting nor ending with a
+  hyphen, and not with hyphens in both its third and fourth places, so a punycode
+  `xn--` label is refused; the last label not all digits. Special-use means the domain,
+  in lower case, is one of email-validator's `SPECIAL_USE_DOMAIN_NAMES` (`arpa`,
+  `invalid`, `local`, `localhost`, `onion`, `test`) or ends with a full stop and one of
+  them, so `admin@corp.local`, `admin@lab.test`, and `admin@localhost` are accepted.
+  The fallback stores the part before the `@` as the field produced it beside
+  `example.com` (unchanged but for a role mailbox name, lower-cased as registration
+  does) and the domain in lower case, so `Admin@CORP.Local` is stored as
+  `Admin@corp.local`, and a later boot with the same value computes the same address.
+  Every value the fallback accepts is one OIDC first login accepts too
+  (`_first_login_refusal`); an IP literal, a dotted IPv4 address, a display name, or
+  an internationalized domain in either form stays refused. When the stored form
+  differs from the configured value the seed logs one WARNING, `SUPERADMIN_EMAIL was
+  stored as registration stores it, which differs from the configured value (the
+  domain in lower case and IDNA-mapped, the part before the @ NFC-normalized and a role
+  name such as Postmaster in lower case, a display name dropped). Sign in with that
+  form, and set SUPERADMIN_EMAIL to it for the tools that read the setting.`, since
+  login compares emails exactly (IAM-LOGIN-1) and the configured spelling is then an
+  unknown email. A refused value creates no account and logs exactly one ERROR,
+  `SUPERADMIN_EMAIL breaks a registration email rule: <rule>. The superadmin account
+  was not created; set a value that registration accepts and recreate auth.`, with the
+  fixed reason code as the line's `reason` and `setting` `SUPERADMIN_EMAIL`; neither
+  carries the value. `<rule>` is `Email must be a valid email address` (code
+  `not_an_email`: anything `EmailStr` refuses that the fallback does not take, such as
+  a value without one `@`, a reserved domain with a trailing dot or a punycode label,
+  a quoted part before the `@`, an IP literal, a NUL, a lone surrogate, or a control or
+  invisible character) or `Email must contain only ASCII characters` (code
+  `not_ascii`); the fallback `Email must be one registration accepts` (code `other`)
+  appears only if the email field gains a rule this list does not know. Startup
+  continues, by decision (the supervisor's on 2026-11-29, in the one function
+  `_refuse_seed_email`), as for a refused password. The email is judged before the
+  existence check of IAM-BOOT-2, as registration judges before its collision
+  pre-check, so a refused value is never sent in a query and is the ERROR even when an
+  account holds it; the password is then judged too, so a boot with both values
+  refused logs the email's ERROR and then the password's. Only while no superadmin
+  exists: an existing superadmin, whatever its email (one seeded with a non-ASCII email
+  before the rule included), is never judged, changed, or logged about, and signs in
+  as before. \
+  Enforced in: `services/auth/app/main.py` (`_seed_superadmin`, `_refuse_seed_email`, `SEED_EMAIL_REFUSED_LOG`, `SEED_EMAIL_RULE_TEXT`, `SEED_EMAIL_STORED_NORMALIZED_LOG`); `services/auth/app/schemas/auth.py` (`superadmin_seed_email_verdict`, `_seed_fallback_address`, `_seed_fallback_domain`, `SEED_STAND_IN_DOMAIN`, `registration_email_verdict`, `REGISTRATION_EMAIL_REFUSAL_CODES`, `RegisterRequest`); `services/auth/app/services/auth_service.py` (`email_is_ascii`) \
+  Pinned by: `services/auth/tests/test_seed_superadmin_email.py` (`test_the_email_refusal_log_text_is_pinned`, `test_every_email_refusal_code_has_its_text`, `test_the_seed_email_judge_is_registration`, `test_the_verdict_names_the_rule_each_refused_value_breaks`, `test_the_verdict_answers_the_stored_form_of_each_accepted_value`, `test_the_verdict_consults_the_shared_predicate_at_call_time`, `test_a_refusal_the_judge_does_not_know_is_other`, `test_an_unset_or_blank_email_skips_the_seed_silently`, `test_a_value_registration_refuses_creates_nothing_and_logs_one_error`, `test_the_error_carries_no_run_of_the_value`, `test_a_refused_email_and_a_refused_password_log_one_error_each`, `test_a_refused_password_with_a_good_email_still_logs_only_the_password`, `test_an_accepted_value_is_seeded_in_the_form_registration_stores`, `test_surrounding_white_space_is_trimmed_without_a_warning`, `test_the_seeded_superadmin_signs_in_with_the_stored_form`, `test_an_existing_non_ascii_superadmin_is_untouched_and_signs_in`, `test_a_refused_value_held_by_an_account_is_the_error_and_the_account_is_untouched`, `test_a_value_no_database_can_hold_never_reaches_a_query`, `test_auth_starts_with_a_refused_email_and_creates_no_superadmin`, `test_auth_starts_and_seeds_a_folded_email_in_its_stored_form`, `test_the_seed_judge_is_registration_but_for_the_reserved_domain_fallback`); `services/auth/tests/test_seed_superadmin_email_fallback.py` (`test_the_seed_accepts_exactly_registration_or_the_narrow_shape`, `test_the_table_reaches_every_outcome`, `test_the_special_use_names_are_the_ones_this_rule_was_written_against`, `test_a_string_outside_the_narrow_shape_stays_refused`, `test_the_fallback_length_bounds`, `test_hyphens_are_refused_only_at_an_end_or_in_both_third_and_fourth_places`, `test_the_fallback_is_a_subset_of_first_login_over_a_generated_space`, `test_a_reserved_or_dotless_domain_seeds_the_superadmin`, `test_a_reserved_domain_value_outside_the_shape_is_the_seed_error`, `test_surrounding_white_space_is_trimmed_before_the_fallback`, `test_a_restart_with_the_same_value_seeds_no_second_user`, `test_the_seeded_superadmin_signs_in_with_the_stored_form`)
 
 **Out of scope.** The config service's own sign-in and the first-run settings page are
 in `operations-and-observability.md`. The login form is disabled while the config
@@ -2740,7 +2770,7 @@ Calls into this area are in section 7 and the forwarded-JWT group routes noted u
 | `AUTH_LOGIN_MAX_ATTEMPTS`, `AUTH_LOGIN_WINDOW_SECONDS` | `60`, `60` | Per-source password attempts at once, and the seconds over which they refill (IAM-LOGIN-7) |
 | `AUTH_PASSWORD_HASH_THREADS` | `0` (half the CPUs, 1 to 4) | bcrypt worker threads (IAM-HASH-7) |
 | `INTERNAL_API_TOKEN` | empty | Shared service secret; empty makes auth's and acl's internal routes answer 503 and the shared helpers answer false |
-| `SUPERADMIN_EMAIL`, `SUPERADMIN_USERNAME`, `SUPERADMIN_PASSWORD` | empty | First-startup superadmin; any empty skips the seed, and an email or a password registration would refuse skips it with one ERROR each (IAM-BOOT-7, IAM-BOOT-3) |
+| `SUPERADMIN_EMAIL`, `SUPERADMIN_USERNAME`, `SUPERADMIN_PASSWORD` | empty | First-startup superadmin; any empty skips the seed, and an email IAM-BOOT-7 refuses (registration's rule, but for a reserved or dotless domain) or a password registration would refuse skips it with one ERROR each (IAM-BOOT-7, IAM-BOOT-3) |
 | `AUTH_METHOD` | `local` | `local`, `ldap`, or `oidc` (not yet supported for operators, section 8.19); one backend for every login |
 | `LDAP_SERVER_URL`, `LDAP_BIND_DN`, `LDAP_BIND_PASSWORD`, `LDAP_USER_BASE_DN` | empty | Directory location and service account |
 | `LDAP_USER_FILTER` | `(sAMAccountName={username})` | Login search filter; `{username}` is its only placeholder and `{{` and `}}` are literal braces (IAM-LDAP-14) |
@@ -2811,8 +2841,13 @@ IAM-LDAP-16.)
   the claim as sent and accepts an `xn--` domain, registration judges the decoded
   domain and refuses it. The startup superadmin seed judges `SUPERADMIN_EMAIL` the way
   registration judges its email (IAM-BOOT-7, owner decision on issue #1400,
-  2026-11-29), so a value registration refuses, an internationalized mailbox or domain
-  or a reserved domain such as `.local`, seeds no superadmin. LDAP provisioning and the
+  2026-11-29), so a value registration refuses, such as an internationalized mailbox or
+  domain, seeds no superadmin; the one exception (owner option C, the same day) is an
+  ASCII address on a reserved or dotless domain such as `corp.local` or `localhost`,
+  which registration refuses and the seed accepts when the part before the `@` passes
+  registration's field and the domain is made of ASCII host-name labels, because an
+  Active Directory site commonly uses `corp.local` and on a fresh LDAP or single
+  sign-on stack the seed is the only source of a superadmin. LDAP provisioning and the
   profile's `contact_email` (not a login identity) have no ASCII rule. Recorded in
   issue #1400 and ADR 0016 D4.
 - The login body has no NUL check, so a login password holding a NUL is not a 422: in
