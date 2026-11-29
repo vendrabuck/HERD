@@ -270,7 +270,11 @@ def test_fork_save_toast_names_a_line_on_unjoined_ports(pw_page):
         # The badge text of a bundle holding an invalid line is EDGE_STATUS_TEXT.invalid
         # (#b91c1c, issue #1323); the line itself keeps the #ef4444 stroke.
         expect(bundle).to_have_css("color", "rgb(185, 28, 28)", timeout=WAIT_MS)
-        bundle.click()
+        # Open the bundle from the keyboard. Both lines leave the nodes' top handles, so
+        # the badge sits at the top of their arc, and on this two-node canvas that can be
+        # under the live-edit bar, where a pointer click is intercepted.
+        bundle.focus()
+        pw_page.keyboard.press("Enter")
         reason = pw_page.get_by_text(NO_PORT_PATH_TEXT, exact=True)
         expect(reason).to_be_visible(timeout=WAIT_MS)
         expect(reason).to_have_attribute(
