@@ -1723,7 +1723,7 @@ settings when the auth service starts.
   failure, and an account holding the configured spelling exactly is found as before
   the rule. The part before the `@` is compared exactly, as registration compares it. \
   Enforced in: `services/auth/app/main.py` (`_seed_superadmin`); `services/auth/app/services/auth_service.py` (`email_registered`) \
-  Pinned by: `services/auth/tests/test_main.py` (`test_seed_superadmin_skips_when_email_already_registered`); `services/auth/tests/test_seed_superadmin_email.py` (`test_a_value_that_normalizes_to_an_existing_email_finds_that_account`, `test_an_account_holding_the_value_as_configured_is_still_found`, `test_the_part_before_the_at_compares_exactly_as_registration_does`)
+  Pinned by: `services/auth/tests/test_main.py` (`test_seed_superadmin_skips_when_email_already_registered`); `services/auth/tests/test_seed_superadmin_email.py` (`test_a_value_that_normalizes_to_an_existing_email_finds_that_account`, `test_an_account_holding_the_value_as_configured_is_still_found`, `test_accounts_holding_both_forms_are_one_warning_not_a_crash`, `test_the_part_before_the_at_compares_exactly_as_registration_does`)
 - **IAM-BOOT-3.** The three values are trimmed of leading and trailing white space as
   Python's `str.strip()` defines it, the password included, so the account's password
   is the trimmed value and the untrimmed one is a wrong password at login. The trimmed

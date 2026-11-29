@@ -491,6 +491,34 @@ async def test_an_account_holding_the_value_as_configured_is_still_found(caplog)
     assert [r.levelno for r in _seed_records(caplog)] == [logging.WARNING]
 
 
+async def test_accounts_holding_both_forms_are_one_warning_not_a_crash(caplog):
+    """Both forms the lookup asks for can be held at once: a single sign-on account
+    keeps the upper-case domain as sent, and a registered one holds the lower-cased
+    form. The existence check still answers once (it reads at most one id), so the
+    seed logs IAM-BOOT-2's WARNING and returns instead of raising out of startup."""
+    async with TestSessionLocal() as db:
+        db.add(
+            User(
+                email="root@CORP.example",
+                username="someone",
+                full_name="someone",
+                auth_source="oidc",
+                role=Role.USER,
+            )
+        )
+        await db.commit()
+        await create_user(db, "root@corp.example", "another", PASSWORD, Role.USER)
+
+    with caplog.at_level(logging.DEBUG):
+        await _seed("root@CORP.example")
+
+    assert await _rows() == [
+        ("root@CORP.example", Role.USER),
+        ("root@corp.example", Role.USER),
+    ]
+    assert [r.levelno for r in _seed_records(caplog)] == [logging.WARNING]
+
+
 async def test_the_part_before_the_at_compares_exactly_as_registration_does(caplog):
     """Not made worse, not fixed here: registration's pre-check compares the stored
     email exactly (IAM-REG-3), so `Root@...` and `root@...` are two accounts there,
