@@ -40,8 +40,9 @@ What it pins:
   path whose service name is a variable (the `for svc in $(SERVICES)` loops, the
   generated `test-<svc>` and `coverage-<svc>` targets) stands for every service in
   the Makefile's `SERVICES` list, and fails when those services' decisions differ.
-- `PYTEST_ADDOPTS` is assigned on no invocation (directly or through `env`), in no
-  workflow, job, or step `env:` block, and on no make-level line of the Makefile.
+- `PYTEST_ADDOPTS` is assigned, exported, or written to `$GITHUB_ENV` by no command of
+  any recipe or step, is in no workflow, job, or step `env:` block, and is on no
+  make-level line of the Makefile: it would reach every pytest run after it.
 - `pytest-randomly` is in the root `[dependency-groups] dev`, and no
   `[tool.pytest.ini_options] addopts` (root or service) names `randomly`.
 
@@ -265,25 +266,42 @@ def pytest_run(command: ShellCommand, where: str, base: str = "") -> PytestRun |
     return None
 
 
+def _names_addopts(command: ShellCommand) -> bool:
+    """Whether a command assigns or exports PYTEST_ADDOPTS (`export`, `env`, an
+    assignment on it, or a `NAME=value` word written to `$GITHUB_ENV`)."""
+    names = {name for name, _ in command.env}
+    words = {word.split("=")[0] for word in command.words}
+    return "PYTEST_ADDOPTS" in names | words
+
+
 def makefile_runs(text: str) -> list[PytestRun]:
-    runs = []
+    return makefile_scan(text)[0]
+
+
+def makefile_scan(text: str) -> tuple[list[PytestRun], list[str]]:
+    """(the pytest invocations of the Makefile, the targets whose recipe sets
+    PYTEST_ADDOPTS on any command)."""
+    runs, addopts = [], []
     for head, commands in makefile_rules(text):
         for command in commands:
+            if _names_addopts(command):
+                addopts.append(f"Makefile target {head}")
             run = pytest_run(command, f"Makefile target {head}")
             if run is not None:
                 runs.append(run)
-    return runs
+    return runs, addopts
 
 
 def workflow_runs(name: str, text: str) -> tuple[list[PytestRun], list[str]]:
-    """(the pytest invocations of one workflow file, the steps whose env sets
-    PYTEST_ADDOPTS)."""
+    """(the pytest invocations of one workflow file, the steps that set
+    PYTEST_ADDOPTS in an `env:` block on their path or in their `run:`)."""
     runs, addopts = [], []
     for job_id, step, directory, run_text, env in workflow_steps(text):
         where = f"{name} job {job_id} step {step!r}"
-        if "PYTEST_ADDOPTS" in env:
+        commands = shell_commands(run_text)
+        if "PYTEST_ADDOPTS" in env or any(_names_addopts(c) for c in commands):
             addopts.append(where)
-        for command in shell_commands(run_text):
+        for command in commands:
             run = pytest_run(command, where, directory)
             if run is not None:
                 runs.append(run)
@@ -292,8 +310,8 @@ def workflow_runs(name: str, text: str) -> tuple[list[PytestRun], list[str]]:
 
 def real_runs() -> tuple[list[PytestRun], list[str]]:
     makefile_text = MAKEFILE_PATH.read_text()
-    runs = makefile_runs(makefile_text)
-    addopts = [f"Makefile line {n}" for n in addopts_lines(makefile_text)]
+    runs, addopts = makefile_scan(makefile_text)
+    addopts += [f"Makefile line {n}" for n in addopts_lines(makefile_text)]
     for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
         found, env_addopts = workflow_runs(path.name, path.read_text())
         runs += found
@@ -692,3 +710,21 @@ def test_randomly_blocked_reads_the_last_word():
     assert not randomly_blocked(("-p", "no:pytest_randomly"))
     assert not randomly_blocked(("--pdb",))
     assert not randomly_blocked(("-p", "no:cacheprovider"))
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "\texport PYTEST_ADDOPTS=-prandomly; uv run pytest tests/e2e/ -p no:randomly",
+        "\tPYTEST_ADDOPTS=x; export PYTEST_ADDOPTS; true",
+        "\tenv PYTEST_ADDOPTS=x true",
+    ],
+)
+def test_scan_finds_pytest_addopts_in_a_recipe(recipe: str):
+    assert set(makefile_scan(f"some-target:\n{recipe}\n")[1]) == {"Makefile target some-target"}
+
+
+def test_scan_finds_pytest_addopts_written_to_github_env():
+    step = '          echo "PYTEST_ADDOPTS=-p randomly" >> "$GITHUB_ENV"\n'
+    text = _WORKFLOW.format(flag="").replace("          echo start\n", step)
+    assert workflow_runs("w.yml", text)[1] == ["w.yml job job step 'Unit in a directory'"]
