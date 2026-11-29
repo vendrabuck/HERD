@@ -70,6 +70,11 @@ MEDIUM, LOW) and a concrete target file path.
   `test_ai_client.py` covers on the `ai_client.py` side is an empty content list and
   a text block that is not JSON (`AI did not return a tool_use block`), both asserted
   as a bare `AIError` without the message.
+- **[LOW] The unconfigured stack.** Every stack that decides a result runs on the AI
+  mock (issue #1408), so no stack-level test now proves that compose's default (no
+  provider) yields a disabled stack; the unit tests named in AI-PROV-1, AI-PROV-2, and
+  AI-PROV-6 of `docs/specs/ai-features.md` pin the unconfigured status and each route's
+  503.
 
 ## Frontend: pages and components
 

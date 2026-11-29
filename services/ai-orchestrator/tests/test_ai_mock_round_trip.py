@@ -12,6 +12,12 @@ Streaming is where the two providers differ, and why the stacks run the mock in
 Anthropic mode: the Anthropic provider streams natively (the answer arrives as
 several token events), the OpenAI provider has no `call_stream` and falls back to
 one token event carrying the whole answer.
+
+The tests named `test_stack_twin_*` are the in-process twins of exact expectations in
+the stack suites (tests/integration and tests/e2e): each sends the mock the request the
+product sends for that stack test, with the settings docker-compose.ai-mock.yml fixes,
+and asserts the string or value the stack test expects, so a mismatch between the two
+shows here, with no stack.
 """
 
 from __future__ import annotations
@@ -27,20 +33,33 @@ from pathlib import Path
 
 import jwt
 import pytest
+import yaml
 from app import config as config_module
 from app.database import Base, engine
 from app.main import app
 from app.routes.generate import _inventory_provider
 from app.schemas.generate import GenerateResponse
+from app.services import docs_sources, purpose_signals
 from app.services import generator as generator_module
-from app.services.ai_client import AIClient, AIError, AssistantDone, AssistantToken, get_ai_client
+from app.services.ai_client import (
+    AIClient,
+    AIError,
+    AssistantDone,
+    AssistantToken,
+    _provider_construction_cache,
+    get_ai_client,
+)
 from app.services.inventory_client import InventorySummary
 from app.services.llm_provider import Message, TextBlock
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
+from app.services.tools import ToolDispatcher
 
-_MOCK_PATH = Path(__file__).resolve().parents[3] / "infra" / "ai-mock" / "ai_mock.py"
+from tests._pdf_builders import pages_pdf, text_page
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_MOCK_PATH = _REPO_ROOT / "infra" / "ai-mock" / "ai_mock.py"
 _spec = importlib.util.spec_from_file_location("herd_ai_mock_round_trip", _MOCK_PATH)
 ai_mock = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = ai_mock
@@ -267,3 +286,307 @@ async def test_generate_route_sends_the_uploaded_text_to_the_mock(generate_on_th
         ("mock-device-1", "mock-template", "dev-1")
     ]
     assert [f["filename"] for f in body["file_summaries"]] == ["bundle.tgz", "notes.txt"]
+
+
+# --- Twins of the stack tests' exact expectations ----------------------------------
+
+
+def _mock_compose_environment(service: str) -> dict[str, str]:
+    data = yaml.safe_load((_REPO_ROOT / "docker-compose.ai-mock.yml").read_text())
+    environment = data["services"][service]["environment"]
+    return {str(k): "" if v is None else str(v) for k, v in environment.items()}
+
+
+@pytest.fixture
+def stack_settings(monkeypatch):
+    """This process's settings as the AI mock stack's ai-orchestrator has them: every
+    literal docker-compose.ai-mock.yml fixes, read through Settings as the container
+    reads its environment."""
+    environment = _mock_compose_environment("ai-orchestrator")
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    fresh = config_module.Settings()
+    for key in environment:
+        monkeypatch.setattr(config_module.settings, key.lower(), getattr(fresh, key.lower()))
+    _provider_construction_cache.reset()
+    yield config_module.settings
+    _provider_construction_cache.reset()
+
+
+async def test_stack_twin_status_reports_the_configured_provider_exactly(stack_settings):
+    """tests/integration/test_ai_provider_wiring.py::
+    test_ai_status_on_the_mock_reports_the_configured_provider_exactly."""
+    from httpx import ASGITransport, AsyncClient
+
+    environment = _mock_compose_environment("ai-orchestrator")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        body = (await client.get("/status")).json()
+    assert body == {
+        "enabled": True,
+        "provider": environment["AI_PROVIDER"],
+        "model": environment["AI_MODEL"],
+        "recipe_authoring": environment["AI_RECIPE_AUTHORING_ENABLED"] == "true",
+        "degraded": False,
+        "reason": None,
+        "purpose_classification": environment["AI_PURPOSE_CLASSIFICATION_ENABLED"] == "true",
+    }
+    assert body["purpose_classification"] is True
+
+
+async def test_stack_twin_generate_without_files_says_none(generate_on_the_mock):
+    """tests/integration/test_ai_generate_uploads.py::
+    test_a_generate_without_files_gets_the_scripted_proposal: the expectation that was
+    red on the first CI run, `none` for no files."""
+    resp = await generate_on_the_mock([])
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["notes"] == "herd-ai-mock saw 0 attached file(s): none; markers: none"
+    assert body["notes"] == ai_mock.topology_notes([], [])
+    assert body["file_summaries"] == []
+    assert [d["role"] for d in body["devices"]] == ["mock-device-1"]
+
+
+async def test_stack_twin_an_honest_pdf_reaches_the_mock(generate_on_the_mock):
+    """test_an_honest_pdf_is_read_in_the_container_and_reaches_the_provider: the PDF's
+    text (read by the capped child) carries the marker to the mock."""
+    marker = "HERDMARK-PDF-TWIN-1"
+    resp = await generate_on_the_mock(
+        [("honest.pdf", pages_pdf([text_page(marker.encode())]), "application/pdf")]
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["notes"] == ai_mock.topology_notes(["honest.pdf"], [marker])
+    [summary] = body["file_summaries"]
+    assert summary["filename"] == "honest.pdf"
+    assert summary["chars"] >= len(marker) and summary["truncated"] is False
+
+
+async def test_stack_twin_a_file_at_the_cap_is_truncated_and_still_named(generate_on_the_mock):
+    """test_a_file_at_the_per_file_cap_is_read_and_one_byte_more_is_refused: the file
+    text is cut, its header says `(truncated)`, and the mock still names the file and
+    the marker at its start."""
+    marker = "HERDMARK-CAP-TWIN-2"
+    at_cap = (marker + " ").encode().ljust(config_module.settings.upload_max_file_bytes, b"x")
+    resp = await generate_on_the_mock([("at-cap.txt", at_cap, "text/plain")])
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["notes"] == ai_mock.topology_notes(["at-cap.txt"], [marker])
+    assert body["file_summaries"][0]["truncated"] is True
+
+
+def _seed_question(question: str) -> list[Message]:
+    """The first-turn user message the route builds (conversation_repo: the seed block,
+    then the question in <question> tags)."""
+    text = f"<reservation>seed</reservation>\n\n<question>\n{question}\n</question>"
+    return [Message(role="user", content=[TextBlock(text=text)])]
+
+
+class _WriteDispatcher:
+    """The write tools as the stack answers them for conftest's fixture device: the
+    registry schema of a Management driver, a validated config version, and the
+    inventory 422 for a dry run of a driver without supports_dry_run, in the shape
+    ToolDispatcher.dispatch returns for a ToolError."""
+
+    REFUSAL = (
+        "this driver does not advertise dry-run support; "
+        "refuse to fire a dry-run that would hit the wire"
+    )
+
+    def __init__(self, schedule_ok: bool) -> None:
+        self.schedule_ok = schedule_ok
+        self.calls: list[tuple[str, dict]] = []
+
+    async def dispatch(self, name: str, args: dict) -> dict:
+        import json
+
+        self.calls.append((name, args))
+        if name == "get_device_config_schema":
+            content = {
+                "connection_type": "Management",
+                "schema": {},
+                "allowed_keys": ["description", "hostname", "ip", "vlan"],
+                "source": "registry",
+            }
+        elif name == "propose_config_change":
+            content = {"validation": "ok", "version_id": str(uuid.uuid4()), "version_number": 1}
+        elif self.schedule_ok:
+            content = {"job_id": "j", "dry_run": True, "scheduled_for": "t", "status": "pending"}
+        else:
+            return {
+                "content": json.dumps({"is_error": True, "message": self.REFUSAL}),
+                "is_error": True,
+            }
+        return {"content": json.dumps(content), "is_error": False}
+
+
+@pytest.mark.parametrize(
+    ("schedule_ok", "answer"),
+    [
+        (False, "herd-ai-mock answer: the dry run could not be scheduled"),
+        (True, "herd-ai-mock answer: the dry run is scheduled; confirm it in the assistant tab"),
+    ],
+    ids=["refused-as-on-the-stack", "scheduled"],
+)
+async def test_stack_twin_the_write_script_runs_schema_propose_schedule(
+    ai, stack_settings, schedule_ok, answer
+):
+    """tests/integration/test_ai_assistant_tools.py::
+    test_assistant_write_flow_on_the_mock_runs_schema_propose_schedule: three calls in
+    order, four rounds (within the pinned ASSISTANT_MAX_TOOL_ITERATIONS), and the
+    answer for the schedule's outcome."""
+    dispatcher = _WriteDispatcher(schedule_ok)
+    result = await ai.answer_reservation_question_with_tools(
+        messages=_seed_question(f"herd-ai-mock:write {DEVICE} demo-fw-1"),
+        dispatcher=dispatcher,
+        max_iterations=stack_settings.assistant_max_tool_iterations,
+    )
+    assert [name for name, _ in dispatcher.calls] == [
+        "get_device_config_schema",
+        "propose_config_change",
+        "schedule_config_apply",
+    ]
+    assert dispatcher.calls[1][1]["config_payload"] == {"hostname": "demo-fw-1"}
+    assert result.answer == answer
+    assert result.iteration == 4
+    assert result.stop_reason == "end_turn"
+
+
+async def test_stack_twin_the_docs_script_reads_the_manual(ai, stack_settings, monkeypatch):
+    """test_assistant_docs_lookup_on_the_mock_reads_the_manual, with the real
+    documentation tools of ToolDispatcher over this checkout's docs/manual (the image
+    copies the same tree to /app/docs/manual): the query finds a page, read_doc reads
+    it, and the answer names its title."""
+    monkeypatch.setattr(docs_sources, "MANUAL_ROOT", _REPO_ROOT / "docs" / "manual")
+    docs_sources.reset_caches()
+    dispatcher = ToolDispatcher(token="t", reservation_id=uuid.uuid4())
+    try:
+        result = await ai.answer_reservation_question_with_tools(
+            messages=_seed_question("herd-ai-mock:docs ldap group sync"),
+            dispatcher=dispatcher,
+            max_iterations=stack_settings.assistant_max_tool_iterations,
+        )
+    finally:
+        await dispatcher.aclose()
+        docs_sources.reset_caches()
+    calls = [(record.name, record.error) for record in dispatcher.call_log]
+    assert calls == [("search_docs", None), ("read_doc", None)]
+    assert "herd-manual" in dispatcher.call_log[1].arguments_summary
+    prefix = "herd-ai-mock answer: according to the manual page "
+    assert result.answer.startswith(prefix) and result.answer != prefix + "None", result.answer
+    assert result.iteration == 3
+
+
+async def test_stack_twin_a_question_without_a_directive_gets_the_default_answer(ai):
+    """test_assistant_without_a_directive_on_the_mock_gets_the_default_answer and the
+    chat e2e test's question."""
+    dispatcher = _Dispatcher()
+    result = await ai.answer_reservation_question_with_tools(
+        messages=_seed_question("What devices are in this reservation?"),
+        dispatcher=dispatcher,
+    )
+    assert dispatcher.calls == []
+    assert result.answer == ai_mock.DEFAULT_ANSWER
+    assert result.iteration == 1
+
+
+async def test_stack_twin_the_stream_and_its_buffered_follow_up(ai, provider):
+    """tests/e2e/test_tier2_playwright.py::test_assistant_stream_token_by_token: the
+    streamed answer arrives in at least two token events (Anthropic mode, as on the
+    stack), and the buffered follow-up `ok` in the same conversation (the earlier turn
+    in the history) gets the default answer too."""
+    name, _built = provider
+    first = _seed_question("Say hi in one short word.")
+    events = [
+        e
+        async for e in ai.answer_reservation_question_streaming(
+            messages=first, dispatcher=_Dispatcher()
+        )
+    ]
+    tokens = [e.text for e in events if isinstance(e, AssistantToken)]
+    assert "".join(tokens) == ai_mock.DEFAULT_ANSWER
+    if name == "anthropic":
+        assert len(tokens) >= 2
+    history = [
+        *first,
+        Message(role="assistant", content=[TextBlock(text=ai_mock.DEFAULT_ANSWER)]),
+        Message(role="user", content=[TextBlock(text="ok")]),
+    ]
+    result = await ai.answer_reservation_question_with_tools(
+        messages=history, dispatcher=_Dispatcher()
+    )
+    assert result.answer == ai_mock.DEFAULT_ANSWER
+
+
+async def test_stack_twin_identity_of_the_stack_test(ai):
+    """tests/integration/test_template_identity.py::
+    test_template_identity_on_the_mock_returns_the_scripted_identity."""
+    result, _usage = await ai.suggest_template_identity(
+        name="EX4300", description="Juniper Networks EX Series switch"
+    )
+    assert result == {
+        "vendor": "HERD AI Mock",
+        "model": "EX4300",
+        "part_number": None,
+        "confidence": "low",
+        "reasoning": "herd-ai-mock: a fixed identity for every template",
+    }
+
+
+async def _internal_signals(purpose: str, monkeypatch) -> str:
+    """The signals block the internal classify route builds for a cancelled reservation
+    with this purpose, its HTTP-fed blocks given names that hold category words (so
+    only <purpose_text> may decide)."""
+
+    async def _topology(client, device_ids):
+        return "<devices>\n- training-rig (other)\n</devices>"
+
+    async def _none(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(purpose_signals, "_gather_topology_block_internal", _topology)
+    monkeypatch.setattr(purpose_signals, "_gather_dynamic_templates_block_internal", _none)
+    monkeypatch.setattr(purpose_signals, "_gather_config_apply_jobs_block", _none)
+    monkeypatch.setattr(purpose_signals, "_gather_fork_block", _none)
+    monkeypatch.setattr(config_module.settings, "ai_purpose_include_transcripts", False)
+    now = datetime.now(timezone.utc)
+    block, _used = await purpose_signals.gather_internal_signals(
+        None,
+        reservation_id=uuid.uuid4(),
+        purpose=purpose,
+        device_ids=[uuid.uuid4()],
+        dynamic_requests=None,
+        start_time=now,
+        end_time=now + timedelta(minutes=5),
+        status="CANCELLED",
+    )
+    return block
+
+
+@pytest.mark.parametrize(
+    ("purpose", "top", "rationale"),
+    [
+        (
+            "replicating a customer support case against the FRR driver",
+            "other",
+            "herd-ai-mock: the purpose text names no category",
+        ),
+        (
+            "e2e classify now qa_regression 0a1b2c3d",
+            "qa_regression",
+            "herd-ai-mock: the purpose text names qa_regression",
+        ),
+    ],
+    ids=["purpose-review-flow", "classify-e2e"],
+)
+async def test_stack_twin_classify_picks_the_category_the_stack_tests_expect(
+    ai, monkeypatch, purpose, top, rationale
+):
+    """tests/integration/test_purpose_review_flow.py (`other`, its rationale) and
+    tests/e2e/test_purpose_classify_playwright.py (`qa_regression`), with the category
+    list the mock stack's reservations service sends (docker-compose.ai-mock.yml)."""
+    categories = _mock_compose_environment("reservations")["PURPOSE_CATEGORIES"].split(",")
+    signals = await _internal_signals(purpose, monkeypatch)
+    assert f"<purpose_text>{purpose}</purpose_text>" in signals
+    result, _usage = await classify_purpose(ai, categories=categories, signals_block=signals)
+    assert result["distribution"][0] == {"category": top, "probability": 0.8}
+    assert result["rationale"] == rationale

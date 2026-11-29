@@ -200,3 +200,80 @@ def test_each_request_is_logged_once_without_its_content(server, caplog):
     _post_json(server, "/v1/messages", {"messages": [_user("secret-looking words")]})
     records = [r.getMessage() for r in caplog.records if r.name == "ai_mock"]
     assert records == ["POST /v1/messages 200 script=plain"]
+
+
+def test_a_half_sent_body_is_dropped_after_the_timeout(server, monkeypatch):
+    """A client that stops halfway through its body loses the connection after
+    Handler.timeout seconds instead of holding a server thread for ever. The default
+    is 30 seconds; the test shortens it on the class, which each new connection reads."""
+    assert ai_mock.Handler.timeout == 30
+    monkeypatch.setattr(ai_mock.Handler, "timeout", 0.3)
+    host, port = server.server_address[:2]
+    with socket.create_connection((host, port), timeout=10) as sock:
+        sock.sendall(
+            b'POST /v1/messages HTTP/1.1\r\nHost: ai-mock\r\nContent-Length: 100\r\n\r\n{"messages"'
+        )
+        started = time.monotonic()
+        answer = sock.recv(65536)
+        waited = time.monotonic() - started
+    assert answer == b"", answer
+    assert waited < 5, waited
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        # OpenAI: a tool call whose `function` is a string, not an object
+        # (AttributeError in the reader).
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    _user("herd-ai-mock:read 11111111-2222-3333-4444-555555555555"),
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{"id": "c1", "type": "function", "function": "get_device"}],
+                    },
+                ],
+                "tools": [{"type": "function", "function": {"name": "get_device"}}],
+            },
+        ),
+        # Anthropic: a schema result whose allowed_keys is a number, not a list
+        # (TypeError in the write script).
+        (
+            "/v1/messages",
+            {
+                "messages": [
+                    _user("herd-ai-mock:write 11111111-2222-3333-4444-555555555555 h1"),
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "t1",
+                                "name": "get_device_config_schema",
+                                "input": {},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t1",
+                                "content": '{"allowed_keys": 5}',
+                            }
+                        ],
+                    },
+                ],
+                "tools": [{"name": "get_device_config_schema", "input_schema": {}}],
+            },
+        ),
+    ],
+    ids=["openai-function-a-string", "anthropic-allowed-keys-a-number"],
+)
+def test_a_wrongly_typed_field_is_the_fixed_400(server, path, payload):
+    status, _, answer = _post_json(server, path, payload)
+    assert status == 400
+    assert json.loads(answer)["error"]["message"] == "the body is not a valid request"

@@ -44,9 +44,12 @@ The scripts, chosen from the request:
 
 Unscripted means HTTP 400 with UNSCRIPTED_DETAIL in the provider's error shape: a
 fixed, recognizable refusal, never a guess and never a hang. A body that is not a
-JSON object is 400, a body over MAX_BODY_BYTES is 413 (not read), an unknown path is
-404, another method is 405. Token usage is a deterministic estimate: a quarter of
-the request body's length for input, of the answer's JSON for output, at least 1.
+JSON object, or one whose fields have the wrong types, is 400 with one fixed detail;
+a body over MAX_BODY_BYTES is 413 (not read), an unknown path is 404, another method
+is 405. A connection that sends nothing for Handler.timeout seconds (a half-sent
+body included) is closed without an answer. Token usage is a deterministic
+estimate: a quarter of the request body's length for input, of the answer's JSON
+for output, at least 1.
 """
 
 from __future__ import annotations
@@ -172,6 +175,16 @@ def available_templates(system: str, names: list[str]) -> list[str]:
     return found
 
 
+def topology_notes(files: list[str], markers: list[str]) -> str:
+    """The `notes` of a scripted proposal: the attached file names in prompt order and
+    each distinct `HERDMARK-...` token in order of first appearance, `none` for an
+    empty list. The stack tests build their expected notes with this function."""
+    return (
+        f"herd-ai-mock saw {len(files)} attached file(s): {', '.join(files) or 'none'}; "
+        f"markers: {', '.join(markers) or 'none'}"
+    )
+
+
 def build_topology(conversation: Conversation) -> dict[str, Any]:
     schema = conversation.tools["propose_topology"]
     names = _schema_enum(schema, "properties", "devices", "items", "properties", "template_name")
@@ -184,10 +197,7 @@ def build_topology(conversation: Conversation) -> dict[str, Any]:
     usable = available_templates(conversation.system, names)
     files = FILE_HEADER.findall(conversation.question)
     markers = list(dict.fromkeys(MARKER.findall(conversation.question)))
-    notes = (
-        f"herd-ai-mock saw {len(files)} attached file(s): {', '.join(files) or 'none'}; "
-        f"markers: {', '.join(markers) or 'none'}"
-    )
+    notes = topology_notes(files, markers)
     devices = [{"role": "mock-device-1", "template_name": usable[0]}] if usable else []
     return {
         "purpose": "herd-ai-mock topology",
@@ -652,6 +662,11 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "herd-ai-mock"
     sys_version = ""
+    # Seconds a socket read may wait (socketserver.StreamRequestHandler sets it on the
+    # connection). Past it the read raises TimeoutError, which
+    # BaseHTTPRequestHandler.handle_one_request turns into closing the connection, so
+    # a client that stops halfway through a body cannot hold a thread for ever.
+    timeout = 30
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         """Silenced: each request is logged once, by _log, with no request content."""
@@ -722,7 +737,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadRequest("the body must be a JSON object")
             conversation = reader(body)
             script, reply = reply_for(conversation)
-        except (ValueError, BadRequest):
+        # ValueError covers a body that is not JSON (or not UTF-8); AttributeError and
+        # TypeError a field of the wrong type deeper in (a string where an object or a
+        # list belongs), which the readers and the scripts do not check one by one.
+        except (ValueError, BadRequest, AttributeError, TypeError):
             self._send_json(400, error("the body is not a valid request"), "none")
             return
         except Unscripted:

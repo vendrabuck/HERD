@@ -2,10 +2,12 @@
 
 Before the AI mock, every stack that decides a result configured no AI provider, so
 the route answered 503 before it read a byte of an upload: the multipart read, the
-per-file and count caps, the capped PDF reader child (issue #1202), and the
-container's memory limit had run only in unit tests with the route's dependencies
-stubbed. Here they run in the built ai-orchestrator image, against the real
-inventory and cabling, with the mock answering the model call at once:
+per-file and count caps, and the capped PDF reader child (issue #1202) had run only
+in unit tests with the route's dependencies stubbed. Here the multipart read, the
+caps, and the capped PDF child run in the built ai-orchestrator image, against the
+real inventory and cabling, with the mock answering the model call at once; the
+container memory limit itself is never reached, and the tests assert the container
+did not restart:
 
 - an honest PDF and an honest tgz are read in the container and their text reaches
   the provider: the mock's `notes` names each file and echoes the `HERDMARK-...`
@@ -23,6 +25,16 @@ inventory and cabling, with the mock answering the model call at once:
 
 Runs only on the AI mock stack (_ai_helpers.require_ai_mock): on a stack with a real
 provider the answers are a model's, and on one with none the route is a 503.
+
+What the proposal holds depends on the inventory only through one fact: the mock
+proposes one device of the first template, in sorted order, with an available device,
+whatever earlier tests left behind. The tests assert that the proposal resolves to a
+device, not which template it names, and the generator resolves a template with the
+same inventory read (AVAILABLE, DUT only) the mock's count came from, so leftovers
+cannot change the outcome. A test that expects a proposal takes `fresh_device`, so at
+least one template has an available device; with none the route would answer 409
+before calling the mock. The expected `notes` come from the mock's own
+`topology_notes`, so the format is written once.
 """
 
 from __future__ import annotations
@@ -36,7 +48,7 @@ import zlib
 
 import httpx
 import pytest
-from _ai_helpers import require_ai_mock
+from _ai_helpers import ai_mock_module, require_ai_mock
 
 pytestmark = pytest.mark.asyncio
 
@@ -193,10 +205,7 @@ def _assert_scripted_proposal(resp: httpx.Response, files: list[str], markers: l
     [device] = body["devices"]
     assert device["role"] == "mock-device-1"
     assert device["device"] and device["device"]["id"], "the proposal was not resolved"
-    assert body["notes"] == (
-        f"herd-ai-mock saw {len(files)} attached file(s): {', '.join(files)}; "
-        f"markers: {', '.join(markers) or 'none'}"
-    )
+    assert body["notes"] == ai_mock_module().topology_notes(files, markers)
     assert [s["filename"] for s in body["file_summaries"]] == files
     return body
 

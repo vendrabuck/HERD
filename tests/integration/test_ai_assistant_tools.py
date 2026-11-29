@@ -49,6 +49,13 @@ from _ai_helpers import (
 
 pytestmark = pytest.mark.asyncio
 
+# Hand-mirrored from services/inventory/app/routers/apply_jobs.py (schedule_apply_job):
+# the 422 a dry run of a driver without `supports_dry_run` gets.
+DRY_RUN_UNSUPPORTED_DETAIL = (
+    "this driver does not advertise dry-run support; "
+    "refuse to fire a dry-run that would hit the wire"
+)
+
 
 # --- Execution auth change (no AI key required) ---
 
@@ -451,9 +458,21 @@ async def test_assistant_write_flow_on_the_mock_runs_schema_propose_schedule(
 ):
     """The write tools end to end: the schema tool's allowed_keys (from inventory) let
     the script propose a hostname, the proposal's version id (from inventory) is what
-    the script schedules, and pending_apply is set exactly when that schedule
-    succeeded. The fixture device's driver decides whether the dry run may be
-    scheduled; either answer is the scripted one for it."""
+    the script schedules, and inventory's answer to that schedule comes back to the
+    script.
+
+    The answer is a refusal, on purpose and on every healthy stack: the fixture
+    device's driver (conftest's `mgmt_driver`) is a Management driver, so it passes
+    the configure-capability gate (herd_common.device_config
+    CONFIGURE_CONNECTION_TYPES), and the reservation is ACTIVE, holds the device, and
+    the caller is an admin, so it passes the reservation check (CFG-JOB-4); but its
+    package carries no driver_metadata.json, so `supports_dry_run` is false and
+    inventory refuses the dry run the tool always schedules with a fixed 422
+    (services/inventory/app/routers/apply_jobs.py, `schedule_apply_job`). The tool
+    surfaces that detail as its error, the script answers that the dry run could not
+    be scheduled, and no pending_apply is set. A schedule tool that never reached
+    inventory, or reached it with a wrong id, answers another error and fails here.
+    """
     require_ai_mock()
     if ai_mock_settings()["AI_WRITE_TOOLS_ENABLED"] != "true":
         pytest.fail("docker-compose.ai-mock.yml must enable the write tools for this test")
@@ -470,17 +489,10 @@ async def test_assistant_write_flow_on_the_mock_runs_schema_propose_schedule(
         "schedule_config_apply",
     ], body
     assert calls[0]["error"] is None and calls[1]["error"] is None, calls
-    pending = body["pending_apply"]
-    if calls[2]["error"] is None:
-        assert body["answer"] == (
-            "herd-ai-mock answer: the dry run is scheduled; confirm it in the assistant tab"
-        )
-        assert pending is not None, "a scheduled dry run must surface pending_apply"
-        assert pending["dry_run"] is True
-        assert pending["device_id"] == device["id"]
-    else:
-        assert body["answer"] == "herd-ai-mock answer: the dry run could not be scheduled"
-        assert pending is None, "pending_apply set though the schedule was refused"
+    assert calls[2]["error"] == DRY_RUN_UNSUPPORTED_DETAIL, calls
+    assert body["tool_iterations"] == 4
+    assert body["answer"] == "herd-ai-mock answer: the dry run could not be scheduled"
+    assert body["pending_apply"] is None, "pending_apply set though the schedule was refused"
 
 
 async def test_assistant_docs_lookup_on_the_mock_reads_the_manual(

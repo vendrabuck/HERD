@@ -555,9 +555,11 @@ _master-stack-down:
 # taking `.env`'s AI provider and purpose-classify interval again, and the ai-mock
 # container, no service of those files, is removed as an orphan. A failed run needs
 # none of this: _master-stack-down removes the whole stack, ai-mock included (an
-# orphan to a `down` without the mock file, a service to one with it).
+# orphan to a `down` without the mock file, a service to one with it). `--wait`
+# returns only once both recreated services are healthy, and fails the recipe (so
+# `everything` fails) when one is not within 120 seconds.
 _gate-ai-mock-off:
-	$(GATE_COMPOSE) -f docker-compose.yml -f docker-compose.override.yml up -d --no-deps --remove-orphans ai-orchestrator reservations
+	$(GATE_COMPOSE) -f docker-compose.yml -f docker-compose.override.yml up -d --no-deps --remove-orphans --wait --wait-timeout 120 ai-orchestrator reservations
 
 ## --- Docker Compose ---
 
