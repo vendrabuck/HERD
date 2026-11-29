@@ -545,7 +545,7 @@ Four jobs run on push/PR to main, plus a scheduled nightly workflow:
 - **frontend**: install deps (npm ci), lint (eslint), test (vitest, run twice: under the runner's UTC clock and under `TZ=America/Los_Angeles`), build (vite)
 - **integration** (advisory): boots the full ephemeral stack and runs the contract and integration suites, then a Playwright smoke pass that loads every routed page and checks it renders, logs no console error, and scrolls to its last control
 - **nos-dialect** (advisory): boots the checked-in emulated-gear lab (a real Nokia SR Linux node and a real FRRouting node, `infra/nos-test/`) and runs the four driver-dialect suites against them; no HERD stack involved
-- **nightly** (scheduled, not on every PR): the heavier suites PR CI skips, contract, integration, the full e2e suite (PR CI runs only its smoke pass), a seeded headless locust load run, and the NOS lab's two via-stack feature suites (a real device driven through HERD's own reservation path). On failure it uploads compose and stack diagnostics plus any e2e failure artifacts (screenshot, page HTML, console log, traceback) as the `nightly-failure-artifacts` GitHub Actions artifact, 7-day retention.
+- **nightly** (scheduled, not on every PR): contract and integration again (the PR `integration` job runs them too), plus the heavier suites PR CI skips: the full e2e suite (PR CI runs only its smoke pass), a seeded headless locust load run, and the NOS lab's two via-stack feature suites (a real device driven through HERD's own reservation path). On failure it uploads compose and stack diagnostics plus any e2e failure artifacts (screenshot, page HTML, console log, traceback) as the `nightly-failure-artifacts` GitHub Actions artifact, 7-day retention.
 
 ## Documentation
 
