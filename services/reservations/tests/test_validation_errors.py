@@ -104,7 +104,12 @@ async def test_a_refused_body_never_echoes_the_submitted_value(method, path, bod
 # -- The shared body check refuses a lone surrogate (issues #1456, #1458, #1459) -------
 
 LOW = chr(0xDFFF)
-_BODY_ROUTES = [("POST", "/"), ("PATCH", f"/{uuid.uuid4()}/purpose-category")]
+# The random UUID stays in the path; the id names the route template, so a test id is the
+# same on every collection (issue #1555).
+_BODY_ROUTES = [
+    pytest.param("POST", "/", id="POST-/"),
+    pytest.param("PATCH", f"/{uuid.uuid4()}/purpose-category", id="PATCH-/{id}/purpose-category"),
+]
 # Bodies no schema is consulted for: the check reads the parsed JSON, so a field the
 # route does not know, a key, and a nested value are each refused where they are.
 _SURROGATE_BODIES = {

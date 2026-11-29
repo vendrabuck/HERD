@@ -255,11 +255,13 @@ def test_the_larger_routes_are_exactly_the_import_the_large_json_routes_and_the_
 # plus LARGE_JSON_BODY_BYTES. A body that is not JSON at that limit is handed on whole
 # and parsed (json_invalid); one byte more is the 413 naming the route's limit.
 
+# The random UUIDs stay in the paths; the ids name the route template, so a test id is the
+# same on every collection (issue #1555).
 _LARGE_JSON_ROUTES = [
-    ("PUT", f"/topologies/{uuid.uuid4()}"),
-    ("POST", "/templates"),
-    ("PUT", f"/templates/{uuid.uuid4()}"),
-    ("POST", "/connections/bulk"),
+    pytest.param("PUT", f"/topologies/{uuid.uuid4()}", id="PUT-/topologies/{id}"),
+    pytest.param("POST", "/templates", id="POST-/templates"),
+    pytest.param("PUT", f"/templates/{uuid.uuid4()}", id="PUT-/templates/{id}"),
+    pytest.param("POST", "/connections/bulk", id="POST-/connections/bulk"),
 ]
 
 
@@ -436,8 +438,12 @@ def test_the_largest_bulk_connection_create_is_over_the_default():
 # FORWARD_ENVELOPE_BYTES.
 
 _FORWARD_ROUTES = [
-    ("PUT", f"/internal/forks/{uuid.uuid4()}/canvas"),
-    ("POST", f"/internal/forks/{uuid.uuid4()}/save"),
+    pytest.param(
+        "PUT", f"/internal/forks/{uuid.uuid4()}/canvas", id="PUT-/internal/forks/{id}/canvas"
+    ),
+    pytest.param(
+        "POST", f"/internal/forks/{uuid.uuid4()}/save", id="POST-/internal/forks/{id}/save"
+    ),
 ]
 
 

@@ -25,7 +25,12 @@ from httpx import ASGITransport, AsyncClient
 
 LIMIT = settings.max_request_body_bytes
 _JSON = {"content-type": "application/json"}
-_BODY_ROUTES = [("POST", "/secrets"), ("PUT", f"/secrets/{uuid.uuid4()}")]
+# The random UUID stays in the path; the id names the route template, so a test id is the
+# same on every collection (issue #1555).
+_BODY_ROUTES = [
+    pytest.param("POST", "/secrets", id="POST-/secrets"),
+    pytest.param("PUT", f"/secrets/{uuid.uuid4()}", id="PUT-/secrets/{id}"),
+]
 _AUTHENTICATED_ROUTE = ("POST", "/secrets")
 
 

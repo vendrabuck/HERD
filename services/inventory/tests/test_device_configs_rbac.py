@@ -118,7 +118,19 @@ ANON_ENDPOINTS: list[tuple[str, str, dict | None]] = [
 ]
 
 
-@pytest.mark.parametrize("method,path,body", ANON_ENDPOINTS)
+def _route_id(method: str, path: str) -> str:
+    """The route template as a test id: the random UUIDs above are swapped for their names,
+    so the id is the same on every collection (issue #1555)."""
+    for value, name in ((_DEV, "{device_id}"), (_VER, "{version_id}"), (_JOB, "{job_id}")):
+        path = path.replace(value, name)
+    return f"{method}-{path}"
+
+
+@pytest.mark.parametrize(
+    "method,path,body",
+    ANON_ENDPOINTS,
+    ids=[_route_id(method, path) for method, path, _ in ANON_ENDPOINTS],
+)
 @pytest.mark.asyncio
 async def test_anonymous_denied(anon_client, method, path, body):
     """Every device-config endpoint rejects an unauthenticated caller."""

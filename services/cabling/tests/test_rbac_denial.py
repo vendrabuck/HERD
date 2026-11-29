@@ -58,7 +58,14 @@ ADMIN_ENDPOINTS: list[tuple[str, str, dict | None]] = [
 ]
 
 
-@pytest.mark.parametrize("method,path,body", ADMIN_ENDPOINTS)
+@pytest.mark.parametrize(
+    "method,path,body",
+    # The id names the route template, so it is the same on every collection (issue #1555).
+    [
+        pytest.param(method, path, body, id=f"{method}-{path.replace(CONNECTION_ID, '{id}')}")
+        for method, path, body in ADMIN_ENDPOINTS
+    ],
+)
 @pytest.mark.asyncio
 async def test_non_admin_denied(user_client, method, path, body):
     if body is None:

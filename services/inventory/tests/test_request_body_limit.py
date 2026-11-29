@@ -257,7 +257,11 @@ def test_the_upload_routes_follow_the_driver_setting_and_the_import_bound():
 # limit is handed on whole and parsed (json_invalid); one byte more is the 413 naming the
 # route's limit; a body just over the default reaches the route's authentication.
 
-_LARGE_JSON_ROUTES = [("POST", f"/devices/{uuid.uuid4()}/config-versions")]
+_LARGE_JSON_ROUTES = [
+    pytest.param(
+        "POST", f"/devices/{uuid.uuid4()}/config-versions", id="POST-/devices/{id}/config-versions"
+    )
+]
 
 
 @pytest.mark.parametrize(("method", "path"), _LARGE_JSON_ROUTES)
