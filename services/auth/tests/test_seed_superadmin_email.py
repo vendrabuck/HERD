@@ -536,19 +536,24 @@ async def test_accounts_holding_both_forms_are_one_warning_not_a_crash(caplog):
     assert [r.levelno for r in _seed_records(caplog)] == [logging.WARNING]
 
 
-async def test_the_part_before_the_at_compares_exactly_as_registration_does(caplog):
+@pytest.mark.parametrize(
+    "existing, configured",
+    [
+        ("Root@corp.example", "root@corp.example"),
+        ("root@corp.example", "Root@corp.example"),
+    ],
+    ids=["existing-upper-configured-lower", "existing-lower-configured-upper"],
+)
+async def test_the_part_before_the_at_compares_exactly_as_registration_does(existing, configured):
     """Not made worse, not fixed here: registration's pre-check compares the stored
     email exactly (IAM-REG-3), so `Root@...` and `root@...` are two accounts there,
-    and the seed's existence check compares the same way."""
+    and the seed's existence check compares the same way, in both directions."""
     async with TestSessionLocal() as db:
-        await create_user(db, "Root@corp.example", "someone", PASSWORD, Role.USER)
+        await create_user(db, existing, "someone", PASSWORD, Role.USER)
 
-    await _seed("root@corp.example")
+    await _seed(configured)
 
-    assert await _rows() == [
-        ("Root@corp.example", Role.USER),
-        ("root@corp.example", Role.SUPERADMIN),
-    ]
+    assert sorted(await _rows()) == sorted([(existing, Role.USER), (configured, Role.SUPERADMIN)])
 
 
 # --- the insert loses to a unique constraint ---
