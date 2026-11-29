@@ -1451,6 +1451,9 @@ async def _seed_status(status):
             False,
         ),
     ],
+    # The ids are the seeded ledger states, so a test id is the same on every collection:
+    # DEVICE_ID above is drawn at import and would otherwise land in the id (issue #1555).
+    ids=["absent", "CREATING", "ACTIVE with device", "ACTIVE without device", "DESTROYED"],
 )
 async def test_provision_over_every_ledger_state(
     seed,

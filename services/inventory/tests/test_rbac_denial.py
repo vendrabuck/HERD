@@ -7,6 +7,7 @@ rejects with 403 before any handler logic runs.
 """
 
 import io
+import re
 import uuid
 
 import pytest
@@ -105,7 +106,30 @@ ADMIN_ENDPOINTS_JSON: list[tuple[str, str, dict | None]] = [
 ]
 
 
-@pytest.mark.parametrize("method,path,body", ADMIN_ENDPOINTS_JSON)
+# A UUID left in a route id would change on every collection (issue #1555).
+_UUID_START = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-")
+
+
+def _route_id(method: str, path: str) -> str:
+    """The route template as a test id: the random UUIDs above are swapped for their names,
+    so the id is the same on every collection (issue #1555)."""
+    for value, name in (
+        (DEVICE_ID, "{device_id}"),
+        (PORT_ID, "{port_id}"),
+        (TEMPLATE_ID, "{template_id}"),
+        (DRIVER_ID, "{driver_id}"),
+        (GROUP_ID, "{group_id}"),
+    ):
+        path = path.replace(value, name)
+    assert not _UUID_START.search(path), f"a random value has no name in _route_id: {path}"
+    return f"{method}-{path}"
+
+
+@pytest.mark.parametrize(
+    "method,path,body",
+    ADMIN_ENDPOINTS_JSON,
+    ids=[_route_id(method, path) for method, path, _ in ADMIN_ENDPOINTS_JSON],
+)
 @pytest.mark.asyncio
 async def test_non_admin_denied_json(user_client, method, path, body):
     if body is None:

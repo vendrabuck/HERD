@@ -153,7 +153,12 @@ async def test_loc_still_names_a_data_key_but_never_its_value_by_documented_limi
 # -- The shared body check refuses a lone surrogate (issues #1456, #1458, #1459) -------
 
 LOW = chr(0xDFFF)
-_BODY_ROUTES = [("POST", "/secrets"), ("PUT", f"/secrets/{uuid.uuid4()}")]
+# The random UUID stays in the path; the id names the route template, so a test id is the
+# same on every collection (issue #1555).
+_BODY_ROUTES = [
+    pytest.param("POST", "/secrets", id="POST-/secrets"),
+    pytest.param("PUT", f"/secrets/{uuid.uuid4()}", id="PUT-/secrets/{id}"),
+]
 # Bodies no schema is consulted for: the check reads the parsed JSON, so a field the
 # route does not know, a key, and a nested value are each refused where they are.
 _SURROGATE_BODIES = {

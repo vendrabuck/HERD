@@ -25,7 +25,12 @@ from httpx import ASGITransport, AsyncClient
 
 LIMIT = settings.max_request_body_bytes
 _JSON = {"content-type": "application/json"}
-_BODY_ROUTES = [("PATCH", f"/{uuid.uuid4()}"), ("PATCH", f"/{uuid.uuid4()}/purpose-category")]
+# The random UUIDs stay in the paths; the ids name the route template, so a test id is the
+# same on every collection (issue #1555).
+_BODY_ROUTES = [
+    pytest.param("PATCH", f"/{uuid.uuid4()}", id="PATCH-/{id}"),
+    pytest.param("PATCH", f"/{uuid.uuid4()}/purpose-category", id="PATCH-/{id}/purpose-category"),
+]
 _AUTHENTICATED_ROUTE = ("PATCH", f"/{uuid.uuid4()}")
 
 
@@ -101,8 +106,8 @@ async def test_without_credentials_the_limit_answers_before_authentication():
 # route's limit; a body just over the default reaches the route's authentication.
 
 _LARGE_JSON_ROUTES = [
-    ("PUT", f"/{uuid.uuid4()}/fork/canvas"),
-    ("POST", f"/{uuid.uuid4()}/fork/save"),
+    pytest.param("PUT", f"/{uuid.uuid4()}/fork/canvas", id="PUT-/{id}/fork/canvas"),
+    pytest.param("POST", f"/{uuid.uuid4()}/fork/save", id="POST-/{id}/fork/save"),
 ]
 
 
