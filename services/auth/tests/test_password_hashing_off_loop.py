@@ -140,9 +140,10 @@ class LoopWatch:
     wakes. While the watch is entered, `bcrypt.checkpw` and `bcrypt.hashpw` (as
     installed then: real, or a test's stand-in) are wrapped so that each call
     appends `(on_loop_thread, beats seen while it ran)` to `computations`; leaving
-    restores them. `beats` moves only when the loop thread runs Python, so the
-    count needs no clock and no bound in seconds: a pause that freezes the whole
-    process lengthens the computation it falls in by as much as it stops the loop.
+    restores them, also when the heartbeat task ended in an exception. `beats`
+    moves only when the loop thread runs Python, so the count needs no clock and
+    no bound in seconds: a pause that freezes the whole process lengthens the
+    computation it falls in by as much as it stops the loop.
     """
 
     def __init__(self) -> None:
@@ -178,10 +179,12 @@ class LoopWatch:
         return self
 
     async def __aexit__(self, *exc) -> None:
-        self._stop.set()
-        await self._task
-        for name, compute in self._installed.items():
-            setattr(passwords.bcrypt, name, compute)
+        try:
+            self._stop.set()
+            await self._task
+        finally:
+            for name, compute in self._installed.items():
+                setattr(passwords.bcrypt, name, compute)
 
     def assert_the_loop_ran_through_every_computation(
         self, expected: int, min_beats: int = MIN_BEATS_WHILE_STAND_IN
@@ -523,6 +526,22 @@ async def test_real_bcrypt_releases_the_event_loop(client, pool):
         answers = await asyncio.gather(*(client.post("/login", json=_login(n)) for n in range(3)))
     assert [a.status_code for a in answers] == [401] * 3
     watch.assert_the_loop_ran_through_every_computation(3, MIN_BEATS_WHILE_HASHING)
+
+
+async def test_leaving_a_watch_restores_bcrypt_when_its_heartbeat_failed(monkeypatch):
+    """A watch whose heartbeat task ends in an exception still puts back the two
+    bcrypt names it wrapped, so no later test computes through a stale watch."""
+    real_checkpw, real_hashpw = bcrypt.checkpw, bcrypt.hashpw
+    # monkeypatch restores both at teardown even if this test fails.
+    monkeypatch.setattr(bcrypt, "checkpw", real_checkpw)
+    monkeypatch.setattr(bcrypt, "hashpw", real_hashpw)
+    with pytest.raises(asyncio.CancelledError):
+        async with LoopWatch() as watch:
+            assert bcrypt.checkpw is not real_checkpw
+            assert bcrypt.hashpw is not real_hashpw
+            watch._task.cancel()
+    assert bcrypt.checkpw is real_checkpw
+    assert bcrypt.hashpw is real_hashpw
 
 
 async def test_another_route_answers_while_every_slot_is_taken(client, pool):
