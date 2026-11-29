@@ -445,7 +445,10 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     scroll_into_view_if_needed and click scroll even an `overflow: hidden` box
     programmatically, so they cannot prove a scroll defect, see
     docs/specs/TESTING.md), one step at a time with two animation frames after
-    each. A step is WHEEL_DELTA_PX, or, while the point _REACH_JS measures on
+    each to let it settle: smooth wheel scrolling does not animate in
+    Playwright's headless Chromium, but scroll-snap animations do run, so the
+    settle holds for pages without scroll-snap (HERD uses none). A step is
+    WHEEL_DELTA_PX, or, while the point _REACH_JS measures on
     the control is further than that below the viewport, that far (rounded
     down): a step moves the control by at most the step's own delta, so a long
     step leaves the control at or below the viewport's bottom edge, never past
