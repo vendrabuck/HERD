@@ -26,7 +26,8 @@ Limits:
 
 - the `uv`, `npm`, and `github-actions` ecosystems are not read: they track no image
   (`requires-python`, `engines.node`, `@types/node`, and setup-node's `node-version`
-  input are outside this guard);
+  input are outside this guard; `tests/unit/test_node_major_pins.py` ties the Node ones
+  to the frontend image);
 - Dependabot's own matching is not run: the guard assumes it compares
   `dependency-name` with the image name as written in the `FROM` or `image:` line,
   and it does not read `exclude-paths`, `allow`, or `versions` ranges;
