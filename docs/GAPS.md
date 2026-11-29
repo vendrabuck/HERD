@@ -172,10 +172,13 @@ skip as exempt elsewhere; the 2026-11-12 nightly collected 221 unseeded: 157 pas
 
 - [HIGH] AI Generate generate-to-commit flow. `tests/e2e/test_ai_generate_dialog.py`
   covers opening the dialog, the empty-prompt disabled state, and escape-to-close,
-  but submitting a prompt, accepting the proposal, and committing is a deferred
-  E2E gap until the LLM call can be stubbed at the network layer (the integration
-  test `tests/integration/test_ai_status.py::test_ai_generate_succeeds_when_key_present`
-  exercises the live LLM path).
+  but submitting a prompt, accepting the proposal, and committing is not driven in a
+  browser. Since issue #1408 the gate, CI, and nightly stacks answer the LLM call from
+  the scripted AI mock (`docker-compose.ai-mock.yml`), so the flow can now be written
+  against a fixed proposal; the integration tests in
+  `tests/integration/test_ai_generate_uploads.py` drive `/generate` on that stack, and
+  `tests/integration/test_ai_status.py::test_ai_generate_succeeds_when_provider_configured`
+  on any stack with a provider.
 - [LOW] Device-config apply UI flow, remainder. `tests/e2e/test_device_config_apply_playwright.py`
   (issue #1100) drives Apply now, Schedule (watched in the Scheduled applies panel
   until the scheduler fires it), Cancel from the panel, and the dry-run review's
