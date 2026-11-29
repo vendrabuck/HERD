@@ -74,9 +74,12 @@ FAILED_RESOURCE_PREFIX = "Failed to load resource: the server responded with a s
 #   (each growth raises the derived bound). A step takes about 50 ms (two
 #   animation frames and the measurement, also on the seeded /reporting's
 #   11,000 elements), so the backstop caps the wheel at about 25 s on one
-#   page. 500 steps of WHEEL_DELTA_PX are 200,000 px of inner list under the
-#   wheel point (6,250 rows of 32 px), or a page that loads more on each of
-#   500 steps.
+#   page. 500 steps of 400 px are 200,000 px of scrolling, so an inner list
+#   under the wheel point of about 6,200 rows of 32 px still passes when the
+#   control sits less than 400 px below the fold (measured: 6,200 pass in 497
+#   steps, 6,250 fail at the backstop); HERD's longest is the device group
+#   page's TransferList of 1,067 seeded devices (34,144 px). A page that loads
+#   more on each of 500 steps reaches the backstop too.
 WHEEL_DELTA_PX = 400
 STILL_STEPS = 6
 BOUND_FACTOR = 2
