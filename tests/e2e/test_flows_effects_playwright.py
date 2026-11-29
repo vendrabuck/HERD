@@ -632,7 +632,9 @@ def test_reservation_create_dynamic_via_modal(pw_page):
 
         # Add a dynamic-instance row and pick the seeded dynamic template.
         pw_page.get_by_role("button", name="Add dynamic instance", exact=True).click()
-        pw_page.get_by_label("Dynamic template 1").select_option(label=seed["template_name"])
+        pw_page.get_by_label("Dynamic template 1", exact=True).select_option(
+            label=seed["template_name"]
+        )
 
         start_local = datetime.now().replace(second=0, microsecond=0)
         end_local = start_local + timedelta(hours=1)
@@ -641,7 +643,7 @@ def test_reservation_create_dynamic_via_modal(pw_page):
         pw_page.fill("#res-purpose", purpose)
 
         pw_page.get_by_role("button", name="Create", exact=True).click()
-        expect(pw_page.get_by_text("Reservation created")).to_be_visible()
+        expect(pw_page.get_by_text("Reservation created", exact=True)).to_be_visible()
 
         # --- Effect assertion: the reservation exists and activates via API.
         # A dynamic reservation stays PENDING_PROVISION until the execution
@@ -795,7 +797,9 @@ def test_notification_round_trip(pw_page):
         # --- UI: reload so the bell fetches immediately (unread poll is 30s),
         # then assert the badge shows an unread count (increment observed).
         pw_page.reload()
-        bell = pw_page.get_by_role("button", name="Notifications")
+        # Exact: the page is still the Topologies list, whose rows carry
+        # "Delete topology <name>" buttons (issue #1411).
+        bell = pw_page.get_by_role("button", name="Notifications", exact=True)
         expect(bell).to_be_visible()
         badge = bell.locator("span.bg-red-500")
         expect(badge).to_be_visible()

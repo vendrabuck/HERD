@@ -412,7 +412,7 @@ def _pw_commit_fork(page, reservation_id, expected_version):
     """
     response = pw_click_for_response(
         page,
-        page.get_by_role("button", name="Commit to reservation"),
+        page.get_by_role("button", name="Commit to reservation", exact=True),
         "POST",
         f"/reservations/{reservation_id}/fork/save",
     )
@@ -443,14 +443,16 @@ def test_preview_shows_history_banner_and_disables_save_pw(pw_page):
         expect(pw_page.locator(".react-flow")).to_be_visible(timeout=15_000)
         expect(pw_page.get_by_text("EDITING LIVE RESERVATION")).to_be_visible()
 
-        pw_page.get_by_role("button", name="History").click()
+        pw_page.get_by_role("button", name="History", exact=True).click()
         pw_page.get_by_role("button", name="Preview", exact=True).first.click()
 
         expect(pw_page.get_by_text(PREVIEW_BANNER_RE)).to_be_visible(timeout=15_000)
         expect(pw_page.get_by_text("EDITING LIVE RESERVATION")).not_to_be_visible()
-        expect(pw_page.get_by_role("button", name="Commit to reservation")).not_to_be_visible()
+        expect(
+            pw_page.get_by_role("button", name="Commit to reservation", exact=True)
+        ).not_to_be_visible()
 
-        pw_page.get_by_role("button", name=re.compile(r"Exit preview")).click()
+        pw_page.get_by_role("button", name=re.compile(r"^Exit preview \(v\d+\)$")).click()
         expect(pw_page.get_by_text("EDITING LIVE RESERVATION")).to_be_visible()
     finally:
         _pw_cleanup_reserved_topology(pw_page, setup)
@@ -502,7 +504,7 @@ def test_restore_then_save_via_fork_readback_pw(pw_page):
         # version label in `<div className="flex items-center gap-2">`,
         # itself a child of the per-version row div), and restore from
         # inside that specific row.
-        pw_page.get_by_role("button", name="History").click()
+        pw_page.get_by_role("button", name="History", exact=True).click()
         v1_label = pw_page.get_by_text("v1", exact=True)
         v1_row = v1_label.locator("xpath=../..")
         v1_row.get_by_role("button", name="Restore", exact=True).click()
