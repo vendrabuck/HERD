@@ -369,6 +369,46 @@ def test_a_page_that_loads_more_as_it_scrolls_and_then_stops_passes(pw_page):
     assert _wheels(pw_page) > 2 * 4 + smoke_checks.STILL_STEPS
 
 
+def test_a_page_that_moves_less_than_a_step_per_step_passes_inside_the_factor(pw_page):
+    # The wrapper takes the wheel itself and scrolls 300 px per wheel event,
+    # whatever the step's delta. Its 9,408 px range is 24 steps of
+    # WHEEL_DELTA_PX, so the bound is 2 x 24 + STILL_STEPS = 54; Save needs 32
+    # steps of 300 px, more than 1 x 24 + STILL_STEPS = 30, so the page passes
+    # only because BOUND_FACTOR leaves room for steps that move less than
+    # WHEEL_DELTA_PX.
+    html = _layout(
+        f"<div id='w' style='{SCROLLS}'><h1 style='height:40px;margin:0'>Settings</h1>"
+        "<div style='height:10000px'></div>"
+        "<button style='display:block;height:40px;margin:0'>Save</button></div>"
+        "<script>const w = document.getElementById('w');"
+        "w.addEventListener('wheel', (e) => { e.preventDefault();"
+        " w.scrollTop += Math.sign(e.deltaY) * 300; }, { passive: false });</script>" + COUNT_WHEELS
+    )
+    _serve(pw_page, html)
+    assert _check(pw_page) == []
+    assert _wheels(pw_page) == 32
+
+
+def test_a_document_page_counts_the_documents_range(pw_page):
+    # A page outside the layout scrolls with the document, which no element
+    # among the control's or the wheel point's ancestors stands for: its
+    # range of about 2,400 px is 6 steps, a bound of 18. The page swallows its
+    # first five wheel events, so Save comes in on the seventh step; without
+    # the document's range the bound would be STILL_STEPS and stop the wheel
+    # after 6 steps.
+    html = (
+        "<!doctype html><html><body style='margin:0'><h1>Settings</h1>"
+        "<div style='height:3000px'></div><button>Save</button>"
+        "<script>let seen = 0; window.addEventListener('wheel', (e) => {"
+        " if (seen++ < 5) e.preventDefault(); }, { passive: false });</script>"
+        + COUNT_WHEELS
+        + "</body></html>"
+    )
+    _serve(pw_page, html)
+    assert _check(pw_page, in_layout=False) == []
+    assert _wheels(pw_page) == 7
+
+
 def test_a_page_that_keeps_growing_fails_at_the_backstop(pw_page):
     _serve(pw_page, _feed("Infinity"))
     problems = _check(pw_page)
