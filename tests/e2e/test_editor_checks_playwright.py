@@ -2,9 +2,10 @@
 
 `tests/e2e/editor_checks.py` decides what fails a topology editor journey in
 the smoke pass (console and request watching, the canvas-ready wait, the label
-contrast, the drop-point conversion, the room beside a node, the pointer drag
-and its covered-handle check), and
-`tests/e2e/editor_lab.py` how the journeys' stack objects are torn down. These
+contrast, the drop-point conversion, the floating panel's box, the room beside
+a node, overlapping boxes, the pointer drag and its covered-handle check), and
+`tests/e2e/editor_lab.py` how the journeys' stack objects are torn down and
+how a reservation is waited for until ACTIVE. These
 tests run each against pages served inside a real Chromium (a Playwright
 route on a made-up origin, or `set_content`) and against `httpx.MockTransport`,
 so no request leaves the host and no stack is needed: each check is shown to
@@ -28,6 +29,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from tests.integration._topology_teardown import TopologyTeardownError, delete_topology_checked
 
+from . import editor_lab
 from .editor_checks import (
     BESIDE_GAP_PX,
     EDGE_MARGIN_PX,
@@ -363,6 +365,7 @@ _HANDLES_PAGE = """<!doctype html><html><body style='margin:0'>
   width:200px;height:100px;background:#e0e7ff'>
   <div id='hb' class='react-flow__handle' data-id='1-b-left-source' style='position:absolute;
     left:-5px;top:45px;width:10px;height:10px;background:#555'></div></div>
+{lid}
 <script>
   window.events = [];
   for (const type of ['mousedown', 'mousemove', 'mouseup']) {{
@@ -373,8 +376,12 @@ _HANDLES_PAGE = """<!doctype html><html><body style='margin:0'>
 </script></body></html>"""
 
 
-def _handles(page, *, cover: bool):
-    page.set_content(_HANDLES_PAGE.format(b_left=250 if cover else 400))
+# A plain div over node b's handle only (at 400, 150), as a floating bar would lie.
+_LID = "<div id='lid' style='position:absolute;left:390px;top:140px;width:20px;height:20px'></div>"
+
+
+def _handles(page, *, cover: bool, lid: bool = False):
+    page.set_content(_HANDLES_PAGE.format(b_left=250 if cover else 400, lid=_LID if lid else ""))
     return page.locator("#ha"), page.locator("#hb")
 
 
@@ -419,6 +426,17 @@ def test_pointer_drag_on_a_covered_handle_fails_before_pressing(pw_page):
     assert [e for e in pw_page.evaluate("window.events") if e[0] != "mousemove"] == []
 
 
+def test_pointer_drag_on_a_covered_target_handle_fails_before_pressing(pw_page):
+    ha, hb = _handles(pw_page, cover=False, lid=True)
+    with pytest.raises(AssertionError) as info:
+        pointer_drag(pw_page, ha, hb)
+    assert str(info.value) == (
+        "the pointer at (400, 150) would press div, "
+        'not div.react-flow__handle in [data-id="b"], which it covers'
+    )
+    assert [e for e in pw_page.evaluate("window.events") if e[0] != "mousemove"] == []
+
+
 # A canvas whose viewport zooms on the wheel the way d3-zoom does for React
 # Flow: by 2 ** (-deltaY * 0.002) around the pointer, clamped to 0.5..2. The
 # node sits at canvas (100, 50), 200x100; the pane is 800x400 at (0, 100).
@@ -433,7 +451,7 @@ _ZOOM_PAGE = """<!doctype html><html><body style='margin:0'>
 <script>
   const flow = document.querySelector('.react-flow');
   const viewport = document.querySelector('.react-flow__viewport');
-  let k = {zoom}, tx = 0, ty = 0;
+  let k = {zoom}, tx = 0, ty = {ty};
   const apply = () => {{
     viewport.style.transform = `translate(${{tx}}px, ${{ty}}px) scale(${{k}})`;
   }};
@@ -453,8 +471,8 @@ _ZOOM_PAGE = """<!doctype html><html><body style='margin:0'>
 </script></body></html>"""
 
 
-def _zoom_canvas(page, *, zoom: float, width: int = 200):
-    page.set_content(_ZOOM_PAGE.format(zoom=zoom, width=width))
+def _zoom_canvas(page, *, zoom: float, width: int = 200, ty: float = 0):
+    page.set_content(_ZOOM_PAGE.format(zoom=zoom, width=width, ty=ty))
     return page.locator("#node"), page.locator(".react-flow__pane")
 
 
@@ -474,6 +492,20 @@ def test_drop_point_beside_zooms_out_with_the_wheel_until_a_node_fits(pw_page):
     # 800 px. 2 * 0.758 ** 3 = 0.871 is the first zoom with room.
     assert pw_page.evaluate("window.wheels") == 3
     assert viewport_scale(pw_page) == pytest.approx(2 * 2**-1.2, abs=0.001)
+    _assert_room_beside(node, pane, point)
+
+
+def test_drop_point_beside_zooms_out_until_the_node_is_inside_the_pane_vertically(pw_page):
+    # At zoom 1 there is room to the right, but the node's top is 20 px above
+    # the pane's (100 - 70 + 50): a node dropped level with it would be cut
+    # off. Wheeling over the node's visible part (pane y 0 to 80) brings its
+    # top to 5.5 px below the pane's on the second step.
+    node, pane = _zoom_canvas(pw_page, zoom=1, ty=-70)
+    assert node.bounding_box()["y"] == pytest.approx(80)
+    point = drop_point_beside(pw_page, node, pane)
+    assert pw_page.evaluate("window.wheels") == 2
+    nbox, pbox = node.bounding_box(), pane.bounding_box()
+    assert nbox["y"] >= pbox["y"], (nbox, pbox)
     _assert_room_beside(node, pane, point)
 
 
@@ -729,6 +761,43 @@ def test_lab_teardown_raises_on_a_device_it_could_not_delete_and_still_tries_the
         "/api/inventory/drivers/drv",
     ]
     assert "/api/inventory/devices/dev-b" in deleted
+
+
+def _status_sequence(statuses: list[str]):
+    """A MockTransport handler answering each reservation read with the next status."""
+    reads = iter(statuses)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        status = next(reads)
+        seen.append(status)
+        return httpx.Response(200, json={"status": status})
+
+    return handler, seen
+
+
+@pytest.mark.parametrize(
+    ("statuses", "result", "reads"),
+    [
+        pytest.param(
+            ["PENDING_PROVISION", "ACTIVE", "ACTIVE"], "ACTIVE", 2, id="provision-then-active"
+        ),
+        pytest.param(["ACTIVE"], "ACTIVE", 1, id="active-at-once"),
+        pytest.param(["FAILED", "ACTIVE"], "FAILED", 1, id="failed-returns-at-once"),
+        pytest.param(["PENDING", "CANCELLED"], "CANCELLED", 2, id="cancelled-is-terminal"),
+    ],
+)
+def test_wait_active_returns_on_active_or_a_terminal_status(monkeypatch, statuses, result, reads):
+    handler, seen = _status_sequence(statuses)
+    lab = Lab(
+        StackApi("tok", base_url="https://stack.invalid", transport=httpx.MockTransport(handler)),
+        "t",
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(editor_lab.time, "sleep", sleeps.append)
+    assert lab.wait_active("r-1") == result
+    assert len(seen) == reads, seen
+    assert sleeps == [1] * (reads - 1)
 
 
 def test_a_gone_object_is_not_a_refusal_and_a_refusal_carries_the_body():
