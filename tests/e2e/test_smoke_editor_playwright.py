@@ -196,6 +196,19 @@ def _draw_line(page, source_id: str, source_side: str, target_id: str, target_si
     pointer_drag(page, source, target)
 
 
+def _save(page, topology_id: str) -> None:
+    """Press Save, wait for its PUT, then for the editor's own confirmation,
+    so what the page does after the save also happens inside the journey's
+    watch (TOPO-UI-7)."""
+    pw_click_for_response(
+        page,
+        page.get_by_role("button", name="Save", exact=True),
+        "PUT",
+        f"/cabling/topologies/{topology_id}",
+    )
+    expect(page.get_by_text("Topology saved", exact=True)).to_be_visible(timeout=WAIT_MS)
+
+
 def _edge_label(page, port_label: str):
     """The label block of the one line whose port pair reads `port_label`."""
     return page.locator(".react-flow__edgelabel-renderer > div").filter(
@@ -317,12 +330,7 @@ def test_build_and_save_a_topology_by_pointer(pw_page, lab, editor_session):
         expect(pw_page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
         expect(pw_page.locator(".react-flow__edge")).to_have_count(1, timeout=WAIT_MS)
 
-        pw_click_for_response(
-            pw_page,
-            pw_page.get_by_role("button", name="Save", exact=True),
-            "PUT",
-            f"/cabling/topologies/{topology_id}",
-        )
+        _save(pw_page, topology_id)
 
     canvas = lab.api.call("GET", f"/cabling/topologies/{topology_id}").json()["canvas_data"]
     nodes = [n for n in canvas["nodes"] if n.get("type") == "deviceNode"]
@@ -451,12 +459,7 @@ def test_a_bundle_opens_from_the_keyboard_and_lists_its_lines(pw_page, lab, clea
         # pill, and status, eleven texts.
         problems = contrast_problems(container, min_texts=11)
         assert not problems, problems
-        pw_click_for_response(
-            pw_page,
-            pw_page.get_by_role("button", name="Save", exact=True),
-            "PUT",
-            f"/cabling/topologies/{topology_id}",
-        )
+        _save(pw_page, topology_id)
 
     # TOPO-WIRE-6: bundling is render-only; the saved canvas keeps every line.
     saved = lab.api.call("GET", f"/cabling/topologies/{topology_id}").json()["canvas_data"]
