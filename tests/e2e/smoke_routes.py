@@ -4,7 +4,9 @@ One entry per route that `frontend/src/routes.tsx` declares, read by
 `tests/e2e/test_smoke_playwright.py`, which loads each page (as an admin, or
 signed out for a guest page) and checks it renders, logs no console error,
 sends no failed same-origin request, and lets the mouse wheel reach its last
-control.
+control. A route that is not loaded is listed in EXEMPT with the reason.
+`tests/unit/test_smoke_route_coverage.py` fails when a route is in neither, or
+when an entry here names no route.
 
 Plain data with no imports from the e2e conftest, so a stack-free unit guard
 can read it without loading Selenium, Playwright, or the repo-root `.env`.
@@ -204,3 +206,22 @@ ROUTES: tuple[SmokeRoute, ...] = (
         also=(Landmark("textbox", "Name", value="{device_group_name}"),),
     ),
 )
+
+# Routes routes.tsx declares that the smoke pass does not load as a page of
+# their own, each with the reason. A key is the path exactly as routes.tsx
+# spells it (a `path={CONSTANT}` route under the constant's value).
+EXEMPT: dict[str, str] = {
+    "/": "redirects (Navigate) to /login; renders no page of its own",
+    "/login": (
+        "loaded and judged by test_admin_signs_in_through_the_login_page in "
+        "tests/e2e/test_smoke_playwright.py, before the admin signs in through it"
+    ),
+    "/login/sso": (
+        "OidcCompletePage exchanges the handoff an OIDC callback sets, so a plain load is "
+        "sent to /login?sso_error=failed; the browser path is covered by "
+        "tests/e2e/test_oidc_login_playwright.py in the OIDC-mode stack phase"
+    ),
+    "/admin": "redirects (Navigate) to /admin/add-device, which ROUTES loads",
+    "/dashboard": "redirects (Navigate) to /topology, which ROUTES loads",
+    "*": "the catch-all redirects (Navigate) any unknown path to /topology, which ROUTES loads",
+}
