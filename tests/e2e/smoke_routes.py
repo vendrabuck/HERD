@@ -138,8 +138,14 @@ def _heading(name: str, *, pattern: bool = False) -> Landmark:
 
 
 def _counted(title: str) -> Landmark:
-    """A heading that appends `(<total>)` once its list query answers."""
-    return Landmark("heading", rf"{title}\s*(\(\d+\))?", pattern=True)
+    """A heading that appends `(<total>)` once its list query answers.
+
+    The count is required: InventoryPage, TemplatesPage, TopologyPage, and
+    TopologyTemplatesPage render it as soon as the query has data, `(0)` for
+    an empty list, and not while the query loads or after it fails, so the
+    count proves the list answered.
+    """
+    return Landmark("heading", rf"{title}\s*\(\d+\)", pattern=True)
 
 
 ROUTES: tuple[SmokeRoute, ...] = (

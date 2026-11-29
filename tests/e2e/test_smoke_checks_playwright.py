@@ -385,17 +385,27 @@ def test_a_missing_landmark_fails_the_page(pw_page, monkeypatch):
     )
 
 
-def test_a_counted_heading_matches_with_and_without_its_count(pw_page):
-    counted = Landmark("heading", r"All Devices\s*(\(\d+\))?", pattern=True)
-    for heading in ("All Devices", "All Devices<span>(3)</span>"):
+def test_a_counted_heading_matches_with_its_count(pw_page):
+    counted = _route("/inventory").landmark
+    for heading in (
+        "All Devices<span>(3)</span>",
+        "All Devices <span style='margin-left:8px'>(0)</span>",
+    ):
         _serve(pw_page, _layout(f"<div style='{SCROLLS}'><h2>{heading}</h2></div>"))
         assert _check(pw_page, counted) == [], heading
 
 
-def test_a_counted_heading_must_match_its_whole_name(pw_page, monkeypatch):
+def test_a_counted_heading_must_match_its_whole_name_and_count(pw_page, monkeypatch):
+    # "All Devices" alone is the heading while the list loads or after it
+    # failed: the count is what proves the list answered.
     monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
-    counted = Landmark("heading", r"All Devices\s*(\(\d+\))?", pattern=True)
-    for heading in ("Not All Devices", "All Devices (3) archived"):
+    counted = _route("/inventory").landmark
+    for heading in (
+        "All Devices",
+        "All Devices ()",
+        "Not All Devices (3)",
+        "All Devices (3) archived",
+    ):
         _serve(pw_page, _layout(f"<div style='{SCROLLS}'><h2>{heading}</h2></div>"))
         problems = _check(pw_page, counted)
         assert len(problems) == 1 and "did not render" in problems[0], (heading, problems)
