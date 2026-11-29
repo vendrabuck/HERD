@@ -58,7 +58,9 @@ class Settings(HerdBaseSettings):
     internal_api_token: str = ""
 
     # Superadmin seed: set all three to create the single superadmin on first startup.
-    # Leave any blank to skip seeding (safe default for non-production).
+    # Leave any blank to skip seeding (safe default for non-production). The email
+    # is held to registration's email rule and stored as registration stores it
+    # (issue #1400, IAM-BOOT-7); the password to its password rules (IAM-BOOT-3).
     superadmin_email: str = ""
     superadmin_username: str = ""
     superadmin_password: str = ""
