@@ -358,8 +358,8 @@ CONFIG_SCHEMA = [
         "secret": False,
         "description": (
             "Email for the initial superadmin account (only used on first startup). It "
-            "must be an address registration accepts, ASCII only; a value outside that "
-            "creates no account"
+            "must be an address registration accepts, ASCII only and on a real domain "
+            "(not .local or .test); a value outside that creates no account"
         ),
     },
     {
