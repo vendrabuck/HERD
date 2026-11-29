@@ -214,6 +214,9 @@ master-quick:  ## Fast gate: lock check + format + lint + unit + frontend + buil
 	@echo "=== Linting Python ==="
 	uv run ruff check services/ $(ROOT_PY)
 	@echo ""
+	@echo "=== Checking herd-common's declared dependencies import on their own ==="
+	$(MAKE) check-herd-common-closure
+	@echo ""
 	@echo "=== Linting frontend ==="
 	cd frontend && npx eslint src --max-warnings 0
 	@echo ""
@@ -354,6 +357,9 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	@echo ""
 	@echo "=== Linting Python ==="
 	uv run ruff check services/ $(ROOT_PY)
+	@echo ""
+	@echo "=== Checking herd-common's declared dependencies import on their own ==="
+	$(MAKE) check-herd-common-closure
 	@echo ""
 	@echo "=== Linting frontend ==="
 	cd frontend && npx eslint src --max-warnings 0
@@ -647,6 +653,16 @@ $(addprefix migrate-,$(DB_SERVICES)):
 
 # -- Testing ------------------------------------------------------------------
 #
+# herd-common's declared closure (issue #1415): import every module of herd_common
+# in an environment holding ONLY what services/common/pyproject.toml declares (the
+# nats and crypto extras included) and nothing of any service, nor the root dev
+# group. tests/unit/test_herd_common_declared_deps.py reads the declarations as
+# text; this runs them. --frozen installs from uv.lock without rewriting it, so it
+# cannot drift from the lock. ci.yml's backend job runs the
+# same target, and master-quick and everything call it after linting.
+check-herd-common-closure:  ## Import every herd_common module with only herd-common's declared dependencies (no service packages)
+	uv run --frozen --isolated --no-default-groups --package herd-common --extra nats --extra crypto python -c "import importlib, pkgutil, herd_common; [importlib.import_module(m.name) for m in pkgutil.walk_packages(herd_common.__path__, 'herd_common.')]"
+
 # Per-service `test-<svc>` and the aggregator `test` are generated from SERVICES.
 
 # Repo-root unit tests (tests/unit/) cover repo-root code like the seedtools

@@ -211,6 +211,7 @@ make master          # Full validation: uv.lock check + format + lint + unit + f
 make master-clean    # Same as master, but removes this checkout's dev and gate images first and rebuilds both with no cache
 make everything      # Same surface as master plus: format-check (no mutate), backend + frontend coverage, the CI checks master skips (vitest under America/Los_Angeles, package-lock sync, image versus uv.lock), the NOS lab dialect tests, seed, a seeded e2e pass, headless locust load; on success the seeded gate stack is left running (make gate-down to stop)
 make check-image-lock # Check the built ai-orchestrator image installs exactly what uv.lock pins
+make check-herd-common-closure # Import every herd_common module with only herd-common's declared dependencies
 make migrate         # Run Alembic migrations
 make logs            # Tail logs
 make frontend-dev    # Run frontend dev server

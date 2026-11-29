@@ -26,6 +26,7 @@ members = [
 [manifest.dependency-groups]
 dev = [
     { name = "locust", specifier = ">=2.47.0" },
+    { name = "packaging", specifier = ">=24.0" },
     { name = "pip-audit", specifier = ">=2.10.1" },
     { name = "playwright", specifier = ">=1.65.2" },
     { name = "pytest-randomly", specifier = ">=5.1.0" },
