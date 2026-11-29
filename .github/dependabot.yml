@@ -31,6 +31,14 @@ updates:
       - dependency-name: "msw"
         update-types:
           - "version-update:semver-major"
+      # The runtime is Node 22 (frontend/Dockerfile's build image, ci.yml's
+      # setup-node), so the type definitions stay on the 22 line: a newer major
+      # would let tsc accept a Node API the runtime lacks. A runtime move is made
+      # by hand, with the image, CI, engines.node, and this line together;
+      # tests/unit/test_node_major_pins.py fails when they disagree.
+      - dependency-name: "@types/node"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: "github-actions"
     directory: "/"
