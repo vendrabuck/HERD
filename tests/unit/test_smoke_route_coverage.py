@@ -22,7 +22,11 @@ path, which it would have to join); a self-closing Route with no path; a
 element, or a `useRoutes(` or `create*Router(` call, in any non-test file of
 `frontend/src` other than routes.tsx (`App.tsx` only renders
 `appRouteElements`). A Route with no path that has children is a layout
-route and adds no path.
+route and adds no path. An error about one Route tag names that tag's line
+(an unbalanced brace inside it included); a Route that is never closed
+names no line. The parser, the other-file scan (`routes_declared_elsewhere`),
+and the duplicate check (`paths_declared_twice`) are each proven on fixture
+sources in both directions, as well as run on the real tree.
 
 It also checks the table against the route tree: a route's `in_layout` is
 true exactly when an enclosing Route's `element` renders `AppLayout`; the
@@ -121,8 +125,9 @@ def _line(src: str, index: int) -> int:
     return src.count("\n", 0, index) + 1
 
 
-def _read_balanced(src: str, i: int) -> int:
-    """Index just past the `}` that closes the `{` at `src[i]` (quotes skipped)."""
+def _read_balanced(src: str, i: int, line: int) -> int:
+    """Index just past the `}` that closes the `{` at `src[i]` (quotes skipped);
+    `line` is the Route tag's line, which an unbalanced error names."""
     depth = 0
     n = len(src)
     while i < n:
@@ -140,7 +145,7 @@ def _read_balanced(src: str, i: int) -> int:
             if depth == 0:
                 return i + 1
         i += 1
-    raise RouteParseError(f"routes.tsx:{_line(src, i)}: unbalanced braces in a Route tag")
+    raise RouteParseError(f"routes.tsx:{line}: unbalanced braces in a Route tag")
 
 
 @dataclass
@@ -185,7 +190,7 @@ def parse_tag(src: str, i: int) -> RouteTag:
         if src[i] in "'\"":
             end = src.index(src[i], i + 1) + 1
         elif src[i] == "{":
-            end = _read_balanced(src, i)
+            end = _read_balanced(src, i, line)
         else:
             raise RouteParseError(f"routes.tsx:{line}: cannot read the value of {name}")
         attrs[name] = src[i:end]
@@ -290,6 +295,39 @@ def routed_paths(routes_src: str, sso_src: str) -> list[RoutedPath]:
     return out
 
 
+def paths_declared_twice(routes_src: str, sso_src: str) -> list[str]:
+    """Every path routes.tsx declares more than once, sorted."""
+    paths = [p.path for p in routed_paths(routes_src, sso_src)]
+    return sorted({path for path in paths if paths.count(path) > 1})
+
+
+SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx")
+_ROUTE_DECLARATION = re.compile(
+    r"<Route[\s/>]|\buseRoutes\s*\(|\bcreate(?:Browser|Hash|Memory)Router\s*\("
+)
+
+
+def routes_declared_elsewhere(rel: str, src: str) -> list[str]:
+    """Each `<Route` element, `useRoutes(`, or `create*Router(` in the code
+    (not a string or comment) of the frontend source file at `rel` (a path
+    relative to frontend/src, `/` separated), as `rel:line: match`; empty
+    for routes.tsx itself, a file that is not .ts, .tsx, .js, or .jsx, and a
+    test file (under `test/`, or named `*.test.*` or `*.spec.*`)."""
+    parts = rel.split("/")
+    name = parts[-1]
+    if rel == "routes.tsx" or Path(name).suffix not in SCRIPT_SUFFIXES:
+        return []
+    if parts[0] == "test" or ".test." in name or ".spec." in name:
+        return []
+    offenders = []
+    for seg in segments(src):
+        if seg.kind != "code":
+            continue
+        for m in _ROUTE_DECLARATION.finditer(src[seg.start : seg.end]):
+            offenders.append(f"{rel}:{_line(src, seg.start + m.start())}: {m.group().strip()}")
+    return offenders
+
+
 def _real_paths() -> list[RoutedPath]:
     return routed_paths(ROUTES_TSX.read_text(), SSO_TS.read_text())
 
@@ -327,8 +365,8 @@ def test_no_path_is_listed_twice_and_every_reason_is_written():
     table = _table_paths()
     assert len(table) == len(set(table)), sorted(p for p in table if table.count(p) > 1)
     assert not set(table) & set(EXEMPT), sorted(set(table) & set(EXEMPT))
-    routed = [p.path for p in _real_paths()]
-    assert len(routed) == len(set(routed)), "routes.tsx declares a path twice"
+    twice = paths_declared_twice(ROUTES_TSX.read_text(), SSO_TS.read_text())
+    assert not twice, f"routes.tsx declares a path twice: {twice}"
     blank = [path for path, reason in EXEMPT.items() if len(reason.strip()) < 20]
     assert not blank, f"EXEMPT entries need a written reason: {blank}"
     blank = [r.route for r in ROUTES if r.scroll_exempt and len(r.scroll_exempt.strip()) < 20]
@@ -377,20 +415,9 @@ def test_the_exempt_login_names_a_test_the_smoke_module_defines():
 def test_no_other_source_file_declares_routes():
     offenders = []
     for path in sorted(FRONTEND_SRC.rglob("*")):
-        if path.suffix not in (".ts", ".tsx", ".js", ".jsx") or path == ROUTES_TSX:
-            continue
-        rel = path.relative_to(FRONTEND_SRC)
-        if rel.parts[0] == "test" or ".test." in path.name or ".spec." in path.name:
-            continue
-        src = path.read_text()
-        for seg in segments(src):
-            if seg.kind != "code":
-                continue
-            text = src[seg.start : seg.end]
-            for m in re.finditer(
-                r"<Route[\s/>]|\buseRoutes\s*\(|\bcreate(?:Browser|Hash|Memory)Router\s*\(", text
-            ):
-                offenders.append(f"{rel}:{_line(src, seg.start + m.start())}: {m.group().strip()}")
+        if path.is_file() and path.suffix in SCRIPT_SUFFIXES:
+            rel = path.relative_to(FRONTEND_SRC).as_posix()
+            offenders += routes_declared_elsewhere(rel, path.read_text())
     assert not offenders, offenders
 
 
@@ -502,3 +529,71 @@ def test_a_constant_imported_under_an_alias_is_refused():
     header = 'import { SSO_COMPLETE_PATH as DONE } from "@/lib/sso";\n'
     with pytest.raises(RouteParseError):
         routed_paths(header + "<Route path={DONE} element={<A />} />", SSO)
+
+
+@pytest.mark.parametrize(
+    ("rel", "src", "found"),
+    [
+        pytest.param(
+            "pages/Foo.tsx",
+            'const a = 1;\nexport const X = () => <Route path="/x" />;\n',
+            ["pages/Foo.tsx:2: <Route"],
+            id="route-element",
+        ),
+        pytest.param(
+            "lib/router.ts",
+            "const r = useRoutes([]);",
+            ["lib/router.ts:1: useRoutes("],
+            id="useRoutes",
+        ),
+        pytest.param(
+            "main.tsx",
+            "const r = createBrowserRouter(routes);",
+            ["main.tsx:1: createBrowserRouter("],
+            id="createBrowserRouter",
+        ),
+        pytest.param(
+            "main.jsx",
+            "createHashRouter (r); createMemoryRouter(r);",
+            ["main.jsx:1: createHashRouter (", "main.jsx:1: createMemoryRouter("],
+            id="hash-and-memory-routers",
+        ),
+    ],
+)
+def test_a_route_declared_in_another_file_is_found(rel, src, found):
+    assert routes_declared_elsewhere(rel, src) == found
+
+
+@pytest.mark.parametrize(
+    ("rel", "src"),
+    [
+        pytest.param("App.tsx", "return <Routes>{appRouteElements}</Routes>;", id="Routes"),
+        pytest.param("pages/Foo.tsx", "<RouteGuard><Page /></RouteGuard>", id="RouteGuard"),
+        pytest.param(
+            "pages/Foo.tsx",
+            '// <Route path="/x" />\n/* useRoutes( */\nconst s = "<Route path=\'/y\' />";',
+            id="comment-and-string",
+        ),
+        pytest.param("pages/Foo.test.tsx", '<Route path="/x" />', id="test-file"),
+        pytest.param("pages/Foo.spec.tsx", '<Route path="/x" />', id="spec-file"),
+        pytest.param("test/helpers.tsx", '<Route path="/x" />', id="test-directory"),
+        pytest.param("routes.tsx", '<Route path="/x" />', id="routes-tsx"),
+        pytest.param("styles/app.css", '<Route path="/x" />', id="not-a-script"),
+    ],
+)
+def test_what_is_not_a_route_declared_in_another_file(rel, src):
+    assert routes_declared_elsewhere(rel, src) == []
+
+
+def test_a_path_declared_twice_is_found_and_one_declared_once_is_not():
+    body = '<Route path="/a" element={<A />} />\n<Route path="/b" element={<B />} />\n'
+    assert paths_declared_twice(HEADER + body, SSO) == []
+    twice = body + '<Route path="/a" element={<A2 />} />\n'
+    assert paths_declared_twice(HEADER + twice, SSO) == ["/a"]
+
+
+def test_an_unbalanced_brace_names_the_tags_line():
+    body = '\n\n<Route path="/a" element={<A />\n/>\n<Route path="/b" />\n'
+    with pytest.raises(RouteParseError) as caught:
+        routed_paths(HEADER + body, SSO)
+    assert str(caught.value) == "routes.tsx:4: unbalanced braces in a Route tag"
