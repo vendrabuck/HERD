@@ -7,26 +7,37 @@ Node than the image builds with, or `tsc` type-checks against APIs the runtime d
 have (Node 26 types on a Node 22 runtime accept a call that fails only at run time).
 This is the Node twin of `tests/unit/test_uv_pins.py`.
 
-The source of truth is the build stage of `frontend/Dockerfile`: its one `FROM` of a
-`node` image gives the major M. What is checked, as text, YAML, and JSON only:
+The source of truth is the build stage of `frontend/Dockerfile`: its one `node` image
+gives the major M. What is checked, as text, YAML, and JSON only:
 
-- `frontend/Dockerfile` has exactly one `FROM` naming a `node` image (a `docker.io/`
-  or `library/` prefix is dropped), and its tag reads as `MAJOR`, `MAJOR.MINOR`, or
-  `MAJOR.MINOR.PATCH`, optionally followed by `-<suffix>` such as `-alpine`;
-- every other tracked Dockerfile or compose file that names a `node` image names major
-  M too (today there is none, so a new one is brought under the guard on arrival);
+- `frontend/Dockerfile` names exactly one `node` image across its `FROM` lines and its
+  `COPY --from=` / `ADD --from=` sources (a second one is refused even on the same
+  major; a reference to an earlier stage's name is not an image), and its tag reads as
+  `MAJOR`, `MAJOR.MINOR`, or `MAJOR.MINOR.PATCH`, optionally followed by `-<suffix>`
+  such as `-alpine`. An image is a `node` image when its name is `node`,
+  `library/node`, `docker.io/node`, or `docker.io/library/node`;
+- every other tracked Dockerfile (its `FROM` lines and `--from=` sources alike) and
+  every service of every tracked compose file that names a `node` image names major M
+  too, and a tag that does not read as a major fails (today there is none, so a new one
+  is brought under the guard on arrival). A compose service that also has `build:` is
+  exempt, as in `tests/unit/test_image_pins.py`: its `image:` names what this
+  repository builds;
 - every step under `.github/workflows/` that uses `actions/setup-node@` passes
   `with: node-version:` whose major is M. Read as a major: `22`, `"22"`, `22.x`,
   `22.23.4`, `v22`. A step with no `node-version`, one with `node-version-file`, a
   matrix expression, `lts/*`, a range, or an alias is a FAILURE, never a silent pass,
   and so is a tree with no `setup-node` step at all;
-- `frontend/package.json` declares `@types/node` (in `dependencies` or
-  `devDependencies`) as a range of M: `^22.20.7`, `~22.20`, `22.x`, or an exact
-  `22.20.7`; any other form (`>=22`, `*`, `latest`, a union, a git URL) is a failure,
-  and so is a package that does not declare it;
-- `engines.node` is a floor of M: `>=22` or `>=22.22.2`. By decision it stays a floor
-  and not an exact line, so an upper bound (`>=22 <23`) or any other form is a failure
-  that asks for this guard to be read and updated deliberately.
+- in the same workflows, a `node` image named by a job's `container:` (a string, or the
+  `image` key of a mapping), by a `services.<id>.image`, or by a step's
+  `uses: docker://<image>` names major M, and a tag there that does not read as a
+  major fails;
+- `frontend/package.json` declares `@types/node` in at least one of `dependencies`,
+  `devDependencies`, `optionalDependencies`, and `peerDependencies`, and EVERY section
+  that declares it holds a range of M: `^22.20.7`, `~22.20`, `22.x`, or an exact
+  `22.20.7`; any other form (`>=22`, `*`, `latest`, a union, a git URL) is a failure;
+- `engines.node` is a floor of M: `>=22` or `>=22.22.2`. It is a floor and not an exact
+  line, so an upper bound (`>=22 <23`) or any other form is a failure that asks for
+  this guard to be read and updated deliberately.
 
 Limits: the major is the only thing compared, never the minor or the patch, and
 whether a version exists is not judged (`tests/unit/test_image_pins.py` and the
@@ -34,29 +45,42 @@ registries are). Prose that states the version (README.md, FRESH_SETUP.md, the
 comments in ci.yml and dependabot.yml, docs/specs/DEVELOPMENT.md) is not read, and
 neither is an `engines.node` floor stated in a dependency's own manifest. A Node
 installed some other way (a curl script, a Makefile target, a composite action under
-`.github/actions/`, a reusable workflow), a Node image named through a build argument
-or an interpolated compose `image:`, and a workflow outside `.github/workflows/` are
-not seen; the image scan refuses an interpolated reference it meets in a Dockerfile it
-reads rather than guessing. `package-lock.json` is not read: `npm ci` itself refuses a
-lock that disagrees with the range. Dependabot's ignores for a Node image major and an
-`@types/node` major (`.github/dependabot.yml`) are not checked here; with them absent
-the first PR that moves one place alone fails this guard, which is the intent.
+`.github/actions/`, the inputs a reusable workflow is called with) and a workflow
+outside `.github/workflows/` are not seen. A node image is recognised only under the
+four names above, so one on another registry or a mirror (`ghcr.io/org/node`,
+`mirror.example/library/node`) is not seen. Interpolation: a tag that is wholly
+`${VAR}` (`node:${VAR}`, or `node:${{ matrix.v }}` in a workflow) is a tag that does not
+read as a major, so it fails; but `node:${VAR:-20}` (the colon inside the braces moves
+the name split, so the name is no longer `node`) and `FROM ${IMAGE}` are not seen
+in any file but `frontend/Dockerfile`, where seeing no node image fails. The
+guard that refuses every interpolated reference is `tests/unit/test_image_pins.py`
+(any `$` in a Dockerfile or compose reference). `overrides` in `package.json` is not
+read: npm refuses an override that differs from a direct dependency's spec, so one
+cannot move a declared `@types/node`. `package-lock.json` is not read: `npm ci` itself
+refuses a lock that disagrees with the range. Dependabot's ignores for a Node image
+major and an `@types/node` major (`.github/dependabot.yml`) are not checked here; with
+them absent the first PR that moves one place alone fails this guard, which is the
+intent.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 
+import pytest
 import yaml
 
 from tests.unit.test_image_pins import (
     REPO_ROOT,
     _rel,
+    _tracked,
     compose_files,
     compose_references,
     dockerfile_references,
     dockerfiles,
+    reference_problem,
     split_reference,
 )
 
@@ -72,9 +96,12 @@ _ENGINES_FLOOR = re.compile(rf">=\s*v?(\d+){_PART}")
 
 
 def _major(pattern: re.Pattern[str], value: object) -> int | None:
-    """The major a whole value reads as under `pattern`, None when it does not read."""
-    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-        return None
+    """The major a whole value reads as under `pattern`, None when it does not read.
+
+    The value is `str()`-ed (YAML loads an unquoted `22` as an int and `22.1` as a float;
+    a list, mapping, bool, or None never reads) and stripped (a quoted `" 22 "` keeps its
+    spaces in YAML).
+    """
     match = pattern.fullmatch(str(value).strip())
     return int(match.group(1)) if match else None
 
@@ -105,6 +132,39 @@ def setup_node_steps(workflow: dict) -> list[tuple[str, dict]]:
             if str(step.get("uses", "")).startswith("actions/setup-node@"):
                 found.append((f"{job_name} step {index}", step.get("with") or {}))
     return found
+
+
+def workflow_images(workflow: dict) -> list[tuple[str, str]]:
+    """(job label, image) for each job container, service image, and `docker://` step."""
+    found = []
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        job = job or {}
+        container = job.get("container")
+        if isinstance(container, dict):
+            container = container.get("image")
+        if isinstance(container, str):
+            found.append((f"{job_name} container", container))
+        services = job.get("services")
+        for service, spec in (services if isinstance(services, dict) else {}).items():
+            if isinstance(spec, dict) and isinstance(spec.get("image"), str):
+                found.append((f"{job_name} service {service}", spec["image"]))
+        for index, step in enumerate(job.get("steps") or []):
+            uses = str(step.get("uses", ""))
+            if uses.startswith("docker://"):
+                found.append((f"{job_name} step {index}", uses.removeprefix("docker://")))
+    return found
+
+
+def image_problem(where: str, ref: str, major: int) -> str | None:
+    """Why a node image reference does not name `major`; None for a match or a non-node image."""
+    if not is_node_image(ref):
+        return None
+    got = image_major(ref)
+    if got is None:
+        return f"{where}: node image {ref!r} has no tag that reads as a Node major (image: {major})"
+    if got != major:
+        return f"{where}: node image {ref!r} reads as {got}, image: {major}"
+    return None
 
 
 def dockerfile_problems(text: str) -> tuple[int | None, list[str]]:
@@ -148,28 +208,39 @@ def workflow_problems(workflows: dict[str, dict], major: int) -> list[str]:
                     problems.append(
                         f"{where}: node-version {value!r} is Node {got}, image: {major}"
                     )
+        for label, ref in workflow_images(workflow):
+            if problem := image_problem(f"{name} {label}", ref, major):
+                problems.append(problem)
     if steps == 0:
         problems.append("no workflow step under .github/workflows uses actions/setup-node")
     return problems
 
 
+PACKAGE_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+
+
 def package_problems(package: dict, major: int) -> list[str]:
     problems = []
-    declared = {**(package.get("dependencies") or {}), **(package.get("devDependencies") or {})}
-    if "@types/node" not in declared:
-        problems.append("frontend/package.json does not declare @types/node")
-    else:
-        spec = declared["@types/node"]
+    declared = [
+        (section, package[section]["@types/node"])
+        for section in PACKAGE_SECTIONS
+        if isinstance(package.get(section), dict) and "@types/node" in package[section]
+    ]
+    if not declared:
+        problems.append(
+            "frontend/package.json declares @types/node in none of " + ", ".join(PACKAGE_SECTIONS)
+        )
+    for section, spec in declared:
         got = _major(_TYPES_RANGE, spec)
         if got is None:
             problems.append(
-                f"frontend/package.json: @types/node {spec!r} does not read as a range of one "
-                f"major (use ^{major}.x.y, ~{major}.x, or an exact {major}.x.y)"
+                f"frontend/package.json {section}: @types/node {spec!r} does not read as a "
+                f"range of one major (use ^{major}.x.y, ~{major}.x, or an exact {major}.x.y)"
             )
         elif got != major:
             problems.append(
-                f"frontend/package.json: @types/node {spec!r} is the Node {got} types, "
-                f"image: {major}"
+                f"frontend/package.json {section}: @types/node {spec!r} is the Node {got} "
+                f"types, image: {major}"
             )
     floor = (package.get("engines") or {}).get("node")
     if floor is None:
@@ -179,7 +250,7 @@ def package_problems(package: dict, major: int) -> list[str]:
         if got is None:
             problems.append(
                 f"frontend/package.json: engines.node {floor!r} does not read as a floor "
-                f"(expected >={major} or >={major}.MINOR.PATCH; it is a floor by decision)"
+                f"(expected >={major} or >={major}.MINOR.PATCH; it is a floor)"
             )
         elif got != major:
             problems.append(
@@ -192,20 +263,16 @@ def package_problems(package: dict, major: int) -> list[str]:
 def other_image_problems(
     docker_texts: dict[str, str], compose_texts: dict[str, str], major: int
 ) -> list[str]:
-    """Node images outside frontend/Dockerfile must name the same major."""
+    """Node images outside frontend/Dockerfile and the workflows must name the same major."""
     problems = []
     for name, text in docker_texts.items():
         for line, ref in node_images(text):
-            got = image_major(ref)
-            if got != major:
-                problems.append(f"{name}:{line}: node image {ref!r} reads as {got}, image: {major}")
+            if problem := image_problem(f"{name}:{line}", ref, major):
+                problems.append(problem)
     for name, text in compose_texts.items():
         for service, ref in compose_references(text):
-            if is_node_image(ref) and image_major(ref) != major:
-                problems.append(
-                    f"{name} service {service}: node image {ref!r} reads as "
-                    f"{image_major(ref)}, image: {major}"
-                )
+            if problem := image_problem(f"{name} service {service}", ref, major):
+                problems.append(problem)
     return problems
 
 
@@ -225,7 +292,8 @@ def node_major_problems(
     return problems
 
 
-def test_every_place_that_names_the_node_major_agrees_with_the_image():
+def _real_tree_inputs():
+    """(frontend Dockerfile text, workflows, package.json, other Dockerfiles, compose files)."""
     workflows = {_rel(p): yaml.safe_load(p.read_text()) for p in WORKFLOWS}
     others = {
         _rel(p): p.read_text()
@@ -233,14 +301,36 @@ def test_every_place_that_names_the_node_major_agrees_with_the_image():
         if p.resolve() != FRONTEND_DOCKERFILE.resolve()
     }
     composes = {_rel(p): p.read_text() for p in compose_files()}
-    problems = node_major_problems(
+    return (
         FRONTEND_DOCKERFILE.read_text(),
         workflows,
         json.loads(PACKAGE_JSON.read_text()),
         others,
         composes,
     )
+
+
+def test_every_place_that_names_the_node_major_agrees_with_the_image():
+    problems = node_major_problems(*_real_tree_inputs())
     assert not problems, "\n".join(problems)
+
+
+def test_the_real_tree_inputs_are_the_whole_tracked_tree():
+    _, workflows, _, others, composes = _real_tree_inputs()
+    tracked = _tracked(REPO_ROOT)
+    if tracked is None:
+        pytest.skip("git cannot list the tracked files here")
+    workflow_dir = REPO_ROOT / ".github" / "workflows"
+    expected = {
+        _rel(p) for p in tracked if p.parent == workflow_dir and fnmatch.fnmatch(p.name, "*.y*ml")
+    }
+    assert expected, "no tracked workflow found"
+    assert set(workflows) == expected
+    assert "infra/restarter/Dockerfile" in others
+    assert "frontend/Dockerfile" not in others
+    assert len(others) == len(dockerfiles()) - 1
+    assert "docker-compose.yml" in composes
+    assert len(composes) == len(compose_files())
 
 
 def test_the_guard_sees_the_real_setup_node_step_and_the_real_runtime():
@@ -249,7 +339,7 @@ def test_the_guard_sees_the_real_setup_node_step_and_the_real_runtime():
     assert major is not None
     ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text())
     labels = [label for label, _ in setup_node_steps(ci)]
-    assert labels == ["frontend step 1"]
+    assert any(label.startswith("frontend step ") for label in labels), labels
 
 
 _IMAGE = "node:22.23.5-alpine@sha256:" + "1" * 64
@@ -267,10 +357,10 @@ def _workflow(version="22", **extra):
     return {"jobs": {"frontend": {"steps": [{"uses": "actions/checkout@x"}, step]}}}
 
 
-def _package(types="^22.20.7", engines=">=22"):
+def _package(types="^22.20.7", engines=">=22", section="devDependencies"):
     package = {"engines": {"node": engines, "npm": ">=11.11.0"}, "devDependencies": {}}
     if types is not None:
-        package["devDependencies"]["@types/node"] = types
+        package.setdefault(section, {})["@types/node"] = types
     return package
 
 
@@ -301,7 +391,8 @@ def test_an_honest_bump_of_every_place_to_24_passes():
 def test_a_dockerfile_on_24_with_ci_on_22_fails_naming_both_majors():
     assert _problems(dockerfile=_dockerfile("node:24.1.0-alpine")) == [
         "ci frontend step 1: node-version '22' is Node 22, image: 24",
-        "frontend/package.json: @types/node '^22.20.7' is the Node 22 types, image: 24",
+        "frontend/package.json devDependencies: @types/node '^22.20.7' is the Node 22 types, "
+        "image: 24",
         "frontend/package.json: engines.node '>=22' has the floor Node 22, image: 24",
     ]
 
@@ -314,7 +405,8 @@ def test_ci_alone_on_the_wrong_major_fails():
 
 def test_types_on_26_fail():
     assert _problems(package=_package(types="^26.6.10")) == [
-        "frontend/package.json: @types/node '^26.6.10' is the Node 26 types, image: 22"
+        "frontend/package.json devDependencies: @types/node '^26.6.10' is the Node 26 types, "
+        "image: 22"
     ]
 
 
@@ -337,18 +429,48 @@ _WORKFLOW_YAML = (
 
 def test_node_version_reads_quoted_unquoted_and_partial_forms_as_the_major():
     # YAML turns an unquoted 22 into an int and 22.1 into a float.
-    for text in ("22", '"22"', "22.x", "22.23.4", "'22.23.4'", "v22", "22.1", "22.10", "22.*"):
+    for text in (
+        "22",
+        '"22"',
+        "22.x",
+        "22.23.4",
+        "'22.23.4'",
+        "v22",
+        "22.1",
+        "22.10",
+        "22.*",
+        '" 22 "',  # a quoted value keeps its spaces, so the reader must strip them
+    ):
         loaded = yaml.safe_load(_WORKFLOW_YAML.format(text=text))
         assert _problems(workflow=loaded) == [], text
 
 
 def test_node_version_forms_that_do_not_read_as_a_major_fail_closed():
-    for value in ("lts/*", "${{ matrix.node }}", ">=22", "22 || 24", "latest", "node", "", True):
+    for value in (
+        "lts/*",
+        "${{ matrix.node }}",
+        ">=22",
+        "22 || 24",
+        "latest",
+        "node",
+        "",
+        ["22"],
+        {"v": 22},
+    ):
         problems = _problems(workflow=_workflow(value))
         assert problems == [
             f"ci frontend step 1: node-version {value!r} does not read as a Node major "
             "(use 22, 22.x, or an exact 22.MINOR.PATCH)"
         ], value
+
+
+def test_an_explicit_null_node_version_fails_closed():
+    workflow = _workflow()
+    workflow["jobs"]["frontend"]["steps"][1]["with"]["node-version"] = None
+    assert _problems(workflow=workflow) == [
+        "ci frontend step 1: node-version None does not read as a Node major "
+        "(use 22, 22.x, or an exact 22.MINOR.PATCH)"
+    ]
 
 
 def test_a_setup_node_step_with_no_node_version_or_a_version_file_fails():
@@ -380,11 +502,12 @@ def test_types_ranges_of_one_major_read_as_that_major():
 def test_types_ranges_that_are_not_one_line_fail_closed():
     for spec in (">=22", "*", "latest", "^22 || ^24", "22.20.7 - 24", "github:DefinitelyTyped/x"):
         assert _problems(package=_package(types=spec)) == [
-            f"frontend/package.json: @types/node {spec!r} does not read as a range of one "
-            "major (use ^22.x.y, ~22.x, or an exact 22.x.y)"
+            f"frontend/package.json devDependencies: @types/node {spec!r} does not read as a "
+            "range of one major (use ^22.x.y, ~22.x, or an exact 22.x.y)"
         ], spec
     assert _problems(package=_package(types=None)) == [
-        "frontend/package.json does not declare @types/node"
+        "frontend/package.json declares @types/node in none of dependencies, "
+        "devDependencies, optionalDependencies, peerDependencies"
     ]
 
 
@@ -394,7 +517,7 @@ def test_engines_floor_forms():
     for floor in (">=22 <23", "22", "^22", "22.x", "*", ">22", "<=22"):
         assert _problems(package=_package(engines=floor)) == [
             f"frontend/package.json: engines.node {floor!r} does not read as a floor "
-            "(expected >=22 or >=22.MINOR.PATCH; it is a floor by decision)"
+            "(expected >=22 or >=22.MINOR.PATCH; it is a floor)"
         ], floor
     package = _package()
     del package["engines"]["node"]
@@ -408,6 +531,10 @@ def test_the_dockerfile_must_have_exactly_one_node_build_stage_with_a_readable_t
     assert _problems(dockerfile="") == expected
     two = "FROM node:22.23.5-alpine AS a\nFROM node:24.1.0-alpine AS b\n"
     assert _problems(dockerfile=two) == [
+        "frontend/Dockerfile names 2 node images, expected exactly 1"
+    ]
+    same = "FROM node:22.23.5-alpine AS a\nFROM node:22.23.5-alpine AS b\n"
+    assert _problems(dockerfile=same) == [
         "frontend/Dockerfile names 2 node images, expected exactly 1"
     ]
     for image in ("node:lts-alpine", "node:latest", "node", "node:${NODE_TAG}", "node:alpine"):
@@ -439,7 +566,7 @@ def test_another_dockerfile_or_compose_service_on_a_different_node_is_refused():
         "x/Dockerfile:1: node image 'node:24.1.0-alpine' reads as 24, image: 22"
     ]
     assert _problems(other_dockerfiles={"x/Dockerfile": "FROM node:lts\n"}) == [
-        "x/Dockerfile:1: node image 'node:lts' reads as None, image: 22"
+        "x/Dockerfile:1: node image 'node:lts' has no tag that reads as a Node major (image: 22)"
     ]
     compose = "services:\n  web:\n    image: node:20.1.0-alpine\n  ok:\n    image: node:22.1.0\n"
     assert _problems(compose_texts={"docker-compose.yml": compose}) == [
@@ -447,3 +574,157 @@ def test_another_dockerfile_or_compose_service_on_a_different_node_is_refused():
     ]
     built = "services:\n  web:\n    image: node:20.1.0\n    build: .\n"
     assert _problems(compose_texts={"docker-compose.yml": built}) == []
+
+
+def test_a_node_image_named_by_copy_from_or_add_from_counts_as_the_one_image():
+    only_copy = "FROM nginx:1.30.7-alpine\nCOPY --from=node:22.23.5-alpine /a /b\n"
+    assert _problems(dockerfile=only_copy) == []
+    only_add = "FROM nginx:1.30.7-alpine\nADD --from=node:22.23.5-alpine /a /b\n"
+    assert _problems(dockerfile=only_add) == []
+    wrong = "FROM nginx:1.30.7-alpine\nCOPY --from=node:24.1.0-alpine /a /b\n"
+    assert len(_problems(dockerfile=wrong)) == 3  # CI, types, and engines are on 22
+    for extra in ("COPY", "ADD"):
+        both = f"FROM node:22.23.5-alpine AS build\n{extra} --from=node:22.23.5-alpine /a /b\n"
+        assert _problems(dockerfile=both) == [
+            "frontend/Dockerfile names 2 node images, expected exactly 1"
+        ], extra
+    # a --from= naming an earlier stage is not an image
+    staged = "FROM node:22.23.5-alpine AS build\nCOPY --from=build /a /b\n"
+    assert _problems(dockerfile=staged) == []
+
+
+def test_only_a_whole_variable_tag_is_refused_here_and_the_image_pin_guard_refuses_all():
+    # `node:${VAR}` has the name node and a tag that does not read as a major.
+    assert _problems(other_dockerfiles={"x/Dockerfile": "FROM node:${V}\n"}) == [
+        "x/Dockerfile:1: node image 'node:${V}' has no tag that reads as a Node major (image: 22)"
+    ]
+    assert _problems(compose_texts={"c.yml": "services:\n  a:\n    image: node:${T}\n"}) == [
+        "c.yml service a: node image 'node:${T}' has no tag that reads as a Node major (image: 22)"
+    ]
+    # `${V:-20}` moves the name split into the braces and `FROM ${IMG}` has no name: not seen.
+    unseen_docker = {"x/Dockerfile": "FROM node:${V:-20}\nFROM ${IMG}\n"}
+    assert _problems(other_dockerfiles=unseen_docker) == []
+    unseen_compose = {"c.yml": "services:\n  a:\n    image: node:${T:-20}\n"}
+    assert _problems(compose_texts=unseen_compose) == []
+    # ... which is why test_image_pins, not this guard, is what refuses every one of them.
+    for ref in ("node:${V}", "node:${V:-20}", "${IMG}"):
+        assert reference_problem(ref) is not None, ref
+    # In the frontend Dockerfile a variable image is a failure here too: no node image seen.
+    for image in ("node:${V:-20}", "${IMG}"):
+        assert _problems(dockerfile=_dockerfile(image)) == [
+            "frontend/Dockerfile names 0 node images, expected exactly 1"
+        ], image
+
+
+def test_a_compose_service_that_builds_its_own_image_is_exempt_and_other_registries_are_unseen():
+    assert (
+        _problems(
+            compose_texts={"c.yml": "services:\n  a:\n    image: node:20.1.0\n    build: .\n"}
+        )
+        == []
+    )
+    unseen = "FROM ghcr.io/org/node:20.1.0\nFROM mirror.example/library/node:20.1.0\n"
+    assert _problems(other_dockerfiles={"x/Dockerfile": unseen}) == []
+    for ref in ("docker.io/node:24.1.0", "docker.io/library/node:24.1.0", "library/node:24.1.0"):
+        assert _problems(other_dockerfiles={"x/Dockerfile": f"FROM {ref}\n"}) == [
+            f"x/Dockerfile:1: node image {ref!r} reads as 24, image: 22"
+        ], ref
+
+
+def _job(**job):
+    return {"jobs": {"build": {"steps": [{"run": "true"}], **job}}}
+
+
+def _with_setup_node(workflow):
+    workflow["jobs"]["build"]["steps"].append(_workflow()["jobs"]["frontend"]["steps"][1])
+    return workflow
+
+
+def _workflow_image_shapes():
+    """(shape, builder from an image reference to a workflow)."""
+    return [
+        ("container string", lambda ref: _job(container=ref)),
+        ("container mapping", lambda ref: _job(container={"image": ref, "options": "--x"})),
+        (
+            "services image",
+            lambda ref: _job(services={"db": {"image": "postgres:16.15"}, "n": {"image": ref}}),
+        ),
+        ("docker step", lambda ref: _job(steps=[{"uses": "docker://" + ref}, {"run": "true"}])),
+    ]
+
+
+def test_a_node_image_in_a_workflow_container_service_or_docker_step_must_match():
+    for shape, build in _workflow_image_shapes():
+        right = _with_setup_node(build("node:22.23.5-alpine"))
+        assert _problems(workflow=right) == [], shape
+        wrong = _with_setup_node(build("node:24.1.0-alpine"))
+        problems = _problems(workflow=wrong)
+        assert len(problems) == 1, shape
+        assert problems[0].startswith("ci build "), shape
+        assert problems[0].endswith("node image 'node:24.1.0-alpine' reads as 24, image: 22"), shape
+
+
+def test_a_workflow_node_image_with_no_readable_major_fails_closed_and_others_are_ignored():
+    for shape, build in _workflow_image_shapes():
+        for ref in ("node:lts", "node:${{ matrix.v }}", "node"):
+            problems = _problems(workflow=_with_setup_node(build(ref)))
+            assert len(problems) == 1, (shape, ref)
+            assert problems[0].endswith(
+                f"node image {ref!r} has no tag that reads as a Node major (image: 22)"
+            ), (shape, ref)
+        assert _problems(workflow=_with_setup_node(build("redis:7.2.4"))) == [], shape
+    labels = [
+        _problems(workflow=_with_setup_node(build("node:24.1.0")))[0].split(":")[0]
+        for _, build in _workflow_image_shapes()
+    ]
+    assert labels == [
+        "ci build container",
+        "ci build container",
+        "ci build service n",
+        "ci build step 0",
+    ]
+
+
+def test_workflow_images_reads_every_shape_and_skips_a_non_string_image():
+    workflow = {
+        "jobs": {
+            "a": {"container": "node:22", "services": {"s": {"image": "x:1"}}},
+            "b": {"container": {"image": "y:2"}, "steps": [{"uses": "docker://z:3"}]},
+            "c": {"container": {"options": "--x"}, "services": {"s": None, "t": {"image": 5}}},
+            "d": None,
+            "e": {"uses": "./.github/workflows/other.yml"},
+        }
+    }
+    assert workflow_images(workflow) == [
+        ("a container", "node:22"),
+        ("a service s", "x:1"),
+        ("b container", "y:2"),
+        ("b step 0", "z:3"),
+    ]
+
+
+def test_types_in_dependencies_only_passes_and_every_section_that_declares_it_is_judged():
+    assert _problems(package=_package(section="dependencies")) == []
+    assert _problems(package=_package(section="peerDependencies")) == []
+    assert _problems(package=_package(section="optionalDependencies")) == []
+    # a `dependencies` entry is not hidden by a correct `devDependencies` one
+    two = _package(types="^22.20.7")
+    two["dependencies"] = {"@types/node": "^24.0.0"}
+    assert _problems(package=two) == [
+        "frontend/package.json dependencies: @types/node '^24.0.0' is the Node 24 types, image: 22"
+    ]
+    peer = _package(types="^22.20.7")
+    peer["peerDependencies"] = {"@types/node": "^26.0.0"}
+    assert _problems(package=peer) == [
+        "frontend/package.json peerDependencies: @types/node '^26.0.0' is the Node 26 types, "
+        "image: 22"
+    ]
+    # every wrong section is named, in the order of PACKAGE_SECTIONS
+    both = _package(types="^26.0.0")
+    both["optionalDependencies"] = {"@types/node": ">=22"}
+    assert _problems(package=both) == [
+        "frontend/package.json devDependencies: @types/node '^26.0.0' is the Node 26 types, "
+        "image: 22",
+        "frontend/package.json optionalDependencies: @types/node '>=22' does not read as a "
+        "range of one major (use ^22.x.y, ~22.x, or an exact 22.x.y)",
+    ]
