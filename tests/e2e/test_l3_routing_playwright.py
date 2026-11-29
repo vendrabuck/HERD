@@ -338,9 +338,9 @@ def test_add_route_saves_then_edit_to_bad_destination_shows_red_badge_and_toast(
 
         expect(page.get_by_text("Routing", exact=True)).to_be_visible(timeout=10_000)
 
-        page.get_by_label("New destination").fill("10.20.1.0/24")
-        page.get_by_label("New interface").fill("eth0")
-        add_button = page.get_by_role("button", name="Add route")
+        page.get_by_label("New destination", exact=True).fill("10.20.1.0/24")
+        page.get_by_label("New interface", exact=True).fill("eth0")
+        add_button = page.get_by_role("button", name="Add route", exact=True)
         expect(add_button).to_be_enabled()
         add_button.click()
 
