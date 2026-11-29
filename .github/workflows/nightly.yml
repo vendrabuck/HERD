@@ -125,7 +125,7 @@ jobs:
       # No -x here (unlike make test-integration): nightly should surface
       # every failure in one run, not stop at the first.
       - name: Integration tests (full failure set)
-        run: uv run pytest tests/integration/ -v --timeout=60
+        run: uv run pytest tests/integration/ -v --timeout=60 -p no:randomly
 
       - name: Install Playwright browser deps
         run: uv run playwright install --with-deps chromium
@@ -209,7 +209,7 @@ jobs:
       - name: Config Save and Restart (real restart path, runs last)
         env:
           HERD_E2E_RESTART: "1"
-        run: uv run pytest tests/e2e/test_config_playwright.py::test_config_save_and_restart_gated -v --tb=short
+        run: uv run pytest tests/e2e/test_config_playwright.py::test_config_save_and_restart_gated -v --tb=short -p no:randomly
 
       # Issue #648: this ordering is an invariant in both directions. It must
       # come AFTER every test phase it is meant to cover (an `if: failure()`

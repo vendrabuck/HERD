@@ -31,6 +31,7 @@ without a stack by `tests/e2e/test_smoke_checks_playwright.py`.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -54,13 +55,35 @@ KNOWN_CONSOLE_ERRORS: dict[str, str] = {}
 # How Chromium reports, as a console error, a response of status 400 or above.
 FAILED_RESOURCE_PREFIX = "Failed to load resource: the server responded with a status of "
 
-# Mouse-wheel driving for the last-control check: one wheel step's delta in
-# pixels, the most steps before giving up, and how many steps in a row may
-# scroll nothing (the control stays where it was and no scroll offset on the
-# page changes) before the page counts as stuck.
+# Mouse-wheel driving for the last-control check (see last_control_problem):
+# - WHEEL_DELTA_PX: the smallest wheel step in pixels. A step is larger only
+#   while the control's point is further than that below the viewport, and
+#   then that far (rounded down to a whole pixel), so no step carries the
+#   control past the viewport while the control moves with the content its
+#   scroll containers scroll (a scroll-linked transform, such as a parallax
+#   effect, can move it further; HERD has none), and a page scroller of any
+#   length takes a few steps.
+# - STILL_STEPS: how many steps in a row may scroll nothing (the control
+#   stays where it was and no scroll offset on the page changes) before the
+#   page counts as stuck.
+# - BOUND_FACTOR: the derived bound on the steps is BOUND_FACTOR times the
+#   steps the scrollable distance needs at WHEEL_DELTA_PX each, plus
+#   STILL_STEPS, re-read before every step, so it rises as the page grows.
+# - MAX_WHEEL_STEPS: the backstop, the most steps on any page, whatever the
+#   derived bound says; it stops a page that keeps growing as it scrolls
+#   (each growth raises the derived bound). A step takes about 50 ms (two
+#   animation frames and the measurement, also on the seeded /reporting's
+#   11,000 elements), so the backstop caps the wheel at about 25 s on one
+#   page. 500 steps of 400 px are 200,000 px of scrolling, so an inner list
+#   under the wheel point of about 6,200 rows of 32 px still passes when the
+#   control sits less than 400 px below the fold (measured: 6,200 pass in 497
+#   steps, 6,250 fail at the backstop); HERD's longest is the device group
+#   page's TransferList of 1,067 seeded devices (34,144 px). A page that loads
+#   more on each of 500 steps reaches the backstop too.
 WHEEL_DELTA_PX = 400
-MAX_WHEEL_STEPS = 80
 STILL_STEPS = 6
+BOUND_FACTOR = 2
+MAX_WHEEL_STEPS = 500
 
 # The root a page under AppLayout renders in (AppLayout.tsx's <main>).
 LAYOUT_ROOT = "#main-content"
@@ -295,11 +318,55 @@ _MARK_LAST_CONTROL_JS = r"""
 # measures, it scrolls each overflow-x auto or scroll ancestor sideways so the
 # control is horizontally inside it (a wide table's last column); it never
 # scrolls vertically. It also returns `scrolled`, the summed vertical scroll
-# offset the wheel loop compares.
+# offset the wheel loop compares; `below`, how far the point it measures sits
+# below the viewport's bottom edge; and `distance` and `steps`, the scrollable
+# distance seen so far and the wheel steps of `delta` px it needs.
+#
+# The scrollable distance counts every scroll container (overflow-y auto or
+# scroll, content taller than its box) among the control's ancestors or among
+# the wheel point's element and its ancestors, and the document when it
+# scrolls: each counts its scroll range (scrollHeight - clientHeight), the
+# largest seen for it since _RESET_RANGES_JS, and needs at most
+# ceil(range / delta) steps of delta px or more: each container counts by
+# itself because one wheel step scrolls one container (Chromium does not pass
+# the rest of a step on to the next container once the first reaches its end,
+# even for a step many times the viewport's height).
+_RESET_RANGES_JS = "() => { window.__smokeRanges = new Map(); }"
+
 _REACH_JS = r"""
-() => {
+([wheelX, wheelY, delta]) => {
   const el = document.querySelector('[data-smoke-last]');
   if (!el) return { gone: true };
+  const ranges = window.__smokeRanges || (window.__smokeRanges = new Map());
+  const scrolls = (e) => {
+    const style = getComputedStyle(e);
+    return (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+      e.scrollHeight > e.clientHeight + 1;
+  };
+  const count = (e) => {
+    const range = Math.max(0, e.scrollHeight - e.clientHeight);
+    ranges.set(e, Math.max(ranges.get(e) || 0, range));
+  };
+  const underWheel = document.elementFromPoint(wheelX, wheelY);
+  for (const start of [el.parentElement, underWheel]) {
+    for (let a = start; a; a = a.parentElement) {
+      if (scrolls(a)) count(a);
+    }
+  }
+  const doc = document.scrollingElement || document.documentElement;
+  const html = document.documentElement;
+  const source = getComputedStyle(html).overflowY === 'visible' && document.body
+    ? document.body : html;
+  const overflow = getComputedStyle(source).overflowY;
+  if (overflow !== 'hidden' && overflow !== 'clip' && doc.scrollHeight > doc.clientHeight + 1) {
+    count(doc);
+  }
+  let distance = 0;
+  let steps = 0;
+  for (const range of ranges.values()) {
+    distance += range;
+    steps += Math.ceil(range / delta);
+  }
   // Sideways only: each overflow-x auto or scroll ancestor that has room to
   // scroll and holds the control outside its box is scrolled to centre it
   // (innermost first), as a user would with the horizontal scrollbar; the
@@ -345,6 +412,9 @@ _REACH_JS = r"""
     bottom: box.bottom,
     hit: label,
     scrolled,
+    below: y - window.innerHeight,
+    distance: Math.round(distance),
+    steps,
   };
 }
 """
@@ -374,12 +444,36 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     The wheel is turned over the page as a user would (Playwright's
     scroll_into_view_if_needed and click scroll even an `overflow: hidden` box
     programmatically, so they cannot prove a scroll defect, see
-    docs/specs/TESTING.md), one WHEEL_DELTA_PX step at a time with two
-    animation frames after each, until the control is reachable (_REACH_JS),
-    or STILL_STEPS steps in a row scroll nothing (the control's top and the
-    summed scroll offset of the document and of every overflow-y auto or
-    scroll element are both unchanged, so a step that scrolls an inner list
-    under the wheel point is not still), or MAX_WHEEL_STEPS steps have run.
+    docs/specs/TESTING.md), one step at a time with two animation frames after
+    each to let it settle: smooth wheel scrolling does not animate in
+    Playwright's headless Chromium, but scroll-snap animations do run, so the
+    settle holds for pages without scroll-snap (HERD uses none). A step is
+    WHEEL_DELTA_PX, or, while the point _REACH_JS measures on
+    the control is further than that below the viewport, that far (rounded
+    down): a step moves the control by at most the step's own delta, so a long
+    step leaves the control at or below the viewport's bottom edge, never past
+    the viewport, while the control moves with the content its scroll
+    containers scroll (a scroll-linked transform, such as a parallax effect,
+    can move it further; HERD has none), and a long page takes a few steps
+    instead of one per WHEEL_DELTA_PX. A step over an inner list scrolls the list alone, the step
+    that takes it to its end included, and the step after that chains to the
+    container around it (proven stack-free for a step over sixty times the
+    viewport's height).
+
+    The wheel turns for as long as the steps make progress, and stops at the
+    first of:
+    - the control is reachable (_REACH_JS): the page passes;
+    - STILL_STEPS steps in a row scroll nothing (the control's top and the
+      summed scroll offset of the document and of every overflow-y auto or
+      scroll element are both unchanged, so a step that scrolls an inner list
+      under the wheel point is not still);
+    - the derived bound: BOUND_FACTOR times the steps the scrollable distance
+      needs (_REACH_JS `steps`, re-read before every step, so it rises as the
+      page grows), plus STILL_STEPS, have run;
+    - the backstop: MAX_WHEEL_STEPS steps have run (a page that keeps growing
+      as it scrolls raises the derived bound with every step).
+    The last two add to the problem the reason the wheel stopped, and, when
+    the scrollable distance grew while the wheel turned, by how much.
     `root_selector` None measures the whole document.
 
     A control no scroll container holds and whose centre is below the viewport
@@ -392,13 +486,18 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
         return info["error"]
     if info.get("none"):
         return None
-    page.mouse.move(*_wheel_point(page, root_selector))
+    wheel_x, wheel_y = _wheel_point(page, root_selector)
+    page.mouse.move(wheel_x, wheel_y)
+    page.evaluate(_RESET_RANGES_JS)
     previous = None
     still = 0
     remarked = False
     state: dict = {}
-    for _ in range(MAX_WHEEL_STEPS):
-        state = page.evaluate(_REACH_JS)
+    first_distance = None
+    turned = 0
+    stopped = ""
+    while True:
+        state = page.evaluate(_REACH_JS, [wheel_x, wheel_y, WHEEL_DELTA_PX])
         if state.get("gone"):
             if remarked:
                 return f"the last control, {info['label']}, left the page while it was scrolled"
@@ -412,6 +511,8 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
             continue
         if state["reachable"]:
             return None
+        if first_distance is None:
+            first_distance = state["distance"]
         position = (state["top"], state["scrolled"])
         if position == previous:
             still += 1
@@ -420,16 +521,35 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
         else:
             still = 0
         previous = position
-        page.mouse.wheel(0, WHEEL_DELTA_PX)
+        if turned >= MAX_WHEEL_STEPS:
+            stopped = f"the wheel stopped at the backstop of {MAX_WHEEL_STEPS} steps"
+            break
+        bound = BOUND_FACTOR * state["steps"] + STILL_STEPS
+        if turned >= bound:
+            stopped = (
+                f"the wheel stopped after {turned} steps, the bound for "
+                f"{state['distance']} px of scrollable distance"
+            )
+            break
+        page.mouse.wheel(0, max(WHEEL_DELTA_PX, math.floor(state["below"])))
         page.evaluate(_TWO_FRAMES_JS)
+        turned += 1
     scrollers = ", ".join(info["scrollers"]) or "none"
-    return (
+    problem = (
         f"the last control, {info['label']}, cannot be reached with the mouse wheel: "
         f"it ends at y={state.get('bottom', info['bottom']):.0f} in a {info['viewport']} px "
         f"viewport (y={info['bottom']:.0f} at load), the point under its centre is "
         f"{state.get('hit') or 'outside the viewport'}, and its scroll containers are: "
         f"{scrollers}"
     )
+    if stopped:
+        if first_distance is not None and state["distance"] > first_distance:
+            stopped = (
+                f"the scrollable distance grew from {first_distance} px to "
+                f"{state['distance']} px while the wheel turned, and {stopped}"
+            )
+        problem += f"; {stopped}"
+    return problem
 
 
 def landmark_problem(page, landmark: Landmark) -> str | None:

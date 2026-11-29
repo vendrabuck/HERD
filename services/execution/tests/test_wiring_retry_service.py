@@ -239,7 +239,7 @@ async def _run_reattempt(execute_fn, fork_pairs=None):
     try:
         return await reattempt_reservation(RES_ID, _db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
 
@@ -250,7 +250,7 @@ async def _run_tick(execute_fn, fork_pairs=None):
     try:
         return await run_wiring_retry_tick(_db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
 
@@ -388,7 +388,7 @@ async def test_retry_frozen_reservation_refuses():
         with pytest.raises(WiringReservationFrozen):
             await reattempt_reservation(RES_ID, _db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
     assert calls == []
     assert len(await _rows("FAILED")) == 1
@@ -436,7 +436,7 @@ async def test_retry_frozen_reservation_only_build_rows_still_raises():
         with pytest.raises(WiringReservationFrozen):
             await reattempt_reservation(RES_ID, _db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
     assert calls == []
     assert len(await _rows("FAILED")) == 2
@@ -729,7 +729,7 @@ async def test_tick_build_racing_terminal_freeze_does_not_strand_active_row():
     try:
         await run_wiring_retry_tick(_db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
     # The driver call itself fired (selection saw frozen=false; that is the race).
@@ -826,6 +826,8 @@ async def test_tick_fetch_failure_drives_nothing_for_that_reservation_only(monke
     execute_fn, calls = _sandbox_recorder()
     ps = _patches(execute_fn)
     # Override the default fork patch with the per-reservation split (last start wins).
+    # Two patchers of one attribute must stop in reverse order: stopped in start order,
+    # the second puts back the first one's mock and leaks it into later tests (#1568).
     ps.append(
         patch(
             "app.services.nats_consumer._fetch_fork_intended_wires",
@@ -837,7 +839,7 @@ async def test_tick_fetch_failure_drives_nothing_for_that_reservation_only(monke
     try:
         stats = await run_wiring_retry_tick(_db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
     assert ("connect_ports", "0/0/1", "0/0/2") not in calls
@@ -910,7 +912,7 @@ async def test_reattempt_rows_skips_id_deleted_before_refresh():
     try:
         outcomes = await _reattempt_rows(rows, _db_session_factory())
     finally:
-        for p in ps:
+        for p in reversed(ps):
             p.stop()
 
     assert outcomes == [], "a row missing on refresh contributes no outcome, not an error"

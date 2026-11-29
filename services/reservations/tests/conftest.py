@@ -26,6 +26,24 @@ from tests._harness import engine, override_bearer, override_get_db
 
 
 @pytest.fixture(autouse=True)
+def _no_dependency_override_outlives_its_test():
+    """Clear the app's dependency overrides after every test in this directory.
+
+    Many files build their clients through a module helper (`_client_as` and its
+    kin) that sets `get_db`, `get_current_user_payload`, and `bearer_scheme`
+    overrides and never clears them, so the overrides of the last such test stayed
+    on the shared `app` for the rest of the run. In a shuffled run (issue #1568,
+    seed 4242) tests/test_fork_and_wiring_routes.py then ran before
+    tests/test_request_body_limit.py, whose requests carry no credentials and must
+    be refused by authentication: they reached the routes as the leaked user and
+    answered 422 and 404. Clearing here, once for the directory, ends the leak at
+    the one place every test passes through.
+    """
+    yield
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
 async def setup_db():
     """Create and drop the shared in-memory schema around every test."""
     async with engine.begin() as conn:
