@@ -139,6 +139,8 @@ Build contexts (#1301): `infra/restarter/.dockerignore` keeps the restarter's co
 
 Since #593 the images are lock-faithful too: every service Dockerfile copies the workspace `pyproject.toml` and `uv.lock` under `/lock` (NOT `/app`, where the root pyproject collides with the service's package discovery) and installs from `uv export --frozen --package herd-<svc>`, then the editable installs with `--no-deps`; a stale lock fails the image build as well. CI's backend job builds the ai-orchestrator image and `scripts/check_image_matches_lock.py` diffs `pip list` inside it against the export (PEP 503 names, marker-aware; only the two editable packages and pip tolerated).
 
+herd_common declarations (#1415): `services/common/pyproject.toml` declares every third-party distribution a `herd_common` module imports, in `dependencies` or in the `nats` or `crypto` extra, and a service that imports a module behind an extra names it (`herd-common[nats]`). `tests/unit/test_herd_common_declared_deps.py` reads the modules with `ast` and the pyprojects with `tomllib` and fails on a gap; it runs in the `backend` job's `tests/unit` pass and in `make test`. Check the declared closure on its own with `uv run --frozen --isolated --package herd-common --extra nats --extra crypto python -c "import herd_common.jetstream, herd_common.jwt_codec"`, which uses no service's packages.
+
 ## Branch protection and releases
 
 - The public repo enforces a branch-protection ruleset on `main` and `release/*`: a PR is required and the `backend` + `frontend` checks must pass before merge; force-push and deletion are blocked. There are no direct pushes to the default branch.
