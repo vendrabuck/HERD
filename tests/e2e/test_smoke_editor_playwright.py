@@ -396,19 +396,33 @@ def test_reopen_shows_the_saved_canvas_with_readable_labels(pw_page, lab, editor
 
 @pytest.mark.timeout(45)
 def test_a_bundle_opens_from_the_keyboard_and_lists_its_lines(pw_page, lab, cleanup):
-    """Two lines between one pair render as one badge that opens and lists both."""
-    canvas = _two_line_canvas(lab)
-    topology_id = cleanup.topology(lab.name("bundle"), canvas)
+    """Three lines between one pair render as one badge that opens and lists them.
+
+    The third line is on port 3 of each device, which no cable joins, saved as
+    the wiring dialog saves such a line (`portsCabled` false, TOPO-WIRE-3): it
+    reads `uncabled port` and turns the badge red (TOPO-UI-6), so the red label
+    tones are rendered and measured here, not only the valid ones.
+    """
     a, b = lab.a, lab.b
+    canvas = _two_line_canvas(lab)
+    uncabled = line("e-3", ("n-a", a.ports[2], "right"), ("n-b", b.ports[2], "left"), "L3")
+    uncabled["data"]["portsCabled"] = False
+    canvas["edges"].append(uncabled)
+    topology_id = cleanup.topology(lab.name("bundle"), canvas)
 
     with JourneyWatch(pw_page, HOST_BASE_URL):
         _open(pw_page, f"/topology/{topology_id}")
         expect(_device_group(pw_page, a)).to_be_visible(timeout=WAIT_MS)
-        # TOPO-WIRE-6: two lines of one unordered device pair draw as one line.
+        # TOPO-WIRE-6: the lines of one unordered device pair draw as one line.
         expect(pw_page.locator(".react-flow__edge")).to_have_count(1, timeout=WAIT_MS)
-        container = _open_bundle(pw_page, 2)
+        container = _open_bundle(pw_page, 3)
         _assert_bundle_lists(
-            container, [(a.ports[0], b.ports[0], "L1"), (b.ports[1], a.ports[1], "L2")]
+            container,
+            [
+                (a.ports[0], b.ports[0], "L1"),
+                (b.ports[1], a.ports[1], "L2"),
+                (a.ports[2], b.ports[2], "L3"),
+            ],
         )
         # TOPO-UI-19: the badge and every listed text meet 4.5:1, in a bundle too.
         problems = contrast_problems(container)
@@ -420,9 +434,9 @@ def test_a_bundle_opens_from_the_keyboard_and_lists_its_lines(pw_page, lab, clea
             f"/cabling/topologies/{topology_id}",
         )
 
-    # TOPO-WIRE-6: bundling is render-only; the saved canvas keeps both lines.
+    # TOPO-WIRE-6: bundling is render-only; the saved canvas keeps every line.
     saved = lab.api.call("GET", f"/cabling/topologies/{topology_id}").json()["canvas_data"]
-    assert sorted(e["id"] for e in saved["edges"]) == ["e-1", "e-2"], saved["edges"]
+    assert sorted(e["id"] for e in saved["edges"]) == ["e-1", "e-2", "e-3"], saved["edges"]
 
 
 @pytest.mark.timeout(90)
