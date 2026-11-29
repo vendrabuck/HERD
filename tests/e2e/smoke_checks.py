@@ -154,8 +154,9 @@ def _first_line(exc: BaseException) -> str:
 # Marks the page's last control with data-smoke-last and describes it. A
 # control is a link, button, form field, summary, or an element with a
 # control role or a non-negative tabindex, inside the root, at least 2x2 px,
-# visible, and not inside a dialog, an inert or aria-hidden subtree, or a
-# fixed-position box. A control inside a scroll container nested in the page's
+# visible (`checkVisibility`, so not inside a closed <details>), and not inside
+# a dialog, an inert or aria-hidden subtree, or a fixed-position box. A
+# control inside a scroll container nested in the page's
 # own scroll container stands for that nested container instead (it is
 # reached by scrolling the nested box, a different check): the nested box is
 # then the candidate, and its bottom edge is what must come into view. The
@@ -190,9 +191,14 @@ _MARK_LAST_CONTROL_JS = r"""
     return (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
       el.scrollHeight > el.clientHeight + 1;
   };
+  // checkVisibility is false inside a closed <details> (its content is
+  // content-visibility: hidden) and for a visibility of hidden or collapse.
+  // content-visibility: auto is not asked about: it skips content merely
+  // because it is off screen, which is exactly where a last control sits.
   const shown = (el) => {
     const box = el.getBoundingClientRect();
-    return box.width >= 2 && box.height >= 2 && getComputedStyle(el).visibility === 'visible';
+    return box.width >= 2 && box.height >= 2 && getComputedStyle(el).visibility === 'visible' &&
+      el.checkVisibility({ visibilityProperty: true });
   };
   const outOfFlow = (el) => {
     for (let a = el; a && a !== root; a = a.parentElement) {
@@ -285,12 +291,30 @@ _MARK_LAST_CONTROL_JS = r"""
 # centre (a nested scroll container: 4 px above its bottom edge) is inside the
 # viewport and `elementFromPoint` there returns the control or something inside
 # it. Its own pointer-events are forced on for the probe, so a disabled control
-# styled `pointer-events: none` is still found under the point. It also
-# returns `scrolled`, the summed scroll offset the wheel loop compares.
+# styled `pointer-events: none` is still found under the point. Before it
+# measures, it scrolls each overflow-x auto or scroll ancestor sideways so the
+# control is horizontally inside it (a wide table's last column); it never
+# scrolls vertically. It also returns `scrolled`, the summed vertical scroll
+# offset the wheel loop compares.
 _REACH_JS = r"""
 () => {
   const el = document.querySelector('[data-smoke-last]');
   if (!el) return { gone: true };
+  // Sideways only: each overflow-x auto or scroll ancestor that has room to
+  // scroll and holds the control outside its box is scrolled to centre it
+  // (innermost first), as a user would with the horizontal scrollbar; the
+  // vertical position is left to the wheel.
+  for (let a = el.parentElement; a; a = a.parentElement) {
+    const overflowX = getComputedStyle(a).overflowX;
+    if ((overflowX !== 'auto' && overflowX !== 'scroll') || a.scrollWidth <= a.clientWidth) {
+      continue;
+    }
+    const inner = el.getBoundingClientRect();
+    const left = a.getBoundingClientRect().left + a.clientLeft;
+    if (inner.left < left || inner.right > left + a.clientWidth) {
+      a.scrollLeft += inner.left + inner.width / 2 - (left + a.clientWidth / 2);
+    }
+  }
   const box = el.getBoundingClientRect();
   const x = box.left + box.width / 2;
   const y = el.getAttribute('data-smoke-last') === 'scroller'

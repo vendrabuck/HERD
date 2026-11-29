@@ -300,6 +300,50 @@ def test_a_last_control_replaced_while_scrolling_is_marked_again(pw_page):
     ]
 
 
+def test_a_control_inside_a_closed_details_is_not_counted(pw_page):
+    # Below the details' summary sits a button only an open details shows.
+    details = "<details{}><summary>More</summary><button>Inside</button></details>"
+    # On a page that scrolls: closed, the summary is the last control and is
+    # reached; open, the button is, and is reached too.
+    for state in ("", " open"):
+        _serve(pw_page, _settings(SCROLLS, tail=details.format(state)))
+        assert _check(pw_page) == [], state
+    # On the #1260 shape the lowest stranded control names which one counted.
+    for state, label in (("", 'summary "More"'), (" open", 'button "Inside"')):
+        _serve(pw_page, _settings(NO_SCROLL, tail=details.format(state)))
+        problems = _check(pw_page)
+        assert len(problems) == 1, (state, problems)
+        assert _stranded(label).fullmatch(problems[0]), (state, problems)
+
+
+def _wide_table(overflow_x: str) -> str:
+    """A page that scrolls whose last control, Delete, sits in the last column
+    of a 2400 px table, right of the 1280 px viewport, inside a box with
+    `overflow_x`."""
+    return _settings(
+        SCROLLS,
+        tail=(
+            f"<div style='overflow-x:{overflow_x}'><table style='width:2400px'><tr>"
+            "<td style='width:2200px'>name</td><td><button>Delete</button></td></tr></table></div>"
+        ),
+    )
+
+
+def test_a_last_control_right_of_the_viewport_in_a_sideways_scroller_is_reached(pw_page):
+    # The inventory table on wide data: the box scrolls sideways, so the
+    # control is brought in from the side and the wheel brings it up.
+    _serve(pw_page, _wide_table("auto"))
+    assert _check(pw_page) == []
+    # A box that clips sideways cannot be scrolled there: the page fails.
+    _serve(pw_page, _wide_table("hidden"))
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(
+        'the last control, button "Delete", cannot be reached with the mouse wheel: '
+    ), problems
+    assert "the point under its centre is outside the viewport" in problems[0], problems
+
+
 def test_a_page_outside_the_layout_scrolls_with_the_document(pw_page):
     html = (
         "<!doctype html><html><body style='margin:0'><h1>Settings</h1>"
