@@ -83,6 +83,7 @@ def test_config_session_secret_env_var_is_honored(monkeypatch):
     monkeypatch.setenv("CONFIG_SESSION_SECRET", pinned)
     import app.auth as auth_module
 
+    original = auth_module._CONFIG_SESSION_SECRET
     reloaded = importlib.reload(auth_module)
     try:
         assert reloaded._CONFIG_SESSION_SECRET == pinned
@@ -90,6 +91,12 @@ def test_config_session_secret_env_var_is_honored(monkeypatch):
         assert jwt.decode(token, pinned, algorithms=[reloaded._ALGORITHM])["sub"] == "config-admin"
         assert reloaded._verify_token(token)["sub"] == "config-admin"
     finally:
-        # Restore the original (random) per-process secret for other tests.
+        # Restore the ORIGINAL per-process secret, not a fresh random one: a reload
+        # without the variable draws a new secret, and every test that signs with
+        # the `_CONFIG_SESSION_SECRET` it imported would then fail on a token the
+        # module no longer accepts (issue #1568, found under a shuffled order).
         monkeypatch.delenv("CONFIG_SESSION_SECRET", raising=False)
         importlib.reload(auth_module)
+        auth_module._CONFIG_SESSION_SECRET = original
+    assert _verify_token(create_session_token())["sub"] == "config-admin"
+    assert _CONFIG_SESSION_SECRET == auth_module._CONFIG_SESSION_SECRET
