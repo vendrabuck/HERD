@@ -18,17 +18,21 @@ directory and requires:
 - the chain has exactly one head, `alembic upgrade head` from an empty schema
   succeeds, and it stamps that head;
 - `create_all_and_stamp` treats the other database as fresh;
-- every difference is named by `_migration_parity.ALLOWED_DIFFERENCES`, and every
-  entry for the service matches a difference. Differences come from three places:
+- every difference is waived by an entry of `_migration_parity.ALLOWED_DIFFERENCES`
+  with its (service, kind, object) and its exact detail, and every entry for the
+  service waives a difference. Differences come from three places:
   `alembic.autogenerate.compare_metadata` of the chain-built database against
   `Base.metadata` with type and server-default comparison on (tables, columns,
   types, nullability, server defaults, comments, indexes, unique constraints,
   foreign keys); a comparison of the Postgres catalog of the chain-built database
-  with that of the model-built one (every non-system schema: schemas, tables,
-  columns by type, NOT NULL, default expression, identity, generated, collation,
-  and comment, constraints of every kind including CHECK by name and definition,
-  indexes by name and full definition including expression and partial-index
-  predicate, enum labels in order, domains, sequences, views, functions, triggers);
+  with that of the model-built one (every non-system schema: schemas; tables with
+  their comment and persistence (permanent or unlogged); columns by type, NOT
+  NULL, default expression, identity, generated, collation, and comment;
+  constraints of every kind including CHECK by name, definition, and comment;
+  indexes by name, full definition including expression and partial-index
+  predicate, and comment; enum labels in order; domains by base type, NOT NULL,
+  default, and named constraints; sequences by data type, start, increment,
+  minimum, maximum, cache, and cycle; views and functions by definition; triggers);
   and what `alembic downgrade base` leaves behind besides the version table;
 - for a service in `_migration_parity.REPLAY_REVISIONS` whose listed revision is the
   head: that revision, replayed on the model-built database from its parent,
@@ -36,14 +40,21 @@ directory and requires:
 
 Limits, not seen by any of the three: column ORDER (a column a migration adds lands
 last; deliberate); ownership, grants, row-level security, table storage parameters,
-tablespaces, statistics targets, and extensions; a data migration's effect on rows
-(the databases are empty); a downgrade that runs but leaves the schema at base
-differently shaped than before the chain ran, beyond objects left behind (no second
-upgrade is run, since three chains cannot: see the allowlist); a service's runtime
-behavior on either schema. compare_metadata's own blind spots (CHECK constraints,
-enum label order, partial-index predicates) are covered by the catalog comparison;
-what the catalog comparison cannot see that compare_metadata can (a model object
-`create_all` silently does not build) is covered the other way round.
+tablespaces, statistics targets, and extensions; comments on anything but tables,
+columns, constraints, and indexes (schemas, types, sequences, views, functions,
+triggers); whether a table is partitioned and by what key, and table inheritance
+(a partition or a child is still seen as a table); an aggregate's body (compared
+by name and arguments only); a sequence's owning column; a column's storage mode
+and compression; replica identity; any other kind of catalog object (rules, casts,
+operators, user-defined collations, extended statistics, publications, and the
+like); a data migration's effect on rows (the databases are empty); a downgrade
+that runs but leaves the schema at base differently shaped than before the chain
+ran, beyond objects left behind (no second upgrade is run, since three chains
+cannot: see the allowlist); a service's runtime behavior on either schema.
+compare_metadata's own blind spots (CHECK constraints, enum label order,
+partial-index predicates) are covered by the catalog comparison; what the catalog
+comparison cannot see that compare_metadata can (a model object `create_all`
+silently does not build) is covered the other way round.
 
 The databases are created and dropped on the server the DSN names, which needs the
 CREATEDB privilege; nothing is written to the database the DSN names itself.

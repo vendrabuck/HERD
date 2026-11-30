@@ -68,15 +68,19 @@ def catalog_snapshot(connection) -> dict:
     """Every user object of the database, from the Postgres catalog, as plain data.
 
     Covers every schema but the system ones: the schemas; each table (`relkind`
-    `r` or `p`) with its columns (type by `format_type`, NOT NULL, default by
-    `pg_get_expr`, identity, generated, collation when not the type's default,
-    comment), its constraints by name (type and `pg_get_constraintdef`), its
-    indexes by name (`pg_get_indexdef`, which carries the columns or expressions,
-    uniqueness, method, and a partial index's predicate), and its comment; enum
-    labels in sort order; domains; sequences; views and materialized views by
-    definition; functions by `pg_get_functiondef`; and triggers that are not
-    internal, by `pg_get_triggerdef`. Column ORDER is deliberately not recorded: a
-    column a migration adds lands last, where the model may declare it anywhere.
+    `r` or `p`) with its persistence (`relpersistence`: permanent or unlogged), its
+    columns (type by `format_type`, NOT NULL, default by `pg_get_expr`, identity,
+    generated, collation when not the type's default, comment), its constraints by
+    name (type, `pg_get_constraintdef`, and comment), its indexes by name
+    (`pg_get_indexdef`, which carries the columns or expressions, uniqueness,
+    method, and a partial index's predicate, and the index's comment), and its
+    comment; enum labels in sort order; domains by base type, NOT NULL, default,
+    and each named constraint's `pg_get_constraintdef`; sequences by data type,
+    start, increment, minimum, maximum, cache, and cycle; views and materialized
+    views by definition; functions by `pg_get_functiondef` (an aggregate by its
+    name and arguments only); and triggers that are not internal, by
+    `pg_get_triggerdef`. Column ORDER is deliberately not recorded: a column a
+    migration adds lands last, where the model may declare it anywhere.
     """
     from sqlalchemy import text
 
@@ -96,13 +100,15 @@ def catalog_snapshot(connection) -> dict:
         "triggers": {},
     }
     tables = snapshot["tables"]
-    for schema, name, comment in rows(
-        "SELECT n.nspname, c.relname, obj_description(c.oid, 'pg_class') "
+    for schema, name, comment, persistence in rows(
+        "SELECT n.nspname, c.relname, obj_description(c.oid, 'pg_class'), "
+        "c.relpersistence::text "
         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         f"WHERE c.relkind IN ('r', 'p') AND {_SYSTEM_SCHEMA_FILTER}"
     ):
         tables[f"{schema}.{name}"] = {
             "comment": comment,
+            "persistence": persistence,
             "columns": {},
             "constraints": {},
             "indexes": {},
@@ -140,27 +146,39 @@ def catalog_snapshot(connection) -> dict:
             "collation": collation,
             "comment": comment,
         }
-    for schema, table, name, contype, definition in rows(
-        "SELECT n.nspname, c.relname, k.conname, k.contype::text, pg_get_constraintdef(k.oid) "
+    # A table's constraints only: a domain's have no conrelid, so the join drops
+    # them, and the types query below reads them.
+    for schema, table, name, contype, definition, comment in rows(
+        "SELECT n.nspname, c.relname, k.conname, k.contype::text, pg_get_constraintdef(k.oid), "
+        "obj_description(k.oid, 'pg_constraint') "
         "FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid "
         f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_SYSTEM_SCHEMA_FILTER}"
     ):
         tables[f"{schema}.{table}"]["constraints"][name] = {
             "type": contype,
             "definition": definition,
+            "comment": comment,
         }
-    for schema, table, name, definition in rows(
-        "SELECT n.nspname, c.relname, i.relname, pg_get_indexdef(x.indexrelid) "
+    for schema, table, name, definition, comment in rows(
+        "SELECT n.nspname, c.relname, i.relname, pg_get_indexdef(x.indexrelid), "
+        "obj_description(x.indexrelid, 'pg_class') "
         "FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid "
         "JOIN pg_class i ON i.oid = x.indexrelid "
         f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_SYSTEM_SCHEMA_FILTER}"
     ):
-        tables[f"{schema}.{table}"]["indexes"][name] = definition
-    for schema, name, kind, labels, base in rows(
+        tables[f"{schema}.{table}"]["indexes"][name] = {
+            "definition": definition,
+            "comment": comment,
+        }
+    for schema, name, kind, labels, base, not_null, default, checks in rows(
         "SELECT n.nspname, t.typname, t.typtype::text, "
         "ARRAY(SELECT e.enumlabel FROM pg_enum e WHERE e.enumtypid = t.oid "
         "ORDER BY e.enumsortorder), "
-        "CASE WHEN t.typtype = 'd' THEN format_type(t.typbasetype, t.typtypmod) END "
+        "CASE WHEN t.typtype = 'd' THEN format_type(t.typbasetype, t.typtypmod) END, "
+        "t.typnotnull, t.typdefault, "
+        "ARRAY(SELECT 'CONSTRAINT ' || quote_ident(k.conname) || ' ' "
+        "|| pg_get_constraintdef(k.oid) FROM pg_constraint k WHERE k.contypid = t.oid "
+        "ORDER BY k.conname) "
         "FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace "
         f"WHERE t.typtype IN ('e', 'd') AND {_SYSTEM_SCHEMA_FILTER}"
     ):
@@ -168,13 +186,25 @@ def catalog_snapshot(connection) -> dict:
             "kind": "enum" if kind == "e" else "domain",
             "labels": list(labels),
             "base": base,
+            "not_null": bool(not_null),
+            "default": default,
+            "constraints": list(checks),
         }
-    for schema, name, type_ in rows(
-        "SELECT n.nspname, c.relname, format_type(s.seqtypid, NULL) "
+    for schema, name, type_, start, increment, minimum, maximum, cache, cycle in rows(
+        "SELECT n.nspname, c.relname, format_type(s.seqtypid, NULL), s.seqstart, "
+        "s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle "
         "FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid "
         f"JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_SYSTEM_SCHEMA_FILTER}"
     ):
-        snapshot["sequences"][f"{schema}.{name}"] = type_
+        snapshot["sequences"][f"{schema}.{name}"] = {
+            "type": type_,
+            "start": start,
+            "increment": increment,
+            "min": minimum,
+            "max": maximum,
+            "cache": cache,
+            "cycle": bool(cycle),
+        }
     for schema, name, definition in rows(
         "SELECT n.nspname, c.relname, pg_get_viewdef(c.oid) "
         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "

@@ -11,7 +11,8 @@ names one. What can be pinned without it is pinned here, in every unit run:
 - every chain has one head and walks linearly to its base over every file in its
   `versions/` directory;
 - the allowlist and the replay list name only discovered services, known kinds,
-  revisions that exist, and give a reason;
+  revisions that exist, and give a reason; an allowlist entry waives a difference
+  only when the detail matches too;
 - the comparison functions, fed both a difference and its absence for each kind.
 """
 
@@ -114,13 +115,32 @@ def test_chain_has_one_head_and_walks_every_file_to_its_base(service):
 
 def test_every_allowlist_entry_is_exact_and_explained():
     chains = set(parity.discover_chains())
-    for (service, kind, obj), reason in parity.ALLOWED_DIFFERENCES.items():
+    for (service, kind, obj), value in parity.ALLOWED_DIFFERENCES.items():
+        key = (service, kind, obj)
         assert service in chains, f"{service!r} has no migration chain"
         assert kind in parity.KINDS, f"{kind!r} is not a kind the comparison reports"
-        assert obj and obj == obj.strip(), f"{(service, kind, obj)!r} names no object"
-        assert isinstance(reason, str) and len(reason) >= 40, (
-            f"{(service, kind, obj)!r} needs a reason that says why the difference is kept"
+        assert obj and obj == obj.strip(), f"{key!r} names no object"
+        assert isinstance(value, tuple) and len(value) == 2, (
+            f"{key!r}: the value is (expected detail, reason), got {value!r}"
         )
+        detail, reason = value
+        assert isinstance(detail, str) and detail and detail == detail.strip(), (
+            f"{key!r} needs the exact detail of the difference it waives"
+        )
+        if kind == "downgrade-leftover":
+            assert detail == "still present", f"{key!r}: a leftover's detail is 'still present'"
+        assert isinstance(reason, str) and len(reason) >= 40, (
+            f"{key!r} needs a reason that says why the difference is kept"
+        )
+
+
+def test_the_enum_order_entry_names_both_label_orders():
+    """The one entry with a real detail waives exactly the order it explains."""
+    detail, _ = parity.ALLOWED_DIFFERENCES[("reservations", "type-definition", "reservationstatus")]
+    assert detail == (
+        "chain enum (PENDING, ACTIVE, COMPLETED, CANCELLED, PENDING_PROVISION, FAILED), "
+        "model enum (PENDING, PENDING_PROVISION, ACTIVE, COMPLETED, CANCELLED, FAILED)"
+    )
 
 
 @pytest.mark.parametrize("service,revision", sorted(parity.REPLAY_REVISIONS.items()))
@@ -155,10 +175,11 @@ def test_child_environment_carries_nothing_but_what_it_names(tmp_path, monkeypat
 
 # -- evaluate ------------------------------------------------------------------------------
 
+_REASON = "a reason long enough to say why this one is kept"
 _ALLOWED = {
-    ("svc", "index", "t.ix_a"): "a reason long enough to say why this one is kept",
-    ("svc", "column-default", "t.c"): "a reason long enough to say why this one is kept",
-    ("other", "index", "t.ix_a"): "a reason long enough to say why this one is kept",
+    ("svc", "index", "t.ix_a"): ("x", _REASON),
+    ("svc", "column-default", "t.c"): ("y", _REASON),
+    ("other", "index", "t.ix_a"): ("x", _REASON),
 }
 
 
@@ -181,18 +202,34 @@ def test_an_entry_of_another_service_neither_waives_nor_goes_stale():
     assert parity.evaluate(
         "svc",
         [("index", "t.ix_z", "x")],
-        {
-            ("other", "index", "t.ix_z"): "a reason long enough to say why this one is kept",
-        },
+        {("other", "index", "t.ix_z"): ("x", _REASON)},
     ) == ([("index", "t.ix_z", "x")], [])
+
+
+def test_an_entry_whose_detail_differs_waives_nothing_and_is_unused():
+    """Same key, another detail: the same object drifted another way. It fails twice
+    over, as an unexpected difference and as an entry that matched nothing."""
+    found = [("index", "t.ix_a", "x but different"), ("column-default", "t.c", "y")]
+    assert parity.evaluate("svc", found, _ALLOWED) == (
+        [("index", "t.ix_a", "x but different")],
+        [("svc", "index", "t.ix_a")],
+    )
+    text = parity.failure_report(
+        "svc", [("index", "t.ix_a", "x but different")], [("svc", "index", "t.ix_a")], _ALLOWED
+    )
+    assert "('svc', 'index', 't.ix_a'): x but different" in text
+    assert "('svc', 'index', 't.ix_a'): expected x" in text
 
 
 def test_failure_report_names_service_key_and_detail():
     text = parity.failure_report(
-        "svc", [("index", "t.ix_b", "only after the chain")], [("svc", "index", "t.ix_c")]
+        "svc",
+        [("index", "t.ix_b", "only after the chain")],
+        [("svc", "index", "t.ix_c")],
+        {("svc", "index", "t.ix_c"): ("only in the model", _REASON)},
     )
     assert "('svc', 'index', 't.ix_b'): only after the chain" in text
-    assert "('svc', 'index', 't.ix_c')" in text
+    assert "('svc', 'index', 't.ix_c'): expected only in the model" in text
     assert "remove the entry" in text
 
 
@@ -211,31 +248,68 @@ def _column(type_="integer", not_null=False, default=None):
     }
 
 
+def _index(definition, comment=None):
+    return {"definition": definition, "comment": comment}
+
+
+def _enum(*labels):
+    return {
+        "kind": "enum",
+        "labels": list(labels),
+        "base": None,
+        "not_null": False,
+        "default": None,
+        "constraints": [],
+    }
+
+
 def _catalog():
     return {
         "schemas": ["public", "svc"],
         "tables": {
             "svc.t": {
                 "comment": None,
+                "persistence": "p",
                 "columns": {"id": _column(not_null=True), "c": _column()},
                 "constraints": {
-                    "t_pkey": {"type": "p", "definition": "PRIMARY KEY (id)"},
-                    "ck_c": {"type": "c", "definition": "CHECK ((c > 0))"},
+                    "t_pkey": {"type": "p", "definition": "PRIMARY KEY (id)", "comment": None},
+                    "ck_c": {"type": "c", "definition": "CHECK ((c > 0))", "comment": None},
                 },
                 "indexes": {
-                    "t_pkey": "CREATE UNIQUE INDEX t_pkey ON svc.t USING btree (id)",
-                    "ix_c": "CREATE INDEX ix_c ON svc.t USING btree (c) WHERE (c > 1)",
+                    "t_pkey": _index("CREATE UNIQUE INDEX t_pkey ON svc.t USING btree (id)"),
+                    "ix_c": _index("CREATE INDEX ix_c ON svc.t USING btree (c) WHERE (c > 1)"),
                 },
             },
             "svc.alembic_version": {
                 "comment": None,
+                "persistence": "p",
                 "columns": {"version_num": _column("character varying(32)", True)},
                 "constraints": {},
                 "indexes": {},
             },
         },
-        "types": {"svc.e": {"kind": "enum", "labels": ["A", "B"], "base": None}},
-        "sequences": {},
+        "types": {
+            "svc.e": _enum("A", "B"),
+            "svc.d": {
+                "kind": "domain",
+                "labels": [],
+                "base": "integer",
+                "not_null": False,
+                "default": None,
+                "constraints": ["CONSTRAINT d_check CHECK ((VALUE > 0))"],
+            },
+        },
+        "sequences": {
+            "svc.s": {
+                "type": "bigint",
+                "start": 1,
+                "increment": 1,
+                "min": 1,
+                "max": 9223372036854775807,
+                "cache": 1,
+                "cycle": False,
+            }
+        },
         "views": {},
         "functions": {},
         "triggers": {},
@@ -289,7 +363,7 @@ def test_identical_catalogs_differ_in_nothing():
         ),
         pytest.param(
             lambda c: c["tables"]["svc.t"]["indexes"].update(
-                ix_c="CREATE INDEX ix_c ON svc.t USING btree (c)"
+                ix_c=_index("CREATE INDEX ix_c ON svc.t USING btree (c)")
             ),
             [
                 (
@@ -303,7 +377,7 @@ def test_identical_catalogs_differ_in_nothing():
         ),
         pytest.param(
             lambda c: c["tables"]["svc.t"]["indexes"].update(
-                ix_d="CREATE INDEX ix_d ON svc.t USING btree (c)"
+                ix_d=_index("CREATE INDEX ix_d ON svc.t USING btree (c)")
             ),
             [
                 (
@@ -320,9 +394,7 @@ def test_identical_catalogs_differ_in_nothing():
             id="enum-label-order",
         ),
         pytest.param(
-            lambda c: c["types"].update(
-                {"public.e": {"kind": "enum", "labels": ["A"], "base": None}}
-            ),
+            lambda c: c["types"].update({"public.e": _enum("A")}),
             [("type", "public.e", "only after the chain: enum (A)")],
             id="type-in-another-schema-keeps-its-schema",
         ),
@@ -347,9 +419,84 @@ def test_identical_catalogs_differ_in_nothing():
             id="view",
         ),
         pytest.param(
-            lambda c: c["sequences"].update({"svc.s": "bigint"}),
-            [("sequence", "s", "only after the chain: bigint")],
+            lambda c: c["sequences"].update(
+                {"svc.s2": {**c["sequences"]["svc.s"], "type": "integer", "max": 2147483647}}
+            ),
+            [
+                (
+                    "sequence",
+                    "s2",
+                    "only after the chain: integer start 1 increment 1 min 1 max 2147483647 "
+                    "cache 1 no cycle",
+                )
+            ],
             id="sequence",
+        ),
+        pytest.param(
+            lambda c: c["sequences"]["svc.s"].update(increment=2),
+            [
+                (
+                    "sequence-definition",
+                    "s",
+                    "chain bigint start 1 increment 2 min 1 max 9223372036854775807 cache 1 "
+                    "no cycle, model bigint start 1 increment 1 min 1 max 9223372036854775807 "
+                    "cache 1 no cycle",
+                )
+            ],
+            id="sequence-increment",
+        ),
+        pytest.param(
+            lambda c: c["sequences"]["svc.s"].update(cycle=True),
+            [
+                (
+                    "sequence-definition",
+                    "s",
+                    "chain bigint start 1 increment 1 min 1 max 9223372036854775807 cache 1 "
+                    "cycle, model bigint start 1 increment 1 min 1 max 9223372036854775807 "
+                    "cache 1 no cycle",
+                )
+            ],
+            id="sequence-cycle",
+        ),
+        pytest.param(
+            lambda c: c["types"]["svc.d"].update(constraints=[]),
+            [
+                (
+                    "type-definition",
+                    "d",
+                    "chain domain over integer, "
+                    "model domain over integer CONSTRAINT d_check CHECK ((VALUE > 0))",
+                )
+            ],
+            id="domain-check",
+        ),
+        pytest.param(
+            lambda c: c["types"]["svc.d"].update(not_null=True, default="0"),
+            [
+                (
+                    "type-definition",
+                    "d",
+                    "chain domain over integer NOT NULL DEFAULT 0 "
+                    "CONSTRAINT d_check CHECK ((VALUE > 0)), "
+                    "model domain over integer CONSTRAINT d_check CHECK ((VALUE > 0))",
+                )
+            ],
+            id="domain-not-null-and-default",
+        ),
+        pytest.param(
+            lambda c: c["tables"]["svc.t"].update(persistence="u"),
+            [("table-persistence", "t", "chain 'unlogged', model 'permanent'")],
+            id="table-persistence",
+        ),
+        pytest.param(
+            lambda c: c["tables"]["svc.t"]["indexes"]["ix_c"].update(comment="chain only"),
+            [("index-comment", "t.ix_c", "chain 'chain only', model None")],
+            id="index-comment",
+        ),
+        pytest.param(
+            lambda c: c["tables"]["svc.t"]["constraints"]["ck_c"].update(comment="chain only"),
+            [("constraint-comment", "t.ck_c", "chain 'chain only', model None")],
+            id="constraint-comment",
         ),
     ],
 )
@@ -361,7 +508,9 @@ def test_each_kind_of_catalog_difference_is_reported(change, expected):
 
 def test_a_change_on_the_model_side_reads_the_other_way():
     fresh = _catalog()
-    fresh["tables"]["svc.t"]["indexes"]["ix_d"] = "CREATE INDEX ix_d ON svc.t USING btree (c)"
+    fresh["tables"]["svc.t"]["indexes"]["ix_d"] = _index(
+        "CREATE INDEX ix_d ON svc.t USING btree (c)"
+    )
     assert parity.diff_catalogs(_catalog(), fresh, "svc") == [
         ("index", "t.ix_d", "only in the model: CREATE INDEX ix_d ON svc.t USING btree (c)")
     ]
@@ -371,10 +520,13 @@ def test_downgrade_leftovers_ignore_only_the_version_table():
     left = _catalog()
     assert parity.downgrade_leftovers(left, "svc") == [
         ("downgrade-leftover", "table t", "still present"),
+        ("downgrade-leftover", "type d", "still present"),
         ("downgrade-leftover", "type e", "still present"),
+        ("downgrade-leftover", "sequence s", "still present"),
     ]
     left["tables"].pop("svc.t")
     left["types"].clear()
+    left["sequences"].clear()
     assert parity.downgrade_leftovers(left, "svc") == []
 
 
@@ -384,6 +536,7 @@ def test_differences_of_merges_one_drift_reported_by_two_comparisons():
     down = _catalog()
     down["tables"].pop("svc.t")
     down["types"].clear()
+    down["sequences"].clear()
     result = {
         "schema": "svc",
         "metadata_differences": [["column-nullable", "t.c", "chain NOT NULL, model nullable"]],

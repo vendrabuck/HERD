@@ -976,11 +976,16 @@ service's lifespan; `infra/postgres/init.sql`; the upgrade order in
   and an install upgraded in place (`make migrate`, the service's chain) hold the same
   schema: for every service with a migration chain, `alembic upgrade head` from an
   empty schema succeeds on a chain with one head, and the result matches what the
-  models build in tables, columns (type, nullability, default, identity, generated,
-  collation, comment), constraints of every kind, indexes (with expressions and
-  partial-index predicates), enum labels in order, domains, sequences, views,
-  functions, and triggers, in every schema of the database, so an object a chain
-  puts in another schema is a difference too. Column order is not compared. The differences kept are listed, each with its reason, in
+  models build in tables (comment, and persistence: permanent or unlogged), columns
+  (type, nullability, default, identity, generated, collation, comment),
+  constraints of every kind (definition and comment), indexes (with expressions and
+  partial-index predicates, and comment), enum labels in order, domains (base type,
+  NOT NULL, default, and named constraints), sequences (data type, start,
+  increment, minimum, maximum, cache, cycle), views, functions, and triggers, in
+  every schema of the database, so an object a chain puts in another schema is a
+  difference too. Column order is not compared, nor is anything the suite's module
+  docstring lists as a limit. The differences kept are listed, each with the exact
+  detail it waives and its reason, in
   `services/common/tests/_migration_parity.py` (`ALLOWED_DIFFERENCES`): the order of
   the `reservationstatus` labels, and six enum types a downgrade to base leaves
   behind. The models are the target: the drift found in 2026-11 (index and constraint
@@ -990,7 +995,7 @@ service's lifespan; `infra/postgres/init.sql`; the upgrade order in
   schema the models built; `devices.template_id` stays nullable, with a warning in the
   migration log, while a device without a template remains. Issue #1348. \
   Enforced in: `services/acl/migrations/versions/0002_converge_on_model_schema.py` (`upgrade`); `services/ai-orchestrator/migrations/versions/0006_converge_on_model_schema.py` (`upgrade`); `services/auth/migrations/versions/0012_converge_on_model_schema.py` (`upgrade`); `services/cabling/migrations/versions/0014_converge_on_model_schema.py` (`upgrade`); `services/execution/migrations/versions/0023_converge_on_model_schema.py` (`upgrade`); `services/integration/migrations/versions/0003_converge_on_model_schema.py` (`upgrade`); `services/inventory/migrations/versions/0025_converge_on_model_schema.py` (`upgrade`, `template_id left nullable`); `services/notifications/migrations/versions/0004_converge_on_model_schema.py` (`upgrade`); `services/reservations/migrations/versions/0021_converge_on_model_schema.py` (`upgrade`); `services/secrets/migrations/versions/0002_converge_on_model_schema.py` (`upgrade`); `services/user-profile/migrations/versions/0002_converge_on_model_schema.py` (`upgrade`) \
-  Pinned by: `services/common/tests/test_migration_model_parity_live_pg.py` (`test_migration_chain_builds_the_model_schema`); `services/common/tests/test_migration_parity.py` (`test_every_service_that_owns_tables_is_discovered`, `test_the_live_suite_is_parametrized_over_the_discovery`, `test_chain_has_one_head_and_walks_every_file_to_its_base`, `test_every_allowlist_entry_is_exact_and_explained`, `test_evaluate_reports_a_difference_the_allowlist_does_not_name`, `test_evaluate_reports_an_entry_that_matched_nothing`)
+  Pinned by: `services/common/tests/test_migration_model_parity_live_pg.py` (`test_migration_chain_builds_the_model_schema`); `services/common/tests/test_migration_parity.py` (`test_every_service_that_owns_tables_is_discovered`, `test_the_live_suite_is_parametrized_over_the_discovery`, `test_chain_has_one_head_and_walks_every_file_to_its_base`, `test_every_allowlist_entry_is_exact_and_explained`, `test_evaluate_reports_a_difference_the_allowlist_does_not_name`, `test_evaluate_reports_an_entry_that_matched_nothing`, `test_an_entry_whose_detail_differs_waives_nothing_and_is_unused`)
 
 **Out of scope.** Each service's own migrations. Which consumers use the gate
 (`provisioning-and-wiring.md`, WIRE-CONSUME-5, and `integration.md`).

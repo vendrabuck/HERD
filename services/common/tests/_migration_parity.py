@@ -12,7 +12,8 @@ chain and `Base.metadata`. This module holds the parts that need no service code
 - `diff_catalogs` and `downgrade_leftovers`: the catalog comparison, pure functions
   over the child's snapshots;
 - `ALLOWED_DIFFERENCES` and `evaluate`: the allowlist and its two failure modes, a
-  difference it does not name and an entry that matched nothing.
+  difference it does not name exactly (key and detail) and an entry that matched
+  nothing.
 
 `test_migration_parity.py` pins the pure parts without a database.
 """
@@ -46,6 +47,7 @@ KINDS = frozenset(
         "schema",
         "table",
         "table-comment",
+        "table-persistence",
         "column",
         "column-type",
         "column-nullable",
@@ -56,8 +58,10 @@ KINDS = frozenset(
         "column-comment",
         "constraint",
         "constraint-definition",
+        "constraint-comment",
         "index",
         "index-definition",
+        "index-comment",
         "type",
         "type-definition",
         "sequence",
@@ -80,27 +84,49 @@ _DOWNGRADE_KEEPS_TYPE = (
     "install runs a downgrade (issue #1348)"
 )
 
-# Known differences, each one exact and each with its reason. An entry that matches
-# no difference fails its service's test (a fixed drift must take its waiver with it).
-ALLOWED_DIFFERENCES: dict[tuple[str, str, str], str] = {
+# The detail a downgrade-leftover difference carries.
+_STILL_PRESENT = "still present"
+
+# Known differences, each one exact: keyed by (service, kind, object), the value is
+# (the exact detail the difference must carry, the reason it is kept). A difference
+# is waived only when its key AND its detail match; one whose key matches and whose
+# detail does not (the same object, drifted another way) is reported as unexpected,
+# and the entry, having matched nothing, as unused. An entry that matches no
+# difference fails its service's test (a fixed drift must take its waiver with it).
+ALLOWED_DIFFERENCES: dict[tuple[str, str, str], tuple[str, str]] = {
     ("reservations", "type-definition", "reservationstatus"): (
+        "chain enum (PENDING, ACTIVE, COMPLETED, CANCELLED, PENDING_PROVISION, FAILED), "
+        "model enum (PENDING, PENDING_PROVISION, ACTIVE, COMPLETED, CANCELLED, FAILED)",
         "label ORDER only: migration 0006 appended PENDING_PROVISION and FAILED with "
         "ALTER TYPE ... ADD VALUE, while the model lists them in lifecycle order; the "
         "same six labels on both paths. A native enum sorts in that order, so "
         "`sort_by=status` casts it to text (issue #902) and no query depends on it. "
         "Reordering an existing enum means a new type and a rewrite of every "
-        "reservations row (issue #1348)"
+        "reservations row (issue #1348)",
     ),
-    ("auth", "downgrade-leftover", "type role"): _DOWNGRADE_KEEPS_TYPE,
-    ("inventory", "downgrade-leftover", "type devicestatus"): _DOWNGRADE_KEEPS_TYPE,
-    ("inventory", "downgrade-leftover", "type topologytype"): _DOWNGRADE_KEEPS_TYPE,
+    ("auth", "downgrade-leftover", "type role"): (_STILL_PRESENT, _DOWNGRADE_KEEPS_TYPE),
+    ("inventory", "downgrade-leftover", "type devicestatus"): (
+        _STILL_PRESENT,
+        _DOWNGRADE_KEEPS_TYPE,
+    ),
+    ("inventory", "downgrade-leftover", "type topologytype"): (
+        _STILL_PRESENT,
+        _DOWNGRADE_KEEPS_TYPE,
+    ),
     ("inventory", "downgrade-leftover", "type devicetype"): (
+        _STILL_PRESENT,
         "0025 drops this unused enum and its downgrade() recreates it, for 0003's "
         "downgrade() to re-add the column it belonged to; 0001's downgrade() then "
-        "drops the devices table and not the type, as for the others (issue #1348)"
+        "drops the devices table and not the type, as for the others (issue #1348)",
     ),
-    ("reservations", "downgrade-leftover", "type reservationstatus"): _DOWNGRADE_KEEPS_TYPE,
-    ("reservations", "downgrade-leftover", "type topologytype"): _DOWNGRADE_KEEPS_TYPE,
+    ("reservations", "downgrade-leftover", "type reservationstatus"): (
+        _STILL_PRESENT,
+        _DOWNGRADE_KEEPS_TYPE,
+    ),
+    ("reservations", "downgrade-leftover", "type topologytype"): (
+        _STILL_PRESENT,
+        _DOWNGRADE_KEEPS_TYPE,
+    ),
 }
 
 # Revisions written to converge an upgraded schema on the models. While one is its
@@ -287,8 +313,47 @@ def _compare_named(
     return found
 
 
+def _compare_comments(
+    kind: str,
+    chain: Mapping[str, Mapping],
+    fresh: Mapping[str, Mapping],
+    name_of,
+) -> list[tuple[str, str, str]]:
+    """The comment of each object both sides hold (one side only is reported elsewhere)."""
+    return [
+        (kind, name_of(name), f"chain {chain[name]['comment']!r}, model {fresh[name]['comment']!r}")
+        for name in sorted(set(chain) & set(fresh))
+        if chain[name]["comment"] != fresh[name]["comment"]
+    ]
+
+
 def _nullability(not_null: bool) -> str:
     return "NOT NULL" if not_null else "nullable"
+
+
+_PERSISTENCE = {"p": "permanent", "u": "unlogged", "t": "temporary"}
+
+
+def _describe_type(entry: Mapping) -> str:
+    """An enum by its labels in order; a domain by base type, NOT NULL, default, and
+    its constraints by name and definition."""
+    if entry["kind"] == "enum":
+        return f"enum ({', '.join(entry['labels'])})"
+    parts = [f"domain over {entry['base']}"]
+    if entry["not_null"]:
+        parts.append("NOT NULL")
+    if entry["default"] is not None:
+        parts.append(f"DEFAULT {entry['default']}")
+    parts += entry["constraints"]
+    return " ".join(parts)
+
+
+def _describe_sequence(entry: Mapping) -> str:
+    return (
+        f"{entry['type']} start {entry['start']} increment {entry['increment']} "
+        f"min {entry['min']} max {entry['max']} cache {entry['cache']} "
+        f"{'cycle' if entry['cycle'] else 'no cycle'}"
+    )
 
 
 _COLUMN_FIELDS = (
@@ -334,6 +399,15 @@ def diff_catalogs(chain: Mapping, fresh: Mapping, schema: str) -> list[tuple[str
                     f"chain {ours['comment']!r}, model {theirs['comment']!r}",
                 )
             )
+        if ours["persistence"] != theirs["persistence"]:
+            found.append(
+                (
+                    "table-persistence",
+                    local(table),
+                    f"chain {_PERSISTENCE.get(ours['persistence'], ours['persistence'])!r}, "
+                    f"model {_PERSISTENCE.get(theirs['persistence'], theirs['persistence'])!r}",
+                )
+            )
         for column in sorted(set(ours["columns"]) | set(theirs["columns"])):
             obj = f"{local(table)}.{column}"
             if column not in theirs["columns"]:
@@ -352,32 +426,40 @@ def diff_catalogs(chain: Mapping, fresh: Mapping, schema: str) -> list[tuple[str
                     if field == "not_null":
                         a, b = _nullability(a), _nullability(b)
                     found.append((kind, obj, f"chain {a!r}, model {b!r}"))
+
+        def name_of(n, t=table):
+            return f"{local(t)}.{n}"
+
         found += _compare_named(
             "constraint",
             {n: f"{c['type']} {c['definition']}" for n, c in ours["constraints"].items()},
             {n: f"{c['type']} {c['definition']}" for n, c in theirs["constraints"].items()},
-            lambda n, t=table: f"{local(t)}.{n}",
+            name_of,
+        )
+        found += _compare_comments(
+            "constraint-comment", ours["constraints"], theirs["constraints"], name_of
         )
         found += _compare_named(
             "index",
-            ours["indexes"],
-            theirs["indexes"],
-            lambda n, t=table: f"{local(t)}.{n}",
+            {n: i["definition"] for n, i in ours["indexes"].items()},
+            {n: i["definition"] for n, i in theirs["indexes"].items()},
+            name_of,
         )
-
-    def describe_type(entry: Mapping) -> str:
-        if entry["kind"] == "enum":
-            return f"enum ({', '.join(entry['labels'])})"
-        return f"domain over {entry['base']}"
+        found += _compare_comments("index-comment", ours["indexes"], theirs["indexes"], name_of)
 
     found += _compare_named(
         "type",
-        {n: describe_type(t) for n, t in chain["types"].items()},
-        {n: describe_type(t) for n, t in fresh["types"].items()},
+        {n: _describe_type(t) for n, t in chain["types"].items()},
+        {n: _describe_type(t) for n, t in fresh["types"].items()},
+        local,
+    )
+    found += _compare_named(
+        "sequence",
+        {n: _describe_sequence(s) for n, s in chain["sequences"].items()},
+        {n: _describe_sequence(s) for n, s in fresh["sequences"].items()},
         local,
     )
     for section, kind in (
-        ("sequences", "sequence"),
         ("views", "view"),
         ("functions", "function"),
         ("triggers", "trigger"),
@@ -391,7 +473,7 @@ def downgrade_leftovers(catalog: Mapping, schema: str) -> list[tuple[str, str, s
     found = []
     for table in sorted(catalog["tables"]):
         if table != f"{schema}.alembic_version":
-            found.append(("downgrade-leftover", f"table {_local(table, schema)}", "still present"))
+            found.append(("downgrade-leftover", f"table {_local(table, schema)}", _STILL_PRESENT))
     for section, label in (
         ("types", "type"),
         ("sequences", "sequence"),
@@ -400,7 +482,7 @@ def downgrade_leftovers(catalog: Mapping, schema: str) -> list[tuple[str, str, s
         ("triggers", "trigger"),
     ):
         for name in sorted(catalog[section]):
-            found.append(("downgrade-leftover", f"{label} {_local(name, schema)}", "still present"))
+            found.append(("downgrade-leftover", f"{label} {_local(name, schema)}", _STILL_PRESENT))
     return found
 
 
@@ -422,13 +504,23 @@ def differences_of(result: Mapping) -> list[tuple[str, str, str]]:
 def evaluate(
     service: str,
     differences: Iterable[tuple[str, str, str]],
-    allowed: Mapping[tuple[str, str, str], str] = ALLOWED_DIFFERENCES,
+    allowed: Mapping[tuple[str, str, str], tuple[str, str]] = ALLOWED_DIFFERENCES,
 ) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
-    """(differences the allowlist does not name, the service's entries that matched none)."""
+    """(differences the allowlist does not waive, the service's entries that matched none).
+
+    A difference is waived only by an entry with its key whose expected detail equals
+    its detail; an entry is used only by such a difference. So a difference whose key
+    has an entry but whose detail differs is reported twice over: as unexpected, and
+    its entry as unused.
+    """
     differences = list(differences)
-    seen = {(service, kind, obj) for kind, obj, _ in differences}
-    unexpected = [d for d in differences if (service, d[0], d[1]) not in allowed]
-    stale = sorted(key for key in allowed if key[0] == service and key not in seen)
+    waived = {
+        (service, kind, obj)
+        for kind, obj, detail in differences
+        if (service, kind, obj) in allowed and allowed[(service, kind, obj)][0] == detail
+    }
+    unexpected = [d for d in differences if (service, d[0], d[1]) not in waived]
+    stale = sorted(key for key in allowed if key[0] == service and key not in waived)
     return unexpected, stale
 
 
@@ -436,12 +528,13 @@ def failure_report(
     service: str,
     unexpected: list[tuple[str, str, str]],
     stale: list[tuple[str, str, str]],
+    allowed: Mapping[tuple[str, str, str], tuple[str, str]] = ALLOWED_DIFFERENCES,
 ) -> str:
     lines = []
     if unexpected:
         lines.append(
             f"{service}: {len(unexpected)} difference(s) between the migration chain and the "
-            "models that ALLOWED_DIFFERENCES does not name:"
+            "models that ALLOWED_DIFFERENCES does not waive (no entry with that key and detail):"
         )
         lines += [
             f"  ({service!r}, {kind!r}, {obj!r}): {detail}" for kind, obj, detail in unexpected
@@ -449,7 +542,8 @@ def failure_report(
     if stale:
         lines.append(
             f"{service}: ALLOWED_DIFFERENCES entries that matched no difference (the drift is "
-            "gone; remove the entry):"
+            "gone, so remove the entry, or its detail changed, so read it against the "
+            "difference above with the same key):"
         )
-        lines += [f"  {key!r}" for key in stale]
+        lines += [f"  {key!r}: expected {allowed[key][0]}" for key in stale]
     return "\n".join(lines)
