@@ -531,6 +531,18 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "post POST target.target_url",
     ): ("external", "a webhook subscriber's target URL"),
     (
+        "services/integration/app/services/signing_keys.py",
+        "store_signing_key",
+        "call_service POST /secrets",
+    ): (
+        "bounded",
+        (
+            4000,
+            "a generated name, a fixed description, and a key of at most 512 characters,"
+            " each at most six bytes when escaped",
+        ),
+    ),
+    (
         "services/inventory/app/routers/device_configs.py",
         "apply_config_version",
         'post POST f"{settings.execution_service_url.rstrip("/")}/execute"',

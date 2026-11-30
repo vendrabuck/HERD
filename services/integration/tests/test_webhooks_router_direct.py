@@ -21,6 +21,7 @@ from app.database import Base
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.routers import webhooks as webhooks_mod
 from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -37,6 +38,10 @@ async def session_factory():
     factory = async_sessionmaker(engine, expire_on_commit=False)
     yield factory
     await engine.dispose()
+
+
+# The admin's bearer value, which create and delete forward to the secrets service.
+_CREDENTIALS = HTTPAuthorizationCredentials(scheme="Bearer", credentials="admin-token")
 
 
 def _payload(role: str = "admin", sub: str | None = None) -> dict:
@@ -73,7 +78,9 @@ async def test_create_webhook_direct_sets_created_by_from_sub(session_factory):
             target_url="https://x.example/hook",
             event_types=["reservation.created"],
         )
-        result = await webhooks_mod.create_webhook(body, _payload(sub=str(admin_id)), db)
+        result = await webhooks_mod.create_webhook(
+            body, _payload(sub=str(admin_id)), db, _CREDENTIALS
+        )
 
     assert result.created_by == admin_id
     assert result.target_url == "https://x.example/hook"
@@ -93,13 +100,11 @@ async def test_list_webhooks_direct_orders_newest_first(session_factory):
         older = WebhookSubscription(
             target_url="https://a.example/h",
             event_types=["reservation.created"],
-            secret="s1",
             created_at=base,
         )
         newer = WebhookSubscription(
             target_url="https://b.example/h",
             event_types=["reservation.created"],
-            secret="s2",
             created_at=base + timedelta(minutes=1),
         )
         db.add_all([older, newer])
@@ -123,7 +128,7 @@ async def test_list_webhooks_direct_empty(session_factory):
 async def test_get_webhook_direct_found(session_factory):
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
@@ -152,7 +157,7 @@ async def test_update_webhook_direct_toggles_is_active(session_factory):
 
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
@@ -190,14 +195,14 @@ async def test_update_webhook_direct_404_raises_http_exception(session_factory):
 async def test_delete_webhook_direct_removes_row(session_factory):
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
         await db.refresh(sub)
         wid = sub.id
 
-        resp = await webhooks_mod.delete_webhook(wid, _payload(), db)
+        resp = await webhooks_mod.delete_webhook(wid, _payload(), db, _CREDENTIALS)
         assert resp.status_code == 204
 
     async with session_factory() as db2:
@@ -207,7 +212,7 @@ async def test_delete_webhook_direct_removes_row(session_factory):
 async def test_delete_webhook_direct_404_raises_http_exception(session_factory):
     async with session_factory() as db:
         with pytest.raises(HTTPException) as exc_info:
-            await webhooks_mod.delete_webhook(uuid.uuid4(), _payload(), db)
+            await webhooks_mod.delete_webhook(uuid.uuid4(), _payload(), db, _CREDENTIALS)
 
     assert exc_info.value.status_code == 404
     assert exc_info.value.detail == "Webhook not found"
@@ -261,7 +266,7 @@ async def test_list_deliveries_direct_orders_newest_first_and_returns_rows(sessi
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
@@ -301,7 +306,7 @@ async def test_list_deliveries_direct_clamps_limit_below_one(session_factory):
     still return the single newest row, not zero rows straight from SQL LIMIT 0."""
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
@@ -328,7 +333,7 @@ async def test_list_deliveries_direct_clamps_limit_below_one(session_factory):
 async def test_list_deliveries_direct_clamps_limit_above_500(session_factory):
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()

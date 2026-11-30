@@ -447,6 +447,7 @@ _EXEMPTIONS: dict[str, dict[str, str]] = {
     "integration": {
         "db_schema": _DB_SCHEMA_REASON,
         "reservations_service_url": _SERVICE_URL_REASON,
+        "secrets_service_url": _SERVICE_URL_REASON,
     },
     "secrets": {
         "db_schema": _DB_SCHEMA_REASON,

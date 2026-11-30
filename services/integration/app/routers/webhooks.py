@@ -13,6 +13,7 @@ import uuid
 from collections import OrderedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import make_auth_dependencies
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +29,13 @@ from app.schemas.webhook import (
     WebhookUpdate,
 )
 from app.services.destination import TARGET_NOT_PUBLIC_DETAIL, destination_allowed, target_host
+from app.services.signing_keys import (
+    KEY_STORE_UNAVAILABLE_DETAIL,
+    SigningKeyStoreError,
+    delete_signing_key,
+    signing_key_name,
+    store_signing_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +45,14 @@ _get_current_user_payload, require_admin = make_auth_dependencies(
 )
 
 router = APIRouter(prefix="/webhooks", tags=["v1-webhooks"])
+# The admin's own bearer value, forwarded to the secrets service's admin routes
+# when a signing key is stored or removed (issue #1106). require_admin has
+# already validated it.
+bearer_scheme = HTTPBearer()
+
+
+def _forwarded_authorization(credentials: HTTPAuthorizationCredentials) -> str:
+    return f"Bearer {credentials.credentials}"
 
 
 def _principal_id(payload: dict) -> uuid.UUID | None:
@@ -52,13 +68,21 @@ async def create_webhook(
     body: WebhookCreate,
     payload: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     """Register an outbound webhook. Returns the secret once so the registrant
     can verify signatures; it is never echoed again on list or get.
 
     The target's host must resolve to public addresses only, or be admitted by
     WEBHOOK_ALLOWED_HOSTS (app/services/destination.py); otherwise 422 and
-    nothing is stored."""
+    nothing is stored.
+
+    The signing key is stored in the secrets service first (issue #1106); the
+    subscription row keeps only its id. When the secrets service cannot store
+    it, the answer is 503 and nothing is stored. When the row cannot be written
+    after the key was stored, the key is removed again before the error
+    propagates; a removal that fails is logged with the subscription id, which
+    names the leftover secret."""
     if not await destination_allowed(body.target_url, settings.webhook_allowed_hosts):
         logger.warning(
             "Webhook registration refused: host %r does not resolve to an allowed address",
@@ -66,16 +90,36 @@ async def create_webhook(
             extra={"action": "webhook_destination_refused"},
         )
         raise HTTPException(status_code=422, detail=TARGET_NOT_PUBLIC_DETAIL)
-    secret = body.secret or secrets.token_urlsafe(32)
+    signing_value = body.secret or secrets.token_urlsafe(32)
+    subscription_id = uuid.uuid4()
+    authorization = _forwarded_authorization(credentials)
+    try:
+        key_id = await store_signing_key(subscription_id, signing_value, authorization)
+    except SigningKeyStoreError as exc:
+        logger.warning(
+            "Webhook registration refused: the signing key could not be stored (%s)",
+            exc.reason,
+            extra={
+                "action": "webhook_signing_key_store_failed",
+                "webhook_id": str(subscription_id),
+            },
+        )
+        raise HTTPException(status_code=503, detail=KEY_STORE_UNAVAILABLE_DETAIL) from None
     sub = WebhookSubscription(
+        id=subscription_id,
         target_url=body.target_url,
         event_types=body.event_types,
-        secret=secret,
+        signing_key_id=key_id,
         description=body.description,
         created_by=_principal_id(payload),
     )
     db.add(sub)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        await _remove_orphaned_key(subscription_id, key_id, authorization)
+        raise
     await db.refresh(sub)
     return WebhookCreated(
         id=sub.id,
@@ -85,8 +129,22 @@ async def create_webhook(
         description=sub.description,
         created_by=sub.created_by,
         created_at=sub.created_at,
-        secret=sub.secret,
+        secret=signing_value,
     )
+
+
+async def _remove_orphaned_key(subscription_id: uuid.UUID, key_id: uuid.UUID, authorization: str):
+    """Remove a key stored for a subscription whose row was never written."""
+    try:
+        await delete_signing_key(key_id, authorization)
+    except SigningKeyStoreError as exc:
+        logger.error(
+            "Webhook registration failed after its signing key was stored, and the key "
+            "could not be removed (%s); delete the secret named %s",
+            exc.reason,
+            signing_key_name(subscription_id),
+            extra={"action": "webhook_signing_key_orphaned", "webhook_id": str(subscription_id)},
+        )
 
 
 @router.get("", response_model=list[WebhookResponse])
@@ -159,10 +217,30 @@ async def delete_webhook(
     webhook_id: uuid.UUID,
     _payload: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
+    """Delete a subscription, its delivery ledger, and its signing key.
+
+    The key is removed from the secrets service first (issue #1106); a key the
+    secrets service no longer has counts as removed. When the secrets service
+    cannot remove it (unreachable, or any answer but 204 or 404), the answer is
+    503 and nothing is deleted, so a subscription is never deleted while its key
+    stays behind. The secrets service's own delete asks inventory whether a
+    hypervisor references the secret (OPS-SECRET-14), so an unreachable inventory
+    refuses this delete with 503 too."""
     sub = await db.get(WebhookSubscription, webhook_id)
     if sub is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
+    if sub.signing_key_id is not None:
+        try:
+            await delete_signing_key(sub.signing_key_id, _forwarded_authorization(credentials))
+        except SigningKeyStoreError as exc:
+            logger.warning(
+                "Webhook delete refused: the signing key could not be removed (%s)",
+                exc.reason,
+                extra={"action": "webhook_signing_key_delete_failed", "webhook_id": str(sub.id)},
+            )
+            raise HTTPException(status_code=503, detail=KEY_STORE_UNAVAILABLE_DETAIL) from None
     await db.delete(sub)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

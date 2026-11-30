@@ -1,11 +1,11 @@
 """Outbound webhook subscriptions and the delivery ledger (issue #33, phase 4).
 
 An admin registers a WebhookSubscription (target URL, subscribed event types,
-shared HMAC secret). The NATS consumer fans reservation lifecycle events
-(HERD_RESERVATIONS) and, since issue #831, device health transition events
-(HERD_HEALTH) out to every matching active subscription and records each
-attempt in WebhookDelivery, which doubles as the at-least-once dedup ledger
-and the dead-letter record on retry exhaustion.
+shared HMAC signing key, the key kept in the secrets service). The NATS consumer
+fans reservation lifecycle events (HERD_RESERVATIONS) and, since issue #831,
+device health transition events (HERD_HEALTH) out to every matching active
+subscription and records each attempt in WebhookDelivery, which doubles as the
+at-least-once dedup ledger and the dead-letter record on retry exhaustion.
 """
 
 import uuid
@@ -43,11 +43,12 @@ class WebhookSubscription(Base):
     target_url: Mapped[str] = mapped_column(String(2048), nullable=False)
     # List of subject-or-event names, e.g. ["reservation.created","reservation.failed"].
     event_types: Mapped[list] = mapped_column(_json_type, nullable=False, default=list)
-    # The shared HMAC secret used to sign deliveries. Stored in plaintext because
-    # we must have the cleartext key to compute each signature; issue #39 shipped
-    # the encrypted secrets service, and migrating this column into it is a
-    # candidate follow-up.
-    secret: Mapped[str] = mapped_column(String(512), nullable=False)
+    # The id of the secret in the secrets service that holds this subscription's
+    # HMAC signing key (issue #1106, ADR 0003). The key itself is never stored in
+    # this schema: delivery reads it over the secrets service's internal route
+    # (app/services/signing_keys.py). Null only on a row that migration 0003
+    # found holding a key in plaintext; that row was paused and never signs.
+    signing_key_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)

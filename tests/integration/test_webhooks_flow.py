@@ -473,3 +473,71 @@ async def test_deleting_a_subscription_deletes_its_ledger_rows(admin_client):
     finally:
         if not deleted:
             await admin_client.delete(f"/v1/webhooks/{webhook_id}")
+
+
+async def test_signing_key_lives_in_the_secrets_service(admin_client, fresh_device):
+    """Issue #1106 (INTEG-HOOK-24, INTEG-HOOK-25, INTEG-HOOK-27): the signing key is a
+    secret in the secrets service and the integration schema holds only its id.
+
+    Registration with an explicit key stores it as `webhook-signing-key-<id>`; no
+    row of either integration table, read as text, contains the key; a delivery is
+    signed with it (the delivered row proves the read over the internal route); and
+    the delete removes the secret as well as the subscription.
+    """
+    signing_key = f"it-1106-{uuid.uuid4().hex}"
+    resp = await admin_client.post(
+        "/v1/webhooks",
+        json={
+            "target_url": ECHO_TARGET,
+            "event_types": ["device.health_transition"],
+            "secret": signing_key,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    webhook_id = resp.json()["id"]
+    assert resp.json()["secret"] == signing_key
+    deleted = False
+    try:
+        key_id = _psql(
+            "SELECT signing_key_id FROM integration.webhook_subscriptions "
+            f"WHERE id = '{webhook_id}'",
+            tuples_only=True,
+        )
+        assert key_id.returncode == 0, key_id.stderr
+        key_id = str(uuid.UUID(key_id.stdout.strip()))
+
+        stored = await admin_client.get(f"/secrets/secrets/{key_id}/value")
+        assert stored.status_code == 200, stored.text
+        assert stored.json()["name"] == f"webhook-signing-key-{webhook_id}"
+        assert stored.json()["data"] == {"hmac_key": signing_key}
+
+        payload = _health_transition_payload(fresh_device["id"])
+        await _publish_health_event(payload)
+        rows = await _poll_for_status(
+            admin_client, webhook_id, {"delivered"}, event_id=payload["event_id"]
+        )
+        assert [r["status"] for r in rows] == ["delivered"], rows
+
+        for table in ("webhook_subscriptions", "webhook_deliveries"):
+            leaked = _psql(
+                f"SELECT count(*) FROM integration.{table} AS t "
+                f"WHERE t::text LIKE '%{signing_key}%'",
+                tuples_only=True,
+            )
+            assert leaked.returncode == 0, leaked.stderr
+            assert leaked.stdout.strip() == "0", table
+        columns = _psql(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema = "
+            "'integration' AND table_name = 'webhook_subscriptions' AND column_name = 'secret'",
+            tuples_only=True,
+        )
+        assert columns.stdout.strip() == "0"
+
+        gone = await admin_client.delete(f"/v1/webhooks/{webhook_id}")
+        assert gone.status_code == 204, gone.text
+        deleted = True
+        after = await admin_client.get(f"/secrets/secrets/{key_id}")
+        assert after.status_code == 404, after.text
+    finally:
+        if not deleted:
+            await admin_client.delete(f"/v1/webhooks/{webhook_id}")
