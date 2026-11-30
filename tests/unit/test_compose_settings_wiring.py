@@ -64,6 +64,13 @@ value (never `${VAR}`) is still not operator-settable under `make prod`,
 which excludes the override file. A stale exemption (a field that no longer
 exists, or that has since been wired) fails loudly so this list cannot rot
 the way the narrow #851 test did.
+
+One start-order pin lives here too (issue #1106): in every compose file under the
+repository root or `infra/*/` that defines both `integration` and `secrets`,
+integration's `depends_on` waits for secrets with `condition: service_healthy`.
+docker-compose.yml must carry the entry; another file may leave it out (compose
+merges `depends_on` over the base entry by entry) but may not give one with any
+other condition, the short list form included.
 """
 
 from __future__ import annotations
@@ -447,6 +454,7 @@ _EXEMPTIONS: dict[str, dict[str, str]] = {
     "integration": {
         "db_schema": _DB_SCHEMA_REASON,
         "reservations_service_url": _SERVICE_URL_REASON,
+        "secrets_service_url": _SERVICE_URL_REASON,
     },
     "secrets": {
         "db_schema": _DB_SCHEMA_REASON,
@@ -827,3 +835,87 @@ def test_env_example_scan_needs_the_keys_own_whole_value_interpolation(lines: st
     longer value or another variable's default, or in a form compose does not read
     as `${KEY:-default}`, the documented key does not reach the container as set."""
     assert keys_not_passed_through({"AI_MODEL"}, _environment(lines)) == ["AI_MODEL"]
+
+
+# --- integration starts after the secrets service (issue #1106) ------------------
+#
+# Each webhook delivery reads its signing key from the secrets service, so
+# integration must not start before secrets answers. The base file must say so;
+# another compose file merges its `depends_on` over the base one entry by entry, so
+# it may leave `secrets` out, but an entry it does give replaces the base's and
+# must keep the healthy condition. A compose file yaml.safe_load cannot read (a
+# `!reset` or `!override` tag) fails the test rather than passing it.
+
+COMPOSE_FILES = sorted(
+    {*REPO_ROOT.glob("docker-compose*.yml"), *REPO_ROOT.glob("infra/*/docker-compose*.yml")}
+)
+
+
+def secrets_dependency_problem(integration: dict, *, base: bool) -> str | None:
+    """Why `integration`'s compose block does not wait for secrets to be healthy,
+    or None. `base` is true for docker-compose.yml, where the entry is required."""
+    depends = integration.get("depends_on")
+    if isinstance(depends, list):
+        # The short form means `condition: service_started`.
+        depends = {name: {"condition": "service_started"} for name in depends}
+    entry = (depends or {}).get("secrets")
+    if entry is None:
+        return "no depends_on entry for secrets" if base else None
+    if not isinstance(entry, dict) or entry.get("condition") != "service_healthy":
+        return f"secrets is a dependency with {entry!r}, not condition service_healthy"
+    return None
+
+
+def test_integration_waits_for_secrets_to_be_healthy_in_every_compose_file():
+    assert REPO_ROOT / "docker-compose.yml" in COMPOSE_FILES
+    checked = []
+    for path in COMPOSE_FILES:
+        services = (yaml.safe_load(path.read_text()) or {}).get("services") or {}
+        if "integration" not in services or "secrets" not in services:
+            continue
+        problem = secrets_dependency_problem(
+            services["integration"] or {}, base=path.name == "docker-compose.yml"
+        )
+        assert problem is None, f"{path.relative_to(REPO_ROOT)}: {problem}"
+        checked.append(path.name)
+    assert "docker-compose.yml" in checked
+
+
+@pytest.mark.parametrize(
+    "integration",
+    [
+        {},
+        {"depends_on": {"postgres": {"condition": "service_healthy"}}},
+        {"depends_on": ["secrets"]},
+        {"depends_on": {"secrets": {"condition": "service_started"}}},
+        {"depends_on": {"secrets": {}}},
+        {"depends_on": {"secrets": None}},
+    ],
+    ids=["no-depends-on", "no-secrets-entry", "short-form", "started", "no-condition", "null"],
+)
+def test_the_base_file_must_wait_for_secrets_to_be_healthy(integration):
+    assert secrets_dependency_problem(integration, base=True) is not None
+
+
+@pytest.mark.parametrize(
+    "integration",
+    [
+        {"depends_on": ["secrets"]},
+        {"depends_on": {"secrets": {"condition": "service_started"}}},
+        {"depends_on": {"secrets": {"condition": "service_completed_successfully"}}},
+    ],
+    ids=["short-form", "started", "completed"],
+)
+def test_another_file_may_not_weaken_the_secrets_condition(integration):
+    assert secrets_dependency_problem(integration, base=False) is not None
+
+
+@pytest.mark.parametrize("base", [True, False], ids=["base", "other"])
+def test_a_healthy_secrets_dependency_passes(base):
+    healthy = {"depends_on": {"secrets": {"condition": "service_healthy", "restart": True}}}
+    assert secrets_dependency_problem(healthy, base=base) is None
+
+
+def test_another_file_may_leave_the_secrets_entry_to_the_base():
+    assert secrets_dependency_problem({}, base=False) is None
+    assert secrets_dependency_problem({"depends_on": ["nats"]}, base=False) is None

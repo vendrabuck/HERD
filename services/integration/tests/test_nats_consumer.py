@@ -206,8 +206,12 @@ async def test_handle_event_swallows_unexpected_delivery_exception(monkeypatch):
     """One target's delivery raising an unexpected error is logged and
     swallowed; the other targets still get delivered to, and the event as a
     whole never NAKs the NATS message over one bad ledger write."""
-    target_ok = Target(id=uuid.uuid4(), target_url="https://ok.example", secret="s1")
-    target_bad = Target(id=uuid.uuid4(), target_url="https://bad.example", secret="s2")
+    target_ok = Target(
+        id=uuid.uuid4(), target_url="https://ok.example", signing_key_id=uuid.uuid4()
+    )
+    target_bad = Target(
+        id=uuid.uuid4(), target_url="https://bad.example", signing_key_id=uuid.uuid4()
+    )
 
     async def _load(session_factory, event_name):
         return [target_ok, target_bad]
@@ -234,7 +238,7 @@ async def test_handle_event_swallows_unexpected_delivery_exception(monkeypatch):
 
 
 async def test_handle_event_calls_deliver_one_with_expected_args(monkeypatch):
-    target = Target(id=uuid.uuid4(), target_url="https://ok.example", secret="s1")
+    target = Target(id=uuid.uuid4(), target_url="https://ok.example", signing_key_id=uuid.uuid4())
 
     async def _load(session_factory, event_name):
         assert event_name == "reservation.created"
@@ -346,7 +350,7 @@ async def test_handle_event_routes_health_transition_to_matching_subscription(mo
     the health payload; handle_event needs no health-specific branch since both
     reservation and health payloads carry the event name under the same
     `event` key."""
-    target = Target(id=uuid.uuid4(), target_url="https://ok.example", secret="s1")
+    target = Target(id=uuid.uuid4(), target_url="https://ok.example", signing_key_id=uuid.uuid4())
 
     async def _load(session_factory, event_name):
         assert event_name == "device.health_transition"
@@ -382,7 +386,7 @@ async def test_handle_event_health_transition_not_delivered_to_reservation_only_
         def __init__(self, event_types):
             self.id = uuid.uuid4()
             self.target_url = "https://ok.example"
-            self.secret = "s1"
+            self.signing_key_id = uuid.uuid4()
             self.event_types = event_types
             self.is_active = True
 

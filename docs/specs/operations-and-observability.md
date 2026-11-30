@@ -166,7 +166,7 @@ never fails the message (`provisioning-and-wiring.md`, WIRE-GATE-1, WIRE-DISPATC
 
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
-| GET | `/internal/secrets/{secret_id}/value` (secrets) | `X-Internal-Token` | execution (hypervisor credentials, `dynamic-resources.md`), inventory (hypervisor registration, `inventory.md`) | `{id, name, data}` | OPS-SECRET-9, OPS-SECRET-10, OPS-SECRET-19 |
+| GET | `/internal/secrets/{secret_id}/value` (secrets) | `X-Internal-Token` | execution (hypervisor credentials, `dynamic-resources.md`), inventory (hypervisor registration, `inventory.md`), integration (webhook signing keys, `integration.md`) | `{id, name, data}` | OPS-SECRET-9, OPS-SECRET-10, OPS-SECRET-19 |
 | GET | `/internal/secrets/by-name/{name}/value` (secrets) | `X-Internal-Token` | none in the services today | `{id, name, data}` | OPS-SECRET-9, OPS-SECRET-10, OPS-SECRET-19 |
 | GET | `/preferences/internal?user_id` (user-profile) | `X-Internal-Token` | notifications (channel and event opt-outs) | the user's preferences, created empty if missing | OPS-PREF-7 |
 | POST | `/device-check` (execution) | `X-Internal-Token` | none in the services today | `{run_id, device_id, status, output, error}` | OPS-HEALTH-6 to OPS-HEALTH-10 |

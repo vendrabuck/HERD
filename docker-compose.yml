@@ -481,6 +481,9 @@ services:
       SECRET_KEY: ${AUTH_SECRET_KEY}
       ALGORITHM: ${AUTH_ALGORITHM:-HS256}
       RESERVATIONS_SERVICE_URL: http://reservations:8000
+      # Webhook signing keys live in the secrets service (issue #1106); delivery
+      # reads each one over its internal route with this token.
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://localhost}
       NATS_URL: ${NATS_URL:-nats://nats:4222}
       NATS_NAK_BACKOFF_SECONDS: ${NATS_NAK_BACKOFF_SECONDS:-1,5,15,60,120}
@@ -515,6 +518,8 @@ services:
       reservations:
         condition: service_healthy
       nats:
+        condition: service_healthy
+      secrets:
         condition: service_healthy
 
   # --- Secrets Service (encrypted-at-rest credential store) ---

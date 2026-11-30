@@ -21,6 +21,7 @@ from app.database import Base
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.routers import webhooks as webhooks_mod
 from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -37,6 +38,10 @@ async def session_factory():
     factory = async_sessionmaker(engine, expire_on_commit=False)
     yield factory
     await engine.dispose()
+
+
+# The admin's bearer value, which create and delete forward to the secrets service.
+_CREDENTIALS = HTTPAuthorizationCredentials(scheme="Bearer", credentials="admin-token")
 
 
 def _payload(role: str = "admin", sub: str | None = None) -> dict:
@@ -73,7 +78,9 @@ async def test_create_webhook_direct_sets_created_by_from_sub(session_factory):
             target_url="https://x.example/hook",
             event_types=["reservation.created"],
         )
-        result = await webhooks_mod.create_webhook(body, _payload(sub=str(admin_id)), db)
+        result = await webhooks_mod.create_webhook(
+            body, _payload(sub=str(admin_id)), db, _CREDENTIALS
+        )
 
     assert result.created_by == admin_id
     assert result.target_url == "https://x.example/hook"
@@ -93,13 +100,11 @@ async def test_list_webhooks_direct_orders_newest_first(session_factory):
         older = WebhookSubscription(
             target_url="https://a.example/h",
             event_types=["reservation.created"],
-            secret="s1",
             created_at=base,
         )
         newer = WebhookSubscription(
             target_url="https://b.example/h",
             event_types=["reservation.created"],
-            secret="s2",
             created_at=base + timedelta(minutes=1),
         )
         db.add_all([older, newer])
@@ -123,7 +128,7 @@ async def test_list_webhooks_direct_empty(session_factory):
 async def test_get_webhook_direct_found(session_factory):
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
@@ -152,7 +157,9 @@ async def test_update_webhook_direct_toggles_is_active(session_factory):
 
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h",
+            event_types=["reservation.created"],
+            signing_key_id=uuid.uuid4(),
         )
         db.add(sub)
         await db.commit()
@@ -190,14 +197,14 @@ async def test_update_webhook_direct_404_raises_http_exception(session_factory):
 async def test_delete_webhook_direct_removes_row(session_factory):
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
         await db.refresh(sub)
         wid = sub.id
 
-        resp = await webhooks_mod.delete_webhook(wid, _payload(), db)
+        resp = await webhooks_mod.delete_webhook(wid, _payload(), db, _CREDENTIALS)
         assert resp.status_code == 204
 
     async with session_factory() as db2:
@@ -207,7 +214,7 @@ async def test_delete_webhook_direct_removes_row(session_factory):
 async def test_delete_webhook_direct_404_raises_http_exception(session_factory):
     async with session_factory() as db:
         with pytest.raises(HTTPException) as exc_info:
-            await webhooks_mod.delete_webhook(uuid.uuid4(), _payload(), db)
+            await webhooks_mod.delete_webhook(uuid.uuid4(), _payload(), db, _CREDENTIALS)
 
     assert exc_info.value.status_code == 404
     assert exc_info.value.detail == "Webhook not found"
@@ -261,7 +268,7 @@ async def test_list_deliveries_direct_orders_newest_first_and_returns_rows(sessi
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
@@ -301,7 +308,7 @@ async def test_list_deliveries_direct_clamps_limit_below_one(session_factory):
     still return the single newest row, not zero rows straight from SQL LIMIT 0."""
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
@@ -328,7 +335,7 @@ async def test_list_deliveries_direct_clamps_limit_below_one(session_factory):
 async def test_list_deliveries_direct_clamps_limit_above_500(session_factory):
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"], secret="s1"
+            target_url="https://x.example/h", event_types=["reservation.created"]
         )
         db.add(sub)
         await db.commit()
@@ -355,7 +362,7 @@ async def test_list_deliveries_direct_clamps_limit_above_500(session_factory):
 # --- echo sink delay and hit counter (issue #944) ------------------------------
 
 
-def _sink_request(body: bytes):
+def _sink_request(body: bytes, signature: str | None = None):
     from starlette.requests import Request
 
     sent = False
@@ -367,10 +374,42 @@ def _sink_request(body: bytes):
         sent = True
         return {"type": "http.request", "body": body, "more_body": False}
 
+    headers = [] if signature is None else [(b"x-herd-signature", signature.encode())]
     return Request(
-        {"type": "http", "method": "POST", "path": "/webhooks/echo", "headers": []},
+        {"type": "http", "method": "POST", "path": "/webhooks/echo", "headers": headers},
         receive=_receive,
     )
+
+
+async def test_echo_receiver_records_each_distinct_signature_per_event_id():
+    """Issue #1106: the sink keeps the distinct signature headers each event_id
+    arrived with, in arrival order, so a live test can check the key a delivery
+    was signed with; at most 16 per id, the oldest dropped, and none for an id
+    the hit table no longer holds."""
+    webhooks_mod._sink_hits.clear()
+    webhooks_mod._sink_signatures.clear()
+    body = json.dumps({"event_id": "evt-s"}).encode()
+    admin = _payload()
+
+    for signature in ("sha256=aa", "sha256=bb", "sha256=aa", None):
+        await webhooks_mod.echo_receiver(_sink_request(body, signature))
+    assert await webhooks_mod.echo_hits("evt-s", admin) == {
+        "event_id": "evt-s",
+        "count": 4,
+        "signatures": ["sha256=aa", "sha256=bb"],
+    }
+
+    for i in range(webhooks_mod._SINK_SIGNATURES_MAX_PER_EVENT + 2):
+        await webhooks_mod.echo_receiver(_sink_request(body, f"sha256={i:02x}"))
+    kept = (await webhooks_mod.echo_hits("evt-s", admin))["signatures"]
+    assert len(kept) == webhooks_mod._SINK_SIGNATURES_MAX_PER_EVENT
+    assert kept[-1] == f"sha256={webhooks_mod._SINK_SIGNATURES_MAX_PER_EVENT + 1:02x}"
+    assert "sha256=aa" not in kept
+
+    for i in range(webhooks_mod._SINK_HITS_MAX_KEYS):
+        await webhooks_mod.echo_receiver(_sink_request(json.dumps({"event_id": str(i)}).encode()))
+    assert "evt-s" not in webhooks_mod._sink_signatures
+    assert (await webhooks_mod.echo_hits("evt-s", admin))["signatures"] == []
 
 
 async def test_echo_receiver_counts_arrivals_per_event_id():
@@ -382,7 +421,11 @@ async def test_echo_receiver_counts_arrivals_per_event_id():
     await webhooks_mod.echo_receiver(_sink_request(b'{"event_id": "evt-2"}'))
 
     admin = _payload()
-    assert (await webhooks_mod.echo_hits("evt-1", admin)) == {"event_id": "evt-1", "count": 2}
+    assert (await webhooks_mod.echo_hits("evt-1", admin)) == {
+        "event_id": "evt-1",
+        "count": 2,
+        "signatures": [],
+    }
     assert (await webhooks_mod.echo_hits("evt-2", admin))["count"] == 1
     assert (await webhooks_mod.echo_hits("never-sent", admin))["count"] == 0
 
@@ -499,6 +542,7 @@ async def test_echo_receiver_accepts_a_direct_in_network_delivery():
     from httpx import ASGITransport, AsyncClient
 
     webhooks_mod._sink_hits.clear()
+    webhooks_mod._sink_signatures.clear()
     body = json.dumps({"event_id": "evt-direct"}).encode()
     async with AsyncClient(transport=ASGITransport(app=_sink_app()), base_url="http://t") as c:
         resp = await c.post(
@@ -509,6 +553,7 @@ async def test_echo_receiver_accepts_a_direct_in_network_delivery():
     assert resp.status_code == 200
     assert resp.json() == {"ok": True, "received_bytes": len(body)}
     assert webhooks_mod._sink_hits["evt-direct"] == 1
+    assert webhooks_mod._sink_signatures["evt-direct"] == ["sha256=00"]
 
 
 async def test_echo_hits_requires_an_admin_token():
@@ -533,4 +578,4 @@ async def test_echo_hits_requires_an_admin_token():
     assert user.status_code == 403
     assert user.json() == {"detail": "Admin or superadmin role required"}
     assert admin.status_code == 200
-    assert admin.json() == {"event_id": "evt-h", "count": 3}
+    assert admin.json() == {"event_id": "evt-h", "count": 3, "signatures": []}

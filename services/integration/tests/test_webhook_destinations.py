@@ -20,7 +20,7 @@ from app.database import Base, get_db
 from app.main import app
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.services import delivery as delivery_mod
-from app.services import destination
+from app.services import destination, signing_keys
 from app.services.delivery import Target, deliver_one
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
@@ -270,11 +270,17 @@ def _install_fake_httpx(monkeypatch, *, status_code=None, raise_exc=None):
 
 
 async def _target(session_factory, url: str) -> Target:
+    subscription_id = uuid.uuid4()
     async with session_factory() as s:
-        sub = WebhookSubscription(target_url=url, event_types=["reservation.created"], secret="k")
+        sub = WebhookSubscription(
+            id=subscription_id,
+            target_url=url,
+            event_types=["reservation.created"],
+            signing_key_id=signing_keys.call_service.put("k", subscription_id),
+        )
         s.add(sub)
         await s.commit()
-        return Target(id=sub.id, target_url=sub.target_url, secret=sub.secret)
+        return Target(id=sub.id, target_url=sub.target_url, signing_key_id=sub.signing_key_id)
 
 
 async def _rows(session_factory, subscription_id):

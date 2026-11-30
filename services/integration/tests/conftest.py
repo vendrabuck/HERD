@@ -5,11 +5,22 @@ Webhook registration and delivery resolve the destination host
 replaces the resolver with one that answers a fixed public address for every
 host, and clears WEBHOOK_ALLOWED_HOSTS. A test that needs another answer
 replaces `destination.resolver` itself.
+
+Webhook signing keys live in the secrets service (issue #1106). Unit tests never
+reach it: the autouse `fake_secrets` fixture installs FakeSecretsService in place
+of the transport app/services/signing_keys.py calls, so every request the module
+builds is answered in memory, and a test reads or breaks the fake through the
+fixture. tests/test_webhook_signing_keys.py checks the module against the real
+transport.
 """
 
+import uuid
+
+import httpx
 import pytest
 from app.config import settings
-from app.services import destination
+from app.services import destination, signing_keys
+from herd_common.internal_client import ForwardedAuth, InternalTokenAuth
 
 PUBLIC_TEST_ADDRESS = "93.184.216.34"
 
@@ -18,3 +29,90 @@ PUBLIC_TEST_ADDRESS = "93.184.216.34"
 def _public_destination_resolver(monkeypatch):
     monkeypatch.setattr(destination, "resolver", lambda _host: [PUBLIC_TEST_ADDRESS])
     monkeypatch.setattr(settings, "webhook_allowed_hosts", "")
+
+
+class FakeSecretsService:
+    """An in-memory stand-in for the secrets service's three routes that
+    app/services/signing_keys.py calls (issue #1106), installed in place of
+    `signing_keys.call_service` for every test. It keeps the real service's
+    answers: `POST /secrets` (201 with the new id, 409 on a taken name),
+    `GET /internal/secrets/{id}/value` (403 without the configured internal token,
+    404 for an unknown id, else `{id, name, data}`), and `DELETE /secrets/{id}`
+    (204, 404 for an unknown id, or 409 for a key named in `in_use`).
+
+    `down` names methods that raise `httpx.ConnectError`; `answer` maps a method to
+    a status code (and optional raw body) answered instead; `failing_reads` names
+    key ids whose read answers 503; `in_use` names key ids whose delete answers
+    409 `secret_in_use`, as the real service does while a hypervisor references
+    the secret (OPS-SECRET-13). `calls` records each call as (method, path, auth).
+    `put(value, subscription_id)` stores a key under that subscription's key name
+    (the name a registration gives it, which every read checks) and returns its id.
+    """
+
+    def __init__(self) -> None:
+        self.data: dict[uuid.UUID, dict] = {}
+        self.names: dict[uuid.UUID, str] = {}
+        self.calls: list[tuple[str, str, object]] = []
+        self.down: set[str] = set()
+        self.answer: dict[str, tuple[int, bytes | None]] = {}
+        self.failing_reads: set[uuid.UUID] = set()
+        self.in_use: set[uuid.UUID] = set()
+
+    def put(self, value: str, subscription_id: uuid.UUID, *, name: str | None = None) -> uuid.UUID:
+        key_id = uuid.uuid4()
+        self.data[key_id] = {signing_keys.SIGNING_KEY_FIELD: value}
+        self.names[key_id] = name or signing_keys.signing_key_name(subscription_id)
+        return key_id
+
+    async def __call__(self, base_url, method, path, *, json_body=None, params=None, timeout, auth):
+        assert base_url == settings.secrets_service_url
+        self.calls.append((method, path, auth))
+        request = httpx.Request(method, f"{base_url}{path}")
+        if method in self.down:
+            raise httpx.ConnectError("connection refused", request=request)
+        if method in self.answer:
+            code, raw = self.answer[method]
+            return httpx.Response(code, content=raw or b"{}", request=request)
+        if method == "POST" and path == "/secrets":
+            assert isinstance(auth, ForwardedAuth)
+            if json_body["name"] in self.names.values():
+                return httpx.Response(409, json={"detail": "taken"}, request=request)
+            key_id = uuid.uuid4()
+            self.data[key_id] = dict(json_body["data"])
+            self.names[key_id] = json_body["name"]
+            return httpx.Response(
+                201, json={"id": str(key_id), "name": json_body["name"]}, request=request
+            )
+        if method == "GET" and path.startswith("/internal/secrets/"):
+            if not isinstance(auth, InternalTokenAuth) or auth.token != settings.internal_api_token:
+                return httpx.Response(
+                    403, json={"detail": "Invalid internal token"}, request=request
+                )
+            key_id = uuid.UUID(path.split("/")[3])
+            if key_id in self.failing_reads:
+                return httpx.Response(503, json={"detail": "unavailable"}, request=request)
+            if key_id not in self.data:
+                return httpx.Response(404, json={"detail": "Secret not found"}, request=request)
+            body = {"id": str(key_id), "name": self.names[key_id], "data": self.data[key_id]}
+            return httpx.Response(200, json=body, request=request)
+        if method == "DELETE" and path.startswith("/secrets/"):
+            assert isinstance(auth, ForwardedAuth)
+            key_id = uuid.UUID(path.split("/")[2])
+            if key_id in self.in_use:
+                return httpx.Response(
+                    409,
+                    json={"detail": {"error": "secret_in_use", "hypervisor_ids": ["h"]}},
+                    request=request,
+                )
+            if self.data.pop(key_id, None) is None:
+                return httpx.Response(404, json={"detail": "Secret not found"}, request=request)
+            self.names.pop(key_id, None)
+            return httpx.Response(204, request=request)
+        raise AssertionError(f"unexpected secrets call {method} {path}")
+
+
+@pytest.fixture(autouse=True)
+def fake_secrets(monkeypatch) -> FakeSecretsService:
+    fake = FakeSecretsService()
+    monkeypatch.setattr(signing_keys, "call_service", fake)
+    return fake

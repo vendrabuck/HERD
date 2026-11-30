@@ -17,6 +17,7 @@ from app.main import app
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.schemas.webhook import KNOWN_EVENT_TYPES
 from app.services import delivery as delivery_mod
+from app.services import signing_keys
 from app.services.delivery import Target, deliver_one, load_matching_targets
 from herd_common.webhooks import WEBHOOK_SIGNATURE_HEADER, sign_body
 from httpx import ASGITransport, AsyncClient
@@ -112,17 +113,14 @@ async def test_load_matching_targets_filters_by_event_and_active(session_factory
                 WebhookSubscription(
                     target_url="https://a.example/hook",
                     event_types=["reservation.created", "reservation.failed"],
-                    secret="s1",
                 ),
                 WebhookSubscription(
                     target_url="https://b.example/hook",
                     event_types=["reservation.completed"],
-                    secret="s2",
                 ),
                 WebhookSubscription(
                     target_url="https://c.example/hook",
                     event_types=["reservation.created"],
-                    secret="s3",
                     is_active=False,
                 ),
             ]
@@ -139,14 +137,24 @@ async def test_load_matching_targets_filters_by_event_and_active(session_factory
 # --- delivery -------------------------------------------------------------
 
 
+SIGNING_KEY = "topsecret"
+
+
 async def _make_target(session_factory, event_types) -> Target:
+    # The key lives in the secrets service (issue #1106); `signing_keys.call_service`
+    # is the conftest's in-memory FakeSecretsService for every test.
+    subscription_id = uuid.uuid4()
+    key_id = signing_keys.call_service.put(SIGNING_KEY, subscription_id)
     async with session_factory() as s:
         sub = WebhookSubscription(
-            target_url="https://recv.example/hook", event_types=event_types, secret="topsecret"
+            id=subscription_id,
+            target_url="https://recv.example/hook",
+            event_types=event_types,
+            signing_key_id=key_id,
         )
         s.add(sub)
         await s.commit()
-        return Target(id=sub.id, target_url=sub.target_url, secret=sub.secret)
+        return Target(id=sub.id, target_url=sub.target_url, signing_key_id=sub.signing_key_id)
 
 
 async def _deliveries(session_factory, subscription_id):
@@ -183,7 +191,7 @@ async def test_delivery_2xx_writes_delivered_row(session_factory, monkeypatch):
     # The signed header matches the exact body bytes sent.
     assert len(record["calls"]) == 1
     sent = record["calls"][0]
-    assert sent["headers"][WEBHOOK_SIGNATURE_HEADER] == sign_body(body, target.secret)
+    assert sent["headers"][WEBHOOK_SIGNATURE_HEADER] == sign_body(body, SIGNING_KEY)
     assert sent["content"] == body
 
 
