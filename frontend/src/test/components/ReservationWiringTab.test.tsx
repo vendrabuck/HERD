@@ -26,6 +26,8 @@ import { useAuthStore } from "@/stores/authStore";
 
 const RES_ID = "res-1";
 const OWNER_ID = "owner-1";
+// The reservation's latest write, which dates a PENDING_PROVISION's work.
+const UPDATED_AT = "2026-07-01T00:00:00Z";
 
 // The viewer. The default is the reservation's owner, a plain user.
 function setViewer(id: string, role = "user") {
@@ -43,6 +45,7 @@ function resv(status: Reservation["status"], overrides: Partial<Reservation> = {
     status,
     start_time: "2026-01-01T00:00:00Z",
     end_time: "2999-01-01T00:00:00Z",
+    updated_at: UPDATED_AT,
     topology_id: "topo-1",
     ...overrides,
   };
@@ -284,8 +287,16 @@ describe("ReservationWiringTab", () => {
 });
 
 describe("ReservationWiringTab polling context (issue #1331)", () => {
+  // Version n was saved on day n of July.
+  function savedAt(n: number) {
+    return `2026-07-0${n}T00:00:00Z`;
+  }
   function fork(versionNumbers: number[]) {
-    return { data: { versions: versionNumbers.map((n) => ({ id: `v-${n}`, version_number: n })) } };
+    return {
+      data: {
+        versions: versionNumbers.map((n) => ({ id: `v-${n}`, version_number: n, created_at: savedAt(n) })),
+      },
+    };
   }
 
   it("reads the fork of an ACTIVE reservation with a topology and passes its newest version", () => {
@@ -294,24 +305,27 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
     render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
 
     expect(forkMock).toHaveBeenCalledWith(RES_ID);
+    // The newest version's save dates a pending apply (the slow rate).
     expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
-      reservationInFlight: false,
+      reservationInFlightSince: null,
       latestForkVersion: 3,
+      latestForkVersionSavedAt: Date.parse(savedAt(3)),
     });
   });
 
   it.each([
-    ["a PENDING_PROVISION reservation", resv("PENDING_PROVISION"), true],
-    ["an ACTIVE reservation without a topology", resv("ACTIVE", { topology_id: null }), false],
-    ["a COMPLETED reservation", resv("COMPLETED"), false],
-  ])("reads no fork for %s and says whether it is in flight", (_label, reservation, inFlight) => {
+    ["a PENDING_PROVISION reservation", resv("PENDING_PROVISION"), Date.parse(UPDATED_AT)],
+    ["an ACTIVE reservation without a topology", resv("ACTIVE", { topology_id: null }), null],
+    ["a COMPLETED reservation", resv("COMPLETED"), null],
+  ])("reads no fork for %s and says whether it is in flight", (_label, reservation, since) => {
     setStatus({ data: status() });
     render(<ReservationWiringTab reservation={reservation} statusLive />);
 
     expect(forkMock).toHaveBeenCalledWith(null);
     expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
-      reservationInFlight: inFlight,
+      reservationInFlightSince: since,
       latestForkVersion: null,
+      latestForkVersionSavedAt: null,
     });
   });
 
@@ -322,8 +336,9 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
     setStatus({ data: status() });
     render(<ReservationWiringTab reservation={resv("PENDING_PROVISION")} statusLive={false} />);
     expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
-      reservationInFlight: false,
+      reservationInFlightSince: null,
       latestForkVersion: null,
+      latestForkVersionSavedAt: null,
     });
   });
 
@@ -345,9 +360,10 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
   it("an ACTIVE reservation past its end is in flight (the sweep owes it completion)", () => {
     setStatus({ data: status() });
     render(<ReservationWiringTab reservation={resv("ACTIVE", { end_time: "2001-01-01T00:00:00Z" })} statusLive />);
+    // In flight since the end, the instant the sweep came to owe it a transition.
     expect(wiringStatusMock).toHaveBeenLastCalledWith(
       RES_ID,
-      expect.objectContaining({ reservationInFlight: true }),
+      expect.objectContaining({ reservationInFlightSince: Date.parse("2001-01-01T00:00:00Z") }),
     );
   });
 

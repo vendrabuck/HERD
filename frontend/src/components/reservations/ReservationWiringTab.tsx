@@ -6,9 +6,14 @@ import {
 } from "@/api/reservations";
 import { LoadErrorNotice } from "@/components/ui/LoadError";
 import { isAdminRole } from "@/lib/roles";
-import { reservationInFlight } from "@/lib/statusPolling";
+import { reservationInFlightSince } from "@/lib/statusPolling";
 import { useAuthStore } from "@/stores/authStore";
-import type { Reservation, WiringConnectionStatus, WiringLayer } from "@/types/reservation.types";
+import type {
+  ForkVersionSummary,
+  Reservation,
+  WiringConnectionStatus,
+  WiringLayer,
+} from "@/types/reservation.types";
 
 // Layered per-connection wiring status (ADR 0007, issue #345 P3b; layered by
 // ADR 0009 phase 8, issue #416). After a fork save reconciles the intended
@@ -28,7 +33,7 @@ interface Props {
   // polls (issue #1331), but only when `statusLive` says they refresh.
   reservation: Pick<
     Reservation,
-    "id" | "user_id" | "status" | "start_time" | "end_time" | "topology_id"
+    "id" | "user_id" | "status" | "start_time" | "end_time" | "updated_at" | "topology_id"
   >;
   // Whether `reservation` is the modal's live by-id read (issue #1331). The
   // read answers only the owner, so for anyone else the modal passes the
@@ -135,13 +140,14 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   const { data: fork } = useReservationFork(
     mayReadFork && active && reservation.topology_id ? reservationId : null,
   );
-  const latestForkVersion = fork?.versions.reduce<number | null>(
-    (latest, v) => (latest === null || v.version_number > latest ? v.version_number : latest),
+  const latestVersion = fork?.versions.reduce<ForkVersionSummary | null>(
+    (latest, v) => (latest === null || v.version_number > latest.version_number ? v : latest),
     null,
   );
   const wiringQuery = useReservationWiringStatus(reservationId, {
-    reservationInFlight: statusLive && reservationInFlight(reservation),
-    latestForkVersion: latestForkVersion ?? null,
+    reservationInFlightSince: statusLive ? reservationInFlightSince(reservation) : null,
+    latestForkVersion: latestVersion?.version_number ?? null,
+    latestForkVersionSavedAt: latestVersion ? Date.parse(latestVersion.created_at) : null,
   });
   const { data, isLoading, isError } = wiringQuery;
   const { data: deviceNames } = useAllDeviceNames();

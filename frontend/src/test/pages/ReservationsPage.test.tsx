@@ -973,7 +973,13 @@ describe("ReservationsPage status polling (issue #1331)", () => {
   it("refreshes the list while a row provisions, keeping the open dialog and the selection, then stops", async () => {
     let provisioning = "PENDING_PROVISION";
     let calls = 0;
-    const inWindow = { start_time: "2000-01-01T00:00:00Z", end_time: "2999-01-01T00:00:00Z" };
+    // Inside the window, and written just now, so the provisioning row is
+    // recent work (polled every 4 seconds).
+    const inWindow = {
+      start_time: "2000-01-01T00:00:00Z",
+      end_time: "2999-01-01T00:00:00Z",
+      updated_at: new Date().toISOString(),
+    };
     server.use(
       http.get("/api/reservations/", () => {
         calls += 1;

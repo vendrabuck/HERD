@@ -908,16 +908,25 @@ section 5).
   is `PENDING` with its start passed or `ACTIVE` with its end passed, the instants at
   which section 4 gives the expiration sweep a transition to make; `COMPLETED`,
   `CANCELLED`, and `FAILED` never are (issue #1331). A window boundary that passes while
-  nothing is polling is seen at the next read (a refocus, a mutation, a remount). \
-  Enforced in: `frontend/src/lib/statusPolling.ts` (`RESERVATION_STATUSES_AT_REST`, `reservationInFlight`) \
-  Pinned by: `frontend/src/test/lib/statusPolling.test.ts` (`lists every known status at rest except PENDING_PROVISION`, `decides whether %s is in flight`, `treats the start instant itself as passed`)
+  nothing is polling is seen at the next read (a refocus, a mutation, a remount). The
+  browser dates each transition in flight from the record, never from when the page
+  opened: a `PENDING` from its start, an `ACTIVE` from its end, and a
+  `PENDING_PROVISION` or unknown status from `updated_at`, the row's latest write, which
+  is at or after the moment it entered that status (its start when an answer has no
+  `updated_at`). \
+  Enforced in: `frontend/src/lib/statusPolling.ts` (`RESERVATION_STATUSES_AT_REST`, `reservationInFlight`, `reservationInFlightSince`) \
+  Pinned by: `frontend/src/test/lib/statusPolling.test.ts` (`lists every known status at rest except PENDING_PROVISION`, `decides whether %s is in flight`, `treats the start instant itself as passed`, `dates a reservation in flight for %s`)
 - **RES-LIST-14.** While any row on the page shown is in flight (RES-LIST-13), the list
   re-reads that same page, with its sort and filters, every 4 seconds, and stops once no
   row is; it stops too after a read fails, and polls only while the browser tab is
-  visible. A re-read keeps the selection and the open detail dialog. Each open view adds
-  one list read per 4 seconds while a row is in flight (issue #1331). \
-  Enforced in: `frontend/src/api/reservations.ts` (`usePaginatedReservations`); `frontend/src/lib/statusPolling.ts` (`pollWhileInFlight`, `STATUS_POLL_INTERVAL_MS`) \
-  Pinned by: `frontend/src/test/api/reservationPolling.test.tsx` (`refetches the same page while a listed row is in flight, and stops once none is`, `stops polling the list when a fetch fails, instead of looping on the error`, `does not poll a page whose rows are all at rest`); `frontend/src/test/lib/statusPolling.test.ts` (`polls every 4 seconds while the last answer is in flight`, `does not poll in the error state, even over an earlier answer in flight`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`refreshes the list while a row provisions, keeping the open dialog and the selection, then stops`)
+  visible. Once every row in flight has been in flight for more than 15 minutes, dated
+  as RES-LIST-13 says, it re-reads every 30 seconds instead, since such work can stay in
+  flight for hours (RES-SWEEP-2, RES-SWEEP-8); a time that does not parse counts as
+  recent. A re-read keeps the selection and the open detail dialog. Each open view adds
+  one list read per 4 seconds while a row is in flight, or per 30 seconds once all of
+  them are past 15 minutes (issue #1331). \
+  Enforced in: `frontend/src/api/reservations.ts` (`usePaginatedReservations`); `frontend/src/lib/statusPolling.ts` (`pollWhileInFlight`, `statusPollInterval`, `newestInFlightSince`, `STATUS_POLL_INTERVAL_MS`, `STATUS_POLL_SLOW_INTERVAL_MS`, `STATUS_POLL_STALE_THRESHOLD_MS`) \
+  Pinned by: `frontend/src/test/api/reservationPolling.test.tsx` (`refetches the same page while a listed row is in flight, and stops once none is`, `stops polling the list when a fetch fails, instead of looping on the error`, `does not poll a page whose rows are all at rest`, `keeps the list at 4 seconds while any in-flight row is recent, and slows it once none is`); `frontend/src/test/lib/statusPolling.test.ts` (`polls every 4 seconds while the last answer is in flight`, `polls every 30 seconds once the work has been in flight past the threshold`, `does not poll in the error state, even over an earlier answer in flight`, `polls every 30 seconds past 15 minutes in flight`, `picks the interval for work in flight since %s`, `takes the most recent start of several, null for none, and NaN over any number`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`refreshes the list while a row provisions, keeping the open dialog and the selection, then stops`)
 
 **Out of scope.** The `/api/v1` facade forwards only `skip` and `limit` by decision
 (`integration.md`).
@@ -957,8 +966,9 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   Enforced in: `frontend/src/components/reservations/ReservationInventoryTab.tsx` (`DevicePortsDetail`); `frontend/src/api/connections.ts` (`useDeviceConnections`) \
   Pinned by: `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`expanding a row loads its ports and shows the no-ports state`, `expanding a row renders ports and links connected peers`, `a device with no ports shows No ports even when its connections read fails`, `a failed connections refresh keeps the peers under a refresh notice, with no alert`); `frontend/src/test/pages/pageLoadFailureFollowUp.test.tsx` (`a %s failure shows the load error with its reason, never the empty text`, `shows the port as unconnected only after the connections read answered`, `while the connections read is on its way, no port reads as unconnected`)
 - **RES-VIEW-4.** When the caller owns the reservation, the detail modal reads it by id
-  and shows that answer once it arrives, re-read every 4 seconds while it is in flight
-  (RES-LIST-13) and not after a failed read; until it answers, or when it fails, the
+  and shows that answer once it arrives, re-read while it is in flight (RES-LIST-13),
+  every 4 seconds and every 30 seconds once in flight for more than 15 minutes, as
+  RES-LIST-14 says, and not after a failed read; until it answers, or when it fails, the
   modal shows the list row it was opened from. The by-id read is made only for the owner,
   since it answers no one else (RES-VIEW-1, RES-VIEW-2): anyone else, an admin opening
   another user's reservation from the all-reservations list or a block on the calendar
@@ -968,7 +978,7 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   the open tab. The topology editor's read of the same reservation never polls (issue
   #1331). \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/api/reservations.ts` (`useReservation`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a viewer (%s) who does not own the reservation sends no by-id read`, `the owner's modal does send the by-id read (the twin of the case above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`, `re-reads the owner's reservation every interval while in flight, and stops at rest`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`)
+  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a viewer (%s) who does not own the reservation sends no by-id read`, `the owner's modal does send the by-id read (the twin of the case above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`, `re-reads the owner's reservation every interval while in flight, and stops at rest`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`, `re-reads a reservation provisioning since long ago every 30 seconds, not every 4`, `switches from 4 to 30 seconds once the work passes the threshold`)
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \

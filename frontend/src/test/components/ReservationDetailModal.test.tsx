@@ -503,7 +503,8 @@ describe("ReservationDetailModal Wiring tab polling (issue #1331)", () => {
   it("polls the rows while the owner's live read says PENDING_PROVISION", async () => {
     server.use(
       http.get("/api/reservations/res-1", () =>
-        HttpResponse.json({ ...RESERVATION, status: "PENDING_PROVISION" }),
+        // Provisioning since now: recent work, polled every 4 seconds.
+        HttpResponse.json({ ...RESERVATION, status: "PENDING_PROVISION", updated_at: new Date().toISOString() }),
       ),
     );
     const wiring = serveWiring();
@@ -532,7 +533,8 @@ describe("ReservationDetailModal status refresh (issue #1331)", () => {
       http.get("/api/reservations/res-1", () => {
         asked += 1;
         const status = asked === 1 ? "PENDING_PROVISION" : "ACTIVE";
-        return HttpResponse.json({ ...RESERVATION, end_time, status });
+        // Provisioning since now: recent work, polled every 4 seconds.
+        return HttpResponse.json({ ...RESERVATION, end_time, status, updated_at: new Date().toISOString() });
       }),
     );
     renderModal({ status: "PENDING_PROVISION", end_time });

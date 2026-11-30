@@ -70,6 +70,10 @@ export interface Reservation {
   end_time: string;
   status: ReservationStatus;
   created_at: string;
+  // The row's latest write. Always present in backend responses; optional here
+  // so fixtures stay valid. Status polling dates a PENDING_PROVISION row's
+  // provisioning from it (issue #1331, `reservationInFlightSince`).
+  updated_at?: string;
   // Non-null only when an admin cancelled a reservation they do not own (#340).
   // Optional here so fixtures and pre-#340 cached responses stay valid.
   cancelled_by?: string | null;
