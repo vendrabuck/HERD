@@ -18,6 +18,7 @@ without key material. Every writer and reader is covered here:
   log record of a full create, deliver, and delete cycle, for the key's text.
 """
 
+import asyncio
 import json
 import logging
 import uuid
@@ -35,6 +36,7 @@ from app.services import delivery as delivery_mod
 from app.services import nats_consumer, signing_keys
 from app.services.delivery import KEY_UNAVAILABLE, Target, deliver_one
 from app.services.signing_keys import (
+    SigningKeyInUse,
     SigningKeyMissing,
     SigningKeyStoreError,
     SigningKeyUnavailable,
@@ -50,19 +52,29 @@ from herd_common.webhooks import WEBHOOK_SIGNATURE_HEADER, sign_body
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool
 
 KEY = "k3y-that-must-never-leak-1106"
+# The subscription every wire-level read is made for; its key's secret is named
+# webhook-signing-key-<this id>.
+SUBSCRIPTION_ID = uuid.UUID("00000000-0000-4000-8000-000000001106")
 UNAVAILABLE = "Secrets service unavailable"
+IN_USE = (
+    "The signing key of this subscription is in use elsewhere in the secrets service; "
+    "release it there first, then delete the subscription again"
+)
+NO_KEY = "This subscription has no signing key; delete it and register it again"
 
 
 @pytest.fixture
-async def session_factory():
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+async def session_factory(tmp_path):
+    """A file-backed SQLite database with a connection per session (NullPool).
+
+    The fan-out tests run two deliveries at once, each in its own session, as
+    Postgres runs them. An in-memory database under StaticPool would give both
+    sessions the one shared connection, so one session's commit or rollback would
+    end the other's open transaction and drop its insert."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/t.db", poolclass=NullPool)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -159,9 +171,10 @@ def _install_fake_post(monkeypatch, status_code=200):
     return calls
 
 
-async def _target_with_key(session_factory, key_id) -> Target:
+async def _target_with_key(session_factory, key_id, subscription_id=None) -> Target:
     async with session_factory() as s:
         sub = WebhookSubscription(
+            id=subscription_id or uuid.uuid4(),
             target_url="https://recv.example/hook",
             event_types=["reservation.created"],
             signing_key_id=key_id,
@@ -169,6 +182,15 @@ async def _target_with_key(session_factory, key_id) -> Target:
         s.add(sub)
         await s.commit()
         return Target(id=sub.id, target_url=sub.target_url, signing_key_id=sub.signing_key_id)
+
+
+async def _keyed_target(session_factory, fake, value: str) -> Target:
+    """A subscription whose key `value` is stored in the fake under the
+    subscription's own key name, as a registration stores it."""
+    subscription_id = uuid.uuid4()
+    return await _target_with_key(
+        session_factory, fake.put(value, subscription_id), subscription_id
+    )
 
 
 async def _deliver(session_factory, target, event_id="evt-1"):
@@ -210,16 +232,27 @@ def wire(monkeypatch):
 async def test_fetch_reads_the_internal_route_with_the_internal_token_only(wire):
     key_id = uuid.uuid4()
     wire["handler"] = lambda r: httpx.Response(
-        200, json={"id": str(key_id), "name": "n", "data": {"hmac_key": KEY}}
+        200,
+        json={
+            "id": str(key_id),
+            "name": f"webhook-signing-key-{SUBSCRIPTION_ID}",
+            "data": {"hmac_key": KEY},
+        },
     )
 
-    assert await fetch_signing_key(key_id) == KEY
+    assert await fetch_signing_key(key_id, SUBSCRIPTION_ID) == KEY
 
     [request] = wire["requests"]
     assert request.method == "GET"
     assert str(request.url) == f"{settings.secrets_service_url}/internal/secrets/{key_id}/value"
     assert request.headers["X-Internal-Token"] == settings.internal_api_token
     assert "Authorization" not in request.headers
+    assert request.extensions["timeout"] == TEN_SECONDS_EVERY_PHASE
+
+
+# INTEG-HOOK-27 names a 10 second bound on every secrets call; httpx records the
+# per-request timeout on the request, one value per phase.
+TEN_SECONDS_EVERY_PHASE = {"connect": 10.0, "read": 10.0, "write": 10.0, "pool": 10.0}
 
 
 def _raise_connect(request):
@@ -236,8 +269,8 @@ def _answer(code, body=None, raw=None):
     return lambda r: httpx.Response(code, json=body if body is not None else {})
 
 
-def _value_body(data):
-    return {"id": str(uuid.uuid4()), "name": "n", "data": data}
+def _value_body(data, name=f"webhook-signing-key-{SUBSCRIPTION_ID}"):
+    return {"id": str(uuid.uuid4()), "name": name, "data": data}
 
 
 # Every answer the secrets service (or the network) can give, and how the delivery
@@ -261,7 +294,38 @@ FETCH_CASES = [
     ("200-list", _answer(200, [KEY]), SigningKeyUnavailable, "wrong_type"),
     ("404", _answer(404), SigningKeyMissing, "HTTP 404"),
     ("409-unreadable", _answer(409), SigningKeyMissing, "HTTP 409"),
-    ("200-no-data", _answer(200, {"id": "x"}), SigningKeyMissing, "no usable value"),
+    (
+        "200-no-data",
+        _answer(200, {"id": "x", "name": f"webhook-signing-key-{SUBSCRIPTION_ID}"}),
+        SigningKeyMissing,
+        "no usable value",
+    ),
+    (
+        "200-another-subscriptions-key",
+        _answer(
+            200, _value_body({"hmac_key": KEY}, name=f"webhook-signing-key-{uuid.UUID(int=7)}")
+        ),
+        SigningKeyMissing,
+        "name mismatch",
+    ),
+    (
+        "200-unrelated-secret",
+        _answer(200, _value_body({"hmac_key": KEY}, name="lab-hypervisor")),
+        SigningKeyMissing,
+        "name mismatch",
+    ),
+    (
+        "200-no-name",
+        _answer(200, {"id": "x", "data": {"hmac_key": KEY}}),
+        SigningKeyMissing,
+        "name mismatch",
+    ),
+    (
+        "200-name-not-text",
+        _answer(200, _value_body({"hmac_key": KEY}, name=None)),
+        SigningKeyMissing,
+        "name mismatch",
+    ),
     ("200-data-not-object", _answer(200, _value_body(KEY)), SigningKeyMissing, "no usable value"),
     (
         "200-field-missing",
@@ -300,7 +364,7 @@ async def test_fetch_classifies_every_answer_and_never_yields_a_key(
 ):
     wire["handler"] = handler
     with pytest.raises(expected) as caught:
-        await fetch_signing_key(uuid.uuid4())
+        await fetch_signing_key(uuid.uuid4(), SUBSCRIPTION_ID)
     exc = caught.value
     assert type(exc) is expected
     assert exc.reason == reason
@@ -312,7 +376,7 @@ async def test_fetch_classifies_every_answer_and_never_yields_a_key(
 async def test_fetch_without_a_key_id_is_missing_and_sends_nothing(wire):
     wire["handler"] = _answer(200, _value_body({"hmac_key": KEY}))
     with pytest.raises(SigningKeyMissing) as caught:
-        await fetch_signing_key(None)
+        await fetch_signing_key(None, SUBSCRIPTION_ID)
     assert caught.value.reason == "no key id"
     assert wire["requests"] == []
 
@@ -321,7 +385,7 @@ async def test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing(
     monkeypatch.setattr(settings, "internal_api_token", "")
     wire["handler"] = _answer(200, _value_body({"hmac_key": KEY}))
     with pytest.raises(SigningKeyUnavailable) as caught:
-        await fetch_signing_key(uuid.uuid4())
+        await fetch_signing_key(uuid.uuid4(), SUBSCRIPTION_ID)
     assert caught.value.reason == "internal token not configured"
     assert caught.value.__context__ is None
     assert wire["requests"] == []
@@ -339,6 +403,7 @@ async def test_store_posts_the_key_as_the_admin_and_returns_the_new_id(wire):
     assert str(request.url) == f"{settings.secrets_service_url}/secrets"
     assert request.headers["Authorization"] == "Bearer admin-token"
     assert "X-Internal-Token" not in request.headers
+    assert request.extensions["timeout"] == TEN_SECONDS_EVERY_PHASE
     body = json.loads(request.content)
     assert body == {
         "name": f"webhook-signing-key-{subscription_id}",
@@ -392,28 +457,37 @@ async def test_delete_sends_the_admin_token_and_accepts_204_and_404(wire, code):
     assert str(request.url) == f"{settings.secrets_service_url}/secrets/{key_id}"
     assert request.headers["Authorization"] == "Bearer admin-token"
     assert "X-Internal-Token" not in request.headers
+    assert request.extensions["timeout"] == TEN_SECONDS_EVERY_PHASE
 
 
 DELETE_FAILURES = [
-    ("connect-error", _raise_connect, "unreachable, ConnectError"),
-    ("200", _answer(200), "HTTP 200"),
-    ("403", _answer(403), "HTTP 403"),
-    ("409-in-use", _answer(409), "HTTP 409"),
-    ("500", _answer(500), "HTTP 500"),
-    ("503-inventory-guard", _answer(503), "HTTP 503"),
+    ("connect-error", _raise_connect, SigningKeyStoreError, "unreachable, ConnectError"),
+    ("200", _answer(200), SigningKeyStoreError, "HTTP 200"),
+    ("401", _answer(401), SigningKeyStoreError, "HTTP 401"),
+    ("403", _answer(403), SigningKeyStoreError, "HTTP 403"),
+    (
+        "409-in-use",
+        _answer(409, {"detail": {"error": "secret_in_use", "hypervisor_names": [KEY]}}),
+        SigningKeyInUse,
+        "HTTP 409",
+    ),
+    ("500", _answer(500), SigningKeyStoreError, "HTTP 500"),
+    ("503-inventory-guard", _answer(503), SigningKeyStoreError, "HTTP 503"),
 ]
 
 
 @pytest.mark.parametrize(
-    ("handler", "reason"),
+    ("handler", "expected", "reason"),
     [case[1:] for case in DELETE_FAILURES],
     ids=[case[0] for case in DELETE_FAILURES],
 )
-async def test_delete_refuses_every_other_answer(wire, handler, reason):
+async def test_delete_refuses_every_other_answer(wire, handler, expected, reason):
     wire["handler"] = handler
     with pytest.raises(SigningKeyStoreError) as caught:
         await delete_signing_key(uuid.uuid4(), "Bearer admin-token")
+    assert type(caught.value) is expected
     assert caught.value.reason == reason
+    assert KEY not in str(caught.value)
     assert caught.value.__context__ is None
 
 
@@ -490,13 +564,21 @@ async def test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_sto
     assert KEY not in JSONFormatter("integration").format(record)
 
 
+class _NoRow:
+    def first(self):
+        return None
+
+
 class _FailingCommit:
     """A session whose commit raises, as a database lost between the key store and
-    the row insert would."""
+    the row insert would. Read again after the rollback, the row is not there,
+    unless `read_fails` makes that read raise too."""
 
-    def __init__(self):
+    def __init__(self, read_fails: bool = False):
         self.added = []
         self.rolled_back = False
+        self.read_fails = read_fails
+        self.reads = 0
 
     def add(self, obj):
         self.added.append(obj)
@@ -506,6 +588,12 @@ class _FailingCommit:
 
     async def rollback(self):
         self.rolled_back = True
+
+    async def execute(self, statement):
+        self.reads += 1
+        if self.read_fails:
+            raise ConnectionResetError("still away")
+        return _NoRow()
 
 
 _CREDENTIALS = HTTPAuthorizationCredentials(scheme="Bearer", credentials="admin-token")
@@ -520,6 +608,7 @@ async def test_a_row_that_cannot_be_written_removes_the_stored_key(fake_secrets)
         await webhooks_mod.create_webhook(body, {"sub": "x", "role": "admin"}, db, _CREDENTIALS)
 
     assert db.rolled_back
+    assert db.reads == 1
     assert fake_secrets.data == {}
     assert [(m, p.split("/")[1]) for m, p, _ in fake_secrets.calls] == [
         ("POST", "secrets"),
@@ -550,6 +639,144 @@ async def test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_n
         f"webhook-signing-key-{subscription_id}"
     )
     assert KEY not in JSONFormatter("integration").format(record)
+
+
+def _registration_body() -> WebhookCreate:
+    return WebhookCreate(
+        target_url="https://recv.example/hook", event_types=["reservation.created"], secret=KEY
+    )
+
+
+async def test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key(fake_secrets, caplog):
+    """The commit raised and the row cannot be read again: whether the row was
+    written is unknown, so the key is kept (deleting the key of a written row
+    would break its deliveries) and the leftover is logged by name."""
+    caplog.set_level(logging.ERROR, logger="app.routers.webhooks")
+    db = _FailingCommit(read_fails=True)
+    with pytest.raises(RuntimeError, match="database went away"):
+        await webhooks_mod.create_webhook(
+            _registration_body(), {"sub": "x", "role": "admin"}, db, _CREDENTIALS
+        )
+
+    subscription_id = db.added[0].id
+    assert [m for m, _, _ in fake_secrets.calls] == ["POST"]
+    assert list(fake_secrets.data.values()) == [{"hmac_key": KEY}]
+    [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
+    assert record.action == "webhook_signing_key_orphaned"
+    assert record.webhook_id == str(subscription_id)
+    assert record.getMessage() == (
+        "Webhook registration failed after its signing key was stored, and whether the "
+        "subscription was written could not be read (ConnectionResetError); the key is "
+        f"kept. If no subscription {subscription_id} exists, delete the secret named "
+        f"webhook-signing-key-{subscription_id}"
+    )
+    assert KEY not in JSONFormatter("integration").format(record)
+
+
+async def test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key(
+    session_factory, fake_secrets, caplog
+):
+    """The connection is lost after the server committed: the commit raises, yet
+    the row exists. The row is read again, found, and its key is kept."""
+    caplog.set_level(logging.WARNING, logger="app.routers.webhooks")
+    async with session_factory() as db:
+        real_commit = db.commit
+
+        async def _commit_then_lose_the_answer():
+            await real_commit()
+            raise ConnectionResetError("lost after commit")
+
+        db.commit = _commit_then_lose_the_answer
+        with pytest.raises(ConnectionResetError):
+            await webhooks_mod.create_webhook(
+                _registration_body(), {"sub": "x", "role": "admin"}, db, _CREDENTIALS
+            )
+
+    [sub] = await _subscriptions(session_factory)
+    assert fake_secrets.data == {sub.signing_key_id: {"hmac_key": KEY}}
+    assert [m for m, _, _ in fake_secrets.calls] == ["POST"]
+    [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
+    assert record.action == "webhook_signing_key_kept"
+    assert record.webhook_id == str(sub.id)
+
+
+class _HangingCommit(_FailingCommit):
+    """A session whose commit never finishes, so the test can cancel the request
+    while it runs."""
+
+    def __init__(self):
+        super().__init__()
+        self.committing = asyncio.Event()
+
+    async def commit(self):
+        self.committing.set()
+        await asyncio.Event().wait()
+
+
+async def test_a_request_cancelled_at_the_commit_still_removes_the_stored_key(
+    fake_secrets, monkeypatch
+):
+    """CancelledError is not an Exception. A registration cancelled while its row
+    is committed still removes the stored key, even when a second cancellation
+    arrives while the removal is in flight, and then the cancellation propagates."""
+    deleting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_delete(*args, **kwargs):
+        if args[1] == "DELETE":
+            deleting.set()
+            await release.wait()
+        return await fake_secrets(*args, **kwargs)
+
+    monkeypatch.setattr(signing_keys, "call_service", _slow_delete)
+    db = _HangingCommit()
+    task = asyncio.create_task(
+        webhooks_mod.create_webhook(
+            _registration_body(), {"sub": "x", "role": "admin"}, db, _CREDENTIALS
+        )
+    )
+    await asyncio.wait_for(db.committing.wait(), timeout=5)
+    task.cancel()
+    await asyncio.wait_for(deleting.wait(), timeout=5)
+    task.cancel()
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert db.rolled_back
+    assert fake_secrets.data == {}
+    assert [m for m, _, _ in fake_secrets.calls] == ["POST", "DELETE"]
+
+
+async def test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_and_propagates(
+    fake_secrets, monkeypatch
+):
+    """The commit raised an ordinary error and the request is cancelled while the
+    stored key is being removed: the removal still finishes, and the cancellation,
+    not the commit's error, is what the caller sees."""
+    deleting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_delete(*args, **kwargs):
+        if args[1] == "DELETE":
+            deleting.set()
+            await release.wait()
+        return await fake_secrets(*args, **kwargs)
+
+    monkeypatch.setattr(signing_keys, "call_service", _slow_delete)
+    task = asyncio.create_task(
+        webhooks_mod.create_webhook(
+            _registration_body(), {"sub": "x", "role": "admin"}, _FailingCommit(), _CREDENTIALS
+        )
+    )
+    await asyncio.wait_for(deleting.wait(), timeout=5)
+    task.cancel()
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert fake_secrets.data == {}
+    assert [m for m, _, _ in fake_secrets.calls] == ["POST", "DELETE"]
 
 
 # --- deletion through the route -------------------------------------------------
@@ -584,8 +811,8 @@ async def test_delete_of_a_key_already_gone_still_deletes_the_row(session_factor
 
 @pytest.mark.parametrize(
     "failure",
-    [{"down": "DELETE"}, {"answer": 503}, {"answer": 409}, {"answer": 500}],
-    ids=["unreachable", "503", "409", "500"],
+    [{"down": "DELETE"}, {"answer": 503}, {"answer": 500}, {"answer": 401}, {"answer": 403}],
+    ids=["unreachable", "503", "500", "401", "403"],
 )
 async def test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed(
     session_factory, fake_secrets, caplog, failure
@@ -613,6 +840,42 @@ async def test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed(
     assert record.webhook_id == created["id"]
 
 
+async def test_delete_of_a_key_in_use_is_409_and_deletes_nothing(
+    session_factory, fake_secrets, caplog
+):
+    """The secrets service refuses to delete a secret a hypervisor references
+    (OPS-SECRET-13). That is not an outage, so it is not 503: the answer is 409
+    with fixed wording (never the upstream detail), nothing is deleted, and the
+    subscription is deleted once the key is released."""
+    token = _admin_token()
+    async with _client(session_factory) as c:
+        created = (await _register(c, token, secret=KEY)).json()
+        [sub] = await _subscriptions(session_factory)
+        fake_secrets.in_use.add(sub.signing_key_id)
+        stored = dict(fake_secrets.data)
+        caplog.set_level(logging.WARNING, logger="app.routers.webhooks")
+        refused = await c.delete(
+            f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {token}"}
+        )
+        still = await c.get(
+            f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {token}"}
+        )
+        fake_secrets.in_use.clear()
+        deleted = await c.delete(
+            f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {token}"}
+        )
+    assert refused.status_code == 409
+    assert refused.json() == {"detail": IN_USE}
+    assert still.status_code == 200
+    assert fake_secrets.data == {}
+    assert stored == {sub.signing_key_id: {"hmac_key": KEY}}
+    [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
+    assert record.action == "webhook_signing_key_in_use"
+    assert record.webhook_id == created["id"]
+    assert deleted.status_code == 204
+    assert await _subscriptions(session_factory) == []
+
+
 async def test_delete_of_a_row_without_a_key_id_calls_no_secrets_route(
     session_factory, fake_secrets
 ):
@@ -631,14 +894,89 @@ async def test_delete_of_a_row_without_a_key_id_calls_no_secrets_route(
 
 
 async def test_delete_direct_503_raises_with_the_fixed_detail(session_factory, fake_secrets):
-    key_id = fake_secrets.put(KEY)
-    target = await _target_with_key(session_factory, key_id)
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
     fake_secrets.answer["DELETE"] = (503, None)
     async with session_factory() as db:
         with pytest.raises(HTTPException) as caught:
             await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db, _CREDENTIALS)
     assert caught.value.status_code == 503
     assert caught.value.detail == UNAVAILABLE
+
+
+# --- resuming a subscription ------------------------------------------------------
+
+
+async def _keyless_subscription(session_factory) -> WebhookSubscription:
+    """A row as migration 0003 leaves it: paused, with no signing key."""
+    async with session_factory() as s:
+        sub = WebhookSubscription(
+            target_url="https://recv.example/hook",
+            event_types=["reservation.created"],
+            is_active=False,
+        )
+        s.add(sub)
+        await s.commit()
+        return sub
+
+
+async def test_resuming_a_subscription_without_a_key_is_409_and_changes_nothing(
+    session_factory, fake_secrets, caplog
+):
+    sub = await _keyless_subscription(session_factory)
+    caplog.set_level(logging.WARNING, logger="app.routers.webhooks")
+    token = _admin_token()
+    async with _client(session_factory) as c:
+        resp = await c.patch(
+            f"/webhooks/{sub.id}",
+            json={"is_active": True},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        paused_again = await c.patch(
+            f"/webhooks/{sub.id}",
+            json={"is_active": False},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": NO_KEY}
+    [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
+    assert record.action == "webhook_resume_refused"
+    assert record.webhook_id == str(sub.id)
+    [row] = await _subscriptions(session_factory)
+    assert row.is_active is False
+    # Pausing it again is allowed: only a resume is refused.
+    assert paused_again.status_code == 200
+    assert fake_secrets.calls == []
+
+
+async def test_resuming_a_subscription_with_a_key_is_allowed(session_factory, fake_secrets):
+    token = _admin_token()
+    async with _client(session_factory) as c:
+        created = (await _register(c, token)).json()
+        headers = {"Authorization": f"Bearer {token}"}
+        paused = await c.patch(
+            f"/webhooks/{created['id']}", json={"is_active": False}, headers=headers
+        )
+        resumed = await c.patch(
+            f"/webhooks/{created['id']}", json={"is_active": True}, headers=headers
+        )
+    assert (paused.status_code, resumed.status_code) == (200, 200)
+    assert resumed.json()["is_active"] is True
+
+
+async def test_resume_direct_without_a_key_raises_before_any_change(session_factory):
+    from app.schemas.webhook import WebhookUpdate
+
+    sub = await _keyless_subscription(session_factory)
+    async with session_factory() as db:
+        with pytest.raises(HTTPException) as caught:
+            await webhooks_mod.update_webhook(
+                sub.id, WebhookUpdate(is_active=True), {"role": "admin"}, db
+            )
+        assert caught.value.status_code == 409
+        assert caught.value.detail == NO_KEY
+        assert not db.dirty
+    [row] = await _subscriptions(session_factory)
+    assert row.is_active is False
 
 
 # --- delivery ------------------------------------------------------------------
@@ -648,8 +986,8 @@ async def test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it(
     session_factory, fake_secrets, monkeypatch
 ):
     calls = _install_fake_post(monkeypatch)
-    key_id = fake_secrets.put(KEY)
-    target = await _target_with_key(session_factory, key_id)
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    key_id = target.signing_key_id
 
     assert await _deliver(session_factory, target) == "delivered"
 
@@ -663,20 +1001,32 @@ async def test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it(
 
 @pytest.mark.parametrize(
     "case",
-    ["deleted-in-secrets", "no-key-id", "empty-value", "value-replaced-without-field"],
+    [
+        "deleted-in-secrets",
+        "no-key-id",
+        "empty-value",
+        "value-replaced-without-field",
+        "another-subscriptions-key",
+        "an-unrelated-secret",
+    ],
 )
 async def test_a_key_that_is_gone_fails_the_delivery_without_sending(
     session_factory, fake_secrets, monkeypatch, caplog, case
 ):
     calls = _install_fake_post(monkeypatch)
-    key_id = None if case == "no-key-id" else fake_secrets.put(KEY)
+    subscription_id = uuid.uuid4()
+    key_id = None if case == "no-key-id" else fake_secrets.put(KEY, subscription_id)
     if case == "deleted-in-secrets":
         fake_secrets.data.clear()
     elif case == "empty-value":
         fake_secrets.data[key_id] = {"hmac_key": ""}
     elif case == "value-replaced-without-field":
         fake_secrets.data[key_id] = {"other": KEY}
-    target = await _target_with_key(session_factory, key_id)
+    elif case == "another-subscriptions-key":
+        fake_secrets.names[key_id] = signing_keys.signing_key_name(uuid.uuid4())
+    elif case == "an-unrelated-secret":
+        fake_secrets.names[key_id] = "hypervisor-credential"
+    target = await _target_with_key(session_factory, key_id, subscription_id)
     caplog.set_level(logging.WARNING, logger="app.services.delivery")
 
     assert await _deliver(session_factory, target) == "failed"
@@ -703,7 +1053,7 @@ async def test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_fo
     session_factory, fake_secrets, monkeypatch, caplog, failure
 ):
     calls = _install_fake_post(monkeypatch)
-    target = await _target_with_key(session_factory, fake_secrets.put(KEY))
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
     if "down" in failure:
         fake_secrets.down.add("GET")
     else:
@@ -760,9 +1110,9 @@ async def test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_w
     first is delivered, the message is NAK'd, and the redelivery (key readable again)
     sends the second without sending the first twice."""
     calls = _install_fake_post(monkeypatch)
-    first = await _target_with_key(session_factory, fake_secrets.put("key-one"))
-    second_key = fake_secrets.put("key-two")
-    second = await _target_with_key(session_factory, second_key)
+    first = await _keyed_target(session_factory, fake_secrets, "key-one")
+    second = await _keyed_target(session_factory, fake_secrets, "key-two")
+    second_key = second.signing_key_id
     payload = json.dumps({"event": "reservation.created", "event_id": "evt-retry"}).encode()
 
     fake_secrets.failing_reads.add(second_key)
@@ -800,7 +1150,7 @@ async def test_a_key_still_unavailable_at_the_last_delivery_is_dead_lettered(
     session_factory, fake_secrets, monkeypatch
 ):
     calls = _install_fake_post(monkeypatch)
-    await _target_with_key(session_factory, fake_secrets.put(KEY))
+    await _keyed_target(session_factory, fake_secrets, KEY)
     fake_secrets.down.add("GET")
     payload = json.dumps({"event": "reservation.created", "event_id": "evt-dlq"}).encode()
     msg = _Msg(payload, num_delivered=nats_consumer.NATS_MAX_DELIVER)
@@ -890,7 +1240,7 @@ async def test_a_refused_destination_reads_no_key(session_factory, fake_secrets,
 
     calls = _install_fake_post(monkeypatch)
     monkeypatch.setattr(destination, "resolver", lambda _host: ["10.0.0.5"])
-    target = await _target_with_key(session_factory, fake_secrets.put(KEY))
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
 
     assert await _deliver(session_factory, target) == "failed"
 

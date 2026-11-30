@@ -157,7 +157,9 @@ async def test_update_webhook_direct_toggles_is_active(session_factory):
 
     async with session_factory() as db:
         sub = WebhookSubscription(
-            target_url="https://x.example/h", event_types=["reservation.created"]
+            target_url="https://x.example/h",
+            event_types=["reservation.created"],
+            signing_key_id=uuid.uuid4(),
         )
         db.add(sub)
         await db.commit()
@@ -360,7 +362,7 @@ async def test_list_deliveries_direct_clamps_limit_above_500(session_factory):
 # --- echo sink delay and hit counter (issue #944) ------------------------------
 
 
-def _sink_request(body: bytes):
+def _sink_request(body: bytes, signature: str | None = None):
     from starlette.requests import Request
 
     sent = False
@@ -372,10 +374,42 @@ def _sink_request(body: bytes):
         sent = True
         return {"type": "http.request", "body": body, "more_body": False}
 
+    headers = [] if signature is None else [(b"x-herd-signature", signature.encode())]
     return Request(
-        {"type": "http", "method": "POST", "path": "/webhooks/echo", "headers": []},
+        {"type": "http", "method": "POST", "path": "/webhooks/echo", "headers": headers},
         receive=_receive,
     )
+
+
+async def test_echo_receiver_records_each_distinct_signature_per_event_id():
+    """Issue #1106: the sink keeps the distinct signature headers each event_id
+    arrived with, in arrival order, so a live test can check the key a delivery
+    was signed with; at most 16 per id, the oldest dropped, and none for an id
+    the hit table no longer holds."""
+    webhooks_mod._sink_hits.clear()
+    webhooks_mod._sink_signatures.clear()
+    body = json.dumps({"event_id": "evt-s"}).encode()
+    admin = _payload()
+
+    for signature in ("sha256=aa", "sha256=bb", "sha256=aa", None):
+        await webhooks_mod.echo_receiver(_sink_request(body, signature))
+    assert await webhooks_mod.echo_hits("evt-s", admin) == {
+        "event_id": "evt-s",
+        "count": 4,
+        "signatures": ["sha256=aa", "sha256=bb"],
+    }
+
+    for i in range(webhooks_mod._SINK_SIGNATURES_MAX_PER_EVENT + 2):
+        await webhooks_mod.echo_receiver(_sink_request(body, f"sha256={i:02x}"))
+    kept = (await webhooks_mod.echo_hits("evt-s", admin))["signatures"]
+    assert len(kept) == webhooks_mod._SINK_SIGNATURES_MAX_PER_EVENT
+    assert kept[-1] == f"sha256={webhooks_mod._SINK_SIGNATURES_MAX_PER_EVENT + 1:02x}"
+    assert "sha256=aa" not in kept
+
+    for i in range(webhooks_mod._SINK_HITS_MAX_KEYS):
+        await webhooks_mod.echo_receiver(_sink_request(json.dumps({"event_id": str(i)}).encode()))
+    assert "evt-s" not in webhooks_mod._sink_signatures
+    assert (await webhooks_mod.echo_hits("evt-s", admin))["signatures"] == []
 
 
 async def test_echo_receiver_counts_arrivals_per_event_id():
@@ -387,7 +421,11 @@ async def test_echo_receiver_counts_arrivals_per_event_id():
     await webhooks_mod.echo_receiver(_sink_request(b'{"event_id": "evt-2"}'))
 
     admin = _payload()
-    assert (await webhooks_mod.echo_hits("evt-1", admin)) == {"event_id": "evt-1", "count": 2}
+    assert (await webhooks_mod.echo_hits("evt-1", admin)) == {
+        "event_id": "evt-1",
+        "count": 2,
+        "signatures": [],
+    }
     assert (await webhooks_mod.echo_hits("evt-2", admin))["count"] == 1
     assert (await webhooks_mod.echo_hits("never-sent", admin))["count"] == 0
 
@@ -504,6 +542,7 @@ async def test_echo_receiver_accepts_a_direct_in_network_delivery():
     from httpx import ASGITransport, AsyncClient
 
     webhooks_mod._sink_hits.clear()
+    webhooks_mod._sink_signatures.clear()
     body = json.dumps({"event_id": "evt-direct"}).encode()
     async with AsyncClient(transport=ASGITransport(app=_sink_app()), base_url="http://t") as c:
         resp = await c.post(
@@ -514,6 +553,7 @@ async def test_echo_receiver_accepts_a_direct_in_network_delivery():
     assert resp.status_code == 200
     assert resp.json() == {"ok": True, "received_bytes": len(body)}
     assert webhooks_mod._sink_hits["evt-direct"] == 1
+    assert webhooks_mod._sink_signatures["evt-direct"] == ["sha256=00"]
 
 
 async def test_echo_hits_requires_an_admin_token():
@@ -538,4 +578,4 @@ async def test_echo_hits_requires_an_admin_token():
     assert user.status_code == 403
     assert user.json() == {"detail": "Admin or superadmin role required"}
     assert admin.status_code == 200
-    assert admin.json() == {"event_id": "evt-h", "count": 3}
+    assert admin.json() == {"event_id": "evt-h", "count": 3, "signatures": []}

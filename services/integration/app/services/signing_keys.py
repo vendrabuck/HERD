@@ -1,26 +1,30 @@
 """Webhook signing keys, kept in the secrets service (issue #1106, ADR 0003).
 
 A webhook subscription row holds only `signing_key_id`, the id of a secret in the
-secrets service whose data is `{"hmac_key": <key>}`. The key itself is never
-written to the integration schema, a log line, an exception message, or any
-answer but the show-once creation response.
+secrets service whose data is `{"hmac_key": <key>}`. The integration service never
+writes the key to its schema, a log line, or an exception message, and no answer of
+this service but the show-once creation response carries it (the secrets service's
+own reveal routes return it, see below).
 
 - `store_signing_key` writes the key through the secrets service's admin route
   `POST /secrets`, carrying the registering admin's own token, under the name
   `webhook-signing-key-<subscription id>`.
 - `fetch_signing_key` reads it for one delivery through
-  `GET /internal/secrets/{id}/value` with `INTERNAL_API_TOKEN`. Nothing caches
+  `GET /internal/secrets/{id}/value` with `INTERNAL_API_TOKEN`, and uses it only
+  when the secret's name is this subscription's key name. Nothing caches
   it: every delivery reads the key afresh, as execution reads a hypervisor
   credential for each recipe run, so a key replaced or deleted in the secrets
   service binds at the next delivery and the cleartext lives only in memory
   while one delivery is signed.
 - `delete_signing_key` removes it through `DELETE /secrets/{id}`, carrying the
-  deleting admin's token. A 404 counts as removed.
+  deleting admin's token. A 404 counts as removed; a 409 (a hypervisor references
+  the secret, OPS-SECRET-13) is SigningKeyInUse.
 
 The stored key is an ordinary secret: an admin can list, reveal, replace, or delete it
-through the secrets service's own routes (OPS-SECRET-5 to OPS-SECRET-12). A replaced
-value is read by the next delivery; a deleted one makes each later delivery a
-`failed` row (`signing key not found`).
+through the secrets service's own routes (OPS-SECRET-5 to OPS-SECRET-12), and a caller
+with the internal token can read it (OPS-SECRET-9). A replaced value is read by the
+next delivery; a deleted one makes each later delivery a `failed` row (`signing key
+not found`).
 
 Every call goes through `herd_common.internal_client.call_service` and every body
 is read through `herd_common.upstream_body.read_json_body`. Each failure is one of
@@ -66,6 +70,11 @@ class SigningKeyStoreError(_ReasonError):
     summary = "signing key store failed"
 
 
+class SigningKeyInUse(SigningKeyStoreError):
+    """The secrets service refused to remove the key with 409: a hypervisor
+    references the secret (OPS-SECRET-13). Its detail is not read."""
+
+
 class SigningKeyUnavailable(_ReasonError):
     """The key could not be read now: the secrets service was unreachable, timed
     out, refused the internal token, answered 5xx or another unexpected status, or
@@ -76,8 +85,9 @@ class SigningKeyUnavailable(_ReasonError):
 
 class SigningKeyMissing(_ReasonError):
     """The key is gone or holds no usable value: no key id on the row, a 404 or 409
-    (stored data unreadable, OPS-SECRET-19) from the secrets service, or a value
-    that is missing, not text, or empty. Not retried."""
+    (stored data unreadable, OPS-SECRET-19) from the secrets service, a secret
+    whose name is not this subscription's key name, or a value that is missing,
+    not text, or empty. Not retried."""
 
     summary = "signing key missing"
 
@@ -86,9 +96,12 @@ def _transport_reason(exc: Exception) -> str:
     return f"unreachable, {type(exc).__name__}"
 
 
-async def fetch_signing_key(key_id: uuid.UUID | None) -> str:
-    """Return the key stored under `key_id`, or raise SigningKeyUnavailable or
-    SigningKeyMissing. Never returns an empty string."""
+async def fetch_signing_key(key_id: uuid.UUID | None, subscription_id: uuid.UUID) -> str:
+    """Return the key stored under `key_id` for the subscription `subscription_id`,
+    or raise SigningKeyUnavailable or SigningKeyMissing. Never returns an empty
+    string. A secret whose name is not `signing_key_name(subscription_id)` is not
+    this subscription's key (the id was pointed at another secret), so it counts
+    as missing and is never used to sign."""
     if key_id is None:
         raise SigningKeyMissing("no key id")
     failure: _ReasonError | None = None
@@ -118,6 +131,8 @@ async def fetch_signing_key(key_id: uuid.UUID | None) -> str:
         failure = SigningKeyUnavailable(exc.reason)
     if failure is not None:
         raise failure
+    if body.get("name") != signing_key_name(subscription_id):
+        raise SigningKeyMissing("name mismatch")
     data = body.get("data")
     value = data.get(SIGNING_KEY_FIELD) if isinstance(data, dict) else None
     if not isinstance(value, str) or not value:
@@ -168,8 +183,8 @@ async def store_signing_key(subscription_id: uuid.UUID, key: str, authorization:
 
 async def delete_signing_key(key_id: uuid.UUID, authorization: str) -> None:
     """Remove the key from the secrets service as the admin `authorization` names.
-    A 204 or a 404 (already gone) returns; anything else raises
-    SigningKeyStoreError."""
+    A 204 or a 404 (already gone) returns; a 409 raises SigningKeyInUse; anything
+    else raises SigningKeyStoreError."""
     failure: SigningKeyStoreError | None = None
     try:
         resp = await call_service(
@@ -183,5 +198,7 @@ async def delete_signing_key(key_id: uuid.UUID, authorization: str) -> None:
         failure = SigningKeyStoreError(_transport_reason(exc))
     if failure is not None:
         raise failure
+    if resp.status_code == 409:
+        raise SigningKeyInUse("HTTP 409")
     if resp.status_code not in (204, 404):
         raise SigningKeyStoreError(f"HTTP {resp.status_code}")

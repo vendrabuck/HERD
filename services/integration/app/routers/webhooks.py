@@ -15,6 +15,7 @@ from collections import OrderedDict
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import make_auth_dependencies
+from herd_common.webhooks import WEBHOOK_SIGNATURE_HEADER
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +32,7 @@ from app.schemas.webhook import (
 from app.services.destination import TARGET_NOT_PUBLIC_DETAIL, destination_allowed, target_host
 from app.services.signing_keys import (
     KEY_STORE_UNAVAILABLE_DETAIL,
+    SigningKeyInUse,
     SigningKeyStoreError,
     delete_signing_key,
     signing_key_name,
@@ -49,6 +51,16 @@ router = APIRouter(prefix="/webhooks", tags=["v1-webhooks"])
 # when a signing key is stored or removed (issue #1106). require_admin has
 # already validated it.
 bearer_scheme = HTTPBearer()
+
+# Issue #1106: a subscription migration 0003 paused has no signing key, so a
+# resume would only turn every matching event into a `failed` row.
+NO_SIGNING_KEY_DETAIL = "This subscription has no signing key; delete it and register it again"
+# The secrets service refuses to delete a secret a hypervisor references
+# (OPS-SECRET-13); the upstream detail is never relayed.
+SIGNING_KEY_IN_USE_DETAIL = (
+    "The signing key of this subscription is in use elsewhere in the secrets service; "
+    "release it there first, then delete the subscription again"
+)
 
 
 def _forwarded_authorization(credentials: HTTPAuthorizationCredentials) -> str:
@@ -80,9 +92,9 @@ async def create_webhook(
     The signing key is stored in the secrets service first (issue #1106); the
     subscription row keeps only its id. When the secrets service cannot store
     it, the answer is 503 and nothing is stored. When the row cannot be written
-    after the key was stored, the key is removed again before the error
-    propagates; a removal that fails is logged with the subscription id, which
-    names the leftover secret."""
+    after the key was stored (the commit raised, or the request was cancelled
+    while it ran), _settle_unwritten_registration runs to its end, shielded from
+    cancellation, before the error propagates."""
     if not await destination_allowed(body.target_url, settings.webhook_allowed_hosts):
         logger.warning(
             "Webhook registration refused: host %r does not resolve to an allowed address",
@@ -116,9 +128,10 @@ async def create_webhook(
     db.add(sub)
     try:
         await db.commit()
-    except Exception:
-        await db.rollback()
-        await _remove_orphaned_key(subscription_id, key_id, authorization)
+    except (Exception, asyncio.CancelledError):
+        await _run_to_completion(
+            _settle_unwritten_registration(db, subscription_id, key_id, authorization)
+        )
         raise
     await db.refresh(sub)
     return WebhookCreated(
@@ -131,6 +144,65 @@ async def create_webhook(
         created_at=sub.created_at,
         secret=signing_value,
     )
+
+
+async def _run_to_completion(work) -> None:
+    """Await `work` to its end whatever cancellations arrive meanwhile, then raise
+    CancelledError if any did. A cancelled request would otherwise stop the
+    cleanup at its first await and leave the stored key behind with no log line
+    (CancelledError is not an Exception)."""
+    task = asyncio.ensure_future(work)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _settle_unwritten_registration(
+    db: AsyncSession, subscription_id: uuid.UUID, key_id: uuid.UUID, authorization: str
+) -> None:
+    """The commit of a new subscription raised or was cancelled after its key was
+    stored. Its outcome is not known: a connection lost after the server
+    committed leaves the row written. The row is read again by id; the key is
+    removed only when the read finds no row, and kept (and logged) when the row
+    exists or the read fails, since deleting a written row's key would fail every
+    delivery to it. One case stays open: a commit the server is still completing
+    when the read runs is not yet visible to it, so that row loses its key."""
+    try:
+        await db.rollback()
+    except Exception:
+        # The read below tells whether anything was written.
+        pass
+    try:
+        found = await db.execute(
+            select(WebhookSubscription.id).where(WebhookSubscription.id == subscription_id)
+        )
+        written = found.first() is not None
+    except Exception as exc:
+        logger.error(
+            "Webhook registration failed after its signing key was stored, and whether "
+            "the subscription was written could not be read (%s); the key is kept. If no "
+            "subscription %s exists, delete the secret named %s",
+            type(exc).__name__,
+            subscription_id,
+            signing_key_name(subscription_id),
+            extra={"action": "webhook_signing_key_orphaned", "webhook_id": str(subscription_id)},
+        )
+        return
+    if written:
+        logger.warning(
+            "Webhook registration answered an error, but subscription %s was written; "
+            "its signing key is kept",
+            subscription_id,
+            extra={"action": "webhook_signing_key_kept", "webhook_id": str(subscription_id)},
+        )
+        return
+    await _remove_orphaned_key(subscription_id, key_id, authorization)
 
 
 async def _remove_orphaned_key(subscription_id: uuid.UUID, key_id: uuid.UUID, authorization: str):
@@ -188,12 +260,22 @@ async def update_webhook(
     nothing else; the delivery history is kept. A paused subscription receives no
     event handled after the change, and nothing is queued for it: resuming does
     not replay the events it missed. A delivery already under way when the
-    subscription is paused finishes its attempts and is recorded."""
+    subscription is paused finishes its attempts and is recorded.
+
+    A resume of a subscription with no signing key (one migration 0003 paused,
+    issue #1106) is refused with 409 and changes nothing."""
     # Issue #1078. The pause binds at load_matching_targets (active rows only);
     # deliver_one does not re-read is_active, so an in-flight fan-out finishes.
     sub = await db.get(WebhookSubscription, webhook_id)
     if sub is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
+    if body.is_active and sub.signing_key_id is None:
+        logger.warning(
+            "Webhook subscription %s not resumed: it has no signing key",
+            sub.id,
+            extra={"action": "webhook_resume_refused", "webhook_id": str(sub.id)},
+        )
+        raise HTTPException(status_code=409, detail=NO_SIGNING_KEY_DETAIL)
     sub.is_active = body.is_active
     await db.commit()
     await db.refresh(sub)
@@ -223,9 +305,11 @@ async def delete_webhook(
 
     The key is removed from the secrets service first (issue #1106); a key the
     secrets service no longer has counts as removed. When the secrets service
-    cannot remove it (unreachable, or any answer but 204 or 404), the answer is
-    503 and nothing is deleted, so a subscription is never deleted while its key
-    stays behind. The secrets service's own delete asks inventory whether a
+    refuses because a hypervisor references the key (its 409, OPS-SECRET-13), the
+    answer is 409 with fixed wording; when it cannot remove it for any other
+    reason (unreachable, or any answer but 204, 404, or 409), the answer is 503.
+    Either way nothing is deleted, so a subscription is never deleted while its
+    key stays behind. The secrets service's own delete asks inventory whether a
     hypervisor references the secret (OPS-SECRET-14), so an unreachable inventory
     refuses this delete with 503 too."""
     sub = await db.get(WebhookSubscription, webhook_id)
@@ -234,6 +318,13 @@ async def delete_webhook(
     if sub.signing_key_id is not None:
         try:
             await delete_signing_key(sub.signing_key_id, _forwarded_authorization(credentials))
+        except SigningKeyInUse:
+            logger.warning(
+                "Webhook delete refused: the signing key is in use elsewhere in the secrets "
+                "service",
+                extra={"action": "webhook_signing_key_in_use", "webhook_id": str(sub.id)},
+            )
+            raise HTTPException(status_code=409, detail=SIGNING_KEY_IN_USE_DETAIL) from None
         except SigningKeyStoreError as exc:
             logger.warning(
                 "Webhook delete refused: the signing key could not be removed (%s)",
@@ -281,9 +372,14 @@ SINK_MAX_DELAY_MS = 10_000
 # redelivered fan-out's second POST.
 _SINK_HITS_MAX_KEYS = 1000
 _sink_hits: "OrderedDict[str, int]" = OrderedDict()
+# The distinct signature headers each event_id arrived with, in arrival order, so a
+# live test can check a delivery was signed with the key it registered (issue
+# #1106). Kept for the same ids as _sink_hits, at most this many per id.
+_SINK_SIGNATURES_MAX_PER_EVENT = 16
+_sink_signatures: dict[str, list[str]] = {}
 
 
-def _record_sink_hit(body: bytes) -> None:
+def _record_sink_hit(body: bytes, signature: str | None = None) -> None:
     try:
         event_id = json.loads(body).get("event_id")
     except (ValueError, AttributeError):
@@ -291,8 +387,13 @@ def _record_sink_hit(body: bytes) -> None:
     if not isinstance(event_id, str):
         return
     _sink_hits[event_id] = _sink_hits.pop(event_id, 0) + 1
+    seen = _sink_signatures.setdefault(event_id, [])
+    if signature is not None and signature not in seen:
+        seen.append(signature)
+        del seen[:-_SINK_SIGNATURES_MAX_PER_EVENT]
     while len(_sink_hits) > _SINK_HITS_MAX_KEYS:
-        _sink_hits.popitem(last=False)
+        dropped, _ = _sink_hits.popitem(last=False)
+        _sink_signatures.pop(dropped, None)
 
 
 @test_sink_router.post("/echo", include_in_schema=False)
@@ -312,7 +413,7 @@ async def echo_receiver(request: Request, delay_ms: int = 0):
         )
         raise HTTPException(status_code=403, detail=SINK_GATEWAY_REFUSED_DETAIL)
     body = await request.body()
-    _record_sink_hit(body)
+    _record_sink_hit(body, request.headers.get(WEBHOOK_SIGNATURE_HEADER))
     delay = max(0, min(delay_ms, SINK_MAX_DELAY_MS))
     if delay:
         await asyncio.sleep(delay / 1000)
@@ -321,10 +422,15 @@ async def echo_receiver(request: Request, delay_ms: int = 0):
 
 @test_sink_router.get("/echo/hits", include_in_schema=False)
 async def echo_hits(event_id: str, _payload: dict = Depends(require_admin)):
-    """How many POSTs the sink has received whose JSON body carried `event_id`.
+    """How many POSTs the sink has received whose JSON body carried `event_id`, and
+    the distinct signature headers they carried, in arrival order.
 
     Admin only (issue #1107), the same gate as every subscription route."""
-    return {"event_id": event_id, "count": _sink_hits.get(event_id, 0)}
+    return {
+        "event_id": event_id,
+        "count": _sink_hits.get(event_id, 0),
+        "signatures": list(_sink_signatures.get(event_id, [])) if event_id in _sink_hits else [],
+    }
 
 
 @router.get("/{webhook_id}/deliveries", response_model=list[WebhookDeliveryResponse])

@@ -142,7 +142,7 @@ async def deliver_one(
             )
 
         try:
-            signing_value = await fetch_signing_key(target.signing_key_id)
+            signing_value = await fetch_signing_key(target.signing_key_id, target.id)
         except SigningKeyMissing as exc:
             logger.warning(
                 "Webhook delivery to subscription %s not sent: its signing key is gone (%s)",

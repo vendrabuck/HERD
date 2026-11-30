@@ -5,7 +5,8 @@ The upgrade and the downgrade run for real through Alembic's Operations against 
 in-memory SQLite database (the shape of reservations'
 `test_purpose_suggestion_unusable_reset_migration.py`), once with no schema and once
 with the table in an attached database named like the deployed schema, beside a decoy
-table of the same name in `main` that must be left alone. The Postgres run is
+table of the same name in `main` that must be left alone, and once with the column
+drop skipped so the overwrite that precedes it can be read. The Postgres run is
 recorded in the PR (no integration live-Postgres suite exists).
 """
 
@@ -107,6 +108,43 @@ def test_upgrade_drops_the_key_column_pauses_every_row_and_adds_the_key_id(
         decoy_columns, decoy_rows = _table(engine, "main.")
         assert "secret" in decoy_columns
         assert {r[2] for r in decoy_rows} == _KEYS
+
+
+class _DropColumnSkipped:
+    """Alembic's `op` with `drop_column` recorded instead of run, so the values the
+    upgrade left in the `secret` column can be read."""
+
+    def __init__(self, real):
+        self._real = real
+        self.dropped: list[tuple[str, str]] = []
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def drop_column(self, table_name, column_name, **_kw):
+        self.dropped.append((table_name, column_name))
+
+
+@pytest.mark.parametrize("schema", [None, "integration"], ids=["no-schema", "schema"])
+def test_upgrade_empties_every_stored_key_before_it_drops_the_column(
+    make_engine, monkeypatch, schema
+):
+    """On Postgres `DROP COLUMN` only marks the column dropped: the live row
+    versions keep the bytes until each row is rewritten. The upgrade's own
+    overwrite is what removes the key from every live row, so it is checked with
+    the drop skipped."""
+    migration = _load(monkeypatch, schema)
+    recorder = _DropColumnSkipped(migration.op)
+    monkeypatch.setattr(migration, "op", recorder)
+    engine = make_engine(schema)
+    prefix = f"{schema}." if schema else ""
+
+    _run(engine, migration.upgrade)
+
+    assert recorder.dropped == [("webhook_subscriptions", "secret")]
+    columns, rows = _table(engine, prefix)
+    secret_at = columns.index("secret")
+    assert [r[secret_at] for r in rows] == ["", "", ""]
 
 
 @pytest.mark.parametrize("schema", [None, "integration"], ids=["no-schema", "schema"])

@@ -25,6 +25,8 @@ are registrable only because docker-compose.override.yml names `integration` and
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -433,7 +435,7 @@ async def test_echo_sink_is_closed_through_the_gateway(admin_client, user_client
     as_admin = await admin_client.get("/v1/webhooks/echo/hits", params={"event_id": event_id})
     assert as_admin.status_code == 200, as_admin.text
     # The refused POSTs were never counted.
-    assert as_admin.json() == {"event_id": event_id, "count": 0}
+    assert as_admin.json() == {"event_id": event_id, "count": 0, "signatures": []}
 
 
 async def test_deleting_a_subscription_deletes_its_ledger_rows(admin_client):
@@ -480,9 +482,11 @@ async def test_signing_key_lives_in_the_secrets_service(admin_client, fresh_devi
     secret in the secrets service and the integration schema holds only its id.
 
     Registration with an explicit key stores it as `webhook-signing-key-<id>`; no
-    row of either integration table, read as text, contains the key; a delivery is
-    signed with it (the delivered row proves the read over the internal route); and
-    the delete removes the secret as well as the subscription.
+    row of either integration table, read as text, contains the key; the echo sink
+    received the event with `X-HERD-Signature` equal to the HMAC of the published
+    bytes under that key (INTEG-SINK-3 records each distinct signature per event, so
+    a neighboring subscription's delivery of the same event cannot satisfy the
+    check); and the delete removes the secret as well as the subscription.
     """
     signing_key = f"it-1106-{uuid.uuid4().hex}"
     resp = await admin_client.post(
@@ -517,6 +521,17 @@ async def test_signing_key_lives_in_the_secrets_service(admin_client, fresh_devi
             admin_client, webhook_id, {"delivered"}, event_id=payload["event_id"]
         )
         assert [r["status"] for r in rows] == ["delivered"], rows
+        # _publish_health_event sends exactly json.dumps(payload).encode(), and the
+        # delivery POSTs the consumed bytes unchanged (INTEG-HOOK-12). The HMAC is
+        # computed here as herd_common.webhooks.sign_body does, since herd_common is
+        # not importable from this suite.
+        published = json.dumps(payload).encode()
+        expected = "sha256=" + hmac.new(signing_key.encode(), published, hashlib.sha256).hexdigest()
+        hits = await admin_client.get(
+            "/v1/webhooks/echo/hits", params={"event_id": payload["event_id"]}
+        )
+        assert hits.status_code == 200, hits.text
+        assert expected in hits.json()["signatures"], hits.json()
 
         for table in ("webhook_subscriptions", "webhook_deliveries"):
             leaked = _psql(

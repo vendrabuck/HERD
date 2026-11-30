@@ -270,11 +270,13 @@ def _install_fake_httpx(monkeypatch, *, status_code=None, raise_exc=None):
 
 
 async def _target(session_factory, url: str) -> Target:
+    subscription_id = uuid.uuid4()
     async with session_factory() as s:
         sub = WebhookSubscription(
+            id=subscription_id,
             target_url=url,
             event_types=["reservation.created"],
-            signing_key_id=signing_keys.call_service.put("k"),
+            signing_key_id=signing_keys.call_service.put("k", subscription_id),
         )
         s.add(sub)
         await s.commit()

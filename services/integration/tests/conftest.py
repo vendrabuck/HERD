@@ -38,12 +38,15 @@ class FakeSecretsService:
     answers: `POST /secrets` (201 with the new id, 409 on a taken name),
     `GET /internal/secrets/{id}/value` (403 without the configured internal token,
     404 for an unknown id, else `{id, name, data}`), and `DELETE /secrets/{id}`
-    (204, or 404 for an unknown id).
+    (204, 404 for an unknown id, or 409 for a key named in `in_use`).
 
     `down` names methods that raise `httpx.ConnectError`; `answer` maps a method to
     a status code (and optional raw body) answered instead; `failing_reads` names
-    key ids whose read answers 503. `calls` records each call as (method, path,
-    auth). `put(value)` stores a key and returns its id.
+    key ids whose read answers 503; `in_use` names key ids whose delete answers
+    409 `secret_in_use`, as the real service does while a hypervisor references
+    the secret (OPS-SECRET-13). `calls` records each call as (method, path, auth).
+    `put(value, subscription_id)` stores a key under that subscription's key name
+    (the name a registration gives it, which every read checks) and returns its id.
     """
 
     def __init__(self) -> None:
@@ -53,11 +56,12 @@ class FakeSecretsService:
         self.down: set[str] = set()
         self.answer: dict[str, tuple[int, bytes | None]] = {}
         self.failing_reads: set[uuid.UUID] = set()
+        self.in_use: set[uuid.UUID] = set()
 
-    def put(self, value: str, *, name: str | None = None) -> uuid.UUID:
+    def put(self, value: str, subscription_id: uuid.UUID, *, name: str | None = None) -> uuid.UUID:
         key_id = uuid.uuid4()
         self.data[key_id] = {signing_keys.SIGNING_KEY_FIELD: value}
-        self.names[key_id] = name or f"seeded-{key_id}"
+        self.names[key_id] = name or signing_keys.signing_key_name(subscription_id)
         return key_id
 
     async def __call__(self, base_url, method, path, *, json_body=None, params=None, timeout, auth):
@@ -94,6 +98,12 @@ class FakeSecretsService:
         if method == "DELETE" and path.startswith("/secrets/"):
             assert isinstance(auth, ForwardedAuth)
             key_id = uuid.UUID(path.split("/")[2])
+            if key_id in self.in_use:
+                return httpx.Response(
+                    409,
+                    json={"detail": {"error": "secret_in_use", "hypervisor_ids": ["h"]}},
+                    request=request,
+                )
             if self.data.pop(key_id, None) is None:
                 return httpx.Response(404, json={"detail": "Secret not found"}, request=request)
             self.names.pop(key_id, None)

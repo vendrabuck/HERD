@@ -143,10 +143,14 @@ SIGNING_KEY = "topsecret"
 async def _make_target(session_factory, event_types) -> Target:
     # The key lives in the secrets service (issue #1106); `signing_keys.call_service`
     # is the conftest's in-memory FakeSecretsService for every test.
-    key_id = signing_keys.call_service.put(SIGNING_KEY)
+    subscription_id = uuid.uuid4()
+    key_id = signing_keys.call_service.put(SIGNING_KEY, subscription_id)
     async with session_factory() as s:
         sub = WebhookSubscription(
-            target_url="https://recv.example/hook", event_types=event_types, signing_key_id=key_id
+            id=subscription_id,
+            target_url="https://recv.example/hook",
+            event_types=event_types,
+            signing_key_id=key_id,
         )
         s.add(sub)
         await s.commit()
