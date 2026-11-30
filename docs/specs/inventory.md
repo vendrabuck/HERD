@@ -739,7 +739,8 @@ filter pages through the device templates instead of stopping at the first 500
   filter is applied, the message depends on the viewer's role (issue #1334): any role
   other than `admin` and `superadmin`, or no account loaded, reads `No devices to show.
   You can see devices in the device groups you belong to. Ask an administrator to add you
-  to a device group.` (INV-VIS-1); an admin or superadmin reads `No devices yet. Add one
+  to a device group. If you already belong to one, it has no devices you can reserve
+  here.` (INV-VIS-1); an admin or superadmin reads `No devices yet. Add one
   under Administration, Add Device.`, Add Device a link to `/admin/add-device`. Neither
   names the seed command. \
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`); `frontend/src/components/devices/NoDevicesMessage.tsx` (`NoDevicesMessage`); `frontend/src/lib/deviceEmptyState.ts` (`NO_VISIBLE_DEVICES_TEXT`, `NO_DEVICES_ADMIN_LEAD`, `ADD_DEVICE_PATH`) \

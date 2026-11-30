@@ -1677,7 +1677,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   sent, the message depends on the viewer's role (issue #1334): any role other than
   `admin` and `superadmin`, or no account loaded, reads `No devices to show. You can see
   devices in the device groups you belong to. Ask an administrator to add you to a device
-  group.`; an admin or superadmin reads `No devices with a Management driver yet. Add one
+  group. If you already belong to one, it has no devices you can reserve here.`; an admin or superadmin reads `No devices with a Management driver yet. Add one
   under Administration, Add Device.`, Add Device a link to `/admin/add-device` (the
   palette lists `dut_only` devices only, TOPO-UI-3, so an admin may own other devices).
   Neither names the seed command. \

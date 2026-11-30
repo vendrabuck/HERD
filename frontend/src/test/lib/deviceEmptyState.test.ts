@@ -33,7 +33,7 @@ describe("device empty-state copy (issue #1334)", () => {
 
   it("pins the non-admin copy", () => {
     expect(NO_VISIBLE_DEVICES_TEXT).toBe(
-      "No devices to show. You can see devices in the device groups you belong to. Ask an administrator to add you to a device group.",
+      "No devices to show. You can see devices in the device groups you belong to. Ask an administrator to add you to a device group. If you already belong to one, it has no devices you can reserve here.",
     );
   });
 });
