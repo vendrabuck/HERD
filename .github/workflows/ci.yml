@@ -9,9 +9,12 @@ on:
 permissions:
   contents: read
 
-# Cancel superseded runs on PR branches only. Runs on main always finish:
-# a cancelled main run leaves the merge commit unverified (observed 2026-06:
-# a push-event run was cancelled at 32s by the next push and never reported).
+# Cancel superseded runs on PR branches only. A run on main that has started
+# always finishes: a cancelled main run leaves the merge commit unverified
+# (observed 2026-06: a push-event run was cancelled at 32s by the next push and
+# never reported). GitHub still keeps at most one PENDING run per group, so a
+# queued main run is replaced by a newer push; that is why a push to main always
+# runs in full mode (see .github/actions/change-scope).
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
