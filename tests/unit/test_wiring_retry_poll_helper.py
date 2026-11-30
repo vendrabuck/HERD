@@ -2,7 +2,7 @@
 
 `tests/integration/_wiring_retry.py` backs the retry pollers of the L1, L2, L3, and
 ledger-teardown integration tests. Those tests need a running stack and run only in
-the advisory integration job, so the poll's decision is pinned here, stack-free: a
+the CI integration job, so the poll's decision is pinned here, stack-free: a
 scripted client answers `POST .../wiring/retry` and `GET .../wiring-status`, and the
 module's clock and sleep are replaced, so no test waits.
 

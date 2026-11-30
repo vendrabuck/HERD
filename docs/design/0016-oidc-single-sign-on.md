@@ -127,7 +127,7 @@ Relevant existing fabric, verified:
   in LDAP mode, runs `tests/integration/test_ldap_auth.py` and
   `test_ldap_sync_admin.py`, then restores local mode). `nightly.yml` runs
   `make ldap-up` and the same stack phase (`.github/workflows/nightly.yml:93-124`).
-  Per-PR CI runs only `backend`, `frontend`, the advisory `integration`, and the
+  Per-PR CI runs only `backend`, `frontend`, `integration`, and the
   advisory `nos-dialect` jobs (`.github/workflows/ci.yml`).
 - E2E vantage points: Selenium drives a browser inside the stack network at
   `E2E_BASE_URL` (default `https://traefik`, `tests/e2e/conftest.py:56`); Playwright
