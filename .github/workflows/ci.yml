@@ -22,6 +22,16 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The parents of the commit under test, for the change-scope diff.
+          fetch-depth: 2
+
+      # Docs-only fast path (.github/actions/change-scope/action.yml): every later
+      # step that is not light carries the full-run condition, so a change that
+      # touches only allowlisted documents still ends this job green.
+      - name: Change scope
+        id: scope
+        uses: ./.github/actions/change-scope
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -47,28 +57,42 @@ jobs:
       # modifying it. Runs before uv sync so the failure is fast and the check
       # sees the lockfile exactly as committed.
       - name: Check uv.lock is in sync
+        if: steps.scope.outputs.mode != 'docs-only'
         run: uv lock --check
 
       - name: Install dependencies
         run: uv sync --all-extras
 
+      # Docs-only mode runs the repo-root guards and nothing else: they read the
+      # documents (spec references, style, wiring), and no other suite reads an
+      # allowlisted document. `make test-root` is the very target coverage-parallel
+      # below runs them through in full mode, so the command and its flags are the
+      # same in both modes.
+      - name: Repo-root guards (docs-only mode)
+        if: steps.scope.outputs.mode == 'docs-only'
+        run: make test-root
+
       # Scope mirrors the Makefile's lint/format targets: services/ plus the
       # repo-root Python in ROOT_PY (the seedtools package, the image-vs-lock
-      # guard script, the manual search index generator, all of tests/, the
+      # guard script, the manual search index generator, the change-scope
+      # classifier, all of tests/, the
       # driver packages under drivers/, the restarter under infra/restarter/, and the
       # AI mock under infra/ai-mock/), so a style violation there fails CI the same
       # way it fails `make lint` locally.
       - name: Lint
-        run: uv run ruff check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+        if: steps.scope.outputs.mode != 'docs-only'
+        run: uv run ruff check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
       - name: Format check
-        run: uv run ruff format --check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+        if: steps.scope.outputs.mode != 'docs-only'
+        run: uv run ruff format --check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
       # herd-common's declared closure (issue #1415): every herd_common module
       # imports in an environment of only what services/common/pyproject.toml
       # declares. The Makefile target holds the command; `make master-quick` and
       # `make everything` run it too.
       - name: herd-common imports with only its declared dependencies
+        if: steps.scope.outputs.mode != 'docs-only'
         run: make check-herd-common-closure
 
       # Image-vs-lock guard (issue #593): every service Dockerfile now installs
@@ -83,9 +107,11 @@ jobs:
       # (herd-ai-orchestrator, herd-common) and the pip bootstrap package;
       # anything else, in either direction, fails the job.
       - name: Build representative image (ai-orchestrator)
+        if: steps.scope.outputs.mode != 'docs-only'
         run: docker build -t herd-ci-image-check:ai-orchestrator -f services/ai-orchestrator/Dockerfile .
 
       - name: Assert image matches uv.lock
+        if: steps.scope.outputs.mode != 'docs-only'
         run: |
           uv export --frozen --package herd-ai-orchestrator --no-hashes \
             --no-emit-workspace --no-default-groups --no-header --no-annotate \
@@ -97,7 +123,7 @@ jobs:
             --allow herd-ai-orchestrator --allow herd-common --allow pip
 
       - name: Remove image-check image
-        if: always()
+        if: always() && steps.scope.outputs.mode != 'docs-only'
         run: docker rmi herd-ci-image-check:ai-orchestrator || true
 
       # Single pass: pytest runs once with coverage across every service in the
@@ -109,10 +135,11 @@ jobs:
       # -j4 matches the 4 vCPUs on ubuntu-latest; -Otarget keeps each suite's
       # output contiguous so failures stay readable.
       - name: Backend unit tests + coverage (all services)
+        if: steps.scope.outputs.mode != 'docs-only'
         run: make -j4 -Otarget coverage-parallel COV_XML=1
 
       - name: Upload coverage artifact
-        if: always()
+        if: always() && steps.scope.outputs.mode != 'docs-only'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
@@ -124,8 +151,19 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The parents of the commit under test, for the change-scope diff.
+          fetch-depth: 2
+
+      # Docs-only fast path (.github/actions/change-scope/action.yml): every later
+      # step that is not light carries the full-run condition, so a change that
+      # touches only allowlisted documents still ends this job green.
+      - name: Change scope
+        id: scope
+        uses: ./.github/actions/change-scope
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.scope.outputs.mode != 'docs-only'
         with:
           node-version: "22"
           cache: npm
@@ -138,15 +176,19 @@ jobs:
       # refuse every step below. cache: npm above keys off the lockfile hash
       # and is unaffected by which npm binary runs it.
       - name: Install npm 11.17.0
+        if: steps.scope.outputs.mode != 'docs-only'
         run: npm install -g npm@11.17.0
 
       - name: Install dependencies
+        if: steps.scope.outputs.mode != 'docs-only'
         run: cd frontend && npm ci
 
       - name: Lint
+        if: steps.scope.outputs.mode != 'docs-only'
         run: cd frontend && npm run lint
 
       - name: Test
+        if: steps.scope.outputs.mode != 'docs-only'
         run: cd frontend && npm test
 
       # The runner's clock is UTC, so the step above can never see a date bug
@@ -155,11 +197,13 @@ jobs:
       # the step env (not a shell prefix) so tests/unit/test_ci_frontend_tz_wiring.py
       # can read it from this file.
       - name: Test (non-UTC time zone, America/Los_Angeles)
+        if: steps.scope.outputs.mode != 'docs-only'
         env:
           TZ: America/Los_Angeles
         run: cd frontend && npm test
 
       - name: Build
+        if: steps.scope.outputs.mode != 'docs-only'
         run: cd frontend && npm run build
 
       # Frontend twin of the backend job's "Check uv.lock is in sync" step:
@@ -169,6 +213,7 @@ jobs:
       # exercised. See issue #885: an older npm silently drops the `libc`
       # array from optional-platform lockfile entries on a plain install.
       - name: Check package-lock.json is in sync
+        if: steps.scope.outputs.mode != 'docs-only'
         run: cd frontend && npm install && git diff --exit-code -- package-lock.json
 
   # Stack-backed gate: builds the compose images, boots the full stack, and
@@ -195,14 +240,26 @@ jobs:
       HERD_E2E_ARTIFACT_DIR: ${{ github.workspace }}/e2e-artifacts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The parents of the commit under test, for the change-scope diff.
+          fetch-depth: 2
+
+      # Docs-only fast path (.github/actions/change-scope/action.yml): every later
+      # step that is not light carries the full-run condition, so a change that
+      # touches only allowlisted documents still ends this job green.
+      - name: Change scope
+        id: scope
+        uses: ./.github/actions/change-scope
 
       - name: Install uv
+        if: steps.scope.outputs.mode != 'docs-only'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # The same uv release the service images copy (tests/unit/test_uv_pins.py).
           version: "0.13.10"
 
       - name: Cache uv
+        if: steps.scope.outputs.mode != 'docs-only'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/uv
@@ -210,12 +267,14 @@ jobs:
           restore-keys: ${{ runner.os }}-uv-
 
       - name: Install dependencies
+        if: steps.scope.outputs.mode != 'docs-only'
         run: uv sync --all-extras
 
       # Ephemeral stack credentials. Throwaway per run; the integration
       # conftest's SEED_* defaults (admin@example.com / admin123!) match the
       # SUPERADMIN_* bootstrap values below, so the suite self-seeds.
       - name: Create CI .env
+        if: steps.scope.outputs.mode != 'docs-only'
         run: |
           cat > .env <<EOF
           POSTGRES_USER=herd
@@ -229,6 +288,7 @@ jobs:
           EOF
 
       - name: Build images
+        if: steps.scope.outputs.mode != 'docs-only'
         run: docker compose build
 
       # The stack starts with a bare `docker compose up`, not `make up`, so the
@@ -236,19 +296,24 @@ jobs:
       # as on a fresh clone. Without it Traefik cannot build its default TLS store
       # and answers no TLS handshake at all.
       - name: Generate the gateway TLS certificate
+        if: steps.scope.outputs.mode != 'docs-only'
         run: make certs
 
       - name: Start stack
+        if: steps.scope.outputs.mode != 'docs-only'
         run: docker compose up -d
 
       - name: Wait for stack healthy
+        if: steps.scope.outputs.mode != 'docs-only'
         id: stack-healthy
         run: make _master-wait-healthy
 
       - name: Contract tests
+        if: steps.scope.outputs.mode != 'docs-only'
         run: make test-contract
 
       - name: Integration tests
+        if: steps.scope.outputs.mode != 'docs-only'
         run: make test-integration
 
       # The smoke pass (issue #1303) runs whenever the stack came up healthy,
@@ -258,11 +323,11 @@ jobs:
       # to the failure() diagnostics and upload below, while the job's own
       # timeout cancels the job and they never run.
       - name: Install Playwright browser deps
-        if: ${{ !cancelled() && steps.stack-healthy.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.scope.outputs.mode != 'docs-only' && steps.stack-healthy.outcome == 'success' }}
         run: uv run playwright install --with-deps chromium
 
       - name: Smoke pass (Playwright, every routed page)
-        if: ${{ !cancelled() && steps.stack-healthy.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.scope.outputs.mode != 'docs-only' && steps.stack-healthy.outcome == 'success' }}
         timeout-minutes: 10
         run: make test-smoke
 
@@ -312,14 +377,26 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The parents of the commit under test, for the change-scope diff.
+          fetch-depth: 2
+
+      # Docs-only fast path (.github/actions/change-scope/action.yml): every later
+      # step that is not light carries the full-run condition, so a change that
+      # touches only allowlisted documents still ends this job green.
+      - name: Change scope
+        id: scope
+        uses: ./.github/actions/change-scope
 
       - name: Install uv
+        if: steps.scope.outputs.mode != 'docs-only'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # The same uv release the service images copy (tests/unit/test_uv_pins.py).
           version: "0.13.10"
 
       - name: Cache uv
+        if: steps.scope.outputs.mode != 'docs-only'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/uv
@@ -327,6 +404,7 @@ jobs:
           restore-keys: ${{ runner.os }}-uv-
 
       - name: Install dependencies
+        if: steps.scope.outputs.mode != 'docs-only'
         run: uv sync --all-extras
 
       # The lab is booted as its own step, not left to nos-test-dialect's
@@ -346,15 +424,18 @@ jobs:
       # run the other three dialect suites rather than go red over a host
       # capability they do not need.
       - name: Load the VRF kernel modules the lab fixture needs
+        if: steps.scope.outputs.mode != 'docs-only'
         run: sudo modprobe vrf dummy || echo "vrf/dummy modules unavailable; VRF tests will skip"
 
       - name: Start NOS test lab
+        if: steps.scope.outputs.mode != 'docs-only'
         run: make nos-up
 
       # Runs the four dialect suites hard-required: HERD_TEST_NOS_REQUIRED=1
       # turns an unreachable lab into a failure instead of the suites' normal
       # skip, so this job can never silently no-op.
       - name: NOS lab dialect tests
+        if: steps.scope.outputs.mode != 'docs-only'
         run: make nos-test-dialect
 
       - name: Collect NOS lab logs
@@ -372,5 +453,5 @@ jobs:
           retention-days: 7
 
       - name: Stop NOS test lab
-        if: always()
+        if: always() && steps.scope.outputs.mode != 'docs-only'
         run: make nos-down

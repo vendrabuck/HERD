@@ -23,7 +23,10 @@ What it requires:
 - At least one step sets `TZ` in its `env:` to a zone that is not empty, not a UTC or
   GMT alias, known to `zoneinfo`, and whose UTC offset differs between January and
   July (it observes daylight saving time); its `run` equals a baseline step's `run`
-  exactly after trimming; it has no `if:` and is not `continue-on-error`.
+  exactly after trimming; its `if:` is that baseline step's `if:` exactly (both
+  absent, or the same text: today both carry the docs-only fast path's full-run
+  condition, so the two runs are skipped or run together); and it is not
+  `continue-on-error`.
 
 A step "runs vitest" when its `run` text calls `npm test`, `npm run test` (not
 `test:watch` or another script with that prefix), or `vitest run`.
@@ -34,9 +37,11 @@ Limits:
   text, set through `$GITHUB_ENV` by an earlier step, set at the job or workflow level
   for the non-UTC run, or set inside a composite or reusable action is not seen; the
   guard requires the step-level `env:` key.
-- Whether the step actually runs is not judged beyond the absence of `if:` and
-  `continue-on-error`; a job-level `if:`, a job-level `continue-on-error`, or a
-  ruleset that stops requiring the `frontend` check is not seen.
+- Whether the step actually runs is not judged beyond its `if:` matching the UTC
+  step's and the absence of `continue-on-error`; what that shared condition means is
+  tests/unit/test_change_scope_wiring.py's business; a job-level `if:`, a job-level
+  `continue-on-error`, or a ruleset that stops requiring the `frontend` check is
+  not seen.
 - The `run` comparison is textual: two commands that do the same thing spelled
   differently are refused, and the guard does not check that vitest's own config
   leaves `TZ` alone (`frontend/vite.config.ts` sets no `TZ` today).
@@ -122,7 +127,8 @@ def test_frontend_job_inherits_no_tz():
 def test_frontend_job_runs_vitest_under_utc_and_a_dst_zone():
     steps = _frontend_job(_workflow()).get("steps") or []
     vitest_steps = [s for s in steps if _runs_vitest(s)]
-    baseline_runs = {str(s["run"]).strip() for s in vitest_steps if _step_tz(s) is None}
+    baseline = {str(s["run"]).strip(): s.get("if") for s in vitest_steps if _step_tz(s) is None}
+    baseline_runs = set(baseline)
     assert baseline_runs, "the frontend job has no vitest step without TZ (the UTC run)"
 
     tz_steps = [s for s in steps if _step_tz(s) is not None]
@@ -153,8 +159,10 @@ def test_frontend_job_runs_vitest_under_utc_and_a_dst_zone():
                 f"{sorted(baseline_runs)!r}"
             )
             continue
-        if "if" in step or step.get("continue-on-error"):
-            problems.append(f"{name}: carries `if:` or `continue-on-error`")
+        if step.get("if") != baseline[run] or step.get("continue-on-error"):
+            problems.append(
+                f"{name}: its `if:` differs from the UTC step's, or it is `continue-on-error`"
+            )
             continue
         return
     raise AssertionError(

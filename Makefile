@@ -11,13 +11,13 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # explicitly. Add new repo-root packages or scripts here so they are linted and
 # format-checked locally and in CI. Today this is the seedtools seeding package
 # (issue #791), the CI image-vs-lock guard script (issue #593), the manual search
-# index generator (issue #1298), all of tests/ (the e2e, integration, contract,
+# index generator (issue #1298), the CI change-scope classifier, all of tests/ (the e2e, integration, contract,
 # load, NOS lab, AI eval, and repo-root unit suites; issue #1557), the driver
 # packages under drivers/ (issue #1557), and the restarter with its tests
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -121,7 +121,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 # Self-documenting help is the default goal: a bare `make` prints the target list.
 .DEFAULT_GOAL := help
 
-.PHONY: help version gateway-url certs audit master master-quick master-clean everything everything-noload \
+.PHONY: help version gateway-url change-scope certs audit master master-quick master-clean everything everything-noload \
 	up dev prod down build logs restart \
 	migrate test coverage \
 	$(addprefix test-,$(SERVICES)) \
@@ -173,6 +173,16 @@ version:  ## Show the build string and date every image would be stamped with
 # gateway-url` stays a dry run.
 gateway-url:  ## Show the https URL the gateway serves (from HERD_GATEWAY_BIND)
 	@echo "$(GATEWAY_URL)"
+
+# Prints `docs-only: <why>` or `full: <why>` for the diff from BASE to HEAD, with
+# the same classifier CI's docs-only fast path uses (scripts/change_scope.py,
+# docs/specs/DEVELOPMENT.md "CI, nightly, and CodeQL"). Use it to tell whether
+# the commits made after a gated commit need the gate again:
+# `make change-scope BASE=<gated commit>`. It runs this checkout's copy of the
+# script (CI runs the base commit's). Deliberately $(MAKE)-free.
+change-scope:  ## Print docs-only or full for the diff from BASE=<ref> to HEAD (CI's fast-path rule)
+	@if [ -z "$(BASE)" ]; then echo "usage: make change-scope BASE=<ref>" >&2; exit 2; fi
+	@python3 -I scripts/change_scope.py --base "$(BASE)"
 
 # -- Audit (dependency / security) --------------------------------------------
 #
