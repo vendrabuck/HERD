@@ -11,7 +11,6 @@ from sqlalchemy import (
     Index,
     String,
     Text,
-    UniqueConstraint,
     Uuid,
     func,
 )
@@ -209,8 +208,10 @@ class ReservationDevice(Base):
     """
 
     __tablename__ = "reservation_devices"
+    # The composite primary key is the uniqueness rule. A UniqueConstraint on the
+    # same columns is one Postgres drops at CREATE TABLE, so no install has it
+    # (issue #1348).
     __table_args__ = (
-        UniqueConstraint("reservation_id", "device_id"),
         Index("ix_reservation_devices_device_id", "device_id"),
         *([{"schema": _schema}] if _schema else [{}]),
     )

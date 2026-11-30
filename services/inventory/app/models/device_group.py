@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint, Uuid, func
+from sqlalchemy import DateTime, ForeignKey, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.config import settings
@@ -35,10 +35,10 @@ class DeviceGroup(Base):
 
 class DeviceGroupDevice(Base):
     __tablename__ = "device_group_devices"
-    __table_args__ = (
-        UniqueConstraint("device_group_id", "device_id"),
-        *([{"schema": _schema}] if _schema else [{}]),
-    )
+    # The composite primary key is the uniqueness rule. A UniqueConstraint on the
+    # same columns is one Postgres drops at CREATE TABLE, so no install has it
+    # (issue #1348).
+    __table_args__ = {"schema": _schema} if _schema else {}
 
     device_group_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -58,10 +58,10 @@ class DeviceGroupDevice(Base):
 
 class DeviceGroupPermission(Base):
     __tablename__ = "device_group_permissions"
-    __table_args__ = (
-        UniqueConstraint("device_group_id", "user_group_id"),
-        *([{"schema": _schema}] if _schema else [{}]),
-    )
+    # The composite primary key is the uniqueness rule. A UniqueConstraint on the
+    # same columns is one Postgres drops at CREATE TABLE, so no install has it
+    # (issue #1348).
+    __table_args__ = {"schema": _schema} if _schema else {}
 
     device_group_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

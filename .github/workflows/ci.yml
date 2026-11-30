@@ -322,6 +322,23 @@ jobs:
         if: steps.scope.outputs.mode != 'docs-only'
         run: make test-integration
 
+      # Issue #1348: every service's migration chain builds the schema its models
+      # declare. The gates and the nightly run this suite in `_gate-pg-live-tests`;
+      # here it reports a pull request whose migrations and models disagree before
+      # it merges. It needs only Postgres, so it uses the stack's (published on
+      # 127.0.0.1:5433, the compose default, since this job's .env sets no
+      # POSTGRES_PORT): it creates and drops throwaway databases of its own there and
+      # writes nothing to the stack's database. It runs whenever the stack came up
+      # healthy, like the smoke pass, so one red step does not hide the other.
+      - name: Migration chain parity (Postgres-live)
+        if: ${{ !cancelled() && steps.scope.outputs.mode != 'docs-only' && steps.stack-healthy.outcome == 'success' }}
+        working-directory: services/common
+        run: |
+          pguser=$(grep -E '^POSTGRES_USER=' ../../.env | cut -d= -f2-)
+          pgpass=$(grep -E '^POSTGRES_PASSWORD=' ../../.env | cut -d= -f2-)
+          pgdb=$(grep -E '^POSTGRES_DB=' ../../.env | cut -d= -f2-)
+          HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="postgresql+asyncpg://${pguser}:${pgpass}@127.0.0.1:5433/${pgdb}" uv run pytest tests/test_migration_model_parity_live_pg.py -v -p no:randomly
+
       # The smoke pass (issue #1303) runs whenever the stack came up healthy,
       # even after a red contract or integration step, so one PR run reports
       # both. Same browser install as nightly.yml's e2e step. The smoke step

@@ -1310,6 +1310,12 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # health poll picks them up), creates and drops a trigger that fires only for its
 # own rows, asserts every row of those tables it does not own unchanged, and
 # deletes its own and its seeded rows in a finally each.
+# The common suite added for issue #1348 (migration chain versus model parity)
+# writes nothing to the gate's database: for each service with an Alembic chain
+# it creates two databases of its own on the same server
+# (herd_parity_<service>_<random>_chain and ..._fresh), runs init.sql, the chain,
+# and create_all_and_stamp in them, and drops both WITH (FORCE) after, so it needs
+# the CREATEDB privilege the compose Postgres user has.
 # tests/unit/test_pg_live_gate_wiring.py fails if a new *_live_pg.py file is
 # written and then wired into nothing.
 _gate-pg-live-tests:
@@ -1330,6 +1336,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_advisory_lock_live_pg.py -v -p no:randomly) && \
 	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_outbox_wake_live_pg.py -v -p no:randomly) && \
+	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_migration_model_parity_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_restore_save_race_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

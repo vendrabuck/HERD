@@ -120,7 +120,7 @@ def test_the_migration_adds_the_column_the_model_declares():
     assert all(_COLUMN not in index.columns for index in Reservation.__table__.indexes)
 
 
-def test_reservations_chain_is_linear_and_0020_is_the_head_revising_0019():
+def test_reservations_chain_is_linear_and_0021_is_the_head_revising_0020():
     cfg = Config(str(_RES_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(_RES_DIR / "migrations"))
     # An unset path_separator is a DeprecationWarning, which
@@ -128,7 +128,8 @@ def test_reservations_chain_is_linear_and_0020_is_the_head_revising_0019():
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
 
-    assert script.get_heads() == ["0020"]
+    assert script.get_heads() == ["0021"]
+    assert script.get_revision("0021").down_revision == "0020"
     assert script.get_revision("0020").down_revision == "0019"
     on_disk = {p.stem.split("_", 1)[0] for p in (_RES_DIR / "migrations" / "versions").glob("*.py")}
     assert {r.revision for r in script.walk_revisions()} == on_disk

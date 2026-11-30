@@ -126,7 +126,8 @@ def test_postgres_ddl_of_the_migration_equals_the_models():
     assert "ON DELETE CASCADE" in " ".join(_normalize_ddl(migration_ddl))
 
 
-def test_auth_migration_chain_is_linear_with_0011_at_head():
+def test_auth_migration_chain_is_linear_with_0012_at_head():
     script = _script_directory()
-    assert script.get_heads() == ["0011"]
+    assert script.get_heads() == ["0012"]
+    assert script.get_revision("0012").down_revision == "0011"
     assert script.get_revision("0011").down_revision == "0010"
