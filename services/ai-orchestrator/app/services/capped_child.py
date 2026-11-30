@@ -1,6 +1,7 @@
 """Run an untrusted-input parser in a child process the kernel caps (issue #1202).
 
-The parent side of the capped child. The child (for a PDF, ``_pdf_child.py``) applies
+The parent side of the capped child. The child (for a PDF, ``_pdf_child.py``; for a
+tgz, ``_tgz_child.py``, issue #1409) applies
 its own resource limits before it reads the input or imports the parser, so the
 memory and CPU it can use are bounded by the operating system on every code path of
 the parser, found or not. This module bounds everything the parent itself spends on
@@ -21,12 +22,15 @@ the child, whatever the child does:
   nothing the child started outlives the read, and reaps the child, so no zombie and
   no open pipe is left;
 - it reads the outcome only from the exit status, the signal that ended the child,
-  and one fixed-format status line, the last line of stderr, matched strictly.
+  and one fixed-format status line, the last line of stderr, matched strictly; a
+  refusal the child names (``refused <name>``) is accepted only when the caller lists
+  the name.
 
 Concurrency is capped by named pools (``acquire``, ``acquire_slot``): a fixed number of
 slots, a bounded wait, a bounded number of waiters, and optionally one slot per owner,
 so the number of children, and so their combined memory ceiling, is fixed. The
-extractor uses a second pool for the reads it does in process.
+extractor uses a second pool, ``file``, for the tgz children and the reads it does in
+process.
 """
 
 import asyncio
@@ -62,6 +66,11 @@ class Outcome(enum.Enum):
     CPU = "cpu"
     DEADLINE = "deadline"
     UNAVAILABLE = "unavailable"
+    # The reader refused the input by one of the names the caller allows (the tgz
+    # walk's code ceilings); the name is in ChildResult.refusal.
+    REFUSED = "refused"
+    # The reader raised an error it does not name; the child reports only that.
+    FAILED = "failed"
     # The parent's own failures, never caused by the input alone: the child could
     # not be started, could not apply its limits, or broke the protocol (a status
     # line missing or malformed, a status that disagrees with the exit code, an output
@@ -78,6 +87,8 @@ class ChildResult:
     # The exception class name a parse error reports; matched against a strict
     # identifier pattern, so it is never file text.
     class_name: str | None = None
+    # The refusal's name for Outcome.REFUSED, one of the names the caller allowed.
+    refusal: str | None = None
 
 
 # The signals that mean the child ran out of a limit. SIGXCPU is RLIMIT_CPU's soft
@@ -92,7 +103,8 @@ _KILLED_SIGNALS = frozenset({signal.SIGKILL, signal.SIGSEGV, signal.SIGABRT, sig
 def _status_pattern(prefix: str) -> re.Pattern[bytes]:
     return re.compile(
         re.escape(prefix.encode("ascii"))
-        + rb" (ok|memory|unavailable|limits-failed|usage|parse-error [A-Za-z_][A-Za-z0-9_]{0,99})"
+        + rb" (ok|memory|unavailable|limits-failed|usage|failed"
+        + rb"|parse-error [A-Za-z_][A-Za-z0-9_]{0,99}|refused [a-z][a-z-]{0,39})"
     )
 
 
@@ -177,8 +189,11 @@ def classify(
     stderr: bytes,
     status_prefix: str,
     exit_codes: dict[str, int],
+    refusals: frozenset[str] = frozenset(),
 ) -> tuple[Outcome, str | None]:
-    """The outcome of a child that ended on its own (not by the parent's kill)."""
+    """The outcome of a child that ended on its own (not by the parent's kill), and
+    the class name of a parse error or the name of a refusal. A word the child's
+    ``exit_codes`` do not list, or a refusal name not in ``refusals``, is malformed."""
     if returncode < 0:
         sig = -returncode
         if sig in _CPU_SIGNALS:
@@ -192,11 +207,15 @@ def classify(
     match = _status_pattern(status_prefix).fullmatch(lines[-1])
     if match is None:
         return Outcome.MALFORMED, None
-    word, _, class_name = match.group(1).decode("ascii").partition(" ")
+    word, _, extra = match.group(1).decode("ascii").partition(" ")
     if exit_codes.get(word) != returncode:
         return Outcome.MALFORMED, None
     if word == "parse-error":
-        return Outcome.PARSE_ERROR, class_name
+        return Outcome.PARSE_ERROR, extra
+    if word == "refused":
+        if extra not in refusals:
+            return Outcome.MALFORMED, None
+        return Outcome.REFUSED, extra
     if word == "usage":
         return Outcome.MALFORMED, None
     return Outcome(word), None
@@ -246,9 +265,11 @@ async def run_capped_child(
     max_stdout_bytes: int,
     status_prefix: str,
     exit_codes: dict[str, int],
+    refusals: frozenset[str] = frozenset(),
 ) -> ChildResult:
     """Run ``sys.executable -I -B script *args`` with ``stdin`` as its input, under
-    the parent-side bounds in the module docstring, and return how it ended."""
+    the parent-side bounds in the module docstring, and return how it ended.
+    ``refusals`` names the refusals the child may report (``classify``)."""
     spawn = asyncio.ensure_future(
         asyncio.create_subprocess_exec(
             sys.executable,
@@ -318,9 +339,11 @@ async def run_capped_child(
             return ChildResult(Outcome.START_FAILED)
         if over_cap:
             return ChildResult(Outcome.MALFORMED)
-        outcome, class_name = classify(returncode, stderr, status_prefix, exit_codes)
+        outcome, extra = classify(returncode, stderr, status_prefix, exit_codes, refusals)
+        if outcome is Outcome.REFUSED:
+            return ChildResult(outcome, refusal=extra)
         if outcome is not Outcome.OK:
-            return ChildResult(outcome, class_name=class_name)
+            return ChildResult(outcome, class_name=extra)
         return ChildResult(Outcome.OK, stdout=stdout)
     finally:
         # Every path: deadline, cancellation, an error in this function, success. The

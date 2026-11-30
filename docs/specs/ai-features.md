@@ -69,7 +69,7 @@ to `reservations.md`.
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
-| POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-GEN-1 to AI-GEN-16, AI-UPLOAD-1 to AI-UPLOAD-25, AI-RESOLVE-1 to AI-RESOLVE-15, AI-QUOTA-2 |
+| POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-GEN-1 to AI-GEN-16, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-15, AI-QUOTA-2 |
 | POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-19 |
 | POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-8, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-13, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-8, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-13, AI-WRITE-1 to AI-WRITE-4 |
@@ -344,7 +344,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   with sorted keys, or passed raw when invalid (AI-UPLOAD-24); a tar.gz yields only its
   text members (`.txt`, `.md`, `.json`, `.xml`, `.log`, `.cfg`, `.conf`, `.yaml`, `.yml`)
   no larger than the per-file cap; text decodes as UTF-8 with a Latin-1 fallback. \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `_extract_json`, `_extract_tgz`, `_extract_one`, `_decode_text`) \
+  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `_extract_json`, `_extract_tgz`, `_extract_one`); `services/ai-orchestrator/app/services/_tgz_child.py` (`read_tgz_text`, `TEXT_EXTENSIONS`, `decode_text`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor.py` (`test_extract_json_reformats_valid_json`, `test_extract_json_falls_back_to_raw_on_invalid`, `test_extract_tgz_pulls_text_members`, `test_extract_pdf_raises_for_garbage`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_skips_oversized_member`, `test_decode_text_falls_back_to_latin1`)
 - **AI-UPLOAD-6.** All files together yield at most `UPLOAD_MAX_EXTRACTED_CHARS` (default
   80000) characters; a file that is cut, or reached after the budget is spent, is marked
@@ -367,8 +367,8 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   400 `The tgz archive has a tar header record over 1048576 bytes (a pax extended header
   or GNU long name); nothing was extracted`; it stays as the second line, pinned with
   those ceilings raised past it. \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `TGZ_READ_LIMIT_DETAIL`); `services/common/herd_common/bounded_tar.py` (`open_bounded_tar`, `BoundedTarInfo`, `EXTENDED_HEADER_TYPES`, `BoundedTarStream`, `MAX_TAR_READ_BYTES`, `TarReadLimitError`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_header_record_over_the_read_bound_is_refused_before_it_is_read`, `test_tgz_well_formed_pax_header_just_over_the_read_bound_is_refused`, `test_tgz_pax_header_just_under_the_read_bound_extracts`, `test_tgz_long_member_names_still_extract`, `test_tgz_read_refusal_and_member_chunk_follow_the_shared_bound`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_with_an_oversized_tar_header_answers_400`)
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`read_tgz_text`, `TGZ_READ_LIMIT_DETAIL`); `services/common/herd_common/bounded_tar.py` (`open_bounded_tar`, `BoundedTarInfo`, `EXTENDED_HEADER_TYPES`, `BoundedTarStream`, `MAX_TAR_READ_BYTES`, `TarReadLimitError`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_header_record_over_the_read_bound_is_refused_before_it_is_read`, `test_tgz_well_formed_pax_header_just_over_the_read_bound_is_refused`, `test_tgz_pax_header_just_under_the_read_bound_extracts`, `test_tgz_long_member_names_still_extract`, `test_tgz_read_refusal_and_member_chunk_follow_the_shared_bound`); `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_the_read_bound_refusal_comes_back_from_the_child`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_with_an_oversized_tar_header_answers_400`)
 - **AI-UPLOAD-9.** A text member's data is read in chunks of `_MEMBER_READ_CHUNK_BYTES`
   (64 KiB), never in one call, because one read of a member is one read of up to that
   size from the bounded stream: a member larger than `MAX_TAR_READ_BYTES`, up to the per-file
@@ -376,7 +376,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   that budget plus 1024 bytes and no further. With the default
   `UPLOAD_MAX_EXTRACTED_CHARS` a member is read to at most 81,024 bytes; the chunks matter
   once an operator raises that budget past the bound. \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_read_member`, `_MEMBER_READ_CHUNK_BYTES`, `_extract_tgz`) \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_read_member`, `_MEMBER_READ_CHUNK_BYTES`, `read_tgz_text`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_larger_than_the_read_bound_extracts_whole`, `test_tgz_member_larger_than_the_budget_is_read_to_the_same_cut`, `test_tgz_second_member_is_cut_by_what_the_first_member_used`, `test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_stops_at_budget`, `test_tgz_read_refusal_and_member_chunk_follow_the_shared_bound`)
 - **AI-UPLOAD-10.** A tgz that cannot be read answers 400 `Failed to read tgz archive
   (<ExceptionClass>)`, the class name only. Every failure of the gzip layer (a body that
@@ -389,17 +389,20 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   the default limit) raises `RecursionError`, which is not a tar error; it is caught by
   name and answers the same 400 naming its own class, `Failed to read tgz archive
   (RecursionError)`, whether the run opens the archive or follows a member. A shorter run
-  extracts. Only those failures and the extractor's own refusals become a 400: any other
+  extracts. Only those failures and the walk's own refusals become this 400: any other
   exception raised during the walk, a `MemoryError` or a programming error such as a
-  `KeyError`, propagates unchanged (issue #1201). A tgz whose gzip stream is whole but
+  `KeyError`, propagates out of `read_tgz_text` unchanged (issue #1201). Since the walk
+  runs in the capped child (AI-UPLOAD-26), the child reports such an exception as
+  `failed`, never its text, and the request answers the tgz reader failure 500; a
+  `MemoryError` there is the memory limit's 400 (AI-UPLOAD-27). A tgz whose gzip stream is whole but
   whose tar has an invalid or cut header where a member's own header should be is not
   refused: tarfile reads such a header as the end of the archive, so the members before it
   extract and the request answers 200; the same header first is the 400 above. A bad or
   cut header that FOLLOWS a pax extended, global, or GNU long-name header is instead the
   400 `ReadError`, because tarfile is waiting for the described member's header and raises.
   A non-integer or over-long `GNU.sparse.realsize` is refused by AI-UPLOAD-16, not a 500. \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `_GZIP_FAILURES`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor.py` (`test_extract_tgz_invalid_archive_raises`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_gzip_layer_failure_is_an_extraction_error`, `test_tgz_honest_stored_block_stream_extracts`, `test_tgz_run_of_consecutive_headers_that_recurses_is_an_extraction_error`, `test_tgz_run_of_consecutive_headers_under_the_recursion_limit_extracts`, `test_tgz_walk_lets_an_error_it_does_not_name_propagate`, `test_tgz_bad_header_after_the_first_member_yields_the_members_before_it`, `test_tgz_bad_header_after_an_extended_header_is_an_unreadable_archive`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_of_consecutive_headers_that_recurse_answers_400`)
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`read_tgz_text`, `_GZIP_FAILURES`, `TgzUnreadable`, `unreadable_detail`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor.py` (`test_extract_tgz_invalid_archive_raises`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_gzip_layer_failure_is_an_extraction_error`, `test_tgz_honest_stored_block_stream_extracts`, `test_tgz_run_of_consecutive_headers_that_recurses_is_an_extraction_error`, `test_tgz_run_of_consecutive_headers_under_the_recursion_limit_extracts`, `test_tgz_walk_lets_an_error_it_does_not_name_propagate`, `test_tgz_bad_header_after_the_first_member_yields_the_members_before_it`, `test_tgz_bad_header_after_an_extended_header_is_an_unreadable_archive`); `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_the_recursion_refusal_comes_back_from_the_child`, `test_an_error_the_walk_does_not_name_is_the_reader_failure_and_logs_no_text`, `test_a_memory_error_in_the_walk_is_the_memory_refusal`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_of_consecutive_headers_that_recurse_answers_400`)
 - **AI-UPLOAD-11.** A tgz holds at most `MAX_TGZ_ENTRIES` (10,000) members, a fixed
   ceiling with no setting. Every member the walk meets counts, whatever its type or
   extension, read or passed over. The member after the ten thousandth answers 400 `The tgz
@@ -410,7 +413,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   walk only at the next text member with data no larger than the per-file cap, so the
   members before that one still count and the members after it are never reached
   (issue #1195). \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `MAX_TGZ_ENTRIES`, `TGZ_ENTRY_LIMIT_DETAIL`) \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`read_tgz_text`, `MAX_TGZ_ENTRIES`, `TGZ_ENTRY_LIMIT_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_with_exactly_the_entry_ceiling_extracts`, `test_tgz_one_entry_over_the_ceiling_is_refused`, `test_tgz_one_entry_over_the_ceiling_is_refused_whatever_the_members_are`, `test_tgz_entry_flood_is_refused_at_the_member_past_the_ceiling`, `test_tgz_walk_ends_at_a_text_member_after_the_budget_and_not_before`, `test_tgz_ceilings_and_their_refusals_are_the_pinned_values`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_over_the_entry_ceiling_answers_400`); `tests/integration/test_ai_generate_uploads.py` (`test_a_tgz_past_the_entry_ceiling_is_refused`)
 - **AI-UPLOAD-12.** The reader never moves a tgz's decompressed stream past
   `MAX_TGZ_DECOMPRESSED_BYTES` (104,857,600, a fixed ceiling with no setting). The bound is
@@ -426,19 +429,20 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   The bound is exact to the byte on the position and so to the 512-byte block on an
   archive: one whose first end-of-archive block ends at the ceiling extracts, one block
   more is refused (issue #1195). \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_CeilingStream`, `_extract_tgz`, `MAX_TGZ_DECOMPRESSED_BYTES`, `TGZ_BYTES_LIMIT_DETAIL`) \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_CeilingStream`, `read_tgz_text`, `MAX_TGZ_DECOMPRESSED_BYTES`, `TGZ_BYTES_LIMIT_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_ceiling_stream_refuses_a_read_or_seek_past_the_ceiling_before_moving`, `test_tgz_no_record_type_moves_the_stream_past_the_byte_ceiling`, `test_tgz_records_under_a_small_ceiling_still_extract`, `test_tgz_whose_first_end_block_ends_at_the_byte_ceiling_extracts`, `test_tgz_one_block_past_the_byte_ceiling_is_refused`, `test_tgz_member_ending_past_the_byte_ceiling_is_refused_before_it_is_decompressed`, `test_tgz_flood_of_pax_headers_is_refused_at_the_byte_ceiling`, `test_tgz_ceilings_and_their_refusals_are_the_pinned_values`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_past_the_byte_ceiling_answers_400`)
 - **AI-UPLOAD-13.** No extraction runs on the service's event loop, so other requests are
-  served while it runs: a PDF is read in a child process (AI-UPLOAD-19), and every other
-  type (the tgz walk, the JSON print, the text decode) in a worker thread. An extraction
-  refusal raised in the thread is the same 400 with the same detail (issue #1195). \
-  Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`); `services/ai-orchestrator/app/services/extractor.py` (`extract_files`) \
+  served while it runs: a PDF (AI-UPLOAD-19) and a tgz or tar.gz (AI-UPLOAD-26) are each
+  read in a child process, and every other type (the JSON print, the text decode) in a
+  worker thread. An extraction refusal raised in the thread is the same 400 with the same
+  detail (issue #1195). \
+  Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`); `services/ai-orchestrator/app/services/extractor.py` (`extract_files`, `_extract_in_thread`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_runs_the_extraction_off_the_event_loop`, `test_read_uploads_maps_an_extraction_error_from_the_worker_thread_to_400`)
 - **AI-UPLOAD-14.** A tgz member's name enters the extracted text with U+FFFD in place of
   each byte that is not valid UTF-8, whether the name is in the member's header or in a
   pax path record, so the text can always be encoded as UTF-8 and sent to the provider. A
   name that is valid UTF-8, non-ASCII included, is unchanged (issue #1196). \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_safe_member_name`, `_extract_tgz`) \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_safe_member_name`, `read_tgz_text`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_name_that_is_not_utf8_enters_the_text_with_replacement_characters`, `test_tgz_honest_non_ascii_member_name_is_unchanged`, `test_safe_member_name_replaces_every_lone_surrogate_and_nothing_else`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_member_name_that_is_not_utf8_reaches_the_provider`)
 - **AI-UPLOAD-15.** The extended headers in front of one tgz member (pax extended headers,
   Solaris `X` headers, and GNU long names and long links) may take at most
@@ -458,7 +462,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   archive at either ceiling exactly extracts, as do `git archive` output (one 52-byte
   global comment), tarfile's PAX archives with long UTF-8 paths, and its GNU archives of
   10,000 members with long names (issue #1201). \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_BoundedTarInfo`, `MAX_TGZ_MEMBER_HEADER_BYTES`, `MAX_TGZ_GLOBAL_HEADER_BYTES`, `TGZ_MEMBER_HEADER_LIMIT_DETAIL`, `TGZ_GLOBAL_HEADER_LIMIT_DETAIL`, `_extract_tgz`) \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_BoundedTarInfo`, `MAX_TGZ_MEMBER_HEADER_BYTES`, `MAX_TGZ_GLOBAL_HEADER_BYTES`, `TGZ_MEMBER_HEADER_LIMIT_DETAIL`, `TGZ_GLOBAL_HEADER_LIMIT_DETAIL`, `read_tgz_text`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_header_ceilings_and_their_refusals_are_the_pinned_values`, `test_tgz_extended_header_over_its_ceiling_is_refused_before_it_is_read`, `test_tgz_extended_header_at_its_ceiling_extracts`, `test_tgz_run_of_extended_headers_is_counted_together`, `test_tgz_extended_header_count_starts_again_at_each_member`, `test_tgz_global_header_over_its_ceiling_is_refused_before_it_is_read`, `test_tgz_global_headers_are_counted_across_the_archive`, `test_tgz_padded_global_headers_are_counted_by_their_block`, `test_tgz_padded_member_headers_are_counted_by_their_block`, `test_tgz_run_of_small_headers_reaches_the_ceiling_before_tarfile_recurses`, `test_tgz_from_git_archive_extracts_the_same_text_as_without_its_global_header`, `test_tgz_pax_archive_with_long_utf8_paths_extracts`, `test_tgz_gnu_archive_of_the_entry_ceiling_with_long_names_extracts`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_past_a_header_ceiling_answers_400`, `test_generate_tgz_from_git_archive_reaches_the_provider`, `test_generate_tgz_with_an_oversized_tar_header_answers_400`)
 - **AI-UPLOAD-16.** A tgz holding a sparse member in any GNU format (the type `S` member
   with its extension blocks, or a pax header naming sparse format 0.0, 0.1, or 1.0)
@@ -471,7 +475,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   before tarfile converts it, so a non-integer or over-4,300-digit `GNU.sparse.realsize`
   that tarfile would turn into memory with a bare `int()` is this 400, not a 500
   (issue #1201). \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_BoundedTarInfo`, `TGZ_SPARSE_DETAIL`) \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_BoundedTarInfo`, `TGZ_SPARSE_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_sparse_member_is_refused_before_its_map_is_read`, `test_tgz_sparse_member_is_refused_wherever_it_is`, `test_tarfile_still_has_the_methods_the_bounded_tarinfo_overrides`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_past_a_header_ceiling_answers_400`, `test_generate_tgz_with_a_bad_sparse_realsize_answers_400`)
 - **AI-UPLOAD-17.** The memory the tgz reader holds is bounded by constants independent of
   the archive's content: with AI-UPLOAD-8, AI-UPLOAD-11, AI-UPLOAD-12, AI-UPLOAD-15, and
@@ -486,10 +490,12 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   members, a sparse 1.0 map of ten million numbers, and 4,096 global headers each
   declaring one byte but carrying a full block (the issue's 1.7 GiB shape) are each
   refused in under two seconds (milliseconds measured), and 150 members each behind a
-  full 64 KiB pax header extract, each raising the resident peak by under 16 MiB. The checks sit in overrides of private tarfile methods
+  full 64 KiB pax header extract, each raising the resident peak by under 16 MiB. These
+  are the code's bounds; since issue #1409 the walk runs in a child whose address space,
+  CPU time, and wall time the kernel caps behind them (AI-UPLOAD-26). The checks sit in overrides of private tarfile methods
   (`_proc_member`, `_proc_gnusparse_00`, `_01`, `_10`), so a test fails if a Python upgrade
   renames them or changes how tarfile calls them (issue #1201). \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `_BoundedTarInfo`) \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`read_tgz_text`, `_BoundedTarInfo`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_walk_holds_one_member_at_a_time`, `test_tarfile_still_has_the_methods_the_bounded_tarinfo_overrides`, `test_tgz_global_header_copied_into_a_thousand_members_is_refused_in_bounded_memory`, `test_tgz_sparse_map_of_ten_million_numbers_is_refused_in_bounded_memory`, `test_tgz_padded_global_header_flood_is_refused_in_bounded_memory`, `test_tgz_members_each_behind_a_full_extended_header_walk_in_bounded_memory`)
 - **AI-UPLOAD-18.** A text member read short of its end, because the character budget cut
   it (AI-UPLOAD-9 reads bytes against a character budget), decodes as UTF-8 up to the last
@@ -500,7 +506,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   out of range, such as a CESU-8 surrogate the decoder buffers) makes the member fall
   back to Latin-1 (issue #1201; before, a cut inside a character made the whole member
   Latin-1). \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_decode_member_text`, `_extract_tgz`) \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_decode_member_text`, `read_tgz_text`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_cut_inside_a_utf8_character_decodes_as_utf8`, `test_tgz_member_cut_at_every_byte_of_a_character_keeps_the_whole_characters`, `test_tgz_cut_member_that_is_not_utf8_still_falls_back_to_latin1`, `test_tgz_cut_ending_in_a_cesu8_surrogate_falls_back_to_latin1`, `test_tgz_whole_member_ending_inside_a_character_is_read_as_latin1`, `test_tgz_three_megabyte_utf8_text_member_extracts_whole`)
 
 - **AI-UPLOAD-19.** Every PDF is read in a child process, never in the service process
@@ -566,28 +572,32 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
 - **AI-UPLOAD-22.** Every extraction runs under a concurrency cap, in one of two pools of
   the same shape, each service-wide (the service runs one uvicorn process). The `pdf`
   pool runs at most `MAX_CONCURRENT_PDF_READS` (2) children; the `file` pool runs at most
-  `MAX_CONCURRENT_FILE_READS` (2) reads of every other type, in worker threads of the
-  service process. A read waits at most `PDF_SLOT_WAIT_SECONDS` or
+  `MAX_CONCURRENT_FILE_READS` (2) reads of every other type: tgz children (AI-UPLOAD-26),
+  and JSON and text reads in worker threads of the service process. No tgz upload holds
+  a PDF slot, so tgz reads cannot keep PDFs from being read. A read waits at most
+  `PDF_SLOT_WAIT_SECONDS` or
   `FILE_SLOT_WAIT_SECONDS` (30) for a slot; when no slot is free and
   `MAX_PDF_READ_WAITERS` or `MAX_FILE_READ_WAITERS` (8) reads already wait, it does not
   wait at all. Either way the request answers 503 `The PDF reader is busy; try again
   shortly` or `The file reader is busy; try again shortly`, the status the route gives
   every other dependency it cannot use for now (429 is the per-user quota). One user may
   hold or wait for one PDF slot at a time: a second PDF read by the same user while the
-  first is in flight is refused at once with the PDF busy answer. A slot, a place in
-  line, and a user's mark are given back on every way out, cancellation included; an
-  in-process read gives its slot back only when its thread ends, so a cancelled request
-  does not let a third thread start beside two still running.
+  first is in flight is refused at once with the PDF busy answer. In the same way one
+  user may hold or wait for one `file` slot for a tgz at a time (issue #1409); JSON and
+  text reads carry no user. A slot, a place in line, and a user's mark are given back on
+  every way out, cancellation included; an in-process read gives its slot back only when
+  its thread ends, so a cancelled request does not let a third thread start beside two
+  still running, and a child read gives it back once the child is killed and reaped.
 
-  What is bounded how: a PDF child's memory and CPU are enforced by the kernel
-  (AI-UPLOAD-19). An in-process read is bounded only by the upload cap and this
-  concurrency cap, not by a kernel limit: the JSON parse holds up to about 32 times its
-  upload (159 MiB, measured, for a 5 MiB array of empty nested arrays; 128 MiB for one of
-  empty objects), and the tgz walk the constants of AI-UPLOAD-17 (its hostile-shape tests
-  hold its growth under 16 MiB). Compose gives ai-orchestrator `mem_limit: 2048m` and
+  What is bounded how: a PDF or tgz child's memory and CPU are enforced by the kernel
+  (AI-UPLOAD-19, AI-UPLOAD-26). An in-process read is bounded only by the upload cap and
+  this concurrency cap, not by a kernel limit: the JSON parse holds up to about 32 times
+  its upload (159 MiB, measured, for a 5 MiB array of empty nested arrays; 128 MiB for one
+  of empty objects). Compose gives ai-orchestrator `mem_limit: 2048m` and
   `restart: unless-stopped`. The arithmetic: two PDF children of at most 512 MiB of address
-  space (1024 MiB); two in-process reads of at most 192 MiB each, the measured worst case
-  rounded up (384 MiB); the uploads of every request that holds or waits for a slot, 2 + 8
+  space (1024 MiB); two reads of the `file` pool of at most 192 MiB each, an in-process
+  read's measured worst case rounded up or a tgz child's address-space limit,
+  `TGZ_ADDRESS_SPACE_BYTES` (384 MiB); the uploads of every request that holds or waits for a slot, 2 + 8
   in each pool, at most 25 MiB each (500 MiB); and the service itself, 117 MiB resident
   after import, measured (128 MiB): 2036 MiB. Not counted: requests still reading their
   bodies, which hold up to 25 MiB each and whose number nothing caps; the memory limit is
@@ -597,8 +607,8 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   restart policy are exercised by no test; the stack tests of the hostile PDF, the tgz
   past the entry ceiling, and the upload caps assert that the container is the same one,
   never restarted, after each refusal (issue #1408). \
-  Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`acquire`, `acquire_slot`, `pool_state`, `ReaderBusy`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `_extract_in_thread`, `MAX_CONCURRENT_PDF_READS`, `PDF_SLOT_WAIT_SECONDS`, `MAX_PDF_READ_WAITERS`, `MAX_CONCURRENT_FILE_READS`, `FILE_SLOT_WAIT_SECONDS`, `MAX_FILE_READ_WAITERS`); `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`, `generate`); `docker-compose.yml` (`mem_limit`, `restart`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_at_most_the_cap_of_children_run_at_once`, `test_one_pdf_read_at_a_time_per_user`, `test_every_way_out_of_a_pdf_read_gives_back_its_slot_and_its_user`, `test_a_cancelled_wait_for_a_slot_gives_back_its_place_and_its_user`, `test_in_process_reads_are_capped_and_a_cancelled_one_holds_its_slot`, `test_a_full_waiting_line_is_refused_at_once`, `test_a_second_cancellation_during_cleanup_still_reaps_the_child`, `test_cancellation_at_any_stage_logs_no_unretrieved_exception`); `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_maps_the_pdf_reader_outcomes`)
+  Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`acquire`, `acquire_slot`, `pool_state`, `ReaderBusy`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `_extract_tgz`, `_extract_in_thread`, `TGZ_ADDRESS_SPACE_BYTES`, `MAX_CONCURRENT_PDF_READS`, `PDF_SLOT_WAIT_SECONDS`, `MAX_PDF_READ_WAITERS`, `MAX_CONCURRENT_FILE_READS`, `FILE_SLOT_WAIT_SECONDS`, `MAX_FILE_READ_WAITERS`); `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`, `generate`); `docker-compose.yml` (`mem_limit`, `restart`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_at_most_the_cap_of_children_run_at_once`, `test_one_pdf_read_at_a_time_per_user`, `test_every_way_out_of_a_pdf_read_gives_back_its_slot_and_its_user`, `test_a_cancelled_wait_for_a_slot_gives_back_its_place_and_its_user`, `test_in_process_reads_are_capped_and_a_cancelled_one_holds_its_slot`, `test_a_full_waiting_line_is_refused_at_once`, `test_a_second_cancellation_during_cleanup_still_reaps_the_child`, `test_cancellation_at_any_stage_logs_no_unretrieved_exception`); `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_one_tgz_read_at_a_time_per_user_and_never_a_pdf_slot`, `test_at_most_the_cap_of_tgz_children_run_at_once`, `test_cancelling_a_tgz_read_kills_the_child_and_gives_back_the_slot`); `services/ai-orchestrator/tests/test_generate.py` (`test_read_uploads_maps_the_pdf_reader_outcomes`)
 - **AI-UPLOAD-23.** An honest PDF reads as it did before issue #1202: the text and the
   `truncated` flag equal what pdfplumber's walk of every page, joined by a blank line and
   cut to the same budget, gives. The child stops the walk at the first page that takes the
@@ -617,19 +627,80 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   about 32 times, measured) and by that pool's cap, not by a kernel limit. \
   Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`_extract_json`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_json.py` (`test_nested_arrays_print_at_most_the_budget_with_bounded_memory`, `test_nesting_past_the_parse_limit_is_returned_as_raw_text`, `test_recursion_in_the_printing_is_returned_as_raw_text`, `test_the_real_printer_recursing_past_the_limit_is_raw_text`, `test_honest_json_prints_exactly_as_before`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_json_nested_past_the_recursion_limit_answers_200`)
-- **AI-UPLOAD-25.** A PDF read that ends at a resource limit (the memory, "ended by the
-  kernel", CPU, or deadline answer of AI-UPLOAD-21) is charged `PDF_REFUSAL_CHARGE_TOKENS`
-  (20,000) input tokens against the caller's daily quota through
-  `usage_repo.record_failed_usage`, so a user cannot hold the PDF readers with hostile files
-  for free; the 400 and its detail are unchanged, and a parse failure, which ends at once,
-  is not charged. 20,000 is the chars/4 estimate (the repository's own fallback) of the
+- **AI-UPLOAD-25.** A PDF or tgz read that ends at a resource limit (the memory, "ended by
+  the kernel", CPU, or deadline answer of AI-UPLOAD-21 or AI-UPLOAD-27) is charged
+  `LIMIT_REFUSAL_CHARGE_TOKENS` (20,000) input tokens against the caller's daily quota
+  through `usage_repo.record_failed_usage`, so a user cannot hold the readers with hostile
+  files for free; the 400 and its detail are unchanged, and a parse failure, or a tgz
+  refused by one of its walk's own ceilings (AI-UPLOAD-8 to AI-UPLOAD-16), which ends at
+  once, is not charged (the tgz charge since issue #1409). 20,000 is the chars/4 estimate (the repository's own fallback) of the
   default character budget of 80,000, what the largest honest upload could put in front of
   the model. With `AI_DAILY_TOKEN_QUOTA` 100,000, five such reads exhaust the day and the
   sixth request answers 429 before any read. With the default quota of 0 nothing is
   charged, as for every other usage row (AI-QUOTA-1); the per-user cap of AI-UPLOAD-22 is
   the bound that holds then. \
-  Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/services/extractor.py` (`PdfLimitRefusal`, `PDF_REFUSAL_CHARGE_TOKENS`, `_extract_pdf`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_pdf_read_at_a_resource_limit_is_charged_against_the_quota`, `test_five_limit_refusals_exhaust_a_100k_quota`)
+  Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/services/extractor.py` (`LimitRefusal`, `PdfLimitRefusal`, `TgzLimitRefusal`, `LIMIT_REFUSAL_CHARGE_TOKENS`, `_extract_pdf`, `_extract_tgz`) \
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_read_at_a_resource_limit_is_charged_against_the_quota`, `test_five_limit_refusals_exhaust_a_100k_quota`, `test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_charged`)
+- **AI-UPLOAD-26.** Every tgz or tar.gz is read in a child process, never in the service
+  process (issue #1409): no byte of the upload is decompressed by gzip or zlib or parsed
+  by tarfile in the service, on any path. The extension decides the reader
+  (`.tgz`, `.tar.gz`, in any case); there is no sniffing of content, and a member that is
+  itself an archive or a PDF has no text extension, so the walk passes over it unread
+  and no reader is started for it. The child is `sys.executable -I -B _tgz_child.py`,
+  started as the PDF child is (AI-UPLOAD-19, AI-UPLOAD-20: empty environment, working
+  directory `/`, its three pipes, its own process group, output caps, the group kill and
+  reap on every way out, the wall-clock deadline). Before it reads the upload from stdin
+  it sets on itself, soft and hard, `RLIMIT_AS` `TGZ_ADDRESS_SPACE_BYTES` (192 MiB),
+  `RLIMIT_CPU` `TGZ_CPU_SECONDS` (5; the hard limit is 6), `RLIMIT_FSIZE` 0,
+  `RLIMIT_NOFILE` `TGZ_NOFILE` (16), and `RLIMIT_CORE` 0, and reads each back; a limit
+  that cannot be set or reads back different ends the child before the upload is read
+  and answers the reader failure 500. The parent kills it at `TGZ_WALL_SECONDS` (15).
+  The walk the child runs is the one AI-UPLOAD-8 to AI-UPLOAD-18 describe, with every code
+  ceiling in place; the kernel's limits are the backstop behind them, so a decompression
+  or parse path the ceilings miss costs one capped, killable process. The modules the
+  child imports (the standard library and `herd_common.bounded_tar`) load before the
+  limits; no upload byte is read until they are in force. The ceilings are fixed
+  constants from measurement: the interpreter with the walk's modules maps 23 MiB; honest
+  archives under the 5 MiB upload cap peaked at 27 MiB with the default character budget
+  and 51 MiB with it raised to 10 million characters, so the address space is over three
+  times the larger and equals what the `file` pool's arithmetic already allows a read
+  (AI-UPLOAD-22); the slowest honest walk measured, 10,000 PAX members with long UTF-8
+  names, took 0.51 CPU seconds, so the CPU limit is about ten times that. \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`apply_limits`, `main`, `read_tgz_text`); `services/ai-orchestrator/app/services/extractor.py` (`extract_files`, `_extract_tgz`, `_extract_one`, `TGZ_ADDRESS_SPACE_BYTES`, `TGZ_CPU_SECONDS`, `TGZ_WALL_SECONDS`, `TGZ_NOFILE`); `services/ai-orchestrator/app/services/capped_child.py` (`run_capped_child`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_no_tgz_byte_is_decompressed_or_parsed_in_the_service_process`, `test_the_in_process_dispatch_refuses_a_tgz`, `test_nested_archives_and_pdfs_in_a_tgz_are_not_read`, `test_the_child_applies_every_limit_before_it_reads_the_upload`, `test_a_child_that_cannot_apply_its_limits_reads_nothing`, `test_a_child_given_the_wrong_arguments_reads_nothing`, `test_the_shipped_kernel_ceilings_are_the_pinned_values`, `test_the_shipped_address_space_reads_the_widest_honest_walk`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_of_consecutive_headers_that_recurse_answers_400`); `tests/integration/test_ai_generate_uploads.py` (`test_an_honest_tgz_and_a_text_file_are_read_and_reach_the_provider`, `test_each_kind_of_tgz_refusal_comes_back_from_the_reader_child`, `test_an_honest_tar_gz_reads_after_the_tgz_refusals`)
+- **AI-UPLOAD-27.** How the tgz child ended is read as the PDF child's is (AI-UPLOAD-21),
+  from its exit status, the signal that ended it, and its last stderr line, which must
+  match `HERD-TGZ-STATUS <word>` with an exit code that agrees. A walk's own refusal
+  comes back by name, `refused <name>`, and is accepted only for a name in
+  `REFUSAL_DETAILS`; an unreadable archive comes back as `parse-error <ClassName>`. Each
+  outcome has one fixed answer, with no text from the file or from an exception in the
+  answer or the log (the log line is `tgz read refused` with the outcome word as
+  `outcome`):
+
+  | Outcome | How it is told | Answer |
+  |---|---|---|
+  | read | status `ok`, exit 0 | the text, cut to the budget with the `truncated` flag (AI-UPLOAD-6, AI-UPLOAD-28) |
+  | a code ceiling | status `refused <name>`, exit 7 | 400 with that ceiling's detail (AI-UPLOAD-8, AI-UPLOAD-11, AI-UPLOAD-12, AI-UPLOAD-15, AI-UPLOAD-16) |
+  | unreadable archive | status `parse-error <ClassName>`, exit 2 | 400 `Failed to read tgz archive (<ClassName>)` (AI-UPLOAD-10) |
+  | memory limit | status `memory` (a MemoryError, alone or in the chain of the error raised), exit 3 | 400 `The tgz archive needs more memory to read than the reader allows; nothing was extracted` |
+  | ended by the kernel | SIGKILL the service did not send, SIGSEGV, SIGABRT, or SIGBUS | 400 `The tgz reader was ended by the kernel (memory or hard CPU limit); nothing was extracted` |
+  | CPU limit | SIGXCPU | 400 `The tgz archive needs more than 5 seconds of processing to read; nothing was extracted` |
+  | wall-clock deadline | the service's kill at `TGZ_WALL_SECONDS` | 400 `The tgz archive took longer than 15 seconds to read; nothing was extracted` |
+  | reader failure | the walk raised an error it does not name (status `failed`, exit 8), or the child could not start, could not apply its limits (status `limits-failed`, exit 4), wrote past an output cap or text that is not UTF-8, or ended any other way (no status, a malformed one, a refusal name not listed, one that disagrees with the exit code, another signal) | 500 `The tgz reader failed; nothing was extracted` |
+
+  As for the PDF child, the "ended by the kernel" outcome does not tell memory from CPU,
+  and the child does not catch SIGXCPU, so the CPU soft limit normally ends it first with
+  the CPU answer. \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_finish`, `caused_by_memory`, `EXIT_CODES`, `REFUSAL_DETAILS`, `STATUS_PREFIX`); `services/ai-orchestrator/app/services/capped_child.py` (`classify`, `Outcome`, `ChildResult`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `TGZ_MEMORY_DETAIL`, `TGZ_KILLED_DETAIL`, `TGZ_READER_FAILED_DETAIL`, `tgz_cpu_detail`, `tgz_deadline_detail`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_a_tgz_past_the_address_space_limit_is_refused_and_this_process_survives`, `test_a_child_killed_mid_read_is_the_fixed_refusal`, `test_a_walk_past_the_cpu_limit_is_the_fixed_refusal`, `test_a_walk_past_the_deadline_is_killed_with_the_fixed_refusal`, `test_an_error_the_walk_does_not_name_is_the_reader_failure_and_logs_no_text`, `test_a_memory_error_in_the_walk_is_the_memory_refusal`, `test_a_refusal_logs_its_outcome_word_and_no_file_text`, `test_each_way_a_child_can_end_has_one_fixed_answer`, `test_the_tgz_status_is_read_strictly`, `test_the_pdf_child_cannot_report_a_refusal_or_a_failure`, `test_every_refusal_has_a_fixed_status_line_and_detail`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_charged`)
+- **AI-UPLOAD-28.** An honest tgz reads through the child exactly as it read in the service
+  before issue #1409: the text and the `truncated` flag equal the walk's text cut to the
+  budget and whether the walk passed it, byte for byte. The child writes the walk's text
+  cut one character past the budget, so the flag is exact; every refusal keeps its
+  detail and its status code. The tgz unit suite reads each archive it builds through the
+  child and through the same walk in the test process and asserts the two agree. \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`main`, `read_tgz_text`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `extract_files`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_honest_archives_read_through_the_child_as_the_walk_reads_them`, `test_a_second_file_gets_what_the_first_left`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_member_larger_than_the_budget_is_read_to_the_same_cut`, `test_tgz_from_git_archive_extracts_the_same_text_as_without_its_global_header`, `test_tgz_pax_archive_with_long_utf8_paths_extracts`, `test_tgz_gnu_archive_of_the_entry_ceiling_with_long_names_extracts`)
 
 **Out of scope.** Choosing ports: the proposal never names a port for a device-to-device
 edge (section 8.3). Saving the canvas as the user's own topology, which the topology editor
@@ -1811,9 +1882,14 @@ stream opens are `error` frames, listed at the end.
 | 400 | `The PDF needs more than 20 seconds of processing to read; nothing was extracted` | the PDF reader's child ran out of CPU time | AI-UPLOAD-19, AI-UPLOAD-21 |
 | 400 | `The PDF took longer than 30 seconds to read; nothing was extracted` | the PDF reader's child was killed at the wall-clock deadline | AI-UPLOAD-20, AI-UPLOAD-21 |
 | 400 | `PDF extraction not available: pdfplumber is not installed` | the PDF reader cannot import pdfplumber | AI-UPLOAD-21 |
+| 400 | `The tgz archive needs more memory to read than the reader allows; nothing was extracted` | the tgz reader's child ran out of its address space | AI-UPLOAD-26, AI-UPLOAD-27 |
+| 400 | `The tgz reader was ended by the kernel (memory or hard CPU limit); nothing was extracted` | the tgz reader's child was ended by a signal the service did not send | AI-UPLOAD-26, AI-UPLOAD-27 |
+| 400 | `The tgz archive needs more than 5 seconds of processing to read; nothing was extracted` | the tgz reader's child ran out of CPU time | AI-UPLOAD-26, AI-UPLOAD-27 |
+| 400 | `The tgz archive took longer than 15 seconds to read; nothing was extracted` | the tgz reader's child was killed at the wall-clock deadline | AI-UPLOAD-26, AI-UPLOAD-27 |
 | 500 | `The PDF reader failed; nothing was extracted` | the PDF reader's child could not start, could not apply its limits, or broke its protocol | AI-UPLOAD-19, AI-UPLOAD-20, AI-UPLOAD-21 |
+| 500 | `The tgz reader failed; nothing was extracted` | the tgz reader's child could not start, could not apply its limits, broke its protocol, or met an error its walk does not name | AI-UPLOAD-26, AI-UPLOAD-27 |
 | 503 | `The PDF reader is busy; try again shortly` | no PDF reader slot came free within 30 seconds, eight reads already wait, or the caller already has a PDF read in flight | AI-UPLOAD-22 |
-| 503 | `The file reader is busy; try again shortly` | no in-process reader slot came free within 30 seconds, or eight reads already wait | AI-UPLOAD-22 |
+| 503 | `The file reader is busy; try again shortly` | no slot of the `file` pool (tgz children and in-process reads) came free within 30 seconds, eight reads already wait, or the caller already has a tgz read in flight | AI-UPLOAD-22 |
 | 400 | `start must not be after end` or `date range too large; max 366 days` | bad usage report range | AI-QUOTA-8 |
 | 401 | `Not authenticated` or `Could not validate credentials` | no token or a bad token on any route but status, health, and version | AI-GEN-1, AI-COMMIT-1, AI-STREAM-1, AI-QUOTA-6, AI-QUOTA-8 |
 | 403 | `Admin or superadmin role required` | identity, usage, or recipe routes as a user | AI-IDENT-1, AI-QUOTA-8, AI-RECIPE-2 |
@@ -1940,7 +2016,7 @@ the upload read chunk (64 KiB).
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
 | Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
 | Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_generate_uploads.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
-| Stress and load | None | No locust task calls an AI route. The PDF reader's concurrency cap (AI-UPLOAD-22) is exercised at unit level only; a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
+| Stress and load | None | No locust task calls an AI route or uploads an archive. The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
 | Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack the dialog tests run, the classify test asserts the mock's category exactly, and the chat and stream tests need a frontend built with `VITE_AI_CHAT_ENABLED` (off in CI and the nightly) |
 | Measurement | `tests/ai_eval/` (`make ai-eval`) | Opt-in, in no gate (AI-EVAL-1) |
 
@@ -1948,12 +2024,14 @@ The service's provider classes and AIClient are also driven against the mock mod
 over real HTTP with each provider's SDK and no stack, by
 `services/ai-orchestrator/tests/test_ai_mock_round_trip.py`.
 
-The upload readers (AI-UPLOAD-1 to AI-UPLOAD-25) were reached only by the unit tests and the
+The upload readers (AI-UPLOAD-1 to AI-UPLOAD-28) were reached only by the unit tests and the
 in-process route tests until issue #1408: the stacks that decided a result configured no AI
 provider, so `/generate` answered 503 there before it read an upload (AI-GEN-2). On the AI
 mock stack `tests/integration/test_ai_generate_uploads.py` sends an honest PDF, an honest
-tgz, a hostile PDF, a tgz past the entry ceiling, a file at and one byte past the per-file
-cap, and one file past the count cap through the gateway to the built image. The aggregate
+tgz, a hostile PDF, a tgz past the entry ceiling, a tgz past each other kind of code
+ceiling and one that is not gzip (each read in the tgz child in the image since issue
+#1409), an honest tar.gz after them, a file at and one byte past the per-file cap, and
+one file past the count cap through the gateway to the built image. The aggregate
 cap (AI-UPLOAD-2) cannot be passed through the route without first passing the count or
 the per-file cap, so it stays a unit-level rule.
 
@@ -1966,7 +2044,8 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
 ### Open defects
 
 None at this commit. (#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
-AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9.)
+AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9; #1409 by AI-UPLOAD-26 to
+AI-UPLOAD-28.)
 
 ### Limits by decision
 
@@ -2066,24 +2145,30 @@ AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9.)
 Where the AI guides, docstrings, or UI text disagree with the code, the rules above
 describe the code; issue #1041 corrected every disagreement found when this document was
 written.
-- Context-file tgz extraction bounds CPU time only through the decompressed-stream ceiling:
-  an upload of 250 to 356 KB whose members each sit behind 64 KiB of minimal pax records costs
-  20 to 27 s of one worker thread, the same before and after #1201, because an archive-wide
-  pax-record cap would refuse honest PAX archives (GNU tar writes an `x` header per member);
-  a child process under `RLIMIT_CPU` is the cleaner bound, and the capped child of
-  AI-UPLOAD-19 (`capped_child.run_capped_child`) is the helper it would use. The compose
-  memory limit of AI-UPLOAD-22 is the backstop for the tgz walk's memory. Owner decision
-  recorded in the #1205 review, not filed as an issue.
+- Context-file tgz extraction has no code ceiling on CPU time other than the
+  decompressed-stream ceiling: an upload of 250 to 356 KB whose members each sit behind
+  64 KiB of minimal pax records would cost 20 to 27 s of walk, because an archive-wide
+  pax-record cap would refuse honest PAX archives (GNU tar writes an `x` header per
+  member). Owner decision recorded in the #1205 review. Since #1409 the walk runs in the
+  capped child, so such an upload costs the child, not the service, and ends at
+  `TGZ_CPU_SECONDS` with the CPU refusal (AI-UPLOAD-26, AI-UPLOAD-27), charged against the
+  quota (AI-UPLOAD-25).
+- The tgz kernel ceilings are fixed constants, not settings (AI-UPLOAD-26): an honest
+  archive whose walk needs more than 192 MiB of address space or 5 CPU seconds is
+  refused. The largest honest walk measured needed 51 MiB (a 3 MB member of four-byte
+  characters, the character budget raised to 10 million) and the slowest 0.51 CPU
+  seconds; raising `UPLOAD_MAX_FILE_BYTES` or `UPLOAD_MAX_EXTRACTED_CHARS` far past their
+  defaults moves honest walks toward those limits.
 - The PDF ceilings are fixed constants, not settings (AI-UPLOAD-19, AI-UPLOAD-22): an
   honest PDF that needs more than 512 MiB of address space or 20 CPU seconds is refused.
   The slowest of the 60 real PDFs measured (6.9 MB of scanned pages, over the upload cap,
   with no text) took 48 CPU seconds; an image-only PDF yields no text anyway. Raising
   `UPLOAD_MAX_EXTRACTED_CHARS` makes honest reads walk further and take longer.
-- The JSON parse and the tgz walk run in the service process (AI-UPLOAD-22,
-  AI-UPLOAD-24): a 5 MiB upload of empty nested arrays parses to about 32 times its size
-  in Python objects. They are bounded by the upload cap and the `file` pool's
-  concurrency cap, not by a kernel limit; moving them into a capped child would bound
-  them the same way as a PDF.
+- The JSON parse runs in the service process (AI-UPLOAD-22, AI-UPLOAD-24): a 5 MiB
+  upload of empty nested arrays parses to about 32 times its size in Python objects. It
+  is bounded by the upload cap and the `file` pool's concurrency cap, not by a kernel
+  limit; moving it into a capped child, as the tgz walk was (#1409), would bound it the
+  same way as a PDF.
 
 ### Rules with no test
 
