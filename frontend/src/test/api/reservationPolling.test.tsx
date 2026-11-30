@@ -318,6 +318,28 @@ describe("usePaginatedReservations polling (issue #1331)", () => {
     expect(seen).toHaveLength(settled);
   });
 
+  it("stops polling the list when a fetch fails, instead of looping on the error", async () => {
+    let calls = 0;
+    let fail = false;
+    server.use(
+      http.get("/api/reservations/", () => {
+        calls += 1;
+        if (fail) return HttpResponse.json({ detail: "boom" }, { status: 503 });
+        return HttpResponse.json({ items: [reservation("PENDING_PROVISION")], total: 1, skip: 0, limit: 50 });
+      }),
+    );
+    const { result } = renderHook(() => usePaginatedReservations(0, 50), { wrapper: makeWrapper() });
+    await firstAnswer(result);
+
+    fail = true;
+    await onePoll();
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    const afterFailure = calls;
+    expect(afterFailure).toBe(2);
+    await manyPolls();
+    expect(calls).toBe(afterFailure);
+  });
+
   it("does not poll a page whose rows are all at rest", async () => {
     let calls = 0;
     server.use(

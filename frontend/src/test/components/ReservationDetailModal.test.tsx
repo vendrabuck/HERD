@@ -514,3 +514,39 @@ describe("ReservationDetailModal Wiring tab polling (issue #1331)", () => {
     await waitFor(() => expect(wiring.n).toBe(2));
   });
 });
+
+describe("ReservationDetailModal status refresh (issue #1331)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("re-reads the owner's reservation every interval while in flight, and stops at rest", async () => {
+    // The caller (user-1) owns RESERVATION. The window is open, so ACTIVE is
+    // at rest (an ACTIVE past its end is in flight, RES-LIST-13).
+    const end_time = "2999-01-01T00:00:00Z";
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        const status = asked === 1 ? "PENDING_PROVISION" : "ACTIVE";
+        return HttpResponse.json({ ...RESERVATION, end_time, status });
+      }),
+    );
+    renderModal({ status: "PENDING_PROVISION", end_time });
+    await waitFor(() => expect(asked).toBe(1));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS + 100);
+    });
+    expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+    expect(asked).toBe(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 5);
+    });
+    expect(asked).toBe(2);
+  });
+});
