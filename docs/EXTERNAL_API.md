@@ -267,10 +267,11 @@ Request fields:
   one and returns it in the creation response.
 - `description` (string, optional).
 
-The creation response includes the `secret` exactly once. It is never echoed
-again on list or get, so capture it when you register. HERD keeps it encrypted in
+The creation response includes the `secret` exactly once. No other `/api/v1`
+answer carries it, so capture it when you register. HERD keeps it encrypted in
 its secrets service, named `webhook-signing-key-<subscription id>`, and stores only
-a reference to it with the subscription. When the secrets service cannot store it,
+a reference to it with the subscription. An admin can also reveal it there through
+the secrets service's own routes. When the secrets service cannot store it,
 registration answers `503` with `{"detail": "Secrets service unavailable"}` and
 stores nothing; retry the request.
 
@@ -316,10 +317,17 @@ Other subscription endpoints (all admin):
   delivery ledger is kept. A paused subscription receives no event handled after
   the change and nothing is queued for it, so resuming does not replay the events
   it missed. A delivery already under way when you pause (including its remaining
-  retries) finishes and is recorded.
+  retries) finishes and is recorded. A subscription registered before signing keys
+  moved to the secrets service has no key: resuming it answers `409` with
+  `{"detail": "This subscription has no signing key; delete it and register it
+  again"}` and changes nothing.
 - `DELETE /api/v1/webhooks/{id}`: delete a subscription, its delivery ledger, and
-  its signing key. When the secrets service cannot remove the key, the answer is
-  `503` `Secrets service unavailable` and nothing is deleted; retry the request.
+  its signing key. When the secrets service refuses to remove the key because a
+  hypervisor uses it as a credential, the answer is `409` with `{"detail": "The
+  signing key of this subscription is in use elsewhere in the secrets service;
+  release it there first, then delete the subscription again"}`. When the secrets
+  service cannot remove the key for any other reason, the answer is `503`
+  `Secrets service unavailable`; retry the request. Either way nothing is deleted.
   To stop deliveries but keep the record of what failed, pause it instead.
 - `GET /api/v1/webhooks/{id}/deliveries`: the delivery ledger for a subscription
   (see Delivery semantics).
