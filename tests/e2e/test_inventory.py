@@ -19,7 +19,7 @@ def test_inventory_page_loads(logged_in_browser, base_url):
     logged_in_browser.get(f"{base_url}/inventory")
     wait = WebDriverWait(logged_in_browser, WAIT)
 
-    # Wait for either device table or "No devices found"
+    # Wait for either the device table or an empty-state line starting "No devices"
     wait.until(
         EC.presence_of_element_located(
             (

@@ -636,7 +636,8 @@ ports and what each port is cabled to. The page remembers the filters and the pa
 size per user. Admins can also copy and bulk-delete devices.
 
 **Surfaces.** User interface `frontend/src/pages/InventoryPage.tsx`,
-`frontend/src/lib/inventoryFilters.ts`; route `GET /devices` (and the port and cabling
+`frontend/src/lib/inventoryFilters.ts`, the empty-state copy in
+`frontend/src/lib/deviceEmptyState.ts`; route `GET /devices` (and the port and cabling
 connection reads for an expanded row). Import and export controls and Copy render for
 admins only. Copy names the new device `Copy of <name>` (cut to fit, INV-LIST-16) and sends the source's template,
 topology type, and `field_data`, leaving the status to the default; the Template
@@ -734,6 +735,24 @@ filter pages through the device templates instead of stopping at the first 500
   INV-TPL-21 says. \
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`); `frontend/src/lib/copyName.ts` (`copyName`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`duplicates a device with its ports and reports the count`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`, `cuts a long device name of %s so the copy's name fits its column`)
+- **INV-LIST-18.** When the list answers no device at all (`total` 0) and no search or
+  filter is applied, the message depends on the viewer's role (issue #1334): any role
+  other than `admin` and `superadmin`, or no account loaded, reads `No devices to show.
+  You can see devices in the device groups you belong to. Ask an administrator to add you
+  to a device group.` (INV-VIS-1); an admin or superadmin reads `No devices yet. Add one
+  under Administration, Add Device.`, Add Device a link to `/admin/add-device`. Neither
+  names the seed command. \
+  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`); `frontend/src/components/devices/NoDevicesMessage.tsx` (`NoDevicesMessage`); `frontend/src/lib/deviceEmptyState.ts` (`NO_VISIBLE_DEVICES_TEXT`, `NO_DEVICES_ADMIN_LEAD`, `ADD_DEVICE_PATH`) \
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`with no filter and an empty answer, a %s reads the copy for that role`, `with no account loaded, reads the non-admin copy`, `renders an empty-row message when the page has no devices`)
+- **INV-LIST-19.** An empty page shows the role message of INV-LIST-18 in no other case:
+  under a search or filter it reads `No devices match the current filters.` with Clear
+  filters (INV-LIST-10) for every role; while the rows shown are the previous filters'
+  answer and the new one loads, it reads `Loading devices...`; a page past the last row
+  (`total` above 0) reads `No devices on this page.` with a `Go to the first page` button
+  that returns to the first page. While the list loads, or after a failed load, no empty
+  row shows. \
+  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`); `frontend/src/lib/deviceEmptyState.ts` (`NO_FILTER_MATCH_TEXT`, `NO_DEVICES_ON_PAGE_TEXT`) \
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`a %s whose search matched nothing reads the no-match line, never the role copy`, `while cleared filters load, the previous filters' empty answer does not read as no devices`, `a page past the last row says so and offers the first page, never no devices`, `shows no empty state while the device list is pending`, `shows the load error, not the access explanation, to a user whose list fails`)
 
 **Out of scope.** The filter panel's layout component (`ListFilterPanel`) is shared by
 every list page and carries no inventory rule. Cabling connections shown in an

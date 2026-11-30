@@ -71,15 +71,15 @@
     <h2 class="sec" id="empty">Everything's empty</h2>
     <p class="sectitle">Inventory / palette shows nothing</p>
 
-    <details class="accordion" open><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Inventory says "No devices found"</span><span class="hint">most common</span></summary>
+    <details class="accordion" open><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Inventory says "No devices to show"</span><span class="hint">most common</span></summary>
       <div class="acc-body">
         <p>Your user group hasn't been granted visibility to any device group yet. This is the number-one day-one confusion and it's a one-line admin fix.</p>
         <div class="callout tip"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/><path d="M9 21h6"/></svg></span><div><p><b>Send your admin exactly this:</b> "Can you add my user group to the device group(s) for the gear I need?" Then reload. (Admins: <a href="admin-setup.html#perms">setup step 5</a>.)</p></div></div>
-        <p>Less commonly: every device you <em>can</em> see is currently reserved and the palette's <b>Show reserved resources</b> toggle is off &mdash; flip it on.</p>
+        <p>Less commonly, in the topology palette: it says "No devices match the current filters." when every device you <em>can</em> see is reserved and its <b>Show reserved resources</b> toggle is off: flip it on. "Every device in this list is already on the canvas." means just that.</p>
       </div></details>
 
     <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">The Inventory list has devices but the topology palette is empty</span></summary>
-      <div class="acc-body"><p>By design: the palette only shows <strong>DUTs</strong> (Management-type devices). If everything you can see is infrastructure switches, the palette stays empty &mdash; switches are wired in automatically by the routing system, not dragged by hand.</p></div></details>
+      <div class="acc-body"><p>By design: the palette only shows <strong>DUTs</strong> (Management-type devices). If everything you can see is infrastructure switches, the palette stays empty (an admin reads "No devices with a Management driver yet."); switches are wired in automatically by the routing system, not dragged by hand.</p></div></details>
 
     <h2 class="sec" id="resv">Reservation won't go through</h2>
     <p class="sectitle">Errors when booking</p>

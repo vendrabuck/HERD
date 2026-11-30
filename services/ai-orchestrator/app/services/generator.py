@@ -59,6 +59,15 @@ INVENTORY_UNAVAILABLE_DETAIL = (
     "Could not read inventory; no topology was generated. Retry the request."
 )
 
+# Pinned 409 detail when no template the caller can see has an available
+# device (AI-GEN-4). The summary is read with the caller's own JWT, so for a
+# non-admin it covers only their device groups' devices; the text is true for
+# every role and names no developer command (issue #1334).
+NO_AVAILABLE_TEMPLATES_DETAIL = (
+    "No device templates with available devices that you can see. "
+    "An administrator can add devices or give you access to a device group."
+)
+
 
 class GeneratorError(Exception):
     """Raised for validation failures the caller should surface as 4xx/5xx.
@@ -151,11 +160,7 @@ async def generate_topology(
     # returns nothing usable, and the failure surfaces as an opaque empty
     # result (or a downstream 409 from _resolve_devices). Fail loudly instead.
     if not any(count > 0 for count in inventory.template_counts.values()):
-        raise GeneratorError(
-            409,
-            "No device templates with available devices in inventory. "
-            "Add devices (or run the seed) before generating a topology.",
-        )
+        raise GeneratorError(409, NO_AVAILABLE_TEMPLATES_DETAIL)
 
     # Propose, schema-validate, inventory-validate, then resolve to concrete
     # devices, retrying with corrective feedback when the model produces a

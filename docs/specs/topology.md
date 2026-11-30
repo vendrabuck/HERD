@@ -1503,7 +1503,8 @@ reserves it. Every step works from the keyboard alone (issue #1323).
 `frontend/src/stores/topologyStore.ts`, `frontend/src/api/inventory.ts`
 (`hydrateCanvasNodes`), `frontend/src/components/topology-editor/edges/edgeStatus.ts`,
 `frontend/src/lib/canvasAdd.ts`, `frontend/src/lib/canvasPlacement.ts`,
-`frontend/src/lib/canvasConnect.ts`, `frontend/src/index.css`;
+`frontend/src/lib/canvasConnect.ts`, `frontend/src/lib/deviceEmptyState.ts`,
+`frontend/src/index.css`;
 routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
 `POST /topologies/{id}/validate`, `POST /templates/from-topology/{id}`.
 
@@ -1672,6 +1673,25 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   requires every rendered color to belong to (issue #1323). \
   Enforced in: `frontend/src/components/topology-editor/edges/edgeStatus.ts` (`resolveLayerEdgeLabel`, `resolveEdgeStroke`, `EDGE_LABEL_TEXT_COLORS`, `EDGE_STATUS_TEXT`, `EDGE_DIFF_TEXT`); `frontend/src/components/topology-editor/edges/layerStyles.ts` (`LAYER_STYLES`); `frontend/src/components/topology-editor/edges/LayerEdge.tsx` (`LayerEdge`); `frontend/src/components/topology-editor/edges/BundledEdge.tsx` (`BundledEdge`) \
   Pinned by: `frontend/src/test/components/edgeLabelContrast.test.tsx` (`the contrast formula matches WCAG on known pairs`, `every registered label text color meets 4.5:1 on the label background`, `the status cases reach every status text color and no other`, `bundled line labels pass for every member layer and status, and each member pill keeps its layer color`, `a bundle with no invalid member shows its count in the neutral text color`)
+- **TOPO-UI-20.** When the palette's device answer is empty and no search or filter was
+  sent, the message depends on the viewer's role (issue #1334): any role other than
+  `admin` and `superadmin`, or no account loaded, reads `No devices to show. You can see
+  devices in the device groups you belong to. Ask an administrator to add you to a device
+  group.`; an admin or superadmin reads `No devices with a Management driver yet. Add one
+  under Administration, Add Device.`, Add Device a link to `/admin/add-device` (the
+  palette lists `dut_only` devices only, TOPO-UI-3, so an admin may own other devices).
+  Neither names the seed command. \
+  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `emptyReason`); `frontend/src/components/devices/NoDevicesMessage.tsx` (`NoDevicesMessage`); `frontend/src/lib/deviceEmptyState.ts` (`NO_VISIBLE_DEVICES_TEXT`, `NO_DEVICES_ADMIN_LEAD`, `ADD_DEVICE_PATH`) \
+  Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`with no filter and an empty answer, %s reads the copy for that role`, `shows the access explanation, not a filter message, when the answer is empty and no filter is set`); `frontend/src/test/lib/deviceEmptyState.test.ts` (`never names the seed command, and only the non-admin copy explains device groups`, `links admins to the Add Device page the Administration menu lists under the same label`)
+- **TOPO-UI-21.** When the palette shows no device card for any other reason, it never
+  shows the role message of TOPO-UI-20: a search or filter that matched nothing, or the
+  "Show reserved resources" toggle hiding every device not on the canvas, reads `No devices
+  match the current filters.`; an answer whose every device is already on the canvas
+  reads `Every device in this list is already on the canvas.`, or `Every matching device is
+  already on the canvas.` under a search or filter. While the devices load, or after the
+  load failed, no empty message shows. \
+  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `emptyReason`); `frontend/src/lib/deviceEmptyState.ts` (`NO_FILTER_MATCH_TEXT`, `ALL_ON_CANVAS_TEXT`, `ALL_MATCHING_ON_CANVAS_TEXT`) \
+  Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`says no devices match, for the same empty answer, once a search is typed`, `a %s whose filter matched nothing reads the no-match line, never the role copy`, `says every device is on the canvas when the canvas holds all of them, for any role`, `says every matching device is on the canvas when a search found only placed ones`, `says no devices match when the show-reserved toggle hides the rest`, `shows no empty state to a %s while the devices load`, `shows the failure, not an empty state, to a %s when the load fails`)
 
 **Out of scope.** The AI generate and commit dialogs are `ai-features.md`; the reserve
 modal is `reservations.md`.

@@ -2,11 +2,20 @@ import { render, screen, waitFor, within, fireEvent } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
-import { describe, it, expect, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 
 import { server } from "../mocks/server";
 import { EquipmentBrowser } from "@/components/equipment-browser/EquipmentBrowser";
+import { useAuthStore } from "@/stores/authStore";
+import {
+  ADD_DEVICE_PATH,
+  ALL_MATCHING_ON_CANVAS_TEXT,
+  ALL_ON_CANVAS_TEXT,
+  NO_FILTER_MATCH_TEXT,
+  NO_VISIBLE_DEVICES_TEXT,
+} from "@/lib/deviceEmptyState";
 import type { Device } from "@/types/device.types";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
 
@@ -83,8 +92,21 @@ function renderWithProviders(ui: ReactNode) {
       mutations: { retry: false },
     },
   });
-  return render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>);
+  // A router for the admin empty state's Add Device link.
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
+
+function setRole(role: string | null) {
+  useAuthStore.setState({
+    user: role ? { id: "u1", role, username: "someone", email: "someone@example.com" } : null,
+  } as never);
+}
+
+afterEach(() => setRole(null));
 
 describe("EquipmentBrowser", () => {
   it("renders the header, search input, and filter controls", async () => {
@@ -108,34 +130,34 @@ describe("EquipmentBrowser", () => {
     );
   });
 
-  it("shows the inventory-empty hint when nothing is seeded and no filter is active", async () => {
+  it("shows the access explanation, not a filter message, when the answer is empty and no filter is set", async () => {
     stubTemplates();
     stubDevices([]);
 
     renderWithProviders(<EquipmentBrowser />);
 
-    expect(
-      await screen.findByText(/No devices in inventory\. Ask an admin to add devices/),
-    ).toBeInTheDocument();
-    // The generic "filter matched nothing" copy must NOT show in the empty case.
-    expect(screen.queryByText("No devices found")).not.toBeInTheDocument();
+    const empty = await screen.findByTestId("equipment-empty");
+    expect(empty.textContent).toBe(NO_VISIBLE_DEVICES_TEXT);
+    expect(screen.queryByText(NO_FILTER_MATCH_TEXT)).not.toBeInTheDocument();
   });
 
-  it("shows 'No devices found' when a search filter matches nothing", async () => {
+  it("says no devices match, for the same empty answer, once a search is typed", async () => {
     stubTemplates();
     stubDevices([]);
 
     renderWithProviders(<EquipmentBrowser />);
 
-    // Inventory-empty + no filter shows the hint first.
-    await screen.findByText(/No devices in inventory/);
+    // No filter yet: the access explanation.
+    await screen.findByText(NO_VISIBLE_DEVICES_TEXT);
 
     // Typing a search term makes a filter active; an empty result now reads as
-    // "filter matched nothing", not "inventory empty".
+    // "filter matched nothing", never the access explanation.
     await userEvent.type(screen.getByPlaceholderText("Search devices..."), "nomatch");
 
-    expect(await screen.findByText("No devices found")).toBeInTheDocument();
-    expect(screen.queryByText(/No devices in inventory/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId("equipment-empty").textContent).toBe(NO_FILTER_MATCH_TEXT),
+    );
+    expect(screen.queryByText(NO_VISIBLE_DEVICES_TEXT)).not.toBeInTheDocument();
   });
 
   it("sends the typed search to the devices request and lists only what it returns", async () => {
@@ -444,6 +466,146 @@ describe("EquipmentBrowser", () => {
 // Issue #1323: the keyboard way to put an item on the canvas. Every row offers
 // an "Add to canvas" button while the canvas is editable; a read-only canvas
 // (no onAddToCanvas) offers none.
+describe("EquipmentBrowser empty states (issue #1334)", () => {
+  const ADMIN_MANAGED_TEXT =
+    "No devices with a Management driver yet. Add one under Administration, Add Device.";
+
+  it.each([
+    ["user", NO_VISIBLE_DEVICES_TEXT],
+    ["an unknown role", NO_VISIBLE_DEVICES_TEXT],
+    ["no account loaded", NO_VISIBLE_DEVICES_TEXT],
+    ["admin", ADMIN_MANAGED_TEXT],
+    ["superadmin", ADMIN_MANAGED_TEXT],
+  ])("with no filter and an empty answer, %s reads the copy for that role", async (who, text) => {
+    setRole(who === "no account loaded" ? null : who === "an unknown role" ? "auditor" : who);
+    stubTemplates();
+    stubDevices([]);
+
+    renderWithProviders(<EquipmentBrowser />);
+
+    const empty = await screen.findByTestId("equipment-empty");
+    expect(empty.textContent).toBe(text);
+    expect(empty.textContent).not.toMatch(/seed/i);
+    const link = within(empty).queryByRole("link", { name: "Add Device" });
+    if (text === ADMIN_MANAGED_TEXT) {
+      expect(link).toHaveAttribute("href", ADD_DEVICE_PATH);
+      expect(empty.textContent).not.toContain("device group");
+    } else {
+      expect(link).not.toBeInTheDocument();
+    }
+  });
+
+  it.each(["user", "admin", "superadmin"])(
+    "a %s whose filter matched nothing reads the no-match line, never the role copy",
+    async (role) => {
+      setRole(role);
+      stubTemplates();
+      server.use(
+        http.get("/api/inventory/devices", ({ request }) => {
+          const topo = new URL(request.url).searchParams.get("topology_type");
+          return HttpResponse.json(
+            paginate(topo === "CLOUD" ? [] : [makeDevice({ id: "d1", name: "phys-only" })]),
+          );
+        }),
+      );
+
+      renderWithProviders(<EquipmentBrowser />);
+      await screen.findByText("phys-only");
+
+      await userEvent.selectOptions(screen.getByLabelText("Topology type filter"), "CLOUD");
+
+      await waitFor(() =>
+        expect(screen.getByTestId("equipment-empty").textContent).toBe(NO_FILTER_MATCH_TEXT),
+      );
+      expect(screen.queryByRole("link", { name: "Add Device" })).not.toBeInTheDocument();
+    },
+  );
+
+  it("says every device is on the canvas when the canvas holds all of them, for any role", async () => {
+    setRole("user");
+    stubTemplates();
+    stubDevices([makeDevice({ id: "a", name: "a" }), makeDevice({ id: "b", name: "b" })]);
+
+    renderWithProviders(<EquipmentBrowser canvasDeviceIds={["a", "b"]} />);
+
+    const empty = await screen.findByTestId("equipment-empty");
+    expect(empty.textContent).toBe(ALL_ON_CANVAS_TEXT);
+  });
+
+  it("says every matching device is on the canvas when a search found only placed ones", async () => {
+    setRole("admin");
+    stubTemplates();
+    server.use(
+      http.get("/api/inventory/devices", ({ request }) => {
+        const search = new URL(request.url).searchParams.get("search");
+        return HttpResponse.json(
+          paginate(
+            search === "a"
+              ? [makeDevice({ id: "a", name: "a" })]
+              : [makeDevice({ id: "a", name: "a" }), makeDevice({ id: "b", name: "b" })],
+          ),
+        );
+      }),
+    );
+
+    renderWithProviders(<EquipmentBrowser canvasDeviceIds={["a"]} />);
+    await screen.findByText("b");
+
+    await userEvent.type(screen.getByPlaceholderText("Search devices..."), "a");
+
+    await waitFor(() =>
+      expect(screen.getByTestId("equipment-empty").textContent).toBe(ALL_MATCHING_ON_CANVAS_TEXT),
+    );
+  });
+
+  it("says no devices match when the show-reserved toggle hides the rest", async () => {
+    setRole("user");
+    stubTemplates();
+    stubDevices([
+      makeDevice({ id: "placed", name: "placed" }),
+      makeDevice({ id: "held", name: "held", exclusive: true, status: "RESERVED" }),
+    ]);
+
+    renderWithProviders(<EquipmentBrowser canvasDeviceIds={["placed"]} />);
+    await screen.findByText("held");
+
+    await userEvent.click(screen.getByRole("checkbox"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("equipment-empty").textContent).toBe(NO_FILTER_MATCH_TEXT),
+    );
+  });
+
+  it.each(["user", "admin"])("shows no empty state to a %s while the devices load", async (role) => {
+    setRole(role);
+    stubTemplates();
+    server.use(
+      http.get("/api/inventory/devices", async () => {
+        await new Promise(() => {});
+        return HttpResponse.json(paginate([]));
+      }),
+    );
+
+    renderWithProviders(<EquipmentBrowser />);
+
+    expect(await screen.findByText("Loading devices...")).toBeInTheDocument();
+    expect(screen.queryByTestId("equipment-empty")).not.toBeInTheDocument();
+  });
+
+  it.each(["user", "admin"])("shows the failure, not an empty state, to a %s when the load fails", async (role) => {
+    setRole(role);
+    stubTemplates();
+    server.use(
+      http.get("/api/inventory/devices", () => HttpResponse.json({ detail: "boom" }, { status: 500 })),
+    );
+
+    renderWithProviders(<EquipmentBrowser />);
+
+    expect(await screen.findByText("Failed to load devices")).toBeInTheDocument();
+    expect(screen.queryByTestId("equipment-empty")).not.toBeInTheDocument();
+  });
+});
+
 describe("EquipmentBrowser Add to canvas (issue #1323)", () => {
   function stubAll(devices: Device[]) {
     stubTemplatesByType({
