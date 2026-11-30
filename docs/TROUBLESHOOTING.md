@@ -456,8 +456,8 @@ oversized binaries), or, for the three settings, raise them in `.env` and run `m
 new environment, or raise them in the config UI and click **Save and Restart** (the
 settings are listed in [ENV_VARS.md](ENV_VARS.md)). `make restart` does not pick up a `.env`
 edit: `docker compose restart` keeps each container's creation-time environment. A raised `UPLOAD_MAX_FILE_BYTES` does not lift the fixed tgz
-ceilings. A 500 `The tgz reader failed; nothing was extracted` is not the file's fault: the
-tgz reader's process could not start, could not apply its limits, or broke its protocol;
+ceilings. A 500 `The tgz reader failed; nothing was extracted` is usually not the file's fault: the
+tgz reader's process could not start, could not apply its limits, or broke its protocol, or its walk met an error it does not name;
 check that the image installs `herd-common` (the process imports its tar reader), and
 report it with the ai-orchestrator log line `tgz read refused` and its `outcome`. The PDF reader's limits (memory, CPU, wall time, and how many PDFs are read at
 once) are fixed too, and its 400, 500, and 503 refusals are listed in

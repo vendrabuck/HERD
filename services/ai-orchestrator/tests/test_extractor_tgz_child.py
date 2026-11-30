@@ -314,6 +314,57 @@ async def test_a_memory_error_in_the_walk_is_the_memory_refusal(tmp_path, monkey
     assert str(exc.value) == TGZ_MEMORY_DETAIL
 
 
+async def test_a_memory_error_behind_a_named_error_is_the_memory_refusal(tmp_path, monkeypatch):
+    """A ReadError the walk names, raised while an allocation failed, is the memory
+    limit's 400 and not the archive's parse error: the child follows the cause chain."""
+    prelude = (
+        "import tarfile\n"
+        "def broken(*a, **k):\n"
+        "    raise tarfile.ReadError('x') from MemoryError()\n"
+        "child._safe_member_name = broken\n"
+    )
+    monkeypatch.setattr(extractor, "_TGZ_CHILD_PATH", child_wrapper(tmp_path, prelude))
+    with pytest.raises(TgzLimitRefusal) as exc:
+        await extract_files([("bundle.tgz", _tgz(_NOTES))])
+    assert str(exc.value) == TGZ_MEMORY_DETAIL
+
+
+def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
+    outer.__cause__ = cause
+    return outer
+
+
+def _raised_during(outer: BaseException, context: BaseException) -> BaseException:
+    outer.__context__ = context
+    return outer
+
+
+def _a_cycle() -> BaseException:
+    first, second = ValueError("a"), KeyError("b")
+    first.__cause__ = second
+    second.__cause__ = first
+    return first
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MemoryError(), True),
+        (_raised_from(ValueError("w"), MemoryError()), True),
+        (_raised_during(ValueError("w"), MemoryError()), True),
+        (_raised_from(KeyError("w"), _raised_from(ValueError("m"), MemoryError())), True),
+        (_raised_from(KeyError("w"), ValueError("m")), False),
+        (KeyError("x"), False),
+        (_a_cycle(), False),
+    ],
+    ids=["direct", "cause", "context", "nested", "no-memory-chain", "lone", "cycle"],
+)
+def test_caused_by_memory_follows_the_chain(error, expected):
+    """A MemoryError anywhere in the cause or context chain, to 16 links, is the
+    memory outcome; a chain without one, or a cycle, ends and is not."""
+    assert _tgz_child.caused_by_memory(error) is expected
+
+
 async def test_a_refusal_logs_its_outcome_word_and_no_file_text(caplog):
     data = _tgz(_member("SECRETFILETEXT.txt", b"SECRETFILETEXT"), _member("s", b"", b"S"))
     caplog.set_level(logging.DEBUG)

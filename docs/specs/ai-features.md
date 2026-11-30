@@ -597,7 +597,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   `restart: unless-stopped`. The arithmetic: two PDF children of at most 512 MiB of address
   space (1024 MiB); two reads of the `file` pool of at most 192 MiB each, an in-process
   read's measured worst case rounded up or a tgz child's address-space limit,
-  `TGZ_ADDRESS_SPACE_BYTES` (384 MiB); the uploads of every request that holds or waits for a slot, 2 + 8
+  `TGZ_ADDRESS_SPACE_BYTES` (192 MiB; 384 MiB for the two); the uploads of every request that holds or waits for a slot, 2 + 8
   in each pool, at most 25 MiB each (500 MiB); and the service itself, 117 MiB resident
   after import, measured (128 MiB): 2036 MiB. Not counted: requests still reading their
   bodies, which hold up to 25 MiB each and whose number nothing caps; the memory limit is
@@ -692,7 +692,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   and the child does not catch SIGXCPU, so the CPU soft limit normally ends it first with
   the CPU answer. \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_finish`, `caused_by_memory`, `EXIT_CODES`, `REFUSAL_DETAILS`, `STATUS_PREFIX`); `services/ai-orchestrator/app/services/capped_child.py` (`classify`, `Outcome`, `ChildResult`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `TGZ_MEMORY_DETAIL`, `TGZ_KILLED_DETAIL`, `TGZ_READER_FAILED_DETAIL`, `tgz_cpu_detail`, `tgz_deadline_detail`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_a_tgz_past_the_address_space_limit_is_refused_and_this_process_survives`, `test_a_child_killed_mid_read_is_the_fixed_refusal`, `test_a_walk_past_the_cpu_limit_is_the_fixed_refusal`, `test_a_walk_past_the_deadline_is_killed_with_the_fixed_refusal`, `test_an_error_the_walk_does_not_name_is_the_reader_failure_and_logs_no_text`, `test_a_memory_error_in_the_walk_is_the_memory_refusal`, `test_a_refusal_logs_its_outcome_word_and_no_file_text`, `test_each_way_a_child_can_end_has_one_fixed_answer`, `test_the_tgz_status_is_read_strictly`, `test_the_pdf_child_cannot_report_a_refusal_or_a_failure`, `test_every_refusal_has_a_fixed_status_line_and_detail`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_charged`)
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_a_tgz_past_the_address_space_limit_is_refused_and_this_process_survives`, `test_a_child_killed_mid_read_is_the_fixed_refusal`, `test_a_walk_past_the_cpu_limit_is_the_fixed_refusal`, `test_a_walk_past_the_deadline_is_killed_with_the_fixed_refusal`, `test_an_error_the_walk_does_not_name_is_the_reader_failure_and_logs_no_text`, `test_a_memory_error_in_the_walk_is_the_memory_refusal`, `test_a_memory_error_behind_a_named_error_is_the_memory_refusal`, `test_caused_by_memory_follows_the_chain`, `test_a_refusal_logs_its_outcome_word_and_no_file_text`, `test_each_way_a_child_can_end_has_one_fixed_answer`, `test_the_tgz_status_is_read_strictly`, `test_the_pdf_child_cannot_report_a_refusal_or_a_failure`, `test_every_refusal_has_a_fixed_status_line_and_detail`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_charged`)
 - **AI-UPLOAD-28.** An honest tgz reads through the child exactly as it read in the service
   before issue #1409: the text and the `truncated` flag equal the walk's text cut to the
   budget and whether the walk passed it, byte for byte. The child writes the walk's text

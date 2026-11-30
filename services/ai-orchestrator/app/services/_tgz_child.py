@@ -370,7 +370,7 @@ def _safe_member_name(name: str) -> str:
     or serialized. A name that decoded cleanly holds no surrogate and is returned as
     it is.
     """
-    return _LONE_SURROGATE.sub("�", name)
+    return _LONE_SURROGATE.sub("\ufffd", name)
 
 
 def _read_member(f: IO[bytes], want: int) -> bytes:
