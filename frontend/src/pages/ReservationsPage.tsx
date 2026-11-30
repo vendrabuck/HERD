@@ -204,18 +204,11 @@ function ReservationRow({
         </div>
       </td>
       <td className="px-2.5 py-3 text-sm whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+        {/* Cancel comes first, as in the detail modal: a list refresh
+            (issue #1331) that adds Release never moves Cancel, so a click
+            aimed at Cancel cannot land on Release, which has no confirm. */}
         {(mayRelease || mayCancel) && (
           <div className="flex gap-1">
-            {mayRelease && (
-              <button
-                onClick={() => release.mutate(reservation.id)}
-                disabled={release.isPending}
-                aria-label={`Release reservation ${shortId}`}
-                className="text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 disabled:opacity-50"
-              >
-                Release
-              </button>
-            )}
             {mayCancel && (
               <button
                 onClick={() => setConfirmCancelOpen(true)}
@@ -224,6 +217,16 @@ function ReservationRow({
                 className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 disabled:opacity-50"
               >
                 Cancel
+              </button>
+            )}
+            {mayRelease && (
+              <button
+                onClick={() => release.mutate(reservation.id)}
+                disabled={release.isPending}
+                aria-label={`Release reservation ${shortId}`}
+                className="text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 disabled:opacity-50"
+              >
+                Release
               </button>
             )}
           </div>

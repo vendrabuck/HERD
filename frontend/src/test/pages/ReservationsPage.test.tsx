@@ -377,6 +377,21 @@ describe("ReservationsPage", () => {
     ).toBeInTheDocument();
   });
 
+  it("puts Cancel before Release in an ACTIVE owner's row, so a refresh that adds Release never moves Cancel", async () => {
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [RESERVATION], total: 1, skip: 0, limit: 50 }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+
+    const cancel = await screen.findByRole("button", {
+      name: `Cancel reservation ${RESERVATION.id.slice(0, 8)}`,
+    });
+    const actions = [...cancel.parentElement!.querySelectorAll("button")].map((b) => b.textContent);
+    expect(actions).toEqual(["Cancel", "Release"]);
+  });
+
   it("shows neither Release nor Cancel for a terminal (CANCELLED) reservation", async () => {
     const cancelled = reservationWithStatus("CANCELLED");
     server.use(

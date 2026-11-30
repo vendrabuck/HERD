@@ -363,17 +363,12 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                 </ul>
               </div>
             )}
+            {/* Cancel comes first: it shows in every status where Release
+                can, so a status refresh (issue #1331) that adds Release never
+                moves Cancel, and a click aimed at Cancel cannot land on
+                Release, which has no confirm. */}
             {(canReleaseAct || canCancelAct) && (
               <div className="flex gap-2 pt-2 border-t border-gray-200">
-                {canReleaseAct && (
-                  <button
-                    onClick={() => release.mutate(reservation.id, { onSuccess: onClose })}
-                    disabled={release.isPending}
-                    className="text-sm px-3 py-1.5 rounded bg-green-600 text-white hover:bg-green-700 disabled:opacity-50"
-                  >
-                    Release
-                  </button>
-                )}
                 {canCancelAct && (
                   <button
                     onClick={() => setConfirmCancelOpen(true)}
@@ -381,6 +376,15 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                     className="text-sm px-3 py-1.5 rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
                   >
                     Cancel
+                  </button>
+                )}
+                {canReleaseAct && (
+                  <button
+                    onClick={() => release.mutate(reservation.id, { onSuccess: onClose })}
+                    disabled={release.isPending}
+                    className="text-sm px-3 py-1.5 rounded bg-green-600 text-white hover:bg-green-700 disabled:opacity-50"
+                  >
+                    Release
                   </button>
                 )}
               </div>

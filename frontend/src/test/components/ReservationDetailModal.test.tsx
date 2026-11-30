@@ -550,3 +550,28 @@ describe("ReservationDetailModal status refresh (issue #1331)", () => {
     expect(asked).toBe(2);
   });
 });
+
+// Issue #1331 review: a status refresh that adds Release must not move Cancel,
+// or a click aimed at Cancel lands on Release, which has no confirm.
+describe("ReservationDetailModal action order", () => {
+  function actionLabels() {
+    const cancel = screen.getByRole("button", { name: "Cancel", hidden: true });
+    return [...cancel.parentElement!.querySelectorAll("button")].map((b) => b.textContent);
+  }
+
+  it("puts Cancel before Release for an ACTIVE owner", () => {
+    renderModal({ status: "ACTIVE" });
+    expect(actionLabels()).toEqual(["Cancel", "Release"]);
+  });
+
+  it("keeps Cancel the first action when a refresh flips PENDING_PROVISION to ACTIVE", async () => {
+    server.use(
+      http.get("/api/reservations/res-1", () => HttpResponse.json({ ...RESERVATION, status: "ACTIVE" })),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    expect(actionLabels()).toEqual(["Cancel"]);
+
+    expect(await screen.findByRole("button", { name: "Release", hidden: true })).toBeInTheDocument();
+    expect(actionLabels()).toEqual(["Cancel", "Release"]);
+  });
+});

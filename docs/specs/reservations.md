@@ -628,6 +628,12 @@ The transitions are RES-CANCEL-3 to RES-CANCEL-5 and RES-RELEASE-3 to RES-RELEAS
   the detail modal, and the bulk actions share these two functions. \
   Enforced in: `frontend/src/lib/reservationStatus.ts` (`canCancelAs`, `canReleaseAs`) \
   Pinned by: `frontend/src/test/lib/reservationStatus.test.ts` (`canCancel`, `canRelease`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`an admin sees Cancel but not Release on another user's row`)
+- **RES-CANCEL-7.** In a list row and in the detail modal, Cancel renders before
+  Release. Cancel shows in every status where Release can (RES-CANCEL-6), so a status
+  refresh that adds Release (RES-LIST-14, RES-VIEW-4) never moves Cancel, and a click
+  aimed at Cancel cannot land on Release, which has no confirm (issue #1331). \
+  Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`) \
+  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`puts Cancel before Release in an ACTIVE owner's row, so a refresh that adds Release never moves Cancel`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`puts Cancel before Release for an ACTIVE owner`, `keeps Cancel the first action when a refresh flips PENDING_PROVISION to ACTIVE`)
 - **RES-RELEASE-1.** Only the owner may release; any other caller gets 404. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`release_reservation`, `get_reservation`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_user_b_cannot_release_user_a_reservation`)
