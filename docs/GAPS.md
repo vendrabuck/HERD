@@ -25,10 +25,17 @@ MEDIUM, LOW) and a concrete target file path.
   `tests/unit/test_gateway_ports_guard.py`; the private key is not tracked,
   issue #1239). Target: a small integration check that
   fetches `/api/auth/health` with `verify=True` against the certificate `make certs` writes.
-- **[MEDIUM] Alembic up/down tests.** Migrations run implicitly through the
-  integration stack setup; no explicit test verifies `alembic upgrade head`
-  from empty and `alembic downgrade -1` against every revision per service.
-  Target: `services/<svc>/tests/test_migrations.py` per service that owns a schema.
+- **[LOW] Alembic downgrade per revision.** Since issue #1348,
+  `services/common/tests/test_migration_model_parity_live_pg.py` (the gates, the
+  nightly, and CI's `integration` job) runs every chain's `alembic upgrade head`
+  from an empty schema, compares the result with what the models build, and runs
+  `alembic downgrade base`, reporting anything it leaves behind. Not run: a
+  `downgrade -1` and re-upgrade at each revision, and a second upgrade after the
+  downgrade to base, which fails today for auth, inventory, and reservations because
+  their 0001 `downgrade()` drops the tables and not the enum types (listed in the
+  suite's `ALLOWED_DIFFERENCES`; fixing it means editing shipped revisions). No
+  install runs a downgrade. Target, if wanted: a per-revision down-and-up walk in the
+  same child process.
 - **[LOW] OIDC break-glass ON against a running stack (by decision, ADR 0016
   phase 5b).** `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN=true` is exercised at the
   functional level only (`services/auth/tests/test_oidc_break_glass.py`, phase 3),
