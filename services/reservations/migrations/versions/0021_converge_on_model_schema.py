@@ -19,11 +19,13 @@ replays this revision on one and requires no change), so an install that mixes
 the two shapes, a fresh stack that later ran newer migrations, converges object
 by object.
 
-On existing data: renames and dropped defaults change only the catalog: each takes
-a brief lock (at most ACCESS EXCLUSIVE) and touches no row. Each NOT NULL step
-updates only the NULL rows (none on an install whose rows were all written by the
-app) and then scans the table once under an ACCESS EXCLUSIVE lock, which blocks
-reads and writes of that table for the length of the scan.
+On existing data: renames and dropped defaults change only the catalog and touch no
+row. Each NOT NULL step updates only the NULL rows (none on an install whose rows
+were all written by the app) and then runs one ALTER TABLE, whose NOT NULL check
+scans the table once. Every lock taken here, at most ACCESS EXCLUSIVE (which blocks
+the table's reads and writes), is held for the rest of this service's upgrade
+transaction: `alembic upgrade head` runs every pending revision in one transaction
+and commits at the end.
 
 Revision ID: 0021
 Revises: 0020
@@ -59,7 +61,7 @@ def _rename_index(old: str, new: str) -> None:
 
 def _set_not_null(table: str, fills: dict[str, str]) -> None:
     """Fill each column's NULLs with the value the app already reads them as, then
-    forbid NULL. One ALTER TABLE, so the table is scanned once."""
+    forbid NULL. One ALTER TABLE, so its NOT NULL check scans the table once."""
     for column, fill in fills.items():
         op.execute(f"UPDATE {_q(table)} SET {column} = {fill} WHERE {column} IS NULL")
     clauses = ", ".join(f"ALTER COLUMN {column} SET NOT NULL" for column in fills)

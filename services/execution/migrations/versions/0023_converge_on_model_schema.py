@@ -21,7 +21,10 @@ the two shapes, a fresh stack that later ran newer migrations, converges object
 by object.
 
 On existing data: renames, dropped defaults, and dropped indexes change only the
-catalog: each takes a brief lock (at most ACCESS EXCLUSIVE) and touches no row.
+catalog and touch no row. Every lock taken here, at most ACCESS EXCLUSIVE (which
+blocks the table's reads and writes), is held for the rest of this service's upgrade
+transaction: `alembic upgrade head` runs every pending revision in one transaction
+and commits at the end.
 
 Revision ID: 0023
 Revises: 0022

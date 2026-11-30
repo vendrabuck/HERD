@@ -28,10 +28,14 @@ the two shapes, a fresh stack that later ran newer migrations, converges object
 by object.
 
 On existing data: renames, dropped defaults, and the dropped type change only the
-catalog: each takes a brief lock (at most ACCESS EXCLUSIVE) and touches no row.
-Each NOT NULL step updates only the NULL rows (none on an install whose rows were
-all written by the app) and then scans the table once under an ACCESS EXCLUSIVE
-lock, which blocks reads and writes of that table for the length of the scan.
+catalog and touch no row. Each NOT NULL step updates only the NULL rows (none on an
+install whose rows were all written by the app) and then runs one ALTER TABLE, whose
+NOT NULL check scans the table once. On devices, after a count of the devices
+without a template, `template_id` joins the timestamps in that one ALTER TABLE when
+the count is 0. Every lock taken here, at most ACCESS EXCLUSIVE (which blocks the
+table's reads and writes), is held for the rest of this service's upgrade
+transaction: `alembic upgrade head` runs every pending revision in one transaction
+and commits at the end.
 
 Revision ID: 0025
 Revises: 0024
@@ -74,13 +78,21 @@ def _rename_constraint(table: str, old: str, new: str) -> None:
     )
 
 
-def _set_not_null(table: str, fills: dict[str, str]) -> None:
-    """Fill each column's NULLs with the value the app already reads them as, then
-    forbid NULL. One ALTER TABLE, so the table is scanned once."""
+def _backfill(table: str, fills: dict[str, str]) -> None:
+    """Fill each column's NULLs with the value the app already reads them as."""
     for column, fill in fills.items():
         op.execute(f"UPDATE {_q(table)} SET {column} = {fill} WHERE {column} IS NULL")
-    clauses = ", ".join(f"ALTER COLUMN {column} SET NOT NULL" for column in fills)
+
+
+def _forbid_null(table: str, columns: list[str]) -> None:
+    """One ALTER TABLE, so its NOT NULL check scans the table once."""
+    clauses = ", ".join(f"ALTER COLUMN {column} SET NOT NULL" for column in columns)
     op.execute(f"ALTER TABLE {_q(table)} {clauses}")
+
+
+def _set_not_null(table: str, fills: dict[str, str]) -> None:
+    _backfill(table, fills)
+    _forbid_null(table, list(fills))
 
 
 def _drop_not_null(table: str, columns: list[str]) -> None:
@@ -115,10 +127,9 @@ def upgrade() -> None:
     _set_not_null("device_group_permissions", {"assigned_at": "now()"})
     _set_not_null("device_groups", {"created_at": "now()"})
     _set_not_null("device_templates", {"created_at": "now()", "updated_at": "now()"})
-    _set_not_null("devices", {"created_at": "now()", "updated_at": "now()"})
-    _set_not_null("driver_packages", {"created_at": "now()", "updated_at": "now()"})
-    _set_not_null("hypervisors", {"created_at": "now()", "updated_at": "now()"})
-    _set_not_null("ports", {"created_at": "now()", "updated_at": "now()"})
+    # devices: template_id joins the timestamps' ALTER TABLE when no device lacks a
+    # template, so the table's NOT NULL check scans it once either way.
+    _backfill("devices", {"created_at": "now()", "updated_at": "now()"})
     devices = _q("devices")
     missing = (
         op.get_bind()
@@ -126,14 +137,18 @@ def upgrade() -> None:
         .scalar_one()
     )
     if missing == 0:
-        op.execute(f"ALTER TABLE {devices} ALTER COLUMN template_id SET NOT NULL")
+        _forbid_null("devices", ["created_at", "updated_at", "template_id"])
     else:
+        _forbid_null("devices", ["created_at", "updated_at"])
         logger.warning(
             "devices.template_id left nullable: %d device(s) have no template. Give each "
             "one a template, then run: ALTER TABLE %s ALTER COLUMN template_id SET NOT NULL",
             missing,
             devices,
         )
+    _set_not_null("driver_packages", {"created_at": "now()", "updated_at": "now()"})
+    _set_not_null("hypervisors", {"created_at": "now()", "updated_at": "now()"})
+    _set_not_null("ports", {"created_at": "now()", "updated_at": "now()"})
     op.execute(f"DROP TYPE IF EXISTS {_q('devicetype')}")
 
 

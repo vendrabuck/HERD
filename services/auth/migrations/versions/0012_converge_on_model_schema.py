@@ -8,10 +8,12 @@ models are the target: they are what every fresh install, CI, and the gates run.
 
 - Index names: an index the chain created by an explicit name is renamed to
   the name `index=True` gives it in the model (`ix_<schema>_<table>_<column>`).
-- NOT NULL: a column the model declares NOT NULL is made so. A NULL there can
-  only come from an explicit NULL write; it is first set to the value the app
-  already reads it as: the time of this migration for a timestamp (each defaults
-  to now()), false for `users.is_active` (a NULL reads as inactive: `not
+- NOT NULL: a column the model declares NOT NULL is made so. In a timestamp
+  column (each defaults to now()) a NULL can only come from an explicit NULL
+  write; `users.is_active` and `refresh_tokens.revoked` have no server default, so
+  there an insert outside the app that leaves them out writes NULL too. A NULL is
+  first set to the value the app already reads it as: the time of this migration
+  for a timestamp, false for `users.is_active` (a NULL reads as inactive: `not
   user.is_active` in Python, `is_active IS true` in SQL), and true for
   `refresh_tokens.revoked` (rotation reads and consumes only a row whose `revoked =
   false`, so a token with NULL there is already unusable).
@@ -23,11 +25,13 @@ replays this revision on one and requires no change), so an install that mixes
 the two shapes, a fresh stack that later ran newer migrations, converges object
 by object.
 
-On existing data: renames and dropped defaults change only the catalog: each takes
-a brief lock (at most ACCESS EXCLUSIVE) and touches no row. Each NOT NULL step
-updates only the NULL rows (none on an install whose rows were all written by the
-app) and then scans the table once under an ACCESS EXCLUSIVE lock, which blocks
-reads and writes of that table for the length of the scan.
+On existing data: renames and dropped defaults change only the catalog and touch no
+row. Each NOT NULL step updates only the NULL rows (none on an install whose rows
+were all written by the app) and then runs one ALTER TABLE, whose NOT NULL check
+scans the table once. Every lock taken here, at most ACCESS EXCLUSIVE (which blocks
+the table's reads and writes), is held for the rest of this service's upgrade
+transaction: `alembic upgrade head` runs every pending revision in one transaction
+and commits at the end.
 
 Revision ID: 0012
 Revises: 0011
@@ -63,7 +67,7 @@ def _rename_index(old: str, new: str) -> None:
 
 def _set_not_null(table: str, fills: dict[str, str]) -> None:
     """Fill each column's NULLs with the value the app already reads them as, then
-    forbid NULL. One ALTER TABLE, so the table is scanned once."""
+    forbid NULL. One ALTER TABLE, so its NOT NULL check scans the table once."""
     for column, fill in fills.items():
         op.execute(f"UPDATE {_q(table)} SET {column} = {fill} WHERE {column} IS NULL")
     clauses = ", ".join(f"ALTER COLUMN {column} SET NOT NULL" for column in fills)

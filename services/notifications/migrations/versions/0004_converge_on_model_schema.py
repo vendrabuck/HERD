@@ -16,8 +16,10 @@ replays this revision on one and requires no change), so an install that mixes
 the two shapes, a fresh stack that later ran newer migrations, converges object
 by object.
 
-On existing data: renames and dropped defaults change only the catalog: each takes
-a brief lock (at most ACCESS EXCLUSIVE) and touches no row.
+On existing data: renames and dropped defaults change only the catalog and touch no
+row. Every lock taken here, at most ACCESS EXCLUSIVE (which blocks the table's reads
+and writes), is held for the rest of this service's upgrade transaction: `alembic
+upgrade head` runs every pending revision in one transaction and commits at the end.
 
 Revision ID: 0004
 Revises: 0003
