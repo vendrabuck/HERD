@@ -1,6 +1,19 @@
 import { useAllDeviceNames } from "@/api/inventory";
-import { useReservationWiringStatus, useRetryReservationWiring } from "@/api/reservations";
-import type { WiringConnectionStatus, WiringLayer } from "@/types/reservation.types";
+import {
+  useReservationFork,
+  useReservationWiringStatus,
+  useRetryReservationWiring,
+} from "@/api/reservations";
+import { LoadErrorNotice } from "@/components/ui/LoadError";
+import { isAdminRole } from "@/lib/roles";
+import { reservationInFlightSince } from "@/lib/statusPolling";
+import { useAuthStore } from "@/stores/authStore";
+import type {
+  ForkVersionSummary,
+  Reservation,
+  WiringConnectionStatus,
+  WiringLayer,
+} from "@/types/reservation.types";
 
 // Layered per-connection wiring status (ADR 0007, issue #345 P3b; layered by
 // ADR 0009 phase 8, issue #416). After a fork save reconciles the intended
@@ -14,11 +27,19 @@ import type { WiringConnectionStatus, WiringLayer } from "@/types/reservation.ty
 // the recovery, not a retry (ADR 0007 Decision 5/6).
 
 interface Props {
-  reservationId: string;
-  // The retry endpoint 409s for a non-ACTIVE reservation, so the button renders
-  // only while the reservation is ACTIVE; an ended reservation shows the panel
-  // read-only.
-  active: boolean;
+  // The reservation shown. The retry endpoint 409s for a non-ACTIVE reservation,
+  // so the button renders only while it is ACTIVE; an ended reservation shows
+  // the panel read-only. Its status and window also decide whether the list
+  // polls (issue #1331), but only when `statusLive` says they refresh.
+  reservation: Pick<
+    Reservation,
+    "id" | "user_id" | "status" | "start_time" | "end_time" | "updated_at" | "topology_id"
+  >;
+  // Whether `reservation` is the modal's live by-id read (issue #1331). The
+  // read answers only the owner, so for anyone else the modal passes the
+  // clicked row, which never refreshes: its status must not keep the list
+  // polling once the work it showed has ended.
+  statusLive: boolean;
 }
 
 const STATUS_COLORS: Record<string, string> = {
@@ -106,8 +127,29 @@ function ConnectionRow({
   );
 }
 
-export function ReservationWiringTab({ reservationId, active }: Props) {
-  const { data, isLoading, isError } = useReservationWiringStatus(reservationId);
+export function ReservationWiringTab({ reservation, statusLive }: Props) {
+  const reservationId = reservation.id;
+  const active = reservation.status === "ACTIVE";
+  const user = useAuthStore((s) => s.user);
+  // The fork read answers the owner or an admin only (RES-FORK-4).
+  const mayReadFork = !!user && (user.id === reservation.user_id || isAdminRole(user.role));
+  // Issue #1331: the newest fork version, read once (not polled), tells whether
+  // a save is still being applied. Only an ACTIVE reservation with a topology
+  // has a fork whose saves are applied; reading it for any other reservation
+  // would create one (RES-FORK-5), so none is read.
+  const { data: fork } = useReservationFork(
+    mayReadFork && active && reservation.topology_id ? reservationId : null,
+  );
+  const latestVersion = fork?.versions.reduce<ForkVersionSummary | null>(
+    (latest, v) => (latest === null || v.version_number > latest.version_number ? v : latest),
+    null,
+  );
+  const wiringQuery = useReservationWiringStatus(reservationId, {
+    reservationInFlightSince: statusLive ? reservationInFlightSince(reservation) : null,
+    latestForkVersion: latestVersion?.version_number ?? null,
+    latestForkVersionSavedAt: latestVersion ? Date.parse(latestVersion.created_at) : null,
+  });
+  const { data, isLoading, isError } = wiringQuery;
   const { data: deviceNames } = useAllDeviceNames();
   const retry = useRetryReservationWiring();
 
@@ -115,17 +157,23 @@ export function ReservationWiringTab({ reservationId, active }: Props) {
     return <p className="text-xs text-gray-400 text-center py-8">Loading wiring status...</p>;
   }
 
-  if (isError) {
+  // A failed refresh keeps the rows already read and says so above them (the
+  // list polls while wiring is in flight, so one failed poll must not blank it).
+  if (isError && !data) {
     return <p className="text-sm text-red-500 text-center py-8">Failed to load wiring status.</p>;
   }
+  const refreshNotice = <LoadErrorNotice what="wiring status" query={wiringQuery} />;
 
   const connections = data?.connections ?? [];
 
   if (connections.length === 0) {
     return (
-      <p className="text-sm text-gray-400 text-center py-8">
-        No per-connection wiring for this reservation.
-      </p>
+      <div className="space-y-3">
+        {refreshNotice}
+        <p className="text-sm text-gray-400 text-center py-8">
+          No per-connection wiring for this reservation.
+        </p>
+      </div>
     );
   }
 
@@ -147,6 +195,7 @@ export function ReservationWiringTab({ reservationId, active }: Props) {
 
   return (
     <div className="space-y-3">
+      {refreshNotice}
       <div className="flex items-center gap-3 text-xs text-gray-500">
         <span>
           Applied fork version:{" "}

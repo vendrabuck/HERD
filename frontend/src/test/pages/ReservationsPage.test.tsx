@@ -1,11 +1,11 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import { renderInCountingRouter, tabTo } from "../rowNavigationHarness";
 import type { ReactNode } from "react";
-import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
 
 beforeAll(() => {
   // Toggle the `open` property so tests can observe whether a <dialog> (the
@@ -321,6 +321,35 @@ describe("ReservationsPage", () => {
     expect(screen.queryByRole("button", { name: "Cancel reservation" })).not.toBeInTheDocument();
   });
 
+  it("names the reservation in the row's cancel confirm, by short id and purpose", async () => {
+    // Rows can reorder under a status refresh (issue #1331), so the confirm
+    // must say which reservation it cancels.
+    const other = { ...RESERVATION, id: "99999999-0000-0000-0000-000000000000", purpose: null };
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [RESERVATION, other], total: 2, skip: 0, limit: 50 }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+
+    // Every row mounts its own (closed) dialog, so read the one that is open.
+    const openDescription = () => document.querySelector("dialog[open] p")?.textContent;
+
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel reservation 11111111" }));
+    await waitFor(() =>
+      expect(openDescription()).toBe(
+        'Cancel reservation 11111111 ("fw test")? This releases its devices and cannot be undone.',
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Keep reservation" }));
+
+    // A reservation without a purpose is named by its short id alone.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel reservation 99999999" }));
+    await waitFor(() =>
+      expect(openDescription()).toBe("Cancel reservation 99999999? This releases its devices and cannot be undone."),
+    );
+  });
+
   it("shows Cancel but not Release for a PENDING reservation (issue #841)", async () => {
     const pending = reservationWithStatus("PENDING");
     server.use(
@@ -375,6 +404,21 @@ describe("ReservationsPage", () => {
         name: `Cancel reservation ${RESERVATION.id.slice(0, 8)}`,
       }),
     ).toBeInTheDocument();
+  });
+
+  it("puts Cancel before Release in an ACTIVE owner's row, so a refresh that adds Release never moves Cancel", async () => {
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [RESERVATION], total: 1, skip: 0, limit: 50 }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+
+    const cancel = await screen.findByRole("button", {
+      name: `Cancel reservation ${RESERVATION.id.slice(0, 8)}`,
+    });
+    const actions = [...cancel.parentElement!.querySelectorAll("button")].map((b) => b.textContent);
+    expect(actions).toEqual(["Cancel", "Release"]);
   });
 
   it("shows neither Release nor Cancel for a terminal (CANCELLED) reservation", async () => {
@@ -944,5 +988,64 @@ describe("ReservationsPage keyboard row access (issue #1317)", () => {
 
     expect(checkbox).toBeChecked();
     expect(screen.queryByTestId("reservation-detail-modal")).not.toBeInTheDocument();
+  });
+});
+
+describe("ReservationsPage status polling (issue #1331)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("refreshes the list while a row provisions, keeping the open dialog and the selection, then stops", async () => {
+    let provisioning = "PENDING_PROVISION";
+    let calls = 0;
+    // Inside the window, and written just now, so the provisioning row is
+    // recent work (polled every 4 seconds).
+    const inWindow = {
+      start_time: "2000-01-01T00:00:00Z",
+      end_time: "2999-01-01T00:00:00Z",
+      updated_at: new Date().toISOString(),
+    };
+    server.use(
+      http.get("/api/reservations/", () => {
+        calls += 1;
+        return HttpResponse.json({
+          items: [
+            { ...RESERVATION, ...inWindow, id: "aaaaaaaa-0000-0000-0000-000000000001", status: provisioning },
+            { ...RESERVATION, ...inWindow, id: "bbbbbbbb-0000-0000-0000-000000000002", purpose: "other" },
+          ],
+          total: 2,
+          skip: 0,
+          limit: 50,
+        });
+      }),
+    );
+    renderWithProviders(<ReservationsPage />);
+    const checkbox = await screen.findByRole("checkbox", { name: "Select reservation bbbbbbbb" });
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole("button", { name: "aaaaaaaa, open reservation: fw test" }));
+    expect(screen.getByTestId("reservation-detail-modal")).toBeInTheDocument();
+    expect(calls).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_100);
+    });
+    await waitFor(() => expect(calls).toBe(2));
+    expect(screen.getByTestId("reservation-detail-modal")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Select reservation bbbbbbbb" })).toBeChecked();
+
+    provisioning = "ACTIVE";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_100);
+    });
+    await waitFor(() => expect(calls).toBe(3));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(calls).toBe(3);
+    expect(screen.getByTestId("reservation-detail-modal")).toBeInTheDocument();
   });
 });

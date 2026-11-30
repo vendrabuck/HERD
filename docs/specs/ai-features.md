@@ -250,9 +250,11 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary`, `TEMPLATES_PAGE_SIZE`, `InventoryUnavailableError`) \
   Pinned by: `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_inventory_summary_aggregates_counts`, `test_fetch_inventory_summary_forwards_bearer_header`, `test_fetch_inventory_summary_raises_on_templates_5xx`, `test_fetch_inventory_summary_raises_on_devices_5xx`, `test_fetch_inventory_summary_non_json_body_is_inventory_unavailable`)
 - **AI-GEN-4.** When no template has an available device, the route answers 409
-  `No device templates with available devices in inventory. ...` without calling the
-  model. \
-  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`) \
+  `No device templates with available devices that you can see. An administrator can add
+  devices or give you access to a device group.` without calling the model; the text names
+  no developer command and is true for every role, since the summary covers only what the
+  caller can see (issue #1334). \
+  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`, `NO_AVAILABLE_TEMPLATES_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_409_when_inventory_has_no_templates`, `test_generate_409_when_templates_have_no_available_devices`)
 - **AI-GEN-5.** The model is forced to call one tool, `propose_topology`, whose
   `template_name` is an enum of the sorted visible template names (zero-count templates
@@ -1899,7 +1901,7 @@ stream opens are `error` frames, listed at the end.
 | 404 | `Reservation not found` | first assistant turn when reservations answers 404 (not owner, or unknown) | AI-CONV-1 |
 | 404 | `Conversation not found` | a `conversation_id` that is unknown, another user's, or another reservation's | AI-CONV-4 |
 | 404 | `Recipe draft not found` | refine or read of an unknown draft | AI-RECIPE-10 |
-| 409 | `No device templates with available devices in inventory. ...` | generate with nothing available | AI-GEN-4 |
+| 409 | `No device templates with available devices that you can see. ...` | generate with nothing available | AI-GEN-4 |
 | 409 | `Inventory shifted: ...` or `Inventory shifted during generation: ...` | candidates vanished between summary and resolution | AI-RESOLVE-2 |
 | relayed 4xx | `Failed to create topology: <detail>`, `Failed to save canvas: <detail>`, `Failed to validate topology: <detail>`, `Failed to create reservation: <detail>` | cabling or reservations refused a commit step | AI-COMMIT-8, AI-COMMIT-9, AI-COMMIT-11 |
 | 422 | validation list | a body or form outside its schema (prompt, commit body, question, purpose bounds) | AI-GEN-1, AI-COMMIT-2, AI-CONV-11, AI-PURPOSE-4 |

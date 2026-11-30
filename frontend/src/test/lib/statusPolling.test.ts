@@ -1,0 +1,215 @@
+import { describe, expect, it } from "vitest";
+
+import { RESERVATION_STATUSES } from "@/lib/reservationFilters";
+import {
+  FirstSeenInFlight,
+  RESERVATION_STATUSES_AT_REST,
+  STATUS_POLL_INTERVAL_MS,
+  STATUS_POLL_SLOW_INTERVAL_MS,
+  STATUS_POLL_STALE_THRESHOLD_MS,
+  WIRING_ROW_STATUSES_AT_REST,
+  newestInFlightSince,
+  pollWhileInFlight,
+  reservationInFlight,
+  reservationInFlightSince,
+  statusPollInterval,
+  wiringApplyPending,
+  wiringInFlight,
+  wiringInFlightSince,
+} from "@/lib/statusPolling";
+import type { WiringConnectionStatus, WiringStatusResponse } from "@/types/reservation.types";
+
+// Issue #1331. The clock is passed in, so no case depends on when it runs.
+const NOW = Date.parse("2026-06-15T12:00:00Z");
+const PAST = "2026-06-15T11:59:59Z";
+const FUTURE = "2026-06-15T12:00:01Z";
+
+function resv(status: string, start_time = PAST, end_time = FUTURE) {
+  return { status: status as never, start_time, end_time };
+}
+
+function row(status: string): WiringConnectionStatus {
+  return {
+    id: `row-${status}`,
+    switch_device_id: "sw-1",
+    layer: "l1",
+    port_a: "et1",
+    port_b: "et2",
+    status: status as never,
+    attempts: 1,
+    last_error: null,
+    retryable: false,
+    created_at: null,
+    released_at: null,
+  };
+}
+
+function wiring(overrides: Partial<WiringStatusResponse> = {}): WiringStatusResponse {
+  return {
+    reservation_id: "r-1",
+    last_applied_fork_version: 2,
+    frozen: false,
+    connections: [],
+    ...overrides,
+  };
+}
+
+const AT_REST = { reservationInFlightSince: null, latestForkVersion: null, latestForkVersionSavedAt: null };
+
+describe("reservation statuses in flight (issue #1331)", () => {
+  it("lists every known status at rest except PENDING_PROVISION", () => {
+    const atRest = RESERVATION_STATUSES.filter((s) => s in RESERVATION_STATUSES_AT_REST);
+    expect(atRest).toEqual(RESERVATION_STATUSES.filter((s) => s !== "PENDING_PROVISION"));
+    expect(Object.keys(RESERVATION_STATUSES_AT_REST).sort()).toEqual(
+      ["ACTIVE", "CANCELLED", "COMPLETED", "FAILED", "PENDING"],
+    );
+  });
+
+  it.each([
+    ["PENDING_PROVISION inside its window", resv("PENDING_PROVISION"), true],
+    ["an unknown status", resv("PROVISIONING_INSTANCES"), true],
+    ["COMPLETED", resv("COMPLETED", PAST, PAST), false],
+    ["CANCELLED", resv("CANCELLED", PAST, PAST), false],
+    ["FAILED", resv("FAILED", PAST, PAST), false],
+    ["PENDING before its start", resv("PENDING", FUTURE, FUTURE), false],
+    ["PENDING once its start has passed", resv("PENDING", PAST, FUTURE), true],
+    ["ACTIVE before its end", resv("ACTIVE", PAST, FUTURE), false],
+    ["ACTIVE once its end has passed", resv("ACTIVE", PAST, PAST), true],
+    ["PENDING with a start that does not parse", resv("PENDING", "not a time", FUTURE), false],
+  ])("decides whether %s is in flight", (_label, reservation, expected) => {
+    expect(reservationInFlight(reservation, NOW)).toBe(expected);
+  });
+
+  it("treats the start instant itself as passed", () => {
+    expect(reservationInFlight(resv("PENDING", "2026-06-15T12:00:00Z", FUTURE), NOW)).toBe(true);
+  });
+});
+
+describe("wiring in flight (issue #1331)", () => {
+  it("holds exactly the three ledger statuses at rest", () => {
+    expect([...WIRING_ROW_STATUSES_AT_REST].sort()).toEqual(["ACTIVE", "FAILED", "RELEASED"]);
+  });
+
+  it("is at rest when every row is ACTIVE, RELEASED, or FAILED and the last save is applied", () => {
+    const answer = wiring({ connections: [row("ACTIVE"), row("RELEASED"), row("FAILED")] });
+    expect(wiringInFlight(answer, { ...AT_REST, latestForkVersion: 2 })).toBe(false);
+  });
+
+  it("treats a row status it does not know as in flight", () => {
+    const answer = wiring({ connections: [row("ACTIVE"), row("PENDING")] });
+    expect(wiringInFlight(answer, AT_REST)).toBe(true);
+  });
+
+  it("is in flight while the reservation itself is", () => {
+    expect(wiringInFlight(wiring(), { ...AT_REST, reservationInFlightSince: NOW })).toBe(true);
+  });
+
+  it.each([
+    ["a newer saved version", { last_applied_fork_version: 2 }, 3, true],
+    ["the applied version", { last_applied_fork_version: 3 }, 3, false],
+    ["an older version (applied past it)", { last_applied_fork_version: 4 }, 3, false],
+    ["a first version with nothing applied yet", { last_applied_fork_version: null }, 1, true],
+    ["an unknown fork version", { last_applied_fork_version: null }, null, false],
+    ["a newer version on frozen wiring", { last_applied_fork_version: 2, frozen: true }, 3, false],
+  ])("decides whether a fork apply is pending for %s", (_label, overrides, latest, expected) => {
+    expect(wiringApplyPending(wiring(overrides), latest)).toBe(expected);
+    expect(wiringInFlight(wiring(overrides), { ...AT_REST, latestForkVersion: latest })).toBe(
+      expected,
+    );
+  });
+});
+
+describe("pollWhileInFlight (issue #1331)", () => {
+  // The data is the in-flight start itself (null at rest); the interval reads
+  // the real clock, so each case dates its work from Date.now().
+  const interval = pollWhileInFlight((since: number | null) => since);
+
+  it("polls every 4 seconds while the last answer is in flight", () => {
+    expect(STATUS_POLL_INTERVAL_MS).toBe(4_000);
+    expect(interval({ state: { status: "success", data: Date.now() } })).toBe(STATUS_POLL_INTERVAL_MS);
+  });
+
+  it("polls every 30 seconds once the work has been in flight past the threshold", () => {
+    const old = Date.now() - STATUS_POLL_STALE_THRESHOLD_MS - 60_000;
+    expect(interval({ state: { status: "success", data: old } })).toBe(STATUS_POLL_SLOW_INTERVAL_MS);
+  });
+
+  it("does not poll once the answer is at rest", () => {
+    expect(interval({ state: { status: "success", data: null } })).toBe(false);
+  });
+
+  it("does not poll before the first answer", () => {
+    expect(interval({ state: { status: "pending", data: undefined } })).toBe(false);
+  });
+
+  it("does not poll in the error state, even over an earlier answer in flight", () => {
+    expect(interval({ state: { status: "error", data: Date.now() } })).toBe(false);
+  });
+});
+
+// Issue #1331 review: work can stay in flight for hours, so polling slows down
+// once it has been in flight past a threshold, dated from the data.
+describe("the slow rate for work in flight a long time (issue #1331)", () => {
+  const T0 = Date.parse("2026-06-15T11:00:00Z");
+  const UPDATED = "2026-06-15T11:30:00Z";
+
+  it("polls every 30 seconds past 15 minutes in flight", () => {
+    expect(STATUS_POLL_SLOW_INTERVAL_MS).toBe(30_000);
+    expect(STATUS_POLL_STALE_THRESHOLD_MS).toBe(15 * 60 * 1000);
+  });
+
+  it.each([
+    ["just begun", NOW, STATUS_POLL_INTERVAL_MS],
+    ["exactly at the threshold", NOW - STATUS_POLL_STALE_THRESHOLD_MS, STATUS_POLL_INTERVAL_MS],
+    ["just past the threshold", NOW - STATUS_POLL_STALE_THRESHOLD_MS - 1, STATUS_POLL_SLOW_INTERVAL_MS],
+    ["hours ago", NOW - 5 * 3600 * 1000, STATUS_POLL_SLOW_INTERVAL_MS],
+    ["not known (NaN)", Number.NaN, STATUS_POLL_INTERVAL_MS],
+    ["in the future (a clock ahead of the browser)", NOW + 60_000, STATUS_POLL_INTERVAL_MS],
+  ])("picks the interval for work in flight since %s", (_label, since, expected) => {
+    expect(statusPollInterval(since, NOW)).toBe(expected);
+  });
+
+  it.each([
+    ["PENDING past its start: the start", { ...resv("PENDING", PAST, FUTURE), updated_at: UPDATED }, Date.parse(PAST)],
+    ["ACTIVE past its end: the end", { ...resv("ACTIVE", "2026-06-15T10:00:00Z", PAST), updated_at: UPDATED }, Date.parse(PAST)],
+    ["PENDING_PROVISION: its latest write", { ...resv("PENDING_PROVISION", "2026-06-15T10:00:00Z"), updated_at: UPDATED }, Date.parse(UPDATED)],
+    ["PENDING_PROVISION without updated_at: the start", resv("PENDING_PROVISION", "2026-06-15T10:00:00Z"), Date.parse("2026-06-15T10:00:00Z")],
+    ["an unknown status: its latest write", { ...resv("PROVISIONING_INSTANCES"), updated_at: UPDATED }, Date.parse(UPDATED)],
+    ["PENDING before its start: none", { ...resv("PENDING", FUTURE, FUTURE), updated_at: UPDATED }, null],
+    ["ACTIVE before its end: none", { ...resv("ACTIVE", PAST, FUTURE), updated_at: UPDATED }, null],
+    ["COMPLETED: none", { ...resv("COMPLETED", PAST, PAST), updated_at: UPDATED }, null],
+  ])("dates a reservation in flight for %s", (_label, reservation, expected) => {
+    expect(reservationInFlightSince(reservation, NOW)).toBe(expected);
+  });
+
+  it("takes the most recent start of several, null for none, and NaN over any number", () => {
+    expect(newestInFlightSince([])).toBeNull();
+    expect(newestInFlightSince([null, null])).toBeNull();
+    expect(newestInFlightSince([T0, null, NOW, T0 + 1])).toBe(NOW);
+    expect(newestInFlightSince([NOW, Number.NaN, T0])).toBeNaN();
+  });
+
+  it("remembers when it first saw something in flight, until it is at rest or the key changes", () => {
+    const clock = new FirstSeenInFlight();
+    expect(clock.since("r-1", true, T0)).toBe(T0);
+    expect(clock.since("r-1", true, T0 + 60_000)).toBe(T0);
+    expect(clock.since("r-2", true, T0 + 120_000)).toBe(T0 + 120_000);
+    expect(clock.since("r-2", false, T0 + 180_000)).toBeNull();
+    expect(clock.since("r-2", true, T0 + 240_000)).toBe(T0 + 240_000);
+  });
+
+  it("dates the Wiring tab's work from the most recent of its sources", () => {
+    const pending = wiring({ last_applied_fork_version: 2 });
+    const context = { ...AT_REST, latestForkVersion: 3, latestForkVersionSavedAt: T0 };
+    // A pending apply dates from the newest version's save.
+    expect(wiringInFlightSince(pending, context, null)).toBe(T0);
+    // A save time that is not known counts as recent.
+    expect(wiringInFlightSince(pending, { ...context, latestForkVersionSavedAt: null }, null)).toBeNaN();
+    // Rows first seen in flight later than the save win.
+    expect(wiringInFlightSince(pending, context, T0 + 5)).toBe(T0 + 5);
+    // So does the reservation's own transition.
+    expect(wiringInFlightSince(pending, { ...context, reservationInFlightSince: NOW }, T0 + 5)).toBe(NOW);
+    // Nothing in flight: null.
+    expect(wiringInFlightSince(wiring({ last_applied_fork_version: 3 }), context, null)).toBeNull();
+  });
+});

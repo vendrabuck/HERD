@@ -124,7 +124,8 @@ def test_topology_editor_search_filters_palette(logged_in_browser, base_url, tra
     # Remove the text via keystrokes so React's onChange fires (element.clear()
     # alone does not). Then wait out the user-profile debounce (200ms) so the
     # empty value is persisted; otherwise later tests that rely on the
-    # inventory list will see "No devices found" from the stale saved filter.
+    # inventory list will see "No devices match the current filters." from the
+    # stale saved filter.
     from selenium.webdriver.common.keys import Keys
 
     search.send_keys(Keys.END)

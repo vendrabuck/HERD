@@ -31,6 +31,12 @@ import { InventoryPage } from "@/pages/InventoryPage";
 import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore, _flushPendingPatchForTest } from "@/stores/preferencesStore";
 import { getPreferences } from "@/api/userProfile";
+import {
+  ADD_DEVICE_PATH,
+  NO_DEVICES_ON_PAGE_TEXT,
+  NO_FILTER_MATCH_TEXT,
+  NO_VISIBLE_DEVICES_TEXT,
+} from "@/lib/deviceEmptyState";
 
 function renderWithProviders(node: ReactNode) {
   const client = new QueryClient({
@@ -118,6 +124,9 @@ beforeEach(() => {
   usePreferencesStore.setState({ loaded: true });
 });
 
+// The admin empty state with no filter (issue #1334); the default role here is admin.
+const ADMIN_NO_DEVICES_TEXT = "No devices yet. Add one under Administration, Add Device.";
+
 describe("InventoryPage", () => {
   it("shows the loading skeleton while the device list is pending", () => {
     server.use(
@@ -140,7 +149,7 @@ describe("InventoryPage", () => {
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent("Could not load devices. boom"),
     );
-    expect(screen.queryByText("No devices found")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("inventory-no-devices")).not.toBeInTheDocument();
 
     // Issue #1320: Retry refetches, and a good empty answer is the empty state.
     server.use(
@@ -149,7 +158,7 @@ describe("InventoryPage", () => {
       ),
     );
     fireEvent.click(screen.getByRole("button", { name: "Retry loading devices" }));
-    expect(await screen.findByText("No devices found")).toBeInTheDocument();
+    expect((await screen.findByTestId("inventory-no-devices")).textContent).toBe(ADMIN_NO_DEVICES_TEXT);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -161,7 +170,7 @@ describe("InventoryPage", () => {
     );
     renderWithProviders(<InventoryPage />);
     await waitFor(() =>
-      expect(screen.getByText("No devices found")).toBeInTheDocument(),
+      expect(screen.getByTestId("inventory-no-devices").textContent).toBe(ADMIN_NO_DEVICES_TEXT),
     );
   });
 
@@ -1303,7 +1312,7 @@ describe("InventoryPage", () => {
       await waitFor(() =>
         expect(screen.getByText(/No devices match the current filters/)).toBeInTheDocument(),
       );
-      expect(screen.queryByText("No devices found")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("inventory-no-devices")).not.toBeInTheDocument();
 
       const inRow = within(screen.getByText(/No devices match/).closest("td") as HTMLElement);
       fireEvent.click(inRow.getByRole("button", { name: "Clear filters" }));
@@ -1507,7 +1516,7 @@ describe("InventoryPage", () => {
         }),
       );
       renderWithProviders(<InventoryPage />);
-      await waitFor(() => expect(screen.getByText("No devices found")).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByTestId("inventory-no-devices")).toBeInTheDocument());
 
       const input = screen.getByPlaceholderText("Search devices by name...");
       fireEvent.change(input, { target: { value: "found" } });
@@ -1618,5 +1627,168 @@ describe("InventoryPage keyboard row navigation (issue #1317)", () => {
     await user.click(within(row).getByTitle("Duplicate device"));
 
     expect(navigations).toEqual([]);
+  });
+});
+
+describe("InventoryPage empty states (issue #1334)", () => {
+  function emptyAnswer() {
+    return http.get("/api/inventory/devices", () =>
+      HttpResponse.json({ items: [], total: 0, skip: 0, limit: 50 }),
+    );
+  }
+
+  it.each([
+    ["user", NO_VISIBLE_DEVICES_TEXT],
+    ["auditor", NO_VISIBLE_DEVICES_TEXT],
+    ["admin", ADMIN_NO_DEVICES_TEXT],
+    ["superadmin", ADMIN_NO_DEVICES_TEXT],
+  ])("with no filter and an empty answer, a %s reads the copy for that role", async (role, text) => {
+    setAuthRole(role);
+    server.use(emptyAnswer());
+    renderWithProviders(<InventoryPage />);
+
+    const cell = await screen.findByTestId("inventory-no-devices");
+    expect(cell.textContent).toBe(text);
+    expect(cell.textContent).not.toMatch(/seed/i);
+    const link = within(cell).queryByRole("link", { name: "Add Device" });
+    if (text === ADMIN_NO_DEVICES_TEXT) {
+      expect(link).toHaveAttribute("href", ADD_DEVICE_PATH);
+      expect(cell.textContent).not.toContain("device group");
+    } else {
+      expect(link).not.toBeInTheDocument();
+    }
+    expect(screen.queryByText(NO_FILTER_MATCH_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("with no account loaded, reads the non-admin copy", async () => {
+    setAuthRole(null);
+    server.use(emptyAnswer());
+    renderWithProviders(<InventoryPage />);
+
+    expect((await screen.findByTestId("inventory-no-devices")).textContent).toBe(
+      NO_VISIBLE_DEVICES_TEXT,
+    );
+  });
+
+  it.each(["user", "superadmin"])(
+    "a %s whose search matched nothing reads the no-match line, never the role copy",
+    async (role) => {
+      setAuthRole(role);
+      server.use(
+        http.get("/api/inventory/devices", ({ request }) => {
+          const search = new URL(request.url).searchParams.get("search");
+          return HttpResponse.json({
+            items: search ? [] : [makeDevice({ name: "dev-a" })],
+            total: search ? 0 : 1,
+            skip: 0,
+            limit: 50,
+          });
+        }),
+      );
+      renderWithProviders(<InventoryPage />);
+      await screen.findByText("dev-a");
+
+      fireEvent.change(screen.getByPlaceholderText("Search devices by name..."), {
+        target: { value: "zzz" },
+      });
+
+      await waitFor(() =>
+        expect(screen.getByText(NO_FILTER_MATCH_TEXT)).toBeInTheDocument(),
+      );
+      expect(screen.queryByTestId("inventory-no-devices")).not.toBeInTheDocument();
+      expect(screen.queryByText(NO_VISIBLE_DEVICES_TEXT, { exact: false })).not.toBeInTheDocument();
+    },
+  );
+
+  it("shows no empty state while the device list is pending", () => {
+    setAuthRole("user");
+    server.use(
+      http.get("/api/inventory/devices", async () => {
+        await new Promise(() => {});
+        return HttpResponse.json({});
+      }),
+    );
+    renderWithProviders(<InventoryPage />);
+
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(screen.queryByTestId("inventory-no-devices")).not.toBeInTheDocument();
+    expect(screen.queryByText(NO_VISIBLE_DEVICES_TEXT)).not.toBeInTheDocument();
+  });
+
+  it("shows the load error, not the access explanation, to a user whose list fails", async () => {
+    setAuthRole("user");
+    server.use(
+      http.get("/api/inventory/devices", () =>
+        HttpResponse.json({ detail: "boom" }, { status: 500 }),
+      ),
+    );
+    renderWithProviders(<InventoryPage />);
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Could not load devices. boom"),
+    );
+    expect(screen.queryByTestId("inventory-no-devices")).not.toBeInTheDocument();
+  });
+
+  it("while cleared filters load, the previous filters' empty answer does not read as no devices", async () => {
+    // The saved filter makes the first answer a filtered, empty one. Clearing
+    // the filters asks again unfiltered; until that answer arrives the page
+    // shows the previous one (keepPreviousData), which is no evidence that the
+    // viewer has no devices.
+    usePreferencesStore.setState({ savedFilters: { inventory: { status: "OFFLINE" } } });
+    let releaseUnfiltered: () => void = () => {};
+    const unfilteredGate = new Promise<void>((resolve) => {
+      releaseUnfiltered = resolve;
+    });
+    server.use(
+      http.get("/api/inventory/devices", async ({ request }) => {
+        if (new URL(request.url).searchParams.has("status")) {
+          return HttpResponse.json({ items: [], total: 0, skip: 0, limit: 50 });
+        }
+        await unfilteredGate;
+        return HttpResponse.json({ items: [], total: 0, skip: 0, limit: 50 });
+      }),
+    );
+    renderWithProviders(<InventoryPage />);
+    await screen.findByText(NO_FILTER_MATCH_TEXT);
+
+    const inRow = within(screen.getByText(NO_FILTER_MATCH_TEXT).closest("td") as HTMLElement);
+    fireEvent.click(inRow.getByRole("button", { name: "Clear filters" }));
+
+    await waitFor(() => expect(screen.getByText("Loading devices...")).toBeInTheDocument());
+    expect(screen.queryByTestId("inventory-no-devices")).not.toBeInTheDocument();
+    expect(screen.queryByText(NO_FILTER_MATCH_TEXT)).not.toBeInTheDocument();
+
+    releaseUnfiltered();
+    expect((await screen.findByTestId("inventory-no-devices")).textContent).toBe(
+      ADMIN_NO_DEVICES_TEXT,
+    );
+  });
+
+  it("a page past the last row says so and offers the first page, never no devices", async () => {
+    setAuthRole("user");
+    server.use(
+      http.get("/api/inventory/devices", ({ request }) => {
+        const skip = Number(new URL(request.url).searchParams.get("skip") ?? 0);
+        return HttpResponse.json({
+          items: skip === 0 ? [makeDevice({ name: "dev-a" })] : [],
+          total: 60,
+          skip,
+          limit: 50,
+        });
+      }),
+    );
+    renderWithProviders(<InventoryPage />);
+    await screen.findByText("dev-a");
+
+    fireEvent.click(screen.getByText("Next"));
+
+    await waitFor(() =>
+      expect(screen.getByText(NO_DEVICES_ON_PAGE_TEXT, { exact: false })).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("inventory-no-devices")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Go to the first page" }));
+    expect(await screen.findByText("dev-a")).toBeInTheDocument();
   });
 });

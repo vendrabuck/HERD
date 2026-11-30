@@ -33,6 +33,8 @@ import { DeviceInfoPanel } from "@/components/inventory/DeviceInfoPanel";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
 import { EmptyRow } from "@/components/ui/EmptyState";
+import { NoDevicesMessage } from "@/components/devices/NoDevicesMessage";
+import { NO_DEVICES_ON_PAGE_TEXT, NO_FILTER_MATCH_TEXT } from "@/lib/deviceEmptyState";
 import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
@@ -623,9 +625,30 @@ export function InventoryPage() {
                   <tbody>
                     {devices.length === 0 ? (
                       <EmptyRow colSpan={isAdmin ? 8 : 6}>
-                        {filtersApplied ? (
+                        {/* Issue #1334: the message must be true for this
+                            viewer. An empty placeholder is the previous
+                            filters' answer while the new one loads, so it
+                            says nothing about the current filters yet. */}
+                        {devicesQuery.isPlaceholderData ? (
+                          <span role="status" aria-live="polite">
+                            Loading devices...
+                          </span>
+                        ) : total > 0 ? (
+                          // A page past the end (the last rows were deleted):
+                          // devices exist, this page just holds none of them.
                           <span>
-                            No devices match the current filters.{" "}
+                            {NO_DEVICES_ON_PAGE_TEXT}{" "}
+                            <button
+                              type="button"
+                              onClick={() => setSkip(0)}
+                              className="text-blue-600 hover:underline"
+                            >
+                              Go to the first page
+                            </button>
+                          </span>
+                        ) : filtersApplied ? (
+                          <span>
+                            {NO_FILTER_MATCH_TEXT}{" "}
                             <button
                               type="button"
                               onClick={clearFilters}
@@ -635,7 +658,9 @@ export function InventoryPage() {
                             </button>
                           </span>
                         ) : (
-                          "No devices found"
+                          <span data-testid="inventory-no-devices">
+                            <NoDevicesMessage isAdmin={isAdmin} scope="all" />
+                          </span>
                         )}
                       </EmptyRow>
                     ) : (

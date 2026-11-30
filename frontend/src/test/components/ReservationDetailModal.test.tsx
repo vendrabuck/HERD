@@ -1,8 +1,8 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
-import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = vi.fn();
@@ -65,6 +65,7 @@ vi.mock("@/components/reservations/EditDevicesModal", () => ({
 import { server } from "../mocks/server";
 import { ReservationDetailModal } from "@/components/reservations/ReservationDetailModal";
 import { useAuthStore } from "@/stores/authStore";
+import { STATUS_POLL_INTERVAL_MS } from "@/lib/statusPolling";
 import type { Reservation } from "@/types/reservation.types";
 
 function setCallerRole(role: string) {
@@ -112,6 +113,11 @@ function renderModal(overrides: Partial<Reservation> = {}) {
 beforeEach(() => {
   setCallerRole("admin");
   aiStatusMock.mockReturnValue({ data: { enabled: false } });
+  // Issue #1331: the modal reads the reservation by id. Unless a test answers
+  // it, the read fails and the modal shows the snapshot prop the test passed.
+  server.use(
+    http.get("/api/reservations/:id", () => HttpResponse.json({ detail: "x" }, { status: 404 })),
+  );
 });
 
 describe("ReservationDetailModal", () => {
@@ -366,5 +372,208 @@ describe("ReservationDetailModal fork navigation", () => {
     expect(
       screen.getByRole("button", { name: "Edit Resources", hidden: true }),
     ).toBeInTheDocument();
+  });
+});
+
+// In these the caller (user-1) owns RESERVATION, so the modal reads it by id;
+// the by-id route answers only the owner (RES-VIEW-1, RES-VIEW-2).
+describe("ReservationDetailModal live status (issue #1331)", () => {
+  it.each(["admin", "user"])("a viewer (%s) who does not own the reservation sends no by-id read", async (role) => {
+    setCallerRole(role);
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        return HttpResponse.json({ ...RESERVATION, user_id: "someone-else", status: "ACTIVE" });
+      }),
+    );
+    renderModal({ user_id: "someone-else", status: "PENDING_PROVISION" });
+    // Long enough for a mounted query to have sent its request.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(asked).toBe(0);
+    expect(screen.getByText("PENDING_PROVISION")).toBeInTheDocument();
+  });
+
+  it("the owner's modal does send the by-id read (the twin of the case above)", async () => {
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        return HttpResponse.json({ ...RESERVATION, status: "ACTIVE" });
+      }),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    await waitFor(() => expect(asked).toBe(1));
+  });
+
+  it("shows the reservation read by id over the clicked row's snapshot", async () => {
+    server.use(
+      http.get("/api/reservations/res-1", () => HttpResponse.json({ ...RESERVATION, status: "ACTIVE" })),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    expect(screen.getByText("PENDING_PROVISION")).toBeInTheDocument();
+
+    expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+    expect(screen.queryByText("PENDING_PROVISION")).not.toBeInTheDocument();
+    // The actions the status gates follow it: Release opens up once ACTIVE.
+    expect(screen.getByRole("button", { name: "Release", hidden: true })).toBeInTheDocument();
+  });
+
+  it("keeps the snapshot when the read fails", async () => {
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        return HttpResponse.json({ detail: "boom" }, { status: 503 });
+      }),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    await waitFor(() => expect(asked).toBe(1));
+    expect(screen.getByText("PENDING_PROVISION")).toBeInTheDocument();
+  });
+
+  it("keeps the open tab when the live answer arrives", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get("/api/reservations/res-1", async () => {
+        await gate;
+        return HttpResponse.json({ ...RESERVATION, status: "ACTIVE" });
+      }),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    fireEvent.click(screen.getByRole("button", { name: "Schedule", hidden: true }));
+    expect(screen.getByTestId("status-tab")).toBeInTheDocument();
+
+    release();
+    // The answer has landed once the ACTIVE-only Edit topology control shows.
+    expect(
+      await screen.findByRole("button", { name: "Edit topology", hidden: true }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("status-tab")).toBeInTheDocument();
+  });
+});
+
+// The Wiring tab polls on the reservation only while the modal shows the live
+// by-id read; a viewer who does not own the reservation sees the clicked row,
+// a copy that never refreshes, so its PENDING_PROVISION must not poll forever.
+describe("ReservationDetailModal Wiring tab polling (issue #1331)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function serveWiring() {
+    const calls = { n: 0 };
+    server.use(
+      http.get("/api/reservations/res-1/wiring-status", () => {
+        calls.n += 1;
+        return HttpResponse.json({
+          reservation_id: "res-1",
+          last_applied_fork_version: null,
+          frozen: false,
+          connections: [],
+        });
+      }),
+    );
+    return calls;
+  }
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  it("does not poll the rows on a frozen copy for a viewer who does not own it", async () => {
+    const wiring = serveWiring();
+    renderModal({ user_id: "someone-else", status: "PENDING_PROVISION" });
+    fireEvent.click(screen.getByRole("button", { name: "Wiring", hidden: true }));
+    await waitFor(() => expect(wiring.n).toBe(1));
+    await advance(STATUS_POLL_INTERVAL_MS * 5);
+    expect(wiring.n).toBe(1);
+  });
+
+  it("polls the rows while the owner's live read says PENDING_PROVISION", async () => {
+    server.use(
+      http.get("/api/reservations/res-1", () =>
+        // Provisioning since now: recent work, polled every 4 seconds.
+        HttpResponse.json({ ...RESERVATION, status: "PENDING_PROVISION", updated_at: new Date().toISOString() }),
+      ),
+    );
+    const wiring = serveWiring();
+    renderModal({ status: "PENDING_PROVISION" });
+    fireEvent.click(screen.getByRole("button", { name: "Wiring", hidden: true }));
+    await waitFor(() => expect(wiring.n).toBe(1));
+    await advance(STATUS_POLL_INTERVAL_MS + 100);
+    await waitFor(() => expect(wiring.n).toBe(2));
+  });
+});
+
+describe("ReservationDetailModal status refresh (issue #1331)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("re-reads the owner's reservation every interval while in flight, and stops at rest", async () => {
+    // The caller (user-1) owns RESERVATION. The window is open, so ACTIVE is
+    // at rest (an ACTIVE past its end is in flight, RES-LIST-13).
+    const end_time = "2999-01-01T00:00:00Z";
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        const status = asked === 1 ? "PENDING_PROVISION" : "ACTIVE";
+        // Provisioning since now: recent work, polled every 4 seconds.
+        return HttpResponse.json({ ...RESERVATION, end_time, status, updated_at: new Date().toISOString() });
+      }),
+    );
+    renderModal({ status: "PENDING_PROVISION", end_time });
+    await waitFor(() => expect(asked).toBe(1));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS + 100);
+    });
+    expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+    expect(asked).toBe(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 5);
+    });
+    expect(asked).toBe(2);
+  });
+});
+
+// Issue #1331 review: a status refresh that adds Release must not move Cancel,
+// or a click aimed at Cancel lands on Release, which has no confirm.
+describe("ReservationDetailModal action order", () => {
+  function actionLabels() {
+    const cancel = screen.getByRole("button", { name: "Cancel", hidden: true });
+    return [...cancel.parentElement!.querySelectorAll("button")].map((b) => b.textContent);
+  }
+
+  it("puts Cancel before Release for an ACTIVE owner", () => {
+    renderModal({ status: "ACTIVE" });
+    expect(actionLabels()).toEqual(["Cancel", "Release"]);
+  });
+
+  it("keeps Cancel the first action when a refresh flips PENDING_PROVISION to ACTIVE", async () => {
+    server.use(
+      http.get("/api/reservations/res-1", () => HttpResponse.json({ ...RESERVATION, status: "ACTIVE" })),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    expect(actionLabels()).toEqual(["Cancel"]);
+
+    expect(await screen.findByRole("button", { name: "Release", hidden: true })).toBeInTheDocument();
+    expect(actionLabels()).toEqual(["Cancel", "Release"]);
   });
 });

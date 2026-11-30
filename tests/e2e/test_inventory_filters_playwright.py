@@ -221,7 +221,9 @@ def test_inventory_status_and_template_filters(pw_page):
             template_select.select_option(label=tmpl_b_label)
         empty = pw_page.get_by_text("No devices match the current filters")
         expect(empty).to_be_visible()
-        expect(pw_page.get_by_text("No devices found", exact=True)).to_have_count(0)
+        # Neither role's no-devices message (#1334): a filter is the reason.
+        expect(pw_page.get_by_text("No devices yet.", exact=False)).to_have_count(0)
+        expect(pw_page.get_by_text("No devices to show.", exact=False)).to_have_count(0)
         assert_view([], {"search": token, "template_id": tmpl_b["id"], "status": "OFFLINE"})
 
         # The Clear control inside the empty state resets every control.

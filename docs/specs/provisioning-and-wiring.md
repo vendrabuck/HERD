@@ -2035,8 +2035,8 @@ membership, and route set the reservation has had, with its state, the reason fo
 failure, and a Retry button while the reservation is active.
 
 **Surfaces.** User interface
-`frontend/src/components/reservations/ReservationWiringTab.tsx` and
-`frontend/src/api/reservations.ts`; internal route
+`frontend/src/components/reservations/ReservationWiringTab.tsx`,
+`frontend/src/api/reservations.ts`, and `frontend/src/lib/statusPolling.ts`; internal route
 `GET /internal/reservations/{reservation_id}/wiring-status`, reached through
 reservations' proxy.
 
@@ -2079,6 +2079,35 @@ reservations' proxy.
   and refreshes the list; a failed retry shows the error detail. \
   Enforced in: `frontend/src/api/reservations.ts` (`summarizeWiringRetry`, `useRetryReservationWiring`) \
   Pinned by: `frontend/src/test/api/reservationWiring.test.tsx` (`summarizeWiringRetry tallies every outcome kind so the parts sum to results.length`, `useRetryReservationWiring toasts a success summary and invalidates the panel query`, `useRetryReservationWiring toasts the error detail on failure`); `tests/e2e/test_wiring_failed_row_playwright.py` (`test_wiring_tab_failed_row_and_retry`); `tests/e2e/test_wiring_layered_playwright.py` (`test_wiring_tab_layered_l2_membership_retry_and_release`)
+
+- **WIRE-STATUS-9.** While the tab is open it re-reads the status every 4 seconds as long
+  as wiring is in flight, and stops once it is not and after a failed read (issue #1331).
+  Wiring is in flight when the reservation is (`reservations.md`, RES-LIST-13), judged
+  only on the detail modal's live by-id read, which the modal makes for the owner alone
+  (`reservations.md`, RES-VIEW-4; for anyone else the reservation never counts), when a
+  row's status is not `ACTIVE`, `RELEASED`, or `FAILED` (a status this build does not
+  know polls), or, on wiring that is not frozen, when the newest version of the fork,
+  read once for an `ACTIVE` reservation with a topology and only by its owner or an
+  admin (the route answers no one else, `reservations.md`, RES-FORK-4), is greater than
+  `last_applied_fork_version` (a null counts as 0), since WIRE-ORDER-10 stamps a version
+  only once its apply has run. `FAILED` counts at rest, as #1331's acceptance lists it:
+  the background retry reattempts such a row once a minute up to an attempt limit the
+  browser cannot see. Once all of the work in flight has been in flight for more than 15
+  minutes, the tab re-reads every 30 seconds instead (`reservations.md`, RES-LIST-14).
+  The reservation's part is dated as RES-LIST-13 says; a pending apply from the newest
+  fork version's `created_at` (recent when that is not known); a row carries no
+  timestamp for its status, so rows in flight are dated from the first answer the open
+  tab got that showed them so, a memory that survives refetches and resets when the rows
+  come to rest or the tab shows another reservation. A saved version execution never
+  stamps (its event dead-lettered) keeps an open tab polling, every 30 seconds once it
+  is more than 15 minutes old. \
+  Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/api/reservations.ts` (`useReservationWiringStatus`); `frontend/src/lib/statusPolling.ts` (`WIRING_ROW_STATUSES_AT_REST`, `wiringInFlight`, `wiringInFlightSince`, `wiringRowsInFlight`, `wiringApplyPending`, `FirstSeenInFlight`, `pollWhileInFlight`, `statusPollInterval`) \
+  Pinned by: `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while a row has a status it does not know, and stops once every row is at rest`, `does not poll when every row is ACTIVE, RELEASED, or FAILED and nothing else is in flight`, `polls while the reservation is in flight even with every row at rest`, `polls until execution has applied the newest saved fork version`, `stops polling when a fetch fails, instead of looping on the error`, `never polls without a poll context`, `slows the Wiring rows once they have been seen in flight past the threshold, across refetches`, `dates the Wiring rows afresh for another reservation`); `frontend/src/test/lib/statusPolling.test.ts` (`holds exactly the three ledger statuses at rest`, `treats a row status it does not know as in flight`, `decides whether a fork apply is pending for %s`, `dates the Wiring tab's work from the most recent of its sources`, `remembers when it first saw something in flight, until it is at rest or the key changes`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`reads the fork of an ACTIVE reservation with a topology and passes its newest version`, `reads no fork for %s and says whether it is in flight`, `a status that does not refresh never counts the reservation in flight`, `reads no fork for a viewer who neither owns the reservation nor is an admin`, `reads the fork for a viewer with role %s who does not own the reservation`, `an ACTIVE reservation past its end is in flight (the sweep owes it completion)`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`)
+- **WIRE-STATUS-10.** A failed refresh keeps the rows already shown, under `Could not
+  refresh wiring status.` with the reason and Retry; only a failed first load shows
+  `Failed to load wiring status.` (issue #1331). \
+  Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`); `frontend/src/components/ui/LoadError.tsx` (`LoadErrorNotice`) \
+  Pinned by: `frontend/src/test/components/ReservationWiringTab.test.tsx` (`a failed refresh keeps the rows and says the refresh failed`, `a failed first load still shows the load failure`)
 
 **Out of scope.** Who may see the tab and the proxy's status gate (`reservations.md`,
 RES-FORK-4, RES-FORK-18, RES-FORK-19).

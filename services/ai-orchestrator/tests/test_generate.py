@@ -860,6 +860,14 @@ async def test_generate_returns_409_when_inventory_shifts(async_client, monkeypa
     assert "Inventory shifted" in resp.json()["detail"]
 
 
+# The exact 409 text (AI-GEN-4, issue #1334): true for every role, since the
+# summary covers only what the caller can see, and it names no seed command.
+NO_AVAILABLE_TEMPLATES_TEXT = (
+    "No device templates with available devices that you can see. "
+    "An administrator can add devices or give you access to a device group."
+)
+
+
 async def test_generate_409_when_inventory_has_no_templates(async_client, monkeypatch):
     # No templates at all: guard must fire before the AI is ever called.
     _override_inventory({})
@@ -868,7 +876,7 @@ async def test_generate_409_when_inventory_has_no_templates(async_client, monkey
     async with async_client as client:
         resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
     assert resp.status_code == 409
-    assert "No device templates with available devices" in resp.json()["detail"]
+    assert resp.json()["detail"] == NO_AVAILABLE_TEMPLATES_TEXT
 
 
 async def test_generate_409_when_templates_have_no_available_devices(async_client, monkeypatch):
@@ -879,7 +887,7 @@ async def test_generate_409_when_templates_have_no_available_devices(async_clien
     async with async_client as client:
         resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
     assert resp.status_code == 409
-    assert "No device templates with available devices" in resp.json()["detail"]
+    assert resp.json()["detail"] == NO_AVAILABLE_TEMPLATES_TEXT
 
 
 async def test_generate_forwards_file_context_to_ai(async_client, monkeypatch):

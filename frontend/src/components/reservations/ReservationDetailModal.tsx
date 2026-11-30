@@ -8,6 +8,7 @@ import {
   useClassifyPurpose,
   usePurposeCategories,
   useReleaseReservation,
+  useReservation,
   useSetPurposeCategory,
 } from "@/api/reservations";
 import { useTemplates } from "@/api/templates";
@@ -64,7 +65,23 @@ interface Props {
   onClose: () => void;
 }
 
-export function ReservationDetailModal({ reservation, deviceNames, onClose }: Props) {
+export function ReservationDetailModal({ reservation: snapshot, deviceNames, onClose }: Props) {
+  // Issue #1331: the `reservation` prop is the list row the user clicked, a
+  // snapshot. The modal reads the reservation by id and shows that answer once
+  // it arrives, refreshed every few seconds while a transition is in flight
+  // (PENDING_PROVISION, or a window boundary the expiration sweep has yet to
+  // act on), so the status badge and the actions it gates follow provisioning.
+  // Until the read answers, or when it fails, the snapshot shows. The by-id
+  // read answers only the owner (RES-VIEW-1, RES-VIEW-2; an admin gets 404 on
+  // anyone else's), so it is sent only when the caller owns the clicked row;
+  // anyone else sees the snapshot, which does not refresh.
+  const user = useAuthStore((s) => s.user);
+  const ownsSnapshot = !!snapshot && !!user && user.id === snapshot.user_id;
+  const { data: live } = useReservation(ownsSnapshot ? snapshot.id : null, {
+    pollWhileInFlight: true,
+  });
+  const statusLive = !!snapshot && live?.id === snapshot.id;
+  const reservation = snapshot && statusLive ? live : snapshot;
   const [activeTab, setActiveTab] = useState<Tab>("details");
   const [editDevicesOpen, setEditDevicesOpen] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
@@ -75,7 +92,6 @@ export function ReservationDetailModal({ reservation, deviceNames, onClose }: Pr
   const [assistantToolIterations, setAssistantToolIterations] = useState(0);
   const cancel = useCancelReservation();
   const release = useReleaseReservation();
-  const user = useAuthStore((s) => s.user);
   const { data: aiStatus } = useAIStatus();
   const navigate = useNavigate();
   // Resolve dynamic-request template ids to names; fetch only when the
@@ -102,10 +118,11 @@ export function ReservationDetailModal({ reservation, deviceNames, onClose }: Pr
     setPurposeCategoryState((s) => ({ ...s, value }));
   const { data: purposeCategoriesData } = usePurposeCategories();
   const setPurposeCategory = useSetPurposeCategory();
-  // On-demand purpose classification (issue #822). The `reservation` prop is
-  // a snapshot the parent does not refresh, so a reservation that was just
+  // On-demand purpose classification (issue #822). A reservation that was just
   // classified (or refused as already suggested or not eligible) is remembered
-  // here to hide the button instead of waiting for a prop that never changes.
+  // here to hide the button at once: a refusal changes nothing the reservation
+  // read returns, and until that read answers (for a caller who does not own
+  // the reservation, always) the modal shows the list row's snapshot.
   const classify = useClassifyPurpose();
   const [classifyDoneIds, setClassifyDoneIds] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -346,17 +363,12 @@ export function ReservationDetailModal({ reservation, deviceNames, onClose }: Pr
                 </ul>
               </div>
             )}
+            {/* Cancel comes first: it shows in every status where Release
+                can, so a status refresh (issue #1331) that adds Release never
+                moves Cancel, and a click aimed at Cancel cannot land on
+                Release, which has no confirm. */}
             {(canReleaseAct || canCancelAct) && (
               <div className="flex gap-2 pt-2 border-t border-gray-200">
-                {canReleaseAct && (
-                  <button
-                    onClick={() => release.mutate(reservation.id, { onSuccess: onClose })}
-                    disabled={release.isPending}
-                    className="text-sm px-3 py-1.5 rounded bg-green-600 text-white hover:bg-green-700 disabled:opacity-50"
-                  >
-                    Release
-                  </button>
-                )}
                 {canCancelAct && (
                   <button
                     onClick={() => setConfirmCancelOpen(true)}
@@ -364,6 +376,15 @@ export function ReservationDetailModal({ reservation, deviceNames, onClose }: Pr
                     className="text-sm px-3 py-1.5 rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
                   >
                     Cancel
+                  </button>
+                )}
+                {canReleaseAct && (
+                  <button
+                    onClick={() => release.mutate(reservation.id, { onSuccess: onClose })}
+                    disabled={release.isPending}
+                    className="text-sm px-3 py-1.5 rounded bg-green-600 text-white hover:bg-green-700 disabled:opacity-50"
+                  >
+                    Release
                   </button>
                 )}
               </div>
@@ -384,10 +405,7 @@ export function ReservationDetailModal({ reservation, deviceNames, onClose }: Pr
         {/* Wiring tab: layered per-connection wiring status + manual retry
             (ADR 0007; layered L1/L2/L3 by ADR 0009 phase 8) */}
         {activeTab === "wiring" && (
-          <ReservationWiringTab
-            reservationId={reservation.id}
-            active={reservation.status === "ACTIVE"}
-          />
+          <ReservationWiringTab reservation={reservation} statusLive={statusLive} />
         )}
 
         {/* Schedule tab */}

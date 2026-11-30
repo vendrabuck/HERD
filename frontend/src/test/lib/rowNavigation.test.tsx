@@ -1,6 +1,11 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
-import { RESERVATION_NAME_PURPOSE_MAX, reservationOpenLabel, rowClick } from "@/lib/rowNavigation";
+import {
+  RESERVATION_NAME_PURPOSE_MAX,
+  reservationConfirmName,
+  reservationOpenLabel,
+  rowClick,
+} from "@/lib/rowNavigation";
 import { ADMIN_NAV, visibleAdminNav } from "@/lib/adminNav";
 
 // Issue #1317: the row's mouse handler must ignore any click that started on
@@ -144,5 +149,24 @@ describe("reservationOpenLabel (issue #1317)", () => {
     expect(tail.endsWith("...")).toBe(true);
     // No surrogate half survives the cut.
     expect(tail).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  });
+});
+
+describe("reservationConfirmName (issue #1331 review)", () => {
+  it("is the short id alone when there is no purpose", () => {
+    expect(reservationConfirmName("1a2b3c4d", null)).toBe("1a2b3c4d");
+    expect(reservationConfirmName("1a2b3c4d", undefined)).toBe("1a2b3c4d");
+    expect(reservationConfirmName("1a2b3c4d", "  \n ")).toBe("1a2b3c4d");
+  });
+
+  it("quotes the purpose after the short id, whitespace collapsed", () => {
+    expect(reservationConfirmName("1a2b3c4d", "  fw   regression\n run ")).toBe('1a2b3c4d ("fw regression run")');
+  });
+
+  it("cuts a long purpose as the row's control name does", () => {
+    const purpose = "x".repeat(RESERVATION_NAME_PURPOSE_MAX + 5);
+    const cut = reservationOpenLabel("id", purpose).slice("id, open reservation: ".length);
+    expect(reservationConfirmName("id", purpose)).toBe(`id ("${cut}")`);
+    expect(cut).toHaveLength(RESERVATION_NAME_PURPOSE_MAX);
   });
 });
