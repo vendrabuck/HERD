@@ -5,7 +5,9 @@ import {
   useRetryReservationWiring,
 } from "@/api/reservations";
 import { LoadErrorNotice } from "@/components/ui/LoadError";
+import { isAdminRole } from "@/lib/roles";
 import { reservationInFlight } from "@/lib/statusPolling";
+import { useAuthStore } from "@/stores/authStore";
 import type { Reservation, WiringConnectionStatus, WiringLayer } from "@/types/reservation.types";
 
 // Layered per-connection wiring status (ADR 0007, issue #345 P3b; layered by
@@ -23,8 +25,16 @@ interface Props {
   // The reservation shown. The retry endpoint 409s for a non-ACTIVE reservation,
   // so the button renders only while it is ACTIVE; an ended reservation shows
   // the panel read-only. Its status and window also decide whether the list
-  // polls (issue #1331).
-  reservation: Pick<Reservation, "id" | "status" | "start_time" | "end_time" | "topology_id">;
+  // polls (issue #1331), but only when `statusLive` says they refresh.
+  reservation: Pick<
+    Reservation,
+    "id" | "user_id" | "status" | "start_time" | "end_time" | "topology_id"
+  >;
+  // Whether `reservation` is the modal's live by-id read (issue #1331). The
+  // read answers only the owner, so for anyone else the modal passes the
+  // clicked row, which never refreshes: its status must not keep the list
+  // polling once the work it showed has ended.
+  statusLive: boolean;
 }
 
 const STATUS_COLORS: Record<string, string> = {
@@ -112,22 +122,25 @@ function ConnectionRow({
   );
 }
 
-export function ReservationWiringTab({ reservation }: Props) {
+export function ReservationWiringTab({ reservation, statusLive }: Props) {
   const reservationId = reservation.id;
   const active = reservation.status === "ACTIVE";
+  const user = useAuthStore((s) => s.user);
+  // The fork read answers the owner or an admin only (RES-FORK-4).
+  const mayReadFork = !!user && (user.id === reservation.user_id || isAdminRole(user.role));
   // Issue #1331: the newest fork version, read once (not polled), tells whether
   // a save is still being applied. Only an ACTIVE reservation with a topology
   // has a fork whose saves are applied; reading it for any other reservation
   // would create one (RES-FORK-5), so none is read.
   const { data: fork } = useReservationFork(
-    active && reservation.topology_id ? reservationId : null,
+    mayReadFork && active && reservation.topology_id ? reservationId : null,
   );
   const latestForkVersion = fork?.versions.reduce<number | null>(
     (latest, v) => (latest === null || v.version_number > latest ? v.version_number : latest),
     null,
   );
   const wiringQuery = useReservationWiringStatus(reservationId, {
-    reservationInFlight: reservationInFlight(reservation),
+    reservationInFlight: statusLive && reservationInFlight(reservation),
     latestForkVersion: latestForkVersion ?? null,
   });
   const { data, isLoading, isError } = wiringQuery;

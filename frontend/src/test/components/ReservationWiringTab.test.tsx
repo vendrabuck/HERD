@@ -22,14 +22,24 @@ vi.mock("@/api/inventory", () => ({
 }));
 
 import { ReservationWiringTab } from "@/components/reservations/ReservationWiringTab";
+import { useAuthStore } from "@/stores/authStore";
 
 const RES_ID = "res-1";
+const OWNER_ID = "owner-1";
+
+// The viewer. The default is the reservation's owner, a plain user.
+function setViewer(id: string, role = "user") {
+  useAuthStore.setState({
+    user: { id, role, username: "someone", email: "someone@example.com" },
+  } as never);
+}
 
 // The reservation the tab shows: ACTIVE (or another status) with a topology,
 // inside its window, so only its status decides whether it is in flight.
 function resv(status: Reservation["status"], overrides: Partial<Reservation> = {}) {
   return {
     id: RES_ID,
+    user_id: OWNER_ID,
     status,
     start_time: "2026-01-01T00:00:00Z",
     end_time: "2999-01-01T00:00:00Z",
@@ -103,31 +113,32 @@ beforeEach(() => {
   wiringStatusMock.mockReset();
   forkMock.mockReset();
   forkMock.mockReturnValue({ data: undefined });
+  setViewer(OWNER_ID);
 });
 
 describe("ReservationWiringTab", () => {
   it("shows a loading state", () => {
     setStatus({ isLoading: true });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText(/Loading wiring status/i)).toBeInTheDocument();
   });
 
   it("shows an error state", () => {
     setStatus({ isError: true });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText(/Failed to load wiring status/i)).toBeInTheDocument();
   });
 
   it("shows a clean empty state for a reservation with no wiring rows", () => {
     setStatus({ data: status({ connections: [], last_applied_fork_version: null }) });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText(/No per-connection wiring/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
   });
 
   it("renders rows with switch name, port pair, status, and the applied version", () => {
     setStatus({ data: status({ connections: [conn()] }) });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText("leaf-a")).toBeInTheDocument();
     expect(screen.getByText("et1 to et2")).toBeInTheDocument();
     expect(screen.getByText("ACTIVE")).toBeInTheDocument();
@@ -140,7 +151,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-f", status: "FAILED", retryable: true, last_error: "driver timeout", attempts: 3 })],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByRole("button", { name: /Retry failed/i })).toBeInTheDocument();
     expect(screen.getByText("driver timeout")).toBeInTheDocument();
   });
@@ -151,7 +162,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-nr", status: "FAILED", retryable: false, last_error: "recorded hop unresolvable", attempts: 1 })],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText(/re-save the fork wiring/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
   });
@@ -162,7 +173,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-f", status: "FAILED", retryable: true, last_error: "driver timeout" })],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("COMPLETED")} />);
+    render(<ReservationWiringTab reservation={resv("COMPLETED")} statusLive />);
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
     // The failure detail is still shown read-only.
     expect(screen.getByText("driver timeout")).toBeInTheDocument();
@@ -170,7 +181,7 @@ describe("ReservationWiringTab", () => {
 
   it("shows the frozen marker when the wiring state is frozen", () => {
     setStatus({ data: status({ frozen: true, connections: [conn()] }) });
-    render(<ReservationWiringTab reservation={resv("COMPLETED")} />);
+    render(<ReservationWiringTab reservation={resv("COMPLETED")} statusLive />);
     expect(screen.getByText("Frozen")).toBeInTheDocument();
   });
 
@@ -180,7 +191,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn(), l2Conn(), l3Conn()],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText("L1 cross-connects")).toBeInTheDocument();
     expect(screen.getByText("L2 VLAN memberships")).toBeInTheDocument();
     expect(screen.getByText("L3 route pins")).toBeInTheDocument();
@@ -191,7 +202,7 @@ describe("ReservationWiringTab", () => {
 
   it("renders only nonempty layer sections", () => {
     setStatus({ data: status({ connections: [conn()] }) });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText("L1 cross-connects")).toBeInTheDocument();
     expect(screen.queryByText("L2 VLAN memberships")).not.toBeInTheDocument();
     expect(screen.queryByText("L3 route pins")).not.toBeInTheDocument();
@@ -199,7 +210,7 @@ describe("ReservationWiringTab", () => {
 
   it("treats a row without a layer tag as L1 (pre-phase-8 backend tolerance)", () => {
     setStatus({ data: status({ connections: [conn({ layer: undefined })] }) });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText("L1 cross-connects")).toBeInTheDocument();
     expect(screen.getByText("et1 to et2")).toBeInTheDocument();
   });
@@ -212,7 +223,7 @@ describe("ReservationWiringTab", () => {
         ],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText("port p3 VLAN unassigned")).toBeInTheDocument();
   });
 
@@ -225,7 +236,7 @@ describe("ReservationWiringTab", () => {
         ],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByRole("button", { name: /Retry failed/i })).toBeInTheDocument();
     expect(screen.getByText("add_to_vlan boom")).toBeInTheDocument();
     expect(screen.getByText("1 failed")).toBeInTheDocument();
@@ -244,7 +255,7 @@ describe("ReservationWiringTab", () => {
         ],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("COMPLETED")} />);
+    render(<ReservationWiringTab reservation={resv("COMPLETED")} statusLive />);
     expect(screen.getByText("release pending")).toBeInTheDocument();
   });
 
@@ -254,7 +265,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-f", status: "FAILED", retryable: true, last_error: "driver timeout" })],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     fireEvent.click(screen.getByRole("button", { name: /Retry failed/i }));
     expect(retryMutate).toHaveBeenCalledTimes(1);
     expect(retryMutate).toHaveBeenCalledWith(RES_ID);
@@ -267,7 +278,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-f", status: "FAILED", retryable: true })],
       }),
     });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByRole("button", { name: /Retrying/i })).toBeDisabled();
   });
 });
@@ -280,7 +291,7 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
   it("reads the fork of an ACTIVE reservation with a topology and passes its newest version", () => {
     setStatus({ data: status() });
     forkMock.mockReturnValue(fork([1, 3, 2]));
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
 
     expect(forkMock).toHaveBeenCalledWith(RES_ID);
     expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
@@ -295,7 +306,7 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
     ["a COMPLETED reservation", resv("COMPLETED"), false],
   ])("reads no fork for %s and says whether it is in flight", (_label, reservation, inFlight) => {
     setStatus({ data: status() });
-    render(<ReservationWiringTab reservation={reservation} />);
+    render(<ReservationWiringTab reservation={reservation} statusLive />);
 
     expect(forkMock).toHaveBeenCalledWith(null);
     expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
@@ -304,9 +315,36 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
     });
   });
 
+  it("a status that does not refresh never counts the reservation in flight", () => {
+    // The modal passes the clicked row when its by-id read is not made (a
+    // viewer who does not own it): that copy is frozen, so a PENDING_PROVISION
+    // it shows must not keep the rows polling after provisioning ended.
+    setStatus({ data: status() });
+    render(<ReservationWiringTab reservation={resv("PENDING_PROVISION")} statusLive={false} />);
+    expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
+      reservationInFlight: false,
+      latestForkVersion: null,
+    });
+  });
+
+  it("reads no fork for a viewer who neither owns the reservation nor is an admin", () => {
+    setViewer("someone-else", "user");
+    setStatus({ data: status() });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive={false} />);
+    expect(forkMock).toHaveBeenCalledWith(null);
+    expect(forkMock).not.toHaveBeenCalledWith(RES_ID);
+  });
+
+  it.each(["admin", "superadmin"])("reads the fork for a viewer with role %s who does not own the reservation", (role) => {
+    setViewer("someone-else", role);
+    setStatus({ data: status() });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive={false} />);
+    expect(forkMock).toHaveBeenCalledWith(RES_ID);
+  });
+
   it("an ACTIVE reservation past its end is in flight (the sweep owes it completion)", () => {
     setStatus({ data: status() });
-    render(<ReservationWiringTab reservation={resv("ACTIVE", { end_time: "2001-01-01T00:00:00Z" })} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE", { end_time: "2001-01-01T00:00:00Z" })} statusLive />);
     expect(wiringStatusMock).toHaveBeenLastCalledWith(
       RES_ID,
       expect.objectContaining({ reservationInFlight: true }),
@@ -321,7 +359,7 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
       isFetching: false,
       refetch: vi.fn(),
     });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
 
     expect(screen.getByText("leaf-a")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Could not refresh wiring status.");
@@ -330,7 +368,7 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
 
   it("a failed first load still shows the load failure", () => {
     setStatus({ data: undefined, isError: true });
-    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText("Failed to load wiring status.")).toBeInTheDocument();
   });
 });

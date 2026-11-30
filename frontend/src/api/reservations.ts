@@ -147,7 +147,9 @@ export function useCalendarReservations(params: CalendarQueryParams) {
  * request) without an id. With `pollWhileInFlight`, it refreshes every
  * `STATUS_POLL_INTERVAL_MS` while the reservation has a transition in flight
  * (issue #1331, `reservationInFlight`); the detail modal asks for that, the
- * topology editor does not.
+ * topology editor does not. The route answers only the owner (an admin gets
+ * 404 on anyone else's), so the detail modal passes a null id, and makes no
+ * request, for a reservation the caller does not own.
  */
 export function useReservation(
   id: string | null | undefined,

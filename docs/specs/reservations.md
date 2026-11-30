@@ -950,15 +950,19 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   alert (issue #1590). \
   Enforced in: `frontend/src/components/reservations/ReservationInventoryTab.tsx` (`DevicePortsDetail`); `frontend/src/api/connections.ts` (`useDeviceConnections`) \
   Pinned by: `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`expanding a row loads its ports and shows the no-ports state`, `expanding a row renders ports and links connected peers`, `a device with no ports shows No ports even when its connections read fails`, `a failed connections refresh keeps the peers under a refresh notice, with no alert`); `frontend/src/test/pages/pageLoadFailureFollowUp.test.tsx` (`a %s failure shows the load error with its reason, never the empty text`, `shows the port as unconnected only after the connections read answered`, `while the connections read is on its way, no port reads as unconnected`)
-- **RES-VIEW-4.** The detail modal reads the reservation by id and shows that answer
-  once it arrives, re-read every 4 seconds while it is in flight (RES-LIST-13) and not
-  after a failed read; until it answers, or when it fails, the modal shows the list row it
-  was opened from. An admin who does not own the reservation gets 404 (RES-VIEW-2), so
-  the modal keeps the row it was opened from while the list itself refreshes. A new
-  answer keeps the open tab. The topology editor's read of the same reservation never
-  polls (issue #1331). \
+- **RES-VIEW-4.** When the caller owns the reservation, the detail modal reads it by id
+  and shows that answer once it arrives, re-read every 4 seconds while it is in flight
+  (RES-LIST-13) and not after a failed read; until it answers, or when it fails, the
+  modal shows the list row it was opened from. The by-id read is made only for the owner,
+  since it answers no one else (RES-VIEW-1, RES-VIEW-2): anyone else, an admin opening
+  another user's reservation from the all-reservations list or a block on the calendar
+  included, sees the clicked row unchanged, and it does not refresh in the modal. Their
+  Wiring tab then never counts the reservation in flight; it polls only on its own rows
+  and the fork version (`provisioning-and-wiring.md`, WIRE-STATUS-9). A new answer keeps
+  the open tab. The topology editor's read of the same reservation never polls (issue
+  #1331). \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/api/reservations.ts` (`useReservation`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`)
+  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a viewer (%s) who does not own the reservation sends no by-id read`, `the owner's modal does send the by-id read (the twin of the case above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`)
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \

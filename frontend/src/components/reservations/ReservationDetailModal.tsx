@@ -71,9 +71,17 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // it arrives, refreshed every few seconds while a transition is in flight
   // (PENDING_PROVISION, or a window boundary the expiration sweep has yet to
   // act on), so the status badge and the actions it gates follow provisioning.
-  // Until the read answers, or when it fails, the snapshot shows.
-  const { data: live } = useReservation(snapshot?.id, { pollWhileInFlight: true });
-  const reservation = snapshot && live?.id === snapshot.id ? live : snapshot;
+  // Until the read answers, or when it fails, the snapshot shows. The by-id
+  // read answers only the owner (RES-VIEW-1, RES-VIEW-2; an admin gets 404 on
+  // anyone else's), so it is sent only when the caller owns the clicked row;
+  // anyone else sees the snapshot, which does not refresh.
+  const user = useAuthStore((s) => s.user);
+  const ownsSnapshot = !!snapshot && !!user && user.id === snapshot.user_id;
+  const { data: live } = useReservation(ownsSnapshot ? snapshot.id : null, {
+    pollWhileInFlight: true,
+  });
+  const statusLive = !!snapshot && live?.id === snapshot.id;
+  const reservation = snapshot && statusLive ? live : snapshot;
   const [activeTab, setActiveTab] = useState<Tab>("details");
   const [editDevicesOpen, setEditDevicesOpen] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
@@ -84,7 +92,6 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const [assistantToolIterations, setAssistantToolIterations] = useState(0);
   const cancel = useCancelReservation();
   const release = useReleaseReservation();
-  const user = useAuthStore((s) => s.user);
   const { data: aiStatus } = useAIStatus();
   const navigate = useNavigate();
   // Resolve dynamic-request template ids to names; fetch only when the
@@ -114,8 +121,8 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // On-demand purpose classification (issue #822). A reservation that was just
   // classified (or refused as already suggested or not eligible) is remembered
   // here to hide the button at once: a refusal changes nothing the reservation
-  // read returns, and until that read answers the modal shows the list row's
-  // snapshot.
+  // read returns, and until that read answers (for a caller who does not own
+  // the reservation, always) the modal shows the list row's snapshot.
   const classify = useClassifyPurpose();
   const [classifyDoneIds, setClassifyDoneIds] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -394,7 +401,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         {/* Wiring tab: layered per-connection wiring status + manual retry
             (ADR 0007; layered L1/L2/L3 by ADR 0009 phase 8) */}
         {activeTab === "wiring" && (
-          <ReservationWiringTab reservation={reservation} />
+          <ReservationWiringTab reservation={reservation} statusLive={statusLive} />
         )}
 
         {/* Schedule tab */}
