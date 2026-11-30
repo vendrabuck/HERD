@@ -12,9 +12,10 @@
 #   pull request into main. Its first parent is main's tip and its second the pull
 #   request head; the base is the first parent, so the diff is exactly what the
 #   merge brings to main.
-# - push to main: the base is github.event.before, fetched if the shallow checkout
-#   lacks it. A forced push, a missing or all-zero before, or a before that cannot
-#   be fetched is a full run.
+# - push to main: no base; a push to main always runs in full. GitHub keeps at most
+#   one pending run per concurrency group and cancels the older pending one (even
+#   with cancel-in-progress false), so a push run may be the first to see commits
+#   whose own run was cancelled; it must cover the whole tree, not its diff.
 # - any other event: full.
 #
 # Trust: the classifier is `git show <base>:scripts/change_scope.py`, the copy on the
@@ -36,8 +37,6 @@ runs:
       env:
         SCOPE_EVENT: ${{ github.event_name }}
         SCOPE_PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        SCOPE_BEFORE: ${{ github.event.before }}
-        SCOPE_FORCED: ${{ github.event.forced }}
         SCOPE_JOB: ${{ github.job }}
       run: |
         set +e
@@ -46,7 +45,6 @@ runs:
         base=""
         work="${RUNNER_TEMP:-/tmp}/change-scope-${SCOPE_JOB}"
         rm -rf "$work" && mkdir -p "$work"
-        zeros=0000000000000000000000000000000000000000
         case "$SCOPE_EVENT" in
           pull_request)
             parents=$(git rev-list --parents -n 1 HEAD 2>/dev/null)
@@ -60,20 +58,7 @@ runs:
             fi
             ;;
           push)
-            if [ "$SCOPE_FORCED" = "true" ]; then
-              reason="a forced push"
-            elif [[ ! "$SCOPE_BEFORE" =~ ^[0-9a-f]{40}$ ]] || [ "$SCOPE_BEFORE" = "$zeros" ]; then
-              reason="the push has no usable before commit"
-            else
-              if ! git cat-file -e "${SCOPE_BEFORE}^{commit}" 2>/dev/null; then
-                git fetch --no-tags --depth=1 origin "$SCOPE_BEFORE" > /dev/null 2>&1
-              fi
-              if git cat-file -e "${SCOPE_BEFORE}^{commit}" 2>/dev/null; then
-                base="$SCOPE_BEFORE"
-              else
-                reason="the before commit is not available"
-              fi
-            fi
+            reason="a push to main runs in full"
             ;;
           *)
             reason="the ${SCOPE_EVENT} event is not classified"

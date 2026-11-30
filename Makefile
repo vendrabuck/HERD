@@ -178,11 +178,16 @@ gateway-url:  ## Show the https URL the gateway serves (from HERD_GATEWAY_BIND)
 # the same classifier CI's docs-only fast path uses (scripts/change_scope.py,
 # docs/specs/DEVELOPMENT.md "CI, nightly, and CodeQL"). Use it to tell whether
 # the commits made after a gated commit need the gate again:
-# `make change-scope BASE=<gated commit>`. It runs this checkout's copy of the
-# script (CI runs the base commit's). Deliberately $(MAKE)-free.
-change-scope:  ## Print docs-only or full for the diff from BASE=<ref> to HEAD (CI's fast-path rule)
+# `make change-scope BASE=<gated commit>`. A gate builds from the working tree, so
+# any uncommitted or untracked change (whatever `git status --porcelain` prints;
+# an ignored file is not seen) is a full answer without a diff. It runs this
+# checkout's copy of the script (CI runs the base commit's). Deliberately
+# $(MAKE)-free.
+change-scope:  ## Print docs-only or full for BASE=<ref> to HEAD: committed changes plus a clean working tree (CI's fast-path rule)
 	@if [ -z "$(BASE)" ]; then echo "usage: make change-scope BASE=<ref>" >&2; exit 2; fi
-	@python3 -I scripts/change_scope.py --base "$(BASE)"
+	@if ! status=$$(git status --porcelain); then echo "full: could not read the working tree's status"; \
+	elif [ -n "$$status" ]; then echo "full: the working tree has uncommitted or untracked changes"; \
+	else python3 -I scripts/change_scope.py --base "$(BASE)"; fi
 
 # -- Audit (dependency / security) --------------------------------------------
 #

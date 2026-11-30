@@ -6,7 +6,8 @@ each allowlisted directory and its nearest non-matches, every status letter, eve
 mode, the malformed inputs, and the record limit. The functional tests run the
 script as CI and `make change-scope` do, through `--base` in throwaway git
 repositories, so the records come from real git (renames, symlinks, mode changes,
-submodules, awkward file names).
+submodules, awkward file names), and run `make change-scope` with real make on a
+scratch copy of the Makefile, which answers `full` for a dirty working tree.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -522,3 +524,109 @@ def test_cli_a_base_with_an_excluded_document_is_full(repo):
     repo.write("docs/ENV_VARS.md", "x\n")
     repo.commit("env vars")
     assert repo.scope(base) == 'full: "docs/ENV_VARS.md" is not an allowlisted document\n'
+
+
+# --- Functional: `make change-scope` through real make --------------------------------
+# The target answers for committed changes plus a clean working tree: a gate builds
+# from the working tree, so anything `git status --porcelain` prints is a full
+# answer. An ignored file prints nothing there, so it is not seen (the stated limit).
+# The checkout's real Makefile and script are copied into a scratch repository and
+# committed with its base, so they are not themselves untracked changes.
+
+_MAKEFILE = _REPO_ROOT / "Makefile"
+_DIRTY = "full: the working tree has uncommitted or untracked changes\n"
+_needs_make = pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+
+
+class MakeRepo(Repo):
+    def __init__(self, root: Path):
+        super().__init__(root)
+        (root / "scripts").mkdir()
+        shutil.copy2(_MAKEFILE, root / "Makefile")
+        shutil.copy2(_SCRIPT_PATH, root / "scripts" / "change_scope.py")
+        self.base = self.commit("tooling")
+
+    def make(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in self.env.items() if k not in ("MAKEFLAGS", "MFLAGS", "BASE")}
+        return subprocess.run(
+            ["make", "-s", "-C", str(cwd or self.root), "change-scope", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+
+@pytest.fixture
+def make_repo(tmp_path) -> MakeRepo:
+    return MakeRepo(tmp_path / "repo")
+
+
+def _answer(result: subprocess.CompletedProcess) -> tuple[int, str]:
+    return result.returncode, result.stdout
+
+
+@_needs_make
+def test_make_a_committed_docs_edit_on_a_clean_tree_is_docs_only(make_repo):
+    make_repo.write("docs/GAPS.md", "changed\n")
+    make_repo.commit("docs")
+    assert _answer(make_repo.make(f"BASE={make_repo.base}")) == (
+        0,
+        "docs-only: all 1 changed paths are allowlisted documents\n",
+    )
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    "dirty",
+    ["modified", "staged", "untracked", "deleted", "untracked-document"],
+)
+def test_make_a_dirty_working_tree_is_full_whatever_the_commits_are(make_repo, dirty):
+    make_repo.write("docs/GAPS.md", "changed\n")
+    make_repo.commit("docs")
+    if dirty == "modified":
+        make_repo.write("services/a.py", "x = 2\n")
+    elif dirty == "staged":
+        make_repo.write("services/a.py", "x = 2\n")
+        make_repo.git("add", "services/a.py")
+    elif dirty == "untracked":
+        make_repo.write("services/b.py", "y = 1\n")
+    elif dirty == "deleted":
+        (make_repo.root / "services" / "a.py").unlink()
+    else:
+        make_repo.write("docs/NEW.md", "new\n")
+    assert _answer(make_repo.make(f"BASE={make_repo.base}")) == (0, _DIRTY)
+
+
+@_needs_make
+def test_make_an_ignored_file_is_not_seen(make_repo):
+    # The documented limit: `git status --porcelain` does not list ignored files.
+    make_repo.write(".gitignore", "*.log\n")
+    base = make_repo.commit("an ignore rule")
+    make_repo.write("docs/GAPS.md", "changed\n")
+    make_repo.commit("docs")
+    make_repo.write("build.log", "ignored\n")
+    assert make_repo.git("status", "--porcelain") == ""
+    assert _answer(make_repo.make(f"BASE={base}")) == (
+        0,
+        "docs-only: all 1 changed paths are allowlisted documents\n",
+    )
+
+
+@_needs_make
+def test_make_outside_a_work_tree_is_full(make_repo, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.copy2(_MAKEFILE, outside / "Makefile")
+    make_repo.env["GIT_CEILING_DIRECTORIES"] = str(tmp_path)
+    result = make_repo.make("BASE=HEAD", cwd=outside)
+    assert _answer(result) == (0, "full: could not read the working tree's status\n")
+
+
+@_needs_make
+def test_make_without_base_is_a_usage_error(make_repo):
+    result = make_repo.make()
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "usage: make change-scope BASE=<ref>" in result.stderr

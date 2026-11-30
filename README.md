@@ -212,7 +212,7 @@ make master-clean    # Same as master, but removes this checkout's dev and gate 
 make everything      # Same surface as master plus: format-check (no mutate), backend + frontend coverage, the CI checks master skips (vitest under America/Los_Angeles, package-lock sync, image versus uv.lock), the NOS lab dialect tests, seed, a seeded e2e pass, headless locust load; on success the seeded gate stack is left running (make gate-down to stop)
 make check-image-lock # Check the built ai-orchestrator image installs exactly what uv.lock pins
 make check-herd-common-closure # Import every herd_common module with only herd-common's declared dependencies
-make change-scope BASE=<ref> # Print docs-only or full for the diff from <ref> to HEAD (CI's docs-only fast-path rule)
+make change-scope BASE=<ref> # Print docs-only or full for the commits from <ref> to HEAD: committed changes plus a clean working tree (CI's docs-only fast-path rule)
 make migrate         # Run Alembic migrations
 make logs            # Tail logs
 make frontend-dev    # Run frontend dev server
@@ -542,7 +542,7 @@ make test-load-ui        # Locust with web UI
 
 ## CI (GitHub Actions)
 
-Four jobs run on push/PR to main, plus a scheduled nightly workflow. A change that touches only allowlisted documents (markdown in the repository root, `docs/`, `docs/design/`, `docs/specs/`, and `process/`, except `docs/ENV_VARS.md`) takes a docs-only fast path: every job still reports success, and only the repo-root guards (`tests/unit/`) run, in `backend`. The classification is automatic, from the changed files, and uses main's copy of `scripts/change_scope.py`; `make change-scope BASE=<ref>` prints the same answer locally ([docs/specs/DEVELOPMENT.md](docs/specs/DEVELOPMENT.md), CI section). In full mode:
+Four jobs run on push/PR to main, plus a scheduled nightly workflow. A pull request that touches only allowlisted documents (markdown in the repository root, `docs/`, `docs/design/`, `docs/specs/`, and `process/`, except `docs/ENV_VARS.md`) takes a docs-only fast path: every job still reports success, and only the repo-root guards (`tests/unit/`) run, in `backend`; a push to main always runs in full. The classification is automatic, from the changed files, and uses main's copy of `scripts/change_scope.py`; `make change-scope BASE=<ref>` prints the same answer locally for committed changes plus a clean working tree ([docs/specs/DEVELOPMENT.md](docs/specs/DEVELOPMENT.md), CI section). In full mode:
 - **backend**: lockfile drift check (uv lock --check), install deps (uv sync), lint (ruff check), format check (ruff format --check), test the 13 backend suites, the repo-root guards, and the restarter (pytest), coverage report
 - **frontend**: install deps (npm ci), lint (eslint), test (vitest, run twice: under the runner's UTC clock and under `TZ=America/Los_Angeles`), build (vite)
 - **integration** (required): boots the full ephemeral stack and runs the contract and integration suites, then a Playwright smoke pass that loads every routed page and checks it renders, logs no console error, and scrolls to its last control

@@ -3,14 +3,16 @@
 No stack, no Docker, no network: this parses `.github/workflows/ci.yml` and
 `.github/actions/change-scope/action.yml` with PyYAML, loads
 `scripts/change_scope.py` by path (its `is_document` is the allowlist), lists the
-tracked files with `git ls-files`, reads the compose builds and Dockerfile COPY
+tracked files with `git ls-files` (and the tracked symlinks with `git ls-files -s`
+and `git cat-file`), reads the compose builds and Dockerfile COPY
 sources with the helpers of tests/unit/test_dockerignore.py, and parses the tracked
 Python with `ast`.
 
 Why: a change that touches only documents used to run every suite, the image build,
 and a full stack boot. Now each ci.yml job classifies the change first (the
 composite action runs the BASE commit's copy of the classifier) and its heavy steps
-carry a condition, so a docs-only change still reports every job as SUCCESS. The
+carry a condition, so a docs-only pull request still reports every job as SUCCESS
+(a push to main always runs in full). The
 fast path is only as sound as two things this guard pins: every heavy step is
 conditioned, and no allowlisted document is read by anything a skipped step runs.
 
@@ -34,8 +36,9 @@ What it pins:
   (the full-mode step) depends on `test-root`, so the repo-root guards run with the
   same command in both modes.
 - The composite action: one bash step `classify` whose output is the action's
-  `mode`; its environment names the event, the pull request head, the push's
-  before commit, the forced flag, and the job exactly; the text
+  `mode`; its environment is exactly the event, the pull request head, and the job
+  (it maps no push payload field: a push to main always runs in full, which
+  tests/unit/test_change_scope_action.py proves by running it); the text
   `scripts/change_scope.py` occurs in its script only as
   `git show "${base}:scripts/change_scope.py"`, and the only interpreter call is
   `python3 -I "$work/change_scope.py"` (the base copy); `mode=docs-only` is assigned
@@ -59,6 +62,16 @@ What it pins:
   four jobs that carries the full-run condition, is refused when it holds a tracked
   document's path. `READER_EXEMPTIONS` lists each literal that matches but reads no
   document, with why.
+- No tracked symlink reaches a document (the symlink rule): every entry `git
+  ls-files -s` lists with mode 120000 has a target (the blob's text) that, resolved
+  against the link's own directory component by component, following any other
+  tracked symlink on the way the filesystem would, is not an allowlisted document,
+  not an allowlisted directory, and not an ancestor of one (the repository root or
+  `docs`). Otherwise code under the link (say `frontend/src/specs` to
+  `../../docs/specs`) would read documents that a later docs-only change lets
+  change while the suite reading them is skipped. An absolute target, one that
+  leaves the repository, and a loop are refused, since where they land depends on
+  the checkout. The tree has no symlink today.
 
 Limits:
 
@@ -67,6 +80,19 @@ Limits:
   `glob("*.md")` from the repository root, `os.path.join` with a variable), a shell
   script under scripts/ or infra/, a compose `command:`, and any file type other
   than those above are not read; a root document is caught only by its file name.
+- The reader scan matches names, so it also refuses literals that read nothing: one
+  equal to `docs` or `process`, or ending in `/docs`, `/process`, `/docs/design`, or
+  `/docs/specs` once a trailing `/` is cut (a FastAPI `docs_url="/docs"`, a word
+  such as "process" used as a key) fails until it gets a `READER_EXEMPTIONS` entry.
+  `design` and `specs` alone, or after a `/` other than `docs/`, do not match.
+- The symlink rule judges each tracked link by its target; it does not see a
+  symlink a build or a script creates at run time, a link outside the index, or a
+  hard link, and a link into a subdirectory of an allowlisted directory (not itself
+  allowlisted) is accepted.
+- A light step is recognised by its name alone: a heavy command added to the `run:`
+  of a step named in `LIGHT_STEPS` (or of a new step that reuses such a name) is not
+  caught. It costs only time, since that step runs in docs-only mode too; it skips
+  nothing.
 - Docker builds are read from compose `build:` stanzas only (ci.yml's one
   `docker build` uses a compose-declared Dockerfile and context); `.dockerignore`
   is not applied, so a copied directory counts in full (stricter).
@@ -88,6 +114,7 @@ import fnmatch
 import importlib.util
 import posixpath
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -267,8 +294,6 @@ def job_problems(job_name: str, job: dict) -> list[str]:
 ACTION_ENV = {
     "SCOPE_EVENT": "${{ github.event_name }}",
     "SCOPE_PR_HEAD": "${{ github.event.pull_request.head.sha }}",
-    "SCOPE_BEFORE": "${{ github.event.before }}",
-    "SCOPE_FORCED": "${{ github.event.forced }}",
     "SCOPE_JOB": "${{ github.job }}",
 }
 BASE_COPY = f'git show "${{base}}:{SCRIPT_PATH}"'
@@ -365,6 +390,79 @@ def mounted_documents(tracked: list[str]) -> list[str]:
                 rel = "" if rel == "." else rel
                 found.update(d for d in documents if not rel or d == rel or d.startswith(rel + "/"))
     return sorted(found)
+
+
+SYMLINK_MODE = "120000"
+MAX_LINK_HOPS = 40
+
+
+def tracked_symlinks(root: Path = REPO_ROOT) -> dict[str, str]:
+    """Each tracked symlink (index mode 120000, from `git ls-files -s -z`, the way
+    `_tracked_files` lists the tree: no skip) mapped to its target, the blob's text."""
+    listed = subprocess.run(
+        ["git", "ls-files", "-s", "-z"], cwd=root, capture_output=True, check=True
+    ).stdout.decode()
+    links = {}
+    for entry in filter(None, listed.split("\0")):
+        meta, _, path = entry.partition("\t")
+        mode, blob, _stage = meta.split()
+        if mode == SYMLINK_MODE:
+            links[path] = subprocess.run(
+                ["git", "cat-file", "blob", blob], cwd=root, capture_output=True, check=True
+            ).stdout.decode()
+    return links
+
+
+def resolve_link(path: str, links: dict[str, str]) -> str | None:
+    """The repository-relative path the symlink `path` reaches ("." for the root),
+    resolved component by component against its own directory the way the
+    filesystem does, following any other tracked symlink on the way; None for an
+    absolute target, a walk that leaves the repository, or more than MAX_LINK_HOPS
+    links."""
+    current = path.split("/")[:-1]
+    pending = links[path].split("/")
+    if links[path].startswith("/"):
+        return None
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not current:
+                return None
+            current.pop()
+            continue
+        current.append(part)
+        joined = "/".join(current)
+        if joined in links:
+            hops += 1
+            if hops > MAX_LINK_HOPS or links[joined].startswith("/"):
+                return None
+            current.pop()
+            pending = links[joined].split("/") + pending
+    return "/".join(current) or "."
+
+
+def symlink_problems(links: dict[str, str]) -> list[str]:
+    """A tracked symlink must not reach an allowlisted document, an allowlisted
+    directory, or an ancestor of one (the repository root, `docs`): code that reads
+    through it would read documents that docs-only mode lets change unchecked."""
+    directories = set(CLASSIFIER.DOC_DIRECTORIES)
+    problems = []
+    for path, target in sorted(links.items()):
+        resolved = resolve_link(path, links)
+        if resolved is None:
+            problems.append(f"{path} links to {target!r}, which does not resolve in the repository")
+        elif CLASSIFIER.is_document(resolved):
+            problems.append(f"{path} links to {target!r}, the allowlisted document {resolved}")
+        elif any(
+            resolved == "." or d == resolved or d.startswith(resolved + "/") for d in directories
+        ):
+            problems.append(
+                f"{path} links to {target!r}, {resolved}, an allowlisted directory or its ancestor"
+            )
+    return problems
 
 
 def names_a_document(literal: str, file_names: set[str]) -> bool:
@@ -495,8 +593,11 @@ def test_the_change_scope_action_runs_the_base_commits_classifier():
 
 
 def test_the_make_target_runs_the_classifier_on_the_diff_from_base():
+    # The call sits in the `else` arm of the clean-tree check; what the recipe does
+    # is proven by running it (tests/unit/test_change_scope.py, real make).
     commands = [c.words for c in recipe_commands(MAKEFILE_PATH.read_text(), "change-scope")]
-    assert ("python3", "-I", SCRIPT_PATH, "--base", "${BASE}") in commands, commands
+    assert ("else", "python3", "-I", SCRIPT_PATH, "--base", "${BASE}") in commands, commands
+    assert ("git", "status", "--porcelain") in commands, commands
     assert re.search(r"^change-scope:.*## ", MAKEFILE_PATH.read_text(), re.M)
 
 
@@ -527,6 +628,10 @@ def test_no_document_is_mounted_into_a_service():
 
 def test_no_skipped_code_names_a_document():
     assert reader_problems(_tracked_files()) == []
+
+
+def test_no_tracked_symlink_reaches_a_document_or_its_directory():
+    assert symlink_problems(tracked_symlinks()) == []
 
 
 def test_no_skipped_recipe_or_step_names_a_document():
@@ -742,12 +847,14 @@ def test_action_scan_refuses_a_classifier_from_the_tree_or_a_wrong_default(old, 
         lambda a: a["runs"]["steps"][0]["env"].update(
             {"SCOPE_PR_HEAD": "${{ github.event.pull_request.base.sha }}"}
         ),
-        lambda a: a["runs"]["steps"][0]["env"].pop("SCOPE_FORCED"),
+        lambda a: a["runs"]["steps"][0]["env"].update(
+            {"SCOPE_BEFORE": "${{ github.event.before }}"}
+        ),
         lambda a: a["outputs"]["mode"].update({"value": "docs-only"}),
         lambda a: a["runs"]["steps"][0].update({"id": "other"}),
         lambda a: a["runs"]["steps"].append({"run": "true", "shell": "bash"}),
     ],
-    ids=["head-is-base", "no-forced", "fixed-output", "step-id", "second-step"],
+    ids=["head-is-base", "maps-before", "fixed-output", "step-id", "second-step"],
 )
 def test_action_scan_refuses_a_broken_action(mutate):
     action = _action()
@@ -842,6 +949,101 @@ def test_the_mount_and_image_scans_see_the_real_manual_but_no_document():
         copied |= copied_files(context_rel, copy_sources(dockerfile.read_text()), tracked)
     assert set(manual) <= copied
     assert not (copied & set(_documents(tracked)))
+
+
+@pytest.mark.parametrize(
+    ("path", "target", "resolved"),
+    [
+        ("frontend/src/specs", "../../docs/specs", "docs/specs"),
+        ("frontend/src/specs", "../../docs/specs/", "docs/specs"),
+        ("frontend/src/docs", "../../docs", "docs"),
+        ("frontend/src/root", "../..", "."),
+        ("frontend/src/root", "../../.", "."),
+        ("services/a/spec.md", "../../docs/specs/x.md", "docs/specs/x.md"),
+        ("services/a/readme", "../../README.md", "README.md"),
+        ("services/a/design", "../../docs/manual/../design", "docs/design"),
+        ("services/a/process", "../../process", "process"),
+    ],
+    ids=[
+        "docs-specs",
+        "docs-specs-slash",
+        "docs",
+        "root",
+        "root-dot",
+        "a-spec",
+        "root-readme",
+        "through-dotdot",
+        "process",
+    ],
+)
+def test_symlink_scan_refuses_a_link_to_a_document_or_its_directory(path, target, resolved):
+    problems = symlink_problems({path: target})
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(f"{path} links to {target!r}, ")
+    assert resolved in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("path", "target"),
+    [
+        ("frontend/src/x.ts", "y.ts"),
+        ("frontend/src/x.ts", "../lib/y.ts"),
+        ("services/a/manual", "../../docs/manual"),
+        ("services/a/img", "../../docs/img/logo.png"),
+        ("services/a/env", "../../docs/ENV_VARS.md"),
+        ("services/a/nested", "../../docs/specs/sub"),
+        ("services/a/code", "../b"),
+    ],
+    ids=["sibling", "code-file", "manual", "not-markdown", "excluded-doc", "subdir", "code-dir"],
+)
+def test_symlink_scan_accepts_a_link_to_code_or_the_manual(path, target):
+    assert symlink_problems({path: target}) == []
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"services/a/abs": "/etc"},
+        {"services/a/up": "../../.."},
+        {"loop": "loop"},
+        {"a": "b", "b": "a"},
+    ],
+    ids=["absolute", "leaves-the-repository", "self-loop", "two-loop"],
+)
+def test_symlink_scan_refuses_a_link_it_cannot_resolve_in_the_repository(links):
+    problems = symlink_problems(links)
+    assert problems and all("does not resolve in the repository" in p for p in problems)
+
+
+def test_symlink_scan_follows_another_tracked_link_on_the_way():
+    # `img` alone is harmless, but `img/..` is docs/ on a real filesystem, so the
+    # second link reaches docs/specs; a lexical join would have said `specs`.
+    links = {"img": "docs/img", "frontend/specs": "../img/../specs"}
+    assert symlink_problems(links) == [
+        "frontend/specs links to '../img/../specs', docs/specs, "
+        "an allowlisted directory or its ancestor"
+    ]
+    links["chain"] = "frontend/specs"
+    assert [p.split(" ")[0] for p in symlink_problems(links)] == ["chain", "frontend/specs"]
+
+
+def test_tracked_symlinks_reads_the_index_mode_and_target(tmp_path):
+    root = tmp_path / "repo"
+    (root / "frontend").mkdir(parents=True)
+    (root / "docs" / "specs").mkdir(parents=True)
+    (root / "docs" / "specs" / "a.md").write_text("a\n")
+    (root / "frontend" / "x.ts").write_text("x\n")
+    (root / "frontend" / "specs").symlink_to("../docs/specs")
+    (root / "frontend" / "y.ts").symlink_to("x.ts")
+    env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": str(tmp_path)}
+    for args in (["init", "-q"], ["add", "-A"]):
+        subprocess.run(["git", *args], cwd=root, env=env, check=True, capture_output=True)
+    links = tracked_symlinks(root)
+    assert links == {"frontend/specs": "../docs/specs", "frontend/y.ts": "x.ts"}
+    assert symlink_problems(links) == [
+        "frontend/specs links to '../docs/specs', docs/specs, "
+        "an allowlisted directory or its ancestor"
+    ]
 
 
 def test_split_top_level_respects_parentheses_and_quotes():

@@ -6,11 +6,13 @@ with the `SCOPE_*` environment the action maps from the `github` context and wit
 `GITHUB_OUTPUT`, `GITHUB_STEP_SUMMARY`, and `RUNNER_TEMP` pointed at scratch files,
 inside throwaway git repositories shaped like a runner's checkout: for a pull
 request, a merge commit whose first parent is main and whose second is the pull
-request head; for a push, the pushed commit with `before` present, fetchable from
-`origin`, or neither. What is pinned: the mode output (exactly one `mode=` line),
-the one log line, the step summary, and that the classifier which decides is the
-base commit's copy (a stub on the base wins over the tree's copy in both
-directions, and a base without one is a full run).
+request head; for a push, the pushed commit, which always runs in full (the
+environment the test passes also carries a usable `before` and `forced=false`, the
+payload fields an older push arm read, so a push arm that diffed from `before`
+again would answer docs-only and fail). What is pinned: the mode output (exactly
+one `mode=` line), the one log line, the step summary, and that the classifier
+which decides is the base commit's copy (a stub on the base wins over the tree's
+copy in both directions, and a base without one is a full run).
 
 Not covered here: the `github` context itself (the event payload fields the action
 maps are named in tests/unit/test_change_scope_wiring.py) and a real runner, which
@@ -113,6 +115,8 @@ def run_action(cwd: Path, env: dict[str, str], tmp: Path, **scope: str) -> dict[
         RUNNER_TEMP=str(runner_temp),
         SCOPE_EVENT=scope.get("event", ""),
         SCOPE_PR_HEAD=scope.get("pr_head", ""),
+        # Not mapped by the action (a push runs in full); set so that a push arm
+        # which read them again would see a usable before.
         SCOPE_BEFORE=scope.get("before", ""),
         SCOPE_FORCED=scope.get("forced", "false"),
         SCOPE_JOB="backend",
@@ -220,73 +224,42 @@ def test_a_merge_whose_second_parent_is_not_the_pr_head_runs_in_full_mode(repo, 
 
 
 # --- push -----------------------------------------------------------------------------
+# A push to main always runs in full: GitHub cancels a superseded PENDING run even
+# with cancel-in-progress false, so a docs-only push run could be the only run over
+# a tree that holds an earlier code push whose own run was cancelled.
+
+_PUSH_FULL = {"mode": "full", "reason": "a push to main runs in full"}
 
 
-def test_a_push_of_a_docs_only_merge_runs_in_docs_only_mode(repo, tmp_path):
-    merge, _ = repo.pull_request({"docs/GAPS.md": "changed\n"})
+def test_a_push_of_a_docs_only_merge_runs_in_full_mode(repo, tmp_path):
+    repo.pull_request({"docs/GAPS.md": "changed\n"})
     result = run_action(repo.root, repo.env, tmp_path, event="push", before=repo.base)
-    assert result == {
-        "mode": "docs-only",
-        "reason": "all 1 changed paths are allowlisted documents",
-    }
+    assert result == _PUSH_FULL
+
+
+def test_a_push_of_a_direct_docs_commit_runs_in_full_mode(repo, tmp_path):
+    repo.write("docs/GAPS.md", "changed\n")
+    repo.commit("docs on main")
+    result = run_action(repo.root, repo.env, tmp_path, event="push", before=repo.base)
+    assert result == _PUSH_FULL
 
 
 def test_a_push_of_a_merge_with_code_runs_in_full_mode(repo, tmp_path):
     repo.pull_request({"docs/GAPS.md": "changed\n", "services/a.py": "y = 1\n"})
     result = run_action(repo.root, repo.env, tmp_path, event="push", before=repo.base)
-    assert result == {"mode": "full", "reason": '"services/a.py" is not an allowlisted document'}
+    assert result == _PUSH_FULL
 
 
 @pytest.mark.parametrize(
-    ("before", "forced", "reason"),
-    [
-        ("base", "true", "a forced push"),
-        (_ZEROS, "false", "the push has no usable before commit"),
-        ("", "false", "the push has no usable before commit"),
-        ("HEAD~1", "false", "the push has no usable before commit"),
-        ("BASE-UPPER", "false", "the push has no usable before commit"),
-        ("base-short", "false", "the push has no usable before commit"),
-        ("base\nnext", "false", "the push has no usable before commit"),
-        ("f" * 40, "false", "the before commit is not available"),
-    ],
-    ids=[
-        "forced",
-        "all-zero",
-        "empty",
-        "a-ref",
-        "upper-case",
-        "abbreviated",
-        "two-lines",
-        "unknown-commit",
-    ],
+    ("before", "forced"),
+    [("base", "true"), (_ZEROS, "false"), ("", "false")],
+    ids=["forced", "all-zero", "missing"],
 )
-def test_a_push_without_a_usable_before_runs_in_full_mode(repo, tmp_path, before, forced, reason):
+def test_a_forced_push_or_a_push_without_before_runs_in_full_mode(repo, tmp_path, before, forced):
     repo.pull_request({"docs/GAPS.md": "changed\n"})
-    value = {
-        "base": repo.base,
-        "BASE-UPPER": repo.base.upper(),
-        "base-short": repo.base[:12],
-        "base\nnext": repo.base + "\n" + repo.base,
-    }.get(before, before)
+    value = repo.base if before == "base" else before
     result = run_action(repo.root, repo.env, tmp_path, event="push", before=value, forced=forced)
-    assert result == {"mode": "full", "reason": reason}
-
-
-def test_a_push_fetches_a_before_the_shallow_checkout_lacks(repo, tmp_path):
-    # A direct docs commit on main, then a clone of depth 1: `before` is not in it.
-    repo.write("docs/GAPS.md", "changed\n")
-    repo.commit("docs on main")
-    clone = tmp_path / "clone"
-    repo.git("clone", "-q", "--depth", "1", f"file://{repo.root}", str(clone), cwd=tmp_path)
-    missing = subprocess.run(
-        ["git", "cat-file", "-e", f"{repo.base}^{{commit}}"], cwd=clone, env=repo.env, check=False
-    )
-    assert missing.returncode != 0
-    result = run_action(clone, repo.env, tmp_path, event="push", before=repo.base)
-    assert result == {
-        "mode": "docs-only",
-        "reason": "all 1 changed paths are allowlisted documents",
-    }
+    assert result == _PUSH_FULL
 
 
 # --- Other events and a broken classifier ---------------------------------------------

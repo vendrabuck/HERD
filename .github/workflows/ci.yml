@@ -23,7 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The parents of the commit under test, for the change-scope diff.
+          # The parents of a pull request's test merge commit, for the change-scope
+          # diff (a push to main runs in full and diffs nothing).
           fetch-depth: 2
 
       # Docs-only fast path (.github/actions/change-scope/action.yml): every later
@@ -152,7 +153,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The parents of the commit under test, for the change-scope diff.
+          # The parents of a pull request's test merge commit, for the change-scope
+          # diff (a push to main runs in full and diffs nothing).
           fetch-depth: 2
 
       # Docs-only fast path (.github/actions/change-scope/action.yml): every later
@@ -241,7 +243,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The parents of the commit under test, for the change-scope diff.
+          # The parents of a pull request's test merge commit, for the change-scope
+          # diff (a push to main runs in full and diffs nothing).
           fetch-depth: 2
 
       # Docs-only fast path (.github/actions/change-scope/action.yml): every later
@@ -378,7 +381,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The parents of the commit under test, for the change-scope diff.
+          # The parents of a pull request's test merge commit, for the change-scope
+          # diff (a push to main runs in full and diffs nothing).
           fetch-depth: 2
 
       # Docs-only fast path (.github/actions/change-scope/action.yml): every later
