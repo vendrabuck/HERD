@@ -13,11 +13,12 @@ the two workflow files only. What it pins:
 - ci.yml's integration job runs, after its integration tests, the same
   Playwright install command as nightly.yml's e2e install step and then
   `make test-smoke`, both gated on the stack's healthy-wait step having
-  succeeded; neither step, nor the job, sets `continue-on-error` (one such
-  line would turn a red smoke pass green); it points HERD_E2E_ARTIFACT_DIR
-  into the workspace, its "Collect stack diagnostics" step and its failure
-  upload both run on exactly `if: failure()`, and the upload carries
-  `e2e-artifacts/**`;
+  succeeded and on the docs-only fast path's full-run condition
+  (tests/unit/test_change_scope_wiring.py); neither step, nor the job, sets
+  `continue-on-error` (one such line would turn a red smoke pass green); it
+  points HERD_E2E_ARTIFACT_DIR into the workspace, its "Collect stack
+  diagnostics" step and its failure upload both run on exactly
+  `if: failure()`, and the upload carries `e2e-artifacts/**`;
 - the smoke step has `timeout-minutes: 10`, below the job's own timeout (a
   step that times out fails, and the failure() steps still run; a job that
   times out is cancelled, and they do not).
@@ -35,6 +36,7 @@ from pathlib import Path
 
 import yaml
 
+from .test_change_scope_wiring import FULL_RUN
 from .test_pg_live_gate_wiring import recipe_commands
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -45,7 +47,7 @@ PYPROJECT = REPO_ROOT / "pyproject.toml"
 SMOKE_MODULE = REPO_ROOT / "tests" / "e2e" / "test_smoke_playwright.py"
 
 HEALTHY_STEP_ID = "stack-healthy"
-GATE = f"${{{{ !cancelled() && steps.{HEALTHY_STEP_ID}.outcome == 'success' }}}}"
+GATE = f"${{{{ !cancelled() && {FULL_RUN} && steps.{HEALTHY_STEP_ID}.outcome == 'success' }}}}"
 
 
 def _ci_steps() -> list[dict]:

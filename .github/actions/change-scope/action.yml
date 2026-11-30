@@ -1,0 +1,85 @@
+# Decides whether a CI job runs in docs-only mode or in full mode, and says why.
+#
+# Every job in ci.yml runs this right after actions/checkout (fetch-depth: 2) and
+# gives each heavy step the condition `steps.scope.outputs.mode != 'docs-only'`, so a
+# change that touches only allowlisted documents still reports every job green
+# without building, booting, or testing what the documents cannot affect.
+# docs/specs/DEVELOPMENT.md ("CI, nightly, and CodeQL") describes the two modes and
+# tests/unit/test_change_scope_wiring.py pins this file and the conditions.
+#
+# The diff's base commit:
+# - pull_request: actions/checkout checked out GitHub's test merge commit of the
+#   pull request into main. Its first parent is main's tip and its second the pull
+#   request head; the base is the first parent, so the diff is exactly what the
+#   merge brings to main.
+# - push to main: no base; a push to main always runs in full. GitHub keeps at most
+#   one pending run per concurrency group and cancels the older pending one (even
+#   with cancel-in-progress false), so a push run may be the first to see commits
+#   whose own run was cancelled; it must cover the whole tree, not its diff.
+# - any other event: full.
+#
+# Trust: the classifier is `git show <base>:scripts/change_scope.py`, the copy on the
+# base commit, never the one in the tree under test, so a change cannot rewrite the
+# classifier (or its allowlist) and classify itself as docs-only; a base without the
+# script is a full run. Every failure on the way leaves mode at full.
+name: Change scope
+description: Classify the change as docs-only or full with the base commit's scripts/change_scope.py.
+outputs:
+  mode:
+    description: "`docs-only` or `full`; anything but `docs-only` means a full run."
+    value: ${{ steps.classify.outputs.mode }}
+runs:
+  using: composite
+  steps:
+    - name: Classify the change
+      id: classify
+      shell: bash
+      env:
+        SCOPE_EVENT: ${{ github.event_name }}
+        SCOPE_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        SCOPE_JOB: ${{ github.job }}
+      run: |
+        set +e
+        mode=full
+        reason="the change scope was not computed"
+        base=""
+        work="${RUNNER_TEMP:-/tmp}/change-scope-${SCOPE_JOB}"
+        rm -rf "$work" && mkdir -p "$work"
+        case "$SCOPE_EVENT" in
+          pull_request)
+            parents=$(git rev-list --parents -n 1 HEAD 2>/dev/null)
+            set -- $parents
+            if [ "$#" -ne 3 ]; then
+              reason="HEAD is not GitHub's two-parent test merge commit"
+            elif [ "$3" != "$SCOPE_PR_HEAD" ]; then
+              reason="the test merge commit's second parent is not the pull request head"
+            else
+              base="$2"
+            fi
+            ;;
+          push)
+            reason="a push to main runs in full"
+            ;;
+          *)
+            reason="the ${SCOPE_EVENT} event is not classified"
+            ;;
+        esac
+        if [ -n "$base" ]; then
+          if ! git show "${base}:scripts/change_scope.py" > "$work/change_scope.py" 2> /dev/null; then
+            reason="the base commit has no classifier script"
+          elif ! git diff --no-color --no-relative --raw -z -M "$base" HEAD -- > "$work/diff" 2> /dev/null; then
+            reason="git diff failed"
+          elif ! answer=$(python3 -I "$work/change_scope.py" < "$work/diff" 2> /dev/null); then
+            reason="the classifier failed"
+          else
+            line=$(printf '%s\n' "$answer" | head -n 1)
+            case "$line" in
+              "docs-only: "*) mode=docs-only; reason="${line#docs-only: }" ;;
+              "full: "*) reason="${line#full: }" ;;
+              *) reason="the classifier gave no answer" ;;
+            esac
+          fi
+        fi
+        echo "change scope: ${mode} mode (${reason})"
+        printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+        printf '### %s: %s mode\n\n%s\n' "$SCOPE_JOB" "$mode" "$reason" >> "$GITHUB_STEP_SUMMARY"
