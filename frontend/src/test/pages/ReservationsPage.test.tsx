@@ -321,6 +321,35 @@ describe("ReservationsPage", () => {
     expect(screen.queryByRole("button", { name: "Cancel reservation" })).not.toBeInTheDocument();
   });
 
+  it("names the reservation in the row's cancel confirm, by short id and purpose", async () => {
+    // Rows can reorder under a status refresh (issue #1331), so the confirm
+    // must say which reservation it cancels.
+    const other = { ...RESERVATION, id: "99999999-0000-0000-0000-000000000000", purpose: null };
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [RESERVATION, other], total: 2, skip: 0, limit: 50 }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+
+    // Every row mounts its own (closed) dialog, so read the one that is open.
+    const openDescription = () => document.querySelector("dialog[open] p")?.textContent;
+
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel reservation 11111111" }));
+    await waitFor(() =>
+      expect(openDescription()).toBe(
+        'Cancel reservation 11111111 ("fw test")? This releases its devices and cannot be undone.',
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Keep reservation" }));
+
+    // A reservation without a purpose is named by its short id alone.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel reservation 99999999" }));
+    await waitFor(() =>
+      expect(openDescription()).toBe("Cancel reservation 99999999? This releases its devices and cannot be undone."),
+    );
+  });
+
   it("shows Cancel but not Release for a PENDING reservation (issue #841)", async () => {
     const pending = reservationWithStatus("PENDING");
     server.use(

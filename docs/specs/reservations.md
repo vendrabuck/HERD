@@ -634,6 +634,14 @@ The transitions are RES-CANCEL-3 to RES-CANCEL-5 and RES-RELEASE-3 to RES-RELEAS
   aimed at Cancel cannot land on Release, which has no confirm (issue #1331). \
   Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`) \
   Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`puts Cancel before Release in an ACTIVE owner's row, so a refresh that adds Release never moves Cancel`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`puts Cancel before Release for an ACTIVE owner`, `keeps Cancel the first action when a refresh flips PENDING_PROVISION to ACTIVE`)
+- **RES-CANCEL-8.** A list row's Cancel asks first, in a confirm that names the
+  reservation, since a refreshing list can reorder its rows while the confirm is open:
+  `Cancel reservation <short id> ("<purpose>")? This releases its devices and cannot be
+  undone.`, the short id being the eight characters the row shows and the purpose
+  collapsed and cut as in the row's control name (60 code points with `...`), or
+  `Cancel reservation <short id>? ...` when the purpose is empty (issue #1331). \
+  Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`); `frontend/src/lib/rowNavigation.ts` (`reservationConfirmName`) \
+  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`names the reservation in the row's cancel confirm, by short id and purpose`); `frontend/src/test/lib/rowNavigation.test.tsx` (`is the short id alone when there is no purpose`, `quotes the purpose after the short id, whitespace collapsed`, `cuts a long purpose as the row's control name does`); `tests/e2e/test_reservation_cancel_ui.py` (`test_cancel_dialog_keep_leaves_reservation_active`)
 - **RES-RELEASE-1.** Only the owner may release; any other caller gets 404. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`release_reservation`, `get_reservation`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_user_b_cannot_release_user_a_reservation`)

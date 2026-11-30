@@ -42,7 +42,12 @@ import {
 } from "@/lib/reservationFilters";
 import type { ReservationFilterState, ReservationPeriod } from "@/lib/reservationFilters";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
-import { ROW_PRIMARY_CONTROL_CLASS, reservationOpenLabel, rowClick } from "@/lib/rowNavigation";
+import {
+  ROW_PRIMARY_CONTROL_CLASS,
+  reservationConfirmName,
+  reservationOpenLabel,
+  rowClick,
+} from "@/lib/rowNavigation";
 import { Pagination } from "@/components/ui/Pagination";
 import { FilterSelect, ListFilterLayout, ListFilterPanel } from "@/components/ui/ListFilterPanel";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -234,7 +239,7 @@ function ReservationRow({
         <ConfirmDialog
           open={confirmCancelOpen}
           title="Cancel Reservation"
-          description="Cancel this reservation? This releases its devices and cannot be undone."
+          description={`Cancel reservation ${reservationConfirmName(shortId, reservation.purpose)}? This releases its devices and cannot be undone.`}
           confirmLabel="Cancel reservation"
           cancelLabel="Keep reservation"
           destructive

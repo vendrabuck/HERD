@@ -72,12 +72,26 @@ export const RESERVATION_NAME_PURPOSE_MAX = 60;
  */
 export function reservationOpenLabel(shortId: string, purpose: string | null | undefined): string {
   const base = `${shortId}, open reservation`;
+  const cut = shortPurpose(purpose);
+  return cut ? `${base}: ${cut}` : base;
+}
+
+/** The purpose, whitespace collapsed and cut to RESERVATION_NAME_PURPOSE_MAX code points, or "". */
+function shortPurpose(purpose: string | null | undefined): string {
   const text = (purpose ?? "").replace(/\s+/g, " ").trim();
-  if (!text) return base;
   const points = Array.from(text);
-  const cut =
-    points.length > RESERVATION_NAME_PURPOSE_MAX
-      ? `${points.slice(0, RESERVATION_NAME_PURPOSE_MAX - 3).join("").trimEnd()}...`
-      : text;
-  return `${base}: ${cut}`;
+  return points.length > RESERVATION_NAME_PURPOSE_MAX
+    ? `${points.slice(0, RESERVATION_NAME_PURPOSE_MAX - 3).join("").trimEnd()}...`
+    : text;
+}
+
+/**
+ * Names one reservation in a row's confirm (issue #1331 review): the short id
+ * the row shows, then its purpose in quotes, cut as in `reservationOpenLabel`,
+ * when it has one. A list that refreshes can reorder its rows while a confirm
+ * is open, so the confirm says which reservation it acts on.
+ */
+export function reservationConfirmName(shortId: string, purpose: string | null | undefined): string {
+  const cut = shortPurpose(purpose);
+  return cut ? `${shortId} ("${cut}")` : shortId;
 }
