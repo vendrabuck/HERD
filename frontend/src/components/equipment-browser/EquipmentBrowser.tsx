@@ -7,6 +7,14 @@ import type { Device, TopologyType } from "@/types/device.types";
 import type { DeviceTemplate } from "@/types/template.types";
 import type { NetworkElementType } from "@/types/topology.types";
 import { ADD_TO_CANVAS_HINT, addToCanvasLabel, type CanvasAddRequest } from "@/lib/canvasAdd";
+import { isAdminRole } from "@/lib/roles";
+import { useAuthStore } from "@/stores/authStore";
+import { NoDevicesMessage } from "@/components/devices/NoDevicesMessage";
+import {
+  ALL_MATCHING_ON_CANVAS_TEXT,
+  ALL_ON_CANVAS_TEXT,
+  NO_FILTER_MATCH_TEXT,
+} from "@/lib/deviceEmptyState";
 
 interface AddProps {
   // Absent: the canvas is read-only, and no add button renders at all.
@@ -205,6 +213,25 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
   );
 }
 
+/**
+ * Why a device list with no card to show is empty (issue #1334), given the
+ * server's answer for the current search and filters:
+ * - `none`: the answer is empty and no search or filter was sent, so the
+ *   viewer has no device of this kind at all (the role decides the copy);
+ * - `onCanvas`: every device in the answer is already on the canvas;
+ * - `filter`: a search or filter sent with the request matched nothing, or the
+ *   "Show reserved resources" toggle hides what the canvas does not.
+ */
+function emptyReason(
+  devices: Device[],
+  canvasIdSet: Set<string>,
+  hasActiveFilter: boolean,
+): "none" | "onCanvas" | "filter" {
+  if (devices.length === 0) return hasActiveFilter ? "filter" : "none";
+  if (devices.every((device) => canvasIdSet.has(device.id))) return "onCanvas";
+  return "filter";
+}
+
 interface EquipmentBrowserProps {
   canvasDeviceIds?: string[];
   // Issue #1323: places a row's item on the canvas without a drag, and says
@@ -227,6 +254,7 @@ export function EquipmentBrowser({
   const [showDynamic, setShowDynamic] = useState(true);
   const [showNetworkElements, setShowNetworkElements] = useState(true);
   const deferredSearch = useDeferredValue(search);
+  const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
 
   const { data: templates } = useTemplates("device");
   // Separate query on purpose: the device list's dut_only shape stays untouched.
@@ -244,7 +272,6 @@ export function EquipmentBrowser({
   // deferredSearch mirrors the value the device query actually ran with.
   const hasActiveFilter =
     Boolean(templateFilter) || Boolean(topoFilter) || deferredSearch.trim().length > 0;
-  const inventoryEmpty = !devices || devices.length === 0;
 
   const filteredDevices = useMemo(() => {
     if (!devices) return [];
@@ -257,6 +284,10 @@ export function EquipmentBrowser({
       return true;
     });
   }, [devices, canvasIdSet, showReserved]);
+
+  // Why the list shows no card (issue #1334); read only once the answer is in
+  // and nothing is left to show.
+  const paletteEmptyReason = emptyReason(devices ?? [], canvasIdSet, hasActiveFilter);
 
   // Issue #1323: a device the add button placed leaves this list (the canvas
   // hides it, TOPO-UI-3), and the button that had focus goes with it. Focus
@@ -350,17 +381,17 @@ export function EquipmentBrowser({
         {isError && (
           <p className="text-xs text-red-500 text-center py-4">Failed to load devices</p>
         )}
-        {!isLoading && !isError && inventoryEmpty && !hasActiveFilter && (
-          <p className="text-xs text-gray-400 text-center py-4">
-            No devices in inventory. Ask an admin to add devices, or run the seed.
+        {!isLoading && !isError && devices && filteredDevices.length === 0 && (
+          <p data-testid="equipment-empty" className="text-xs text-gray-500 text-center py-4">
+            {paletteEmptyReason === "none" ? (
+              <NoDevicesMessage isAdmin={isAdmin} scope="managed" />
+            ) : paletteEmptyReason === "onCanvas" ? (
+              hasActiveFilter ? ALL_MATCHING_ON_CANVAS_TEXT : ALL_ON_CANVAS_TEXT
+            ) : (
+              NO_FILTER_MATCH_TEXT
+            )}
           </p>
         )}
-        {!isLoading &&
-          !isError &&
-          filteredDevices.length === 0 &&
-          !(inventoryEmpty && !hasActiveFilter) && (
-            <p className="text-xs text-gray-400 text-center py-4">No devices found</p>
-          )}
         {filteredDevices.map((device, index) => (
           <DeviceCard
             key={device.id}

@@ -40,6 +40,9 @@ vi.mock("@/api/reservations", () => ({
   usePurposeCategories: () => ({ data: { categories: [] } }),
   useSetPurposeCategory: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useClassifyPurpose: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  // Issue #1331: the modal reads the reservation by id; no answer here, so it
+  // shows the snapshot prop these tests drive.
+  useReservation: () => ({ data: undefined }),
 }));
 vi.mock("@/api/ai", () => ({
   useAIStatus: () => ({ data: { enabled: false } }),

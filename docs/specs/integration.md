@@ -5,7 +5,7 @@
 | Area prefix | `INTEG` (used in rule identifiers, for example `INTEG-HOOK-1`) |
 | Last full review | 2026-10-08 |
 | Owning services | integration (`services/integration/`: the `/api/v1` facade, webhook subscriptions, the webhook delivery consumer); notifications (`services/notifications/`: the notification consumer, in-app notifications, the preferences proxy, the outbound channels); the bell and the Settings page in `frontend/` |
-| Other services involved | reservations (every facade call, the lifecycle events, the active-holder lookup), execution (the device health events), auth (the admin list and user contact lookups, API token exchange), user-profile (stored notification preferences), NATS JetStream, external webhook receivers, an SMTP server, a chat incoming webhook |
+| Other services involved | reservations (every facade call, the lifecycle events, the active-holder lookup), execution (the device health events), secrets (the webhook signing keys, issue #1106), auth (the admin list and user contact lookups, API token exchange), user-profile (stored notification preferences), NATS JetStream, external webhook receivers, an SMTP server, a chat incoming webhook |
 | Design records | none; the facade and webhooks shipped under issue #33, the health webhooks under issue #831, the notification channels under issue #40 (see `FEATURES.md`) |
 | Related guides | [EXTERNAL_API.md](../EXTERNAL_API.md), [api/v1-openapi.json](../api/v1-openapi.json), [ARCHITECTURE.md](../ARCHITECTURE.md) (NATS JetStream, Versioned `/api/v1` reservation facade, Outbound webhook consumer), [USER_GUIDE.md](../USER_GUIDE.md), [ENV_VARS.md](../ENV_VARS.md), [OPERATIONS.md](../OPERATIONS.md) (inspecting the NATS DLQ), [ROLES.md](../ROLES.md) |
 
@@ -56,7 +56,8 @@ routes (#1080). Rules beyond role are numbered in section 8.
 | Contract version | The fixed `1.0.0` in the facade's OpenAPI `info.version`; not the product version | integration | `services/integration/app/main.py` |
 | Published contract | The hand-maintained OpenAPI document external clients read | integration | `docs/api/v1-openapi.json` |
 | Contract snapshot | The method, path, and schema-signature record the contract test compares against | tests | `tests/contract/snapshots/v1.json` |
-| Webhook subscription | An admin-registered target URL, the event names it wants, a shared HMAC secret, an `is_active` flag, and the creator's user id (bare, no foreign key) | integration | `webhook_subscriptions` (`WebhookSubscription` in `services/integration/app/models/webhook.py`) |
+| Webhook subscription | An admin-registered target URL, the event names it wants, the id of its HMAC signing key in the secrets service (`signing_key_id`, bare, no foreign key; never the key), an `is_active` flag, and the creator's user id (bare, no foreign key) | integration | `webhook_subscriptions` (`WebhookSubscription` in `services/integration/app/models/webhook.py`) |
+| Webhook signing key | The shared HMAC key a receiver verifies deliveries with, stored as a secret named `webhook-signing-key-<subscription id>` whose data is `{"hmac_key": <key>}` | secrets (stored), integration (writes, reads, deletes) | the secrets service's encrypted store (`operations-and-observability.md`) |
 | Delivery ledger row | One row per (subscription, source event): status, attempts, last response status, last error text, timestamps. It is the redelivery dedupe record and the dead-letter record | integration | `webhook_deliveries` (`WebhookDelivery`), unique on `(subscription_id, event_id)`, foreign key to the subscription with `ON DELETE CASCADE` |
 | Event id | The producer-stamped `event_id` in an event payload, else the JetStream `<stream>:<sequence>`; the idempotency key both services use | the producing service; read here | the event payload |
 | Notification | One in-app message for one user: event name, title, body, a copy of the event payload, read time | notifications | `notifications` (`Notification` in `services/notifications/app/models/notification.py`), partial unique on `(user_id, dedupe_key)` where the key is not null |
@@ -71,15 +72,15 @@ Two small state machines live in this area. The rules the tables cite are in sec
 
 - `delivered`: a POST for this (subscription, event) answered 2xx. Never written again.
 - `dead`: every attempt of the last delivery failed.
-- `failed`: the destination was not allowed when the delivery was due (INTEG-HOOK-23);
-  nothing was POSTed.
+- `failed`: the destination was not allowed when the delivery was due (INTEG-HOOK-23),
+  or the signing key could not be used (INTEG-HOOK-27); nothing was POSTed.
 
 | From | To | Performed by | Guard | Stages | Rule |
 |---|---|---|---|---|---|
 | (none) | `delivered` | webhook consumer (`deliver_one`) | an attempt answered 2xx | nothing | INTEG-HOOK-13 |
 | (none) | `dead` | webhook consumer (`deliver_one`) | every attempt failed | nothing | INTEG-HOOK-14 |
-| (none) | `failed` | webhook consumer (`deliver_one`) | the destination is not allowed | nothing | INTEG-HOOK-23 |
-| `dead` or `failed` | `delivered`, `dead`, or `failed` | a redelivered or republished event (`deliver_one`) | none | nothing | INTEG-HOOK-15, INTEG-HOOK-23 |
+| (none) | `failed` | webhook consumer (`deliver_one`) | the destination is not allowed, or the signing key is gone or cannot be read | nothing | INTEG-HOOK-23, INTEG-HOOK-27 |
+| `dead` or `failed` | `delivered`, `dead`, or `failed` | a redelivered or republished event (`deliver_one`) | none | nothing | INTEG-HOOK-15, INTEG-HOOK-23, INTEG-HOOK-27 |
 | `delivered` | anything | nothing | none | nothing | INTEG-HOOK-17 |
 
 **Statuses of a notification.** Unread (`read_at` null) and read (`read_at` set).
@@ -111,11 +112,11 @@ them.
 | DELETE | `/api/v1/reservations/{reservation_id}` | any valid access token | 204 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-8, INTEG-FACADE-12 to INTEG-FACADE-15 |
 | PUT | `/api/v1/reservations/{reservation_id}/release` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-5, INTEG-FACADE-9, INTEG-FACADE-12 to INTEG-FACADE-15 |
 | GET | `/api/v1/reservations/{reservation_id}/wiring-status` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-10, INTEG-FACADE-12 to INTEG-FACADE-15 |
-| POST | `/api/v1/webhooks` | admin or superadmin | 201 | INTEG-HOOK-1 to INTEG-HOOK-5 |
+| POST | `/api/v1/webhooks` | admin or superadmin | 201 | INTEG-HOOK-1 to INTEG-HOOK-5, INTEG-HOOK-24 |
 | GET | `/api/v1/webhooks` | admin or superadmin | 200 | INTEG-HOOK-1, INTEG-HOOK-6 |
 | GET | `/api/v1/webhooks/{webhook_id}` | admin or superadmin | 200 | INTEG-HOOK-1, INTEG-HOOK-6 |
-| PATCH | `/api/v1/webhooks/{webhook_id}` | admin or superadmin | 200 | INTEG-HOOK-1, INTEG-HOOK-9 |
-| DELETE | `/api/v1/webhooks/{webhook_id}` | admin or superadmin | 204 | INTEG-HOOK-1, INTEG-HOOK-7, INTEG-HOOK-8 |
+| PATCH | `/api/v1/webhooks/{webhook_id}` | admin or superadmin | 200 | INTEG-HOOK-1, INTEG-HOOK-9, INTEG-HOOK-26 |
+| DELETE | `/api/v1/webhooks/{webhook_id}` | admin or superadmin | 204 | INTEG-HOOK-1, INTEG-HOOK-7, INTEG-HOOK-8, INTEG-HOOK-25 |
 | GET | `/api/v1/webhooks/{webhook_id}/deliveries` | admin or superadmin | 200 | INTEG-HOOK-1, INTEG-HOOK-10 |
 | GET | `/api/v1/version` | anyone | 200 | INTEG-VERSION-2 |
 | GET | `/api/v1/health` | anyone | 200 | INTEG-VERSION-3 |
@@ -146,7 +147,7 @@ event (section 8.3). Dead-letter copies go to the four subjects below, retained 
 
 | Subject | Published by | Consumer | What this area does | Rules |
 |---|---|---|---|---|
-| `herd.reservations.*` (every reservation event) | reservations | integration (`integration-webhooks-consumer`) | POSTs the message to every active subscription listing its `event` name | INTEG-CONSUME-1, INTEG-HOOK-11 to INTEG-HOOK-22 |
+| `herd.reservations.*` (every reservation event) | reservations | integration (`integration-webhooks-consumer`) | POSTs the message to every active subscription listing its `event` name | INTEG-CONSUME-1, INTEG-HOOK-11 to INTEG-HOOK-23, INTEG-HOOK-27 |
 | `herd.health.status_changed` (`device.health_transition`) | execution | integration (`integration-webhooks-health-consumer`) | the same | INTEG-CONSUME-1, INTEG-HOOK-11 |
 | `herd.reservations.created`, `updated`, `cancelled`, `completed`, `failed`, `expiring_soon` | reservations | notifications (`notifications-consumer`) | one notification to the reservation's owner, on each channel they enabled | INTEG-ROUTE-1, INTEG-ROUTE-3 to INTEG-ROUTE-6, INTEG-PREFS-9 |
 | `herd.reservations.provision_requested`, `wiring_changed` | reservations | notifications | nothing; acked | INTEG-ROUTE-2 |
@@ -344,9 +345,10 @@ and read each one's delivery history.
   Enforced in: `services/integration/app/schemas/webhook.py` (`_validate_events`) \
   Pinned by: none
 - **INTEG-HOOK-5.** `secret` is optional and at most 512 characters; when omitted a
-  random one is generated (`secrets.token_urlsafe(32)`). The 201 answer is the only one
-  that carries the secret, and `created_by` is the caller's `sub` when it is a UUID,
-  else null. \
+  random one is generated (`secrets.token_urlsafe(32)`). The 201 answer is the only
+  answer of this service that carries the secret (the secrets service's reveal routes
+  return it too, INTEG-HOOK-24), and `created_by` is the caller's `sub` when it is a
+  UUID, else null. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_principal_id`); `services/integration/app/schemas/webhook.py` (`WebhookCreated`) \
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_create_generates_secret_when_omitted`, `test_create_accepts_explicit_secret`); `services/integration/tests/test_webhooks_router_direct.py` (`test_create_webhook_direct_sets_created_by_from_sub`, `test_principal_id_none_on_malformed_sub`)
 - **INTEG-HOOK-6.** The list (newest first) and the single read never carry the secret;
@@ -371,7 +373,8 @@ and read each one's delivery history.
   redelivery of an event that has no row for the subscription delivers it normally. A
   delivery whose targets were loaded before the pause is not interrupted: it makes its
   remaining attempts and records its row. The change is logged with action
-  `webhook_active_changed`. \
+  `webhook_active_changed`. A resume of a subscription with no signing key is refused
+  with 409 (INTEG-HOOK-26). \
   Enforced in: `services/integration/app/routers/webhooks.py` (`update_webhook`); `services/integration/app/schemas/webhook.py` (`WebhookUpdate`); `services/integration/app/services/delivery.py` (`load_matching_targets`) \
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_patch_pauses_and_resumes_a_subscription`, `test_patch_requires_admin`, `test_patch_unknown_webhook_is_404`, `test_patch_refuses_anything_but_a_boolean_is_active`, `test_patch_keeps_the_delivery_ledger`, `test_paused_subscription_gets_no_new_event_and_nothing_queued`, `test_delivery_loaded_before_a_pause_finishes_its_attempts`); `services/integration/tests/test_webhooks_router_direct.py` (`test_create_webhook_direct_sets_created_by_from_sub`, `test_update_webhook_direct_toggles_is_active`, `test_update_webhook_direct_404_raises_http_exception`); `tests/integration/test_webhooks_flow.py` (`test_paused_webhook_receives_nothing_until_resumed`)
 - **INTEG-HOOK-10.** The delivery history of a subscription is returned newest first;
@@ -380,8 +383,60 @@ and read each one's delivery history.
   Enforced in: `services/integration/app/routers/webhooks.py` (`list_deliveries`) \
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_deliveries_endpoint_lists_ledger`, `test_deliveries_endpoint_404_for_missing_webhook`, `test_deliveries_endpoint_clamps_limit`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_deliveries_direct_orders_newest_first_and_returns_rows`)
 
+- **INTEG-HOOK-24.** A registration stores the signing key (the given `secret`, or the
+  generated one) in the secrets service before the subscription row is written: one
+  `POST /secrets` carrying the registering admin's own token, the secret named
+  `webhook-signing-key-<subscription id>`, of type `token`, with the data
+  `{"hmac_key": <key>}`. The row keeps only the new secret's id in `signing_key_id`; no
+  column of any integration table holds the key, and no answer of the integration
+  service other than the 201 carries it (INTEG-HOOK-5). The secrets service does: its
+  admin reveal `GET /secrets/{secret_id}/value` returns it to an admin (OPS-SECRET-7)
+  and its internal reveal to a caller with the internal token (OPS-SECRET-9); see
+  Limits by decision. When the secrets service cannot store it (unreachable, timed
+  out, or any answer but a 201 whose body carries a UUID `id`), the answer is 503
+  `Secrets service unavailable`, nothing is stored, and the log action is
+  `webhook_signing_key_store_failed`. When the commit of the row raises after the key
+  was stored, or the request is cancelled while the commit runs, a cleanup runs to its
+  end, shielded from cancellation, before the error or the cancellation propagates: it
+  rolls the session back and reads the row again by id. When no row is found the key is
+  deleted with the same token, and a delete that fails is logged with action
+  `webhook_signing_key_orphaned`, naming the secret. When the row is found (the commit
+  reached the database before the error) the key is kept and the log action is
+  `webhook_signing_key_kept`. When the read fails the key is kept and the log action is
+  `webhook_signing_key_orphaned`, naming the secret and the subscription id to check. \
+  Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_run_to_completion`, `_settle_unwritten_registration`, `_remove_orphaned_key`); `services/integration/app/services/signing_keys.py` (`store_signing_key`, `delete_signing_key`, `signing_key_name`, `SIGNING_KEY_FIELD`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_registration_stores_the_key_in_secrets_and_only_its_id_in_the_row`, `test_no_table_of_the_integration_schema_holds_the_key`, `test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_stored`, `test_a_row_that_cannot_be_written_removes_the_stored_key`, `test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_name`, `test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key`, `test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key`, `test_a_request_cancelled_at_the_commit_still_removes_the_stored_key`, `test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_and_propagates`, `test_store_posts_the_key_as_the_admin_and_returns_the_new_id`, `test_store_refuses_every_answer_but_a_201_with_an_id`)
+- **INTEG-HOOK-25.** A delete removes the subscription's signing key from the secrets
+  service before it deletes the row: one `DELETE /secrets/{signing_key_id}` carrying the
+  deleting admin's own token, where a 204 or a 404 (the key is already gone) counts as
+  removed. A 409 (a hypervisor references the secret, OPS-SECRET-13) answers 409 `The
+  signing key of this subscription is in use elsewhere in the secrets service; release
+  it there first, then delete the subscription again`, nothing is deleted, the log
+  action is `webhook_signing_key_in_use`, and the secrets service's detail is not
+  relayed. When the key cannot be removed for any other reason (unreachable, timed out,
+  or any other answer, a 401, a 403, every 5xx, and the secrets service's OPS-SECRET-14
+  refusal included), the answer is 503 `Secrets service unavailable`, nothing is
+  deleted, and the log action is `webhook_signing_key_delete_failed`. A row with no
+  `signing_key_id` (INTEG-HOOK-26) is deleted without a call. \
+  Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`, `SIGNING_KEY_IN_USE_DETAIL`); `services/integration/app/services/signing_keys.py` (`delete_signing_key`, `SigningKeyInUse`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delete_removes_the_key_then_the_row`, `test_delete_of_a_key_already_gone_still_deletes_the_row`, `test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed`, `test_delete_of_a_key_in_use_is_409_and_deletes_nothing`, `test_delete_of_a_row_without_a_key_id_calls_no_secrets_route`, `test_delete_direct_503_raises_with_the_fixed_detail`, `test_delete_sends_the_admin_token_and_accepts_204_and_404`, `test_delete_refuses_every_other_answer`)
+- **INTEG-HOOK-26.** Migration 0003 removes the keys stored in the integration schema
+  before issue #1106: it overwrites every stored key with an empty string, sets every
+  existing subscription's `is_active` to false, adds the nullable `signing_key_id`, and
+  drops the `secret` column. Those keys are not carried into the secrets service, so a
+  subscription registered before the upgrade stays paused with no `signing_key_id`. A
+  `PATCH` that resumes a subscription with no `signing_key_id` is refused with 409 `This
+  subscription has no signing key; delete it and register it again`, logged with action
+  `webhook_resume_refused`, before anything changes; pausing it is allowed. An admin
+  deletes it and registers the endpoint again, which issues a new key. The downgrade
+  restores the column with a fresh random value per row and keeps every row paused. \
+  Enforced in: `services/integration/migrations/versions/0003_webhook_signing_key_in_secrets.py` (`upgrade`, `downgrade`); `services/integration/app/routers/webhooks.py` (`update_webhook`, `NO_SIGNING_KEY_DETAIL`) \
+  Pinned by: `services/integration/tests/test_signing_key_migration.py` (`test_upgrade_drops_the_key_column_pauses_every_row_and_adds_the_key_id`, `test_upgrade_empties_every_stored_key_before_it_drops_the_column`, `test_downgrade_restores_a_fresh_random_key_per_row_and_keeps_rows_paused`); `services/integration/tests/test_webhook_signing_keys.py` (`test_resuming_a_subscription_without_a_key_is_409_and_changes_nothing`, `test_resuming_a_subscription_with_a_key_is_allowed`, `test_resume_direct_without_a_key_raises_before_any_change`)
+
 **Out of scope.** Changing a subscription's URL, event names, or description (the only
-update is `is_active`); rotating a secret other than by deleting and re-registering.
+update is `is_active`); rotating a signing key other than by deleting and re-registering
+(an admin can also replace or delete the stored secret through the secrets service's
+own routes, OPS-SECRET-11 and OPS-SECRET-12, which the next delivery reads).
 
 ### 8.4 Webhook delivery
 
@@ -402,7 +457,8 @@ and then recorded as dead without holding up anyone else.
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_load_matching_targets_filters_by_event_and_active`); `services/integration/tests/test_nats_consumer.py` (`test_handle_event_routes_health_transition_to_matching_subscription`, `test_handle_event_health_transition_not_delivered_to_reservation_only_subscription`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_for_health_transition`)
 - **INTEG-HOOK-12.** The POST body is the consumed message's exact bytes, with
   `Content-Type: application/json` and `X-HERD-Signature: sha256=<hex>`, the lowercase
-  hex HMAC-SHA256 of those bytes keyed by the subscription secret. \
+  hex HMAC-SHA256 of those bytes keyed by the subscription's signing key, read from the
+  secrets service for that delivery (INTEG-HOOK-27). \
   Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`); `services/common/herd_common/webhooks.py` (`sign_body`, `WEBHOOK_SIGNATURE_HEADER`) \
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_delivery_2xx_writes_delivered_row`, `test_sign_body_is_stable_and_verifiable`)
 - **INTEG-HOOK-13.** Each attempt is bounded by `WEBHOOK_DELIVERY_TIMEOUT_SECONDS`; a
@@ -442,7 +498,8 @@ and then recorded as dead without holding up anyone else.
   An unexpected error while delivering to one subscription (a ledger write that raises)
   is logged, the other subscriptions are still delivered, and the message is acked, so
   that subscription's event is not retried. By decision; see the comment in
-  `handle_event`. \
+  `handle_event`. The one delivery outcome that fails the message is a signing key that
+  could not be read (INTEG-HOOK-27). \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`handle_event`) \
   Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_swallows_unexpected_delivery_exception`)
 - **INTEG-HOOK-20.** An event without an `event` field, or with no matching subscription,
@@ -466,6 +523,40 @@ and then recorded as dead without holding up anyone else.
   `delivered`, so a redelivered event checks again. \
   Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`); `services/integration/app/services/destination.py` (`destination_allowed`, `DESTINATION_NOT_ALLOWED`) \
   Pinned by: `services/integration/tests/test_webhook_destinations.py` (`test_delivery_to_a_destination_not_allowed_is_failed_and_not_sent`, `test_delivery_to_an_internal_literal_is_failed`, `test_delivery_to_an_allowed_host_is_sent`, `test_failed_destination_row_is_retried_on_redelivery`)
+- **INTEG-HOOK-27.** After the destination check and before any POST, each delivery reads
+  the subscription's signing key from the secrets service through
+  `GET /internal/secrets/{signing_key_id}/value` with `INTERNAL_API_TOKEN` (10 second
+  timeout); nothing caches it. A key that is gone (no `signing_key_id`, a 404 or a 409
+  answer, a secret whose `name` is not `webhook-signing-key-<subscription id>`, or data
+  whose `hmac_key` is missing, not text, or empty) gets a `failed` row
+  with `attempts` 0, `response_status` null, and `last_error` `signing key not found`;
+  nothing is sent, the message is acked, and the log action is
+  `webhook_signing_key_missing`. A key that cannot be read now (the secrets service
+  unreachable or timed out, `INTERNAL_API_TOKEN` unset, or any other answer, a 401 or 403
+  for a refused token and every 5xx included, or a 200 body that is not a JSON object)
+  gets a `failed` row with `last_error` `signing key unavailable`; nothing is sent and the
+  log action is `webhook_signing_key_unavailable`. Once every delivery of that event has
+  finished, the handler raises `SigningKeyRetry`, so the message is NAK'd and redelivered
+  on the INTEG-CONSUME-8 schedule, and dead-lettered at the fifth delivery: the
+  redelivery skips each subscription already `delivered` (INTEG-HOOK-17) and POSTs again
+  to each whose row is `dead` or `failed` (INTEG-HOOK-15, INTEG-HOOK-23). With the
+  default `NATS_NAK_BACKOFF_SECONDS` of `1,5,15,60,120` the four NAKs ask for delays of
+  1, 5, 15, and 60 seconds, so the fifth and last delivery comes no sooner than 81
+  seconds after the first (the fifth entry is not used); a key still unreadable then
+  leaves the `failed` row, and no HERD service reads the dead-letter subject back. No
+  delivery is ever signed with an empty or placeholder key. The read, the store, and the
+  delete each use a 10 second timeout for every phase (connect, read, write, and pool). \
+  Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`, `SIGNING_KEY_NOT_FOUND`, `SIGNING_KEY_UNAVAILABLE`, `KEY_UNAVAILABLE`); `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `SigningKeyMissing`, `SigningKeyUnavailable`, `SECRETS_TIMEOUT_SECONDS`); `services/integration/app/services/nats_consumer.py` (`handle_event`, `SigningKeyRetry`, `NATS_NAK_BACKOFF_SECONDS`, `NATS_MAX_DELIVER`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it`, `test_a_key_that_is_gone_fails_the_delivery_without_sending`, `test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_for_a_retry`, `test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_what_is_owed`, `test_a_key_still_unavailable_at_the_last_delivery_is_dead_lettered`, `test_a_missing_key_does_not_nak_the_event`, `test_a_refused_destination_reads_no_key`, `test_fetch_reads_the_internal_route_with_the_internal_token_only`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_fetch_without_a_key_id_is_missing_and_sends_nothing`, `test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing`, `test_store_posts_the_key_as_the_admin_and_returns_the_new_id`, `test_delete_sends_the_admin_token_and_accepts_204_and_404`); `tests/integration/test_webhooks_flow.py` (`test_signing_key_lives_in_the_secrets_service`)
+- **INTEG-HOOK-28.** No log line, ledger row, or exception message of the integration
+  service, and no answer of it other than the registration's 201, carries a signing key
+  (the secrets service's reveal routes do, INTEG-HOOK-24): a failure to store, read, or
+  remove one is
+  logged and raised with a fixed reason only (an HTTP status, a transport exception's
+  class name, or a fixed code), and the exceptions of `signing_keys` carry neither a
+  cause nor a context. \
+  Enforced in: `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `store_signing_key`, `delete_signing_key`); `services/integration/app/routers/webhooks.py` (`create_webhook`, `delete_webhook`); `services/integration/app/services/nats_consumer.py` (`SigningKeyRetry`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_no_log_record_of_a_full_cycle_holds_the_key`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_store_refuses_every_answer_but_a_201_with_an_id`, `test_the_retry_exception_carries_fixed_text_only`)
 
 **Out of scope.** The JetStream transport and its redelivery timing
 (`operations-and-observability.md`); a receiver's own deduplication, which
@@ -589,11 +680,13 @@ registered by `services/integration/app/main.py`; `docker-compose.override.yml`.
   Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_echo_receiver_reports_received_byte_count`, `test_echo_receiver_delay_ms_sleeps_and_is_clamped`, `test_echo_receiver_refuses_a_request_that_came_through_the_gateway`, `test_echo_receiver_accepts_a_direct_in_network_delivery`); `tests/integration/test_webhooks_flow.py` (`test_echo_sink_is_closed_through_the_gateway`, `test_webhook_delivered_exactly_once`)
 - **INTEG-SINK-3.** The sink counts each arrival by the body's string `event_id` before
   any delay, keeps at most 1000 ids (oldest dropped), ignores bodies without one, and
-  `GET /webhooks/echo/hits?event_id` answers `{event_id, count}` to an admin or
+  records the distinct `X-HERD-Signature` values each id arrived with, in arrival order,
+  at most 16 per id (oldest dropped, and dropped with the id). `GET
+  /webhooks/echo/hits?event_id` answers `{event_id, count, signatures}` to an admin or
   superadmin only (INTEG-HOOK-1's gate; any other role is 403, no token is refused)
-  (#1107). \
-  Enforced in: `services/integration/app/routers/webhooks.py` (`_record_sink_hit`, `echo_hits`, `require_admin`, `_SINK_HITS_MAX_KEYS`) \
-  Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_echo_receiver_counts_arrivals_per_event_id`, `test_echo_receiver_ignores_bodies_without_a_string_event_id`, `test_echo_receiver_hit_table_is_bounded`, `test_echo_hits_requires_an_admin_token`); `tests/integration/test_webhooks_flow.py` (`test_echo_sink_is_closed_through_the_gateway`); `tests/integration/test_webhook_slow_receiver_live.py` (`test_slow_receiver_gets_the_event_exactly_once`)
+  (#1107, #1106). \
+  Enforced in: `services/integration/app/routers/webhooks.py` (`_record_sink_hit`, `echo_hits`, `require_admin`, `_SINK_HITS_MAX_KEYS`, `_SINK_SIGNATURES_MAX_PER_EVENT`) \
+  Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_echo_receiver_counts_arrivals_per_event_id`, `test_echo_receiver_records_each_distinct_signature_per_event_id`, `test_echo_receiver_accepts_a_direct_in_network_delivery`, `test_echo_receiver_ignores_bodies_without_a_string_event_id`, `test_echo_receiver_hit_table_is_bounded`, `test_echo_hits_requires_an_admin_token`); `tests/integration/test_webhooks_flow.py` (`test_echo_sink_is_closed_through_the_gateway`, `test_signing_key_lives_in_the_secrets_service`); `tests/integration/test_webhook_slow_receiver_live.py` (`test_slow_receiver_gets_the_event_exactly_once`)
 - **INTEG-SINK-4.** The development and test stack pins integration's
   `NATS_ACK_WAIT_SECONDS` to 4, and only integration's, so a live test's slow receiver
   outlasts `ack_wait` inside the test time limit. \
@@ -1039,7 +1132,10 @@ kinds on the Settings page.
 | 401 | `Invalid subject in token` | a notification route with a `sub` that is not a UUID | INTEG-INAPP-2 |
 | 403 | `Admin or superadmin role required` | a webhook route without an admin role | INTEG-HOOK-1 |
 | 404 | `Webhook not found` | unknown subscription on read, pause or resume, delete, or deliveries | INTEG-HOOK-6, INTEG-HOOK-7, INTEG-HOOK-9, INTEG-HOOK-10 |
+| 409 | `This subscription has no signing key; delete it and register it again` | a webhook PATCH resuming a subscription with no signing key | INTEG-HOOK-26 |
+| 409 | `The signing key of this subscription is in use elsewhere in the secrets service; release it there first, then delete the subscription again` | a webhook delete whose key the secrets service refused to remove with 409 | INTEG-HOOK-25 |
 | 422 | `target_url must resolve to a public address` | a webhook destination whose host is not public, not allowlisted, or does not resolve | INTEG-HOOK-2 |
+| 503 | `Secrets service unavailable` | a webhook registration whose signing key the secrets service did not store, or a webhook delete whose key it did not remove for any reason but a 409 | INTEG-HOOK-24, INTEG-HOOK-25 |
 | 404 | `Notification not found` | unknown or foreign notification on mark read or delete | INTEG-INAPP-6, INTEG-INAPP-9 |
 | 422 | validation list, each item exactly `{type, loc, msg}` | a facade body that fails `V1ReservationRequest`; a facade reservation id that is not a UUID; a webhook body with a bad URL, unknown or empty event types, or an over-long field; a webhook PATCH body that is not exactly a boolean `is_active`; a facade list or notification list parameter out of range | INTEG-FACADE-4, INTEG-FACADE-6, INTEG-FACADE-15, INTEG-HOOK-2, INTEG-HOOK-3, INTEG-HOOK-9, INTEG-INAPP-3 |
 | upstream status | upstream `detail`, body, or text | reservations refused a facade call | INTEG-FACADE-12, INTEG-FACADE-13 |
@@ -1057,6 +1153,8 @@ the log action.
 | acked, dead-lettered | `nats_dlq_exhausted` | a handler error at the fifth delivery | INTEG-CONSUME-8, INTEG-NCONSUME-8 |
 | acked, ledger row `dead` | `webhook_delivery_dead` | every POST attempt to a receiver failed | INTEG-HOOK-14 |
 | acked, ledger row `failed` | `webhook_destination_refused` | the destination was not allowed when the delivery was due | INTEG-HOOK-23 |
+| acked, ledger row `failed` | `webhook_signing_key_missing` | the subscription's signing key is gone | INTEG-HOOK-27 |
+| nacked with delay (dead-lettered at the fifth delivery), ledger row `failed` | `webhook_signing_key_unavailable`, then `nats_message_nak` | the subscription's signing key could not be read | INTEG-HOOK-27 |
 | acked, nothing sent | `notification_deduped` | the user or channel already has this event | INTEG-INAPP-1, INTEG-OUT-3 |
 | acked, channel skipped | `outbound_dispatch_failed` | an email, chat, or webhook-channel send failed | INTEG-OUT-4 |
 
@@ -1067,6 +1165,8 @@ the log action.
 | Out (integration) | reservations | `POST /`, `GET /`, `GET /{id}`, `DELETE /{id}`, `PUT /{id}/release`, `GET /{id}/wiring-status` (caller's JWT, 10 s) | every facade route | Fail closed: 503 (INTEG-FACADE-14); a refusal is relayed (INTEG-FACADE-12) |
 | Out (integration) | external receiver | `POST <target_url>` (`WEBHOOK_DELIVERY_TIMEOUT_SECONDS` per attempt, redirects not followed) | deliver an event | Retried, then a `dead` row; never fails the message (INTEG-HOOK-14, INTEG-HOOK-19); a destination not allowed is a `failed` row with no POST (INTEG-HOOK-23) |
 | Out (integration) | DNS | resolve the `target_url` host at registration and before each delivery | the destination rule | Fail closed: 422 at registration, a `failed` row at delivery (INTEG-HOOK-2, INTEG-HOOK-23) |
+| Out (integration) | secrets | `POST /secrets`, `DELETE /secrets/{id}` (the admin's own token, 10 s) | store and remove a webhook signing key | Fail closed: nothing stored or deleted; 503, or 409 with fixed wording for a delete the secrets service refuses with 409 (INTEG-HOOK-24, INTEG-HOOK-25) |
+| Out (integration) | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s), not cached | read a signing key for one delivery | Fail closed: nothing sent; a key that is gone is a `failed` row, a key that cannot be read is a `failed` row and a NAK (INTEG-HOOK-27) |
 | Out (notifications) | auth | `GET /internal/admins` (internal token, 5 s), cached | health recipients | Fail open: no admin recipients for that event, not cached (INTEG-HEALTH-4, INTEG-HEALTH-5) |
 | Out (notifications) | reservations | `GET /internal/active-users?device_id` (internal token, 5 s) | health recipients | Fail open: no holder recipients (INTEG-HEALTH-6) |
 | Out (notifications) | user-profile | `GET /preferences/internal?user_id` (internal token, 5 s), cached | a recipient's preferences | Fail open: defaults for that event, not cached (INTEG-PREFS-6, INTEG-PREFS-7) |
@@ -1088,12 +1188,13 @@ the log action.
 | `NATS_ACK_WAIT_SECONDS` (both) | `30` | In-flight window of every durable here; the override pins integration's to `4` (INTEG-SINK-4); below 2 refuses to start |
 | `NATS_NAK_BACKOFF_SECONDS` (both) | `1,5,15,60,120` | Delay before each redelivery of a nacked message |
 | `RESERVATIONS_SERVICE_URL` (both) | `http://reservations:8000` | The facade's upstream; notifications' holder lookup |
+| `SECRETS_SERVICE_URL` (integration) | `http://secrets:8000` | Where webhook signing keys are stored, read, and removed (INTEG-HOOK-24, INTEG-HOOK-25, INTEG-HOOK-27) |
 | `PREFERENCES_CACHE_TTL_SECONDS` (notifications) | `30` | Cache for preferences and contacts |
 | `HEALTH_NOTIFY_ADMIN_CACHE_TTL_SECONDS` (notifications) | `60` | Cache for the admin list |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`, `SMTP_TIMEOUT_SECONDS`, `EMAIL_FROM` (notifications) | empty, `587`, empty, empty, `true`, `10`, empty | Email transport (INTEG-OUT-2, INTEG-OUT-7) |
 | `CHAT_WEBHOOK_URL`, `CHAT_TIMEOUT_SECONDS` (notifications) | empty, `10` | Chat transport |
 | `OUTBOUND_WEBHOOK_URL`, `WEBHOOK_SIGNING_SECRET`, `WEBHOOK_TIMEOUT_SECONDS` (notifications) | empty, empty, `10` | Instance-level webhook channel |
-| `INTERNAL_API_TOKEN` (notifications) | empty | Token for every internal call notifications makes |
+| `INTERNAL_API_TOKEN` (notifications, integration) | empty | Token for every internal call notifications makes, and for integration's signing key reads (INTEG-HOOK-27) |
 
 Fixed in code, not configurable: five deliveries before a dead letter; one message per
 fetch with a 5 second wait; the facade's 10 second upstream timeout; webhook retry delays
@@ -1104,8 +1205,8 @@ calls in notifications; the 20-item bell list and its 30 second unread poll.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhooks_router_direct.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in section 8.13 | In-memory SQLite, upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
-| Functional (through the service API) | the httpx-against-the-app tests in `test_facade.py`, `test_webhooks.py`, and `services/notifications/tests/test_router.py`; `services/notifications/tests/test_functional_dispatch_path.py` | The facade's upstream is a stubbed transport |
+| Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhook_signing_keys.py`, `test_signing_key_migration.py`, `test_webhooks_router_direct.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in section 8.13 | In-memory SQLite, except `test_webhook_signing_keys.py`, which uses a file-backed SQLite database with a connection per session because its fan-out tests run two deliveries at once; upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
+| Functional (through the service API) | the httpx-against-the-app tests in `test_facade.py`, `test_webhooks.py`, `test_webhook_signing_keys.py`, and `services/notifications/tests/test_router.py`; `services/notifications/tests/test_functional_dispatch_path.py` | The facade's upstream is a stubbed transport; the secrets service is the in-memory `FakeSecretsService` of `services/integration/tests/conftest.py` |
 | Integration (running stack) | `tests/integration/test_v1_facade.py`, `test_webhooks_flow.py`, `test_webhook_slow_receiver_live.py`, `test_notifications_flow.py`, `test_notification_channels_flow.py`, `test_reservation_failed_notification.py`, `test_health_alerting_flow.py`, `test_nats_consumer_configs_live.py`; `tests/contract/test_openapi_schema.py` | The health tests publish the event straight to `HERD_HEALTH` with a fresh `event_id` rather than driving the poller. The slow-receiver test binds a peer consumer and flakes on a stack other sessions use |
 | Stress and load | `tests/load/locustfile.py` (`NotificationUser`: unread count, list, preference reads and writes) | Nothing loads the facade, webhook fan-out, or the consumers |
 | Browser end-to-end | `tests/e2e/test_notifications_bell.py`, `tests/e2e/test_settings_page.py` | `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`) clicks mark read; nothing clicks delete in a browser; the facade and webhooks have no interface |
@@ -1148,8 +1249,27 @@ None at present.
   #597.
 - A health event whose recipients cannot be resolved is lost (INTEG-HEALTH-7). Recorded
   in the docstring of `services/notifications/app/services/health_recipients.py`.
-- The webhook subscription secret is stored in the integration schema as given, because
-  every signature needs it. Recorded in the comment on `WebhookSubscription.secret`.
+- Signing keys stored before migration 0003 are not moved into the secrets service: the
+  subscriptions are paused and must be registered again (INTEG-HOOK-26), because those
+  keys are also in every backup and write-ahead log taken before the upgrade. The
+  migration cannot remove them from those copies. Recorded in the migration's docstring.
+- A webhook's signing key is an ordinary secret in the secrets service, so an admin can
+  list, reveal (`GET /secrets/{secret_id}/value`, OPS-SECRET-7), replace, or delete it
+  through that service's routes (OPS-SECRET-5 to OPS-SECRET-12), and a caller with the
+  internal token can read it (OPS-SECRET-9). Recorded in the docstring of
+  `services/integration/app/services/signing_keys.py`.
+- The cleanup after a registration commit that raised or was cancelled (INTEG-HOOK-24)
+  decides by reading the row again. When that read fails the key is kept and logged
+  `webhook_signing_key_orphaned`, because deleting the key of a written row would turn
+  every delivery to it into `signing key not found`; an admin checks for the named
+  subscription and deletes the secret when it does not exist. When the connection was
+  lost while the server was still completing the commit, the read can run before that
+  commit is visible, find no row, and delete the key of a row that then exists; every
+  delivery to that subscription is `signing key not found` until it is deleted and
+  registered again. Recorded in the docstring of `_settle_unwritten_registration`.
+- A webhook delete and the cleanup of a failed registration need the secrets service,
+  and through its delete guard (OPS-SECRET-14) the inventory service, to be reachable
+  (INTEG-HOOK-25). Recorded in the docstring of `delete_webhook`.
 - Chat and the outbound webhook are instance-level destinations with no per-user
   credentials. Recorded in `FEATURES.md` (Notifications and dispatch channels).
 

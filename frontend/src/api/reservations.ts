@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import toast from "react-hot-toast";
 import type {
@@ -28,6 +29,15 @@ import type {
 import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import apiClient from "./client";
+import {
+  FirstSeenInFlight,
+  newestInFlightSince,
+  pollWhileInFlight,
+  reservationInFlightSince,
+  wiringInFlightSince,
+  wiringRowsInFlight,
+  type WiringPollContext,
+} from "@/lib/statusPolling";
 import {
   errorDetail,
   hasFields,
@@ -138,13 +148,26 @@ export function useCalendarReservations(params: CalendarQueryParams) {
  * Exactly the reservation named, read by id (issue #1319), never found by
  * scanning a page of the caller's list. Keyed `["reservations", id]`, so every
  * mutation that invalidates `["reservations"]` refreshes it. Disabled (no
- * request) without an id.
+ * request) without an id. With `pollWhileInFlight`, it refreshes while the
+ * reservation has a transition in flight (issue #1331,
+ * `reservationInFlightSince`), every `STATUS_POLL_INTERVAL_MS` and every
+ * `STATUS_POLL_SLOW_INTERVAL_MS` once that transition is older than
+ * `STATUS_POLL_STALE_THRESHOLD_MS`; the detail modal asks for that, the
+ * topology editor does not. The route answers only the owner (an admin gets
+ * 404 on anyone else's), so the detail modal passes a null id, and makes no
+ * request, for a reservation the caller does not own.
  */
-export function useReservation(id: string | null | undefined) {
+export function useReservation(
+  id: string | null | undefined,
+  options?: { pollWhileInFlight?: boolean },
+) {
   return useQuery({
     queryKey: ["reservations", id ?? ""],
     queryFn: () => fetchReservation(id!),
     enabled: !!id,
+    refetchInterval: options?.pollWhileInFlight
+      ? pollWhileInFlight((reservation: Reservation) => reservationInFlightSince(reservation))
+      : false,
   });
 }
 
@@ -170,6 +193,13 @@ export function usePaginatedReservations(
     queryFn: () => fetchPaginatedReservations(skip, limit, all, sort, filters),
     placeholderData: keepPreviousData,
     enabled: options?.enabled ?? true,
+    // Issue #1331: the page refreshes itself while any row it lists has a
+    // transition in flight, and stops once none has; the query key, and so
+    // the page, sort, and filters, stay as they are. It slows down only once
+    // every such row has been in flight past the threshold.
+    refetchInterval: pollWhileInFlight((page: PaginatedResponse<Reservation>) =>
+      newestInFlightSince(page.items.map((reservation) => reservationInFlightSince(reservation))),
+    ),
   });
 }
 
@@ -504,11 +534,33 @@ export async function retryReservationWiring(
   return resp.data;
 }
 
-export function useReservationWiringStatus(reservationId: string | null | undefined) {
+/**
+ * The Wiring tab's rows. With a `poll` context it refreshes while
+ * `wiringInFlightSince` says work is in flight (issue #1331): the reservation
+ * itself is in flight, a row has a status outside
+ * `WIRING_ROW_STATUSES_AT_REST`, or a saved fork version is newer than the one
+ * execution last applied; every `STATUS_POLL_INTERVAL_MS`, and every
+ * `STATUS_POLL_SLOW_INTERVAL_MS` once all of it is older than
+ * `STATUS_POLL_STALE_THRESHOLD_MS`. A row carries no timestamp for its status,
+ * so the hook remembers when it first saw the rows in flight; that memory
+ * survives refetches, and resets when the rows come to rest or the
+ * reservation id changes.
+ */
+export function useReservationWiringStatus(
+  reservationId: string | null | undefined,
+  poll?: WiringPollContext,
+) {
+  const [rowsSeenInFlight] = useState(() => new FirstSeenInFlight());
+  const id = reservationId ?? "";
   return useQuery({
-    queryKey: wiringStatusKey(reservationId ?? ""),
+    queryKey: wiringStatusKey(id),
     queryFn: () => fetchReservationWiringStatus(reservationId!),
     enabled: !!reservationId,
+    refetchInterval: poll
+      ? pollWhileInFlight((wiring: WiringStatusResponse) =>
+          wiringInFlightSince(wiring, poll, rowsSeenInFlight.since(id, wiringRowsInFlight(wiring))),
+        )
+      : false,
   });
 }
 

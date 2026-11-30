@@ -42,7 +42,12 @@ import {
 } from "@/lib/reservationFilters";
 import type { ReservationFilterState, ReservationPeriod } from "@/lib/reservationFilters";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
-import { ROW_PRIMARY_CONTROL_CLASS, reservationOpenLabel, rowClick } from "@/lib/rowNavigation";
+import {
+  ROW_PRIMARY_CONTROL_CLASS,
+  reservationConfirmName,
+  reservationOpenLabel,
+  rowClick,
+} from "@/lib/rowNavigation";
 import { Pagination } from "@/components/ui/Pagination";
 import { FilterSelect, ListFilterLayout, ListFilterPanel } from "@/components/ui/ListFilterPanel";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -204,18 +209,11 @@ function ReservationRow({
         </div>
       </td>
       <td className="px-2.5 py-3 text-sm whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+        {/* Cancel comes first, as in the detail modal: a list refresh
+            (issue #1331) that adds Release never moves Cancel, so a click
+            aimed at Cancel cannot land on Release, which has no confirm. */}
         {(mayRelease || mayCancel) && (
           <div className="flex gap-1">
-            {mayRelease && (
-              <button
-                onClick={() => release.mutate(reservation.id)}
-                disabled={release.isPending}
-                aria-label={`Release reservation ${shortId}`}
-                className="text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 disabled:opacity-50"
-              >
-                Release
-              </button>
-            )}
             {mayCancel && (
               <button
                 onClick={() => setConfirmCancelOpen(true)}
@@ -226,12 +224,22 @@ function ReservationRow({
                 Cancel
               </button>
             )}
+            {mayRelease && (
+              <button
+                onClick={() => release.mutate(reservation.id)}
+                disabled={release.isPending}
+                aria-label={`Release reservation ${shortId}`}
+                className="text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 disabled:opacity-50"
+              >
+                Release
+              </button>
+            )}
           </div>
         )}
         <ConfirmDialog
           open={confirmCancelOpen}
           title="Cancel Reservation"
-          description="Cancel this reservation? This releases its devices and cannot be undone."
+          description={`Cancel reservation ${reservationConfirmName(shortId, reservation.purpose)}? This releases its devices and cannot be undone.`}
           confirmLabel="Cancel reservation"
           cancelLabel="Keep reservation"
           destructive

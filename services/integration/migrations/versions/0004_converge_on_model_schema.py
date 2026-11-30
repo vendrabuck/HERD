@@ -21,8 +21,8 @@ row. Every lock taken here, at most ACCESS EXCLUSIVE (which blocks the table's r
 and writes), is held for the rest of this service's upgrade transaction: `alembic
 upgrade head` runs every pending revision in one transaction and commits at the end.
 
-Revision ID: 0003
-Revises: 0002
+Revision ID: 0004
+Revises: 0003
 Create Date: 2026-11-30 00:00:00.000000
 """
 
@@ -30,8 +30,8 @@ import os
 
 from alembic import op
 
-revision = "0003"
-down_revision = "0002"
+revision = "0004"
+down_revision = "0003"
 branch_labels = None
 depends_on = None
 

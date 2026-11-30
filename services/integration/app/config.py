@@ -13,6 +13,11 @@ class Settings(HerdBaseSettings):
     algorithm: JwtAlgorithm = "HS256"
     cors_origins: str = ""
     reservations_service_url: str = "http://reservations:8000"
+    # Webhook signing keys live in the secrets service (issue #1106, ADR 0003):
+    # create and delete forward the admin's token; the delivery path reads a key
+    # through the internal route with INTERNAL_API_TOKEN.
+    secrets_service_url: str = "http://secrets:8000"
+    internal_api_token: str = ""
 
     # Outbound webhook delivery (issue #33, phase 4).
     nats_url: str = "nats://nats:4222"

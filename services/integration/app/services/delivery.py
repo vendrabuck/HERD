@@ -13,6 +13,16 @@ fixed text `destination not allowed` and is not retried. Redirects are not
 followed: a 3xx answer is a failed attempt like any other non-2xx. The ledger's
 `last_error` carries only `upstream answered HTTP <status>` or
 `delivery failed (<ClassName>)`; the full error text goes to the log message.
+
+After the destination check and before any POST the subscription's signing key is
+read from the secrets service (app/services/signing_keys.py, issue #1106); nothing
+is ever signed with an empty or placeholder key. A key that is gone or holds no
+usable value gets a `failed` row with the fixed text `signing key not found` and is
+not retried. A key that cannot be read now (the secrets service unreachable, slow,
+or failing) gets a `failed` row with the fixed text `signing key unavailable`, and
+`deliver_one` returns KEY_UNAVAILABLE, on which `handle_event` fails the message so
+JetStream redelivers it after the NAK delay; a redelivery skips every subscription
+already `delivered` (INTEG-HOOK-17).
 """
 
 import logging
@@ -28,6 +38,7 @@ from sqlalchemy.exc import IntegrityError
 from app.config import settings
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.services.destination import DESTINATION_NOT_ALLOWED, destination_allowed, target_host
+from app.services.signing_keys import SigningKeyMissing, SigningKeyUnavailable, fetch_signing_key
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +46,12 @@ logger = logging.getLogger(__name__)
 # the per-attempt cap is the caller-supplied timeout.
 RETRY_INITIAL_DELAY = 0.5
 RETRY_MAX_DELAY = 5.0
+
+# Ledger text when the signing key cannot be used (issue #1106).
+SIGNING_KEY_NOT_FOUND = "signing key not found"
+SIGNING_KEY_UNAVAILABLE = "signing key unavailable"
+# deliver_one's outcome when the key could not be read now: the event is retried.
+KEY_UNAVAILABLE = "key_unavailable"
 
 
 @dataclass(frozen=True)
@@ -44,7 +61,8 @@ class Target:
 
     id: object
     target_url: str
-    secret: str
+    # The secrets-service id of the subscription's signing key, never the key.
+    signing_key_id: object
 
 
 async def load_matching_targets(session_factory, event_name: str) -> list[Target]:
@@ -65,7 +83,7 @@ async def load_matching_targets(session_factory, event_name: str) -> list[Target
             .all()
         )
     return [
-        Target(id=r.id, target_url=r.target_url, secret=r.secret)
+        Target(id=r.id, target_url=r.target_url, signing_key_id=r.signing_key_id)
         for r in rows
         if event_name in (r.event_types or [])
     ]
@@ -83,7 +101,9 @@ async def deliver_one(
 ) -> str:
     """Deliver one event to one subscription, recording the outcome.
 
-    Returns "skipped" (already delivered), "delivered", or "dead". Each POST is
+    Returns "skipped" (already delivered), "delivered", "dead", "failed" (the
+    destination is not allowed, or the signing key is gone), or KEY_UNAVAILABLE
+    (the signing key could not be read now; nothing was sent). Each POST is
     bounded by `timeout`, so a slow receiver cannot stall the other concurrent
     deliveries or the consumer loop. Transient failures (timeouts, connection
     errors, non-2xx) are retried up to `attempts`; on exhaustion a `dead` ledger
@@ -121,7 +141,48 @@ async def deliver_one(
                 last_error=DESTINATION_NOT_ALLOWED,
             )
 
-        signature = sign_body(body, target.secret)
+        try:
+            signing_value = await fetch_signing_key(target.signing_key_id, target.id)
+        except SigningKeyMissing as exc:
+            logger.warning(
+                "Webhook delivery to subscription %s not sent: its signing key is gone (%s)",
+                target.id,
+                exc.reason,
+                extra={"action": "webhook_signing_key_missing"},
+            )
+            return await _record(
+                session,
+                existing,
+                target,
+                event_id,
+                event_type,
+                status="failed",
+                attempts=0,
+                response_status=None,
+                last_error=SIGNING_KEY_NOT_FOUND,
+            )
+        except SigningKeyUnavailable as exc:
+            logger.warning(
+                "Webhook delivery to subscription %s not sent: its signing key could not "
+                "be read (%s); the event will be retried",
+                target.id,
+                exc.reason,
+                extra={"action": "webhook_signing_key_unavailable"},
+            )
+            await _record(
+                session,
+                existing,
+                target,
+                event_id,
+                event_type,
+                status="failed",
+                attempts=0,
+                response_status=None,
+                last_error=SIGNING_KEY_UNAVAILABLE,
+            )
+            return KEY_UNAVAILABLE
+
+        signature = sign_body(body, signing_value)
         headers = {
             "Content-Type": "application/json",
             WEBHOOK_SIGNATURE_HEADER: signature,

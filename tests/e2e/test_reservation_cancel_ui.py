@@ -103,6 +103,8 @@ def test_cancel_dialog_keep_leaves_reservation_active(
     assert title.text == "Cancel Reservation"
     desc = dialog.find_element(By.TAG_NAME, "p")
     assert "cannot be undone" in desc.text
+    # The confirm names the reservation it cancels (RES-CANCEL-8).
+    assert desc.text.startswith(f"Cancel reservation {transient_reservation['id'][:8]}")
 
     dialog.find_element(By.XPATH, ".//button[normalize-space()='Keep reservation']").click()
     _wait_dialog_closed(admin_browser)

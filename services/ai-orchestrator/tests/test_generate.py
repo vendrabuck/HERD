@@ -16,9 +16,9 @@ from app.database import Base, engine
 from app.main import app
 from app.routes import generate as generate_module
 from app.routes.generate import _inventory_provider, _read_uploads
+from app.services import _tgz_child, usage_repo
 from app.services import extractor as extractor_module
 from app.services import generator as generator_module
-from app.services import usage_repo
 from app.services.ai_client import (
     AI_NOT_CONFIGURED_DETAIL,
     AI_PROVIDER_UNREACHABLE_DETAIL,
@@ -36,6 +36,8 @@ from fastapi import HTTPException
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from tests._tgz_helpers import child_wrapper
 
 _USER_ID = str(uuid.uuid4())
 _TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -858,6 +860,14 @@ async def test_generate_returns_409_when_inventory_shifts(async_client, monkeypa
     assert "Inventory shifted" in resp.json()["detail"]
 
 
+# The exact 409 text (AI-GEN-4, issue #1334): true for every role, since the
+# summary covers only what the caller can see, and it names no seed command.
+NO_AVAILABLE_TEMPLATES_TEXT = (
+    "No device templates with available devices that you can see. "
+    "An administrator can add devices or give you access to a device group."
+)
+
+
 async def test_generate_409_when_inventory_has_no_templates(async_client, monkeypatch):
     # No templates at all: guard must fire before the AI is ever called.
     _override_inventory({})
@@ -866,7 +876,7 @@ async def test_generate_409_when_inventory_has_no_templates(async_client, monkey
     async with async_client as client:
         resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
     assert resp.status_code == 409
-    assert "No device templates with available devices" in resp.json()["detail"]
+    assert resp.json()["detail"] == NO_AVAILABLE_TEMPLATES_TEXT
 
 
 async def test_generate_409_when_templates_have_no_available_devices(async_client, monkeypatch):
@@ -877,7 +887,7 @@ async def test_generate_409_when_templates_have_no_available_devices(async_clien
     async with async_client as client:
         resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
     assert resp.status_code == 409
-    assert "No device templates with available devices" in resp.json()["detail"]
+    assert resp.json()["detail"] == NO_AVAILABLE_TEMPLATES_TEXT
 
 
 async def test_generate_forwards_file_context_to_ai(async_client, monkeypatch):
@@ -1583,14 +1593,14 @@ async def test_generate_tgz_from_git_archive_reaches_the_provider(async_client, 
 
 
 async def test_generate_tgz_of_consecutive_headers_that_recurse_answers_400(
-    async_client, monkeypatch
+    async_client, monkeypatch, tmp_path
 ):
     """A tgz of as many consecutive pax extended headers as the recursion limit makes
-    tarfile recurse past it. The RecursionError is raised in the worker thread the
-    extraction runs in, and the route answers the upload path's 400 with the
-    unreadable-archive detail naming that class; before it was caught there, a 1.8 KB
-    upload of 400 such headers was an unhandled 500. Neither inventory nor the provider
-    is called."""
+    tarfile recurse past it. The RecursionError is raised in the capped child the tgz
+    is read in (issue #1409), never in the service process, and the route answers the
+    upload path's 400 with the unreadable-archive detail naming that class; before it
+    was caught, a 1.8 KB upload of 400 such headers was an unhandled 500. Neither
+    inventory nor the provider is called."""
     pax = tarfile.TarInfo("././@PaxHeader")
     pax.type = tarfile.XHDTYPE
     pax.size = 13
@@ -1601,19 +1611,20 @@ async def test_generate_tgz_of_consecutive_headers_that_recurse_answers_400(
     data = _tgz_of_tar_bytes(record * sys.getrecursionlimit() + member)
     assert len(data) < 8 * 1024
     # Each 512-byte header block counts against the 64 KiB member-header ceiling, so a
-    # run this long would hit it before tarfile recurses; raise it here so this test
-    # still reaches the RecursionError path the route must map to 400.
-    monkeypatch.setattr(extractor_module, "MAX_TGZ_MEMBER_HEADER_BYTES", 64 * MAX_TAR_READ_BYTES)
+    # run this long would hit it before tarfile recurses; raise it inside the child
+    # (the real child, loaded by a wrapper) so this test still reaches the
+    # RecursionError path the route must map to 400.
+    monkeypatch.setattr(
+        extractor_module,
+        "_TGZ_CHILD_PATH",
+        child_wrapper(tmp_path, f"child.MAX_TGZ_MEMBER_HEADER_BYTES = {64 * MAX_TAR_READ_BYTES}\n"),
+    )
 
-    # The real extraction, unchanged; this only notes which thread ran it.
-    ran_in: list[threading.Thread] = []
-    real_extract_one = extractor_module._extract_one
+    # The walk never runs in this process.
+    def not_here(*_args, **_kwargs):
+        raise AssertionError("the tgz was walked in the service process")
 
-    def recording_extract_one(raw, remaining_budget):
-        ran_in.append(threading.current_thread())
-        return real_extract_one(raw, remaining_budget)
-
-    monkeypatch.setattr(extractor_module, "_extract_one", recording_extract_one)
+    monkeypatch.setattr(_tgz_child, "read_tgz_text", not_here)
     app.dependency_overrides[get_ai_client] = lambda: _ExplodingAI()
     calls = _override_inventory({"EX3400": 4})
 
@@ -1622,8 +1633,35 @@ async def test_generate_tgz_of_consecutive_headers_that_recurse_answers_400(
     assert resp.status_code == 400
     assert resp.json()["detail"] == "Failed to read tgz archive (RecursionError)"
     assert calls["n"] == 0
-    assert len(ran_in) == 1
-    assert ran_in[0] is not threading.current_thread()
+
+
+async def test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_charged(
+    async_client, monkeypatch
+):
+    """Issue #1409: a tgz whose walk needs more memory than the child's address space
+    allows (the limit is lowered here so an honest archive with a raised character
+    budget passes it) answers the upload path's 400 with a fixed detail, is charged
+    against the quota like a PDF read at a limit, and calls neither inventory nor the
+    provider. The service process is the one answering, so it survived the read."""
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 100_000)
+    monkeypatch.setattr(config_module.settings, "upload_max_extracted_chars", 10_000_000)
+    monkeypatch.setattr(extractor_module, "TGZ_ADDRESS_SPACE_BYTES", 32 * 1024 * 1024)
+    content = "\U0001f600".encode() * 1_200_000
+    data = _tgz_of_tar_bytes(_tar_member("big.log", content))
+    assert len(data) < 64 * 1024
+    app.dependency_overrides[get_ai_client] = lambda: _ExplodingAI()
+    calls = _override_inventory({"EX3400": 4})
+
+    resp = await _post_one_tgz(async_client, data)
+
+    assert resp.status_code == 400
+    assert resp.json()["detail"] in {
+        extractor_module.TGZ_MEMORY_DETAIL,
+        extractor_module.TGZ_KILLED_DETAIL,
+    }
+    assert calls["n"] == 0
+    async with _TestSessionLocal() as db:
+        assert await usage_repo.get_today_total(db, uuid.UUID(_USER_ID)) == 20_000
 
 
 async def test_read_uploads_runs_the_extraction_off_the_event_loop(monkeypatch):
@@ -2162,18 +2200,35 @@ async def test_pathfind_batch_fails_closed_when_cabling_cannot_answer(
         (extractor_module.PDF_MEMORY_DETAIL, extractor_module.PdfLimitRefusal, 20_000),
         (extractor_module.PDF_KILLED_DETAIL, extractor_module.PdfLimitRefusal, 20_000),
         ("Failed to parse PDF (PdfminerException)", extractor_module.ExtractionError, 0),
+        (extractor_module.TGZ_MEMORY_DETAIL, extractor_module.TgzLimitRefusal, 20_000),
+        (extractor_module.TGZ_KILLED_DETAIL, extractor_module.TgzLimitRefusal, 20_000),
+        (extractor_module.tgz_cpu_detail(), extractor_module.TgzLimitRefusal, 20_000),
+        (extractor_module.tgz_deadline_detail(), extractor_module.TgzLimitRefusal, 20_000),
+        (_tgz_child.TGZ_ENTRY_LIMIT_DETAIL, extractor_module.ExtractionError, 0),
+        ("Failed to read tgz archive (ReadError)", extractor_module.ExtractionError, 0),
     ],
-    ids=["memory-limit-charged", "kernel-kill-charged", "parse-failure-free"],
+    ids=[
+        "pdf-memory-limit-charged",
+        "pdf-kernel-kill-charged",
+        "pdf-parse-failure-free",
+        "tgz-memory-limit-charged",
+        "tgz-kernel-kill-charged",
+        "tgz-cpu-limit-charged",
+        "tgz-deadline-charged",
+        "tgz-code-ceiling-free",
+        "tgz-unreadable-free",
+    ],
 )
-async def test_generate_pdf_read_at_a_resource_limit_is_charged_against_the_quota(
+async def test_generate_read_at_a_resource_limit_is_charged_against_the_quota(
     async_client, monkeypatch, detail, refusal, charged
 ):
-    """Issue #1202: a PDF read that ends at a resource limit books
-    PDF_REFUSAL_CHARGE_TOKENS against the caller's quota, so hostile uploads that hold
-    the readers are not free; the 400 and its detail are unchanged. A parse failure,
-    which ends at once, is not charged. The provider and inventory are never called."""
+    """Issues #1202 and #1409: a PDF or tgz read that ends at a resource limit books
+    LIMIT_REFUSAL_CHARGE_TOKENS against the caller's quota, so hostile uploads that
+    hold the readers are not free; the 400 and its detail are unchanged. A parse
+    failure, or a tgz refused by one of the walk's own ceilings, ends at once and is not
+    charged. The provider and inventory are never called."""
     monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 100_000)
-    assert extractor_module.PDF_REFUSAL_CHARGE_TOKENS == 20_000
+    assert extractor_module.LIMIT_REFUSAL_CHARGE_TOKENS == 20_000
 
     async def refusing_extract_files(uploads, owner=None):
         assert owner == uuid.UUID(_USER_ID)

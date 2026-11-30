@@ -267,8 +267,13 @@ Request fields:
   one and returns it in the creation response.
 - `description` (string, optional).
 
-The creation response includes the `secret` exactly once. It is never echoed
-again on list or get, so capture it when you register.
+The creation response includes the `secret` exactly once. No other `/api/v1`
+answer carries it, so capture it when you register. HERD keeps it encrypted in
+its secrets service, named `webhook-signing-key-<subscription id>`, and stores only
+a reference to it with the subscription. An admin can also reveal it there through
+the secrets service's own routes. When the secrets service cannot store it,
+registration answers `503` with `{"detail": "Secrets service unavailable"}` and
+stores nothing; retry the request.
 
 ```bash
 curl -sS -X POST https://herd.example.com/api/v1/webhooks \
@@ -312,8 +317,17 @@ Other subscription endpoints (all admin):
   delivery ledger is kept. A paused subscription receives no event handled after
   the change and nothing is queued for it, so resuming does not replay the events
   it missed. A delivery already under way when you pause (including its remaining
-  retries) finishes and is recorded.
-- `DELETE /api/v1/webhooks/{id}`: delete a subscription and its delivery ledger.
+  retries) finishes and is recorded. A subscription registered before signing keys
+  moved to the secrets service has no key: resuming it answers `409` with
+  `{"detail": "This subscription has no signing key; delete it and register it
+  again"}` and changes nothing.
+- `DELETE /api/v1/webhooks/{id}`: delete a subscription, its delivery ledger, and
+  its signing key. When the secrets service refuses to remove the key because a
+  hypervisor uses it as a credential, the answer is `409` with `{"detail": "The
+  signing key of this subscription is in use elsewhere in the secrets service;
+  release it there first, then delete the subscription again"}`. When the secrets
+  service cannot remove the key for any other reason, the answer is `503`
+  `Secrets service unavailable`; retry the request. Either way nothing is deleted.
   To stop deliveries but keep the record of what failed, pause it instead.
 - `GET /api/v1/webhooks/{id}/deliveries`: the delivery ledger for a subscription
   (see Delivery semantics).
@@ -459,13 +473,21 @@ def receive():
   asynchronously; a slow receiver is bounded by the delivery timeout and counts
   as a failed attempt.
 
+- Never unsigned. HERD reads the subscription's signing key before each delivery.
+  When the key is gone (for example deleted from the secrets service), nothing is
+  sent and the row is `failed` with `signing key not found`. When the key cannot be
+  read at that moment, nothing is sent, the row is `failed` with
+  `signing key unavailable`, and the event is retried a few times with growing
+  delays; a retry skips every subscription that already received the event.
+
 Inspect what happened with `GET /api/v1/webhooks/{id}/deliveries` (admin), newest
 first. Each ledger row carries `event_id`, `event_type`, `status` (`delivered`,
-`dead`, or `failed` when the destination was not allowed), `attempts`,
-`response_status`, `last_error`, `created_at`, and `delivered_at`. `last_error`
-is one of `upstream answered HTTP <status>` (the receiver answered with a
-non-2xx status), `delivery failed (<ErrorClass>)` (no answer, for example
-`ConnectError` or `ReadTimeout`), or `destination not allowed`.
+`dead`, or `failed` when the destination was not allowed or the signing key could
+not be used), `attempts`, `response_status`, `last_error`, `created_at`, and
+`delivered_at`. `last_error` is one of `upstream answered HTTP <status>` (the
+receiver answered with a non-2xx status), `delivery failed (<ErrorClass>)` (no
+answer, for example `ConnectError` or `ReadTimeout`), `destination not allowed`,
+`signing key not found`, or `signing key unavailable`.
 
 ## Versioning and deprecation policy
 

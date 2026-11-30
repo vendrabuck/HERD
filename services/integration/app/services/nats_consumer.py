@@ -19,8 +19,9 @@ active WebhookSubscription whose `event_types` lists that event name
 (app.services.delivery). The delivery ledger is the durable record: a slow or
 failing receiver lands a `dead` ledger row, it never NAKs the NATS message, so
 one bad target cannot re-fan-out to the others or stall the stream. The
-message is NAK'd / dead-lettered only on an undecodable payload or an
-unexpected consumer-loop error.
+message is NAK'd / dead-lettered only on an undecodable payload, an
+unexpected consumer-loop error, or (issue #1106) a subscription's signing key
+that could not be read from the secrets service (SigningKeyRetry).
 """
 
 import asyncio
@@ -43,7 +44,7 @@ from herd_common.jetstream import (
 from herd_common.outbox import event_dedupe_key
 
 from app.config import settings
-from app.services.delivery import deliver_one, load_matching_targets
+from app.services.delivery import KEY_UNAVAILABLE, deliver_one, load_matching_targets
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,15 @@ HEALTH_DURABLE = "integration-webhooks-health-consumer"
 HEALTH_DLQ_SUBJECT = "herd.health.dlq.integration"
 
 
+class SigningKeyRetry(Exception):
+    """Raised by handle_event when at least one subscription's signing key could
+    not be read (issue #1106), so process_message NAKs the message and JetStream
+    redelivers it. Its message is fixed text."""
+
+    def __init__(self) -> None:
+        super().__init__("a webhook signing key could not be read; the event is retried")
+
+
 async def handle_event(
     event_data: dict,
     raw_body: bytes,
@@ -101,7 +111,11 @@ async def handle_event(
 
     `dedupe_key` is the stable payload event_id used as the per-subscription
     delivery idempotency key. Delivery failures are recorded in the ledger, not
-    raised, so the NATS message is acked regardless of individual outcomes.
+    raised, so the NATS message is acked regardless of individual outcomes, with
+    one exception (issue #1106): when a subscription's signing key could not be
+    read (deliver_one returned KEY_UNAVAILABLE), SigningKeyRetry is raised after
+    every delivery has finished, so the message is NAK'd and redelivered; the
+    redelivery skips every subscription already delivered.
     """
     event_name = event_data.get("event")
     if not event_name:
@@ -125,8 +139,11 @@ async def handle_event(
         ],
         return_exceptions=True,
     )
+    retry = False
     for target, result in zip(targets, results):
-        if isinstance(result, Exception):
+        if result == KEY_UNAVAILABLE:
+            retry = True
+        elif isinstance(result, Exception):
             # An unexpected error (e.g. the DB was unreachable) while recording a
             # delivery. We still ack the message; re-fanning out to every target
             # because one ledger write failed would double-send to the rest.
@@ -135,6 +152,8 @@ async def handle_event(
                 target.id,
                 exc_info=result,
             )
+    if retry:
+        raise SigningKeyRetry()
 
 
 async def _publish_to_dlq(js, payload: bytes, subject: str = NATS_DLQ_SUBJECT) -> None:

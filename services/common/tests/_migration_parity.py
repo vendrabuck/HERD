@@ -141,7 +141,7 @@ REPLAY_REVISIONS: dict[str, str] = {
     "auth": "0012",
     "cabling": "0014",
     "execution": "0023",
-    "integration": "0003",
+    "integration": "0004",
     "inventory": "0025",
     "notifications": "0004",
     "reservations": "0021",
