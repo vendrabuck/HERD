@@ -29,6 +29,12 @@ import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import apiClient from "./client";
 import {
+  pollWhileInFlight,
+  reservationInFlight,
+  wiringInFlight,
+  type WiringPollContext,
+} from "@/lib/statusPolling";
+import {
   errorDetail,
   hasFields,
   isInvalidRoute,
@@ -138,13 +144,22 @@ export function useCalendarReservations(params: CalendarQueryParams) {
  * Exactly the reservation named, read by id (issue #1319), never found by
  * scanning a page of the caller's list. Keyed `["reservations", id]`, so every
  * mutation that invalidates `["reservations"]` refreshes it. Disabled (no
- * request) without an id.
+ * request) without an id. With `pollWhileInFlight`, it refreshes every
+ * `STATUS_POLL_INTERVAL_MS` while the reservation has a transition in flight
+ * (issue #1331, `reservationInFlight`); the detail modal asks for that, the
+ * topology editor does not.
  */
-export function useReservation(id: string | null | undefined) {
+export function useReservation(
+  id: string | null | undefined,
+  options?: { pollWhileInFlight?: boolean },
+) {
   return useQuery({
     queryKey: ["reservations", id ?? ""],
     queryFn: () => fetchReservation(id!),
     enabled: !!id,
+    refetchInterval: options?.pollWhileInFlight
+      ? pollWhileInFlight((reservation: Reservation) => reservationInFlight(reservation))
+      : false,
   });
 }
 
@@ -170,6 +185,12 @@ export function usePaginatedReservations(
     queryFn: () => fetchPaginatedReservations(skip, limit, all, sort, filters),
     placeholderData: keepPreviousData,
     enabled: options?.enabled ?? true,
+    // Issue #1331: the page refreshes itself while any row it lists has a
+    // transition in flight, and stops once none has; the query key, and so
+    // the page, sort, and filters, stay as they are.
+    refetchInterval: pollWhileInFlight((page: PaginatedResponse<Reservation>) =>
+      page.items.some((reservation) => reservationInFlight(reservation)),
+    ),
   });
 }
 
@@ -504,11 +525,24 @@ export async function retryReservationWiring(
   return resp.data;
 }
 
-export function useReservationWiringStatus(reservationId: string | null | undefined) {
+/**
+ * The Wiring tab's rows. With a `poll` context it refreshes every
+ * `STATUS_POLL_INTERVAL_MS` while `wiringInFlight` says work is in flight
+ * (issue #1331): the reservation itself is in flight, a row has a status
+ * outside `WIRING_ROW_STATUSES_AT_REST`, or a saved fork version is newer than
+ * the one execution last applied.
+ */
+export function useReservationWiringStatus(
+  reservationId: string | null | undefined,
+  poll?: WiringPollContext,
+) {
   return useQuery({
     queryKey: wiringStatusKey(reservationId ?? ""),
     queryFn: () => fetchReservationWiringStatus(reservationId!),
     enabled: !!reservationId,
+    refetchInterval: poll
+      ? pollWhileInFlight((wiring: WiringStatusResponse) => wiringInFlight(wiring, poll))
+      : false,
   });
 }
 

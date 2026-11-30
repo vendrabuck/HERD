@@ -112,6 +112,11 @@ function renderModal(overrides: Partial<Reservation> = {}) {
 beforeEach(() => {
   setCallerRole("admin");
   aiStatusMock.mockReturnValue({ data: { enabled: false } });
+  // Issue #1331: the modal reads the reservation by id. Unless a test answers
+  // it, the read fails and the modal shows the snapshot prop the test passed.
+  server.use(
+    http.get("/api/reservations/:id", () => HttpResponse.json({ detail: "x" }, { status: 404 })),
+  );
 });
 
 describe("ReservationDetailModal", () => {
@@ -366,5 +371,56 @@ describe("ReservationDetailModal fork navigation", () => {
     expect(
       screen.getByRole("button", { name: "Edit Resources", hidden: true }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("ReservationDetailModal live status (issue #1331)", () => {
+  it("shows the reservation read by id over the clicked row's snapshot", async () => {
+    server.use(
+      http.get("/api/reservations/res-1", () => HttpResponse.json({ ...RESERVATION, status: "ACTIVE" })),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    expect(screen.getByText("PENDING_PROVISION")).toBeInTheDocument();
+
+    expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+    expect(screen.queryByText("PENDING_PROVISION")).not.toBeInTheDocument();
+    // The actions the status gates follow it: Release opens up once ACTIVE.
+    expect(screen.getByRole("button", { name: "Release", hidden: true })).toBeInTheDocument();
+  });
+
+  it("keeps the snapshot when the read fails", async () => {
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        return HttpResponse.json({ detail: "boom" }, { status: 503 });
+      }),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    await waitFor(() => expect(asked).toBe(1));
+    expect(screen.getByText("PENDING_PROVISION")).toBeInTheDocument();
+  });
+
+  it("keeps the open tab when the live answer arrives", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get("/api/reservations/res-1", async () => {
+        await gate;
+        return HttpResponse.json({ ...RESERVATION, status: "ACTIVE" });
+      }),
+    );
+    renderModal({ status: "PENDING_PROVISION" });
+    fireEvent.click(screen.getByRole("button", { name: "Schedule", hidden: true }));
+    expect(screen.getByTestId("status-tab")).toBeInTheDocument();
+
+    release();
+    // The answer has landed once the ACTIVE-only Edit topology control shows.
+    expect(
+      await screen.findByRole("button", { name: "Edit topology", hidden: true }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("status-tab")).toBeInTheDocument();
   });
 });

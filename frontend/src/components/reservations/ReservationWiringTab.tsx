@@ -1,6 +1,12 @@
 import { useAllDeviceNames } from "@/api/inventory";
-import { useReservationWiringStatus, useRetryReservationWiring } from "@/api/reservations";
-import type { WiringConnectionStatus, WiringLayer } from "@/types/reservation.types";
+import {
+  useReservationFork,
+  useReservationWiringStatus,
+  useRetryReservationWiring,
+} from "@/api/reservations";
+import { LoadErrorNotice } from "@/components/ui/LoadError";
+import { reservationInFlight } from "@/lib/statusPolling";
+import type { Reservation, WiringConnectionStatus, WiringLayer } from "@/types/reservation.types";
 
 // Layered per-connection wiring status (ADR 0007, issue #345 P3b; layered by
 // ADR 0009 phase 8, issue #416). After a fork save reconciles the intended
@@ -14,11 +20,11 @@ import type { WiringConnectionStatus, WiringLayer } from "@/types/reservation.ty
 // the recovery, not a retry (ADR 0007 Decision 5/6).
 
 interface Props {
-  reservationId: string;
-  // The retry endpoint 409s for a non-ACTIVE reservation, so the button renders
-  // only while the reservation is ACTIVE; an ended reservation shows the panel
-  // read-only.
-  active: boolean;
+  // The reservation shown. The retry endpoint 409s for a non-ACTIVE reservation,
+  // so the button renders only while it is ACTIVE; an ended reservation shows
+  // the panel read-only. Its status and window also decide whether the list
+  // polls (issue #1331).
+  reservation: Pick<Reservation, "id" | "status" | "start_time" | "end_time" | "topology_id">;
 }
 
 const STATUS_COLORS: Record<string, string> = {
@@ -106,8 +112,25 @@ function ConnectionRow({
   );
 }
 
-export function ReservationWiringTab({ reservationId, active }: Props) {
-  const { data, isLoading, isError } = useReservationWiringStatus(reservationId);
+export function ReservationWiringTab({ reservation }: Props) {
+  const reservationId = reservation.id;
+  const active = reservation.status === "ACTIVE";
+  // Issue #1331: the newest fork version, read once (not polled), tells whether
+  // a save is still being applied. Only an ACTIVE reservation with a topology
+  // has a fork whose saves are applied; reading it for any other reservation
+  // would create one (RES-FORK-5), so none is read.
+  const { data: fork } = useReservationFork(
+    active && reservation.topology_id ? reservationId : null,
+  );
+  const latestForkVersion = fork?.versions.reduce<number | null>(
+    (latest, v) => (latest === null || v.version_number > latest ? v.version_number : latest),
+    null,
+  );
+  const wiringQuery = useReservationWiringStatus(reservationId, {
+    reservationInFlight: reservationInFlight(reservation),
+    latestForkVersion: latestForkVersion ?? null,
+  });
+  const { data, isLoading, isError } = wiringQuery;
   const { data: deviceNames } = useAllDeviceNames();
   const retry = useRetryReservationWiring();
 
@@ -115,17 +138,23 @@ export function ReservationWiringTab({ reservationId, active }: Props) {
     return <p className="text-xs text-gray-400 text-center py-8">Loading wiring status...</p>;
   }
 
-  if (isError) {
+  // A failed refresh keeps the rows already read and says so above them (the
+  // list polls while wiring is in flight, so one failed poll must not blank it).
+  if (isError && !data) {
     return <p className="text-sm text-red-500 text-center py-8">Failed to load wiring status.</p>;
   }
+  const refreshNotice = <LoadErrorNotice what="wiring status" query={wiringQuery} />;
 
   const connections = data?.connections ?? [];
 
   if (connections.length === 0) {
     return (
-      <p className="text-sm text-gray-400 text-center py-8">
-        No per-connection wiring for this reservation.
-      </p>
+      <div className="space-y-3">
+        {refreshNotice}
+        <p className="text-sm text-gray-400 text-center py-8">
+          No per-connection wiring for this reservation.
+        </p>
+      </div>
     );
   }
 
@@ -147,6 +176,7 @@ export function ReservationWiringTab({ reservationId, active }: Props) {
 
   return (
     <div className="space-y-3">
+      {refreshNotice}
       <div className="flex items-center gap-3 text-xs text-gray-500">
         <span>
           Applied fork version:{" "}

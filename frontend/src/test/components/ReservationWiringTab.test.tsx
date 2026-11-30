@@ -1,14 +1,20 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import type { WiringConnectionStatus, WiringStatusResponse } from "@/types/reservation.types";
+import type {
+  Reservation,
+  WiringConnectionStatus,
+  WiringStatusResponse,
+} from "@/types/reservation.types";
 
 // The tab is a thin projection of the two wiring hooks plus the device-name map;
 // mock all three so the test drives the rendering matrix directly.
 const wiringStatusMock = vi.fn();
+const forkMock = vi.fn();
 const retryMutate = vi.fn();
 let retryPending = false;
 vi.mock("@/api/reservations", () => ({
-  useReservationWiringStatus: () => wiringStatusMock(),
+  useReservationWiringStatus: (...args: unknown[]) => wiringStatusMock(...args),
+  useReservationFork: (...args: unknown[]) => forkMock(...args),
   useRetryReservationWiring: () => ({ mutate: retryMutate, isPending: retryPending }),
 }));
 vi.mock("@/api/inventory", () => ({
@@ -18,6 +24,19 @@ vi.mock("@/api/inventory", () => ({
 import { ReservationWiringTab } from "@/components/reservations/ReservationWiringTab";
 
 const RES_ID = "res-1";
+
+// The reservation the tab shows: ACTIVE (or another status) with a topology,
+// inside its window, so only its status decides whether it is in flight.
+function resv(status: Reservation["status"], overrides: Partial<Reservation> = {}) {
+  return {
+    id: RES_ID,
+    status,
+    start_time: "2026-01-01T00:00:00Z",
+    end_time: "2999-01-01T00:00:00Z",
+    topology_id: "topo-1",
+    ...overrides,
+  };
+}
 
 function conn(overrides: Partial<WiringConnectionStatus> = {}): WiringConnectionStatus {
   return {
@@ -82,31 +101,33 @@ beforeEach(() => {
   retryMutate.mockReset();
   retryPending = false;
   wiringStatusMock.mockReset();
+  forkMock.mockReset();
+  forkMock.mockReturnValue({ data: undefined });
 });
 
 describe("ReservationWiringTab", () => {
   it("shows a loading state", () => {
     setStatus({ isLoading: true });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText(/Loading wiring status/i)).toBeInTheDocument();
   });
 
   it("shows an error state", () => {
     setStatus({ isError: true });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText(/Failed to load wiring status/i)).toBeInTheDocument();
   });
 
   it("shows a clean empty state for a reservation with no wiring rows", () => {
     setStatus({ data: status({ connections: [], last_applied_fork_version: null }) });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText(/No per-connection wiring/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
   });
 
   it("renders rows with switch name, port pair, status, and the applied version", () => {
     setStatus({ data: status({ connections: [conn()] }) });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText("leaf-a")).toBeInTheDocument();
     expect(screen.getByText("et1 to et2")).toBeInTheDocument();
     expect(screen.getByText("ACTIVE")).toBeInTheDocument();
@@ -119,7 +140,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-f", status: "FAILED", retryable: true, last_error: "driver timeout", attempts: 3 })],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByRole("button", { name: /Retry failed/i })).toBeInTheDocument();
     expect(screen.getByText("driver timeout")).toBeInTheDocument();
   });
@@ -130,7 +151,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-nr", status: "FAILED", retryable: false, last_error: "recorded hop unresolvable", attempts: 1 })],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText(/re-save the fork wiring/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
   });
@@ -141,7 +162,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-f", status: "FAILED", retryable: true, last_error: "driver timeout" })],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active={false} />);
+    render(<ReservationWiringTab reservation={resv("COMPLETED")} />);
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
     // The failure detail is still shown read-only.
     expect(screen.getByText("driver timeout")).toBeInTheDocument();
@@ -149,7 +170,7 @@ describe("ReservationWiringTab", () => {
 
   it("shows the frozen marker when the wiring state is frozen", () => {
     setStatus({ data: status({ frozen: true, connections: [conn()] }) });
-    render(<ReservationWiringTab reservationId={RES_ID} active={false} />);
+    render(<ReservationWiringTab reservation={resv("COMPLETED")} />);
     expect(screen.getByText("Frozen")).toBeInTheDocument();
   });
 
@@ -159,7 +180,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn(), l2Conn(), l3Conn()],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText("L1 cross-connects")).toBeInTheDocument();
     expect(screen.getByText("L2 VLAN memberships")).toBeInTheDocument();
     expect(screen.getByText("L3 route pins")).toBeInTheDocument();
@@ -170,7 +191,7 @@ describe("ReservationWiringTab", () => {
 
   it("renders only nonempty layer sections", () => {
     setStatus({ data: status({ connections: [conn()] }) });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText("L1 cross-connects")).toBeInTheDocument();
     expect(screen.queryByText("L2 VLAN memberships")).not.toBeInTheDocument();
     expect(screen.queryByText("L3 route pins")).not.toBeInTheDocument();
@@ -178,7 +199,7 @@ describe("ReservationWiringTab", () => {
 
   it("treats a row without a layer tag as L1 (pre-phase-8 backend tolerance)", () => {
     setStatus({ data: status({ connections: [conn({ layer: undefined })] }) });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText("L1 cross-connects")).toBeInTheDocument();
     expect(screen.getByText("et1 to et2")).toBeInTheDocument();
   });
@@ -191,7 +212,7 @@ describe("ReservationWiringTab", () => {
         ],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByText("port p3 VLAN unassigned")).toBeInTheDocument();
   });
 
@@ -204,7 +225,7 @@ describe("ReservationWiringTab", () => {
         ],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByRole("button", { name: /Retry failed/i })).toBeInTheDocument();
     expect(screen.getByText("add_to_vlan boom")).toBeInTheDocument();
     expect(screen.getByText("1 failed")).toBeInTheDocument();
@@ -223,7 +244,7 @@ describe("ReservationWiringTab", () => {
         ],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active={false} />);
+    render(<ReservationWiringTab reservation={resv("COMPLETED")} />);
     expect(screen.getByText("release pending")).toBeInTheDocument();
   });
 
@@ -233,7 +254,7 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-f", status: "FAILED", retryable: true, last_error: "driver timeout" })],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     fireEvent.click(screen.getByRole("button", { name: /Retry failed/i }));
     expect(retryMutate).toHaveBeenCalledTimes(1);
     expect(retryMutate).toHaveBeenCalledWith(RES_ID);
@@ -246,7 +267,70 @@ describe("ReservationWiringTab", () => {
         connections: [conn({ id: "c-f", status: "FAILED", retryable: true })],
       }),
     });
-    render(<ReservationWiringTab reservationId={RES_ID} active />);
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
     expect(screen.getByRole("button", { name: /Retrying/i })).toBeDisabled();
+  });
+});
+
+describe("ReservationWiringTab polling context (issue #1331)", () => {
+  function fork(versionNumbers: number[]) {
+    return { data: { versions: versionNumbers.map((n) => ({ id: `v-${n}`, version_number: n })) } };
+  }
+
+  it("reads the fork of an ACTIVE reservation with a topology and passes its newest version", () => {
+    setStatus({ data: status() });
+    forkMock.mockReturnValue(fork([1, 3, 2]));
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+
+    expect(forkMock).toHaveBeenCalledWith(RES_ID);
+    expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
+      reservationInFlight: false,
+      latestForkVersion: 3,
+    });
+  });
+
+  it.each([
+    ["a PENDING_PROVISION reservation", resv("PENDING_PROVISION"), true],
+    ["an ACTIVE reservation without a topology", resv("ACTIVE", { topology_id: null }), false],
+    ["a COMPLETED reservation", resv("COMPLETED"), false],
+  ])("reads no fork for %s and says whether it is in flight", (_label, reservation, inFlight) => {
+    setStatus({ data: status() });
+    render(<ReservationWiringTab reservation={reservation} />);
+
+    expect(forkMock).toHaveBeenCalledWith(null);
+    expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
+      reservationInFlight: inFlight,
+      latestForkVersion: null,
+    });
+  });
+
+  it("an ACTIVE reservation past its end is in flight (the sweep owes it completion)", () => {
+    setStatus({ data: status() });
+    render(<ReservationWiringTab reservation={resv("ACTIVE", { end_time: "2001-01-01T00:00:00Z" })} />);
+    expect(wiringStatusMock).toHaveBeenLastCalledWith(
+      RES_ID,
+      expect.objectContaining({ reservationInFlight: true }),
+    );
+  });
+
+  it("a failed refresh keeps the rows and says the refresh failed", () => {
+    setStatus({
+      data: status({ connections: [conn()] }),
+      isError: true,
+      error: new Error("boom"),
+      isFetching: false,
+      refetch: vi.fn(),
+    });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+
+    expect(screen.getByText("leaf-a")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Could not refresh wiring status.");
+    expect(screen.queryByText("Failed to load wiring status.")).not.toBeInTheDocument();
+  });
+
+  it("a failed first load still shows the load failure", () => {
+    setStatus({ data: undefined, isError: true });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} />);
+    expect(screen.getByText("Failed to load wiring status.")).toBeInTheDocument();
   });
 });

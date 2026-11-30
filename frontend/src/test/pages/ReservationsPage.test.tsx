@@ -1,11 +1,11 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import { renderInCountingRouter, tabTo } from "../rowNavigationHarness";
 import type { ReactNode } from "react";
-import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
 
 beforeAll(() => {
   // Toggle the `open` property so tests can observe whether a <dialog> (the
@@ -944,5 +944,58 @@ describe("ReservationsPage keyboard row access (issue #1317)", () => {
 
     expect(checkbox).toBeChecked();
     expect(screen.queryByTestId("reservation-detail-modal")).not.toBeInTheDocument();
+  });
+});
+
+describe("ReservationsPage status polling (issue #1331)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("refreshes the list while a row provisions, keeping the open dialog and the selection, then stops", async () => {
+    let provisioning = "PENDING_PROVISION";
+    let calls = 0;
+    const inWindow = { start_time: "2000-01-01T00:00:00Z", end_time: "2999-01-01T00:00:00Z" };
+    server.use(
+      http.get("/api/reservations/", () => {
+        calls += 1;
+        return HttpResponse.json({
+          items: [
+            { ...RESERVATION, ...inWindow, id: "aaaaaaaa-0000-0000-0000-000000000001", status: provisioning },
+            { ...RESERVATION, ...inWindow, id: "bbbbbbbb-0000-0000-0000-000000000002", purpose: "other" },
+          ],
+          total: 2,
+          skip: 0,
+          limit: 50,
+        });
+      }),
+    );
+    renderWithProviders(<ReservationsPage />);
+    const checkbox = await screen.findByRole("checkbox", { name: "Select reservation bbbbbbbb" });
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole("button", { name: "aaaaaaaa, open reservation: fw test" }));
+    expect(screen.getByTestId("reservation-detail-modal")).toBeInTheDocument();
+    expect(calls).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_100);
+    });
+    await waitFor(() => expect(calls).toBe(2));
+    expect(screen.getByTestId("reservation-detail-modal")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Select reservation bbbbbbbb" })).toBeChecked();
+
+    provisioning = "ACTIVE";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_100);
+    });
+    await waitFor(() => expect(calls).toBe(3));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(calls).toBe(3);
+    expect(screen.getByTestId("reservation-detail-modal")).toBeInTheDocument();
   });
 });

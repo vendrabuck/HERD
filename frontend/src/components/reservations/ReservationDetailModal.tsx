@@ -8,6 +8,7 @@ import {
   useClassifyPurpose,
   usePurposeCategories,
   useReleaseReservation,
+  useReservation,
   useSetPurposeCategory,
 } from "@/api/reservations";
 import { useTemplates } from "@/api/templates";
@@ -64,7 +65,15 @@ interface Props {
   onClose: () => void;
 }
 
-export function ReservationDetailModal({ reservation, deviceNames, onClose }: Props) {
+export function ReservationDetailModal({ reservation: snapshot, deviceNames, onClose }: Props) {
+  // Issue #1331: the `reservation` prop is the list row the user clicked, a
+  // snapshot. The modal reads the reservation by id and shows that answer once
+  // it arrives, refreshed every few seconds while a transition is in flight
+  // (PENDING_PROVISION, or a window boundary the expiration sweep has yet to
+  // act on), so the status badge and the actions it gates follow provisioning.
+  // Until the read answers, or when it fails, the snapshot shows.
+  const { data: live } = useReservation(snapshot?.id, { pollWhileInFlight: true });
+  const reservation = snapshot && live?.id === snapshot.id ? live : snapshot;
   const [activeTab, setActiveTab] = useState<Tab>("details");
   const [editDevicesOpen, setEditDevicesOpen] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
@@ -102,10 +111,11 @@ export function ReservationDetailModal({ reservation, deviceNames, onClose }: Pr
     setPurposeCategoryState((s) => ({ ...s, value }));
   const { data: purposeCategoriesData } = usePurposeCategories();
   const setPurposeCategory = useSetPurposeCategory();
-  // On-demand purpose classification (issue #822). The `reservation` prop is
-  // a snapshot the parent does not refresh, so a reservation that was just
+  // On-demand purpose classification (issue #822). A reservation that was just
   // classified (or refused as already suggested or not eligible) is remembered
-  // here to hide the button instead of waiting for a prop that never changes.
+  // here to hide the button at once: a refusal changes nothing the reservation
+  // read returns, and until that read answers the modal shows the list row's
+  // snapshot.
   const classify = useClassifyPurpose();
   const [classifyDoneIds, setClassifyDoneIds] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -384,10 +394,7 @@ export function ReservationDetailModal({ reservation, deviceNames, onClose }: Pr
         {/* Wiring tab: layered per-connection wiring status + manual retry
             (ADR 0007; layered L1/L2/L3 by ADR 0009 phase 8) */}
         {activeTab === "wiring" && (
-          <ReservationWiringTab
-            reservationId={reservation.id}
-            active={reservation.status === "ACTIVE"}
-          />
+          <ReservationWiringTab reservation={reservation} />
         )}
 
         {/* Schedule tab */}
