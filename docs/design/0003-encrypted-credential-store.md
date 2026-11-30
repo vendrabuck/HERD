@@ -189,3 +189,23 @@ replica, which the text above does not address (issue #1085).
 Enforced in `services/secrets/app/services/keyring.py` (`Keyring.load_dek`,
 `Keyring.current`, `rotate_dek`); the current rules are OPS-SECRET-17 and OPS-SECRET-18
 in `docs/specs/operations-and-observability.md`.
+
+## As built (2026-11-30): webhook signing keys
+
+The decision stands; this records the store's third consumer (issue #1106, owner
+decision 2026-11-28). The integration service keeps each outbound webhook's HMAC
+signing key here instead of in its own schema, where it used to be stored as given.
+
+- A registration stores the key through `POST /secrets` with the registering admin's own
+  token (no internal write route was added), named `webhook-signing-key-<subscription
+  id>` with the data `{"hmac_key": <key>}`; the subscription row keeps only the secret's
+  id. A delete removes it through `DELETE /secrets/{id}` with the deleting admin's token
+  before it deletes the row.
+- Each delivery reads the key through `GET /internal/secrets/{id}/value` with the
+  internal token, with no cache, and sends nothing without it: an unreachable store makes
+  the delivery a retryable failure (the event is redelivered), a missing key a final one.
+- Keys stored before the change were not moved here: a migration cannot call another
+  service, and those keys are also in every earlier backup, so the migration drops them
+  and pauses the subscriptions for re-registration with new keys.
+
+The rules are INTEG-HOOK-24 to INTEG-HOOK-28 in `docs/specs/integration.md`.
