@@ -15,6 +15,12 @@ did not restart:
 - a hostile PDF (a predictor row of a thousand million bytes) ends with the reader's
   memory refusal, and a hostile tgz (one member past the entry ceiling) with its
   entry refusal, each the fixed 400 detail;
+- since issue #1409 every tgz is read in its own capped child, which imports the
+  shared tar reader from the image's installed packages under an isolated
+  interpreter: an honest tgz reads, a tgz past each other kind of code ceiling (a
+  sparse member, the pax global headers, the decompressed bytes) and one that is not
+  gzip each come back from the child with their fixed detail, and an honest tar.gz
+  reads after them;
 - one file at the per-file cap is read, one byte more is refused before it is
   buffered, and a file past the count cap is refused before any is read. The
   aggregate cap (count cap times per-file cap) cannot be passed through this route
@@ -39,6 +45,7 @@ before calling the mock. The expected `notes` come from the mock's own
 
 from __future__ import annotations
 
+import gzip
 import io
 import os
 import subprocess
@@ -66,6 +73,16 @@ PDF_MEMORY_DETAIL = (
 )
 TGZ_ENTRY_LIMIT_DETAIL = "The tgz archive has more than 10000 entries; nothing was extracted"
 MAX_TGZ_ENTRIES = 10_000
+TGZ_SPARSE_DETAIL = (
+    "The tgz archive has a sparse member, which is not supported; nothing was extracted"
+)
+TGZ_GLOBAL_HEADER_DETAIL = (
+    "The tgz archive has more than 4096 bytes of pax global headers; nothing was extracted"
+)
+TGZ_BYTES_DETAIL = (
+    "The tgz archive extends past 104857600 bytes uncompressed; nothing was extracted"
+)
+TGZ_UNREADABLE_DETAIL = "Failed to read tgz archive (ReadError)"
 
 
 # --- Building the uploads ------------------------------------------------------------
@@ -136,6 +153,40 @@ def honest_tgz(marker: str) -> bytes:
 
 def hostile_tgz() -> bytes:
     return _tgz([(f"empty-{i}.txt", b"") for i in range(MAX_TGZ_ENTRIES + 1)])
+
+
+def _tar_record(name: str, data: bytes, type_: bytes = tarfile.REGTYPE, size=None) -> bytes:
+    """One raw tar record: a GNU header declaring `size` (default: the data's length),
+    then the data padded to a block."""
+    info = tarfile.TarInfo(name)
+    info.type = type_
+    info.size = len(data) if size is None else size
+    return info.tobuf(format=tarfile.GNU_FORMAT) + data + b"\0" * (-len(data) % 512)
+
+
+_TGZ_NOTES = _tar_record("notes.txt", b"hello")
+
+# One small upload past each kind of the tgz walk's code ceilings other than the entry
+# ceiling (tested above), and one that is not gzip at all; each detail is fixed.
+TGZ_REFUSALS = {
+    "sparse-member": (
+        gzip.compress(_tar_record("s.bin", b"", tarfile.GNUTYPE_SPARSE) + _TGZ_NOTES + bytes(1024)),
+        TGZ_SPARSE_DETAIL,
+    ),
+    "global-headers": (
+        gzip.compress(
+            _tar_record("pax_global_header", b"5000 comment=" + b"c" * 4986 + b"\n", b"g")
+            + _TGZ_NOTES
+            + bytes(1024)
+        ),
+        TGZ_GLOBAL_HEADER_DETAIL,
+    ),
+    "decompressed-bytes": (
+        gzip.compress(_tar_record("big.bin", b"", size=1024 * 1024 * 1024) + bytes(1024)),
+        TGZ_BYTES_DETAIL,
+    ),
+    "not-gzip": (b"not a real tgz", TGZ_UNREADABLE_DETAIL),
+}
 
 
 def _marker() -> str:
@@ -268,6 +319,32 @@ async def test_a_tgz_past_the_entry_ceiling_is_refused(
     resp = await _generate(base_url, admin_token, [("many.tgz", hostile_tgz(), "application/gzip")])
     assert resp.status_code == 400, resp.text
     assert resp.json() == {"detail": TGZ_ENTRY_LIMIT_DETAIL}
+
+
+@pytest.mark.parametrize(("data", "detail"), TGZ_REFUSALS.values(), ids=TGZ_REFUSALS)
+async def test_each_kind_of_tgz_refusal_comes_back_from_the_reader_child(
+    on_the_mock, base_url, admin_token, data, detail, orchestrator_unchanged
+):
+    resp = await _generate(base_url, admin_token, [("refused.tgz", data, "application/gzip")])
+    assert resp.status_code == 400, resp.text
+    assert resp.json() == {"detail": detail}
+
+
+async def test_an_honest_tar_gz_reads_after_the_tgz_refusals(
+    on_the_mock, base_url, admin_token, fresh_device, orchestrator_unchanged
+):
+    """Every refused tgz gave its reader slot back: a tar.gz reads, its text exactly
+    what the walk yields for its one member."""
+    for data, _detail in TGZ_REFUSALS.values():
+        await _generate(base_url, admin_token, [("refused.tgz", data, "application/gzip")])
+    marker = _marker()
+    resp = await _generate(
+        base_url, admin_token, [("bundle.tar.gz", honest_tgz(marker), "application/gzip")]
+    )
+    body = _assert_scripted_proposal(resp, ["bundle.tar.gz"], [marker])
+    [summary] = body["file_summaries"]
+    expected = f"--- show-tech/version.txt ---\nuptime 3 days\n{marker}\n"
+    assert summary["chars"] == len(expected) and summary["truncated"] is False
 
 
 async def test_a_file_at_the_per_file_cap_is_read_and_one_byte_more_is_refused(

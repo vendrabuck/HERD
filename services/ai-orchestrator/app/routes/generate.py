@@ -18,11 +18,11 @@ from app.services.ai_client import (
     get_ai_client,
 )
 from app.services.extractor import (
-    PDF_REFUSAL_CHARGE_TOKENS,
+    LIMIT_REFUSAL_CHARGE_TOKENS,
     ExtractionBusy,
     ExtractionError,
     ExtractionUnavailable,
-    PdfLimitRefusal,
+    LimitRefusal,
     extract_files,
 )
 from app.services.generator import (
@@ -104,9 +104,9 @@ async def _read_uploads(
     oversized or excessive upload from being buffered in memory in the first
     place.
 
-    The extraction never runs on the event loop: a PDF is read in a capped child
-    process and every other type in a worker thread (issues #1195 and #1202). A
-    refusal is the 400 with its fixed detail; no free PDF reader slot within the
+    The extraction never runs on the event loop: a PDF or a tgz is read in a capped
+    child process and every other type in a worker thread (issues #1195, #1202, and
+    #1409). A refusal is the 400 with its fixed detail; no free reader slot within the
     wait is a 503, and a failure of the reader itself is a 500, each with a fixed
     detail.
     """
@@ -184,12 +184,12 @@ async def generate(
     try:
         extracted = await _read_uploads(files, owner=user_id)
     except HTTPException as e:
-        # Issue #1202: a PDF read that ended at a resource limit is charged a fixed
-        # amount against the caller's quota (when one is set), so hostile files that
-        # hold the readers are not free. The 400 is unchanged.
-        if isinstance(e.__cause__, PdfLimitRefusal):
+        # Issues #1202 and #1409: a PDF or tgz read that ended at a resource limit is
+        # charged a fixed amount against the caller's quota (when one is set), so
+        # hostile files that hold the readers are not free. The 400 is unchanged.
+        if isinstance(e.__cause__, LimitRefusal):
             await usage_repo.record_failed_usage(
-                db, user_id, Usage(input_tokens=PDF_REFUSAL_CHARGE_TOKENS, output_tokens=0)
+                db, user_id, Usage(input_tokens=LIMIT_REFUSAL_CHARGE_TOKENS, output_tokens=0)
             )
         raise
 

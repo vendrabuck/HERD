@@ -412,7 +412,7 @@ files after the provider and quota gates and before it reads inventory, so a ref
 upload costs inventory nothing. A refusal writes no log line of its own (the 400 shows in
 the access log only); the response body is the record. Defaults first, then each message
 (`services/ai-orchestrator/app/routes/generate.py` and `app/services/extractor.py`; see
-[AI_GENERATE.md](AI_GENERATE.md#file-uploads) and rules AI-UPLOAD-1 to AI-UPLOAD-18 in
+[AI_GENERATE.md](AI_GENERATE.md#file-uploads) and rules AI-UPLOAD-1 to AI-UPLOAD-28 in
 `docs/specs/ai-features.md`):
 
 | Limit | Default | Setting |
@@ -440,6 +440,10 @@ tgz limits below are constants in the code, not settings.
 | `The tgz archive has more than 4096 bytes of pax global headers; nothing was extracted` | Over 4 KiB of pax global headers in the archive, counted the same way (`git archive` writes 52 bytes). |
 | `The tgz archive has a sparse member, which is not supported; nothing was extracted` | A sparse member in any GNU format, or any pax record whose keyword starts with `GNU.sparse.`. |
 | `The tgz archive has a tar header record over 1048576 bytes (a pax extended header or GNU long name); nothing was extracted` | One pax extended header or GNU long name over 1 MiB, or one read over 1 MiB from the decompressed tar stream. The 64 KiB header ceiling refuses such a header first, so this is the second line and no upload reaches it. |
+| `The tgz archive needs more memory to read than the reader allows; nothing was extracted` | The tgz reader's process (issue #1409) reached its 192 MiB address-space limit. The limits above refuse every known shape that needs much memory first; an honest archive reaches this only with `UPLOAD_MAX_FILE_BYTES` or `UPLOAD_MAX_EXTRACTED_CHARS` raised far past their defaults. |
+| `The tgz archive needs more than 5 seconds of processing to read; nothing was extracted` | The tgz reader's process used its 5 CPU seconds; the slowest honest archive measured took half a second. An archive inside every limit above can still cost more, for example thousands of members each behind tens of kilobytes of pax records. |
+| `The tgz archive took longer than 15 seconds to read; nothing was extracted` | The tgz reader's process ran 15 seconds of wall time; on a host this loaded, retry. |
+| `The tgz reader was ended by the kernel (memory or hard CPU limit); nothing was extracted` | The tgz reader's process was killed by the kernel. |
 
 The extractor repeats the file count and per-file checks (`Too many files: ...` and `File
 '<name>' is N bytes, exceeds limit of M`) as defense in depth; the route's chunked read
@@ -452,7 +456,10 @@ oversized binaries), or, for the three settings, raise them in `.env` and run `m
 new environment, or raise them in the config UI and click **Save and Restart** (the
 settings are listed in [ENV_VARS.md](ENV_VARS.md)). `make restart` does not pick up a `.env`
 edit: `docker compose restart` keeps each container's creation-time environment. A raised `UPLOAD_MAX_FILE_BYTES` does not lift the fixed tgz
-ceilings. The PDF reader's limits (memory, CPU, wall time, and how many PDFs are read at
+ceilings. A 500 `The tgz reader failed; nothing was extracted` is usually not the file's fault: the
+tgz reader's process could not start, could not apply its limits, or broke its protocol, or its walk met an error it does not name;
+check that the image installs `herd-common` (the process imports its tar reader), and
+report it with the ai-orchestrator log line `tgz read refused` and its `outcome`. The PDF reader's limits (memory, CPU, wall time, and how many PDFs are read at
 once) are fixed too, and its 400, 500, and 503 refusals are listed in
 [AI_GENERATE.md](AI_GENERATE.md) (issue #1202).
 

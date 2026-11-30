@@ -23,9 +23,16 @@ ceilings, every sparse member is refused, the walk holds one member at a time, a
 hostile shapes are refused inside a 256 MiB address space, an error the walk does not
 name is never turned into a refusal, and a text member cut inside a UTF-8 character
 still decodes as UTF-8.
+
+Since issue #1409 the walk runs in a capped child process (``_tgz_child.py``), never in
+the service. ``extract_files`` and ``_extract_tgz`` here go through that child; a test
+that records or patches the walk (a lowered ceiling, the gzip stream's position,
+tracemalloc, an injected error) runs the same walk in this process with ``_walk``,
+because no patch made here reaches the child. ``_extract_tgz`` reads every archive both
+ways and asserts the child's answer is the walk's, so honest archives extract through
+the child byte for byte as they did in the service, and every refusal keeps its detail.
 """
 
-import asyncio
 import gzip
 import inspect
 import io
@@ -40,31 +47,34 @@ import zlib
 
 import pytest
 from app import config as config_module
-from app.services import extractor
+from app.services import _tgz_child, extractor
+from app.services._tgz_child import (
+    TgzCeilingRefusal,
+    _CeilingStream,
+    _safe_member_name,
+)
 from app.services.extractor import (
     ExtractionError,
-    _CeilingStream,
     _decode_text,
     _extension,
-    _extract_tgz,
-    _safe_member_name,
-    _TgzLimitError,
     render_file_context,
 )
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES
+
+from tests._tgz_helpers import read_both_ways as _extract_tgz
+from tests._tgz_helpers import read_in_child, run
+from tests._tgz_helpers import walk as _walk
 
 
 def extract_files(uploads):
     """The extractor's entry point is a coroutine since issue #1202 (a PDF is read in a
     capped child process); these synchronous tests run it to completion on a loop of
-    their own. Not asyncio.run, which sets and then clears the thread's current loop
-    and so leaves a later caller of get_event_loop an unclosed loop."""
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(extractor.extract_files(uploads))
-    finally:
-        loop.run_until_complete(loop.shutdown_default_executor())
-        loop.close()
+    their own. A tgz goes through the capped child (issue #1409)."""
+    return run(extractor.extract_files(uploads))
+
+
+def _default_budget() -> int:
+    return config_module.settings.upload_max_extracted_chars
 
 
 # --- _extension: .tar.gz aliases to .tgz (line 37-38) ---
@@ -127,14 +137,16 @@ def test_tgz_skips_directory_member():
 def test_tgz_skips_oversized_member(monkeypatch):
     """A member larger than upload_max_file_bytes is skipped (line 80).
 
-    Calls _extract_tgz directly: the per-member size cap and the whole-file
+    Calls the tgz read directly: the per-member size cap and the whole-file
     pre-check in extract_files share one setting, so a member can only exceed
     the cap if the (compressed) archive does too. Driving the inner reader
-    directly isolates the member-skip branch.
+    directly isolates the member-skip branch. The child reads the setting as the
+    argument the parent passes, so the patch reaches it.
     """
     monkeypatch.setattr(config_module.settings, "upload_max_file_bytes", 8)
     data = _make_tgz([("small.txt", b"tiny"), ("big.txt", b"x" * 50)])
-    out = _extract_tgz(data, remaining_budget=10_000)
+    out = read_in_child(data, remaining_budget=10_000)
+    assert out == "--- small.txt ---\ntiny"
     assert "tiny" in out
     assert "x" * 50 not in out
 
@@ -149,7 +161,8 @@ def test_tgz_stops_at_budget():
     # Budget of 5 chars: the first text member fills it, the second is never read.
     data = _make_tgz([("a.txt", b"first member text"), ("b.txt", b"second member text")])
     out = _extract_tgz(data, remaining_budget=5)
-    # Only the first member contributed; the loop broke before the second.
+    # Only the first member contributed; the loop broke before the second. (The child
+    # returns the same text cut one character past the budget; _extract_tgz checked.)
     assert out == "--- a.txt ---\nfirst member text"
     assert "--- b.txt ---" not in out
 
@@ -189,8 +202,8 @@ def test_tgz_skips_member_when_extractfile_returns_none(monkeypatch):
     def fake_open(*args, **kwargs):
         return _NoneExtractTar(real_open(*args, **kwargs))
 
-    monkeypatch.setattr(extractor.tarfile, "open", fake_open)
-    out = _extract_tgz(data, remaining_budget=10_000)
+    monkeypatch.setattr(tarfile, "open", fake_open)
+    out = _walk(data, remaining_budget=10_000)
     # extractfile returned None for every member, so no text was collected.
     assert out == ""
 
@@ -212,9 +225,11 @@ def test_tgz_skips_member_when_extractfile_returns_none(monkeypatch):
 
 @pytest.fixture
 def header_ceilings_raised(monkeypatch):
-    """The #1201 header ceilings raised past the read bound, so a header reaches it."""
-    monkeypatch.setattr(extractor, "MAX_TGZ_MEMBER_HEADER_BYTES", 64 * MAX_TAR_READ_BYTES)
-    monkeypatch.setattr(extractor, "MAX_TGZ_GLOBAL_HEADER_BYTES", 64 * MAX_TAR_READ_BYTES)
+    """The #1201 header ceilings raised past the read bound, so a header reaches it.
+    The patch is in this process, so a test using it reads with ``_walk``; the child
+    path of the same refusals is pinned in test_extractor_tgz_child.py."""
+    monkeypatch.setattr(_tgz_child, "MAX_TGZ_MEMBER_HEADER_BYTES", 64 * MAX_TAR_READ_BYTES)
+    monkeypatch.setattr(_tgz_child, "MAX_TGZ_GLOBAL_HEADER_BYTES", 64 * MAX_TAR_READ_BYTES)
 
 
 TGZ_READ_REFUSAL = (
@@ -274,10 +289,10 @@ def _numbered_lines(total_bytes: int) -> bytes:
 
 
 def test_tgz_read_refusal_and_member_chunk_follow_the_shared_bound():
-    assert extractor.TGZ_READ_LIMIT_DETAIL == TGZ_READ_REFUSAL
+    assert _tgz_child.TGZ_READ_LIMIT_DETAIL == TGZ_READ_REFUSAL
     # A member is read in chunks through BoundedTarStream, which refuses a single
     # read over MAX_TAR_READ_BYTES: a larger chunk would refuse an honest member.
-    assert 0 < extractor._MEMBER_READ_CHUNK_BYTES <= MAX_TAR_READ_BYTES
+    assert 0 < _tgz_child._MEMBER_READ_CHUNK_BYTES <= MAX_TAR_READ_BYTES
 
 
 @pytest.mark.parametrize("header_type", _HEADER_TYPES.values(), ids=_HEADER_TYPES)
@@ -292,7 +307,7 @@ def test_tgz_header_record_over_the_read_bound_is_refused_before_it_is_read(
     tracemalloc.start()
     try:
         with pytest.raises(ExtractionError) as exc:
-            extract_files([("bundle.tgz", data)])
+            _walk(data, _default_budget())
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -303,16 +318,15 @@ def test_tgz_header_record_over_the_read_bound_is_refused_before_it_is_read(
 
 
 def test_tgz_pax_header_just_under_the_read_bound_extracts(header_ceilings_raised):
-    result = extract_files([("bundle.tgz", _pax_tgz_with_comment(MAX_TAR_READ_BYTES - 4096))])
-    assert result[0].text == "--- notes.txt ---\nhello"
-    assert result[0].truncated is False
+    out = _walk(_pax_tgz_with_comment(MAX_TAR_READ_BYTES - 4096), _default_budget())
+    assert out == "--- notes.txt ---\nhello"
 
 
 def test_tgz_well_formed_pax_header_just_over_the_read_bound_is_refused(
     header_ceilings_raised,
 ):
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", _pax_tgz_with_comment(MAX_TAR_READ_BYTES + 1))])
+        _walk(_pax_tgz_with_comment(MAX_TAR_READ_BYTES + 1), _default_budget())
     assert str(exc.value) == TGZ_READ_REFUSAL
 
 
@@ -377,7 +391,7 @@ def test_tgz_member_larger_than_the_budget_is_read_to_the_same_cut():
     budget = 2_000_000
     cut = budget + 1024
     assert MAX_TAR_READ_BYTES < cut < len(content)
-    assert cut % extractor._MEMBER_READ_CHUNK_BYTES != 0
+    assert cut % _tgz_child._MEMBER_READ_CHUNK_BYTES != 0
 
     out = _extract_tgz(_make_tgz([("big.log", content)]), remaining_budget=budget)
 
@@ -452,9 +466,14 @@ def test_tgz_gzip_layer_failure_is_an_extraction_error(build, gzip_error):
     ends early, is corrupt, or fails its checksum can fail at the open, at a header,
     inside a member's data, or while a member is skipped. Each one is the same
     ExtractionError a body that is not gzip always was, never another exception."""
+    data = build()
     with pytest.raises(ExtractionError) as exc:
-        _extract_tgz(build(), remaining_budget=10_000_000)
+        _extract_tgz(data, remaining_budget=10_000_000)
+    assert str(exc.value) == UNREADABLE_TGZ
 
+    # The error behind the refusal, seen in the walk run here.
+    with pytest.raises(ExtractionError) as exc:
+        _walk(data, remaining_budget=10_000_000)
     assert str(exc.value) == UNREADABLE_TGZ
     assert type(exc.value.__cause__) is tarfile.ReadError
     # The case failed in the gzip layer, in the way its name says.
@@ -536,15 +555,17 @@ def stream_reached(monkeypatch):
                 reached.append(self.tell())
             super().close()
 
-    monkeypatch.setattr(extractor.gzip, "GzipFile", _RecordingGzipFile)
+    # The walk records here only when it runs in this process (``_walk`` and the
+    # in-process half of ``_extract_tgz``); the child's stream is its own.
+    monkeypatch.setattr(gzip, "GzipFile", _RecordingGzipFile)
     return reached
 
 
 def test_tgz_ceilings_and_their_refusals_are_the_pinned_values():
-    assert extractor.MAX_TGZ_ENTRIES == 10_000
-    assert extractor.MAX_TGZ_DECOMPRESSED_BYTES == 100 * _MIB
-    assert extractor.TGZ_ENTRY_LIMIT_DETAIL == ENTRY_REFUSAL
-    assert extractor.TGZ_BYTES_LIMIT_DETAIL == BYTES_REFUSAL
+    assert _tgz_child.MAX_TGZ_ENTRIES == 10_000
+    assert _tgz_child.MAX_TGZ_DECOMPRESSED_BYTES == 100 * _MIB
+    assert _tgz_child.TGZ_ENTRY_LIMIT_DETAIL == ENTRY_REFUSAL
+    assert _tgz_child.TGZ_BYTES_LIMIT_DETAIL == BYTES_REFUSAL
 
 
 # Each kind of member the walk passes over without reading: none of them adds to the
@@ -563,14 +584,11 @@ _UNREAD_MEMBERS = {
 def test_tgz_with_exactly_the_entry_ceiling_extracts(stream_reached):
     """Ten thousand members, of every kind the walk passes over, and the last one text."""
     kinds = list(_UNREAD_MEMBERS.values())
-    each, extra = divmod(extractor.MAX_TGZ_ENTRIES - 1, len(kinds))
+    each, extra = divmod(_tgz_child.MAX_TGZ_ENTRIES - 1, len(kinds))
     filler = b"".join(kinds) * each + kinds[0] * extra
     data = _gzip_members((filler, 1), (_NOTES_MEMBER_AND_END, 1))
 
-    result = extract_files([("bundle.tgz", data)])
-
-    assert result[0].text == _NOTES
-    assert result[0].truncated is False
+    assert _extract_tgz(data, _default_budget()) == _NOTES
     # The whole archive was walked, to the end of its first end-of-archive block.
     assert stream_reached == [len(filler) + 1024 + 512]
 
@@ -582,22 +600,22 @@ def test_tgz_one_entry_over_the_ceiling_is_refused_whatever_the_members_are(memb
     would not read. The ceiling is lowered so each kind is tried on both sides of it
     quickly; the tests around this one use the real ceiling."""
     ceiling = 20
-    monkeypatch.setattr(extractor, "MAX_TGZ_ENTRIES", ceiling)
+    monkeypatch.setattr(_tgz_child, "MAX_TGZ_ENTRIES", ceiling)
 
     def tgz(count: int) -> bytes:
         tar_bytes = _member_bytes("notes.txt", b"hello") + member * (count - 1)
         return gzip.compress(tar_bytes + b"\0" * 1024)
 
-    assert _extract_tgz(tgz(ceiling), remaining_budget=10_000) == _NOTES
+    assert _walk(tgz(ceiling), remaining_budget=10_000) == _NOTES
     with pytest.raises(ExtractionError) as exc:
-        _extract_tgz(tgz(ceiling + 1), remaining_budget=10_000)
+        _walk(tgz(ceiling + 1), remaining_budget=10_000)
     assert str(exc.value) == ENTRY_REFUSAL
 
 
 def test_tgz_one_entry_over_the_ceiling_is_refused():
     """The text member is the 10,001st: nothing is extracted, the file is refused."""
     data = _gzip_members(
-        (_header_block("a.bin") * extractor.MAX_TGZ_ENTRIES, 1), (_NOTES_MEMBER_AND_END, 1)
+        (_header_block("a.bin") * _tgz_child.MAX_TGZ_ENTRIES, 1), (_NOTES_MEMBER_AND_END, 1)
     )
     with pytest.raises(ExtractionError) as exc:
         extract_files([("bundle.tgz", data)])
@@ -615,13 +633,13 @@ def test_tgz_entry_flood_is_refused_at_the_member_past_the_ceiling(stream_reache
     tracemalloc.start()
     try:
         with pytest.raises(ExtractionError) as exc:
-            extract_files([("bundle.tgz", data)])
+            _extract_tgz(data, _default_budget())
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
     assert str(exc.value) == ENTRY_REFUSAL
-    assert stream_reached == [(extractor.MAX_TGZ_ENTRIES + 1) * 512]
+    assert stream_reached == [(_tgz_child.MAX_TGZ_ENTRIES + 1) * 512]
     # About 4 MiB with the ceiling; walking all sixty thousand holds about 25 MiB.
     assert peak < 12 * _MIB
 
@@ -630,44 +648,42 @@ def test_tgz_walk_ends_at_a_text_member_after_the_budget_and_not_before(monkeypa
     """The character budget ends the walk only at the next text member with data. The
     members before that one are still walked and counted, so a spent budget does not
     excuse an archive from the ceiling; members after it are never reached."""
-    monkeypatch.setattr(extractor, "MAX_TGZ_ENTRIES", 5)
+    monkeypatch.setattr(_tgz_child, "MAX_TGZ_ENTRIES", 5)
     first = _member_bytes("a.txt", b"first member text")
     empties = _header_block("a.bin") * 10
     end = b"\0" * 1024
 
     stopped_by_the_budget = gzip.compress(first + _member_bytes("b.txt", b"x") + empties + end)
-    assert _extract_tgz(stopped_by_the_budget, remaining_budget=5) == (
-        "--- a.txt ---\nfirst member text"
-    )
+    assert _walk(stopped_by_the_budget, remaining_budget=5) == "--- a.txt ---\nfirst member text"
 
     no_text_member_follows = gzip.compress(first + empties + end)
     with pytest.raises(ExtractionError) as exc:
-        _extract_tgz(no_text_member_follows, remaining_budget=5)
+        _walk(no_text_member_follows, remaining_budget=5)
     assert str(exc.value) == ENTRY_REFUSAL
 
 
 def test_ceiling_stream_refuses_a_read_or_seek_past_the_ceiling_before_moving(monkeypatch):
     """The bound is on the position, to the byte: a read or seek ending at the ceiling
     is served, one ending a byte past it is refused, and a refusal moves nothing."""
-    monkeypatch.setattr(extractor, "MAX_TGZ_DECOMPRESSED_BYTES", 1000)
+    monkeypatch.setattr(_tgz_child, "MAX_TGZ_DECOMPRESSED_BYTES", 1000)
     payload = bytes(range(256)) * 8
     with gzip.GzipFile(fileobj=io.BytesIO(gzip.compress(payload)), mode="rb") as gz:
         stream = _CeilingStream(gz)
 
         assert stream.read(600) == payload[:600]
-        with pytest.raises(_TgzLimitError) as exc:
+        with pytest.raises(TgzCeilingRefusal) as exc:
             stream.read(401)
         assert str(exc.value) == BYTES_REFUSAL
         assert stream.tell() == gz.tell() == 600
         assert stream.read(400) == payload[600:1000]
-        with pytest.raises(_TgzLimitError):
+        with pytest.raises(TgzCeilingRefusal):
             stream.read(1)
         assert gz.tell() == 1000
 
         assert stream.seek(0) == 0
         assert stream.seek(1000) == 1000
         assert stream.seek(10) == 10
-        with pytest.raises(_TgzLimitError) as exc:
+        with pytest.raises(TgzCeilingRefusal) as exc:
             stream.seek(1001)
         assert str(exc.value) == BYTES_REFUSAL
         assert gz.tell() == 10
@@ -750,12 +766,12 @@ def test_tgz_no_record_type_moves_the_stream_past_the_byte_ceiling(
     """Whatever kind of record the bytes are in, the walk is refused and the stream
     stays at or under the ceiling. The ceiling is lowered to 64 KiB so every kind is
     tried quickly; the wording is the constant's, so it still names the real one."""
-    monkeypatch.setattr(extractor, "MAX_TGZ_DECOMPRESSED_BYTES", _SMALL_CEILING)
+    monkeypatch.setattr(_tgz_child, "MAX_TGZ_DECOMPRESSED_BYTES", _SMALL_CEILING)
     monkeypatch.setattr(config_module.settings, "upload_max_extracted_chars", 10_000_000)
     data = gzip.compress(records + _NOTES_MEMBER_AND_END)
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _walk(data, _default_budget())
 
     assert str(exc.value) == BYTES_REFUSAL
     assert len(stream_reached) == 1
@@ -765,7 +781,7 @@ def test_tgz_no_record_type_moves_the_stream_past_the_byte_ceiling(
 def test_tgz_records_under_a_small_ceiling_still_extract(monkeypatch):
     """The control for the cases above: the same kinds of record, sized to end under
     the lowered ceiling, extract, so those refusals come from the ceiling alone."""
-    monkeypatch.setattr(extractor, "MAX_TGZ_DECOMPRESSED_BYTES", _SMALL_CEILING)
+    monkeypatch.setattr(_tgz_child, "MAX_TGZ_DECOMPRESSED_BYTES", _SMALL_CEILING)
     records = (
         _header_block("a.bin", 8192)
         + b"s" * 8192
@@ -780,7 +796,7 @@ def test_tgz_records_under_a_small_ceiling_still_extract(monkeypatch):
     )
     assert len(records) + len(_NOTES_MEMBER_AND_END) < _SMALL_CEILING
 
-    out = _extract_tgz(gzip.compress(records + _NOTES_MEMBER_AND_END), remaining_budget=100_000)
+    out = _walk(gzip.compress(records + _NOTES_MEMBER_AND_END), remaining_budget=100_000)
 
     assert out == "--- first.txt ---\n" + "t" * 8192 + "\n\n" + _NOTES
 
@@ -794,26 +810,24 @@ _BLOCKS_AROUND_THE_LARGE_MEMBER = 4 * 512
 def test_tgz_whose_first_end_block_ends_at_the_byte_ceiling_extracts(stream_reached):
     """The bound is exact to the tar block. This archive's first end-of-archive block
     ends at byte 104,857,600 and the reader passes over all of it."""
-    size = extractor.MAX_TGZ_DECOMPRESSED_BYTES - _BLOCKS_AROUND_THE_LARGE_MEMBER
+    size = _tgz_child.MAX_TGZ_DECOMPRESSED_BYTES - _BLOCKS_AROUND_THE_LARGE_MEMBER
     data = _tgz_with_a_large_member("big.bin", size)
     assert len(data) < 256 * 1024
 
-    result = extract_files([("bundle.tgz", data)])
-
-    assert result[0].text == _NOTES
-    assert stream_reached == [extractor.MAX_TGZ_DECOMPRESSED_BYTES]
+    assert _extract_tgz(data, _default_budget()) == _NOTES
+    assert stream_reached == [_tgz_child.MAX_TGZ_DECOMPRESSED_BYTES]
 
 
 def test_tgz_one_block_past_the_byte_ceiling_is_refused(stream_reached):
     """One 512-byte block more and the last read would end past the ceiling."""
-    size = extractor.MAX_TGZ_DECOMPRESSED_BYTES - _BLOCKS_AROUND_THE_LARGE_MEMBER + 512
+    size = _tgz_child.MAX_TGZ_DECOMPRESSED_BYTES - _BLOCKS_AROUND_THE_LARGE_MEMBER + 512
     data = _tgz_with_a_large_member("big.bin", size)
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _extract_tgz(data, _default_budget())
 
     assert str(exc.value) == BYTES_REFUSAL
-    assert stream_reached == [extractor.MAX_TGZ_DECOMPRESSED_BYTES]
+    assert stream_reached == [_tgz_child.MAX_TGZ_DECOMPRESSED_BYTES]
 
 
 _OVER_THE_BYTE_CEILING = 101 * _MIB
@@ -845,7 +859,7 @@ def test_tgz_member_ending_past_the_byte_ceiling_is_refused_before_it_is_decompr
     assert len(data) < 256 * 1024
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _extract_tgz(data, _default_budget())
 
     assert str(exc.value) == BYTES_REFUSAL
     assert stream_reached == [512]
@@ -858,27 +872,27 @@ def test_tgz_flood_of_pax_headers_is_refused_at_the_byte_ceiling(stream_reached)
     ceiling, and the member sizes sum to zero, so only a bound on the stream position
     sees them. Before #1201 the same flood with headers of just under 1 MiB, 4.7 GiB at
     the 5 MiB upload cap, took 9.7 s with no such bound."""
-    header_bytes = extractor.MAX_TGZ_MEMBER_HEADER_BYTES
+    header_bytes = _tgz_child.MAX_TGZ_MEMBER_HEADER_BYTES
     pair = (
         _header_block("././@PaxHeader", header_bytes, tarfile.XHDTYPE)
         + b"\0" * header_bytes
         + _header_block("a.bin")
     )
     pairs = 1600
-    assert pairs * len(pair) > extractor.MAX_TGZ_DECOMPRESSED_BYTES
-    assert pairs < extractor.MAX_TGZ_ENTRIES
+    assert pairs * len(pair) > _tgz_child.MAX_TGZ_DECOMPRESSED_BYTES
+    assert pairs < _tgz_child.MAX_TGZ_ENTRIES
     data = _gzip_members((pair, pairs), (_NOTES_MEMBER_AND_END, 1))
     assert len(data) < 512 * 1024
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _extract_tgz(data, _default_budget())
 
     assert str(exc.value) == BYTES_REFUSAL
     # The whole pairs that fit are read; the next pair's header data would end past it.
-    whole = extractor.MAX_TGZ_DECOMPRESSED_BYTES // len(pair)
-    assert whole * len(pair) + 512 + header_bytes > extractor.MAX_TGZ_DECOMPRESSED_BYTES
+    whole = _tgz_child.MAX_TGZ_DECOMPRESSED_BYTES // len(pair)
+    assert whole * len(pair) + 512 + header_bytes > _tgz_child.MAX_TGZ_DECOMPRESSED_BYTES
     assert stream_reached == [whole * len(pair) + 512]
-    assert stream_reached[0] <= extractor.MAX_TGZ_DECOMPRESSED_BYTES
+    assert stream_reached[0] <= _tgz_child.MAX_TGZ_DECOMPRESSED_BYTES
 
 
 # --- A run of consecutive headers that makes tarfile recurse ---
@@ -940,7 +954,7 @@ def test_tgz_run_of_consecutive_headers_that_recurses_is_an_extraction_error(
     assert len(data) < 8 * 1024
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _walk(data, _default_budget())
 
     assert str(exc.value) == UNREADABLE_BY_RECURSION
     assert type(exc.value.__cause__) is RecursionError
@@ -957,10 +971,7 @@ def test_tgz_run_of_consecutive_headers_under_the_recursion_limit_extracts(
     alone; a run of small headers reaching a ceiling first is pinned below."""
     data = gzip.compress(lead + record * 100 + _NOTES_MEMBER_AND_END)
 
-    result = extract_files([("bundle.tgz", data)])
-
-    assert result[0].text == text
-    assert result[0].truncated is False
+    assert _walk(data, _default_budget()) == text
 
 
 # --- A member name that is not UTF-8 (issue #1196) ---
@@ -1119,11 +1130,11 @@ _EXTENDED_HEADER_TYPES = {
 
 
 def test_tgz_header_ceilings_and_their_refusals_are_the_pinned_values():
-    assert extractor.MAX_TGZ_MEMBER_HEADER_BYTES == _MEMBER_HEADER_CEILING
-    assert extractor.MAX_TGZ_GLOBAL_HEADER_BYTES == _GLOBAL_HEADER_CEILING
-    assert extractor.TGZ_MEMBER_HEADER_LIMIT_DETAIL == MEMBER_HEADER_REFUSAL
-    assert extractor.TGZ_GLOBAL_HEADER_LIMIT_DETAIL == GLOBAL_HEADER_REFUSAL
-    assert extractor.TGZ_SPARSE_DETAIL == SPARSE_REFUSAL
+    assert _tgz_child.MAX_TGZ_MEMBER_HEADER_BYTES == _MEMBER_HEADER_CEILING
+    assert _tgz_child.MAX_TGZ_GLOBAL_HEADER_BYTES == _GLOBAL_HEADER_CEILING
+    assert _tgz_child.TGZ_MEMBER_HEADER_LIMIT_DETAIL == MEMBER_HEADER_REFUSAL
+    assert _tgz_child.TGZ_GLOBAL_HEADER_LIMIT_DETAIL == GLOBAL_HEADER_REFUSAL
+    assert _tgz_child.TGZ_SPARSE_DETAIL == SPARSE_REFUSAL
     # Both are under the read bound, so a header is refused by its own ceiling first.
     assert _GLOBAL_HEADER_CEILING < _MEMBER_HEADER_CEILING < MAX_TAR_READ_BYTES
 
@@ -1135,7 +1146,7 @@ def test_tgz_extended_header_over_its_ceiling_is_refused_before_it_is_read(type_
     )
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _extract_tgz(data, _default_budget())
 
     assert str(exc.value) == MEMBER_HEADER_REFUSAL
     # Only the header's own 512-byte block was read, none of its data.
@@ -1176,17 +1187,17 @@ def test_tgz_run_of_extended_headers_is_counted_together(first, second, stream_r
 
     over = gzip.compress(lead + _extended_header(second, 30_000) + _NOTES_MEMBER_AND_END)
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", over)])
+        _extract_tgz(over, _default_budget())
     assert str(exc.value) == MEMBER_HEADER_REFUSAL
     assert stream_reached == [len(lead) + 512]
 
     rest = _MEMBER_HEADER_CEILING - first_total
     assert _block(rest) == rest
     at = gzip.compress(lead + _extended_header(second, rest) + _NOTES_MEMBER_AND_END)
-    result = extract_files([("bundle.tgz", at)])
+    out = _extract_tgz(at, _default_budget())
     # The first long name of a run names the member; tarfile applies it last.
     named_by = (first, first_total) if first == tarfile.GNUTYPE_LONGNAME else (second, rest)
-    assert result[0].text == _text_after(*named_by)
+    assert out == _text_after(*named_by)
 
 
 def test_tgz_extended_header_count_starts_again_at_each_member():
@@ -1217,7 +1228,7 @@ def test_tgz_global_header_over_its_ceiling_is_refused_before_it_is_read(stream_
     )
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _extract_tgz(data, _default_budget())
 
     assert str(exc.value) == GLOBAL_HEADER_REFUSAL
     assert stream_reached == [512]
@@ -1287,7 +1298,7 @@ def test_tgz_gnu_archive_of_the_entry_ceiling_with_long_names_extracts():
     buf = io.BytesIO()
     prefix = "support-bundle/" + "d" * 100 + "/"
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.GNU_FORMAT) as tar:
-        for i in range(extractor.MAX_TGZ_ENTRIES - 1):
+        for i in range(_tgz_child.MAX_TGZ_ENTRIES - 1):
             tar.addfile(tarfile.TarInfo(f"{prefix}f{i}.bin"))
         info = tarfile.TarInfo(f"{prefix}readme.txt")
         info.size = 2
@@ -1372,7 +1383,7 @@ def test_tgz_sparse_member_is_refused_before_its_map_is_read(member, reached, st
     data = gzip.compress(member + _NOTES_MEMBER_AND_END)
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _extract_tgz(data, _default_budget())
 
     assert str(exc.value) == SPARSE_REFUSAL
     assert stream_reached == [reached]
@@ -1404,7 +1415,7 @@ def test_tarfile_still_has_the_methods_the_bounded_tarinfo_overrides():
         base = vars(tarfile.TarInfo).get(name)
         assert callable(base), f"tarfile.TarInfo.{name} is gone"
         assert len(inspect.signature(base).parameters) == len(parameters) + 1, name
-        ours = vars(extractor._BoundedTarInfo)[name]
+        ours = vars(_tgz_child._BoundedTarInfo)[name]
         assert list(inspect.signature(ours).parameters)[1:] == parameters
     # tarfile builds every header through the class it is opened with, and hands the
     # three pax sparse formats over from _proc_pax, to the methods overridden above.
@@ -1436,7 +1447,7 @@ def test_tgz_walk_holds_one_member_at_a_time(monkeypatch):
     monkeypatch.setattr(tarfile.TarFile, "next", recording_next)
     data = _gzip_members((_header_block("a.bin"), 500), (_NOTES_MEMBER_AND_END, 1))
 
-    assert _extract_tgz(data, remaining_budget=10_000) == _NOTES
+    assert _walk(data, remaining_budget=10_000) == _NOTES
     assert len(held) > 500
     # tarfile.open reads the first member, which the walk's first step returns.
     assert max(held) <= 1
@@ -1458,12 +1469,12 @@ def test_tgz_walk_lets_an_error_it_does_not_name_propagate(error, where, monkeyp
         raise error
 
     if where == "in-the-walk":
-        monkeypatch.setattr(extractor, "_safe_member_name", raise_it)
+        monkeypatch.setattr(_tgz_child, "_safe_member_name", raise_it)
     else:
-        monkeypatch.setattr(extractor._BoundedTarInfo, "_proc_member", raise_it)
+        monkeypatch.setattr(_tgz_child._BoundedTarInfo, "_proc_member", raise_it)
 
     with pytest.raises(type(error)) as exc:
-        _extract_tgz(_make_tgz([("a.txt", b"hello")]), remaining_budget=10_000)
+        _walk(_make_tgz([("a.txt", b"hello")]), remaining_budget=10_000)
 
     assert exc.value is error
 
@@ -1571,7 +1582,7 @@ def test_tgz_padded_global_headers_are_counted_by_their_block(stream_reached):
     assert len(data) < 64 * 1024
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _extract_tgz(data, _default_budget())
 
     assert str(exc.value) == GLOBAL_HEADER_REFUSAL
     # Eight headers' data blocks fit (4,096 counted bytes); the ninth is refused at its
@@ -1588,12 +1599,12 @@ def test_tgz_padded_member_headers_are_counted_by_their_block(stream_reached):
     one = _padded_header(tarfile.XHDTYPE, "././@PaxHeader", _distinct_records_for_a_block(b"m_"))
     over = gzip.compress(one * 129 + _NOTES_MEMBER_AND_END)
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", over)])
+        _extract_tgz(over, _default_budget())
     assert str(exc.value) == MEMBER_HEADER_REFUSAL
     assert stream_reached == [128 * 1024 + 512]
 
     at = gzip.compress(one * 128 + _NOTES_MEMBER_AND_END)
-    assert extract_files([("bundle.tgz", at)])[0].text == _NOTES
+    assert _extract_tgz(at, _default_budget()) == _NOTES
 
 
 def test_tgz_run_of_small_headers_reaches_the_ceiling_before_tarfile_recurses(stream_reached):
@@ -1606,7 +1617,7 @@ def test_tgz_run_of_small_headers_reaches_the_ceiling_before_tarfile_recurses(st
     data = gzip.compress(record * run + _NOTES_MEMBER_AND_END)
 
     with pytest.raises(ExtractionError) as exc:
-        extract_files([("bundle.tgz", data)])
+        _extract_tgz(data, _default_budget())
 
     assert str(exc.value) == MEMBER_HEADER_REFUSAL
     assert stream_reached == [128 * 1024 + 512]
@@ -1691,7 +1702,7 @@ _ADDRESS_SPACE_CAP = 256 * _MIB
 
 _MEMORY_PROBE = """
 import json, resource, sys, time
-from app.services import extractor
+from app.services import _tgz_child
 
 def resident_peak_kib():
     with open("/proc/self/status") as status:
@@ -1708,9 +1719,9 @@ before = resident_peak_kib()
 resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
 start = time.monotonic()
 try:
-    extractor._extract_tgz(data, 80_000)
+    _tgz_child.read_tgz_text(data, 80_000, 5 * 1024 * 1024)
     outcome = "extracted"
-except extractor.ExtractionError as e:
+except _tgz_child.TgzRefusal as e:
     outcome = str(e)
 except MemoryError:
     outcome = "MemoryError"
