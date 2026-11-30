@@ -509,9 +509,10 @@ async def test_a_child_that_cannot_apply_its_limits_reads_nothing(tmp_path, monk
     """Fail closed: a limit that cannot be set, or reads back different, ends the child
     before the upload is read; the request is the reader failure, never a read without
     limits."""
+    # A walk would answer text, so a child that went on without its limits would be a
+    # 200, not the same 500 as the refusal.
     prelude += (
-        "def not_read(*a):\n    raise AssertionError('walked without limits')\n"
-        "child.read_tgz_text = not_read\n"
+        "def not_read(*a):\n    return 'walked without limits'\nchild.read_tgz_text = not_read\n"
     )
     monkeypatch.setattr(extractor, "_TGZ_CHILD_PATH", child_wrapper(tmp_path, prelude))
     with pytest.raises(ExtractionUnavailable) as exc:
