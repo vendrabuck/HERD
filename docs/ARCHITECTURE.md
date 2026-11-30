@@ -443,7 +443,7 @@ The **notifications** service consumes two NATS streams with distinct durable co
 - Frontend tests: vitest + testing-library + MSW.
 - E2E: Docker Selenium + Chrome for the existing suite, plus Playwright's Python sync API for new tests (issue #388), against the full running stack.
 - Manual: docs/MANUAL_TESTING.md covers cases deliberately excluded from automation (real hardware, nondeterministic model output, wall-clock timing, browser matrix), with the exclusion reason per case.
-- CI: four-job GitHub Action (backend, frontend, plus advisory integration and nos-dialect jobs), runs on push/PR to main.
+- CI: four-job GitHub Action (backend, frontend, and integration, all three required checks, plus an advisory nos-dialect job), runs on push/PR to main.
 
 ## Deployment
 

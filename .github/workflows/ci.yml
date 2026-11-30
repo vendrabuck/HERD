@@ -176,8 +176,8 @@ jobs:
   # PR CI historically skipped (a 502-to-409 contract change once broke an
   # integration test no PR check ran), then the Playwright smoke pass over every
   # routed page on the same stack (issue #1303). The rest of e2e and the load
-  # test stay in nightly.yml. This job is advisory (not a required status
-  # check): requiring it is a one-line ruleset toggle, no workflow change.
+  # test stay in nightly.yml. This job is a required status check (the
+  # ruleset requires `backend`, `frontend`, and `integration`).
   #
   # COMPOSE_FILE layers docker-compose.ai-mock.yml over the two default files for
   # every step (issue #1408): the stack's ai-orchestrator answers from the scripted
@@ -304,8 +304,8 @@ jobs:
   #
   # Its own job, with no `needs:`, so it runs in parallel with backend,
   # frontend and integration rather than adding its runtime to any of them.
-  # Advisory: the branch-protection ruleset requires only `backend` and
-  # `frontend`, so a red run here reports but does not block; promoting it to
+  # Advisory: the branch-protection ruleset requires only `backend`,
+  # `frontend`, and `integration`, so a red run here reports but does not block; promoting it to
   # a required check is a ruleset toggle, no workflow change.
   nos-dialect:
     runs-on: ubuntu-latest
