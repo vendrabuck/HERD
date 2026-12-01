@@ -1735,7 +1735,8 @@ function TopologyEditorInner() {
           // re-renders the page on its own, so a preview set apart from the
           // load left a render with the version on screen and no preview,
           // which read the version as an unsaved edit: a navigation in that
-          // render was held, then dropped when the page turned clean.
+          // render was held (released with no navigation before #1660; it now
+          // goes once the page reads clean), and the guard armed for nothing.
           flushSync(() => {
             setPreservedBeforePreview(
               preservedBeforePreview ?? {

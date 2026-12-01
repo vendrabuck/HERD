@@ -12,7 +12,11 @@ skips). Then:
   API read-back shows the stored canvas never received the edit;
 - while the canvas holds an unsaved edit, closing the page with its
   `beforeunload` handlers run raises a `beforeunload` dialog, and dismissing
-  it keeps the page open; after Save the same close raises none.
+  it keeps the page open; after Save the same close raises none;
+- a Save whose PUT is held in flight (`page.route`), then a click on the
+  Reservations link: the question opens, and once the PUT is released and the
+  canvas reads clean the page goes to /reservations on its own, with the
+  question closed (issue #1660).
 
 The wording is hand-mirrored from `frontend/src/lib/unsavedChanges.ts`. The
 topology is created and removed through `tests/e2e/editor_lab.py`'s `Cleanup`
@@ -149,4 +153,45 @@ def test_closing_the_page_with_an_unsaved_edit_asks_and_after_save_does_not(pw_p
             pw_page.close(run_before_unload=True)
         assert seen == [], seen
     finally:
+        cleanup.close()
+
+
+def test_a_nav_click_while_a_save_is_in_flight_goes_once_the_save_lands(pw_page):
+    cleanup = _signed_in_cleanup(pw_page)
+    held: list = []
+    put_glob = ""
+
+    def hold_put(route):
+        if route.request.method == "PUT":
+            held.append(route)
+        else:
+            route.continue_()
+
+    try:
+        topology_id = cleanup.topology(f"e2e-pw-unsaved-inflight-{int(time.time() * 1000)}")
+        _open_with_one_edit(pw_page, topology_id)
+        editor_url = f"{HOST_BASE_URL}/topology/{topology_id}"
+        put_glob = f"**/api/cabling/topologies/{topology_id}"
+        pw_page.route(put_glob, hold_put)
+
+        pw_page.get_by_role("button", name="Save", exact=True).click()
+        # The click sends the PUT through the app's request chain; wait for it
+        # to reach the handler rather than assume it already has.
+        deadline = time.monotonic() + WAIT_MS / 1000
+        while not held and time.monotonic() < deadline:
+            pw_page.wait_for_timeout(100)
+        assert len(held) == 1, held
+
+        _reservations_link(pw_page).click()
+        dialog = pw_page.locator("dialog[open]")
+        expect(dialog).to_have_accessible_name(QUESTION, timeout=WAIT_MS)
+        assert pw_page.url == editor_url, pw_page.url
+
+        held[0].continue_()
+        pw_page.wait_for_url(f"{HOST_BASE_URL}/reservations", timeout=WAIT_MS)
+        expect(pw_page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
+        assert _stored_node_count(cleanup.api, topology_id) == 1
+    finally:
+        if put_glob:
+            pw_page.unroute(put_glob, hold_put)
         cleanup.close()

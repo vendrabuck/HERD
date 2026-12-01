@@ -397,9 +397,10 @@ describe("TopologyEditorPage unsaved changes: a version preview (issue #1342)", 
     // The click is queued the moment the version's canvas reaches the store,
     // behind the render that store write schedules: the first moment a user
     // can see the version. A page that showed the version before it showed
-    // the preview read unsaved then, held this click, and dropped it once the
-    // preview landed and the page read clean (the blocker is reset, no
-    // question, no navigation).
+    // the preview read unsaved then and held this click. Since #1660 a held
+    // click goes once the page reads clean, so the landing alone no longer
+    // tells; the count of unsaved turns does.
+    const unsavedTurns = countUnsavedTurns();
     let queued = false;
     const unsubscribe = useTopologyStore.subscribe((state) => {
       if (queued || !state.nodes.some((n) => n.id === "n-v1")) return;
@@ -414,6 +415,7 @@ describe("TopologyEditorPage unsaved changes: a version preview (issue #1342)", 
     }
     expect(queued).toBe(true);
     expect(question()).not.toBeInTheDocument();
+    expect(unsavedTurns()).toBe(0);
   });
 
   it("Exit from a preview of an unedited topology is not an edit either", async () => {
@@ -796,5 +798,84 @@ describe("TopologyEditorPage unsaved changes: live edit (issue #1342)", () => {
     await waitFor(() =>
       expect(draftPuts[draftPuts.length - 1]?.nodes.map((n) => n.id)).toEqual(["n-saved", "n-added"]),
     );
+  });
+});
+
+// Issue #1660, owner decision: a navigation held while the canvas was unsaved
+// goes where the user clicked once the page reads clean with no answer from
+// the user, and the question closes.
+describe("TopologyEditorPage unsaved changes: a held navigation when the page turns clean (issue #1660)", () => {
+  // The Save's PUT waits until the test releases it; it then answers what it
+  // stored, or 500 when `fails`.
+  function holdSave({ fails = false } = {}): () => void {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
+        const body = (await request.json()) as { canvas_data: CanvasData };
+        puts.push(body.canvas_data);
+        await gate;
+        if (fails) return HttpResponse.json({ detail: "boom" }, { status: 500 });
+        stored = body.canvas_data;
+        return HttpResponse.json({ ...TOPOLOGY, canvas_data: body.canvas_data });
+      }),
+    );
+    return release;
+  }
+
+  it("a Save in flight, then a nav click: the question opens, and once the Save lands the user is where they clicked", async () => {
+    const releaseSave = holdSave();
+    await openEditor();
+    addNode();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("link", { name: "Reservations nav" }));
+    expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();
+    expect(where()).toBe(`/topology/${TOPO_ID}`);
+
+    releaseSave();
+    expect(await screen.findByText("reservations page")).toBeInTheDocument();
+    expect(where()).toBe("/reservations");
+    expect(question()).not.toBeInTheDocument();
+    expect(stored.nodes.map((n) => n.id)).toEqual(["n-saved", "n-added"]);
+  });
+
+  it("a Save in flight that fails, then a nav click: the question stays open and Keep editing keeps the edit", async () => {
+    const releaseSave = holdSave({ fails: true });
+    await openEditor();
+    addNode();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("link", { name: "Reservations nav" }));
+    const dialog = await screen.findByRole("dialog", QUESTION);
+
+    releaseSave();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    expect(where()).toBe(`/topology/${TOPO_ID}`);
+    expect(question()).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(question()).not.toBeInTheDocument());
+    expect(nodeIds()).toEqual(["n-saved", "n-added"]);
+    expect(stored).toBe(SAVED_CANVAS);
+  });
+
+  it("a Save in flight, then a version preview and Back: once the Save lands the user is on the list", async () => {
+    const releaseSave = holdSave();
+    await openEditor();
+    addNode();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    await openHistory();
+    fireEvent.click(within(v1Row()).getByRole("button", { name: "View" }));
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+    // The edit kept for Exit is still unsaved while the Save is in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();
+
+    releaseSave();
+    expect(await screen.findByText("topology list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
   });
 });
