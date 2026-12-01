@@ -104,7 +104,7 @@ def _tarfile_tgz(members: list[tuple[str, bytes]], tar_format: int = tarfile.GNU
 
 _NOTES = _member("notes.txt", b"hello")
 # Three members of four bytes a character, 1.2 million of them each, in a 15 KB upload.
-# Read whole under a raised budget, the walk peaks at about 58 MiB of address space
+# Read whole under a raised budget, the walk peaks at about 54 MiB of address space
 # (measured since issue #1648, which read one such member whole in about 30 MiB, so
 # one no longer passes a 32 MiB limit); under the default budget it reads one character
 # past the budget of the first (about 320 KB) and stays at the interpreter's 23 MiB.

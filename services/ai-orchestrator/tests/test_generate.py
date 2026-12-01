@@ -1690,7 +1690,7 @@ async def test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_cha
     monkeypatch.setattr(config_module.settings, "upload_max_extracted_chars", 10_000_000)
     monkeypatch.setattr(extractor_module, "TGZ_ADDRESS_SPACE_BYTES", 32 * 1024 * 1024)
     # Three wide members: since issue #1648 one is read whole in about 30 MiB, under
-    # the lowered limit; three need about 58 MiB.
+    # the lowered limit; three need about 54 MiB.
     content = "\U0001f600".encode() * 1_200_000
     data = _tgz_of_tar_bytes(b"".join(_tar_member(f"big-{k}.log", content) for k in range(3)))
     assert len(data) < 64 * 1024

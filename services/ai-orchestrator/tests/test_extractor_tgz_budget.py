@@ -256,6 +256,7 @@ async def test_a_member_found_not_utf8_is_read_on_to_the_budget_as_latin1(monkey
 
     assert got.text == header + content[: budget - len(header)].decode("latin-1")
     assert got.truncated is True
+    assert len(walk(data, budget)) == budget + 1
     await _assert_cut_only_at_the_budget(data, budget, monkeypatch)
 
 
@@ -291,6 +292,37 @@ async def test_an_invalid_byte_past_the_last_chunk_read_leaves_the_text_utf8(mon
     assert got.text == header + "é" * (budget - len(header))
     assert got.truncated is True
     assert _full_walk(data) == header + content.decode("latin-1")
+
+
+async def test_a_held_lead_byte_at_the_end_of_the_last_chunk_read_leaves_the_text_utf8(
+    monkeypatch,
+):
+    """The straddling case of the exception above: the last byte of the first chunk is
+    0xE6, a lead byte that can begin a character, which the decoder holds back, and the
+    bytes after it (`zz`) make it invalid. The read stops in that chunk and never sees
+    them, so the cut text is UTF-8 up to the held byte, which is dropped; the full walk
+    reads the whole member and decodes it as Latin-1. The cut and the flag are exact."""
+    content = "é".encode() * 32767 + b"a" + b"\xe6" + b"zz"
+    assert content[_CHUNK - 1] == 0xE6
+    data = _tgz([("l.log", content)])
+    header = "--- l.log ---\n"
+    budget = 100
+
+    got = await _extract(data, budget, monkeypatch)
+
+    assert got.text == header + "é" * (budget - len(header))
+    assert got.truncated is True
+    assert _full_walk(data) == header + content.decode("latin-1")
+
+
+def test_a_short_stream_ends_the_read_and_keeps_the_held_bytes():
+    """tarfile raises on a member shorter than its header says, so the walk never reaches
+    this path; the guard is there so a short read ends instead of spinning. A stream
+    that ends inside a character, with the member's size still unread: a held tail that
+    can begin no character is read as Latin-1 (a CESU-8 lead and its first byte), one
+    that can is dropped."""
+    assert _tgz_child._read_member(io.BytesIO(b"a\xed\xa0"), 10, 100) == "a\u00ed\u00a0"
+    assert _tgz_child._read_member(io.BytesIO(b"a\xe6"), 10, 100) == "a"
 
 
 # --- What the read holds ---

@@ -524,11 +524,13 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   when they can begin a UTF-8 character. A tail that can never (a lead byte whose next byte
   is out of range, such as a CESU-8 surrogate, which the decoder buffers instead of
   raising) makes the member Latin-1 (issue #1201; before, a cut inside a character made the
-  whole member Latin-1). Bytes past the last chunk read are never seen, so a member whose
-  only invalid bytes lie there stays UTF-8 where the member read whole would be Latin-1;
-  the cut and the `truncated` flag are exact either way (issue #1648). \
+  whole member Latin-1). Bytes past the last chunk read are never seen: when the bytes
+  read are UTF-8 up to a held-back tail that can begin a character, the member stays
+  UTF-8 even where the member read whole would be Latin-1 (an invalid byte past the last
+  chunk read, or a held lead byte whose continuation there is invalid); the cut and the
+  `truncated` flag are exact either way (issue #1648). \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_read_member`, `_latin1_prefix`, `_starts_a_character`, `read_tgz_text`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_cut_inside_a_utf8_character_decodes_as_utf8`, `test_tgz_member_cut_at_every_byte_of_a_character_keeps_the_whole_characters`, `test_tgz_cut_member_that_is_not_utf8_still_falls_back_to_latin1`, `test_tgz_cut_ending_in_a_cesu8_surrogate_falls_back_to_latin1`, `test_tgz_whole_member_ending_inside_a_character_is_read_as_latin1`, `test_tgz_three_megabyte_utf8_text_member_extracts_whole`); `services/ai-orchestrator/tests/test_extractor_tgz_budget.py` (`test_an_invalid_byte_in_a_later_chunk_makes_the_whole_member_latin1`, `test_a_member_found_not_utf8_is_read_on_to_the_budget_as_latin1`, `test_an_invalid_byte_in_the_last_chunk_read_makes_the_member_latin1`, `test_an_invalid_byte_past_the_last_chunk_read_leaves_the_text_utf8`)
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_cut_inside_a_utf8_character_decodes_as_utf8`, `test_tgz_member_cut_at_every_byte_of_a_character_keeps_the_whole_characters`, `test_tgz_cut_member_that_is_not_utf8_still_falls_back_to_latin1`, `test_tgz_cut_ending_in_a_cesu8_surrogate_falls_back_to_latin1`, `test_tgz_whole_member_ending_inside_a_character_is_read_as_latin1`, `test_tgz_three_megabyte_utf8_text_member_extracts_whole`); `services/ai-orchestrator/tests/test_extractor_tgz_budget.py` (`test_an_invalid_byte_in_a_later_chunk_makes_the_whole_member_latin1`, `test_a_member_found_not_utf8_is_read_on_to_the_budget_as_latin1`, `test_an_invalid_byte_in_the_last_chunk_read_makes_the_member_latin1`, `test_an_invalid_byte_past_the_last_chunk_read_leaves_the_text_utf8`, `test_a_held_lead_byte_at_the_end_of_the_last_chunk_read_leaves_the_text_utf8`)
 
 - **AI-UPLOAD-19.** Every PDF is read in a child process, never in the service process
   (issue #1202). The child is `sys.executable -I -B _pdf_child.py` (isolated mode and no
@@ -683,9 +685,9 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   limits; no upload byte is read until they are in force. The ceilings are fixed
   constants from measurement: the interpreter with the walk's modules maps 23 MiB; honest
   archives under the 5 MiB upload cap peaked at 27 MiB with the default character budget
-  and 51 MiB with it raised to 10 million characters, so the address space is over three
-  times the larger and equals what the `file` pool's arithmetic already allows a read
-  (AI-UPLOAD-22); the slowest honest walk measured, 10,000 PAX members with long UTF-8
+  and 106 MiB with it raised to 10 million characters (ten million four-byte characters
+  across nine members read whole), so the address space is over 1.8 times the larger and
+  equals what the `file` pool's arithmetic already allows a read (AI-UPLOAD-22); the slowest honest walk measured, 10,000 PAX members with long UTF-8
   names, took 0.51 CPU seconds, so the CPU limit is about ten times that. \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`apply_limits`, `main`, `read_tgz_text`); `services/ai-orchestrator/app/services/extractor.py` (`extract_files`, `_extract_tgz`, `_extract_one`, `TGZ_ADDRESS_SPACE_BYTES`, `TGZ_CPU_SECONDS`, `TGZ_WALL_SECONDS`, `TGZ_NOFILE`); `services/ai-orchestrator/app/services/capped_child.py` (`run_capped_child`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_no_tgz_byte_is_decompressed_or_parsed_in_the_service_process`, `test_the_in_process_dispatch_refuses_a_tgz`, `test_nested_archives_and_pdfs_in_a_tgz_are_not_read`, `test_the_child_applies_every_limit_before_it_reads_the_upload`, `test_a_child_that_cannot_apply_its_limits_reads_nothing`, `test_a_child_given_the_wrong_arguments_reads_nothing`, `test_the_shipped_kernel_ceilings_are_the_pinned_values`, `test_the_shipped_address_space_reads_the_widest_honest_walk`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_of_consecutive_headers_that_recurse_answers_400`); `tests/integration/test_ai_generate_uploads.py` (`test_an_honest_tgz_and_a_text_file_are_read_and_reach_the_provider`, `test_each_kind_of_tgz_refusal_comes_back_from_the_reader_child`, `test_an_honest_tar_gz_reads_after_the_tgz_refusals`)
@@ -2177,9 +2179,9 @@ written.
   quota (AI-UPLOAD-25).
 - The tgz kernel ceilings are fixed constants, not settings (AI-UPLOAD-26): an honest
   archive whose walk needs more than 192 MiB of address space or 5 CPU seconds is
-  refused. The largest honest walk measured needed 51 MiB (a 3 MB member of four-byte
-  characters, the character budget raised to 10 million) and the slowest 0.51 CPU
-  seconds; raising `UPLOAD_MAX_FILE_BYTES` or `UPLOAD_MAX_EXTRACTED_CHARS` far past their
+  refused. The largest honest walk measured needed 106 MiB (ten million four-byte
+  characters across nine members, the character budget raised to 10 million) and the
+  slowest 0.51 CPU seconds; raising `UPLOAD_MAX_FILE_BYTES` or `UPLOAD_MAX_EXTRACTED_CHARS` far past their
   defaults moves honest walks toward those limits.
 - The PDF ceilings are fixed constants, not settings (AI-UPLOAD-19, AI-UPLOAD-22): an
   honest PDF that needs more than 512 MiB of address space or 20 CPU seconds is refused.

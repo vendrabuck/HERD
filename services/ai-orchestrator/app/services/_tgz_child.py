@@ -383,8 +383,11 @@ def _read_member(f: IO[bytes], size: int, want: int) -> str:
     can start a character. Bytes that never can (a lead byte whose next byte is out of
     its range, such as a CESU-8 surrogate, which the decoder buffers instead of
     raising) make the member Latin-1, as an invalid sequence elsewhere does. Bytes past
-    the last chunk read are never seen, so an invalid sequence only there leaves the
-    text UTF-8.
+    the last chunk read are never seen: when the bytes read are UTF-8 up to a held-back
+    tail that can begin a character, the member stays UTF-8 even where the member read
+    whole would be Latin-1 (an invalid byte past the last chunk read, or a held lead
+    byte whose continuation there is invalid); the cut and the `truncated` flag are
+    exact either way (issue #1648).
     """
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     pieces: list[str] = []
