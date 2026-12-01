@@ -162,6 +162,9 @@ def test_hypervisor_registration_and_dynamic_template_authoring(pw_page):
 
         # --- The next Edit opens with the description empty ---
         hv_row = pw_page.locator("tr", has_text=hv_name)
+        # Edit opens from the listed row, so wait for the refetched row: its
+        # Enabled column (the sixth) reads "No" only after the save's refetch.
+        expect(hv_row.locator("td").nth(5)).to_have_text("No")
         hv_row.get_by_role("button", name="Edit", exact=True).click()
         expect(pw_page.locator("dialog[open]")).to_have_accessible_name("Edit Hypervisor")
         expect(pw_page.locator("#hv-description")).to_have_value("")

@@ -294,13 +294,17 @@ async def update_driver(
     description: str | None,
     connection_type: str | None = None,
     modified_by: uuid.UUID | None = None,
+    description_set: bool = False,
 ) -> DriverPackage:
     package = await get_driver(db, driver_id)
     if modified_by is not None:
         package.modified_by = modified_by
     if name is not None:
         package.name = name
-    if description is not None:
+    # A description the body names is written, so an explicit null clears it
+    # (issue #1654); description_set says the body named it. The NOT NULL name
+    # and connection_type never arrive as a null (DriverUpdate refuses one).
+    if description is not None or description_set:
         package.description = description
     if connection_type is not None:
         _validate_connection_type(connection_type)

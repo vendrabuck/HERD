@@ -292,6 +292,37 @@ async def test_update_port_explicit_null_is_422_and_changes_nothing(client, fiel
 
 
 @pytest.mark.asyncio
+async def test_a_port_whose_field_data_is_a_json_null_is_repaired_by_a_put(client):
+    """issue #1654, docs/TROUBLESHOOTING.md: before the fix a PUT with a null
+    field_data stored a JSON null, and every read of the port then failed. A PUT
+    with a valid field_data reads the damaged row without failing and repairs it."""
+    from app.models.port import Port
+    from sqlalchemy import update
+
+    dt_id = await _create_device_template(client)
+    dev_id = await _create_device(client, dt_id)
+    pt_id = await _create_port_template(client)
+    create_resp = await client.post(f"/devices/{dev_id}/ports", json=_port_payload(pt_id))
+    port_id = create_resp.json()["id"]
+    # The damage the old route did: the ORM writes None to the JSON column.
+    async with TestSessionLocal() as db:
+        await db.execute(update(Port).where(Port.id == uuid.UUID(port_id)).values(field_data=None))
+        await db.commit()
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as broken_reads:
+        assert (await broken_reads.get(f"/ports/{port_id}")).status_code == 500
+        assert (await broken_reads.get(f"/devices/{dev_id}/ports")).status_code == 500
+
+    repaired = await client.put(f"/ports/{port_id}", json={"field_data": {"speed": "10G"}})
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["field_data"] == {"speed": "10G"}
+    assert (await client.get(f"/ports/{port_id}")).json()["field_data"] == {"speed": "10G"}
+    listed = (await client.get(f"/devices/{dev_id}/ports")).json()
+    assert [p["field_data"] for p in listed] == [{"speed": "10G"}]
+
+
+@pytest.mark.asyncio
 async def test_update_port_field_data(client):
     dt_id = await _create_device_template(client)
     dev_id = await _create_device(client, dt_id)

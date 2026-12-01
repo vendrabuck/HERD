@@ -323,7 +323,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   `description`, `part_number`, `poll_interval_seconds`; a null on a NOT NULL field
   is INV-COL-5). An unknown id answers 404. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/services/template_service.py` (`update_template`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_update_template`, `test_update_template_icon`, `test_update_template_can_clear_part_number`, `test_update_template_can_clear_description`, `test_update_template_omitted_description_is_kept`, `test_update_template_not_found`)
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_update_template`, `test_update_template_icon`, `test_update_template_can_clear_part_number`, `test_update_template_can_clear_description`, `test_update_template_omitted_description_is_kept`, `test_update_template_not_found`); `services/inventory/tests/test_poll_interval.py` (`test_update_template_can_clear_poll_interval_to_null`)
 - **INV-TPL-16.** An update whose body names `driver_id` or `hypervisor_id` re-runs the
   create-time requirements of INV-TPL-9, INV-TPL-11, and INV-TPL-12 and the
   connection-type rule of INV-TPL-13 on the merged driver and hypervisor against the
@@ -902,9 +902,11 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   Enforced in: `services/inventory/app/routers/device_groups.py` (`list_device_groups_endpoint`, `get_device_group_endpoint`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_list_device_groups`, `test_get_device_group`, `test_user_cannot_list_device_groups`)
 - **INV-GRP-2.** A group name is unique (409 `Device group '<name>' already exists`), and
-  a description is at most 2000 characters. \
+  a description is at most 2000 characters. On an update the 409 names the name the
+  body sent, or the group's current name when the body sends none (issue #1654: it
+  read `'None'`). \
   Enforced in: `services/inventory/app/schemas/device_group.py` (`DeviceGroupCreate`); `services/inventory/app/services/device_group_service.py` (`create_device_group`, `update_device_group`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_create_device_group_duplicate_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_duplicate_name`); `services/inventory/tests/test_schema_bounds.py` (`test_device_group_description_over_cap_rejected`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_create_device_group_duplicate_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_duplicate_name`, `test_update_device_group_refusal_without_a_name_names_the_current_group`); `services/inventory/tests/test_schema_bounds.py` (`test_device_group_description_over_cap_rejected`)
 - **INV-GRP-3.** Deleting a group removes its memberships and grants. \
   Enforced in: `services/inventory/app/models/device_group.py` (`DeviceGroup`); `services/inventory/app/services/device_group_service.py` (`delete_device_group`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_delete_device_group_cascades`)
@@ -1051,9 +1053,12 @@ download, delete); routes under `/drivers`. The package format is in
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`) \
   Pinned by: none
 - **INV-DRV-10.** A metadata update may change the name, description, and connection
-  type (validated as INV-DRV-5); a name clash answers 409. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`)
+  type (validated as INV-DRV-5); a name clash answers 409. It changes only the fields
+  its body names: an omitted field is kept, and an explicit null clears the
+  description (a null name or connection type is INV-COL-5; issue #1654: the null
+  used to be ignored, so a description could not be cleared). \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`); `services/inventory/app/routers/drivers.py` (`update_driver_metadata`) \
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`, `test_update_driver_explicit_null_description_clears_it`, `test_update_driver_omitted_description_is_kept`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`)
 - **INV-DRV-11.** Changing a package's connection type re-checks the templates that use
   it against INV-TPL-13: a change to `Hypervisor` while a device template uses the
   package answers 409 `Cannot change connection_type: device templates use this driver,
@@ -1246,7 +1251,7 @@ under `/hypervisors`.
   SQLSTATE, or SQLite's extended error code, never by its text, and the log line names
   the SQLSTATE only. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`_hypervisor_write_refused`, `HYPERVISOR_CONSTRAINT_DETAIL`, `create_hypervisor`, `update_hypervisor`) \
-  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_hypervisor_write_other_integrity_error_is_not_a_name_clash`, `test_hypervisor_write_unique_violation_is_a_taken_name`, `test_update_hypervisor_duplicate_name_409`, `test_create_hypervisor_duplicate_name_409`)
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_hypervisor_write_other_integrity_error_is_not_a_name_clash`, `test_update_hypervisor_refusal_without_a_name_reads_no_row_and_logs_the_sqlstate_only`, `test_hypervisor_write_unique_violation_is_a_taken_name`, `test_update_hypervisor_duplicate_name_409`, `test_create_hypervisor_duplicate_name_409`)
 - **INV-HYP-15.** On an update, the hypervisors page sends a blank or whitespace-only
   description as null, which clears it (INV-HYP-5), and an untouched one as stored;
   every other key of the body is the same either way, and the next Edit opens with the
@@ -1824,9 +1829,10 @@ update routes of section 5, `POST /devices/internal`, and both importers.
   `field_data`), answered a false name clash (a hypervisor's), or answered 200 and
   changed nothing (a device group's, a driver's). A null on a nullable field passes
   the schema. A unit check pairs every `*Update` schema under `app/schemas` with its
-  table and fails when a field's refusal disagrees with its column's nullability. \
-  Enforced in: `services/inventory/app/schemas/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/schemas/port.py` (`PortUpdate`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorUpdate`); `services/inventory/app/schemas/device_group.py` (`DeviceGroupUpdate`); `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/schemas/device.py` (`DeviceUpdate`) \
-  Pinned by: `services/inventory/tests/test_update_explicit_null.py` (`test_every_update_field_refuses_null_exactly_when_its_column_is_not_null`, `test_an_omitted_field_stays_out_of_the_update`, `test_every_update_schema_is_paired_with_its_table`); `services/inventory/tests/test_templates.py` (`test_update_template_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_ports.py` (`test_update_port_explicit_null_is_422_and_changes_nothing`); `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_device_groups.py` (`test_update_device_group_explicit_null_name_is_422_and_changes_nothing`); `services/inventory/tests/test_drivers.py` (`test_update_driver_explicit_null_is_422_and_changes_nothing`); `tests/integration/test_template_description_clear.py` (`test_template_description_cleared_with_null_reads_back_null`)
+  table and fails when a field's refusal disagrees with its column's nullability, or
+  when a nullable field names no route test that sends it a null. \
+  Enforced in: `services/common/herd_common/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/schemas/port.py` (`PortUpdate`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorUpdate`); `services/inventory/app/schemas/device_group.py` (`DeviceGroupUpdate`); `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/schemas/device.py` (`DeviceUpdate`) \
+  Pinned by: `services/inventory/tests/test_update_explicit_null.py` (`test_every_update_field_refuses_null_exactly_when_its_column_is_not_null`, `test_an_omitted_field_stays_out_of_the_update`, `test_every_update_schema_is_paired_with_its_table`, `test_every_nullable_update_field_names_an_existing_route_test`); `services/inventory/tests/test_templates.py` (`test_update_template_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_ports.py` (`test_update_port_explicit_null_is_422_and_changes_nothing`); `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_device_groups.py` (`test_update_device_group_explicit_null_name_is_422_and_changes_nothing`); `services/inventory/tests/test_drivers.py` (`test_update_driver_explicit_null_is_422_and_changes_nothing`); `tests/integration/test_template_description_clear.py` (`test_template_description_cleared_with_null_reads_back_null`)
 
 **Out of scope.** Driver packages (section 8.10) and device configurations
 (`device-configuration.md`) keep their own bounds. Query parameters of the read

@@ -204,6 +204,31 @@ async def test_update_driver_metadata(mock_up, client):
 
 
 @pytest.mark.asyncio
+@patch("app.services.driver_service.upload_object", side_effect=mock_upload_object)
+async def test_update_driver_explicit_null_description_clears_it(mock_up, client):
+    """issue #1654: description is a nullable column, so an explicit null clears
+    it; it used to answer 200 and keep the stored text."""
+    create_resp = await create_driver_package(client, "Clear Me", description="old text")
+    driver_id = create_resp.json()["id"]
+    resp = await client.put(f"/drivers/{driver_id}", json={"description": None})
+    assert resp.status_code == 200
+    assert resp.json()["description"] is None
+    after = (await client.get(f"/drivers/{driver_id}")).json()
+    assert (after["name"], after["description"]) == ("Clear Me", None)
+
+
+@pytest.mark.asyncio
+@patch("app.services.driver_service.upload_object", side_effect=mock_upload_object)
+async def test_update_driver_omitted_description_is_kept(mock_up, client):
+    create_resp = await create_driver_package(client, "Keep Me", description="kept text")
+    driver_id = create_resp.json()["id"]
+    resp = await client.put(f"/drivers/{driver_id}", json={"name": "Kept Renamed"})
+    assert resp.status_code == 200
+    after = (await client.get(f"/drivers/{driver_id}")).json()
+    assert (after["name"], after["description"]) == ("Kept Renamed", "kept text")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["name", "connection_type"])
 @patch("app.services.driver_service.upload_object", side_effect=mock_upload_object)
 async def test_update_driver_explicit_null_is_422_and_changes_nothing(mock_up, client, field):

@@ -65,6 +65,9 @@ async def update_device_group(
     # Only the fields the body names change: an omitted field is kept, and an
     # explicit null description clears it (issue #1654; the edit form sends
     # null for a blank description). A null name is refused by the schema.
+    # The name for a 409 is read before the commit: a rollback expires the row,
+    # and a body that does not name the group would otherwise say 'None'.
+    conflict_name = data.name or group.name
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(group, field, value)
     if modified_by is not None:
@@ -73,7 +76,9 @@ async def update_device_group(
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        raise HTTPException(status_code=409, detail=f"Device group '{data.name}' already exists")
+        raise HTTPException(
+            status_code=409, detail=f"Device group '{conflict_name}' already exists"
+        )
     await db.refresh(group)
     return group
 

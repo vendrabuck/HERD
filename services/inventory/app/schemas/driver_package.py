@@ -33,8 +33,8 @@ class DriverUpdate(BaseModel):
     @field_validator("name", "connection_type", mode="before")
     @classmethod
     def _refuse_explicit_null(cls, v: Any, info: ValidationInfo) -> Any:
-        # NOT NULL columns (issue #1654). update_driver skips a None, so a null
-        # here used to answer 200 and change nothing; it is refused instead.
+        # NOT NULL columns (issue #1654): a null here used to answer 200 and
+        # change nothing; it is refused instead. A null description clears it.
         return refuse_explicit_null(v, info)
 
 

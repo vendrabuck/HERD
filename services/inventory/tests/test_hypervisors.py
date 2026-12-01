@@ -1,4 +1,5 @@
 import io
+import logging
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -227,6 +228,27 @@ async def test_hypervisor_write_other_integrity_error_is_not_a_name_clash(orig, 
                         await update_hypervisor(db, existing.id, HypervisorUpdate(name="Second"))
     assert exc.value.status_code == 409
     assert exc.value.detail == "Hypervisor violates a database constraint"
+
+
+@pytest.mark.asyncio
+async def test_update_hypervisor_refusal_without_a_name_reads_no_row_and_logs_the_sqlstate_only(
+    caplog,
+):
+    """issue #1654: an update whose body does not name the hypervisor takes the
+    conflict name before the commit, so the refusal never reads the row the
+    rollback expired, and the log line names the SQLSTATE and nothing else."""
+    caplog.set_level(logging.INFO)
+    async with TestSessionLocal() as db:
+        with _secret_ok():
+            existing = await create_hypervisor(db, HypervisorCreate(**_hypervisor_payload()))
+        with patch.object(db, "commit", side_effect=_refusal(_PgOrig("23503"))):
+            with pytest.raises(HTTPException) as exc:
+                await update_hypervisor(db, existing.id, HypervisorUpdate(endpoint="https://o"))
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "Hypervisor violates a database constraint"
+    assert [
+        r.getMessage() for r in caplog.records if r.name == "app.services.hypervisor_service"
+    ] == ["hypervisor write refused by the database: sqlstate=23503"]
 
 
 @pytest.mark.asyncio
