@@ -4,10 +4,11 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, ValidationInfo, field_validator, model_validator
 
 from app.schemas.column_bounds import NON_FINITE_NUMBER_MESSAGE, ColumnText, column_string
 from app.schemas.device import PollInterval, _validate_poll_interval
+from app.schemas.explicit_null import refuse_explicit_null
 
 # The device_templates columns' widths (String(255), app/models/template.py).
 TEMPLATE_STRING_MAX_LENGTH = 255
@@ -170,11 +171,19 @@ class TemplateUpdate(BaseModel):
     sections: list[SectionDefinition] | None = None
     poll_interval_seconds: PollInterval | None = None
 
+    @field_validator("name", "exclusive", "vendor", "model", "sections", mode="before")
+    @classmethod
+    def _refuse_explicit_null(cls, v: Any, info: ValidationInfo) -> Any:
+        # NOT NULL columns (issue #1654): an explicit null used to reach the
+        # commit (an unhandled 500) or, for sections, store a JSON null the next
+        # read could not answer. An omitted field is still left unchanged; null
+        # still clears icon, description, part_number, and the poll interval.
+        return refuse_explicit_null(v, info)
+
     @field_validator("vendor", "model")
     @classmethod
-    def validate_identity_not_whitespace(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
+    def validate_identity_not_whitespace(cls, v: str) -> str:
+        # A null never reaches here: _refuse_explicit_null runs first.
         if not v.strip():
             raise ValueError("Value must not be blank or whitespace")
         return v

@@ -770,3 +770,52 @@ async def test_update_template_can_clear_part_number(mock_up, client):
     clear_resp = await client.put(f"/templates/{template_id}", json={"part_number": None})
     assert clear_resp.status_code == 200
     assert clear_resp.json()["part_number"] is None
+
+
+@pytest.mark.asyncio
+@patch("app.services.driver_service.upload_object", side_effect=mock_upload_object)
+async def test_update_template_can_clear_description(mock_up, client):
+    """issue #1654: an explicit null clears the description, which the editor sends
+    for a blank field; the cleared value is what a fresh read answers."""
+    create_resp = await create_driver_and_device_template(client, name="ClearDesc")
+    template_id = create_resp.json()["id"]
+    set_resp = await client.put(f"/templates/{template_id}", json={"description": "Uplink optics"})
+    assert set_resp.json()["description"] == "Uplink optics"
+    clear_resp = await client.put(f"/templates/{template_id}", json={"description": None})
+    assert clear_resp.status_code == 200
+    assert clear_resp.json()["description"] is None
+    assert (await client.get(f"/templates/{template_id}")).json()["description"] is None
+
+
+@pytest.mark.asyncio
+async def test_update_template_omitted_description_is_kept(client):
+    """An update that does not name the description leaves it as stored."""
+    create_resp = await client.post("/templates", json=TEMPLATE_PAYLOAD)
+    template_id = create_resp.json()["id"]
+    resp = await client.put(f"/templates/{template_id}", json={"name": "Firewall v3"})
+    assert resp.status_code == 200
+    assert resp.json()["description"] == "Standard firewall template"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["name", "exclusive", "vendor", "model", "sections"])
+@patch("app.services.driver_service.upload_object", side_effect=mock_upload_object)
+async def test_update_template_explicit_null_on_not_null_field_is_422_and_changes_nothing(
+    mock_up, client, field
+):
+    """issue #1654: an explicit null on a NOT NULL column is refused by name before
+    any database work (it used to reach the commit and answer 500, or for sections
+    store a JSON null the next read could not answer)."""
+    create_resp = await create_driver_and_device_template(client, name="NullGuard")
+    template_id = create_resp.json()["id"]
+    before = (await client.get(f"/templates/{template_id}")).json()
+    resp = await client.put(f"/templates/{template_id}", json={field: None})
+    assert resp.status_code == 422
+    assert [(e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
+        (
+            ["body", field],
+            f"Value error, {field} cannot be null; omit the field to leave it unchanged",
+        )
+    ]
+    after = (await client.get(f"/templates/{template_id}")).json()
+    assert after == before

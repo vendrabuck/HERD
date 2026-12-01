@@ -1171,10 +1171,15 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   characters. \
   Enforced in: `services/auth/app/schemas/group.py` (`GroupCreateRequest`, `GroupUpdateRequest`); `services/auth/app/routers/groups.py` (`create_group_endpoint`, `update_group_endpoint`) \
   Pinned by: `services/auth/tests/test_groups.py` (`test_create_group_duplicate_name`, `test_create_group_empty_name`, `test_update_group_duplicate_name`); `services/auth/tests/test_schema_bounds.py` (`test_group_description_over_cap_rejected`)
-- **IAM-GROUP-4.** An update changes only the fields it sends and records the caller in
-  `modified_by`. \
-  Enforced in: `services/auth/app/services/group_service.py` (`update_group`) \
-  Pinned by: `services/auth/tests/test_groups.py` (`test_update_group_partial_name_only`); `services/auth/tests/test_groups_service_unit.py` (`test_update_group_with_modified_by`)
+- **IAM-GROUP-4.** An update changes only the fields its body names and records the
+  caller in `modified_by`: an omitted field is kept, and an explicit null clears the
+  description. An explicit null name answers 422 `name cannot be null; omit the field
+  to leave it unchanged` and changes nothing. The group page sends its name and its
+  description on every save, a blank or whitespace-only description as null (issue
+  #1654: the null description used to be ignored, so a description could not be
+  cleared, and a null name answered 200 and changed nothing). \
+  Enforced in: `services/auth/app/services/group_service.py` (`update_group`); `services/auth/app/schemas/group.py` (`GroupUpdateRequest`); `services/common/herd_common/explicit_null.py` (`refuse_explicit_null`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`GroupDetailPage`) \
+  Pinned by: `services/auth/tests/test_groups.py` (`test_update_group_partial_name_only`, `test_update_group_null_description_clears_it`, `test_update_group_explicit_null_name_is_422_and_changes_nothing`); `services/auth/tests/test_groups_service_unit.py` (`test_update_group_with_modified_by`, `test_update_group_explicit_null_description_clears_it`); `services/common/tests/test_explicit_null.py` (`test_a_null_on_a_listed_field_is_refused_naming_the_field`); `frontend/src/test/pages/GroupDetailPage.test.tsx` (`sends null for a cleared description on edit, which the server stores as cleared (#1654)`)
 - **IAM-GROUP-5.** Deleting a group deletes its memberships and its directory mapping;
   its former members are not added back to "Not Grouped". \
   Enforced in: `services/auth/app/services/group_service.py` (`delete_group`); `services/auth/app/models/group.py` (`UserGroup`); `services/auth/app/models/ldap_group_mapping.py` (`LdapGroupMapping`) \
@@ -2732,7 +2737,7 @@ name (IAM-HASH-9). Every other error carries
 | 409 | `Rewrite refused: N federated identities would collide with an identity already under the new issuer; nothing was changed` (`identity` when N is 1), beside `conflicts`, `collisions`, and `collisions_truncated` | issuer rewrite whose subjects already have identities under the new issuer | IAM-OIDC-30, IAM-OIDC-34 |
 | 409 | `Only a single sign-on account can be linked to an identity` | identity relink or candidate read on a local or LDAP account | IAM-OIDC-31, IAM-OIDC-37 |
 | 409 | `This identity is already linked to another account` | identity relink to a pair another account holds | IAM-OIDC-31, IAM-OIDC-34 |
-| 422 | validation list | registration, login, profile, group, bulk, mapping, token, grant, check, issuer rewrite, or identity relink body out of bounds; a registration password holding a NUL or a lone surrogate, or a login password holding a lone surrogate; a profile body with a key other than the three profile fields, or a null or empty `full_name`; unknown resource type or permission; missing internal-token header; any body holding a lone surrogate (`string_unicode`, before the route's own checks: the shared body check in `operations-and-observability.md`) | IAM-REG-2, IAM-PROFILE-3, IAM-PROFILE-4, IAM-PROFILE-5, IAM-LOGIN-3, IAM-LOGIN-5, IAM-LOGIN-6, IAM-HASH-9, IAM-GROUP-3, IAM-GROUP-8, IAM-GROUP-9, IAM-APITOK-5, IAM-ACL-1, IAM-ACL-10, IAM-INTERNAL-2, IAM-OIDC-32 |
+| 422 | validation list | registration, login, profile, group, bulk, mapping, token, grant, check, issuer rewrite, or identity relink body out of bounds; a registration password holding a NUL or a lone surrogate, or a login password holding a lone surrogate; a profile body with a key other than the three profile fields, or a null or empty `full_name`; a group update with a null `name`; unknown resource type or permission; missing internal-token header; any body holding a lone surrogate (`string_unicode`, before the route's own checks: the shared body check in `operations-and-observability.md`) | IAM-REG-2, IAM-PROFILE-3, IAM-PROFILE-4, IAM-PROFILE-5, IAM-LOGIN-3, IAM-LOGIN-5, IAM-LOGIN-6, IAM-HASH-9, IAM-GROUP-3, IAM-GROUP-4, IAM-GROUP-8, IAM-GROUP-9, IAM-APITOK-5, IAM-ACL-1, IAM-ACL-10, IAM-INTERNAL-2, IAM-OIDC-32 |
 | 422 | `group_dn does not resolve in the directory` | mapping DN proven absent | IAM-MAP-3 |
 | 429 | `Too many attempts; try again later`, with `Retry-After` | a login, or a registration without an admin's token, from a source with no attempt left | IAM-LOGIN-7 |
 | 500 | `Federated identity change failed` | a database error in an issuer rewrite, identity relink, or candidate read | IAM-OIDC-33 |

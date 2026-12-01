@@ -120,3 +120,58 @@ def test_template_create_duplicate_and_delete(pw_page):
             _api(pw_page, "DELETE", f"/inventory/templates/{copy_id}", allow_errors=True)
         if tmpl_id:
             _api(pw_page, "DELETE", f"/inventory/templates/{tmpl_id}", allow_errors=True)
+
+
+def test_template_description_cleared_in_the_editor_reads_back_empty(pw_page):
+    """Issue #1654: clearing a template's description in the editor clears it.
+
+    The editor used to send no description for a blank field, so the update kept
+    the old text. Creates a port template with a description through the API,
+    clears the description through the editor, and checks the stored value, the
+    view after a reload, and the next Edit.
+    """
+    pw_login(pw_page)
+    tmpl_name = f"e2e-pw-desc-clear-{int(time.time() * 1000)}"
+    tmpl_id = None
+    try:
+        created = _api(
+            pw_page,
+            "POST",
+            "/inventory/templates",
+            json={
+                "name": tmpl_name,
+                "template_type": "port",
+                "description": "Uplink optics",
+                "sections": [
+                    {
+                        "name": "General",
+                        "fields": [{"key": "speed", "label": "Speed", "type": "string"}],
+                    }
+                ],
+            },
+        ).json()
+        tmpl_id = created["id"]
+
+        pw_page.goto(f"{HOST_BASE_URL}/templates/{tmpl_id}")
+        pw_page.get_by_role("button", name="Edit", exact=True).click()
+        expect(pw_page.locator("#tmpl-desc")).to_have_value("Uplink optics")
+        pw_page.fill("#tmpl-desc", "")
+        pw_page.get_by_role("button", name="Save", exact=True).click()
+        # A successful update leaves edit mode: the Edit button is back.
+        expect(pw_page.get_by_role("button", name="Edit", exact=True)).to_be_visible()
+
+        # --- Effect assertion: the stored description is null ---
+        stored = _api(pw_page, "GET", f"/inventory/templates/{tmpl_id}").json()
+        assert stored["description"] is None
+
+        # --- The view after a reload reads "-", and the next Edit opens empty ---
+        pw_page.reload()
+        description_value = pw_page.get_by_text("Description", exact=True).locator(
+            "xpath=following-sibling::p[1]"
+        )
+        expect(description_value).to_have_text("-")
+        pw_page.get_by_role("button", name="Edit", exact=True).click()
+        expect(pw_page.locator("#tmpl-desc")).to_have_value("")
+    finally:
+        if tmpl_id:
+            _api(pw_page, "DELETE", f"/inventory/templates/{tmpl_id}", allow_errors=True)

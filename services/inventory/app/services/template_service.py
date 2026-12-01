@@ -196,13 +196,16 @@ async def update_template(
         template.modified_by = modified_by
     if "sections" in update_data and update_data["sections"] is not None:
         update_data["sections"] = [s.model_dump() for s in data.sections]
+    # Read before the commit: a rollback expires the row, and reading an expired
+    # attribute afterwards would load it outside the async context (a 500 in
+    # place of the refusal, issue #1654).
+    conflict_name = data.name or template.name
     for field, value in update_data.items():
         setattr(template, field, value)
     try:
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
-        conflict_name = data.name or template.name
         raise _integrity_http_error(exc, conflict_name)
     await db.refresh(template)
     return template

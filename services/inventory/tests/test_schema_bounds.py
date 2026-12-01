@@ -53,10 +53,11 @@ def test_port_name_over_cap_rejected():
 
 
 def test_port_update_name_empty_rejected():
-    # An explicit empty rename is invalid; omitting name (None) is allowed.
+    # An explicit empty rename is invalid; omitting name is allowed (an explicit
+    # null is refused, test_update_explicit_null.py).
     with pytest.raises(ValidationError):
         PortUpdate(name="")
-    PortUpdate(name=None)
+    PortUpdate()
 
 
 # --- Device (#346) ---

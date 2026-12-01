@@ -8,6 +8,7 @@ from app.database import Base
 from app.models.device import Device, TopologyType
 from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
+from app.schemas.device_group import DeviceGroupUpdate
 from app.services.device_group_service import (
     add_device_to_no_pool,
     bulk_add_devices,
@@ -145,7 +146,10 @@ async def test_update_device_group_success():
     async with TestSessionLocal() as db:
         group = await create_device_group(db, "Lab1", "desc")
         updated = await update_device_group(
-            db, group, "Lab1-Updated", "new desc", modified_by=uuid.uuid4()
+            db,
+            group,
+            DeviceGroupUpdate(name="Lab1-Updated", description="new desc"),
+            modified_by=uuid.uuid4(),
         )
         assert updated.name == "Lab1-Updated"
         assert updated.description == "new desc"
@@ -157,8 +161,23 @@ async def test_update_device_group_duplicate_name():
         await create_device_group(db, "Lab1", "desc")
         group2 = await create_device_group(db, "Lab2", "desc")
         with pytest.raises(HTTPException) as exc:
-            await update_device_group(db, group2, "Lab1", None)
+            await update_device_group(db, group2, DeviceGroupUpdate(name="Lab1"))
         assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_update_device_group_refusal_without_a_name_names_the_current_group():
+    """issue #1654: a refusal at commit for a body that does not name the group
+    names the group's current name, read before the commit (never 'None', and
+    never a read of the row the rollback expired)."""
+    async with TestSessionLocal() as db:
+        group = await create_device_group(db, "Lab1", "orig")
+        refusal = IntegrityError("UPDATE device_groups SET ...", {}, Exception("refused"))
+        with patch.object(db, "commit", side_effect=refusal):
+            with pytest.raises(HTTPException) as exc:
+                await update_device_group(db, group, DeviceGroupUpdate(description="new"))
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "Device group 'Lab1' already exists"
 
 
 @pytest.mark.asyncio
@@ -167,13 +186,26 @@ async def test_update_device_group_partial():
     async with TestSessionLocal() as db:
         group = await create_device_group(db, "Lab1", "orig")
         # Update only name
-        updated = await update_device_group(db, group, "Lab1-New", None)
+        updated = await update_device_group(db, group, DeviceGroupUpdate(name="Lab1-New"))
         assert updated.name == "Lab1-New"
         assert updated.description == "orig"
         # Update only description
-        updated = await update_device_group(db, updated, None, "new-desc")
+        updated = await update_device_group(db, updated, DeviceGroupUpdate(description="new-desc"))
         assert updated.name == "Lab1-New"
         assert updated.description == "new-desc"
+
+
+@pytest.mark.asyncio
+async def test_update_device_group_explicit_null_description_clears_it():
+    """issue #1654: the edit form sends null for a blank description; an omitted
+    description is kept, an explicit null clears it."""
+    async with TestSessionLocal() as db:
+        group = await create_device_group(db, "Lab1", "orig")
+        kept = await update_device_group(db, group, DeviceGroupUpdate(name="Lab1"))
+        assert kept.description == "orig"
+        cleared = await update_device_group(db, kept, DeviceGroupUpdate(description=None))
+        assert cleared.name == "Lab1"
+        assert cleared.description is None
 
 
 # --- delete_device_group ---

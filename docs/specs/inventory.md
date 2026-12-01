@@ -142,30 +142,30 @@ is no compare-and-swap and no lock, so the last writer wins (INV-STATUS-7).
 | POST | `/devices/{id}/ports` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-4, INV-COL-1 to INV-COL-3 |
 | POST | `/devices/{id}/ports/bulk` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-5, INV-PORT-6, INV-PORT-9, INV-COL-1 to INV-COL-3 |
 | GET | `/ports/{id}` | any signed-in user (non-admins: ports of visible devices only) | 200 | INV-AUTH-1, INV-PORT-2, INV-RED-1 |
-| PUT | `/ports/{id}` | admin | 200 | INV-AUTH-2, INV-PORT-7, INV-PORT-10, INV-COL-1 to INV-COL-3 |
+| PUT | `/ports/{id}` | admin | 200 | INV-AUTH-2, INV-PORT-7, INV-PORT-10, INV-COL-1 to INV-COL-3, INV-COL-5 |
 | DELETE | `/ports/{id}` | admin | 204 | INV-AUTH-2, INV-PORT-8 |
 | GET | `/templates` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-TPL-27, INV-RED-5 |
 | GET | `/templates/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-RED-5 |
 | POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
-| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-15 to INV-TPL-18, INV-TPL-24, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
+| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5 |
 | DELETE | `/templates/{id}` | admin | 204 | INV-AUTH-2, INV-TPL-19 |
 | GET | `/drivers` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}/download` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-2, INV-DRV-17 |
 | POST | `/drivers` (multipart) | admin | 201 | INV-AUTH-2, INV-DRV-3 to INV-DRV-9, INV-DRV-20 |
-| PUT | `/drivers/{id}` | admin | 200 | INV-AUTH-2, INV-DRV-10, INV-DRV-11 |
+| PUT | `/drivers/{id}` | admin | 200 | INV-AUTH-2, INV-DRV-10, INV-DRV-11, INV-COL-5 |
 | PUT | `/drivers/{id}/file` (multipart) | admin | 200 | INV-AUTH-2, INV-DRV-3, INV-DRV-4, INV-DRV-12, INV-DRV-18, INV-DRV-20 |
 | DELETE | `/drivers/{id}` | admin | 204 | INV-AUTH-2, INV-DRV-13 |
 | GET | `/drivers/{id}/config-schema` | any signed-in user | 200 | none here; belongs to `device-configuration.md` |
 | GET | `/hypervisors` | admin | 200 | INV-HYP-1, INV-HYP-13 |
 | GET | `/hypervisors/{id}` | admin | 200 | INV-HYP-1 |
-| POST | `/hypervisors` | admin | 201 | INV-HYP-1 to INV-HYP-4, INV-HYP-11, INV-HYP-12, INV-COL-1, INV-COL-2 |
-| PUT | `/hypervisors/{id}` | admin | 200 | INV-HYP-1, INV-HYP-2, INV-HYP-5, INV-HYP-6, INV-HYP-11, INV-HYP-12, INV-COL-1, INV-COL-2 |
+| POST | `/hypervisors` | admin | 201 | INV-HYP-1 to INV-HYP-4, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2 |
+| PUT | `/hypervisors/{id}` | admin | 200 | INV-HYP-1, INV-HYP-2, INV-HYP-5, INV-HYP-6, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2, INV-COL-5 |
 | DELETE | `/hypervisors/{id}` | admin | 204 | INV-HYP-1, INV-HYP-7 |
 | GET | `/device-groups` | admin | 200 | INV-AUTH-2, INV-GRP-1 |
 | POST | `/device-groups` | admin | 201 | INV-AUTH-2, INV-GRP-2, INV-GRP-17, INV-COL-1, INV-COL-2 |
 | GET | `/device-groups/{id}` | admin | 200 | INV-AUTH-2, INV-GRP-1 |
-| PUT | `/device-groups/{id}` | admin | 200 | INV-AUTH-2, INV-GRP-2, INV-GRP-17, INV-COL-1, INV-COL-2 |
+| PUT | `/device-groups/{id}` | admin | 200 | INV-AUTH-2, INV-GRP-2, INV-GRP-17, INV-GRP-18, INV-COL-1, INV-COL-2, INV-COL-5 |
 | DELETE | `/device-groups/{id}` | admin | 204 | INV-AUTH-2, INV-GRP-3, INV-GRP-15, INV-GRP-16 |
 | POST | `/device-groups/{id}/devices/bulk` | admin | 200 | INV-AUTH-2, INV-GRP-4 to INV-GRP-7 |
 | POST | `/device-groups/{id}/devices/bulk-remove` | admin | 200 | INV-AUTH-2, INV-GRP-8, INV-GRP-15 |
@@ -312,15 +312,18 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `services/inventory/app/services/template_service.py` (`_validate_driver_connection_type`, `create_template`) \
   Pinned by: `services/inventory/tests/test_dynamic_templates.py` (`test_dynamic_template_non_hypervisor_driver_422`, `test_device_template_hypervisor_driver_422`)
 - **INV-TPL-14.** A driver or hypervisor id that does not exist answers 422
-  `Referenced hypervisor or driver does not exist`, never a name conflict. The
-  refusal is classified by its SQLSTATE, or SQLite's extended error code, never by
-  its text. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`_integrity_kind`, `_integrity_http_error`) \
-  Pinned by: `services/inventory/tests/test_template_integrity_errors.py` (`test_create_fk_violation_is_422_not_name_conflict`, `test_integrity_kind_postgres_sqlstates`, `test_integrity_kind_sqlite_error_codes`, `test_integrity_kind_never_reads_a_class_from_the_text`)
-- **INV-TPL-15.** `PUT /templates/{id}` changes only the fields the body names. An
-  unknown id answers 404. \
+  `Referenced hypervisor or driver does not exist`, never a name conflict, on create
+  and on an update whether or not its body names the template (issue #1654: an
+  update that did not name it answered 500). The refusal is classified by its
+  SQLSTATE, or SQLite's extended error code, never by its text. \
+  Enforced in: `services/inventory/app/services/template_service.py` (`_integrity_kind`, `_integrity_http_error`, `update_template`) \
+  Pinned by: `services/inventory/tests/test_template_integrity_errors.py` (`test_create_fk_violation_is_422_not_name_conflict`, `test_update_fk_violation_without_a_name_is_422_not_a_500`, `test_integrity_kind_postgres_sqlstates`, `test_integrity_kind_sqlite_error_codes`, `test_integrity_kind_never_reads_a_class_from_the_text`)
+- **INV-TPL-15.** `PUT /templates/{id}` changes only the fields the body names: an
+  omitted field is kept, and an explicit null clears a nullable one (`icon`,
+  `description`, `part_number`, `poll_interval_seconds`; a null on a NOT NULL field
+  is INV-COL-5). An unknown id answers 404. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/services/template_service.py` (`update_template`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_update_template`, `test_update_template_icon`, `test_update_template_can_clear_part_number`, `test_update_template_not_found`)
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_update_template`, `test_update_template_icon`, `test_update_template_can_clear_part_number`, `test_update_template_can_clear_description`, `test_update_template_omitted_description_is_kept`, `test_update_template_not_found`); `services/inventory/tests/test_poll_interval.py` (`test_update_template_can_clear_poll_interval_to_null`)
 - **INV-TPL-16.** An update whose body names `driver_id` or `hypervisor_id` re-runs the
   create-time requirements of INV-TPL-9, INV-TPL-11, and INV-TPL-12 and the
   connection-type rule of INV-TPL-13 on the merged driver and hypervisor against the
@@ -402,12 +405,18 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   editing` (stays, edits intact) and `Leave` (goes once), the same guard as the topology
   editor (`topology.md`, TOPO-UI-25 and TOPO-UI-26). Viewing never asks; the form's Cancel
   puts the template back, so leaving after it does not ask; a successful update leaves
-  edit mode and shows the template the server answered (a trimmed name, a blank
-  description that is not sent and so kept), so the next Edit opens clean; a successful
+  edit mode and shows the template the server answered (a trimmed name, a description
+  a blank field cleared, INV-TPL-29), so the next Edit opens clean; a successful
   create goes to `/templates` without asking, though that render still reads the form as
   unsaved; a refused create keeps the edits at stake (issue #1342). \
   Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`hasUnsavedChanges`, `savedForm`, `useUnsavedChangesGuard`, `UNSAVED_TEMPLATE_TEXT`); `frontend/src/lib/templateForm.ts` (`templateFormChanged`, `templateFormFrom`, `NEW_TEMPLATE_FORM`) \
-  Pinned by: `frontend/src/test/lib/templateForm.test.ts` (`templateFormChanged (issue #1342)`, `templateFormFrom (issue #1342)`); `frontend/src/test/pages/TemplateEditorPage.UnsavedChanges.test.tsx` (`the blank form is clean: Back goes to the list at once`, `a typed name asks before Back; Keep editing keeps it; Leave goes`, `a successful create goes to the list without asking, though the form still read as unsaved`, `a refused create keeps the edits at stake`, `viewing, and editing with nothing changed, never ask`, `an edit asks before leaving; the form's Cancel puts the template back and nothing is asked`, `a successful update leaves edit mode, so leaving does not ask`, `after an update with a padded name the next Edit is clean before a keystroke`, `after an update that blanked the description the next Edit is clean before a keystroke`, `a field's type changed and changed back is no edit (its null default and options read the same)`)
+  Pinned by: `frontend/src/test/lib/templateForm.test.ts` (`templateFormChanged (issue #1342)`, `templateFormFrom (issue #1342)`); `frontend/src/test/pages/TemplateEditorPage.UnsavedChanges.test.tsx` (`the blank form is clean: Back goes to the list at once`, `a typed name asks before Back; Keep editing keeps it; Leave goes`, `a successful create goes to the list without asking, though the form still read as unsaved`, `a refused create keeps the edits at stake`, `viewing, and editing with nothing changed, never ask`, `an edit asks before leaving; the form's Cancel puts the template back and nothing is asked`, `a successful update leaves edit mode, so leaving does not ask`, `after an update with a padded name the next Edit is clean before a keystroke`, `after an update that cleared the description the next Edit is clean and empty before a keystroke`, `a field's type changed and changed back is no edit (its null default and options read the same)`)
+- **INV-TPL-29.** On an update, the template editor sends a blank or whitespace-only
+  description as null, which clears it (INV-TPL-15), and an untouched one as stored;
+  every other key of the body is the same either way. On a create a blank description
+  is left out of the body (issue #1654). \
+  Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`TemplateEditorPage`) \
+  Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`an untouched description is sent as stored, with every other key as stored (#1654)`, `clearing the description on edit sends null and leaves every other key as before (#1654)`); `frontend/src/test/pages/TemplateEditorPage.UnsavedChanges.test.tsx` (`after an update that cleared the description the next Edit is clean and empty before a keystroke`)
 
 **Out of scope.** The AI identity suggestion in the editor (`ai-features.md`). What a
 dynamic template does at booking time (`dynamic-resources.md`).
@@ -893,9 +902,11 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   Enforced in: `services/inventory/app/routers/device_groups.py` (`list_device_groups_endpoint`, `get_device_group_endpoint`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_list_device_groups`, `test_get_device_group`, `test_user_cannot_list_device_groups`)
 - **INV-GRP-2.** A group name is unique (409 `Device group '<name>' already exists`), and
-  a description is at most 2000 characters. \
+  a description is at most 2000 characters. On an update the 409 names the name the
+  body sent, or the group's current name when the body sends none (issue #1654: it
+  read `'None'`). \
   Enforced in: `services/inventory/app/schemas/device_group.py` (`DeviceGroupCreate`); `services/inventory/app/services/device_group_service.py` (`create_device_group`, `update_device_group`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_create_device_group_duplicate_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_duplicate_name`); `services/inventory/tests/test_schema_bounds.py` (`test_device_group_description_over_cap_rejected`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_create_device_group_duplicate_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_duplicate_name`, `test_update_device_group_refusal_without_a_name_names_the_current_group`); `services/inventory/tests/test_schema_bounds.py` (`test_device_group_description_over_cap_rejected`)
 - **INV-GRP-3.** Deleting a group removes its memberships and grants. \
   Enforced in: `services/inventory/app/models/device_group.py` (`DeviceGroup`); `services/inventory/app/services/device_group_service.py` (`delete_device_group`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_delete_device_group_cascades`)
@@ -958,6 +969,13 @@ to one or more user groups; that grant is what lets a non-admin see a device.
 - **INV-GRP-17.** A group name is 1 to 100 characters. \
   Enforced in: `services/inventory/app/schemas/device_group.py` (`DeviceGroupCreate`, `DeviceGroupUpdate`, `DEVICE_GROUP_NAME_MAX_LENGTH`) \
   Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_a_string_at_its_bound_passes_and_one_past_is_refused`)
+- **INV-GRP-18.** An update changes only the fields its body names: an omitted
+  description is kept and an explicit null clears it (a null name is INV-COL-5). The
+  group page sends its name and its description on every save, a blank or
+  whitespace-only description as null (issue #1654: the null used to be ignored, so a
+  description could not be cleared). \
+  Enforced in: `services/inventory/app/services/device_group_service.py` (`update_device_group`); `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`DeviceGroupDetailPage`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_update_device_group_blank_description_from_the_form_clears_it`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_partial`, `test_update_device_group_explicit_null_description_clears_it`); `frontend/src/test/pages/DeviceGroupDetailPage.test.tsx` (`sends null for a cleared description on edit, which the server stores as cleared (#1654)`)
 
 **Out of scope.** User groups and their membership are the auth service's
 (`identity-and-access.md`). Cabling's device-group boundary check on connections calls
@@ -1035,9 +1053,12 @@ download, delete); routes under `/drivers`. The package format is in
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`) \
   Pinned by: none
 - **INV-DRV-10.** A metadata update may change the name, description, and connection
-  type (validated as INV-DRV-5); a name clash answers 409. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`)
+  type (validated as INV-DRV-5); a name clash answers 409. It changes only the fields
+  its body names: an omitted field is kept, and an explicit null clears the
+  description (a null name or connection type is INV-COL-5; issue #1654: the null
+  used to be ignored, so a description could not be cleared). \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`); `services/inventory/app/routers/drivers.py` (`update_driver_metadata`) \
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`, `test_update_driver_explicit_null_description_clears_it`, `test_update_driver_omitted_description_is_kept`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`)
 - **INV-DRV-11.** Changing a package's connection type re-checks the templates that use
   it against INV-TPL-13: a change to `Hypervisor` while a device template uses the
   package answers 409 `Cannot change connection_type: device templates use this driver,
@@ -1181,10 +1202,12 @@ under `/hypervisors`.
   service`, a fix for the caller rather than an outage. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`validate_secret_exists`, `SECRET_UNREADABLE_DETAIL`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_secrets_transport_error_503`, `test_create_hypervisor_secrets_5xx_503`, `test_create_hypervisor_with_an_unreadable_secret_is_422_not_503`)
-- **INV-HYP-5.** An update changes only the fields it names and does not consult the
-  secrets service when `secret_id` is absent or unchanged. \
+- **INV-HYP-5.** An update changes only the fields it names (an omitted field is kept,
+  and an explicit null clears the description or the device group; a null on a NOT NULL
+  field is INV-COL-5) and does not consult the secrets service when `secret_id` is
+  absent or unchanged. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`) \
-  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_without_secret_change_skips_validation`)
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_without_secret_change_skips_validation`, `test_update_hypervisor_can_clear_description`)
 - **INV-HYP-6.** An update that changes `secret_id` validates the new one as INV-HYP-3
   and INV-HYP-4. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`) \
@@ -1220,6 +1243,22 @@ under `/hypervisors`.
   device group" and lists it as "Bookable by" (issue #1053). \
   Enforced in: `services/inventory/app/models/hypervisor.py` (`Hypervisor`); `services/inventory/app/services/hypervisor_service.py` (`validate_device_group_exists`, `create_hypervisor`, `update_hypervisor`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`) \
   Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_hypervisor_device_group_is_stored_validated_and_cleared`, `test_hypervisor_create_refuses_an_unknown_device_group`); `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list shows the device group that may book, or Admins only`, `create sends no device group by default (admins only)`, `create sends the chosen device group`, `edit pre-selects the stored device group and can clear it`)
+- **INV-HYP-14.** On create and on update, only a unique violation at commit answers
+  409 `Hypervisor with name '<name>' already exists`; any other integrity error (a
+  device group deleted after the check, say) answers 409 `Hypervisor violates a
+  database constraint`, naming no constraint and no statement (issue #1654: every
+  refusal used to be reported as a name clash). The refusal is classified by its
+  SQLSTATE, or SQLite's extended error code, never by its text, and the log line names
+  the SQLSTATE only. \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`_hypervisor_write_refused`, `HYPERVISOR_CONSTRAINT_DETAIL`, `create_hypervisor`, `update_hypervisor`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_hypervisor_write_other_integrity_error_is_not_a_name_clash`, `test_update_hypervisor_refusal_without_a_name_reads_no_row_and_logs_the_sqlstate_only`, `test_hypervisor_write_unique_violation_is_a_taken_name`, `test_update_hypervisor_duplicate_name_409`, `test_create_hypervisor_duplicate_name_409`)
+- **INV-HYP-15.** On an update, the hypervisors page sends a blank or whitespace-only
+  description as null, which clears it (INV-HYP-5), and an untouched one as stored;
+  every other key of the body is the same either way, and the next Edit opens with the
+  description empty. On a create a blank description is left out of the body (issue
+  #1654). \
+  Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`) \
+  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`edit sends an untouched description as stored, with every other key as stored (#1654)`, `edit sends null for a cleared description, and the next Edit opens it empty (#1654)`)
 
 **Out of scope.** Using the hypervisor and its credential to create instances
 (`dynamic-resources.md`); the secrets service's own delete guard (`identity-and-access.md`
@@ -1778,6 +1817,22 @@ update routes of section 5, `POST /devices/internal`, and both importers.
   the caller's token. \
   Enforced in: `services/inventory/tests/test_column_bounds.py` (`_EXEMPT_FIELDS`, `_EXEMPT_COLUMNS`) \
   Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_every_field_of_the_covered_schemas_is_in_the_table_or_exempt`, `test_every_string_column_of_the_covered_tables_is_bounded_or_exempt`)
+- **INV-COL-5.** An update body that sends an explicit null for a field whose column is
+  NOT NULL answers 422 `<field> cannot be null; omit the field to leave it unchanged`
+  naming the field, before any database or other service is asked, on every update
+  route: a template's `name`, `exclusive`, `vendor`, `model`, and `sections`; a port's
+  `name` and `field_data`; a hypervisor's `name`, `endpoint`, `hypervisor_type`,
+  `secret_id`, and `enabled`; a device group's `name`; a driver's `name` and
+  `connection_type`; a device's four (INV-DEV-11). The stored record is unchanged.
+  Before issue #1654 such a null answered 500 (a template's or a port's), stored a
+  JSON null that every later read failed on (a template's `sections`, a port's
+  `field_data`), answered a false name clash (a hypervisor's), or answered 200 and
+  changed nothing (a device group's, a driver's). A null on a nullable field passes
+  the schema. A unit check pairs every `*Update` schema under `app/schemas` with its
+  table and fails when a field's refusal disagrees with its column's nullability, or
+  when a nullable field names no route test that sends it a null. \
+  Enforced in: `services/common/herd_common/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/schemas/port.py` (`PortUpdate`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorUpdate`); `services/inventory/app/schemas/device_group.py` (`DeviceGroupUpdate`); `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/schemas/device.py` (`DeviceUpdate`) \
+  Pinned by: `services/inventory/tests/test_update_explicit_null.py` (`test_every_update_field_refuses_null_exactly_when_its_column_is_not_null`, `test_an_omitted_field_stays_out_of_the_update`, `test_every_update_schema_is_paired_with_its_table`, `test_every_nullable_update_field_names_an_existing_route_test`); `services/inventory/tests/test_templates.py` (`test_update_template_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_ports.py` (`test_update_port_explicit_null_is_422_and_changes_nothing`); `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_device_groups.py` (`test_update_device_group_explicit_null_name_is_422_and_changes_nothing`); `services/inventory/tests/test_drivers.py` (`test_update_driver_explicit_null_is_422_and_changes_nothing`); `tests/integration/test_template_description_clear.py` (`test_template_description_cleared_with_null_reads_back_null`)
 
 **Out of scope.** Driver packages (section 8.10) and device configurations
 (`device-configuration.md`) keep their own bounds. Query parameters of the read
@@ -1814,17 +1869,18 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Driver with name '<name>' already exists` | duplicate driver name on upload or rename | INV-DRV-8, INV-DRV-10 |
 | 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced | INV-DRV-13 |
 | 409 | `Cannot change connection_type: device templates use this driver, ...` or `Cannot change connection_type: dynamic templates use this driver, ...` | a driver connection-type change that breaks a template using it | INV-DRV-11 |
-| 409 | `Hypervisor with name '<name>' already exists` | duplicate hypervisor name | INV-HYP-2 |
+| 409 | `Hypervisor with name '<name>' already exists` | duplicate hypervisor name | INV-HYP-2, INV-HYP-14 |
+| 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
 | 409 | `Cannot delete hypervisor: templates still reference it` | hypervisor delete while referenced | INV-HYP-7 |
 | 409 | `Device group '<name>' already exists` | duplicate group name | INV-GRP-2 |
-| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, unknown enum values, an explicit null on a NOT NULL device field (INV-DEV-11), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3 |
+| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3 |
 | 422 | `Devices not found: <ids>` | group bulk add naming a device that does not exist | INV-GRP-7 |
 | 422 | `Template not found`, `Template is not a device template`, `Template is not a port template`, `Template is not a dynamic template` | device, port, or dynamic-instance create from the wrong template | INV-DEV-2, INV-PORT-3, INV-DYN-1 |
 | 422 | `Template '<name>' has unknown hardware identity. ...` | device create from a template whose vendor or model is `unknown` | INV-DEV-3 |
 | 422 | `Unknown fields: <keys>`, `Required field missing: <key>`, `Field '<key>' must be a string`, `... a number`, `... a boolean`, `... one of: <options>` | `field_data` validation | INV-FIELD-1 to INV-FIELD-6 |
 | 422 | `Dynamic templates require a Hypervisor-type driver` or `Device templates cannot use a Hypervisor-type driver` | template driver of the wrong connection type, on create or update | INV-TPL-13, INV-TPL-16 |
 | 422 | `Device templates must have a driver`, `Dynamic templates must have a driver`, `Dynamic templates must have a hypervisor`, `hypervisor_id is only valid on dynamic templates`, `driver_id is only valid on device or dynamic templates` | a template update whose merged driver or hypervisor breaks the create-time rules | INV-TPL-16 |
-| 422 | `Referenced hypervisor or driver does not exist` | template with an unknown driver or hypervisor id | INV-TPL-14 |
+| 422 | `Referenced hypervisor or driver does not exist` | template create or update with an unknown driver or hypervisor id | INV-TPL-14 |
 | 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10 |
 | 422 | `driver_metadata.json is larger than 1048576 bytes; nothing was stored`, `Driver package has a tar header record over 1048576 bytes (a pax extended header or GNU long name); nothing was stored` | driver upload or file replace whose metadata entry or tar header record is over 1 MiB | INV-DRV-7 |
 | 422 | `Secret does not exist` | hypervisor with an unknown secret | INV-HYP-3, INV-HYP-6 |
@@ -1878,9 +1934,9 @@ The calls other services make to inventory are section 7.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
+| Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
 | Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28) |
-| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py` | Run by the advisory CI `integration` job and the gates |
+| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_template_description_clear.py` | Run by the advisory CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`) | Read and export load only; no write load on inventory |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
 
