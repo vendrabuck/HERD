@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { isAxiosError } from "axios";
 import toast from "react-hot-toast";
@@ -105,27 +105,33 @@ export function TemplateEditorPage() {
 
   // Issue #1342: while editing, the form is unsaved when any value differs
   // from the template it opened (or, for a new one, from the blank form). A
-  // successful update leaves edit mode and a successful create navigates
-  // away, so neither leaves anything unsaved behind.
+  // successful update leaves edit mode unless the form was edited after Save
+  // (issue #1660), and a successful create navigates away.
   const savedForm = isNew ? NEW_TEMPLATE_FORM : existing ? templateFormFrom(existing) : null;
+  const currentForm: TemplateFormValues = {
+    name,
+    templateType,
+    driverId,
+    hypervisorId,
+    exclusive,
+    description,
+    icon,
+    vendor,
+    model,
+    partNumber,
+    pollInterval,
+    sections,
+  };
   const hasUnsavedChanges =
-    editing &&
-    savedForm !== null &&
-    templateFormChanged(savedForm, {
-      name,
-      templateType,
-      driverId,
-      hypervisorId,
-      exclusive,
-      description,
-      icon,
-      vendor,
-      model,
-      partNumber,
-      pollInterval,
-      sections,
-    });
+    editing && savedForm !== null && templateFormChanged(savedForm, currentForm);
   const unsavedGuard = useUnsavedChangesGuard(hasUnsavedChanges);
+
+  // Issue #1660: the form stays editable while an update is in flight, so the
+  // update's landing reads the form as last committed, not as it was at Save.
+  const latestRef = useRef({ form: currentForm, editing });
+  useLayoutEffect(() => {
+    latestRef.current = { form: currentForm, editing };
+  });
 
   const identityRequired = templateType === "device";
   const identityValid =
@@ -285,6 +291,7 @@ export function TemplateEditorPage() {
         unsavedGuard.allowNextNavigation();
         navigate("/templates");
       } else {
+        const sent = currentForm;
         const updated = await updateTemplate.mutateAsync({
           id: id!,
           data: {
@@ -306,9 +313,15 @@ export function TemplateEditorPage() {
         toast.success("Template updated");
         // Issue #1342: show what the server stored (a trimmed name, a cleared
         // description), so the next Edit opens clean; the form would otherwise
-        // keep the text as typed.
-        showForm(templateFormFrom(updated));
-        setEditing(false);
+        // keep the text as typed. Issue #1660: only when the form still holds
+        // what was sent, or the user left edit mode with Cancel. Text typed
+        // after Save stays in edit mode, unsaved against the stored template,
+        // so a navigation held meanwhile keeps asking.
+        const latest = latestRef.current;
+        if (!latest.editing || !templateFormChanged(sent, latest.form)) {
+          showForm(templateFormFrom(updated));
+          setEditing(false);
+        }
       }
     } catch (err: unknown) {
       const msg = errorDetail(err, "Failed to save template");

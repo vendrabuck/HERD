@@ -106,6 +106,43 @@ describe("templates api hooks", () => {
     expect(capturedUrl).toMatch(/\/templates\/t1$/);
   });
 
+  it.each([
+    ["answers 503", () => HttpResponse.json({ detail: "down" }, { status: 503 })],
+    ["fails on the network", () => HttpResponse.error()],
+    ["answers the stored template", () => HttpResponse.json({ ...TPL, name: "Beta" })],
+  ])(
+    "useUpdateTemplate puts its answer under useTemplate's key, so the detail reads it when the refetch %s (#1660)",
+    async (_label, refetch) => {
+      let reads = 0;
+      server.use(
+        http.get("/api/inventory/templates/t1", () => {
+          reads += 1;
+          return reads === 1 ? HttpResponse.json(TPL) : refetch();
+        }),
+        http.put("/api/inventory/templates/t1", () => HttpResponse.json({ ...TPL, name: "Beta" })),
+      );
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      const shared = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(
+        () => ({ detail: useTemplate("t1"), update: useUpdateTemplate() }),
+        { wrapper: shared },
+      );
+      await waitFor(() => expect(result.current.detail.data?.name).toBe("Alpha"));
+      await act(async () => {
+        await result.current.update.mutateAsync({ id: "t1", data: { name: "Beta" } });
+      });
+      // The update settled after its refetch ran.
+      expect(reads).toBe(2);
+      expect(client.getQueryData(["templates", "t1"])).toEqual({ ...TPL, name: "Beta" });
+      // The hook's render follows the cache on TanStack's notify schedule.
+      await waitFor(() => expect(result.current.detail.data).toEqual({ ...TPL, name: "Beta" }));
+    },
+  );
+
   it("useDeleteTemplate DELETEs by id", async () => {
     let capturedUrl = "";
     server.use(

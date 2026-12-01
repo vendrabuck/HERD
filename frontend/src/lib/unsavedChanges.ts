@@ -5,6 +5,8 @@
  * `src/components/ui/UnsavedChangesDialog.tsx`.
  */
 
+import type { Blocker } from "react-router-dom";
+
 export const UNSAVED_CHANGES_TITLE = "Leave without saving?";
 export const UNSAVED_TOPOLOGY_TEXT =
   "This topology has changes that are not saved. If you leave, they are lost.";
@@ -28,4 +30,25 @@ interface PathAndSearch {
  */
 export function leavesPage(current: PathAndSearch, next: PathAndSearch): boolean {
   return current.pathname !== next.pathname || current.search !== next.search;
+}
+
+// Held navigations already answered, by React Router's blocker object (it
+// makes one per held navigation). React Router publishes its own state in a
+// transition, so a render can still carry a blocker that was answered after
+// the router's state changed: the user's Leave or Keep editing, or the guard
+// proceeding it once the page read clean (issue #1660). Proceeding with it
+// again throws in React Router (`Invalid blocker state transition`); from an
+// effect that replaces the page with the router's error screen.
+const answeredNavigations = new WeakSet<Blocker>();
+
+/**
+ * Answer a held navigation once: `proceed` goes where the user was going,
+ * `reset` stays. A blocker that is not `blocked`, or that was answered
+ * already, is left alone.
+ */
+export function answerHeldNavigation(blocker: Blocker, answer: "proceed" | "reset"): void {
+  if (blocker.state !== "blocked" || answeredNavigations.has(blocker)) return;
+  answeredNavigations.add(blocker);
+  if (answer === "proceed") blocker.proceed();
+  else blocker.reset();
 }

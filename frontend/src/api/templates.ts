@@ -93,7 +93,17 @@ export function useUpdateTemplate() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateTemplate,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["templates"] }),
+    onSuccess: (updated, { id }) => {
+      // Issue #1660: the update answers the template as stored, in the shape
+      // the detail read answers (both are TemplateResponse, unredacted for the
+      // admin who can update). Write it under useTemplate's key first, so the
+      // detail reads it whether the refetch below succeeds, fails, or is still
+      // in flight; the template editor compares its form with, and Cancel
+      // puts back, that detail. The invalidation still refetches it and the
+      // lists, and the update settles after that refetch, as before.
+      queryClient.setQueryData<DeviceTemplate>(["templates", id], updated);
+      return queryClient.invalidateQueries({ queryKey: ["templates"] });
+    },
   });
 }
 
