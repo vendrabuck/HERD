@@ -223,6 +223,46 @@ describe("TopologyEditorPage save as template", () => {
     );
   });
 
+  it("a successful save toasts the template's name with a link to the topology templates page (issue #1328)", async () => {
+    server.use(
+      ...baseHandlers(),
+      http.post(`/api/cabling/templates/from-topology/${TOPO_ID}`, () =>
+        HttpResponse.json({ id: "tpl-1", name: "Spine pair" }),
+      ),
+    );
+    await renderPageWithCanvas([deviceNode("n-dev", "d-1")]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save as Template" }));
+    fireEvent.change(await screen.findByLabelText("Template name"), {
+      target: { value: "  Spine pair  " },
+    });
+    fireEvent.click(within(templateForm()).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledTimes(1));
+    // It carries a link, so it stays 6 s rather than the 2 s default.
+    expect(toastSuccess.mock.calls[0][1]).toEqual({ duration: 6000 });
+    // The toast body is an element; render it where a router can resolve the
+    // link and follow it, as a user would from the toast.
+    const body = toastSuccess.mock.calls[0][0] as React.ReactElement;
+    const toastView = render(
+      <MemoryRouter initialEntries={["/topology/x"]}>
+        <div data-testid="toast-body">{body}</div>
+        <Routes>
+          <Route path="/topology/x" element={null} />
+          <Route path="/topology-templates" element={<div>topology templates page</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    const toastBody = within(toastView.getByTestId("toast-body"));
+    expect(toastView.getByTestId("toast-body")).toHaveTextContent(
+      'Template "Spine pair" saved. View topology templates',
+    );
+    const link = toastBody.getByRole("link", { name: "View topology templates" });
+    expect(link).toHaveAttribute("href", "/topology-templates");
+    fireEvent.click(link);
+    expect(await toastView.findByText("topology templates page")).toBeInTheDocument();
+  });
+
   it("a failed submit shows the server's detail message and keeps the modal open", async () => {
     server.use(
       ...baseHandlers(),
@@ -240,6 +280,8 @@ describe("TopologyEditorPage save as template", () => {
     expect(await screen.findByText("Name already in use")).toBeInTheDocument();
     // The modal stayed open with the entered name intact.
     expect(screen.getByLabelText("Template name")).toHaveValue("Dup");
+    // Issue #1328: a refusal stays inside the dialog; no success toast.
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 
   it("Cancel closes the modal and clears the name and error", async () => {

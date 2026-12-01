@@ -1,9 +1,11 @@
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-// Mock react-router-dom
+// Mock react-router-dom's useNavigate only; the page's links (issue #1328)
+// render through the real Link inside a MemoryRouter.
 const mockNavigate = vi.fn();
-vi.mock("react-router-dom", () => ({
+vi.mock("react-router-dom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-router-dom")>()),
   useNavigate: () => mockNavigate,
 }));
 
@@ -41,6 +43,7 @@ vi.mock("@/api/inventory", () => ({
   useAllDevices: (...args: unknown[]) => mockUseDevices(...args),
 }));
 
+import { MemoryRouter } from "react-router-dom";
 import { TopologyTemplatesPage } from "@/pages/TopologyTemplatesPage";
 import type { TopologyTemplate, TopologyTemplateDetail } from "@/api/topologyTemplates";
 
@@ -77,7 +80,11 @@ const TEMPLATE_DETAIL: TopologyTemplateDetail = {
 };
 
 function renderPage() {
-  return render(<TopologyTemplatesPage />);
+  return render(
+    <MemoryRouter initialEntries={["/topology-templates"]}>
+      <TopologyTemplatesPage />
+    </MemoryRouter>,
+  );
 }
 
 beforeEach(() => {
@@ -133,9 +140,58 @@ describe("TopologyTemplatesPage loading/error/empty states", () => {
       isError: false,
     });
     renderPage();
-    expect(
-      screen.getByText('No templates yet. Open a topology and click "Save as Template" to create one.'),
-    ).toBeInTheDocument();
+    // Issue #1328: the hint says how a template is made and links to the
+    // Topologies page, where a topology is opened.
+    const empty = screen.getByTestId("topology-templates-empty");
+    expect(empty).toHaveTextContent(
+      "No templates yet. To make one, open a topology and choose Save as Template. " +
+        "The template copies the topology's last saved canvas, with each device replaced by a role.",
+      { normalizeWhitespace: true },
+    );
+    expect(within(empty).getByRole("link", { name: "open a topology" })).toHaveAttribute(
+      "href",
+      "/topology",
+    );
+  });
+
+  it("the empty state is not shown while loading, on an error, or with rows (issue #1328)", () => {
+    const states = [
+      { data: undefined, isLoading: true, isError: false },
+      {
+        data: undefined,
+        isLoading: false,
+        isError: true,
+        error: { response: { status: 500 } },
+        refetch: vi.fn(),
+      },
+      {
+        data: { items: [TEMPLATE_MINE], total: 1, skip: 0, limit: 50 },
+        isLoading: false,
+        isError: false,
+      },
+    ];
+    for (const state of states) {
+      mockUseTopologyTemplates.mockReturnValue(state);
+      const view = renderPage();
+      expect(screen.queryByTestId("topology-templates-empty")).not.toBeInTheDocument();
+      expect(screen.queryByText(/No templates yet/)).not.toBeInTheDocument();
+      view.unmount();
+    }
+  });
+});
+
+describe("TopologyTemplatesPage way back (issue #1328)", () => {
+  it.each([
+    ["with rows", { items: [TEMPLATE_MINE], total: 1, skip: 0, limit: 50 }, false],
+    ["empty", { items: [], total: 0, skip: 0, limit: 50 }, false],
+    ["loading", undefined, true],
+  ])("the header links back to the Topologies page (%s)", (_label, data, isLoading) => {
+    mockUseTopologyTemplates.mockReturnValue({ data, isLoading, isError: false });
+    renderPage();
+    expect(screen.getByRole("link", { name: "Back to topologies" })).toHaveAttribute(
+      "href",
+      "/topology",
+    );
   });
 });
 

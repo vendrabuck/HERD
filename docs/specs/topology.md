@@ -1564,6 +1564,14 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   server's detail and keeps the dialog open. \
   Enforced in: `frontend/src/api/topologyTemplates.ts` (`useCreateTemplateFromTopology`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`submitting creates a template, closes the modal, and clears the name field`, `a failed submit shows the server's detail message and keeps the modal open`)
+- **TOPO-UI-22.** A successful Save as Template closes the dialog and shows a success
+  toast reading `Template "<name>" saved.` (the trimmed name sent) with a `View topology
+  templates` link to `/topology-templates`, for 6 seconds instead of the 2-second default
+  so the link can be reached; the page cannot address one template, and the list's
+  newest-first order (TOPO-TMPL-1) puts the new one first. A refused save toasts nothing
+  and keeps its text inside the dialog (TOPO-UI-10, TOPO-TMPL-10) (issue #1328). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TemplateSavedToast`, `TEMPLATE_SAVED_TOAST_MS`); `frontend/src/components/topology-editor/TemplateSavedToast.tsx` (`TemplateSavedToast`); `frontend/src/lib/topologyTemplateLinks.ts` (`templateSavedText`, `VIEW_TOPOLOGY_TEMPLATES_LABEL`, `TEMPLATE_SAVED_TOAST_MS`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`a successful save toasts the template's name with a link to the topology templates page (issue #1328)`, `a failed submit shows the server's detail message and keeps the modal open`); `tests/e2e/test_topology_templates_ui.py` (`test_save_as_template_toast_leads_to_the_new_template_and_back`)
 - **TOPO-UI-11.** A version restore refused for live reservations shows the blocking
   list instead of restoring. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`) \
@@ -1572,6 +1580,17 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   refuses to instantiate until every role has a device. \
   Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`TopologyTemplatesPage`) \
   Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`derives unique roles from canvas_data nodes, filtering out nodes with no role`, `blocks submit with a toast when a role has no device assigned`, `submits name and role_assignments once every role has a device, then navigates`)
+- **TOPO-UI-23.** The topology templates page is reached and left by clicking: the
+  Topologies page header carries a `Topology templates` link to `/topology-templates`
+  beside New Topology in every load state, and the templates page header carries a `Back
+  to topologies` link to `/topology` in every load state. With no template at all the
+  page reads `No templates yet. To make one, open a topology and choose Save as Template.
+  The template copies the topology's last saved canvas, with each device replaced by a
+  role.`, where `open a topology` links to `/topology`; it shows that text only for a
+  successful empty answer, never while loading, after a failed load, or with rows (issue
+  #1328). \
+  Enforced in: `frontend/src/pages/TopologyPage.tsx` (`TOPOLOGY_TEMPLATES_LINK_LABEL`); `frontend/src/pages/TopologyTemplatesPage.tsx` (`BACK_TO_TOPOLOGIES_LABEL`, `NO_TOPOLOGY_TEMPLATES_LEAD`); `frontend/src/lib/topologyTemplateLinks.ts` (`TOPOLOGY_TEMPLATES_PATH`, `TOPOLOGIES_PATH`, `NO_TOPOLOGY_TEMPLATES_REST`) \
+  Pinned by: `frontend/src/test/pages/TopologyPage.test.tsx` (`TopologyPage link to the topology templates page (issue #1328)`); `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`shows the exact empty-state text with the how-to-create hint`, `the empty state is not shown while loading, on an error, or with rows (issue #1328)`, `TopologyTemplatesPage way back (issue #1328)`, `shows the exact error text on a failed fetch`); `frontend/src/test/pages/topologyTemplatesReachable.test.tsx` (`the topology templates page is reachable by clicking (issue #1328)`); `tests/e2e/test_topology_templates_ui.py` (`test_topology_templates_page_reached_by_clicking_and_back`, `test_topology_templates_page_shows_list_or_empty`)
 - **TOPO-UI-13.** The canvas shown and saved for `/topology/:id` is always topology
   `:id`'s canvas, or a loading or error state (issue #1315). The page remounts its
   editor for every distinct pair of id and `reservationId` query parameter, so no

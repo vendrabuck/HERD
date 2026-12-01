@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import {
   useTopologyTemplates,
   useDeleteTopologyTemplate,
@@ -17,6 +17,13 @@ import toast from "react-hot-toast";
 import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import {
+  BACK_TO_TOPOLOGIES_LABEL,
+  NO_TOPOLOGY_TEMPLATES_LEAD,
+  NO_TOPOLOGY_TEMPLATES_LINK,
+  NO_TOPOLOGY_TEMPLATES_REST,
+  TOPOLOGIES_PATH,
+} from "@/lib/topologyTemplateLinks";
 
 export function TopologyTemplatesPage() {
   const user = useAuthStore((s) => s.user);
@@ -43,6 +50,13 @@ export function TopologyTemplatesPage() {
             Topology Templates
             {data && <span className="ml-2 text-sm text-gray-400 font-normal">({total})</span>}
           </h2>
+          {/* Issue #1328: the way back to the page that links here. */}
+          <Link
+            to={TOPOLOGIES_PATH}
+            className="px-3 py-1.5 text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
+          >
+            {BACK_TO_TOPOLOGIES_LABEL}
+          </Link>
         </div>
 
         <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
@@ -62,8 +76,12 @@ export function TopologyTemplatesPage() {
             />
           )}
           {state === "empty" && (
-            <p className="text-sm text-gray-400 text-center py-8">
-              No templates yet. Open a topology and click "Save as Template" to create one.
+            <p data-testid="topology-templates-empty" className="text-sm text-gray-400 text-center py-8 px-4">
+              {NO_TOPOLOGY_TEMPLATES_LEAD}{" "}
+              <Link to={TOPOLOGIES_PATH} className="text-blue-600 hover:underline">
+                {NO_TOPOLOGY_TEMPLATES_LINK}
+              </Link>{" "}
+              {NO_TOPOLOGY_TEMPLATES_REST}
             </p>
           )}
           {state === "loaded" && (

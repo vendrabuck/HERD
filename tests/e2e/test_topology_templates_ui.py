@@ -8,6 +8,13 @@ role assignment requires devices of the right template to actually exist.
 
 For full coverage we also seed a topology template via the API and walk
 through "click Use, see role-to-device map" if any roles are present.
+
+Issue #1328: the page is also reached by clicking, never by URL. From the
+Topologies page the header link "Topology templates" opens it and its
+"Back to topologies" link returns; a template saved in the editor with Save as
+Template toasts `Template "<name>" saved.` with a "View topology templates"
+link that opens the list holding it. The wording mirrors
+`frontend/src/lib/topologyTemplateLinks.ts` by hand.
 """
 
 import uuid
@@ -21,6 +28,11 @@ from .conftest import api_request
 
 WAIT = 15
 PAGE = "/topology-templates"
+
+# Hand-mirrored from frontend/src/lib/topologyTemplateLinks.ts (issue #1328).
+TEMPLATES_LINK = "Topology templates"
+BACK_LINK = "Back to topologies"
+VIEW_TEMPLATES_LINK = "View topology templates"
 
 
 def _open_templates_page(driver, base_url):
@@ -145,3 +157,123 @@ def test_topology_template_instantiate_dialog_opens(
         "/preceding-sibling::button[normalize-space()='Cancel']",
     )
     admin_browser.execute_script("arguments[0].click();", cancel)
+
+
+def _wait_heading(driver, prefix):
+    """Wait for the page's h2 whose text starts with `prefix` (the count follows it)."""
+    return WebDriverWait(driver, WAIT).until(
+        EC.visibility_of_element_located(
+            (By.XPATH, f"//h2[starts-with(normalize-space(), '{prefix}')]")
+        )
+    )
+
+
+def _click_link(driver, text):
+    """Click the visible link whose whole text is `text`."""
+    link = WebDriverWait(driver, WAIT).until(
+        EC.element_to_be_clickable((By.XPATH, f"//a[normalize-space()='{text}']"))
+    )
+    link.click()
+
+
+def test_topology_templates_page_reached_by_clicking_and_back(admin_browser, base_url):
+    """Issue #1328: Topologies to Topology templates by a header link, and back."""
+    admin_browser.get(f"{base_url}/topology")
+    _wait_heading(admin_browser, "Topologies")
+
+    _click_link(admin_browser, TEMPLATES_LINK)
+    WebDriverWait(admin_browser, WAIT).until(EC.url_matches(r".*/topology-templates$"))
+    _wait_heading(admin_browser, "Topology Templates")
+
+    _click_link(admin_browser, BACK_LINK)
+    WebDriverWait(admin_browser, WAIT).until(EC.url_matches(r".*/topology$"))
+    _wait_heading(admin_browser, "Topologies")
+
+
+@pytest.fixture
+def source_topology(admin_browser, base_url):
+    """A transient empty topology to save as a template; deleted afterwards."""
+    admin_browser.get(f"{base_url}/topology")
+    WebDriverWait(admin_browser, WAIT).until(EC.presence_of_element_located((By.TAG_NAME, "body")))
+    name = f"e2e-tmpl-click-{uuid.uuid4().hex[:8]}"
+    resp = api_request(
+        admin_browser, "POST", "/cabling/topologies", json={"name": name}, allow_errors=True
+    )
+    if resp.status_code not in (200, 201):
+        pytest.skip(f"create source topology failed: {resp.status_code}")
+    topology = resp.json()
+    yield topology
+    api_request(admin_browser, "DELETE", f"/cabling/topologies/{topology['id']}", allow_errors=True)
+
+
+def _templates_named(driver, name):
+    """Every stored topology template whose name is exactly `name`."""
+    found = []
+    skip = 0
+    while True:
+        page = api_request(
+            driver, "GET", "/cabling/templates", params={"skip": skip, "limit": 500}
+        ).json()
+        found.extend(t for t in page["items"] if t["name"] == name)
+        skip += len(page["items"])
+        if not page["items"] or skip >= page["total"]:
+            return found
+
+
+def test_save_as_template_toast_leads_to_the_new_template_and_back(
+    admin_browser, base_url, source_topology
+):
+    """Issue #1328: save a template, get told, reach the list, get back, all by clicking.
+
+    The topology opens from its row's name link, the template is saved from
+    the editor, the toast's link opens the list, the new row is there and is
+    read back through the API, and the list's link returns to Topologies.
+    """
+    topo_name = source_topology["name"]
+    tmpl_name = f"e2e-tmpl-saved-{uuid.uuid4().hex[:8]}"
+    wait = WebDriverWait(admin_browser, WAIT)
+    try:
+        admin_browser.get(f"{base_url}/topology")
+        _wait_heading(admin_browser, "Topologies")
+        _click_link(admin_browser, topo_name)
+        wait.until(EC.url_contains(f"/topology/{source_topology['id']}"))
+
+        # The editor accepts its write actions once the canvas is ready.
+        save_as = wait.until(
+            EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Save as Template']"))
+        )
+        save_as.click()
+        name_input = wait.until(EC.element_to_be_clickable((By.ID, "template-name")))
+        name_input.send_keys(tmpl_name)
+        form = name_input.find_element(By.XPATH, "./ancestor::form")
+        form.find_element(By.XPATH, ".//button[@type='submit']").click()
+
+        toast_text = f'Template "{tmpl_name}" saved.'
+        toast = wait.until(
+            EC.visibility_of_element_located(
+                (By.XPATH, f"//*[@role='status'][contains(normalize-space(), '{toast_text}')]")
+            )
+        )
+        toast.find_element(By.XPATH, f".//a[normalize-space()='{VIEW_TEMPLATES_LINK}']").click()
+
+        wait.until(EC.url_matches(r".*/topology-templates$"))
+        _wait_heading(admin_browser, "Topology Templates")
+        wait.until(
+            EC.visibility_of_element_located(
+                (By.XPATH, f"//tr/td[normalize-space()='{tmpl_name}']")
+            )
+        )
+        # API read-back: exactly one template carries the typed name.
+        assert len(_templates_named(admin_browser, tmpl_name)) == 1
+
+        _click_link(admin_browser, BACK_LINK)
+        wait.until(EC.url_matches(r".*/topology$"))
+        _wait_heading(admin_browser, "Topologies")
+    finally:
+        for template in _templates_named(admin_browser, tmpl_name):
+            api_request(
+                admin_browser,
+                "DELETE",
+                f"/cabling/templates/{template['id']}",
+                allow_errors=True,
+            )

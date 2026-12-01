@@ -59,7 +59,8 @@ interface PageSpec {
   endpoint: string;
   what: string;
   loadingText: string;
-  emptyText: string;
+  /** A RegExp where the empty state's text is split by a link (issue #1328). */
+  emptyText: string | RegExp;
   emptyBody: JsonBodyType;
   loadedBody: JsonBodyType;
   loadedText: string;
@@ -309,8 +310,7 @@ const SPECS: PageSpec[] = [
     endpoint: "/api/cabling/templates",
     what: "topology templates",
     loadingText: "Loading templates...",
-    emptyText:
-      'No templates yet. Open a topology and click "Save as Template" to create one.',
+    emptyText: /^No templates yet\. To make one, and choose Save as Template\./,
     emptyBody: page([]),
     loadedBody: page([
       {

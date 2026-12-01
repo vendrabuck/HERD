@@ -93,6 +93,8 @@ import {
 } from "@/components/topology-editor/LiveEditBar";
 import { AsBuiltBar } from "@/components/topology-editor/AsBuiltBar";
 import { ForkSaveResultToast } from "@/components/topology-editor/ForkSaveResultToast";
+import { TemplateSavedToast } from "@/components/topology-editor/TemplateSavedToast";
+import { TEMPLATE_SAVED_TOAST_MS } from "@/lib/topologyTemplateLinks";
 import { ForkConflictDialog } from "@/components/topology-editor/ForkConflictDialog";
 import { ForkHistoryPanel } from "@/components/topology-editor/ForkHistoryPanel";
 import { ForkVersionPreviewBar } from "@/components/topology-editor/ForkVersionPreviewBar";
@@ -2217,12 +2219,18 @@ function TopologyEditorInner() {
               if (!id || !templateName.trim()) return;
               setTemplateError(null);
               try {
+                const savedName = templateName.trim();
                 await createTemplate.mutateAsync({
                   topologyId: id,
-                  name: templateName.trim(),
+                  name: savedName,
                 });
                 setShowSaveAsTemplate(false);
                 setTemplateName("");
+                // Issue #1328: say it was saved and where templates live. It
+                // carries a link, so it stays longer than a plain success toast.
+                toast.success(<TemplateSavedToast name={savedName} />, {
+                  duration: TEMPLATE_SAVED_TOAST_MS,
+                });
               } catch (err: unknown) {
                 setTemplateError(errorDetail(err, "Failed to save template"));
               }
