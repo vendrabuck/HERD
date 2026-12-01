@@ -11,7 +11,8 @@ export interface UnsavedChangesGuard {
   /**
    * Let the page's own next navigation through without asking: call it right
    * before the `navigate` a successful save performs, in the same task. The
-   * dirty flag the blocker reads is the one of the last render, so without
+   * dirty flag the blocker reads is the one of the last render whose effects
+   * have run (React Router installs the blocker's test in an effect), so without
    * this the navigate fired straight after the save would still see the
    * edits as unsaved. The permission lasts until the current task ends (a
    * queued microtask withdraws it): React Router judges a `navigate` call
@@ -35,6 +36,12 @@ export interface UnsavedChangesGuard {
  *   reset. A navigation that unmounts the page first (the signed-out
  *   AuthGuard's redirect to /login) is never held: the blocker goes with the
  *   page.
+ * - `isDirty` must not read true for any render in which nothing is at stake,
+ *   not even one: such a render arms both the listener and the hold, a
+ *   navigation can meet that hold until a later render's effects have run,
+ *   and when the page then reads clean the hold is reset with no question
+ *   and no navigation. A page that swaps its content in several steps commits
+ *   them in one render (the topology editor's preview and Restore landings).
  */
 export function useUnsavedChangesGuard(isDirty: boolean): UnsavedChangesGuard {
   useEffect(() => {

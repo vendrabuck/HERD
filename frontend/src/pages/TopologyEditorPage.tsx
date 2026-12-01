@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ReactFlow,
@@ -748,6 +749,17 @@ function TopologyEditorInner() {
   // ref refuses a second confirm before React has re-rendered the dialog.
   const [restoreLoading, setRestoreLoading] = useState(false);
   const restoreLoadingRef = useRef(false);
+  // The stored canvas from before a Restore, kept from its confirm until its
+  // canvas lands, and dropped when the restore ends any other way (it fails,
+  // or its landing is dropped as superseded) (issues #1342 and #1653). The
+  // restore's answer replaces the topology in the query cache at once, while
+  // its canvas waits on the inventory batch, so for that time the canvas on
+  // screen still belongs to the stored canvas it replaces; hasUnsavedChanges
+  // compares it with this one instead. Wrapped, so a topology stored with no
+  // canvas is kept as null.
+  const [storedBeforeRestore, setStoredBeforeRestore] = useState<{
+    canvas: CanvasData | null;
+  } | null>(null);
   const createTemplate = useCreateTemplateFromTopology();
 
   // Issue #1342: the plain editor asks before unsaved edits are thrown away.
@@ -757,8 +769,12 @@ function TopologyEditorInner() {
   // changed, a route changed; not the selected layer or React Flow's view
   // fields). During a version preview the canvas on screen is the version's;
   // the edits at stake are the canvas preserved for Exit, so that one is
-  // compared. Never before this editor's own load lands (the store is empty
-  // then), and never in live edit: the fork's draft autosaves and is flushed
+  // compared. While a Restore is in flight, the stored canvas from before it
+  // is the one compared (storedBeforeRestore). A swap of the canvas on screen
+  // (a preview landing, Exit, a Restore landing) commits in one render with
+  // the state that says what to compare it with, so no render reads a swap
+  // alone as an edit. Never before this editor's own load lands (the store is
+  // empty then), and never in live edit: the fork's draft autosaves and is flushed
   // when the editor unmounts (useForkAutosave), so leaving loses nothing a
   // reload would not show; an archived fork is read-only. Never while signed
   // out either: signing out empties the canvas store (TOPO-UI-13), so no edit
@@ -779,7 +795,10 @@ function TopologyEditorInner() {
     isAuthenticated &&
     !isLiveEdit &&
     canvasReady &&
-    canvasHasUnsavedEdits(topology?.canvas_data ?? null, canvasAtStake);
+    canvasHasUnsavedEdits(
+      storedBeforeRestore ? storedBeforeRestore.canvas : (topology?.canvas_data ?? null),
+      canvasAtStake,
+    );
   const unsavedGuard = useUnsavedChangesGuard(hasUnsavedChanges);
 
   // Load canvas data from backend when the source loads. Hydrate each node's
@@ -1676,19 +1695,27 @@ function TopologyEditorInner() {
           // on Exit. No other canvas can land between the click and here, as
           // every other write bumps the token.
           const live = useTopologyStore.getState();
-          setPreservedBeforePreview(
-            preservedBeforePreview ?? {
-              nodes: live.nodes,
-              edges: live.edges,
-              selectedEdgeLayer: live.selectedEdgeLayer,
-            },
-          );
-          // Round-2 review G2 (issue #34): a Preview swaps in a DIFFERENT
-          // canvas than whatever the last L3 validation result was computed
-          // against; that result must not survive onto this one.
-          loadCanvasAndClearRouteProblems(hydrated);
+          // Issue #1342: the version's canvas, the canvas kept for Exit, and
+          // the preview itself commit in one render. The canvas store
+          // re-renders the page on its own, so a preview set apart from the
+          // load left a render with the version on screen and no preview,
+          // which read the version as an unsaved edit: a navigation in that
+          // render was held, then dropped when the page turned clean.
+          flushSync(() => {
+            setPreservedBeforePreview(
+              preservedBeforePreview ?? {
+                nodes: live.nodes,
+                edges: live.edges,
+                selectedEdgeLayer: live.selectedEdgeLayer,
+              },
+            );
+            setPreviewVersion(version);
+            // Round-2 review G2 (issue #34): a Preview swaps in a DIFFERENT
+            // canvas than whatever the last L3 validation result was computed
+            // against; that result must not survive onto this one.
+            loadCanvasAndClearRouteProblems(hydrated);
+          });
         });
-        if (previewRequestRef.current === token) setPreviewVersion(version);
       } catch {
         toast.error("Failed to load version");
       }
@@ -1715,6 +1742,7 @@ function TopologyEditorInner() {
       if (!restoreTarget || !id || restoreLoadingRef.current) return;
       restoreLoadingRef.current = true;
       setRestoreLoading(true);
+      setStoredBeforeRestore({ canvas: topology?.canvas_data ?? null });
       try {
         const updated = await restoreVersion.mutateAsync({
           versionId: restoreTarget.id,
@@ -1735,9 +1763,19 @@ function TopologyEditorInner() {
           // names and statuses, every node with a device id typed
           // `deviceNode`), not the raw restore answer.
           await hydrateAndLoadCanvas(updated.canvas_data, (hydrated) => {
-            // Round-2 review G2 (issue #34): a Restore replaces the canvas
-            // wholesale too; the same clear as Preview/Exit applies.
-            if (previewRequestRef.current === token) loadCanvasAndClearRouteProblems(hydrated);
+            if (previewRequestRef.current !== token) return;
+            // Issue #1342: the restored canvas, the end of any preview, and
+            // the end of storedBeforeRestore commit in one render, so no
+            // render compares the restored stored canvas with the canvas it
+            // replaces, or the preview's kept canvas with the restored one.
+            flushSync(() => {
+              setPreservedBeforePreview(null);
+              setPreviewVersion(null);
+              setStoredBeforeRestore(null);
+              // Round-2 review G2 (issue #34): a Restore replaces the canvas
+              // wholesale too; the same clear as Preview/Exit applies.
+              loadCanvasAndClearRouteProblems(hydrated);
+            });
           });
         }
         setRestoreTarget(null);
@@ -1764,9 +1802,10 @@ function TopologyEditorInner() {
       } finally {
         restoreLoadingRef.current = false;
         setRestoreLoading(false);
+        setStoredBeforeRestore(null);
       }
     },
-    [restoreTarget, id, restoreVersion, loadCanvasAndClearRouteProblems],
+    [restoreTarget, id, topology, restoreVersion, loadCanvasAndClearRouteProblems],
   );
 
   if (isLoading) {
