@@ -619,6 +619,36 @@ describe("TopologyEditorPage unsaved changes: a version Restore (issues #1342 an
     await waitFor(() => expect(puts).toHaveLength(1));
     await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
   });
+
+  // Issue #1659: the AI commit's own check reads the same stored canvas as
+  // the guard, which is the canvas from before the restore until the restored
+  // one lands.
+  it("an AI commit while a Restore's canvas is held, with nothing else edited, opens the new topology without asking", async () => {
+    await openEditor();
+    await restoreHeld();
+    const dialog = screen.getByText("Restore version v1").closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument());
+    expect(beforeUnloadPrevented()).toBe(false);
+
+    act(() =>
+      (aiDialogProps.current?.onProposal as (r: AIGenerateResponse) => void)({
+        purpose: "Lab from AI",
+        devices: [{ role: "leaf1", device: { id: "d-ai-1", name: "leaf1", topology_type: "PHYSICAL", status: "AVAILABLE" } }],
+        edges: [],
+        notes: "",
+        file_summaries: [],
+      } as unknown as AIGenerateResponse),
+    );
+    await screen.findByText(/Lab from AI/);
+    expect(nodeIds().length).toBeGreaterThan(1);
+    act(() =>
+      (aiCommitProps.current?.onCommitted as (r: { topology_id: string }) => void)({ topology_id: NEW_TOPO_ID }),
+    );
+    expect(await screen.findByText("Committed topology")).toBeInTheDocument();
+    expect(where()).toBe(`/topology/${NEW_TOPO_ID}`);
+    expect(question()).not.toBeInTheDocument();
+  });
 });
 
 describe("TopologyEditorPage unsaved changes: the page's own navigation (issue #1342)", () => {

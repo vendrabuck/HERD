@@ -2,7 +2,7 @@ import { http, HttpResponse } from "msw";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 
 import { server } from "../mocks/server";
 import {
@@ -14,8 +14,14 @@ import {
   useDevicesByIds,
   fetchDevicesByIds,
   hydrateCanvasNodes,
+  HYDRATION_TIMEOUT_MS,
 } from "@/api/inventory";
+import apiClient, { REFRESH_TIMEOUT_MS } from "@/api/client";
+import { useAuthStore } from "@/stores/authStore";
 import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
+
+// The real setTimeout, captured before any test fakes the timers (issue #1659).
+const realSetTimeout = globalThis.setTimeout;
 
 function wrapper({ children }: { children: ReactNode }) {
   const client = new QueryClient({
@@ -202,6 +208,42 @@ describe("fetchDevicesByIds", () => {
     await expect(fetchDevicesByIds([])).resolves.toEqual([]);
     expect(bodies).toEqual([]);
   });
+
+  it("passes the caller's signal to every chunk's request, so aborting it aborts them all (issue #1659)", async () => {
+    let requests = 0;
+    server.use(
+      http.post("/api/inventory/devices/batch", () => {
+        requests += 1;
+        return new Promise<never>(() => {});
+      }),
+    );
+    const post = vi.spyOn(apiClient, "post");
+    try {
+      const controller = new AbortController();
+      const ids = Array.from({ length: 501 }, (_, i) => `dev-${i}`);
+      const pending = fetchDevicesByIds(ids, controller.signal);
+      await waitFor(() => expect(requests).toBe(2));
+      const signals = post.mock.calls.map((call) => (call[2] as { signal: AbortSignal }).signal);
+      expect(signals).toEqual([controller.signal, controller.signal]);
+      controller.abort();
+      // axios gives up on the requests themselves: a cancel, not an answer.
+      await expect(pending).rejects.toMatchObject({ code: "ERR_CANCELED" });
+    } finally {
+      post.mockRestore();
+    }
+  });
+
+  it("without a signal sends the request exactly as before, with no request config", async () => {
+    const bodies = mockBatch([device({ id: "dev-1" })]);
+    const post = vi.spyOn(apiClient, "post");
+    try {
+      await fetchDevicesByIds(["dev-1"]);
+      expect(post).toHaveBeenCalledWith("/inventory/devices/batch", { device_ids: ["dev-1"] }, undefined);
+      expect(bodies).toEqual([["dev-1"]]);
+    } finally {
+      post.mockRestore();
+    }
+  });
 });
 
 // Build a canvas with thin nodes ({ device: { id } }), mirroring an old seeded
@@ -359,6 +401,226 @@ describe("hydrateCanvasNodes", () => {
 
     expect(hydrated.nodes[0].type).toBe("deviceNode");
     expect((hydrated.nodes[0].data as DeviceNodeData).device.name).toBe("Repaired");
+  });
+
+  // Issue #1659: nothing else on the path sets a timeout, and every canvas load
+  // waits on this batch.
+  it("bounds the batch at 15 seconds, the refresh call's bound", () => {
+    expect(HYDRATION_TIMEOUT_MS).toBe(15000);
+    expect(HYDRATION_TIMEOUT_MS).toBe(REFRESH_TIMEOUT_MS);
+  });
+
+  // Only setTimeout and clearTimeout are faked, and the clock moves only when
+  // a test moves it: a clock that also followed real time could pass the
+  // bound between a step and the assertion after it.
+  async function settleWithoutAdvancing(settled: ReturnType<typeof vi.fn>) {
+    for (let i = 0; i < 200 && settled.mock.calls.length === 0; i++) {
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((resolve) => realSetTimeout(resolve, 0));
+    }
+  }
+
+  it("a batch that never answers is aborted at HYDRATION_TIMEOUT_MS and every node keeps its stored data, typed deviceNode", async () => {
+    let arrived: () => void = () => {};
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    server.use(
+      http.post("/api/inventory/devices/batch", () => {
+        arrived();
+        return new Promise<never>(() => {});
+      }),
+    );
+    const post = vi.spyOn(apiClient, "post");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stored = {
+        nodes: [
+          { id: "n0", type: null, position: { x: 0, y: 0 }, data: { device: { id: "dev-1", name: "stale" } } },
+        ],
+        edges: [],
+      } as unknown as CanvasData;
+      const settled = vi.fn();
+      void hydrateCanvasNodes(stored).then(settled);
+      await reached;
+      const signal = (post.mock.calls[0][2] as { signal: AbortSignal }).signal;
+      await vi.advanceTimersByTimeAsync(HYDRATION_TIMEOUT_MS - 1);
+      await settleWithoutAdvancing(settled);
+      expect(settled).not.toHaveBeenCalled();
+      expect(signal.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+      await settleWithoutAdvancing(settled);
+      expect(settled).toHaveBeenCalledTimes(1);
+      const hydrated = settled.mock.calls[0][0] as CanvasData;
+      expect(hydrated.nodes).toHaveLength(1);
+      expect(hydrated.nodes[0].type).toBe("deviceNode");
+      expect(hydrated.nodes[0].data).toEqual({ device: { id: "dev-1", name: "stale" } });
+    } finally {
+      vi.useRealTimers();
+      post.mockRestore();
+    }
+  });
+
+  it("a batch that answers just before HYDRATION_TIMEOUT_MS hydrates as usual and is not aborted", async () => {
+    let answer: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    let arrived: () => void = () => {};
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    server.use(
+      http.post("/api/inventory/devices/batch", async () => {
+        arrived();
+        await held;
+        return HttpResponse.json({ items: [device({ id: "dev-1", name: "Fresh" })] });
+      }),
+    );
+    const post = vi.spyOn(apiClient, "post");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const settled = vi.fn();
+      void hydrateCanvasNodes(canvasWith([{ id: "dev-1", name: "stale" }])).then(settled);
+      await reached;
+      const signal = (post.mock.calls[0][2] as { signal: AbortSignal }).signal;
+      await vi.advanceTimersByTimeAsync(HYDRATION_TIMEOUT_MS - 1);
+      expect(settled).not.toHaveBeenCalled();
+      answer();
+      await settleWithoutAdvancing(settled);
+      expect(settled).toHaveBeenCalledTimes(1);
+      // The bound passing after the answer changes nothing.
+      await vi.advanceTimersByTimeAsync(HYDRATION_TIMEOUT_MS);
+      expect(signal.aborted).toBe(false);
+      const hydrated = settled.mock.calls[0][0] as CanvasData;
+      expect((hydrated.nodes[0].data as DeviceNodeData).device.name).toBe("Fresh");
+      expect((hydrated.nodes[0].data as DeviceNodeData).label).toBe("Fresh");
+    } finally {
+      vi.useRealTimers();
+      post.mockRestore();
+    }
+  });
+
+  // Issue #1659: a batch that gets a 401 waits on the API client's token
+  // refresh, which the batch's signal does not reach (the refresh has its own
+  // bound, REFRESH_TIMEOUT_MS, counted from when it is sent). The batch
+  // answers 401 five seconds before the bound, so without a bound on the wait
+  // itself the load would wait until the refresh gives up, ten seconds past it.
+  async function untilWithoutAdvancing(done: () => boolean) {
+    for (let i = 0; i < 200 && !done(); i++) {
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((resolve) => realSetTimeout(resolve, 0));
+    }
+    expect(done()).toBe(true);
+  }
+
+  async function drainWithoutAdvancing() {
+    for (let i = 0; i < 20; i++) {
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((resolve) => realSetTimeout(resolve, 0));
+    }
+  }
+
+  function staleCanvas(): CanvasData {
+    return {
+      nodes: [{ id: "n0", type: null, position: { x: 0, y: 0 }, data: { device: { id: "dev-1", name: "stale" } } }],
+      edges: [],
+    } as unknown as CanvasData;
+  }
+
+  // The batch answers 401 when `answer401` is called; the refresh answers
+  // with `refreshAnswer` once it settles, or never.
+  function batch401ThenRefresh(refreshAnswer: Promise<void> | null) {
+    const seen = { batches: 0, refreshes: 0, answer401: () => {} };
+    const held = new Promise<void>((resolve) => {
+      seen.answer401 = resolve;
+    });
+    server.use(
+      http.post("/api/inventory/devices/batch", async () => {
+        seen.batches += 1;
+        await held;
+        return HttpResponse.json({ detail: "Token expired" }, { status: 401 });
+      }),
+      http.post("/api/auth/refresh", async () => {
+        seen.refreshes += 1;
+        if (!refreshAnswer) return new Promise<never>(() => {});
+        await refreshAnswer;
+        return HttpResponse.json({ access_token: "access-2", refresh_token: "refresh-2" });
+      }),
+    );
+    return seen;
+  }
+
+  // Up to the bound, both cases are the same: a 401 at the bound minus five
+  // seconds, a refresh in flight, and nothing settled one millisecond before
+  // the bound; at the bound the load goes on with the stored data.
+  async function settleAtTheBoundWithARefreshInFlight(seen: { batches: number; refreshes: number; answer401: () => void }) {
+    const settled = vi.fn();
+    void hydrateCanvasNodes(staleCanvas()).then(settled);
+    await untilWithoutAdvancing(() => seen.batches === 1);
+    await vi.advanceTimersByTimeAsync(HYDRATION_TIMEOUT_MS - 5000);
+    seen.answer401();
+    await untilWithoutAdvancing(() => seen.refreshes === 1);
+    await vi.advanceTimersByTimeAsync(4999);
+    await settleWithoutAdvancing(settled);
+    expect(settled).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    await settleWithoutAdvancing(settled);
+    expect(settled).toHaveBeenCalledTimes(1);
+    const hydrated = settled.mock.calls[0][0] as CanvasData;
+    expect(hydrated.nodes).toHaveLength(1);
+    expect(hydrated.nodes[0].type).toBe("deviceNode");
+    expect(hydrated.nodes[0].data).toEqual({ device: { id: "dev-1", name: "stale" } });
+    return settled;
+  }
+
+  it("a batch whose 401 waits on a token refresh that never answers settles at HYDRATION_TIMEOUT_MS with the stored data", async () => {
+    const seen = batch401ThenRefresh(null);
+    useAuthStore.getState().setTokens("access-1", "refresh-1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const settled = await settleAtTheBoundWithARefreshInFlight(seen);
+      // The refresh gives up at its own bound; the batch then fails late, and
+      // that changes nothing: no second batch, no second settle, and the
+      // tokens are kept (a refresh timeout is not a refusal).
+      await vi.advanceTimersByTimeAsync(REFRESH_TIMEOUT_MS);
+      await drainWithoutAdvancing();
+      expect(seen.batches).toBe(1);
+      expect(seen.refreshes).toBe(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(useAuthStore.getState().accessToken).toBe("access-1");
+    } finally {
+      vi.useRealTimers();
+      useAuthStore.getState().clearAuth();
+    }
+  });
+
+  it("a token refresh that answers after HYDRATION_TIMEOUT_MS sends no second batch", async () => {
+    let answerRefresh: () => void = () => {};
+    const refreshAnswer = new Promise<void>((resolve) => {
+      answerRefresh = resolve;
+    });
+    const seen = batch401ThenRefresh(refreshAnswer);
+    useAuthStore.getState().setTokens("access-1", "refresh-1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const settled = await settleAtTheBoundWithARefreshInFlight(seen);
+      await vi.advanceTimersByTimeAsync(1000);
+      answerRefresh();
+      // The refresh still lands for the rest of the page; the batch's retry,
+      // whose signal has fired, is never sent.
+      await untilWithoutAdvancing(() => useAuthStore.getState().accessToken === "access-2");
+      await drainWithoutAdvancing();
+      expect(seen.refreshes).toBe(1);
+      expect(seen.batches).toBe(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      useAuthStore.getState().clearAuth();
+    }
   });
 
   it("sets type 'deviceNode' even when the device is omitted (typeless stale node)", async () => {

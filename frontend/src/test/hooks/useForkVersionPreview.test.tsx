@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +23,9 @@ import { server } from "../mocks/server";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
 import type { CanvasData } from "@/types/topology.types";
 import type { ForkVersionSummary } from "@/types/reservation.types";
+
+// The real setTimeout, captured before any test fakes the timers (issue #1659).
+const realSetTimeout = globalThis.setTimeout;
 
 const RES_ID = "res-1";
 
@@ -364,7 +367,131 @@ describe("useForkVersionPreview", () => {
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError).toHaveBeenCalledTimes(1);
     expect(toastError).toHaveBeenCalledWith("Could not load that version");
-    expect(result.current.mode).toBe("idle");
+    // The toast and the exit run in one effect; the render that shows idle
+    // comes after it.
+    await waitFor(() => expect(result.current.mode).toBe("idle"));
     expect(result.current.previewVersion).toBeNull();
+  });
+});
+
+// Issue #1659: the fork history's preview, diff, and restore put their canvas
+// on screen through the same hydration as every other load, so an inventory
+// batch that never answers holds each of them only until the hydration bound.
+// These run the real hydrateCanvasNodes.
+describe("useForkVersionPreview when the inventory batch never answers (issue #1659)", () => {
+  type LoadCanvas = ReturnType<typeof vi.fn<(canvas: CanvasData) => void>>;
+  let batchRequests = 0;
+
+  async function realHydration() {
+    const actual = await vi.importActual<typeof import("@/api/inventory")>("@/api/inventory");
+    hydrateCanvasNodesMock.mockImplementation(actual.hydrateCanvasNodes as (data: unknown) => Promise<unknown>);
+    batchRequests = 0;
+    server.use(
+      http.post("/api/inventory/devices/batch", () => {
+        batchRequests += 1;
+        return new Promise<never>(() => {});
+      }),
+    );
+    return actual.HYDRATION_TIMEOUT_MS;
+  }
+
+  // Only setTimeout and clearTimeout are faked, and the clock moves only when
+  // the test moves it, so nothing but the bound can end the wait.
+  async function flushUntil(done: () => boolean) {
+    for (let i = 0; i < 500 && !done(); i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+        await new Promise((resolve) => realSetTimeout(resolve, 0));
+      });
+    }
+    expect(done()).toBe(true);
+  }
+
+  function renderPreview(loadCanvas: LoadCanvas) {
+    return renderHook(
+      () =>
+        useForkVersionPreview({
+          reservationId: RES_ID,
+          currentCanvas: canvasWithNode("current"),
+          loadCanvas,
+          flushAutosave: vi.fn(),
+        }),
+      { wrapper },
+    );
+  }
+
+  const loadedIds = (loadCanvas: LoadCanvas) =>
+    loadCanvas.mock.calls.map(([canvas]) => (canvas as CanvasData).nodes.map((n) => n.id));
+
+  async function holdsUntilTheBound(bound: number, loadCanvas: LoadCanvas, expected: string[]) {
+    await flushUntil(() => batchRequests === 1);
+    await act(() => vi.advanceTimersByTimeAsync(bound - 1));
+    expect(loadedIds(loadCanvas)).not.toContainEqual(expected);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    await flushUntil(() => loadedIds(loadCanvas).some((ids) => ids.join() === expected.join()));
+    // The stored data: the batch counted as failed.
+    const loaded = loadCanvas.mock.calls[loadCanvas.mock.calls.length - 1][0] as CanvasData;
+    expect(loaded.nodes[0].data).toMatchObject({ device: { id: `dev-${expected[0]}` }, label: expected[0] });
+  }
+
+  it("a preview lands at the bound with the version's stored data", async () => {
+    const bound = await realHydration();
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    const loadCanvas = vi.fn<(canvas: CanvasData) => void>();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { result } = renderPreview(loadCanvas);
+      act(() => result.current.startPreview(V1));
+      await holdsUntilTheBound(bound, loadCanvas, ["n1"]);
+      expect(result.current.mode).toBe("preview");
+    } finally {
+      vi.useRealTimers();
+      hydrateCanvasNodesMock.mockImplementation((data: unknown) => Promise.resolve(data));
+    }
+  });
+
+  it("a diff lands at the bound with the compared version's stored data", async () => {
+    const bound = await realHydration();
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    mockVersionDetail(V2, canvasWithNode("n2"));
+    const loadCanvas = vi.fn<(canvas: CanvasData) => void>();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { result } = renderPreview(loadCanvas);
+      act(() => result.current.startDiff(V1, { kind: "version", version: V2 }));
+      await flushUntil(() => batchRequests === 1);
+      await act(() => vi.advanceTimersByTimeAsync(bound - 1));
+      expect(loadCanvas).not.toHaveBeenCalled();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flushUntil(() => loadCanvas.mock.calls.length > 0);
+      const loaded = loadCanvas.mock.calls[0][0] as CanvasData;
+      expect(loaded.nodes.map((n) => n.id)).toContain("n2");
+      expect(result.current.mode).toBe("diff");
+    } finally {
+      vi.useRealTimers();
+      hydrateCanvasNodesMock.mockImplementation((data: unknown) => Promise.resolve(data));
+    }
+  });
+
+  it("a restore loads the restored canvas at the bound and settles", async () => {
+    const bound = await realHydration();
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    server.use(
+      http.post(`/api/reservations/${RES_ID}/fork/versions/${V1.id}/restore`, () =>
+        HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }),
+      ),
+    );
+    const loadCanvas = vi.fn<(canvas: CanvasData) => void>();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { result } = renderPreview(loadCanvas);
+      const settled = vi.fn();
+      void result.current.restoreVersion(V1).then(settled);
+      await holdsUntilTheBound(bound, loadCanvas, ["n1"]);
+      await flushUntil(() => settled.mock.calls.length === 1);
+    } finally {
+      vi.useRealTimers();
+      hydrateCanvasNodesMock.mockImplementation((data: unknown) => Promise.resolve(data));
+    }
   });
 });

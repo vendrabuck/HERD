@@ -21,12 +21,22 @@ import { NodeChangeset, type Node } from "@xyflow/react";
  * Reserve warning reads an untyped stored switch's routes the same way before
  * and after the load, a Save sends no React Flow view state, and a stored row
  * that holds some opens without it.
+ *
+ * Issue #1659 on the same path: with an inventory batch that never answers,
+ * the first load and a Restore each reach their end state once the hydration
+ * bound passes, and a restore superseded in that time says so.
  */
 
-const { toastSuccess } = vi.hoisted(() => ({ toastSuccess: vi.fn() }));
+// The plain `toast()` has its own spy, so a neutral toast turned into a
+// success toast fails (issue #1659).
+const { toastPlain, toastSuccess, toastError } = vi.hoisted(() => ({
+  toastPlain: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastError: vi.fn(),
+}));
 vi.mock("react-hot-toast", () => ({
-  default: Object.assign((msg: string) => toastSuccess(msg), {
-    error: vi.fn(),
+  default: Object.assign((msg: string) => toastPlain(msg), {
+    error: toastError,
     success: toastSuccess,
     custom: vi.fn(),
     dismiss: vi.fn(),
@@ -43,7 +53,11 @@ import { MemoryDataRouter } from "../dataRouter";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { useAuthStore } from "@/stores/authStore";
+import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import type { CanvasData, CanvasNodeData, LayerEdgeData } from "@/types/topology.types";
+
+// The real setTimeout, captured before any test fakes the timers (issue #1659).
+const realSetTimeout = globalThis.setTimeout;
 
 const TOPO_ID = "topo-unsaved-canvas";
 const QUESTION = { name: "Leave without saving?" };
@@ -576,7 +590,7 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
 
     reserve();
     expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
-    expect(toastSuccess).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
+    expect(toastPlain).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByLabelText("Purpose (optional)")).not.toBeInTheDocument());
 
@@ -586,7 +600,7 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
         .setNodeL3Routes("n-b", [{ destination: "10.0.0.0/24", interface: "eth9", next_hop: null, virtual_router: null }]),
     );
     reserve();
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(UNSAVED_ROUTING));
+    await waitFor(() => expect(toastPlain).toHaveBeenCalledWith(UNSAVED_ROUTING));
   });
 
   it("a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning", async () => {
@@ -616,7 +630,7 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
     expect(beforeUnloadPrevented()).toBe(false);
     reserve();
     expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
-    expect(toastSuccess).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
+    expect(toastPlain).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
 
     // The same canvas opened fresh (a reload) loads to the same nodes.
     first.unmount();
@@ -774,5 +788,248 @@ describe("TopologyEditorPage version Restore on the real canvas: one restore per
     } finally {
       consoleError.mockRestore();
     }
+  });
+});
+
+// Issue #1659: nothing between the browser and inventory sets a timeout, so the
+// hydration batch carries its own bound. With the
+// batch never answering, every load reaches its end state once
+// HYDRATION_TIMEOUT_MS passes, with the stored data (TOPO-UI-1), and not a
+// millisecond before.
+describe("TopologyEditorPage on the real canvas: an inventory batch that never answers (issue #1659)", () => {
+  const RESTORED_AT = { x: 50, y: 70 };
+  const STORED_AT = { x: 10.125, y: 20.5 };
+  const SUPERSEDED =
+    "Restored v1, but View or Exit preview was clicked before its canvas loaded; the canvas on screen is not the restored one";
+  let batchRequests = 0;
+  let restores = 0;
+
+  function batchNeverAnswers() {
+    batchRequests = 0;
+    server.use(
+      http.post("/api/inventory/devices/batch", () => {
+        batchRequests += 1;
+        return new Promise<never>(() => {});
+      }),
+    );
+  }
+
+  // The restore answer moves n-a, so its landing is visible in the store.
+  function restoreMovesNodeA() {
+    restoreAnswer = {
+      ...STORED,
+      nodes: STORED.nodes.map((n) => (n.id === "n-a" ? { ...n, position: RESTORED_AT } : n)),
+    };
+    restores = 0;
+    server.use(
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () => {
+        restores += 1;
+        stored = restoreAnswer;
+        return HttpResponse.json({ ...TOPOLOGY, canvas_data: restoreAnswer });
+      }),
+    );
+  }
+
+  // Only setTimeout and clearTimeout are faked, and the clock moves only when
+  // the test moves it, so nothing but the bound can end a wait. Testing
+  // Library's waits use a zero-delay timer, so none is used until the real
+  // timers are back; this runs the work already due instead.
+  async function flushUntil(done: () => boolean) {
+    for (let i = 0; i < 500 && !done(); i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+        await new Promise((resolve) => realSetTimeout(resolve, 0));
+      });
+    }
+    expect(done()).toBe(true);
+  }
+
+  async function advance(ms: number) {
+    await act(() => vi.advanceTimersByTimeAsync(ms));
+  }
+
+  // Moves the clock to one millisecond before the bound, runs `before` there,
+  // then past it, and lets the zero-delay work it starts run.
+  async function passTheBound(before: () => void, from = 0) {
+    await advance(HYDRATION_TIMEOUT_MS - 1 - from);
+    before();
+    await advance(1);
+    await advance(50);
+  }
+
+  async function openDialog(): Promise<HTMLElement> {
+    const v1Row = (await screen.findByText("v1")).closest("div.px-4") as HTMLElement;
+    fireEvent.click(within(v1Row).getByRole("button", { name: "Restore" }));
+    return (await screen.findByText("Restore version v1")).closest("dialog") as HTMLElement;
+  }
+
+  const restoredToasts = () => toastSuccess.mock.calls.filter(([msg]) => msg === "Restored v1").length;
+
+  it("the first load clears Loading canvas... at the bound with every node's stored data, and Save and History work", async () => {
+    batchNeverAnswers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      renderEditor();
+      await flushUntil(() => batchRequests === 1);
+      expect(screen.getByText("Loading canvas...")).toBeInTheDocument();
+      await passTheBound(() => {
+        expect(screen.getByText("Loading canvas...")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "History" })).toBeDisabled();
+        expect(useTopologyStore.getState().nodes).toEqual([]);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitForCanvasReady();
+    expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    // The stored data, not inventory's: the batch counted as failed.
+    expect(storeNode("n-a").data).toMatchObject({ label: "old-a" });
+    expect(storeNode("n-b").type).toBe("deviceNode");
+    expect(storeNode("n-b").data).toMatchObject({ label: "old-b" });
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.every((n) => n.measured?.width === 120)).toBe(true),
+    );
+    expect(beforeUnloadPrevented()).toBe(false);
+
+    // Save works from there and leaves nothing unsaved.
+    moveNode("n-a", { x: 400, y: 400 });
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(true));
+    save();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+  });
+
+  it("an editor unmounted while its first load waits writes nothing when the bound passes and logs no React error", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    batchNeverAnswers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const view = renderEditor();
+      await flushUntil(() => batchRequests === 1);
+      view.unmount();
+      await passTheBound(() => expect(useTopologyStore.getState().nodes).toEqual([]));
+      expect(useTopologyStore.getState().nodes).toEqual([]);
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      consoleError.mockRestore();
+    }
+  });
+
+  it("a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore", async () => {
+    pathsFound();
+    await openLoaded(true);
+    restoreMovesNodeA();
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    const dialog = await openDialog();
+    batchNeverAnswers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await flushUntil(() => batchRequests === 1);
+      expect(restores).toBe(1);
+      await passTheBound(() => {
+        expect(within(dialog).getByRole("button", { name: "Restoring..." })).toBeDisabled();
+        expect(storeNode("n-a").position).toEqual(STORED_AT);
+        expect(restoredToasts()).toBe(0);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    await waitFor(() => expect(restoredToasts()).toBe(1));
+    expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument();
+    // The restored canvas with its stored data, and clean against it.
+    expect(storeNode("n-a").data).toMatchObject({ label: "old-a" });
+    expect(storeNode("n-b").type).toBe("deviceNode");
+    expect(beforeUnloadPrevented()).toBe(false);
+
+    const next = await openDialog();
+    expect(within(next).getByRole("button", { name: "Restore" })).toBeEnabled();
+    expect(restores).toBe(1);
+    expect(restoredToasts()).toBe(1);
+  });
+
+  it("a Restore cancelled, with its dialog opened again, lands at the bound and leaves that dialog open offering Restore", async () => {
+    pathsFound();
+    await openLoaded(true);
+    restoreMovesNodeA();
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    let dialog = await openDialog();
+    batchNeverAnswers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await flushUntil(() => batchRequests === 1);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await flushUntil(() => screen.queryByText("Restore version v1") === null);
+      const v1Row = screen.getByText("v1").closest("div.px-4") as HTMLElement;
+      fireEvent.click(within(v1Row).getByRole("button", { name: "Restore" }));
+      await flushUntil(() => screen.queryByText("Restore version v1") !== null);
+      dialog = screen.getByText("Restore version v1").closest("dialog") as HTMLElement;
+      await passTheBound(() => {
+        expect(within(dialog).getByRole("button", { name: "Restoring..." })).toBeDisabled();
+        expect(storeNode("n-a").position).toEqual(STORED_AT);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    await waitFor(() => expect(restoredToasts()).toBe(1));
+    expect(screen.getByText("Restore version v1")).toBeInTheDocument();
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Restore" })).toBeEnabled());
+    expect(restores).toBe(1);
+    expect(beforeUnloadPrevented()).toBe(false);
+  });
+
+  it("a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound", async () => {
+    pathsFound();
+    await openLoaded(true);
+    restoreMovesNodeA();
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    const dialog = await openDialog();
+    batchNeverAnswers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await flushUntil(() => batchRequests === 1);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await advance(1000);
+      // A preview of v1 started while the restore's canvas still waits.
+      const v1Row = screen.getByText("v1").closest("div.px-4") as HTMLElement;
+      fireEvent.click(within(v1Row).getByRole("button", { name: "View" }));
+      await flushUntil(() => batchRequests === 2);
+
+      // The restore's bound: its landing is dropped, and the toast says what
+      // is on screen.
+      await passTheBound(() => {
+        expect(toastPlain).not.toHaveBeenCalled();
+        expect(toastSuccess).not.toHaveBeenCalled();
+      }, 1000);
+      await flushUntil(() => toastPlain.mock.calls.length > 0);
+      expect(toastPlain).toHaveBeenCalledWith(SUPERSEDED);
+      expect(toastSuccess).not.toHaveBeenCalled();
+      expect(restoredToasts()).toBe(0);
+      expect(storeNode("n-a").position).toEqual(STORED_AT);
+      expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument();
+
+      // The preview's own bound, 1000 ms later.
+      await advance(1000);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await screen.findByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    expect(storeNode("n-a").data).toMatchObject({ label: "old-a", isProposal: true });
+    expect(toastPlain).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(restores).toBe(1);
+
+    // Exit puts back the canvas from before the restore, which now differs
+    // from the stored (restored) one: that is unsaved, as the toast warned.
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview/ }));
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(STORED_AT));
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(true));
   });
 });

@@ -14,13 +14,16 @@ import type { Node } from "@xyflow/react";
 // handful of toolbar handlers (edge layer select, quick-connect toggle,
 // description input, back navigation, MiniMap nodeColor).
 
-const { toastError, toastSuccess } = vi.hoisted(() => ({
+// The plain `toast()` has its own spy, so a neutral toast turned into a
+// success toast fails (issue #1659).
+const { toastError, toastSuccess, toastPlain } = vi.hoisted(() => ({
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
+  toastPlain: vi.fn(),
 }));
 vi.mock("react-hot-toast", () => ({
   default: Object.assign(
-    (msg: string) => toastSuccess(msg),
+    (msg: string) => toastPlain(msg),
     { error: toastError, success: toastSuccess, custom: vi.fn(), dismiss: vi.fn() },
   ),
 }));
@@ -49,9 +52,16 @@ vi.mock("@xyflow/react", async () => {
   };
 });
 
+// Hydration is the identity here, except in a test that sets `real` to run the
+// real batch (issue #1659).
+const hydration = vi.hoisted(() => ({ real: false }));
 vi.mock("@/api/inventory", async () => {
   const actual = await vi.importActual<typeof import("@/api/inventory")>("@/api/inventory");
-  return { ...actual, hydrateCanvasNodes: (d: unknown) => Promise.resolve(d) };
+  return {
+    ...actual,
+    hydrateCanvasNodes: (d: Parameters<typeof actual.hydrateCanvasNodes>[0]) =>
+      hydration.real ? actual.hydrateCanvasNodes(d) : Promise.resolve(d),
+  };
 });
 
 vi.mock("@/components/equipment-browser/EquipmentBrowser", () => ({
@@ -62,7 +72,11 @@ import { server } from "../mocks/server";
 import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
+import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import type { CanvasNodeData } from "@/types/topology.types";
+
+// The real setTimeout, captured before any test fakes the timers (issue #1659).
+const realSetTimeout = globalThis.setTimeout;
 
 const TOPO_ID = "topo-hist-1";
 
@@ -194,6 +208,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.clearAllMocks();
+  hydration.real = false;
   rfProps.current = null;
   useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
 });
@@ -548,6 +563,280 @@ describe("TopologyEditorPage version history", () => {
   });
 });
 
+// Issue #1659: every canvas the editor puts on screen waits on the inventory
+// batch, and nothing else on the path sets a timeout.
+describe("TopologyEditorPage version Preview when the inventory batch never answers (issue #1659)", () => {
+  it("the preview lands with the version's stored data once HYDRATION_TIMEOUT_MS passes, not before", async () => {
+    let batchRequests = 0;
+    server.use(
+      ...baseHandlers(),
+      http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>
+        HttpResponse.json({
+          ...VERSION_1,
+          canvas_data: { nodes: [deviceNode("v1-node", "d-v1")], edges: [], selectedEdgeLayer: "L2" },
+        }),
+      ),
+      http.post("/api/inventory/devices/batch", () => {
+        batchRequests += 1;
+        return new Promise<never>(() => {});
+      }),
+    );
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    const v1Row = (await screen.findByText("v1")).closest("div.px-4") as HTMLElement;
+
+    hydration.real = true;
+    // Only setTimeout and clearTimeout are faked, and the clock moves only when
+    // the test moves it, so nothing but the bound can end the wait.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(within(v1Row).getByRole("button", { name: "View" }));
+      for (let i = 0; i < 500 && batchRequests === 0; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+          await new Promise((resolve) => realSetTimeout(resolve, 0));
+        });
+      }
+      expect(batchRequests).toBe(1);
+      await act(() => vi.advanceTimersByTimeAsync(HYDRATION_TIMEOUT_MS - 1));
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
+      expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      // TanStack Query notifies on a zero-delay timer, also fake here.
+      await act(() => vi.advanceTimersByTimeAsync(50));
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v1-node"]));
+    const node = useTopologyStore.getState().nodes[0];
+    expect(node.data).toMatchObject({ label: "d-v1", isProposal: true });
+    expect(screen.getByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview/ }));
+    await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]));
+  });
+});
+
+// Issue #1659: Cancel closes the Restore dialog, but the restore already sent
+// carries on (TOPO-UI-11). Its outcome belongs to the dialog it was confirmed
+// in: once that dialog is gone, a refusal is a toast and a success closes
+// nothing opened since.
+describe("TopologyEditorPage a Restore that settles after its dialog closed (issue #1659)", () => {
+  const RESTORED_CANVAS = { nodes: [deviceNode("restored-node", "d-restored")], edges: [], selectedEdgeLayer: "L2" };
+  const REFUSAL = "Restore of v1 refused: the topology is in use by 1 active reservation";
+  let restores = 0;
+  let answer: () => void = () => {};
+
+  // The restore of v1 waits until `answer` and then succeeds, or refuses with
+  // a 409 that lists one live reservation.
+  function holdRestore(outcome: "success" | "refused") {
+    restores = 0;
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    server.use(
+      ...baseHandlers(),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, async () => {
+        restores += 1;
+        await held;
+        return outcome === "success"
+          ? HttpResponse.json({ ...PARENT_TOPOLOGY, canvas_data: RESTORED_CANVAS })
+          : HttpResponse.json({ detail: { reservations: [{ id: "res-x", status: "ACTIVE" }] } }, { status: 409 });
+      }),
+    );
+  }
+
+  function row(label: "v1" | "v2"): HTMLElement {
+    return screen.getByText(label).closest("div.px-4") as HTMLElement;
+  }
+
+  async function openDialog(label: "v1" | "v2"): Promise<HTMLElement> {
+    fireEvent.click(within(row(label)).getByRole("button", { name: "Restore" }));
+    return (await screen.findByText(`Restore version ${label}`)).closest("dialog") as HTMLElement;
+  }
+
+  // Confirms the restore of v1, then cancels its dialog while the restore is
+  // still waiting for its answer.
+  async function confirmThenCancel() {
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByText("v1");
+    const dialog = await openDialog("v1");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(restores).toBe(1));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument());
+  }
+
+  async function settle() {
+    await act(async () => {
+      answer();
+    });
+    await waitFor(() => expect(within(row("v1")).getByRole("button", { name: "Restore" })).toBeEnabled());
+  }
+
+  it("a refusal with no dialog open is one toast naming the version and the reservation count", async () => {
+    holdRestore("refused");
+    await confirmThenCancel();
+    await act(async () => {
+      answer();
+    });
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(REFUSAL));
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument();
+    expect(restores).toBe(1);
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
+
+    // The next dialog is clean and offers Restore.
+    const next = await openDialog("v1");
+    expect(within(next).queryByText(/Restore blocked by active reservations/)).not.toBeInTheDocument();
+    await waitFor(() => expect(within(next).getByRole("button", { name: "Restore" })).toBeEnabled());
+  });
+
+  it("a refusal with the dialog opened again for the same version is a toast too, and that dialog lists nothing it was not refused", async () => {
+    holdRestore("refused");
+    await confirmThenCancel();
+    const reopened = await openDialog("v1");
+    expect(within(reopened).getByRole("button", { name: "Restoring..." })).toBeDisabled();
+    await act(async () => {
+      answer();
+    });
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(REFUSAL));
+    expect(toastError).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(within(reopened).getByRole("button", { name: "Restore" })).toBeEnabled());
+    expect(within(reopened).queryByText(/Restore blocked by active reservations/)).not.toBeInTheDocument();
+    expect(screen.getByText("Restore version v1")).toBeInTheDocument();
+  });
+
+  it("a refusal with a dialog open for another version is a toast, and that dialog stays as it was", async () => {
+    holdRestore("refused");
+    await confirmThenCancel();
+    const other = await openDialog("v2");
+    await act(async () => {
+      answer();
+    });
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(REFUSAL));
+    await waitFor(() => expect(within(other).getByRole("button", { name: "Restore" })).toBeEnabled());
+    expect(within(other).queryByText(/Restore blocked by active reservations/)).not.toBeInTheDocument();
+    expect(screen.getByText("Restore version v2")).toBeInTheDocument();
+  });
+
+  it("a success with a dialog open for another version leaves that dialog open, now offering Restore", async () => {
+    holdRestore("success");
+    await confirmThenCancel();
+    const other = await openDialog("v2");
+    expect(within(other).getByRole("button", { name: "Restoring..." })).toBeDisabled();
+    await settle();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["restored-node"]),
+    );
+    expect(screen.getByText("Restore version v2")).toBeInTheDocument();
+    // The restore's end renders after its toast.
+    await waitFor(() => expect(within(other).getByRole("button", { name: "Restore" })).toBeEnabled());
+    expect(screen.getByText("Restore version v2")).toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a success with the dialog opened again for the same version leaves that dialog open, now offering Restore", async () => {
+    holdRestore("success");
+    await confirmThenCancel();
+    const reopened = await openDialog("v1");
+    await settle();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["restored-node"]);
+    // The restore's end renders after its toast.
+    await waitFor(() => expect(within(reopened).getByRole("button", { name: "Restore" })).toBeEnabled());
+    expect(screen.getByText("Restore version v1")).toBeInTheDocument();
+  });
+
+  it("a success with no dialog open restores and toasts, and opens no dialog", async () => {
+    holdRestore("success");
+    await confirmThenCancel();
+    await settle();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["restored-node"]);
+    expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a refusal in the dialog it was confirmed in lists the reservations there and shows no toast", async () => {
+    holdRestore("refused");
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByText("v1");
+    const dialog = await openDialog("v1");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(restores).toBe(1));
+    await act(async () => {
+      answer();
+    });
+    expect(await within(dialog).findByText(/Restore blocked by active reservations/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/res-x \(ACTIVE\)/)).toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a refusal that answers after the editor unmounted, with its dialog still open, is one toast", async () => {
+    holdRestore("refused");
+    const view = await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByText("v1");
+    const dialog = await openDialog("v1");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(restores).toBe(1));
+    view.unmount();
+    await act(async () => {
+      answer();
+    });
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(REFUSAL));
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(restores).toBe(1);
+  });
+});
+
+// Issue #1659: a restore answer with no canvas loads nothing, so it ends
+// nothing: a preview showing stays, with the canvas kept for its Exit.
+describe("TopologyEditorPage a Restore whose answer carries no canvas (issue #1659)", () => {
+  it("keeps the preview on screen and its Exit puts back the live canvas, and the toast says nothing was loaded", async () => {
+    server.use(
+      ...baseHandlers(),
+      http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>
+        HttpResponse.json({
+          ...VERSION_1,
+          canvas_data: { nodes: [deviceNode("v1-node", "d-v1")], edges: [], selectedEdgeLayer: "L2" },
+        }),
+      ),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-2/restore`, () =>
+        HttpResponse.json({ ...PARENT_TOPOLOGY, canvas_data: null }),
+      ),
+    );
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByText("v1");
+    const v1Row = screen.getByText("v1").closest("div.px-4") as HTMLElement;
+    fireEvent.click(within(v1Row).getByRole("button", { name: "View" }));
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+
+    const v2Row = screen.getByText("v2").closest("div.px-4") as HTMLElement;
+    fireEvent.click(within(v2Row).getByRole("button", { name: "Restore" }));
+    const dialog = (await screen.findByText("Restore version v2")).closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+
+    await waitFor(() =>
+      expect(toastPlain).toHaveBeenCalledWith("Restored v2, which has no canvas; the canvas on screen was not changed"),
+    );
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(screen.queryByText("Restore version v2")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v1-node"]);
+
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview/ }));
+    await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]));
+  });
+});
+
 describe("TopologyEditorPage Save-as-Template X close", () => {
   it("the Save-as-Template modal's own X close button clears the name and error, same as Cancel", async () => {
     server.use(
@@ -620,7 +909,8 @@ describe("TopologyEditorPage toolbar handlers and misc branches", () => {
     // is not open here) is the only "Save" button on screen at this point.
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
-    expect(input).toHaveValue("");
+    // The description is cleared before the toast, but renders after it.
+    await waitFor(() => expect(input).toHaveValue(""));
   });
 
   it("Clear canvas confirm empties the store and cancel leaves it untouched", async () => {
