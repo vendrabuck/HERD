@@ -227,6 +227,19 @@ function beforeUnloadPrevented(): boolean {
   return event.defaultPrevented;
 }
 
+// The guard registers its `beforeunload` listener in an effect of every
+// commit that reads unsaved after one that read clean, and nothing else in the
+// app registers one (TOPO-UI-25). So counting registrations from here on
+// counts the times the page turned unsaved, including a page that read
+// unsaved for one render only, which a later `beforeUnloadPrevented()` cannot
+// see.
+let addListenerSpy: { mockRestore: () => void } | null = null;
+function countUnsavedTurns(): () => number {
+  const spy = vi.spyOn(window, "addEventListener");
+  addListenerSpy = spy;
+  return () => spy.mock.calls.filter((call) => call[0] === "beforeunload").length;
+}
+
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
     this.open = true;
@@ -246,6 +259,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  addListenerSpy?.mockRestore();
+  addListenerSpy = null;
   vi.clearAllMocks();
   act(() => useAuthStore.getState().clearAuth());
   useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
@@ -347,19 +362,67 @@ describe("TopologyEditorPage unsaved changes: dirty asks first (issue #1342)", (
   });
 });
 
+function v1Row(): HTMLElement {
+  return screen.getByText("v1").closest("div.px-4") as HTMLElement;
+}
+
+async function openHistory() {
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
+  await screen.findByText("v1");
+}
+
 describe("TopologyEditorPage unsaved changes: a version preview (issue #1342)", () => {
   async function preview() {
-    fireEvent.click(screen.getByRole("button", { name: "History" }));
-    await screen.findByText("v1");
-    const v1Row = screen.getByText("v1").closest("div.px-4") as HTMLElement;
-    fireEvent.click(within(v1Row).getByRole("button", { name: "View" }));
+    await openHistory();
+    fireEvent.click(within(v1Row()).getByRole("button", { name: "View" }));
     await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
   }
 
   it("previewing a version of an unedited topology is not an edit", async () => {
     await openEditor();
+    const unsavedTurns = countUnsavedTurns();
     await preview();
     expect(nodeIds()).toEqual(["n-v1"]);
+    // Not even for one render: the version's canvas, the canvas kept for
+    // Exit, and the preview itself land in one commit (TOPO-UI-24).
+    expect(unsavedTurns()).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("topology list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("a Back clicked as the version lands goes to the list without asking", async () => {
+    await openEditor();
+    await openHistory();
+    // The click is queued the moment the version's canvas reaches the store,
+    // behind the render that store write schedules: the first moment a user
+    // can see the version. A page that showed the version before it showed
+    // the preview read unsaved then, held this click, and dropped it once the
+    // preview landed and the page read clean (the blocker is reset, no
+    // question, no navigation).
+    let queued = false;
+    const unsubscribe = useTopologyStore.subscribe((state) => {
+      if (queued || !state.nodes.some((n) => n.id === "n-v1")) return;
+      queued = true;
+      queueMicrotask(() => screen.getByRole("button", { name: "Back" }).click());
+    });
+    try {
+      fireEvent.click(within(v1Row()).getByRole("button", { name: "View" }));
+      expect(await screen.findByText("topology list page")).toBeInTheDocument();
+    } finally {
+      unsubscribe();
+    }
+    expect(queued).toBe(true);
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("Exit from a preview of an unedited topology is not an edit either", async () => {
+    await openEditor();
+    await preview();
+    const unsavedTurns = countUnsavedTurns();
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview \(v1\)/ }));
+    await waitFor(() => expect(nodeIds()).toEqual(["n-saved"]));
+    expect(unsavedTurns()).toBe(0);
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(await screen.findByText("topology list page")).toBeInTheDocument();
     expect(question()).not.toBeInTheDocument();
@@ -371,6 +434,188 @@ describe("TopologyEditorPage unsaved changes: a version preview (issue #1342)", 
     await preview();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();
+  });
+});
+
+// A Restore answers with the restored topology, which the page shows at once
+// (here its new name), while its canvas waits on the inventory batch before it
+// is put on screen (TOPO-UI-11, TOPO-UI-30). The batch is held here, so the
+// page sits between the two for as long as the test likes.
+describe("TopologyEditorPage unsaved changes: a version Restore (issues #1342 and #1653)", () => {
+  const RESTORED_NAME = "Restored topology";
+  const V1_CANVAS: CanvasData = { nodes: [deviceNode("n-v1", "d-v1")], edges: [], selectedEdgeLayer: "L2" };
+  let release: () => void = () => {};
+  let name = TOPOLOGY.name;
+
+  beforeEach(() => {
+    name = TOPOLOGY.name;
+    server.use(
+      // The refetch after the restore reads the restored name back.
+      http.get(`/api/cabling/topologies/${TOPO_ID}`, () =>
+        HttpResponse.json({ ...TOPOLOGY, name, canvas_data: stored }),
+      ),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () => {
+        stored = V1_CANVAS;
+        name = RESTORED_NAME;
+        return HttpResponse.json({ ...TOPOLOGY, name, canvas_data: V1_CANVAS });
+      }),
+    );
+  });
+
+  afterEach(() => release());
+
+  // Confirms a Restore of v1 with the inventory batch held, and returns once
+  // the restore's answer is on the page and its canvas is not.
+  async function restoreHeld() {
+    hydration.gate = new Promise<void>((r) => (release = r));
+    if (!screen.queryByText("v1")) await openHistory();
+    fireEvent.click(within(v1Row()).getByRole("button", { name: "Restore" }));
+    const dialog = (await screen.findByText("Restore version v1")).closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await screen.findByText(RESTORED_NAME);
+  }
+
+  async function land() {
+    hydration.gate = null;
+    release();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+    expect(nodeIds()).toEqual(["n-v1"]);
+  }
+
+  it("a Restore of an unedited topology is never an edit, from its answer until its canvas lands", async () => {
+    await openEditor();
+    const unsavedTurns = countUnsavedTurns();
+    await restoreHeld();
+    expect(nodeIds()).toEqual(["n-saved"]);
+    await land();
+    expect(unsavedTurns()).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("topology list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("a Restore made while a version preview shows is never an edit either", async () => {
+    await openEditor();
+    await openHistory();
+    fireEvent.click(within(v1Row()).getByRole("button", { name: "View" }));
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+    const unsavedTurns = countUnsavedTurns();
+    await restoreHeld();
+    expect(screen.getByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
+    await land();
+    expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument();
+    expect(unsavedTurns()).toBe(0);
+  });
+
+  it("edits made before a Restore stay at stake until the restored canvas lands, and not after", async () => {
+    await openEditor();
+    addNode();
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(true));
+    await restoreHeld();
+    expect(nodeIds()).toEqual(["n-saved", "n-added"]);
+    expect(beforeUnloadPrevented()).toBe(true);
+    await land();
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("topology list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("a Save made while a Restore is in flight reads clean once it is stored: Back leaves without asking", async () => {
+    await openEditor();
+    await restoreHeld();
+    // The dialog closes; the restored canvas is still held.
+    const dialog = screen.getByText("Restore version v1").closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    addNode();
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(true));
+
+    const unsavedTurns = countUnsavedTurns();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+    expect(puts.map((c) => c.nodes.map((n) => n.id))).toEqual([["n-saved", "n-added"]]);
+    expect(nodeIds()).toEqual(["n-saved", "n-added"]);
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("topology list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+    // Clean from the Save's answer on: the page never turned unsaved again.
+    expect(unsavedTurns()).toBe(0);
+  });
+
+  it("a Save that answers before a Restore confirmed during it: Back leaves at once without asking", async () => {
+    let releasePut: () => void = () => {};
+    let releasePost: () => void = () => {};
+    const putGate = new Promise<void>((r) => (releasePut = r));
+    const postGate = new Promise<void>((r) => (releasePost = r));
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
+        const body = (await request.json()) as { canvas_data: CanvasData };
+        await putGate;
+        puts.push(body.canvas_data);
+        stored = body.canvas_data;
+        return HttpResponse.json({ ...TOPOLOGY, name, canvas_data: body.canvas_data });
+      }),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, async () => {
+        await postGate;
+        stored = V1_CANVAS;
+        name = RESTORED_NAME;
+        return HttpResponse.json({ ...TOPOLOGY, name, canvas_data: V1_CANVAS });
+      }),
+    );
+    try {
+      await openEditor();
+      addNode();
+      await waitFor(() => expect(beforeUnloadPrevented()).toBe(true));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByRole("button", { name: "Saving..." });
+
+      await openHistory();
+      fireEvent.click(within(v1Row()).getByRole("button", { name: "Restore" }));
+      const dialog = (await screen.findByText("Restore version v1")).closest("dialog") as HTMLElement;
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await waitFor(() => expect(within(dialog).getByRole("button", { name: "Restoring..." })).toBeDisabled());
+
+      // The PUT answers; the restore has not.
+      const unsavedTurns = countUnsavedTurns();
+      releasePut();
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+      expect(puts.map((c) => c.nodes.map((n) => n.id))).toEqual([["n-saved", "n-added"]]);
+      await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+      expect(toastSuccess).not.toHaveBeenCalledWith("Restored v1");
+
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(await screen.findByText("topology list page")).toBeInTheDocument();
+      expect(question()).not.toBeInTheDocument();
+      expect(unsavedTurns()).toBe(0);
+    } finally {
+      releasePut();
+      releasePost();
+    }
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+  });
+
+  it("after a failed Restore the stored canvas is compared again: an edit then saved reads clean", async () => {
+    server.use(
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () =>
+        HttpResponse.json({ detail: "boom" }, { status: 500 }),
+      ),
+    );
+    await openEditor();
+    await openHistory();
+    fireEvent.click(within(v1Row()).getByRole("button", { name: "Restore" }));
+    const dialog = (await screen.findByText("Restore version v1")).closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Restore" })).toBeEnabled());
+    expect(nodeIds()).toEqual(["n-saved"]);
+    expect(beforeUnloadPrevented()).toBe(false);
+
+    addNode();
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
   });
 });
 

@@ -246,6 +246,45 @@ describe("diffForkCanvases: routingChangedNodes (E6, issue #34)", () => {
     expect(diff.addedNodes.map((n) => n.id)).toEqual(["n2"]);
   });
 
+  // Issue #1653: routes are read by the node's shape (an object under
+  // `data.device`, not a network element), whatever its `type`, as cabling's
+  // `is_device_node` reads them.
+  it("a stored switch with no type reads the same before and after the load types it", () => {
+    const stored = canvas([node("a"), { ...l3Node("b", [route()]), type: undefined }], []);
+    const loaded = canvas([node("a"), l3Node("b", [route()])], []);
+    expect(canvasHasChanges(stored, loaded)).toBe(false);
+    expect(diffForkCanvases(stored, loaded).routingChangedNodes).toEqual([]);
+  });
+
+  it("a route edited on an untyped stored switch is still a routing change", () => {
+    const stored = canvas([{ ...l3Node("b", [route()]), type: null } as unknown as CanvasData["nodes"][number]], []);
+    const edited = canvas([l3Node("b", [route({ interface: "eth9" })])], []);
+    const diff = diffForkCanvases(stored, edited);
+    expect(diff.routingChangedNodes.map((c) => [c.node.id, c.added, c.removed])).toEqual([["b", 1, 1]]);
+    expect(canvasHasChanges(stored, edited)).toBe(true);
+  });
+
+  it("routes on a network element or a node with no device object are not a device's routes", () => {
+    const strayRoutes = { l3: { routes: [route()] } };
+    const element = {
+      id: "v",
+      type: "networkElementNode",
+      position: { x: 0, y: 0 },
+      data: { element: { id: "el-v", element_type: "vlan_segment", label: "VLAN", attrs: {} }, device: { id: "dev-v" }, ...strayRoutes },
+    } as unknown as CanvasData["nodes"][number];
+    const deviceless = { id: "x", type: "deviceNode", position: { x: 0, y: 0 }, data: { label: "x", ...strayRoutes } } as unknown as CanvasData["nodes"][number];
+    const withRoutes = canvas([element, deviceless], []);
+    const without = canvas(
+      [
+        { ...element, data: { element: (element.data as { element: unknown }).element } },
+        { ...deviceless, data: { label: "x" } },
+      ] as CanvasData["nodes"],
+      [],
+    );
+    expect(diffForkCanvases(withRoutes, without).routingChangedNodes).toEqual([]);
+    expect(canvasHasChanges(withRoutes, without)).toBe(false);
+  });
+
   it("distinguishes routes that differ only by virtual_router", () => {
     const before = canvas([l3Node("n1", [route({ virtual_router: "vr1" })])], []);
     const after = canvas([l3Node("n1", [route({ virtual_router: "vr2" })])], []);
@@ -424,12 +463,14 @@ describe("canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue
     expect(canvasHasUnsavedEdits(saved, after)).toBe(false);
   });
 
-  it("a switch stored with no type, typed by the load's hydration, is not an edit (canvasHasChanges reads its routes as new)", () => {
+  it("a switch stored with no type, typed by the load's hydration, is not an edit to either comparison (issue #1653)", () => {
     const untyped = { ...sw, type: undefined } as unknown as CanvasData["nodes"][number];
     const storedUntyped = withNodes([saved.nodes[0], untyped, el]);
     expect(canvasHasUnsavedEdits(storedUntyped, saved)).toBe(false);
-    expect(canvasHasChanges(storedUntyped, saved)).toBe(true);
-    expect(canvasHasUnsavedEdits(storedUntyped, withNodes([saved.nodes[0], l3NodeAt([r1]), el]))).toBe(true);
+    expect(canvasHasChanges(storedUntyped, saved)).toBe(false);
+    const edited = withNodes([saved.nodes[0], l3NodeAt([r1]), el]);
+    expect(canvasHasUnsavedEdits(storedUntyped, edited)).toBe(true);
+    expect(canvasHasChanges(storedUntyped, edited)).toBe(true);
   });
 
   it("treats a null canvas as empty, as canvasHasChanges does", () => {

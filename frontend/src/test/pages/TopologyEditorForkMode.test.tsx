@@ -4,6 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Routes, Route } from "react-router-dom";
 import { MemoryDataRouter } from "../dataRouter";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { NodeChangeset, type Node } from "@xyflow/react";
+import type { CanvasNodeData } from "@/types/topology.types";
 
 const { toastError, toastSuccess, toastCustom, toastDismiss } = vi.hoisted(() => ({
   toastError: vi.fn(),
@@ -285,6 +287,76 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     expect(parentPutHit).toBe(false);
     // The save result is surfaced as a toast.
     await waitFor(() => expect(toastCustom).toHaveBeenCalled());
+  });
+
+  it("the fork autosave and the fork save send no React Flow view field on a node or a line (issue #1655)", async () => {
+    const draftBodies: Array<{ nodes: Record<string, unknown>[]; edges: Record<string, unknown>[] }> = [];
+    const saveBodies: Array<{ nodes: Record<string, unknown>[]; edges: Record<string, unknown>[] }> = [];
+    const otherNode = forkNode("fork-node-2", "d-fork-2");
+    const line = {
+      id: "e-1",
+      source: "fork-node",
+      target: "fork-node-2",
+      type: "layerEdge",
+      data: { layer: "L1", source_port_name: "eth1", target_port_name: "eth2", pathValid: true, pathHopCount: 1 },
+    };
+    server.use(
+      ...baseHandlers(
+        makeFork({
+          canvas_data: { nodes: [forkNode("fork-node", "d-fork"), otherNode], edges: [line], selectedEdgeLayer: "L2" },
+        }),
+        { ...RESERVATION, device_ids: ["d-fork", "d-fork-2"] },
+      ),
+      http.post("/api/cabling/pathfind/batch", () =>
+        HttpResponse.json({ results: [{ reachable: true, hop_count: 1, paths: [] }] }),
+      ),
+      http.put(`/api/reservations/${RES_ID}/fork/canvas`, async ({ request }) => {
+        draftBodies.push(((await request.json()) as { canvas_data: (typeof draftBodies)[number] }).canvas_data);
+        return HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: null });
+      }),
+      http.post(`/api/reservations/${RES_ID}/fork/save`, async ({ request }) => {
+        saveBodies.push(((await request.json()) as { canvas_data: (typeof saveBodies)[number] }).canvas_data);
+        return HttpResponse.json({ fork_id: "fork-1", version_number: 2, released: [], built: [], unchanged_count: 1 });
+      }),
+    );
+
+    renderPage();
+    await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node-2"));
+    await waitForCanvasReady();
+
+    // A real edit (a move) so the autosave fires, plus React Flow's view
+    // state on both nodes and the line.
+    act(() =>
+      useTopologyStore.getState().onNodesChange(
+        new NodeChangeset<Node<CanvasNodeData>>([
+          { id: "fork-node", type: "select", selected: true },
+          { id: "fork-node-2", type: "dimensions", dimensions: { width: 150, height: 70 }, setAttributes: true },
+          { id: "fork-node", type: "position", position: { x: 40, y: 40 }, dragging: false },
+        ]),
+      ),
+    );
+    act(() =>
+      useTopologyStore.setState((state) => ({ edges: state.edges.map((e) => ({ ...e, selected: true, animated: true })) })),
+    );
+    expect(useTopologyStore.getState().nodes.find((n) => n.id === "fork-node")).toMatchObject({ selected: true, dragging: false });
+    expect(useTopologyStore.getState().nodes.find((n) => n.id === "fork-node-2")).toMatchObject({ width: 150, measured: { width: 150, height: 70 } });
+
+    await waitFor(() => expect(draftBodies).toHaveLength(1), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+    await waitFor(() => expect(saveBodies).toHaveLength(1));
+
+    for (const body of [draftBodies[0], saveBodies[0]]) {
+      expect(body.nodes.map((n) => n.id)).toEqual(["fork-node", "fork-node-2"]);
+      expect(body.nodes[0].position).toEqual({ x: 40, y: 40 });
+      for (const n of body.nodes) {
+        for (const key of ["selected", "dragging", "measured", "width", "height", "resizing"]) {
+          expect(n).not.toHaveProperty(key);
+        }
+      }
+      expect(body.edges).toHaveLength(1);
+      for (const key of ["selected", "animated", "style", "zIndex"]) expect(body.edges[0]).not.toHaveProperty(key);
+    }
   });
 
   it("PATCH-adds a newly drawn device to the reservation BEFORE saving the fork (issue #701)", async () => {

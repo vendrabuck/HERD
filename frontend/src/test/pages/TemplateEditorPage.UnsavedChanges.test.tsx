@@ -287,7 +287,10 @@ describe("TemplateEditorPage unsaved changes: an existing template (issue #1342)
     fireEvent.change(nameInput(), { target: { value: "SFP28 v2" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
-    expect(beforeUnloadPrevented()).toBe(false);
+    // The page toasts in the same task that leaves edit mode, but the render that
+    // reads clean, and the effect that removes the listener, come after it: wait
+    // for them (the unwaited read failed one full-suite run in three under load).
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(await screen.findByText("templates list page")).toBeInTheDocument();
     expect(question()).not.toBeInTheDocument();

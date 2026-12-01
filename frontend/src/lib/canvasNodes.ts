@@ -31,11 +31,23 @@ export const isNetworkElement = (node: Node<CanvasNodeData>) => node.type === "n
 export const isDeviceNode = (node: Node<CanvasNodeData>) =>
   node.type === "deviceNode" && hasDeviceObject(node.data);
 
-function hasDeviceObject(data: unknown): boolean {
+// The shape test under both predicates: `data.device` is an object.
+export function hasDeviceObject(data: unknown): boolean {
   if (typeof data !== "object" || data === null) return false;
   const device = (data as { device?: unknown }).device;
   return typeof device === "object" && device !== null;
 }
+
+// Issue #1653: a device node by its shape alone, whatever its `type`: an object
+// under `data.device`, and not a network element. Mirrors cabling's
+// `is_device_node` (services/cabling/app/services/canvas_nodes.py). Comparisons
+// of a stored canvas with the loaded one read routes through this, because the
+// load types every node with a device id `deviceNode` (hydrateCanvasNodes) and a
+// stored node may carry no `type` (a save older than the seed fix, a CSV or JSON
+// import, a raw PUT), so a reading that keys on the type sees routes appear on
+// load. It reads no `.device` field; a read of one still needs `isDeviceNode`.
+export const isDeviceShapedNode = (node: Node<CanvasNodeData>) =>
+  !isNetworkElement(node) && hasDeviceObject(node.data);
 
 // Pure helper (unit-testable without mounting the page): the set of
 // inventory device ids for every real device node already on the canvas,

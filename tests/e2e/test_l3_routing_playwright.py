@@ -21,6 +21,7 @@ topology) is created and torn down by this test.
 """
 
 import io
+import re
 import tarfile
 import uuid
 from pathlib import Path
@@ -475,5 +476,80 @@ def test_a_switch_over_the_route_limit_shows_the_refusal_after_save(pw_page, l3_
         )
         expect(toast).to_be_visible(timeout=15_000)
         expect(toast).to_contain_text("l3_malformed")
+    finally:
+        pw_api(page, "DELETE", f"/cabling/topologies/{topology['id']}", allow_errors=True)
+
+
+_UNSAVED_ROUTING = "Unsaved routing changes are not checked until you save"
+
+
+def test_reserve_on_an_untouched_canvas_with_an_untyped_switch_does_not_warn(
+    pw_page, l3_switch_setup
+):
+    """Issue #1653: a switch stored with routes and no `type` (an import, a raw
+    PUT, a save older than the seed fix) is typed `deviceNode` by the load, and
+    the Reserve warning about unsaved routing must read its routes the same way
+    before and after that. Untouched, Reserve opens without the warning; after a
+    route is added in the Routing panel, it warns. No reservation is created:
+    the dialog is cancelled each time."""
+    page = pw_page
+    setup = l3_switch_setup
+    switch_name = setup["switch"]["name"]
+
+    canvas = _canvas_with_switch_and_dut(setup["dut"]["id"], setup["switch"]["id"])
+    # No line: Reserve is disabled while a line is invalid, and this test is
+    # about the routing warning only.
+    canvas["edges"] = []
+    for node in canvas["nodes"]:
+        if node["id"] == "n-switch":
+            del node["type"]
+            node["data"]["l3"] = {
+                "routes": [
+                    {
+                        "destination": "10.20.1.0/24",
+                        "next_hop": None,
+                        "interface": "eth0",
+                        "virtual_router": None,
+                    }
+                ]
+            }
+
+    topology = pw_api(
+        page,
+        "POST",
+        "/cabling/topologies",
+        json={"name": f"e2e-l3-untyped-{uuid.uuid4().hex[:8]}"},
+    ).json()
+    try:
+        put_resp = pw_api(
+            page, "PUT", f"/cabling/topologies/{topology['id']}", json={"canvas_data": canvas}
+        )
+        assert put_resp.status_code == 200, put_resp.text
+        stored = pw_api(page, "GET", f"/cabling/topologies/{topology['id']}").json()
+        stored_switch = next(n for n in stored["canvas_data"]["nodes"] if n["id"] == "n-switch")
+        assert "type" not in stored_switch, stored_switch
+
+        page.goto(f"{HOST_BASE_URL}/topology/{topology['id']}")
+        expect(page.locator(".react-flow")).to_be_visible(timeout=15_000)
+        switch_node = page.get_by_role("group", name=f"Device {switch_name}", exact=True)
+        expect(switch_node).to_be_visible(timeout=15_000)
+
+        reserve = page.get_by_role("button", name=re.compile(r"^Reserve Topology "))
+        expect(reserve).to_be_enabled(timeout=15_000)
+        reserve.click()
+        dialog = page.locator("dialog[open]")
+        expect(dialog.get_by_label("Purpose (optional)")).to_be_visible(timeout=15_000)
+        expect(page.get_by_text(_UNSAVED_ROUTING, exact=True)).to_have_count(0)
+        dialog.get_by_role("button", name="Cancel", exact=True).click()
+        expect(page.locator("dialog[open]")).to_have_count(0, timeout=10_000)
+
+        # The control: a real routing edit warns.
+        switch_node.click()
+        page.get_by_label("New destination", exact=True).fill("10.20.2.0/24")
+        page.get_by_label("New interface", exact=True).fill("eth0")
+        page.get_by_role("button", name="Add route", exact=True).click()
+        reserve.click()
+        expect(page.get_by_text(_UNSAVED_ROUTING, exact=True)).to_be_visible(timeout=10_000)
+        page.locator("dialog[open]").get_by_role("button", name="Cancel", exact=True).click()
     finally:
         pw_api(page, "DELETE", f"/cabling/topologies/{topology['id']}", allow_errors=True)

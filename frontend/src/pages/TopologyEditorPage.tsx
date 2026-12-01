@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ReactFlow,
@@ -43,8 +44,8 @@ import {
   isDeviceNode,
   collectCanvasDeviceIds,
   canvasHasL3Intent,
-  persistableCanvasNodes,
 } from "@/lib/canvasNodes";
+import { persistableCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
 import {
   connectionRefusal,
   connectSelectedState,
@@ -204,49 +205,6 @@ const NODE_ARIA_LABEL_CONFIG_READ_ONLY = {
 // has a placeholder. A drop of one stays silent, as it always was.
 const DUPLICATE_PLACEHOLDER_MESSAGE =
   "This template already has a placeholder: change its instance count instead";
-
-// React Flow annotates edges it manages as a controlled component with its
-// own transient fields (selected, animated, style, zIndex); none of these
-// are application data HERD ever intentionally sets (LayerEdge computes its
-// own styling from `data`, never from `edge.style`). Persisting them is a
-// real bug, not a cosmetic one (issue #517 review item 1): a bundle that
-// picked up `selected: true` via a click has no way for React Flow to ever
-// ask for it to be cleared again (see groupEdgesForRender's doc comment), so
-// without this strip a save could bake a stale `selected: true` into
-// canvas_data and a later reload would render that edge pre-selected.
-// Issue #1066: `data.serverInvalidReason` is render-only too (the editor
-// overlays it on React Flow's copies, never the store); stripping it here as
-// well means no path can carry it into canvas_data.
-function stripTransientEdgeFields(edge: Edge<LayerEdgeData>): Edge<LayerEdgeData> {
-  const { selected: _selected, animated: _animated, style: _style, zIndex: _zIndex, ...rest } = edge;
-  return stripServerEdgeProblem(rest);
-}
-
-// The canvas as a save would send it: dynamic placeholders and the lines
-// touching them left out (they are a reserve-time planning aid, never
-// persisted), and every device node narrowed to what a device node needs.
-// `edges` must already be stripped of React Flow's transient fields.
-function persistableCanvasOf(
-  nodes: Node<CanvasNodeData>[],
-  edges: Edge<LayerEdgeData>[],
-  selectedEdgeLayer: CanvasData["selectedEdgeLayer"],
-): CanvasData {
-  const placeholderIds = new Set(nodes.filter(isDynamicPlaceholder).map((n) => n.id));
-  const keptNodes = placeholderIds.size === 0 ? nodes : nodes.filter((n) => !placeholderIds.has(n.id));
-  return {
-    // Hardening: reduce every device node's `data.device` to what a device
-    // node actually needs (persistableCanvasNodes/persistableDevice in
-    // lib/canvasNodes.ts) before it is ever sent to the server. The
-    // runtime store keeps the full Device for display; only what gets
-    // persisted here is narrowed.
-    nodes: persistableCanvasNodes(keptNodes),
-    edges:
-      placeholderIds.size === 0
-        ? edges
-        : edges.filter((e) => !placeholderIds.has(e.source) && !placeholderIds.has(e.target)),
-    selectedEdgeLayer,
-  };
-}
 
 const LAYER_DESCRIPTIONS: Record<EdgeLayerType, string> = {
   L1: "Physical / fiber",
@@ -784,6 +742,25 @@ function TopologyEditorInner() {
   // routing panel, the edge grouping) keep their plain-preview behavior.
   const isPaletteLocked = isReadOnly || previewVersion !== null;
   const restoreVersion = useRestoreVersion(id);
+  // Issue #1653 review: a Restore is in flight from its click until the
+  // restored canvas is on screen or the restore has failed. The mutation's own
+  // pending flag turns false as soon as the restore answers, while the canvas
+  // still waits on the inventory batch, so the dialog reads this as well. The
+  // ref refuses a second confirm before React has re-rendered the dialog.
+  const [restoreLoading, setRestoreLoading] = useState(false);
+  const restoreLoadingRef = useRef(false);
+  // The stored canvas from before a Restore, kept from its confirm until its
+  // canvas lands, and dropped when the restore ends any other way (it fails,
+  // or its landing is dropped as superseded) (issues #1342 and #1653). The
+  // restore's answer replaces the topology in the query cache at once, while
+  // its canvas waits on the inventory batch, so for that time the canvas on
+  // screen still belongs to the stored canvas it replaces; hasUnsavedChanges
+  // compares it with this one instead. A Save that succeeds in that time
+  // replaces it with the canvas the Save stored (handleSave). Wrapped, so a
+  // topology stored with no canvas is kept as null.
+  const [storedBeforeRestore, setStoredBeforeRestore] = useState<{
+    canvas: CanvasData | null;
+  } | null>(null);
   const createTemplate = useCreateTemplateFromTopology();
 
   // Issue #1342: the plain editor asks before unsaved edits are thrown away.
@@ -793,8 +770,12 @@ function TopologyEditorInner() {
   // changed, a route changed; not the selected layer or React Flow's view
   // fields). During a version preview the canvas on screen is the version's;
   // the edits at stake are the canvas preserved for Exit, so that one is
-  // compared. Never before this editor's own load lands (the store is empty
-  // then), and never in live edit: the fork's draft autosaves and is flushed
+  // compared. While a Restore is in flight, the stored canvas from before it
+  // is the one compared (storedBeforeRestore). A swap of the canvas on screen
+  // (a preview landing, Exit, a Restore landing) commits in one render with
+  // the state that says what to compare it with, so no render reads a swap
+  // alone as an edit. Never before this editor's own load lands (the store is
+  // empty then), and never in live edit: the fork's draft autosaves and is flushed
   // when the editor unmounts (useForkAutosave), so leaving loses nothing a
   // reload would not show; an archived fork is read-only. Never while signed
   // out either: signing out empties the canvas store (TOPO-UI-13), so no edit
@@ -815,7 +796,10 @@ function TopologyEditorInner() {
     isAuthenticated &&
     !isLiveEdit &&
     canvasReady &&
-    canvasHasUnsavedEdits(topology?.canvas_data ?? null, canvasAtStake);
+    canvasHasUnsavedEdits(
+      storedBeforeRestore ? storedBeforeRestore.canvas : (topology?.canvas_data ?? null),
+      canvasAtStake,
+    );
   const unsavedGuard = useUnsavedChangesGuard(hasUnsavedChanges);
 
   // Load canvas data from backend when the source loads. Hydrate each node's
@@ -1396,12 +1380,18 @@ function TopologyEditorInner() {
     if (!id || !canvasReady) return;
     const trimmed = description.trim();
     try {
-      await updateTopology.mutateAsync({
+      const saved = await updateTopology.mutateAsync({
         id,
         // Dynamic placeholders never persist into the parent topology.
         canvas_data: persistableCanvas,
         ...(trimmed ? { description: trimmed } : {}),
       });
+      // Issue #1653 review: while a Restore is in flight the page compares
+      // the canvas on screen with storedBeforeRestore, not with the query
+      // cache, so the canvas this Save stored becomes that baseline. Outside
+      // a Restore this changes nothing: the mutation's own cache update is
+      // what reads clean.
+      setStoredBeforeRestore((s) => (s ? { canvas: saved.canvas_data ?? null } : s));
     } catch {
       // The mutation's onError already surfaced the failure as a toast.
       // Swallow here so the success path below does not run and the
@@ -1673,9 +1663,6 @@ function TopologyEditorInner() {
       // so an earlier version's slow fetch can never win a race against this
       // one and clobber the canvas it just finished loading.
       const token = ++previewRequestRef.current;
-      if (!preservedBeforePreview) {
-        setPreservedBeforePreview({ nodes, edges, selectedEdgeLayer });
-      }
       try {
         const resp = await apiClient.get<TopologyVersionDetail>(
           `/cabling/topologies/${id}/versions/${version.id}`,
@@ -1704,17 +1691,43 @@ function TopologyEditorInner() {
         // the previewVersion flip below) with the token: if this request has
         // since been superseded or exited, its result must be dropped.
         await hydrateAndLoadCanvas(ghostCanvas, (hydrated) => {
-          // Round-2 review G2 (issue #34): a Preview swaps in a DIFFERENT
-          // canvas than whatever the last L3 validation result was computed
-          // against; that result must not survive onto this one.
-          if (previewRequestRef.current === token) loadCanvasAndClearRouteProblems(hydrated);
+          if (previewRequestRef.current !== token) return;
+          // The canvas Exit puts back: the one preserved by a preview already
+          // on screen, else the live canvas as it is now, read from the store
+          // as this preview lands. Kept only here: set before the fetch, a
+          // failed fetch left it behind with no preview on screen, and the
+          // next preview then reused it, so Exit dropped every edit made in
+          // between. Read here, not at the click: the live canvas stays
+          // editable while the version loads, and an edit made then was lost
+          // on Exit. No other canvas can land between the click and here, as
+          // every other write bumps the token.
+          const live = useTopologyStore.getState();
+          // Issue #1342: the version's canvas, the canvas kept for Exit, and
+          // the preview itself commit in one render. The canvas store
+          // re-renders the page on its own, so a preview set apart from the
+          // load left a render with the version on screen and no preview,
+          // which read the version as an unsaved edit: a navigation in that
+          // render was held, then dropped when the page turned clean.
+          flushSync(() => {
+            setPreservedBeforePreview(
+              preservedBeforePreview ?? {
+                nodes: live.nodes,
+                edges: live.edges,
+                selectedEdgeLayer: live.selectedEdgeLayer,
+              },
+            );
+            setPreviewVersion(version);
+            // Round-2 review G2 (issue #34): a Preview swaps in a DIFFERENT
+            // canvas than whatever the last L3 validation result was computed
+            // against; that result must not survive onto this one.
+            loadCanvasAndClearRouteProblems(hydrated);
+          });
         });
-        if (previewRequestRef.current === token) setPreviewVersion(version);
       } catch {
         toast.error("Failed to load version");
       }
     },
-    [id, ownsCanvas, nodes, edges, selectedEdgeLayer, preservedBeforePreview, loadCanvasAndClearRouteProblems],
+    [id, ownsCanvas, preservedBeforePreview, loadCanvasAndClearRouteProblems],
   );
 
   const handleExitPreview = useCallback(() => {
@@ -1733,7 +1746,10 @@ function TopologyEditorInner() {
 
   const handleRestoreConfirm = useCallback(
     async ({ description: desc, restoreName }: { description: string; restoreName: boolean }) => {
-      if (!restoreTarget || !id) return;
+      if (!restoreTarget || !id || restoreLoadingRef.current) return;
+      restoreLoadingRef.current = true;
+      setRestoreLoading(true);
+      setStoredBeforeRestore({ canvas: topology?.canvas_data ?? null });
       try {
         const updated = await restoreVersion.mutateAsync({
           versionId: restoreTarget.id,
@@ -1744,17 +1760,37 @@ function TopologyEditorInner() {
         });
         // Invalidate any preview hydration still in flight before loading the
         // restored canvas, so a late preview result cannot land after it
-        // (issue #627).
-        previewRequestRef.current += 1;
+        // (issue #627). The restore takes its own token: its hydration is
+        // async too, and one that resolves after a later preview or exit is
+        // dropped the same way (issue #1653).
+        const token = ++previewRequestRef.current;
         if (updated.canvas_data) {
-          // Round-2 review G2 (issue #34): a Restore replaces the canvas
-          // wholesale too; the same clear as Preview/Exit applies.
-          loadCanvasAndClearRouteProblems(updated.canvas_data);
+          // Issue #1653: through the same hydration as the initial load, so
+          // the restored canvas is the canvas a reload would show (inventory
+          // names and statuses, every node with a device id typed
+          // `deviceNode`), not the raw restore answer.
+          await hydrateAndLoadCanvas(updated.canvas_data, (hydrated) => {
+            if (previewRequestRef.current !== token) return;
+            // Issue #1342: the restored canvas, the end of any preview, and
+            // the end of storedBeforeRestore commit in one render, so no
+            // render compares the restored stored canvas with the canvas it
+            // replaces, or the preview's kept canvas with the restored one.
+            flushSync(() => {
+              setPreservedBeforePreview(null);
+              setPreviewVersion(null);
+              setStoredBeforeRestore(null);
+              // Round-2 review G2 (issue #34): a Restore replaces the canvas
+              // wholesale too; the same clear as Preview/Exit applies.
+              loadCanvasAndClearRouteProblems(hydrated);
+            });
+          });
         }
         setRestoreTarget(null);
         setBlockingReservations(undefined);
-        setPreservedBeforePreview(null);
-        setPreviewVersion(null);
+        if (previewRequestRef.current === token) {
+          setPreservedBeforePreview(null);
+          setPreviewVersion(null);
+        }
         toast.success(`Restored v${restoreTarget.version_number}`);
       } catch (err) {
         const blocked = restoreBlockedDetail(err);
@@ -1770,9 +1806,13 @@ function TopologyEditorInner() {
         } else {
           toast.error(errorDetail(err, "Restore failed"));
         }
+      } finally {
+        restoreLoadingRef.current = false;
+        setRestoreLoading(false);
+        setStoredBeforeRestore(null);
       }
     },
-    [restoreTarget, id, restoreVersion, loadCanvasAndClearRouteProblems],
+    [restoreTarget, id, topology, restoreVersion, loadCanvasAndClearRouteProblems],
   );
 
   if (isLoading) {
@@ -2259,7 +2299,7 @@ function TopologyEditorInner() {
             setBlockingReservations(undefined);
           }}
           onConfirm={handleRestoreConfirm}
-          isPending={restoreVersion.isPending}
+          isPending={restoreVersion.isPending || restoreLoading}
           blockingReservations={blockingReservations}
         />
 

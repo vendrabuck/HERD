@@ -322,4 +322,265 @@ describe("TopologyEditorPage parent-topology preview hydration (issue #627)", ()
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).not.toContain("v1-node");
     expect(screen.getByRole("button", { name: /Exit preview \(v2\)/ })).toBeInTheDocument();
   });
+
+  it("a preview asked for while another is on screen keeps the canvas the first kept: Exit puts back the live canvas", async () => {
+    server.use(...baseHandlers());
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    await openHistory();
+    await clickView("v1");
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+    await clickView("v2");
+    await screen.findByRole("button", { name: /Exit preview \(v2\)/ });
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v2-node"]);
+
+    // Exit puts back the canvas from before the first preview, not the first
+    // preview's own canvas (TOPO-UI-33).
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview \(v2\)/ }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument());
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
+  });
+});
+
+function restoreHandler() {
+  return http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () =>
+    HttpResponse.json({
+      ...PARENT_TOPOLOGY,
+      canvas_data: { nodes: [deviceNode("restored-node", "d-v1")], edges: [], selectedEdgeLayer: "L2" },
+    }),
+  );
+}
+
+async function confirmRestoreOfV1() {
+  await screen.findByText("v1");
+  const v1Row = screen.getByText("v1").closest("div.px-4") as HTMLElement;
+  fireEvent.click(within(v1Row).getByRole("button", { name: "Restore" }));
+  const restoreTitle = await screen.findByText("Restore version v1");
+  const restoreDialog = restoreTitle.closest("dialog") as HTMLElement;
+  fireEvent.click(within(restoreDialog).getByRole("button", { name: "Restore" }));
+}
+
+describe("TopologyEditorPage parent-topology restore hydration (issue #1653)", () => {
+  it("a Restore loads its canvas through hydrateAndLoadCanvas: the restore answer goes in, the hydrated canvas lands", async () => {
+    server.use(...baseHandlers(), restoreHandler());
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    await openHistory();
+    await confirmRestoreOfV1();
+
+    await waitFor(() => expect(hydrateAndLoadCanvasMock).toHaveBeenCalledTimes(1));
+    const [restored] = hydrateAndLoadCanvasMock.mock.calls[0] as [CanvasData, unknown];
+    expect(restored.nodes.map((n) => n.id)).toEqual(["restored-node"]);
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["restored-node"]),
+    );
+    expect((useTopologyStore.getState().nodes[0].data as { __hydrated?: boolean }).__hydrated).toBe(true);
+  });
+
+  it("a Restore whose hydration resolves after a later preview writes nothing: the preview stays on screen", async () => {
+    server.use(...baseHandlers(), restoreHandler());
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    const restorePending = deferred();
+    hydrateAndLoadCanvasMock.mockImplementationOnce(
+      (canvas: CanvasData, cb: (d: CanvasData) => void) =>
+        restorePending.promise.then(() => cb(markHydrated(canvas))),
+    );
+    await openHistory();
+    await confirmRestoreOfV1();
+    await waitFor(() => expect(hydrateAndLoadCanvasMock).toHaveBeenCalledTimes(1));
+
+    // A preview started while the restore's hydration is in flight takes the
+    // newer request token, so its canvas lands.
+    await clickView("v2");
+    await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v2-node"]));
+    await screen.findByRole("button", { name: /Exit preview \(v2\)/ });
+
+    await act(async () => {
+      restorePending.resolveFn();
+      await restorePending.promise;
+    });
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v2-node"]);
+    expect(screen.getByRole("button", { name: /Exit preview \(v2\)/ })).toBeInTheDocument();
+  });
+
+  it("a preview whose hydration resolves after a Restore answered writes nothing: the restored canvas stays, no preview", async () => {
+    server.use(...baseHandlers(), restoreHandler());
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    const previewPending = deferred();
+    hydrateAndLoadCanvasMock.mockImplementationOnce(
+      (canvas: CanvasData, cb: (d: CanvasData) => void) =>
+        previewPending.promise.then(() => cb(markHydrated(canvas))),
+    );
+    await openHistory();
+    await clickView("v2");
+    await waitFor(() => expect(hydrateAndLoadCanvasMock).toHaveBeenCalledTimes(1));
+
+    // The Restore answers while v2's hydration is in flight and takes a newer
+    // request token, so its canvas lands ...
+    await confirmRestoreOfV1();
+    await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["restored-node"]));
+    await waitFor(() => expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument());
+
+    // ... and v2's late hydration is dropped.
+    await act(async () => {
+      previewPending.resolveFn();
+      await previewPending.promise;
+    });
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["restored-node"]);
+    expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument();
+  });
+
+  it("a Restore whose hydration resolves after the editor unmounted writes nothing to the store", async () => {
+    server.use(...baseHandlers(), restoreHandler());
+    const view = await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    const restorePending = deferred();
+    hydrateAndLoadCanvasMock.mockImplementationOnce(
+      (canvas: CanvasData, cb: (d: CanvasData) => void) =>
+        restorePending.promise.then(() => cb(markHydrated(canvas))),
+    );
+    await openHistory();
+    await confirmRestoreOfV1();
+    await waitFor(() => expect(hydrateAndLoadCanvasMock).toHaveBeenCalledTimes(1));
+
+    view.unmount();
+    expect(useTopologyStore.getState().nodes).toEqual([]);
+    await act(async () => {
+      restorePending.resolveFn();
+      await restorePending.promise;
+    });
+    expect(useTopologyStore.getState().nodes).toEqual([]);
+  });
+});
+
+// Yesterday's review finding: a preview kept the canvas Exit puts back from the
+// moment it was asked for, so a preview that never loaded (its version fetch
+// failed, or the version had no canvas) left it behind with no preview on
+// screen, the next preview reused it, and Exit dropped every edit made in
+// between.
+describe("TopologyEditorPage parent-topology preview that never loads", () => {
+  it.each([
+    ["the version fetch fails", () => http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-2`, () => new HttpResponse(null, { status: 500 })), "Failed to load version"],
+    ["the version has no canvas", () => http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-2`, () => HttpResponse.json({ ...VERSION_2, canvas_data: null })), "Version has no canvas data"],
+  ])("%s: an edit made after it survives the next preview's Exit", async (_label, failingVersion, message) => {
+    server.use(failingVersion(), ...baseHandlers());
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    await openHistory();
+    await clickView("v2");
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(message));
+    expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument();
+
+    // An edit made on the live canvas after the failed preview.
+    act(() => {
+      const state = useTopologyStore.getState();
+      useTopologyStore.setState({ nodes: [...state.nodes, deviceNode("n-edit", "d-edit")] });
+    });
+
+    await clickView("v1");
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview \(v1\)/ }));
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live", "n-edit"]),
+    );
+  });
+
+  it("a preview exited before its late hydration lands keeps nothing: an edit made after the Exit survives the next preview's Exit", async () => {
+    server.use(...baseHandlers());
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    await openHistory();
+    await clickView("v1");
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+
+    // v2 asked for while v1 shows, its hydration held; Exit before it lands.
+    const pending = deferred();
+    hydrateAndLoadCanvasMock.mockImplementationOnce(
+      (canvas: CanvasData, cb: (d: CanvasData) => void) =>
+        pending.promise.then(() => cb(markHydrated(canvas))),
+    );
+    await clickView("v2");
+    await waitFor(() => expect(hydrateAndLoadCanvasMock).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview \(v1\)/ }));
+    await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]));
+
+    // v2 lands late and is dropped.
+    await act(async () => {
+      pending.resolveFn();
+      await pending.promise;
+    });
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
+
+    // An edit on the live canvas, then a fresh preview and its Exit.
+    act(() => {
+      const state = useTopologyStore.getState();
+      useTopologyStore.setState({ nodes: [...state.nodes, deviceNode("n-edit", "d-edit")] });
+    });
+    await clickView("v1");
+    fireEvent.click(await screen.findByRole("button", { name: /Exit preview \(v1\)/ }));
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live", "n-edit"]),
+    );
+  });
+});
+
+// An edit made while a preview loads (its version fetch or its hydration still
+// in flight, the canvas still the live one and still editable) belongs to the
+// canvas Exit puts back: the preview keeps that canvas as it is when the
+// version lands, not as it was at the click.
+describe("TopologyEditorPage parent-topology preview: an edit made while it loads", () => {
+  it.each([
+    [
+      "the version fetch",
+      (held: Promise<void>) => {
+        server.use(
+          http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, async () => {
+            await held;
+            return HttpResponse.json({
+              ...VERSION_1,
+              canvas_data: { nodes: [deviceNode("v1-node", "d-v1")], edges: [], selectedEdgeLayer: "L2" },
+            });
+          }),
+        );
+      },
+    ],
+    [
+      "the hydration",
+      (held: Promise<void>) => {
+        hydrateAndLoadCanvasMock.mockImplementationOnce(
+          (canvas: CanvasData, cb: (d: CanvasData) => void) => held.then(() => cb(markHydrated(canvas))),
+        );
+      },
+    ],
+  ])("held in %s: the edit is on the canvas Exit puts back, and the selection at landing comes back with it", async (_label, hold) => {
+    server.use(...baseHandlers());
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    const pending = deferred();
+    hold(pending.promise);
+    await openHistory();
+    await clickView("v1");
+    expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument();
+
+    // While v1 loads: a node added and selected on the live canvas.
+    act(() => {
+      const state = useTopologyStore.getState();
+      useTopologyStore.setState({ nodes: [...state.nodes, { ...deviceNode("n-edit", "d-edit"), selected: true }] });
+    });
+
+    await act(async () => {
+      pending.resolveFn();
+      await pending.promise;
+    });
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+    await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v1-node"]));
+
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview \(v1\)/ }));
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live", "n-edit"]),
+    );
+    expect(useTopologyStore.getState().nodes.find((n) => n.id === "n-edit")?.selected).toBe(true);
+  });
 });

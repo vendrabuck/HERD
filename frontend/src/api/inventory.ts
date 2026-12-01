@@ -6,6 +6,7 @@ import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
 import apiClient from "./client";
 import { fetchAllPages } from "./paging";
 import { detailText, responseDetail } from "@/lib/errors";
+import { isNetworkElement } from "@/lib/canvasNodes";
 
 // Query-key factory. Splits the "devices" namespace into list queries (paginated,
 // all-names, all filtered, by ids) and detail queries (per-id). Mutations invalidate
@@ -85,7 +86,8 @@ export async function fetchDevicesByIds(ids: string[]): Promise<Device[]> {
 // A node whose device was deleted or is not visible (omitted from the batch
 // response) is kept as-is rather than dropped, so the editor still shows it
 // and validation can flag it as missing. A node with no device id (an
-// intentional empty/missing-device slot) is left untouched. All unique ids
+// intentional empty/missing-device slot) and a network element node are left
+// untouched. All unique ids
 // travel in a single POST /inventory/devices/batch (chunked past the server
 // cap) instead of one GET per device, and a failed fetch never throws: every
 // node just keeps its existing data.
@@ -95,6 +97,7 @@ export async function hydrateCanvasNodes(data: CanvasData): Promise<CanvasData> 
   const ids = Array.from(
     new Set(
       nodes
+        .filter((n) => !isNetworkElement(n))
         .map((n) => (n.data as DeviceNodeData | undefined)?.device?.id)
         .filter((id): id is string => typeof id === "string" && id.length > 0),
     ),
@@ -111,7 +114,12 @@ export async function hydrateCanvasNodes(data: CanvasData): Promise<CanvasData> 
   const hydratedNodes = nodes.map((node) => {
     const nodeData = node.data as DeviceNodeData | undefined;
     const id = nodeData?.device?.id;
-    if (!id) return node;
+    // A network element is never a device node, also when it carries a stray
+    // `data.device` (older template saves wrote one, issue #1005; cabling's
+    // `is_device_node` excludes it the same way). Typing it `deviceNode` would
+    // render it as a device and make the loaded canvas read a different node
+    // kind from the stored one (issue #1653).
+    if (!id || isNetworkElement(node)) return node;
     // Any node backed by a device must render through the custom DeviceNode, so
     // it needs type "deviceNode". Topologies persisted before the seed fix (or
     // any thin save) carry type null, which makes React Flow fall back to its
