@@ -1,7 +1,9 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, Field
+from herd_common.explicit_null import refuse_explicit_null
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from app.schemas.pagination import Paginated
 
@@ -12,8 +14,18 @@ class GroupCreateRequest(BaseModel):
 
 
 class GroupUpdateRequest(BaseModel):
+    """Body of PUT /groups/{id}: an omitted field is kept and an explicit null
+    description clears it (update_group applies exclude_unset). name is a NOT NULL
+    column, so a null name is refused by name as a 422 (issue #1654: it used to
+    answer 200 and change nothing)."""
+
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _refuse_explicit_null(cls, v: Any, info: ValidationInfo) -> Any:
+        return refuse_explicit_null(v, info)
 
 
 class GroupMemberResponse(BaseModel):
