@@ -16,6 +16,7 @@ import { usePreferencesStore } from "@/stores/preferencesStore";
 import { topologyDeleteErrorText } from "@/lib/errors";
 import { applySettled } from "@/lib/reservationBulk";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
+import { TOPOLOGY_TEMPLATES_LINK_LABEL, TOPOLOGY_TEMPLATES_PATH } from "@/lib/topologyTemplateLinks";
 import {
   BULK_DELETE_KEEP_LABEL,
   BULK_DELETE_TITLE,
@@ -402,6 +403,13 @@ export function TopologyPage() {
               onImport={importTopologies}
               onImported={() => queryClient.invalidateQueries({ queryKey: ["topologies"] })}
             />
+            {/* Issue #1328: the templates page is reachable without typing its URL. */}
+            <Link
+              to={TOPOLOGY_TEMPLATES_PATH}
+              className="px-3 py-1.5 text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
+            >
+              {TOPOLOGY_TEMPLATES_LINK_LABEL}
+            </Link>
             <button
               onClick={() => setShowCreateModal(true)}
               className="px-4 py-2 bg-blue-600 text-white text-sm rounded hover:bg-blue-700 transition-colors"

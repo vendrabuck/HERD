@@ -8,7 +8,8 @@
 import { http, HttpResponse, type JsonBodyType, type RequestHandler } from "msw";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { Routes, Route } from "react-router-dom";
+import { MemoryDataRouter } from "../dataRouter";
 import type { ReactElement } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
@@ -79,11 +80,11 @@ function renderAt(path: string, url: string, element: ReactElement) {
   lastClient = client;
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[url]}>
+      <MemoryDataRouter initialEntries={[url]}>
         <Routes>
           <Route path={path} element={element} />
         </Routes>
-      </MemoryRouter>
+      </MemoryDataRouter>
     </QueryClientProvider>,
   );
 }

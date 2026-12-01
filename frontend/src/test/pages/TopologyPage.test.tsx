@@ -147,6 +147,30 @@ describe("TopologyPage loading/error/empty states", () => {
   });
 });
 
+describe("TopologyPage link to the topology templates page (issue #1328)", () => {
+  it.each([
+    ["with rows", false, false],
+    ["loading", true, false],
+    ["failed", false, true],
+  ])("the header links to /topology-templates beside New Topology (%s)", (_label, isLoading, isError) => {
+    if (isLoading || isError) {
+      mockUsePaginatedTopologies.mockReturnValue({
+        data: undefined,
+        isLoading,
+        isError,
+        error: isError ? { response: { status: 500 } } : undefined,
+        refetch: vi.fn(),
+      });
+    }
+    renderPage();
+    const link = screen.getByRole("link", { name: "Topology templates" });
+    expect(link).toHaveAttribute("href", "/topology-templates");
+    // Beside New Topology: the two share one header control group.
+    const newTopology = screen.getByRole("button", { name: "New Topology" });
+    expect(link.parentElement).toBe(newTopology.parentElement);
+  });
+});
+
 describe("TopologyPage list rendering and row permissions", () => {
   it("renders rows with name, owner, and the topology count", () => {
     renderPage();

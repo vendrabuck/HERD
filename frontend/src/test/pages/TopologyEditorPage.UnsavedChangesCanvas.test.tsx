@@ -1,0 +1,428 @@
+import { http, HttpResponse } from "msw";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Link, Route, Routes } from "react-router-dom";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { NodeChangeset, type Node } from "@xyflow/react";
+
+/**
+ * Issue #1342, the guard against the REAL canvas: unlike the other editor
+ * suites, this file does not mock React Flow or the canvas hydration. The
+ * editor loads a stored canvas through its own load path (inventory batch
+ * hydration, then React Flow, then pathfind writing each line's status), and
+ * the guard must read that freshly loaded canvas as clean, though the load has
+ * rewritten device labels, node types, and line status fields. Then every kind
+ * of edit Save stores that the diff of nodes and lines alone missed (a move, a
+ * rename, a line's layer) must read as unsaved, an edit put back must read as
+ * clean, and a Save must leave nothing unsaved.
+ */
+
+const { toastSuccess } = vi.hoisted(() => ({ toastSuccess: vi.fn() }));
+vi.mock("react-hot-toast", () => ({
+  default: Object.assign((msg: string) => toastSuccess(msg), {
+    error: vi.fn(),
+    success: toastSuccess,
+    custom: vi.fn(),
+    dismiss: vi.fn(),
+  }),
+}));
+
+vi.mock("@/components/equipment-browser/EquipmentBrowser", () => ({
+  EquipmentBrowser: () => <div data-testid="equipment-browser" />,
+}));
+
+import { server } from "../mocks/server";
+import { waitForCanvasReady } from "../canvasReady";
+import { MemoryDataRouter } from "../dataRouter";
+import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
+import { useTopologyStore } from "@/stores/topologyStore";
+import { useAuthStore } from "@/stores/authStore";
+import type { CanvasData, CanvasNodeData, LayerEdgeData } from "@/types/topology.types";
+
+const TOPO_ID = "topo-unsaved-canvas";
+const QUESTION = { name: "Leave without saving?" };
+
+// The stored canvas as an older save left it: thin device nodes (one with no
+// `type`, as a pre-seed-fix save has), the device names it had then, float
+// positions, a network element attached to a device, a device-to-device line
+// with stale status fields, and a switch with routing intent.
+const STORED: CanvasData = {
+  nodes: [
+    {
+      id: "n-a",
+      type: "deviceNode",
+      position: { x: 10.125, y: 20.5 },
+      data: {
+        device: { id: "d-a", name: "old-a", topology_type: "PHYSICAL" },
+        label: "old-a",
+        topologyType: "PHYSICAL",
+      },
+    } as Node<CanvasNodeData>,
+    {
+      id: "n-b",
+      position: { x: 300.333, y: 40 },
+      data: {
+        device: { id: "d-b", name: "old-b", topology_type: "PHYSICAL" },
+        label: "old-b",
+        topologyType: "PHYSICAL",
+        l3: { routes: [{ destination: "10.0.0.0/24", interface: "eth1", next_hop: null, virtual_router: null }] },
+      },
+    } as Node<CanvasNodeData>,
+    {
+      id: "n-v",
+      type: "networkElementNode",
+      position: { x: 150, y: 260.75 },
+      data: { element: { id: "el-v", element_type: "vlan_segment", label: "VLAN 10", attrs: {} } },
+    },
+  ],
+  edges: [
+    {
+      id: "e-ab",
+      source: "n-a",
+      target: "n-b",
+      sourceHandle: "right",
+      targetHandle: "left",
+      type: "layerEdge",
+      data: {
+        layer: "L1",
+        source_port_name: "eth1",
+        target_port_name: "eth2",
+        source_port_id: "p-a1",
+        target_port_id: "p-b2",
+        pathValid: true,
+        pathHopCount: 1,
+        portsCabled: true,
+      },
+    },
+    {
+      id: "e-av",
+      source: "n-a",
+      target: "n-v",
+      sourceHandle: "bottom",
+      targetHandle: "element",
+      type: "layerEdge",
+      data: { layer: "L2", source_port_name: "eth3", source_port_id: "p-a3" },
+    },
+  ],
+  selectedEdgeLayer: "L1",
+};
+
+// Inventory today: both devices renamed since the save, with every field a
+// full device read carries.
+function inventoryDevice(id: string, name: string, deviceType: string) {
+  return {
+    id,
+    name,
+    template_name: deviceType,
+    role: null,
+    status: "AVAILABLE",
+    topology_type: "PHYSICAL",
+    template_icon: null,
+    connection_type: null,
+    serial_number: `SN-${id}`,
+    created_at: "2026-05-01T00:00:00Z",
+  };
+}
+
+const TOPOLOGY = {
+  id: TOPO_ID,
+  name: "Real canvas topology",
+  created_by: "u",
+  owner_name: "u",
+  created_at: "2026-05-01T00:00:00Z",
+  updated_at: "2026-05-01T00:00:00Z",
+};
+
+let stored: CanvasData = STORED;
+let puts: CanvasData[] = [];
+
+function handlers() {
+  return [
+    http.get(`/api/cabling/topologies/${TOPO_ID}`, () =>
+      HttpResponse.json({ ...TOPOLOGY, canvas_data: stored }),
+    ),
+    http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
+      const body = (await request.json()) as { canvas_data: CanvasData };
+      puts.push(body.canvas_data);
+      stored = body.canvas_data;
+      return HttpResponse.json({ ...TOPOLOGY, canvas_data: body.canvas_data });
+    }),
+    http.post("/api/inventory/devices/batch", () =>
+      HttpResponse.json({
+        items: [inventoryDevice("d-a", "leaf-a", "Switch"), inventoryDevice("d-b", "spine-b", "Layer 3 Switch")],
+      }),
+    ),
+    // Pathfind answers differently from the stored status, so the load writes
+    // new status fields onto the line.
+    http.post("/api/cabling/pathfind/batch", () =>
+      HttpResponse.json({ results: [{ reachable: false, hop_count: 0, paths: [] }] }),
+    ),
+    http.get("/api/ai/status", () => HttpResponse.json({ enabled: false })),
+  ];
+}
+
+function renderEditor() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}`]}>
+        <Link to="/reservations">Reservations nav</Link>
+        <Routes>
+          <Route path="/topology/:id" element={<TopologyEditorPage />} />
+          <Route path="/reservations" element={<p>reservations page</p>} />
+        </Routes>
+      </MemoryDataRouter>
+    </QueryClientProvider>,
+  );
+}
+
+function beforeUnloadPrevented(): boolean {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+const storeNode = (id: string) => useTopologyStore.getState().nodes.find((n) => n.id === id)!;
+const storeEdge = (id: string) => useTopologyStore.getState().edges.find((e) => e.id === id);
+
+// Opens the editor and waits for the whole load path: hydration (the label
+// from inventory), React Flow's render of the stored nodes, and pathfind's
+// status written onto the line.
+async function openLoaded() {
+  const view = renderEditor();
+  await screen.findByText("Real canvas topology");
+  await waitForCanvasReady();
+  await waitFor(() => expect((storeNode("n-a").data as { label: string }).label).toBe("leaf-a"));
+  await waitFor(() => expect((storeEdge("e-ab")?.data as LayerEdgeData).pathValid).toBe(false));
+  await waitFor(() =>
+    expect(useTopologyStore.getState().nodes.every((n) => n.measured?.width === 120)).toBe(true),
+  );
+  return view;
+}
+
+function save() {
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+}
+
+function moveNode(id: string, position: { x: number; y: number }) {
+  act(() =>
+    useTopologyStore
+      .getState()
+      .onNodesChange(new NodeChangeset<Node<CanvasNodeData>>([{ id, type: "position", position, dragging: false }])),
+  );
+}
+
+async function renameElement(from: string, to: string) {
+  fireEvent.doubleClick(await screen.findByRole("button", { name: `Edit label for ${from}` }));
+  const input = await screen.findByRole("textbox", { name: "Label for VLAN segment" });
+  fireEvent.change(input, { target: { value: to } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await screen.findByRole("button", { name: `Edit label for ${to}` });
+}
+
+// jsdom lays nothing out, has no DOMMatrixReadOnly, and the shared setup's
+// ResizeObserver never calls back, so React Flow would leave every node
+// unmeasured and hidden. Here every element measures 120 by 60, an observed
+// element is reported at once as a browser does after layout, and the
+// viewport's zoom is read from its transform: React Flow then measures each
+// node, writes `measured` through the editor's own change handler, fits the
+// view, and shows the nodes.
+const realResizeObserver = globalThis.ResizeObserver;
+const realDomMatrix = (globalThis as { DOMMatrixReadOnly?: unknown }).DOMMatrixReadOnly;
+class ScaleOnlyMatrix {
+  m22: number;
+  constructor(transform?: string) {
+    const scale = /scale\(([^)]+)\)/.exec(transform ?? "");
+    this.m22 = scale ? Number(scale[1]) : 1;
+  }
+}
+const sizeDescriptors = {
+  offsetWidth: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth"),
+  offsetHeight: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight"),
+};
+class ReportingResizeObserver {
+  constructor(private readonly callback: ResizeObserverCallback) {}
+  observe(target: Element) {
+    queueMicrotask(() =>
+      this.callback([{ target } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver),
+    );
+  }
+  unobserve() {}
+  disconnect() {}
+}
+
+beforeAll(() => {
+  Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 120 });
+  Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 60 });
+  globalThis.ResizeObserver = ReportingResizeObserver as unknown as typeof ResizeObserver;
+  (globalThis as { DOMMatrixReadOnly?: unknown }).DOMMatrixReadOnly = ScaleOnlyMatrix;
+  HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+    this.open = true;
+  });
+  HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+    this.open = false;
+  });
+});
+
+afterAll(() => {
+  globalThis.ResizeObserver = realResizeObserver;
+  (globalThis as { DOMMatrixReadOnly?: unknown }).DOMMatrixReadOnly = realDomMatrix;
+  for (const [key, descriptor] of Object.entries(sizeDescriptors)) {
+    if (descriptor) Object.defineProperty(HTMLElement.prototype, key, descriptor);
+  }
+});
+
+beforeEach(() => {
+  stored = STORED;
+  puts = [];
+  server.use(...handlers());
+  act(() => useAuthStore.getState().setTokens("access-1", "refresh-1"));
+  useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
+});
+
+afterEach(() => {
+  vi.clearAllMocks();
+  act(() => useAuthStore.getState().clearAuth());
+  useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
+});
+
+describe("TopologyEditorPage unsaved changes on the real canvas: clean on load (issue #1342)", () => {
+  it("a stored canvas the load rewrote (labels, node type, line status) and React Flow rendered is clean", async () => {
+    await openLoaded();
+    // The load path changed what the store holds against what is stored ...
+    const a = storeNode("n-a");
+    const b = storeNode("n-b");
+    expect(a.data).toMatchObject({ label: "leaf-a", device: { serial_number: "SN-d-a" } });
+    expect(b.type).toBe("deviceNode");
+    expect(storeEdge("e-ab")?.data).toMatchObject({ pathValid: false, pathHopCount: 0 });
+    // ... kept every position and element label as stored ...
+    expect(useTopologyStore.getState().nodes.map((n) => [n.id, n.position])).toEqual(
+      STORED.nodes.map((n) => [n.id, n.position]),
+    );
+    // ... and React Flow drew the stored nodes and the element's label.
+    const flow = screen.getByTestId("rf__wrapper");
+    expect(flow.querySelector('[data-id="n-a"]')).not.toBeNull();
+    expect(within(flow).getByRole("button", { name: "Edit label for VLAN 10" })).toBeInTheDocument();
+
+    expect(beforeUnloadPrevented()).toBe(false);
+    fireEvent.click(screen.getByRole("link", { name: "Reservations nav" }));
+    expect(await screen.findByText("reservations page")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", QUESTION)).not.toBeInTheDocument();
+  });
+
+  it("React Flow's own view changes (select, measure, a drag that ends where it began) are not edits", async () => {
+    await openLoaded();
+    act(() =>
+      useTopologyStore.getState().onNodesChange(
+        new NodeChangeset<Node<CanvasNodeData>>([
+          { id: "n-a", type: "select", selected: true },
+          { id: "n-b", type: "dimensions", dimensions: { width: 180, height: 90 }, setAttributes: true },
+          { id: "n-v", type: "position", position: { x: 150, y: 260.75 }, dragging: true },
+        ]),
+      ),
+    );
+    act(() =>
+      useTopologyStore
+        .getState()
+        .onNodesChange(new NodeChangeset<Node<CanvasNodeData>>([{ id: "n-v", type: "position", dragging: false }])),
+    );
+    expect(storeNode("n-b").measured).toEqual({ width: 180, height: 90 });
+    expect(storeNode("n-a").selected).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "L3: IP routing" }));
+    expect(useTopologyStore.getState().selectedEdgeLayer).toBe("L3");
+    expect(beforeUnloadPrevented()).toBe(false);
+  });
+
+  it("the canvas the editor itself saved (with React Flow's fields in it) reads clean when opened again", async () => {
+    const first = await openLoaded();
+    act(() =>
+      useTopologyStore.getState().onNodesChange(
+        new NodeChangeset<Node<CanvasNodeData>>([
+          { id: "n-a", type: "select", selected: true },
+          { id: "n-b", type: "dimensions", dimensions: { width: 180, height: 90 }, setAttributes: true },
+        ]),
+      ),
+    );
+    save();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    // What a save stores carries what the store held, React Flow's fields too.
+    expect(puts[0].nodes.find((n) => n.id === "n-b")).toMatchObject({
+      type: "deviceNode",
+      width: 180,
+      measured: { width: 180, height: 90 },
+    });
+    first.unmount();
+    useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
+
+    await openLoaded();
+    expect(beforeUnloadPrevented()).toBe(false);
+  });
+});
+
+describe("TopologyEditorPage unsaved changes on the real canvas: edits Save stores (issue #1342)", () => {
+  it("a node moved with the arrow keys is unsaved; moved back it is clean; moved and saved it is clean", async () => {
+    await openLoaded();
+    // React Flow's own keyboard path: Enter selects the focused node, and an
+    // arrow key moves a selected node by 5 through the editor's change handler.
+    const nodeA = document.querySelector('[data-id="n-a"]') as HTMLElement;
+    act(() => nodeA.focus());
+    fireEvent.keyDown(nodeA, { key: "Enter" });
+    fireEvent.keyDown(nodeA, { key: "ArrowRight" });
+    expect(storeNode("n-a").position).toEqual({ x: 15.125, y: 20.5 });
+    expect(beforeUnloadPrevented()).toBe(true);
+    fireEvent.keyDown(nodeA, { key: "ArrowLeft" });
+    expect(storeNode("n-a").position).toEqual({ x: 10.125, y: 20.5 });
+    expect(beforeUnloadPrevented()).toBe(false);
+
+    // A drag lands through the same change handler.
+    moveNode("n-a", { x: 90, y: 60 });
+    fireEvent.click(screen.getByRole("link", { name: "Reservations nav" }));
+    const dialog = await screen.findByRole("dialog", QUESTION);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+
+    save();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].nodes.find((n) => n.id === "n-a")?.position).toEqual({ x: 90, y: 60 });
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+    fireEvent.click(screen.getByRole("link", { name: "Reservations nav" }));
+    expect(await screen.findByText("reservations page")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", QUESTION)).not.toBeInTheDocument();
+  });
+
+  it("a network element renamed on the canvas is unsaved; renamed back it is clean; renamed and saved it is clean", async () => {
+    await openLoaded();
+    await renameElement("VLAN 10", "VLAN 20");
+    expect(beforeUnloadPrevented()).toBe(true);
+    await renameElement("VLAN 20", "VLAN 10");
+    expect(beforeUnloadPrevented()).toBe(false);
+
+    await renameElement("VLAN 10", "VLAN 30");
+    save();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].nodes.find((n) => n.id === "n-v")?.data).toMatchObject({ element: { label: "VLAN 30" } });
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+  });
+
+  it("a line deleted and redrawn on the same ports with another layer is unsaved; redrawn with its old layer it is clean", async () => {
+    await openLoaded();
+    const old = storeEdge("e-ab")!;
+    const redraw = (layer: "L1" | "L3") =>
+      act(() => {
+        const state = useTopologyStore.getState();
+        state.removeEdge(state.edges.find((e) => e.source === "n-a" && e.target === "n-b")!.id);
+        state.addEnrichedEdges([
+          {
+            connection: { source: "n-a", target: "n-b", sourceHandle: "right", targetHandle: "left" },
+            data: { ...(old.data as LayerEdgeData), layer },
+          },
+        ]);
+      });
+    redraw("L3");
+    expect(storeEdge("e-ab")).toBeUndefined();
+    expect(beforeUnloadPrevented()).toBe(true);
+    redraw("L1");
+    expect(beforeUnloadPrevented()).toBe(false);
+  });
+});

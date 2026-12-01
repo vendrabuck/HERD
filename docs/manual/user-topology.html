@@ -482,6 +482,7 @@
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
       <div><p><b>Restore is blocked</b> while an active or pending reservation still references the topology. Cancel or wait for it to release, then restore.</p></div>
     </div>
+    <p><b>Leaving with unsaved changes.</b> If you changed the canvas since the last save (added, removed, or moved a device or an element, renamed an element, added or removed a line or changed its layer, or changed a switch's routes), leaving the editor asks <b>Leave without saving?</b> first: <b>Keep editing</b> returns to the canvas with every change in place, and <b>Leave</b> drops them. Closing or reloading the tab gets the browser's own question. Selecting, zooming, and picking the edge layer to draw with are not changes, and a change you put back the way it was saved no longer counts. Signing out does not ask. The live-edit editor never asks either: its drafts save themselves.</p>
 
     <h2 class="sec" id="live">When the lab is running</h2>
     <p class="sectitle">Editing during a reservation</p>
@@ -497,8 +498,9 @@
     <p>Once you've wired a lab you like, you don't have to rebuild it next time. Two ways to reuse it:</p>
     <div class="cardgrid c2" style="margin-top:18px;">
       <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></span><h3>Clone it</h3><p>Make a full copy of an existing topology as a fresh, editable starting point. The original is untouched; tweak the copy without fear.</p></div>
-      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/></svg></span><h3>Promote to a template</h3><p>Mark a topology as a reusable template so it shows up as a named starting point for everyone &mdash; the canonical &ldquo;standard test rig,&rdquo; ready to clone.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/></svg></span><h3>Save it as a template</h3><p>In the editor, choose <b>Save as Template</b> and name it. The template copies the topology's last saved canvas, with each device replaced by a role. A toast confirms <b>Template "&lt;name&gt;" saved.</b> with a <b>View topology templates</b> link.</p></div>
     </div>
+    <p>Every template is listed on the <b>Topology Templates</b> page, which opens from the <b>Topology templates</b> link beside <b>New Topology</b> on the Topology list; <b>Back to topologies</b> returns. There, <b>Use</b> creates a new topology from a template once you pick a device for each role, and the template's owner or an admin can <b>Delete</b> it. With no template yet, the page says how to make one.</p>
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
       <div><p>A cloned or template-spawned topology still resolves its devices against <em>live</em> inventory when you open it, so you'll only ever wire gear that actually exists and you can see.</p></div>

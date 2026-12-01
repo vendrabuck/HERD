@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { buildForkDiffOverlayCanvas, diffForkCanvases, edgeIdentityKey } from "@/lib/forkDiff";
+import {
+  buildForkDiffOverlayCanvas,
+  canvasHasChanges,
+  canvasHasUnsavedEdits,
+  diffForkCanvases,
+  edgeIdentityKey,
+} from "@/lib/forkDiff";
 import type { CanvasData, L3RouteIntent } from "@/types/topology.types";
 
 function node(id: string, label = id): CanvasData["nodes"][number] {
@@ -247,5 +253,189 @@ describe("diffForkCanvases: routingChangedNodes (E6, issue #34)", () => {
     expect(diff.routingChangedNodes).toHaveLength(1);
     expect(diff.routingChangedNodes[0].added).toBe(1);
     expect(diff.routingChangedNodes[0].removed).toBe(1);
+  });
+});
+
+describe("canvasHasChanges: the diff behind the unsaved-routing warning (issue #1342)", () => {
+  const saved = canvas(
+    [node("a"), l3Node("b", [route()])],
+    [edge("e1", "a", "b", "eth1", "eth2")],
+  );
+
+  it.each([
+    ["the same canvas", false, saved],
+    ["a node added", true, canvas([...saved.nodes, node("c")], saved.edges)],
+    ["a node removed", true, canvas([saved.nodes[1]], saved.edges)],
+    ["a line added", true, canvas(saved.nodes, [...saved.edges, edge("e2", "b", "a", "x", "y")])],
+    ["a line removed", true, canvas(saved.nodes, [])],
+    ["a second line on the same ports", true, canvas(saved.nodes, [...saved.edges, edge("e9", "a", "b", "eth1", "eth2")])],
+    ["a route added", true, canvas([node("a"), l3Node("b", [route(), route({ destination: "10.1.0.0/24" })])], saved.edges)],
+    ["a route removed", true, canvas([node("a"), l3Node("b", [])], saved.edges)],
+    // Not compared by this diff; the guard's canvasHasUnsavedEdits compares a move.
+    ["a line redrawn with a new id on the same ports", false, canvas(saved.nodes, [edge("e5", "a", "b", "eth1", "eth2")])],
+    ["a node moved and relabelled", false, canvas([{ ...node("a", "renamed"), position: { x: 40, y: 80 } }, saved.nodes[1]], saved.edges)],
+  ] as const)("%s: has changes %s", (_label, expected, after) => {
+    expect(canvasHasChanges(saved, after)).toBe(expected);
+  });
+
+  it("the same routes in another order are no change", () => {
+    const r1 = route();
+    const r2 = route({ destination: "10.9.0.0/24" });
+    expect(canvasHasChanges(canvas([l3Node("b", [r1, r2])], []), canvas([l3Node("b", [r2, r1])], []))).toBe(false);
+  });
+
+  it("a canvas never saved (null) has changes once it holds a node, and none while empty", () => {
+    expect(canvasHasChanges(null, canvas([], []))).toBe(false);
+    expect(canvasHasChanges(undefined, canvas([node("a")], []))).toBe(true);
+    expect(canvasHasChanges(saved, null)).toBe(true);
+  });
+});
+
+function elementNode(id: string, label: string, x = 300, y = 40): CanvasData["nodes"][number] {
+  return {
+    id,
+    type: "networkElementNode",
+    position: { x, y },
+    data: { element: { id: `el-${id}`, element_type: "vlan_segment", label, attrs: {} } },
+  } as unknown as CanvasData["nodes"][number];
+}
+
+function at(n: CanvasData["nodes"][number], x: number, y: number): CanvasData["nodes"][number] {
+  return { ...n, position: { x, y } };
+}
+
+function withLayer(e: CanvasData["edges"][number], layer: string, id = e.id): CanvasData["edges"][number] {
+  return { ...e, id, data: { ...e.data!, layer } } as CanvasData["edges"][number];
+}
+
+function withData<T extends { data?: unknown }>(item: T, extra: Record<string, unknown>): T {
+  return { ...item, data: { ...(item.data as object), ...extra } };
+}
+
+describe("canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue #1342)", () => {
+  // The stored side, as a save sends it: thin device nodes, an element, two
+  // lines, a switch with two routes, float positions.
+  const r1 = route();
+  const r2 = route({ destination: "10.9.0.0/24", next_hop: "10.9.0.1" });
+  const sw = at(l3Node("b", [r1, r2]), 240.5, 120.25);
+  const el = elementNode("v", "VLAN 10");
+  const line = edge("e1", "a", "b", "eth1", "eth2");
+  const attach = { ...edge("e2", "a", "v", "eth3", ""), data: { layer: "L2", source_port_name: "eth3" } } as CanvasData["edges"][number];
+  const saved: CanvasData = { nodes: [at(node("a"), 10.125, 20), sw, el], edges: [line, attach], selectedEdgeLayer: "L2" };
+  const withNodes = (nodes: CanvasData["nodes"]): CanvasData => ({ ...saved, nodes });
+  const withEdges = (edges: CanvasData["edges"]): CanvasData => ({ ...saved, edges });
+  const l3NodeAt = (routes: L3RouteIntent[]) => at(l3Node("b", routes), 240.5, 120.25);
+
+  // Every user action whose result Save stores, one per row.
+  it.each<[string, CanvasData]>([
+    ["a node added", withNodes([...saved.nodes, node("c")])],
+    ["a node removed", withNodes([saved.nodes[0], el])],
+    ["a line added", withEdges([...saved.edges, edge("e3", "b", "a", "x", "y")])],
+    ["a line removed", withEdges([attach])],
+    ["a line deleted and redrawn on the same ports with another layer (L1 to L3)", withEdges([withLayer(line, "L3", "e1-redrawn"), attach])],
+    ["an attachment's layer changed", withEdges([line, withLayer(attach, "L3")])],
+    ["a network element renamed", withNodes([saved.nodes[0], sw, elementNode("v", "VLAN 20")])],
+    ["a node moved", withNodes([at(saved.nodes[0], 60, 20), sw, el])],
+    ["a node moved on one axis only", withNodes([saved.nodes[0], at(sw, 240.5, 125.25), el])],
+    ["a node moved by one arrow-key step (5)", withNodes([saved.nodes[0], sw, at(el, 305, 40)])],
+    ["a node moved by half a flow unit (one screen pixel at maxZoom)", withNodes([at(saved.nodes[0], 10.625, 20), sw, el])],
+    ["a route added", withNodes([saved.nodes[0], l3NodeAt([r1, r2, route({ interface: "eth7" })]), el])],
+    ["a route removed", withNodes([saved.nodes[0], l3NodeAt([r1]), el])],
+    ["a route edited", withNodes([saved.nodes[0], l3NodeAt([r1, { ...r2, next_hop: "10.9.0.2" }]), el])],
+    ["the same route added twice", withNodes([saved.nodes[0], l3NodeAt([r1, r2, r2]), el])],
+    ["an AI proposal node kept (Modify clears its flag)", withNodes([...saved.nodes, withData(node("p"), { isProposal: true })])],
+  ])("%s: unsaved", (_label, after) => {
+    expect(canvasHasUnsavedEdits(saved, after)).toBe(true);
+  });
+
+  it("one of two copies of a route removed is unsaved, though the route set is the same", () => {
+    const twice = withNodes([saved.nodes[0], l3NodeAt([r1, r2, r2]), el]);
+    expect(canvasHasChanges(twice, saved)).toBe(false);
+    expect(canvasHasUnsavedEdits(twice, saved)).toBe(true);
+  });
+
+  it("a malformed routing intent removed (Remove all) is unsaved", () => {
+    const malformed = withNodes([saved.nodes[0], withData(sw, { l3: { routes: null } }), el]);
+    const repaired = withNodes([saved.nodes[0], at(l3Node("b", []), 240.5, 120.25), el]);
+    const { l3: _l3, ...noIntent } = repaired.nodes[1].data as Record<string, unknown>;
+    const cleared = withNodes([saved.nodes[0], { ...repaired.nodes[1], data: noIntent } as CanvasData["nodes"][number], el]);
+    expect(canvasHasUnsavedEdits(malformed, cleared)).toBe(true);
+    expect(canvasHasUnsavedEdits(malformed, malformed)).toBe(false);
+  });
+
+  it("an AI proposal flag cleared on a node or a line that is already stored is unsaved", () => {
+    const ghost = withData(node("p"), { isProposal: true });
+    const ghostLine = withData(edge("e9", "a", "p", "", ""), { isProposal: true });
+    const storedWithGhosts: CanvasData = { nodes: [...saved.nodes, ghost], edges: [...saved.edges, ghostLine], selectedEdgeLayer: "L2" };
+    expect(canvasHasUnsavedEdits(storedWithGhosts, storedWithGhosts)).toBe(false);
+    expect(
+      canvasHasUnsavedEdits(storedWithGhosts, { ...storedWithGhosts, nodes: [...saved.nodes, withData(ghost, { isProposal: false })] }),
+    ).toBe(true);
+    expect(
+      canvasHasUnsavedEdits(storedWithGhosts, { ...storedWithGhosts, edges: [...saved.edges, withData(ghostLine, { isProposal: false })] }),
+    ).toBe(true);
+  });
+
+  // What is not an edit: view state, what the load writes, what the editor
+  // computes, and serialization.
+  it.each<[string, CanvasData]>([
+    ["the same canvas", saved],
+    ["a deep copy (JSON round trip)", JSON.parse(JSON.stringify(saved)) as CanvasData],
+    [
+      "React Flow's view fields on every node and line",
+      {
+        ...saved,
+        nodes: saved.nodes.map((n) => ({
+          ...n,
+          selected: true,
+          dragging: false,
+          resizing: false,
+          measured: { width: 160, height: 72 },
+          width: 160,
+          height: 72,
+        })),
+        edges: saved.edges.map((e) => ({ ...e, selected: true, animated: true })),
+      },
+    ],
+    [
+      "what hydration writes on load (device, label, topologyType, type)",
+      withNodes([
+        {
+          ...saved.nodes[0],
+          type: "deviceNode",
+          data: {
+            ...(saved.nodes[0].data as object),
+            device: { id: "dev-a", name: "renamed in inventory", status: "AVAILABLE", serial_number: "S1" },
+            label: "renamed in inventory",
+            topologyType: "CLOUD",
+          },
+        } as unknown as CanvasData["nodes"][number],
+        sw,
+        el,
+      ]),
+    ],
+    ["what pathfind and the wiring dialog compute for a line", withEdges([withData(line, { pathValid: false, pathHopCount: 3, portsCabled: true }), attach])],
+    ["a line redrawn with a new id, other handles, and other port ids on the same ports and layer", withEdges([{ ...withData(line, { source_port_id: "p-9" }), id: "e1-new", sourceHandle: "left", targetHandle: "top" }, attach])],
+    ["nodes and lines in another order", { ...saved, nodes: [...saved.nodes].reverse(), edges: [...saved.edges].reverse() }],
+    ["route rows in another order", withNodes([saved.nodes[0], l3NodeAt([r2, r1]), el])],
+    ["another selected layer (a tool setting)", { ...saved, selectedEdgeLayer: "L3" }],
+    ["float noise in a position", withNodes([at(saved.nodes[0], 10.125 + 1e-9, 20 - 1e-9), sw, el])],
+  ])("%s: nothing unsaved", (_label, after) => {
+    expect(canvasHasUnsavedEdits(saved, after)).toBe(false);
+  });
+
+  it("a switch stored with no type, typed by the load's hydration, is not an edit (canvasHasChanges reads its routes as new)", () => {
+    const untyped = { ...sw, type: undefined } as unknown as CanvasData["nodes"][number];
+    const storedUntyped = withNodes([saved.nodes[0], untyped, el]);
+    expect(canvasHasUnsavedEdits(storedUntyped, saved)).toBe(false);
+    expect(canvasHasChanges(storedUntyped, saved)).toBe(true);
+    expect(canvasHasUnsavedEdits(storedUntyped, withNodes([saved.nodes[0], l3NodeAt([r1]), el]))).toBe(true);
+  });
+
+  it("treats a null canvas as empty, as canvasHasChanges does", () => {
+    expect(canvasHasUnsavedEdits(null, { nodes: [], edges: [] })).toBe(false);
+    expect(canvasHasUnsavedEdits(undefined, undefined)).toBe(false);
+    expect(canvasHasUnsavedEdits(null, saved)).toBe(true);
+    expect(canvasHasUnsavedEdits(saved, null)).toBe(true);
   });
 });

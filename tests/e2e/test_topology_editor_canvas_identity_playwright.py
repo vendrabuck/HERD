@@ -9,9 +9,10 @@ A's node is absent until the held call is released; then it saves B and reads
 both topologies back through the API.
 
 The move from A to B is an in-app navigation (`history.pushState` plus a
-`popstate` event, which React Router's BrowserRouter handles without a page
-load), the same in-place id change the AI commit dialog makes; a `page.goto`
-would reload the app and start from an empty store, hiding the bug.
+`popstate` event, which React Router's router handles without a page load),
+the same in-place id change the AI commit dialog makes; a `page.goto` would
+reload the app and start from an empty store, hiding the bug. A is opened and
+left unedited, so the unsaved-changes guard (issue #1342) has nothing to ask.
 
 Self-seeding: two topologies under a per-run prefix, each with one device node
 (two seeded devices from `pw_two_devices_with_ports`). No cable, reservation, or

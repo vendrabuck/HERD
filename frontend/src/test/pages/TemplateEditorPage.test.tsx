@@ -3,7 +3,10 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Mock react-router-dom
 const mockNavigate = vi.fn();
-vi.mock("react-router-dom", () => ({
+// useNavigate and useParams only; the page's unsaved-changes guard (issue
+// #1342) needs the real useBlocker under a data router (renderEditor).
+vi.mock("react-router-dom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-router-dom")>()),
   useNavigate: () => mockNavigate,
   useParams: () => ({ id: "new" }),
 }));
@@ -54,6 +57,15 @@ vi.mock("@/api/ai", () => ({
 }));
 
 import { TemplateEditorPage } from "@/pages/TemplateEditorPage";
+import { MemoryDataRouter } from "../dataRouter";
+
+function renderEditor() {
+  return render(
+    <MemoryDataRouter>
+      <TemplateEditorPage />
+    </MemoryDataRouter>,
+  );
+}
 import { TOAST_CLEARANCE_CLASS } from "@/lib/toastClearance";
 
 const DEVICE_DRIVER = {
@@ -111,7 +123,7 @@ describe("TemplateEditorPage (create flow)", () => {
   // bottom centre, where toasts appear; the content carries the bottom padding
   // that lets it scroll clear of a stack of three toasts.
   it("pads the page end so the last control can scroll clear of the toasts (issue #988)", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     const addSection = screen.getByRole("button", { name: "+ Add Section" });
     const content = addSection.closest(".max-w-4xl") as HTMLElement;
     expect(content.className.split(/\s+/)).toContain(TOAST_CLEARANCE_CLASS);
@@ -119,14 +131,14 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("offers a Dynamic (Hypervisor) type option", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     const select = screen.getByLabelText("Type");
     const options = Array.from(select.querySelectorAll("option")).map((o) => o.textContent);
     expect(options).toContain("Dynamic (Hypervisor)");
   });
 
   it("device type: driver dropdown excludes Hypervisor-type drivers", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     // Default type is "device"
     const driverSelect = screen.getByLabelText("Driver");
     const options = Array.from(driverSelect.querySelectorAll("option")).map((o) => o.textContent);
@@ -135,7 +147,7 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("device flow: Save still requires a driver (unchanged behavior)", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "My Device Tmpl" } });
     // Save is disabled until vendor/model are filled (identityValid), matching
     // pre-existing device behavior; fill those so the driver check is reached.
@@ -146,7 +158,7 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("port type: no driver or hypervisor selector, no identity requirement", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "port" } });
     expect(screen.queryByLabelText("Driver")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Recipe Driver")).not.toBeInTheDocument();
@@ -161,7 +173,7 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("dynamic type: shows a Recipe Driver selector filtered to Hypervisor-type drivers", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     const driverSelect = screen.getByLabelText("Recipe Driver");
     const options = Array.from(driverSelect.querySelectorAll("option")).map((o) => o.textContent);
@@ -170,7 +182,7 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("dynamic type: shows a Hypervisor selector", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     const hvSelect = screen.getByLabelText("Hypervisor");
     const options = Array.from(hvSelect.querySelectorAll("option")).map((o) => o.textContent);
@@ -178,13 +190,13 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("dynamic type: does not require vendor/model (identity)", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     expect(screen.queryByText("Hardware Identity")).not.toBeInTheDocument();
   });
 
   it("dynamic type: Save requires a recipe driver", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "My Dynamic Tmpl" } });
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     fireEvent.click(selectSave());
@@ -192,7 +204,7 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("dynamic type: Save requires a hypervisor once a driver is chosen", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "My Dynamic Tmpl" } });
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     fireEvent.change(screen.getByLabelText("Recipe Driver"), { target: { value: "d2" } });
@@ -201,7 +213,7 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("dynamic type: a fully filled form saves with driver_id and hypervisor_id", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "My Dynamic Tmpl" } });
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     fireEvent.change(screen.getByLabelText("Recipe Driver"), { target: { value: "d2" } });
@@ -218,7 +230,7 @@ describe("TemplateEditorPage (create flow)", () => {
   });
 
   it("switching from dynamic back to device clears the driver and hypervisor selection", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     fireEvent.change(screen.getByLabelText("Recipe Driver"), { target: { value: "d2" } });
     fireEvent.change(screen.getByLabelText("Hypervisor"), { target: { value: "h1" } });

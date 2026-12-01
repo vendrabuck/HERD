@@ -1,7 +1,8 @@
 // Route table lifted out of App.tsx so tests can inspect it via
 // createRoutesFromElements (issue #551); this JSX-constant shape is an
 // interim bridge, not a pattern to copy for other element trees.
-import { Navigate, Outlet, Route } from "react-router-dom";
+import type { ReactNode } from "react";
+import { createBrowserRouter, Navigate, Outlet, Route } from "react-router-dom";
 import { LoginPage } from "@/pages/LoginPage";
 import { OidcCompletePage } from "@/pages/OidcCompletePage";
 import { RegisterPage } from "@/pages/RegisterPage";
@@ -110,3 +111,19 @@ export const appRouteElements = (
     <Route path="*" element={<Navigate to="/topology" replace />} />
   </>
 );
+
+/**
+ * The app's data router (issue #1342), so a page can ask before an in-app
+ * navigation discards unsaved edits (`useBlocker` works only under one). The
+ * migration is deliberately minimal: ONE catch-all route whose element is
+ * `shell` (App.tsx passes the root boundary, the toaster, and a descendant
+ * `<Routes>` holding `appRouteElements` above), so every path, guard, and
+ * redirect is still matched by that JSX table, unchanged. No loaders,
+ * actions, route error elements, or `<ScrollRestoration>` (BrowserRouter had
+ * none either; the shell's ErrorBoundary still catches first). Route objects
+ * belong to #1340 and #1344. Declared here so every route declaration stays
+ * in this file (tests/unit/test_smoke_route_coverage.py).
+ */
+export function createAppRouter(shell: ReactNode) {
+  return createBrowserRouter([{ path: "*", element: shell }]);
+}

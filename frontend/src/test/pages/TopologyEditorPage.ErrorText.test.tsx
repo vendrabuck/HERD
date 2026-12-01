@@ -1,7 +1,8 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, act, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { Routes, Route } from "react-router-dom";
+import { MemoryDataRouter } from "../dataRouter";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Node } from "@xyflow/react";
 
@@ -123,14 +124,14 @@ async function renderEditor() {
   });
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[`/topology/${TOPO_ID}`]}>
+      <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}`]}>
         {/* The root boundary, so a render throw shows up as its alert. */}
         <ErrorBoundary>
           <Routes>
             <Route path="/topology/:id" element={<TopologyEditorPage />} />
           </Routes>
         </ErrorBoundary>
-      </MemoryRouter>
+      </MemoryDataRouter>
     </QueryClientProvider>,
   );
   await screen.findByText("Validation topology");

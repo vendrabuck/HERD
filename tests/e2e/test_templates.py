@@ -68,3 +68,9 @@ def test_template_editor_port_type_hides_driver_field(admin_browser, base_url):
 
     drivers = admin_browser.find_elements(By.ID, "tmpl-driver")
     assert drivers == [] or not drivers[0].is_displayed()
+
+    # Put the type back: a changed form is an unsaved edit (issue #1342), and
+    # the module's next navigation of this browser would meet the page's
+    # beforeunload prompt. Device is the blank form's own type.
+    Select(admin_browser.find_element(By.ID, "tmpl-type")).select_by_value("device")
+    WebDriverWait(admin_browser, WAIT).until(EC.presence_of_element_located((By.ID, "tmpl-driver")))
