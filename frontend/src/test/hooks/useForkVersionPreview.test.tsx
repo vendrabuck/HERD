@@ -367,7 +367,9 @@ describe("useForkVersionPreview", () => {
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError).toHaveBeenCalledTimes(1);
     expect(toastError).toHaveBeenCalledWith("Could not load that version");
-    expect(result.current.mode).toBe("idle");
+    // The toast and the exit run in one effect; the render that shows idle
+    // comes after it.
+    await waitFor(() => expect(result.current.mode).toBe("idle"));
     expect(result.current.previewVersion).toBeNull();
   });
 });

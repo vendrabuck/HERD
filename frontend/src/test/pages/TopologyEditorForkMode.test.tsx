@@ -1035,7 +1035,9 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
 
         await waitFor(() => expect(toastError).toHaveBeenCalledWith(toast));
         expect(toastError).toHaveBeenCalledTimes(1);
-        // The editor is still mounted, not replaced by an error page.
+        // The editor is still mounted, not replaced by an error page, also
+        // after the render that ends the commit, which follows the toast.
+        await waitFor(() => expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeEnabled());
         expect(screen.getByText("EDITING LIVE RESERVATION")).toBeInTheDocument();
         expect(screen.getByTestId("react-flow")).toBeInTheDocument();
         // The conflict dialog lists nothing: it was never handed the body.
@@ -1242,6 +1244,8 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
       fireEvent.click(commit);
 
       await waitFor(() => expect(toastError).toHaveBeenCalledWith(expected));
+      // Read after the render that ends the commit, which follows the toast.
+      await waitFor(() => expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeEnabled());
       expect(screen.getByText("EDITING LIVE RESERVATION")).toBeInTheDocument();
   });
   });

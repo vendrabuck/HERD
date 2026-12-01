@@ -214,7 +214,9 @@ def test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_
         assert [v["version_number"] for v in versions] == [2, 1], versions
 
         # Every inventory batch call is held and never answered.
-        pw_page.route(BATCH_ROUTE, held.append)
+        # A lambda, not `held.append`: Playwright sets an attribute on the
+        # handler it is given, which a built-in method cannot take.
+        pw_page.route(BATCH_ROUTE, lambda route: held.append(route))
         with pw_page.expect_request(BATCH_ROUTE, timeout=WAIT_MS):
             pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
         history = pw_page.get_by_role("button", name="History", exact=True)
