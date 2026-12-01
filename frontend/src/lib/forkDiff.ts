@@ -7,7 +7,7 @@ import type {
   LayerEdgeData,
   NetworkElementNodeData,
 } from "@/types/topology.types";
-import { isDeviceNode, l3IsMalformed, l3RoutesOf } from "@/lib/canvasNodes";
+import { isDeviceShapedNode, l3IsMalformed, l3RoutesOf } from "@/lib/canvasNodes";
 
 // Pure client-side diff between two canvas_data payloads (issue #622). Mirrors
 // the arithmetic cabling's fork save reconcile does server-side for wires: an
@@ -76,8 +76,12 @@ function routeSetDiffKey(route: L3RouteIntent): string {
   );
 }
 
+// A device node's routes, read by the node's shape, not its `type` (issue
+// #1653): the load types every node with a device id `deviceNode`, so a stored
+// switch saved with no `type` and its loaded twin must read the same routes, or
+// the comparison of the two reports routes added that nobody added.
 function l3Routes(node: Node<CanvasNodeData> | undefined): L3RouteIntent[] {
-  if (!node || !isDeviceNode(node)) return [];
+  if (!node || !isDeviceShapedNode(node)) return [];
   return l3RoutesOf(node.data as DeviceNodeData);
 }
 
@@ -141,7 +145,7 @@ export function diffForkCanvases(
 /**
  * Whether `after` differs from `before` by the diff above: a node added or
  * removed by id, a line added or removed by identity, or a device's route set
- * changed. The test behind the topology editor's unsaved-routing warning on
+ * changed (read by the node's shape, whatever its `type`). The test behind the topology editor's unsaved-routing warning on
  * Reserve. It does not compare a node's position, a label, a line's layer, or
  * how many times one route is listed; the editor's unsaved-changes guard
  * (issue #1342) uses `canvasHasUnsavedEdits` below, which does.
@@ -180,10 +184,10 @@ function edgeSaveKey(edge: Edge<LayerEdgeData>): string {
 // A node's routing intent as the guard compares it: the route keys as a
 // multiset (sorted, so the order of the rows does not count, but a route listed
 // twice does), or a marker for a malformed `data.l3`; empty when the node has
-// no route. Read from `data.l3` whatever the node's `type`, unlike
-// `diffRoutingChangedNodes`: a device node stored with no `type` (a save older
-// than the seed fix) is given `type: "deviceNode"` by the load's hydration, so
-// a reading that depends on the type would see its routes appear on load.
+// no route. Read from `data.l3` whatever the node's `type`, as `l3Routes` does
+// (issue #1653): a device node stored with no `type` (a save older than the seed
+// fix) is given `type: "deviceNode"` by the load's hydration, so a reading that
+// depends on the type would see its routes appear on load.
 function routeSaveKey(node: Node<CanvasNodeData>): string {
   const data = node.data as DeviceNodeData | undefined;
   if (l3IsMalformed(data)) return "malformed";

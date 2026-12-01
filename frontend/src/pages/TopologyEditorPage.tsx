@@ -1630,9 +1630,12 @@ function TopologyEditorInner() {
       // so an earlier version's slow fetch can never win a race against this
       // one and clobber the canvas it just finished loading.
       const token = ++previewRequestRef.current;
-      if (!preservedBeforePreview) {
-        setPreservedBeforePreview({ nodes, edges, selectedEdgeLayer });
-      }
+      // The canvas Exit puts back: the one preserved by a preview already on
+      // screen, else the live canvas as it is now. Kept only once this
+      // preview's canvas lands (below): set before the fetch, a failed fetch
+      // left it behind with no preview on screen, and the next preview then
+      // reused it, so Exit dropped every edit made in between.
+      const snapshot = preservedBeforePreview ?? { nodes, edges, selectedEdgeLayer };
       try {
         const resp = await apiClient.get<TopologyVersionDetail>(
           `/cabling/topologies/${id}/versions/${version.id}`,
@@ -1661,10 +1664,12 @@ function TopologyEditorInner() {
         // the previewVersion flip below) with the token: if this request has
         // since been superseded or exited, its result must be dropped.
         await hydrateAndLoadCanvas(ghostCanvas, (hydrated) => {
+          if (previewRequestRef.current !== token) return;
+          setPreservedBeforePreview(snapshot);
           // Round-2 review G2 (issue #34): a Preview swaps in a DIFFERENT
           // canvas than whatever the last L3 validation result was computed
           // against; that result must not survive onto this one.
-          if (previewRequestRef.current === token) loadCanvasAndClearRouteProblems(hydrated);
+          loadCanvasAndClearRouteProblems(hydrated);
         });
         if (previewRequestRef.current === token) setPreviewVersion(version);
       } catch {
@@ -1701,17 +1706,27 @@ function TopologyEditorInner() {
         });
         // Invalidate any preview hydration still in flight before loading the
         // restored canvas, so a late preview result cannot land after it
-        // (issue #627).
-        previewRequestRef.current += 1;
+        // (issue #627). The restore takes its own token: its hydration is
+        // async too, and one that resolves after a later preview or exit is
+        // dropped the same way (issue #1653).
+        const token = ++previewRequestRef.current;
         if (updated.canvas_data) {
-          // Round-2 review G2 (issue #34): a Restore replaces the canvas
-          // wholesale too; the same clear as Preview/Exit applies.
-          loadCanvasAndClearRouteProblems(updated.canvas_data);
+          // Issue #1653: through the same hydration as the initial load, so
+          // the restored canvas is the canvas a reload would show (inventory
+          // names and statuses, every node with a device id typed
+          // `deviceNode`), not the raw restore answer.
+          await hydrateAndLoadCanvas(updated.canvas_data, (hydrated) => {
+            // Round-2 review G2 (issue #34): a Restore replaces the canvas
+            // wholesale too; the same clear as Preview/Exit applies.
+            if (previewRequestRef.current === token) loadCanvasAndClearRouteProblems(hydrated);
+          });
         }
         setRestoreTarget(null);
         setBlockingReservations(undefined);
-        setPreservedBeforePreview(null);
-        setPreviewVersion(null);
+        if (previewRequestRef.current === token) {
+          setPreservedBeforePreview(null);
+          setPreviewVersion(null);
+        }
         toast.success(`Restored v${restoreTarget.version_number}`);
       } catch (err) {
         const blocked = restoreBlockedDetail(err);

@@ -18,10 +18,13 @@ import type { CanvasData } from "@/types/topology.types";
  * rejection above that, kept only so this helper stays provably equivalent
  * to the load path it replaces.
  *
- * Both branches also drop React Flow's view state (`withoutViewState`, issue
- * #1655), so a row saved with a node selected does not open it selected. Exit
- * preview loads the canvas it preserved without this wrapper and keeps the
- * selection it had.
+ * Every stored canvas the editor puts on screen comes through here (the
+ * initial load, the live-edit fork load, a plain version preview and restore,
+ * and the fork history's preview, diff, and restore; issue #1653), so each one
+ * gets the same normalization. Both branches also drop React Flow's view state
+ * (`withoutViewState`, issue #1655), so a row saved with a node selected does
+ * not open it selected. Exit preview loads the canvas it preserved without
+ * this wrapper and keeps the selection it had.
  */
 export async function hydrateAndLoadCanvas(
   canvas: CanvasData,

@@ -286,6 +286,34 @@ describe("hydrateCanvasNodes", () => {
     expect(hydrated.nodes[0].data).toEqual({});
   });
 
+  it("leaves a network element with a stray data.device untouched: not typed deviceNode, not fetched (issue #1653)", async () => {
+    const bodies = mockBatch([
+      device({ id: "dev-1", name: "A device" }),
+      device({ id: "dev-stray", name: "Inventory name" }),
+    ]);
+    const element = {
+      id: "el",
+      type: "networkElementNode",
+      position: { x: 0, y: 0 },
+      data: {
+        element: { id: "el-1", element_type: "vlan_segment", label: "VLAN 10", attrs: {} },
+        device: { id: "dev-stray" },
+      },
+    };
+    // A device node beside it, so the batch runs and hydration reaches the element.
+    const original = {
+      nodes: [element, ...canvasWith([{ id: "dev-1" }]).nodes],
+      edges: [],
+    } as unknown as CanvasData;
+
+    const hydrated = await hydrateCanvasNodes(original);
+
+    expect(bodies).toEqual([["dev-1"]]);
+    expect(hydrated.nodes[0]).toBe(original.nodes[0]);
+    expect(hydrated.nodes[0].type).toBe("networkElementNode");
+    expect((hydrated.nodes[1].data as DeviceNodeData).device.name).toBe("A device");
+  });
+
   it("hydrates surviving nodes even when a sibling device is omitted", async () => {
     mockBatch([device({ id: "ok", name: "Alive" })]);
 

@@ -1,5 +1,13 @@
-"""Playwright e2e: a plain topology Save that changes nothing appends no version
-(issue #1655).
+"""Playwright e2e: a plain topology's version Restore and a Save that changes nothing
+(issues #1653 and #1655).
+
+Restore (#1653): a version stored with a device node that carries no `type` and a
+device name since changed in inventory is restored from History. The editor must
+put on screen the canvas a reload would show, without a reload: the node renders
+as a device (its accessible name is `Device <name>`, which only a node typed
+`deviceNode` gets) under the device's current inventory name. The effect is read
+back through the API: Restore appended one version carrying `restored_from_id`
+(TOPO-TVER-3) and the stored canvas is the restored one.
 
 No-change Save (#1655): after one Save, a click that only selects a node and a
 second Save append no version (the canvas sent carries no React Flow view state,
@@ -7,8 +15,8 @@ so cabling's `update_topology` finds it unchanged, TOPO-TVER-1), and the stored
 canvas holds no view field. Each Save is anchored on its own PUT response, then
 the version list is read back through the API.
 
-The test creates what it needs through the API (`tests/e2e/editor_lab.py`: two
-fresh palette devices, no cables) and tears it down with the teardown contract's
+Both tests create what they need through the API (`tests/e2e/editor_lab.py`: two
+fresh palette devices, no cables) and tear it down with the teardown contract's
 checked helpers: the topology through `Cleanup`, then the lab.
 """
 
@@ -54,6 +62,72 @@ def _save(page, topology_id: str) -> None:
     ) as saved:
         page.get_by_role("button", name="Save", exact=True).click()
     assert saved.value.status == 200, saved.value.status
+
+
+def test_restore_shows_the_canvas_a_reload_shows_without_a_reload(pw_page, device_pair):
+    api = device_pair.api
+    a, b = device_pair.a, device_pair.b
+    # Version 1: node A as an older save or an import left it, with no `type` and
+    # the device name it had then.
+    untyped_a = {
+        "id": "n-a",
+        "position": {"x": 0, "y": 0},
+        "data": {"device": {"id": a.id, "name": "stale-name"}, "label": "stale-name"},
+    }
+    version_1 = {"nodes": [untyped_a, device_node("n-b", b, 400, 0)], "edges": []}
+    # Version 2 drops B, so B coming back shows the restored canvas is on screen.
+    version_2 = {"nodes": [device_node("n-a", a, 0, 200)], "edges": []}
+
+    cleanup = Cleanup(api)
+    try:
+        topology_id = cleanup.topology(
+            f"e2e-pw-restore-{int(time.time() * 1000)}", canvas=version_1
+        )
+        api.call("PUT", f"/cabling/topologies/{topology_id}", json={"canvas_data": version_2})
+        versions = _versions(api, topology_id)
+        assert [v["version_number"] for v in versions] == [2, 1], versions
+        v1_id = versions[1]["id"]
+        new_name = f"{a.name}-renamed"
+        api.call("PUT", f"/inventory/devices/{a.id}", json={"name": new_name})
+
+        pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+        wait_canvas_ready(pw_page)
+        expect(pw_page.get_by_role("group", name=f"Device {new_name}", exact=True)).to_be_visible(
+            timeout=WAIT_MS
+        )
+        device_b = pw_page.get_by_role("group", name=f"Device {b.name}", exact=True)
+        expect(device_b).to_have_count(0)
+
+        pw_page.get_by_role("button", name="History", exact=True).click()
+        panel = pw_page.get_by_role("complementary", name="Version history panel")
+        row = panel.locator("div.px-4.py-3").filter(
+            has=pw_page.get_by_role("checkbox", name="Select version 1", exact=True)
+        )
+        row.get_by_role("button", name="Restore", exact=True).click()
+        dialog = pw_page.locator("dialog[open]")
+        expect(dialog).to_have_accessible_name("Restore version v1", timeout=WAIT_MS)
+        dialog.get_by_role("button", name="Restore", exact=True).click()
+        expect(pw_page.get_by_text("Restored v1", exact=True)).to_be_visible(timeout=WAIT_MS)
+
+        # On screen, without a reload: version 1's canvas (B is back), with node A
+        # a device node under its current inventory name, where version 1 stored
+        # no type and the old name.
+        expect(device_b).to_be_visible(timeout=WAIT_MS)
+        expect(pw_page.get_by_role("group", name=f"Device {new_name}", exact=True)).to_be_visible(
+            timeout=WAIT_MS
+        )
+        expect(pw_page.get_by_text("stale-name", exact=True)).to_have_count(0)
+
+        # Effect: Restore appended one version from v1, and the stored canvas is v1's.
+        after = _versions(api, topology_id)
+        assert [v["version_number"] for v in after] == [3, 2, 1], after
+        assert after[0]["restored_from_id"] == v1_id, after[0]
+        stored = api.call("GET", f"/cabling/topologies/{topology_id}").json()["canvas_data"]
+        stored_a = next(n for n in stored["nodes"] if n["id"] == "n-a")
+        assert "type" not in stored_a, stored_a
+        assert stored_a["position"] == {"x": 0, "y": 0}, stored_a
+    finally:
+        cleanup.close()
 
 
 def test_a_save_that_only_follows_a_selection_appends_no_version(pw_page, device_pair):

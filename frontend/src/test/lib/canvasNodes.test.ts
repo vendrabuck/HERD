@@ -3,7 +3,9 @@ import type { Node } from "@xyflow/react";
 
 import {
   collectCanvasDeviceIds,
+  hasDeviceObject,
   isDeviceNode,
+  isDeviceShapedNode,
   persistableDevice,
   persistableCanvasNodes,
 } from "@/lib/canvasNodes";
@@ -212,5 +214,43 @@ describe("a deviceNode-typed node with no device (issue #989)", () => {
 
   it("selecting it opens no Routing panel", () => {
     expect(selectRoutingPanelNode([{ ...deviceLess("n1"), selected: true }], false)).toBeNull();
+  });
+});
+
+// Issue #1653: the shape test, exported for the comparisons that must read a
+// stored node and its loaded twin the same way. A device node by shape is an
+// object under `data.device` and not a network element, whatever its `type`
+// (cabling's `is_device_node`); `isDeviceNode` still needs the type as well.
+describe("isDeviceShapedNode and hasDeviceObject (issue #1653)", () => {
+  const device = { device: { id: "d-1" } };
+  const shaped = (type: string | null | undefined, data: unknown) =>
+    ({ id: "n", type, position: { x: 0, y: 0 }, data }) as unknown as Node<CanvasNodeData>;
+
+  it.each<[string, Node<CanvasNodeData>, boolean, boolean]>([
+    ["typed deviceNode with a device", shaped("deviceNode", device), true, true],
+    ["no type with a device", shaped(undefined, device), true, false],
+    ["null type with a device", shaped(null, device), true, false],
+    ["typed deviceNode with no device", shaped("deviceNode", { label: "x" }), false, false],
+    ["typed deviceNode with a null device", shaped("deviceNode", { device: null }), false, false],
+    ["typed deviceNode with a string device", shaped("deviceNode", { device: "d-1" }), false, false],
+    ["typed deviceNode with no data", shaped("deviceNode", undefined), false, false],
+    ["a network element with a stray device", shaped("networkElementNode", { element: { id: "e" }, ...device }), false, false],
+    ["a network element", elementNode("v"), false, false],
+    ["a dynamic placeholder", placeholderNode("p"), false, false],
+  ])("%s: by shape %s, isDeviceNode %s", (_label, node, byShape, typed) => {
+    expect(isDeviceShapedNode(node)).toBe(byShape);
+    expect(isDeviceNode(node)).toBe(typed);
+  });
+
+  it.each<[unknown, boolean]>([
+    [{ device: {} }, true],
+    [{ device: { id: "d" } }, true],
+    [{ device: null }, false],
+    [{}, false],
+    [null, false],
+    [undefined, false],
+    ["text", false],
+  ])("hasDeviceObject(%j) is %s", (data, expected) => {
+    expect(hasDeviceObject(data)).toBe(expected);
   });
 });

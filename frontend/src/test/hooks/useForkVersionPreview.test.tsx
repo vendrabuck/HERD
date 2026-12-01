@@ -196,6 +196,34 @@ describe("useForkVersionPreview", () => {
     expect(result.current.diffCompareLabel).toBe("current draft");
   });
 
+  // Issue #1653: the version's canvas comes off the server as stored (a switch
+  // saved with no `type`), the current draft is the loaded one (the load typed
+  // it `deviceNode`). The same routes on both must not list as changed.
+  it("diff against 'current' lists no routing change for a stored untyped switch and its loaded, typed twin", async () => {
+    const route = { destination: "10.0.0.0/24", interface: "eth1", next_hop: null, virtual_router: null };
+    const typed = canvasWithNode("sw");
+    const swData = { ...(typed.nodes[0].data as object), l3: { routes: [route] } };
+    const live: CanvasData = { ...typed, nodes: [{ ...typed.nodes[0], data: swData }] as CanvasData["nodes"] };
+    const { type: _type, ...untypedNode } = live.nodes[0];
+    mockVersionDetail(V1, { ...live, nodes: [untypedNode] as CanvasData["nodes"] });
+    const { result } = renderHook(
+      () =>
+        useForkVersionPreview({
+          reservationId: RES_ID,
+          currentCanvas: live,
+          loadCanvas: vi.fn(),
+          flushAutosave: vi.fn(),
+        }),
+      { wrapper },
+    );
+
+    result.current.startDiff(V1, { kind: "current" });
+    await waitFor(() => expect(result.current.diffResult).not.toBeNull());
+    expect(result.current.diffResult!.routingChangedNodes).toEqual([]);
+    expect(result.current.diffResult!.addedNodes).toEqual([]);
+    expect(result.current.diffResult!.removedNodes).toEqual([]);
+  });
+
   it("diff between two versions computes added/removed independent of the live draft", async () => {
     mockVersionDetail(V1, canvasWithNode("n1"));
     mockVersionDetail(V2, canvasWithNode("n2"));

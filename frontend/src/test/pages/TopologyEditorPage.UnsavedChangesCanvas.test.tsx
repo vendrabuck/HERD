@@ -16,8 +16,11 @@ import { NodeChangeset, type Node } from "@xyflow/react";
  * rename, a line's layer) must read as unsaved, an edit put back must read as
  * clean, and a Save must leave nothing unsaved.
  *
- * Issue #1655 on the same real load path: a Save sends no React Flow view
- * state, and a stored row that holds some opens without it.
+ * Issues #1653 and #1655 on the same real load path: a version Restore puts
+ * the canvas a reload would show on screen and leaves the page clean, the
+ * Reserve warning reads an untyped stored switch's routes the same way before
+ * and after the load, a Save sends no React Flow view state, and a stored row
+ * that holds some opens without it.
  */
 
 const { toastSuccess } = vi.hoisted(() => ({ toastSuccess: vi.fn() }));
@@ -138,7 +141,8 @@ const TOPOLOGY = {
 
 let stored: CanvasData = STORED;
 let puts: CanvasData[] = [];
-// The canvas History's version 1 holds.
+// What a version Restore answers (TOPO-VER-4): the version's canvas as cabling
+// stored it.
 let restoreAnswer: CanvasData = STORED;
 
 const VERSION_1 = {
@@ -181,7 +185,21 @@ function handlers() {
     http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>
       HttpResponse.json({ ...VERSION_1, canvas_data: restoreAnswer }),
     ),
+    http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () => {
+      stored = restoreAnswer;
+      return HttpResponse.json({ ...TOPOLOGY, canvas_data: restoreAnswer });
+    }),
   ];
+}
+
+// Pathfind finds a path for every line, so no line is invalid and Reserve is
+// enabled.
+function pathsFound() {
+  server.use(
+    http.post("/api/cabling/pathfind/batch", () =>
+      HttpResponse.json({ results: [{ reachable: true, hop_count: 1, paths: [] }] }),
+    ),
+  );
 }
 
 function renderEditor() {
@@ -213,12 +231,12 @@ const storeEdge = (id: string) => useTopologyStore.getState().edges.find((e) => 
 // Opens the editor and waits for the whole load path: hydration (the label
 // from inventory), React Flow's render of the stored nodes, and pathfind's
 // status written onto the line.
-async function openLoaded() {
+async function openLoaded(pathValid = false) {
   const view = renderEditor();
   await screen.findByText("Real canvas topology");
   await waitForCanvasReady();
   await waitFor(() => expect((storeNode("n-a").data as { label: string }).label).toBe("leaf-a"));
-  await waitFor(() => expect((storeEdge("e-ab")?.data as LayerEdgeData).pathValid).toBe(false));
+  await waitFor(() => expect((storeEdge("e-ab")?.data as LayerEdgeData).pathValid).toBe(pathValid));
   await waitFor(() =>
     expect(useTopologyStore.getState().nodes.every((n) => n.measured?.width === 120)).toBe(true),
   );
@@ -532,5 +550,82 @@ describe("TopologyEditorPage unsaved changes on the real canvas: edits Save stor
     expect(beforeUnloadPrevented()).toBe(true);
     redraw("L1");
     expect(beforeUnloadPrevented()).toBe(false);
+  });
+});
+
+// The store's nodes without React Flow's view fields, which it writes on its
+// own after any load.
+function storeNodesWithoutViewState() {
+  return useTopologyStore
+    .getState()
+    .nodes.map(({ selected: _s, dragging: _d, measured: _m, width: _w, height: _h, resizing: _r, ...rest }) => rest);
+}
+
+const UNSAVED_ROUTING = "Unsaved routing changes are not checked until you save";
+
+function reserve() {
+  fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
+}
+
+describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded form are the same canvas (issue #1653)", () => {
+  it("Reserve on an untouched canvas with an untyped switch that carries routes does not warn; after a route edit it does", async () => {
+    pathsFound();
+    await openLoaded(true);
+    expect(STORED.nodes[1].type).toBeUndefined();
+    expect(storeNode("n-b").type).toBe("deviceNode");
+
+    reserve();
+    expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
+    expect(toastSuccess).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByLabelText("Purpose (optional)")).not.toBeInTheDocument());
+
+    act(() =>
+      useTopologyStore
+        .getState()
+        .setNodeL3Routes("n-b", [{ destination: "10.0.0.0/24", interface: "eth9", next_hop: null, virtual_router: null }]),
+    );
+    reserve();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(UNSAVED_ROUTING));
+  });
+
+  it("a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning", async () => {
+    pathsFound();
+    // The version: the switch saved with no type and the names the devices had.
+    restoreAnswer = {
+      ...STORED,
+      nodes: STORED.nodes.map((n) => (n.id === "n-a" ? { ...n, position: { x: 50, y: 70 } } : n)),
+    };
+    const first = await openLoaded(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    const v1Row = (await screen.findByText("v1")).closest("div.px-4") as HTMLElement;
+    fireEvent.click(within(v1Row).getByRole("button", { name: "Restore" }));
+    const restoreDialog = (await screen.findByText("Restore version v1")).closest("dialog") as HTMLElement;
+    fireEvent.click(within(restoreDialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+    await waitFor(() => expect(storeNode("n-a").position).toEqual({ x: 50, y: 70 }));
+
+    // Hydrated: the untyped switch is a device node with inventory's name.
+    expect(storeNode("n-b").type).toBe("deviceNode");
+    expect(storeNode("n-b").data).toMatchObject({ label: "spine-b", device: { name: "spine-b", serial_number: "SN-d-b" } });
+    expect(storeNode("n-a").data).toMatchObject({ label: "leaf-a" });
+    const afterRestore = storeNodesWithoutViewState();
+
+    // Clean: no unsaved edit, and Reserve does not warn about routing.
+    expect(beforeUnloadPrevented()).toBe(false);
+    reserve();
+    expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
+    expect(toastSuccess).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
+
+    // The same canvas opened fresh (a reload) loads to the same nodes.
+    first.unmount();
+    useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
+    renderEditor();
+    await screen.findByText("Real canvas topology");
+    await waitForCanvasReady();
+    await waitFor(() => expect(storeNode("n-a").position).toEqual({ x: 50, y: 70 }));
+    await waitFor(() => expect((storeNode("n-a").data as { label: string }).label).toBe("leaf-a"));
+    expect(storeNodesWithoutViewState()).toEqual(afterRestore);
   });
 });
