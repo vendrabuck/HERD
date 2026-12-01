@@ -21,6 +21,8 @@ did not restart:
   sparse member, the pax global headers, the decompressed bytes) and one that is not
   gzip each come back from the child with their fixed detail, and an honest tar.gz
   reads after them;
+- a tgz member of four-byte characters longer than the character budget is cut at
+  the budget's characters exactly and marked truncated (issue #1648);
 - one file at the per-file cap is read, one byte more is refused before it is
   buffered, and a file past the count cap is refused before any is read. The
   aggregate cap (count cap times per-file cap) cannot be passed through this route
@@ -65,6 +67,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 # environment or .env, which conftest loads, sets them).
 MAX_FILE_BYTES = int(os.getenv("UPLOAD_MAX_FILE_BYTES") or 5 * 1024 * 1024)
 MAX_FILES = int(os.getenv("UPLOAD_MAX_FILES") or 5)
+MAX_EXTRACTED_CHARS = int(os.getenv("UPLOAD_MAX_EXTRACTED_CHARS") or 80_000)
 
 # Fixed refusal details, hand-mirrored from
 # services/ai-orchestrator/app/services/extractor.py and app/routes/generate.py.
@@ -345,6 +348,27 @@ async def test_an_honest_tar_gz_reads_after_the_tgz_refusals(
     [summary] = body["file_summaries"]
     expected = f"--- show-tech/version.txt ---\nuptime 3 days\n{marker}\n"
     assert summary["chars"] == len(expected) and summary["truncated"] is False
+
+
+async def test_a_tgz_of_wide_characters_is_cut_at_the_character_budget(
+    on_the_mock, base_url, admin_token, fresh_device, orchestrator_unchanged
+):
+    """Issue #1648: a member of 1,200,000 four-byte characters, then a short text
+    member, in the built image's tgz child. The member is read by characters, so the
+    file is the budget's characters exactly and marked truncated; before, it was read to
+    a byte count and came back a quarter of the budget, not truncated."""
+    assert MAX_EXTRACTED_CHARS < 1_200_000, "the wide member must pass the budget"
+    marker = _marker()
+    wide = f"{marker}\n".encode() + "\U0001f600".encode() * 1_200_000
+    data = _tgz([("logs/wide.log", wide), ("logs/notes.txt", b"after the wide log\n")])
+    assert len(data) < MAX_FILE_BYTES
+
+    resp = await _generate(base_url, admin_token, [("wide.tgz", data, "application/gzip")])
+
+    body = _assert_scripted_proposal(resp, ["wide.tgz"], [marker])
+    assert body["file_summaries"] == [
+        {"filename": "wide.tgz", "chars": MAX_EXTRACTED_CHARS, "truncated": True}
+    ]
 
 
 async def test_a_file_at_the_per_file_cap_is_read_and_one_byte_more_is_refused(

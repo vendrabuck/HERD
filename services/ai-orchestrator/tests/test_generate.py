@@ -1592,6 +1592,49 @@ async def test_generate_tgz_from_git_archive_reaches_the_provider(async_client, 
     assert "--- repo/router.cfg ---\nhostname r1\n" in captured["file_context"]
 
 
+async def test_generate_tgz_member_of_wide_characters_cut_by_the_budget_is_truncated(
+    async_client, monkeypatch
+):
+    """Issue #1648: a member of 1,200,000 four-byte characters, then `notes.txt`, at the
+    default budget. The member was read to a byte count, 20,256 characters, so the file
+    summary said 20,298 characters, not truncated, and the provider saw `notes.txt`
+    after the cut member with no `(truncated)` label. Now the file is the budget's
+    80,000 characters, marked truncated in the summary and in the provider's file
+    context, and `notes.txt` is not in it."""
+    monkeypatch.setattr(config_module.settings, "upload_max_extracted_chars", 80_000)
+    captured: dict[str, str] = {}
+
+    class StubAI:
+        async def propose_topology(self, *, file_context: str = "", **_kwargs):
+            captured["file_context"] = file_context
+            return (
+                {
+                    "purpose": "from-wide-logs",
+                    "devices": [{"role": "a", "template_name": "EX3400"}],
+                    "edges": [],
+                },
+                Usage(input_tokens=10, output_tokens=20),
+            )
+
+    data = _tgz_of_tar_bytes(
+        _tar_member("wide.log", "\U0001f600".encode() * 1_200_000)
+        + _tar_member("notes.txt", b"hello")
+    )
+    app.dependency_overrides[get_ai_client] = lambda: StubAI()
+    _override_inventory({"EX3400": 4})
+    _override_resolver(monkeypatch)
+
+    resp = await _post_one_tgz(async_client, data)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["file_summaries"] == [
+        {"filename": "bundle.tgz", "chars": 80_000, "truncated": True}
+    ]
+    shown = "--- wide.log ---\n" + "\U0001f600" * (80_000 - 17)
+    assert captured["file_context"] == f"=== FILE: bundle.tgz (truncated) ===\n{shown}"
+    assert "notes.txt" not in captured["file_context"]
+
+
 async def test_generate_tgz_of_consecutive_headers_that_recurse_answers_400(
     async_client, monkeypatch, tmp_path
 ):
@@ -1646,8 +1689,10 @@ async def test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_cha
     monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 100_000)
     monkeypatch.setattr(config_module.settings, "upload_max_extracted_chars", 10_000_000)
     monkeypatch.setattr(extractor_module, "TGZ_ADDRESS_SPACE_BYTES", 32 * 1024 * 1024)
+    # Three wide members: since issue #1648 one is read whole in about 30 MiB, under
+    # the lowered limit; three need about 58 MiB.
     content = "\U0001f600".encode() * 1_200_000
-    data = _tgz_of_tar_bytes(_tar_member("big.log", content))
+    data = _tgz_of_tar_bytes(b"".join(_tar_member(f"big-{k}.log", content) for k in range(3)))
     assert len(data) < 64 * 1024
     app.dependency_overrides[get_ai_client] = lambda: _ExplodingAI()
     calls = _override_inventory({"EX3400": 4})
