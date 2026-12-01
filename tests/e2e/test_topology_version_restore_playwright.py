@@ -15,14 +15,25 @@ so cabling's `update_topology` finds it unchanged, TOPO-TVER-1), and the stored
 canvas holds no view field. Each Save is anchored on its own PUT response, then
 the version list is read back through the API.
 
-Both tests create what they need through the API (`tests/e2e/editor_lab.py`: two
+An inventory batch that never answers (#1659): every inventory batch call is
+held with `page.route` and never answered. The editor aborts it at its own bound
+(`HYDRATION_TIMEOUT_MS`, 15 s) and goes on with the stored data, so the first
+load clears "Loading canvas..." and a Restore puts the restored canvas on screen
+and frees the next Restore dialog, each once the bound has passed. The test waits
+out the real bound twice (about 30 s): Playwright's `page.clock` is used nowhere
+in this suite, and faking every timer of the page would also move the timers of
+React, React Flow, and TanStack Query that the rest of the flow depends on.
+
+The tests create what they need through the API (`tests/e2e/editor_lab.py`: two
 fresh palette devices, no cables) and tear it down with the teardown contract's
 checked helpers: the topology through `Cleanup`, then the lab.
 """
 
+import re
 import time
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect
 
 from .conftest import HOST_BASE_URL, pw_login, pw_token
@@ -32,6 +43,11 @@ from .editor_lab import Cleanup, Lab, StackApi, device_node
 pytestmark = [pytest.mark.timeout(120)]
 
 WAIT_MS = 15_000
+# The editor's own limit on the inventory batch (HYDRATION_TIMEOUT_MS in
+# frontend/src/api/inventory.ts), and a wait that outlasts it.
+HYDRATION_TIMEOUT_MS = 15_000
+PAST_THE_BOUND_MS = HYDRATION_TIMEOUT_MS + WAIT_MS
+BATCH_ROUTE = re.compile(r".*/api/inventory/devices/batch$")
 NODE_VIEW_FIELDS = {"selected", "dragging", "resizing", "measured", "width", "height"}
 
 
@@ -161,4 +177,100 @@ def test_a_save_that_only_follows_a_selection_appends_no_version(pw_page, device
             leaked = sorted(NODE_VIEW_FIELDS & set(node))
             assert not leaked, (node["id"], leaked)
     finally:
+        cleanup.close()
+
+
+def _stored_node(node_id: str, device, name: str, x: int, y: int) -> dict:
+    """A device node stored with a name inventory does not know: on screen it
+    shows that the stored data was kept, as no inventory answer arrived."""
+    return {
+        "id": node_id,
+        "type": "deviceNode",
+        "position": {"x": x, "y": y},
+        "data": {"device": {"id": device.id, "name": name}, "label": name},
+    }
+
+
+def test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound(
+    pw_page, device_pair
+):
+    api = device_pair.api
+    a, b = device_pair.a, device_pair.b
+    run = int(time.time() * 1000)
+    name_a, name_b = f"stored-a-{run}", f"stored-b-{run}"
+    version_1 = {
+        "nodes": [_stored_node("n-a", a, name_a, 0, 0), _stored_node("n-b", b, name_b, 400, 0)],
+        "edges": [],
+    }
+    # Version 2 drops B, so B coming back shows the restored canvas is on screen.
+    version_2 = {"nodes": [_stored_node("n-a", a, name_a, 0, 200)], "edges": []}
+
+    cleanup = Cleanup(api)
+    held: list = []
+    try:
+        topology_id = cleanup.topology(f"e2e-pw-hung-batch-{run}", canvas=version_1)
+        api.call("PUT", f"/cabling/topologies/{topology_id}", json={"canvas_data": version_2})
+        versions = _versions(api, topology_id)
+        assert [v["version_number"] for v in versions] == [2, 1], versions
+
+        # Every inventory batch call is held and never answered.
+        pw_page.route(BATCH_ROUTE, held.append)
+        with pw_page.expect_request(BATCH_ROUTE, timeout=WAIT_MS):
+            pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+        history = pw_page.get_by_role("button", name="History", exact=True)
+        expect(pw_page.get_by_role("status").filter(has_text="Loading canvas...")).to_be_visible(
+            timeout=WAIT_MS
+        )
+        expect(history).to_be_disabled()
+
+        # Past the bound the load goes on with the stored canvas.
+        wait_canvas_ready(pw_page, timeout=PAST_THE_BOUND_MS)
+        expect(pw_page.get_by_role("button", name="Save", exact=True)).to_be_enabled()
+        expect(pw_page.get_by_role("group", name=f"Device {name_a}", exact=True)).to_be_visible(
+            timeout=WAIT_MS
+        )
+        device_b = pw_page.get_by_role("group", name=f"Device {name_b}", exact=True)
+        expect(device_b).to_have_count(0)
+
+        history.click()
+        panel = pw_page.get_by_role("complementary", name="Version history panel")
+        row = panel.locator("div.px-4.py-3").filter(
+            has=pw_page.get_by_role("checkbox", name="Select version 1", exact=True)
+        )
+        row.get_by_role("button", name="Restore", exact=True).click()
+        dialog = pw_page.locator("dialog[open]")
+        expect(dialog).to_have_accessible_name("Restore version v1", timeout=WAIT_MS)
+        with pw_page.expect_request(BATCH_ROUTE, timeout=WAIT_MS):
+            dialog.get_by_role("button", name="Restore", exact=True).click()
+        expect(dialog.get_by_role("button", name="Restoring...", exact=True)).to_be_disabled()
+
+        # Past the bound the restored canvas is on screen with its stored data.
+        expect(pw_page.get_by_text("Restored v1", exact=True)).to_be_visible(
+            timeout=PAST_THE_BOUND_MS
+        )
+        expect(device_b).to_be_visible(timeout=WAIT_MS)
+        expect(pw_page.locator("dialog[open]")).to_have_count(0)
+
+        # Nothing is left stuck: the next dialog offers Restore.
+        row.get_by_role("button", name="Restore", exact=True).click()
+        expect(dialog).to_have_accessible_name("Restore version v1", timeout=WAIT_MS)
+        expect(dialog.get_by_role("button", name="Restore", exact=True)).to_be_enabled()
+        dialog.get_by_role("button", name="Cancel", exact=True).click()
+        expect(pw_page.locator("dialog[open]")).to_have_count(0)
+
+        assert len(held) >= 2, len(held)
+        after = _versions(api, topology_id)
+        assert [v["version_number"] for v in after] == [3, 2, 1], after
+    finally:
+        try:
+            pw_page.unroute(BATCH_ROUTE)
+        except PlaywrightError:
+            # The page is already gone; cleanup goes on.
+            pass
+        while held:
+            try:
+                held.pop().abort()
+            except PlaywrightError:
+                # The page already aborted the request, or is gone.
+                pass
         cleanup.close()

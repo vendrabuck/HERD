@@ -44,9 +44,16 @@ vi.mock("@xyflow/react", async () => {
 });
 
 // Skip the inventory device re-fetch: hydrate is identity here.
+// Hydration is the identity here, except in a test that sets `real` to run the
+// real batch (issue #1659).
+const hydration = vi.hoisted(() => ({ real: false }));
 vi.mock("@/api/inventory", async () => {
   const actual = await vi.importActual<typeof import("@/api/inventory")>("@/api/inventory");
-  return { ...actual, hydrateCanvasNodes: (d: unknown) => Promise.resolve(d) };
+  return {
+    ...actual,
+    hydrateCanvasNodes: (d: Parameters<typeof actual.hydrateCanvasNodes>[0]) =>
+      hydration.real ? actual.hydrateCanvasNodes(d) : Promise.resolve(d),
+  };
 });
 
 // Issue #1323: captures the browser's props so a test can see whether the
@@ -67,6 +74,10 @@ import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { NODE_KEYBOARD_HELP_READ_ONLY, nodeKeyboardHelp } from "@/lib/canvasConnect";
+import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
+
+// The real setTimeout, captured before any test fakes the timers (issue #1659).
+const realSetTimeout = globalThis.setTimeout;
 
 const TOPO_ID = "topo-1";
 const RES_ID = "res-1";
@@ -161,11 +172,49 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.clearAllMocks();
+  hydration.real = false;
   rfProps.current = null;
   useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
 });
 
 describe("TopologyEditorPage live-edit fork mode", () => {
+  // Issue #1659: the fork's own load waits on the inventory batch too.
+  it("with an inventory batch that never answers, the fork loads at the hydration bound with its stored data and Commit is enabled", async () => {
+    let batchRequests = 0;
+    server.use(
+      ...baseHandlers(makeFork()),
+      http.post("/api/inventory/devices/batch", () => {
+        batchRequests += 1;
+        return new Promise<never>(() => {});
+      }),
+    );
+    hydration.real = true;
+    // Only setTimeout and clearTimeout are faked, and the clock moves only
+    // when the test moves it, so nothing but the bound can end the wait.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      renderPage();
+      for (let i = 0; i < 500 && batchRequests === 0; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+          await new Promise((resolve) => realSetTimeout(resolve, 0));
+        });
+      }
+      expect(batchRequests).toBe(1);
+      await act(() => vi.advanceTimersByTimeAsync(HYDRATION_TIMEOUT_MS - 1));
+      expect(screen.getByRole("button", { name: "Loading fork..." })).toBeDisabled();
+      expect(useTopologyStore.getState().nodes).toEqual([]);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await act(() => vi.advanceTimersByTimeAsync(50));
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitForCanvasReady();
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["fork-node"]);
+    expect(useTopologyStore.getState().nodes[0].data).toMatchObject({ label: "d-fork" });
+    expect(await screen.findByRole("button", { name: "Commit to reservation" })).toBeEnabled();
+  });
+
   it("loads the reservation fork canvas, not the parent topology canvas", async () => {
     server.use(...baseHandlers(makeFork()));
     renderPage();

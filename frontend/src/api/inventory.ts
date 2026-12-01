@@ -3,7 +3,7 @@ import type { Node } from "@xyflow/react";
 import type { Device, DeviceCreate, DeviceUpdate, DeviceFilters } from "@/types/device.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
-import apiClient from "./client";
+import apiClient, { withClientTimeout } from "./client";
 import { fetchAllPages } from "./paging";
 import { detailText, responseDetail } from "@/lib/errors";
 import { isNetworkElement } from "@/lib/canvasNodes";
@@ -53,10 +53,13 @@ const DEVICE_BATCH_LIMIT = 500;
 // Fetch many devices in one round-trip. Ids the caller cannot see, or that no
 // longer exist, are omitted from the response (the server never fails the
 // whole batch over one id), matching how the old per-id GET's 404 was treated.
-async function fetchDevicesBatch(ids: string[]): Promise<Device[]> {
-  const resp = await apiClient.post<{ items: Device[] }>("/inventory/devices/batch", {
-    device_ids: ids,
-  });
+// `signal` aborts the request (hydrateCanvasNodes passes its time bound).
+async function fetchDevicesBatch(ids: string[], signal?: AbortSignal): Promise<Device[]> {
+  const resp = await apiClient.post<{ items: Device[] }>(
+    "/inventory/devices/batch",
+    { device_ids: ids },
+    signal ? { signal } : undefined,
+  );
   return resp.data.items;
 }
 
@@ -65,17 +68,28 @@ async function fetchDevicesBatch(ids: string[]): Promise<Device[]> {
 // the server omits (deleted, or not visible to this user) is simply absent
 // from the result. Rejects if ANY chunk fails: a partial index is exactly the
 // silent-truncation defect this helper exists to prevent (issue #703), so a
-// consumer sees an error state rather than a quietly incomplete map.
-export async function fetchDevicesByIds(ids: string[]): Promise<Device[]> {
+// consumer sees an error state rather than a quietly incomplete map. An
+// optional `signal` is passed to every chunk's request, so aborting it aborts
+// them all.
+export async function fetchDevicesByIds(ids: string[], signal?: AbortSignal): Promise<Device[]> {
   const unique = Array.from(new Set(ids));
   if (unique.length === 0) return [];
   const chunks: string[][] = [];
   for (let i = 0; i < unique.length; i += DEVICE_BATCH_LIMIT) {
     chunks.push(unique.slice(i, i + DEVICE_BATCH_LIMIT));
   }
-  const results = await Promise.all(chunks.map(fetchDevicesBatch));
+  const results = await Promise.all(chunks.map((chunk) => fetchDevicesBatch(chunk, signal)));
   return results.flat();
 }
+
+/**
+ * The client-side limit on the inventory batch behind every canvas the editor
+ * loads (issue #1659): the same bound as the refresh and login calls. Nothing
+ * else on the path sets a timeout (the API client is created without one, and
+ * neither the gateway nor the service sets one), and every canvas load waits
+ * on this call.
+ */
+export const HYDRATION_TIMEOUT_MS = 15000;
 
 // Re-fetch each referenced device and rebuild the canvas nodes' device payload
 // from inventory, so a topology loaded from persisted data is resilient to thin
@@ -90,7 +104,8 @@ export async function fetchDevicesByIds(ids: string[]): Promise<Device[]> {
 // untouched. All unique ids
 // travel in a single POST /inventory/devices/batch (chunked past the server
 // cap) instead of one GET per device, and a failed fetch never throws: every
-// node just keeps its existing data.
+// node just keeps its existing data. The batch is bounded by
+// HYDRATION_TIMEOUT_MS: past it the request is aborted and counts as failed.
 export async function hydrateCanvasNodes(data: CanvasData): Promise<CanvasData> {
   const nodes = data.nodes ?? [];
 
@@ -106,8 +121,13 @@ export async function hydrateCanvasNodes(data: CanvasData): Promise<CanvasData> 
 
   // A failed batch request (outage, 5xx) hydrates nothing but never throws,
   // so every node just keeps its existing data, same as the old per-device
-  // catch behavior. The chunking itself lives in fetchDevicesByIds.
-  const fetched = await fetchDevicesByIds(ids).catch((): Device[] => []);
+  // catch behavior. The chunking itself lives in fetchDevicesByIds. A batch
+  // that has not answered within HYDRATION_TIMEOUT_MS is aborted (issue
+  // #1659): axios rejects it at once, so it fails the same way, and the
+  // canvas load waiting on it goes on with the stored data.
+  const fetched = await withClientTimeout(HYDRATION_TIMEOUT_MS, (signal) =>
+    fetchDevicesByIds(ids, signal),
+  ).catch((): Device[] => []);
   const fresh = new Map<string, Device>();
   for (const device of fetched) fresh.set(device.id, device);
 

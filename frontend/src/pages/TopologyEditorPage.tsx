@@ -749,6 +749,22 @@ function TopologyEditorInner() {
   // ref refuses a second confirm before React has re-rendered the dialog.
   const [restoreLoading, setRestoreLoading] = useState(false);
   const restoreLoadingRef = useRef(false);
+  // Issue #1659: which Restore dialog is open. Bumped each time one opens and
+  // each time one closes, so a restore that settles after the dialog it was
+  // confirmed in has closed (Cancel or Escape) touches no dialog opened since,
+  // for this version or another: its refusal becomes a toast, and its success
+  // closes nothing.
+  const restoreDialogRef = useRef(0);
+  const openRestoreDialog = useCallback((version: TopologyVersion) => {
+    restoreDialogRef.current += 1;
+    setRestoreTarget(version);
+    setBlockingReservations(undefined);
+  }, []);
+  const closeRestoreDialog = useCallback(() => {
+    restoreDialogRef.current += 1;
+    setRestoreTarget(null);
+    setBlockingReservations(undefined);
+  }, []);
   // The stored canvas from before a Restore, kept from its confirm until its
   // canvas lands, and dropped when the restore ends any other way (it fails,
   // or its landing is dropped as superseded) (issues #1342 and #1653). The
@@ -792,14 +808,16 @@ function TopologyEditorInner() {
     [previewVersion, preservedBeforePreview, persistableCanvas],
   );
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  // The stored canvas the edits are compared with; the AI commit's own check
+  // below reads the same one (issue #1659).
+  const unsavedBaseline = storedBeforeRestore
+    ? storedBeforeRestore.canvas
+    : (topology?.canvas_data ?? null);
   const hasUnsavedChanges =
     isAuthenticated &&
     !isLiveEdit &&
     canvasReady &&
-    canvasHasUnsavedEdits(
-      storedBeforeRestore ? storedBeforeRestore.canvas : (topology?.canvas_data ?? null),
-      canvasAtStake,
-    );
+    canvasHasUnsavedEdits(unsavedBaseline, canvasAtStake);
   const unsavedGuard = useUnsavedChangesGuard(hasUnsavedChanges);
 
   // Load canvas data from backend when the source loads. Hydrate each node's
@@ -1750,9 +1768,14 @@ function TopologyEditorInner() {
       restoreLoadingRef.current = true;
       setRestoreLoading(true);
       setStoredBeforeRestore({ canvas: topology?.canvas_data ?? null });
+      // Issue #1659: the dialog this restore was confirmed in. Its outcome
+      // changes dialog state only while that dialog is still the open one.
+      const target = restoreTarget;
+      const dialog = restoreDialogRef.current;
+      const ownDialogOpen = () => restoreDialogRef.current === dialog;
       try {
         const updated = await restoreVersion.mutateAsync({
-          versionId: restoreTarget.id,
+          versionId: target.id,
           body: {
             ...(desc.trim() ? { description: desc.trim() } : {}),
             restore_name: restoreName,
@@ -1764,6 +1787,7 @@ function TopologyEditorInner() {
         // async too, and one that resolves after a later preview or exit is
         // dropped the same way (issue #1653).
         const token = ++previewRequestRef.current;
+        let landed = false;
         if (updated.canvas_data) {
           // Issue #1653: through the same hydration as the initial load, so
           // the restored canvas is the canvas a reload would show (inventory
@@ -1771,6 +1795,7 @@ function TopologyEditorInner() {
           // `deviceNode`), not the raw restore answer.
           await hydrateAndLoadCanvas(updated.canvas_data, (hydrated) => {
             if (previewRequestRef.current !== token) return;
+            landed = true;
             // Issue #1342: the restored canvas, the end of any preview, and
             // the end of storedBeforeRestore commit in one render, so no
             // render compares the restored stored canvas with the canvas it
@@ -1785,13 +1810,20 @@ function TopologyEditorInner() {
             });
           });
         }
-        setRestoreTarget(null);
-        setBlockingReservations(undefined);
-        if (previewRequestRef.current === token) {
-          setPreservedBeforePreview(null);
-          setPreviewVersion(null);
+        if (ownDialogOpen()) closeRestoreDialog();
+        // Issue #1659: the toast says what is on screen. A restore whose
+        // landing was dropped (a preview or Exit came first) or whose answer
+        // carried no canvas loaded nothing: any preview and the canvas kept
+        // for its Exit stay as they are.
+        if (landed) {
+          toast.success(`Restored v${target.version_number}`);
+        } else if (updated.canvas_data) {
+          toast(
+            `Restored v${target.version_number}, but another canvas was opened before it loaded; the canvas on screen is not the restored one`,
+          );
+        } else {
+          toast(`Restored v${target.version_number}, which has no canvas; the canvas on screen was not changed`);
         }
-        toast.success(`Restored v${restoreTarget.version_number}`);
       } catch (err) {
         const blocked = restoreBlockedDetail(err);
         const rows = (blocked?.reservations ?? [])
@@ -1801,8 +1833,13 @@ function TopologyEditorInner() {
             status: typeof r.status === "string" ? r.status : "",
             ...(typeof r.end_time === "string" ? { end_time: r.end_time } : {}),
           }));
-        if (rows.length > 0) {
+        if (rows.length > 0 && ownDialogOpen()) {
           setBlockingReservations(rows);
+        } else if (rows.length > 0) {
+          // Issue #1659: the dialog that would list the reservations is gone.
+          toast.error(
+            `Restore of v${target.version_number} refused: the topology is in use by ${rows.length} active reservation${rows.length === 1 ? "" : "s"}`,
+          );
         } else {
           toast.error(errorDetail(err, "Restore failed"));
         }
@@ -1812,7 +1849,7 @@ function TopologyEditorInner() {
         setStoredBeforeRestore(null);
       }
     },
-    [restoreTarget, id, topology, restoreVersion, loadCanvasAndClearRouteProblems],
+    [restoreTarget, id, topology, restoreVersion, loadCanvasAndClearRouteProblems, closeRestoreDialog],
   );
 
   if (isLoading) {
@@ -2181,7 +2218,7 @@ function TopologyEditorInner() {
             // guard's last render has not seen yet.
             const after = useTopologyStore.getState();
             const restAtStake = canvasHasUnsavedEdits(
-              topology?.canvas_data ?? null,
+              unsavedBaseline,
               persistableCanvasOf(
                 after.nodes,
                 after.edges.map(stripTransientEdgeFields),
@@ -2266,10 +2303,7 @@ function TopologyEditorInner() {
             topologyId={id}
             onClose={() => setShowHistory(false)}
             onPreview={handlePreviewVersion}
-            onRestore={(v) => {
-              setRestoreTarget(v);
-              setBlockingReservations(undefined);
-            }}
+            onRestore={openRestoreDialog}
             onCompare={(a, b) => setDiffPair({ a, b })}
             previewVersionId={previewVersion?.id ?? null}
           />
@@ -2294,10 +2328,7 @@ function TopologyEditorInner() {
         <RestoreConfirmDialog
           open={!!restoreTarget}
           version={restoreTarget}
-          onClose={() => {
-            setRestoreTarget(null);
-            setBlockingReservations(undefined);
-          }}
+          onClose={closeRestoreDialog}
           onConfirm={handleRestoreConfirm}
           isPending={restoreVersion.isPending || restoreLoading}
           blockingReservations={blockingReservations}
