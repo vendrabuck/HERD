@@ -158,12 +158,13 @@ def test_tgz_stops_at_budget():
     budget afterwards, so through it the output is the same whether or not the
     loop broke. Read directly, the second member's header proves it was read.
     """
-    # Budget of 5 chars: the first text member fills it, the second is never read.
+    # Budget of 5 chars: the first member's header alone passes it, so none of that
+    # member's data is read (issue #1648), and the second member is never read.
     data = _make_tgz([("a.txt", b"first member text"), ("b.txt", b"second member text")])
     out = _extract_tgz(data, remaining_budget=5)
-    # Only the first member contributed; the loop broke before the second. (The child
+    # Only the first member's header; the loop broke before the second. (The child
     # returns the same text cut one character past the budget; _extract_tgz checked.)
-    assert out == "--- a.txt ---\nfirst member text"
+    assert out == "--- a.txt ---\n"
     assert "--- b.txt ---" not in out
 
 
@@ -381,21 +382,24 @@ def test_tgz_member_larger_than_the_read_bound_extracts_whole(monkeypatch):
     assert result[0].truncated is False
 
 
-def test_tgz_member_larger_than_the_budget_is_read_to_the_same_cut():
-    """A member over the remaining budget is read to budget plus 1024 bytes, no further.
+def test_tgz_member_larger_than_the_budget_is_read_one_character_past_it():
+    """A member over the remaining budget is read to one character past the budget left
+    after its header, no further (issue #1648; before, to the budget plus 1024 bytes).
 
     The cut is over the read bound and is not a multiple of the member chunk, so the
-    chunked read must stop inside a chunk at the byte a single read stopped at.
+    chunked read must stop inside a chunk at that character.
     """
     content = _numbered_lines(3_000_000)
     budget = 2_000_000
-    cut = budget + 1024
+    header = "--- big.log ---\n"
+    cut = budget + 1 - len(header)
     assert MAX_TAR_READ_BYTES < cut < len(content)
     assert cut % _tgz_child._MEMBER_READ_CHUNK_BYTES != 0
 
     out = _extract_tgz(_make_tgz([("big.log", content)]), remaining_budget=budget)
 
-    assert out == "--- big.log ---\n" + content[:cut].decode("ascii")
+    assert out == header + content[:cut].decode("ascii")
+    assert len(out) == budget + 1
 
 
 def test_tgz_second_member_is_cut_by_what_the_first_member_used():
@@ -403,12 +407,14 @@ def test_tgz_second_member_is_cut_by_what_the_first_member_used():
     second = _numbered_lines(300_000)
     budget = 1000
     first_chunk = "--- a.txt ---\n" + first.decode("ascii")
-    cut = budget - len(first_chunk) + 1024
+    second_header = "\n\n--- b.txt ---\n"
+    cut = budget + 1 - len(first_chunk) - len(second_header)
     assert 0 < cut < len(second)
 
     out = _extract_tgz(_make_tgz([("a.txt", first), ("b.txt", second)]), remaining_budget=budget)
 
-    assert out == first_chunk + "\n\n" + "--- b.txt ---\n" + second[:cut].decode("ascii")
+    assert out == first_chunk + second_header + second[:cut].decode("ascii")
+    assert len(out) == budget + 1
 
 
 # A gzip member header: magic, deflate, no flags, no mtime, no extra flags, unknown OS.
@@ -654,7 +660,8 @@ def test_tgz_walk_ends_at_a_text_member_after_the_budget_and_not_before(monkeypa
     end = b"\0" * 1024
 
     stopped_by_the_budget = gzip.compress(first + _member_bytes("b.txt", b"x") + empties + end)
-    assert _walk(stopped_by_the_budget, remaining_budget=5) == "--- a.txt ---\nfirst member text"
+    # The header alone passes the budget, so none of a.txt's data is read (issue #1648).
+    assert _walk(stopped_by_the_budget, remaining_budget=5) == "--- a.txt ---\n"
 
     no_text_member_follows = gzip.compress(first + empties + end)
     with pytest.raises(ExtractionError) as exc:
@@ -1627,16 +1634,21 @@ def test_tgz_run_of_small_headers_reaches_the_ceiling_before_tarfile_recurses(st
 
 
 def test_tgz_member_cut_inside_a_utf8_character_decodes_as_utf8():
-    """The review's shape: an `a` and then e-acute, cut by the default budget inside a
-    character. Before #1201 the whole member came back as Latin-1 mojibake."""
+    """The review's shape: an `a` and then e-acute, cut by the default budget. Every
+    chunk of the read ends inside a two-byte character, the last one included, where the
+    read stops. Before #1201 the whole member came back as Latin-1 mojibake; since #1648
+    it is read to one character past the budget, not to a byte count."""
     content = b"a" + "é".encode() * 100_000
     budget = 80_000
-    cut = budget + 1024
-    assert (cut - 1) % 2 == 1  # the cut is inside a two-byte character
+    header = "--- u.txt ---\n"
+    chunk = _tgz_child._MEMBER_READ_CHUNK_BYTES
+    want = budget + 1 - len(header)
+    # The read stops in the third chunk, whose end is inside a character.
+    assert 1 + 2 * (want - 1) > 2 * chunk and (3 * chunk - 1) % 2 == 1
 
     out = _extract_tgz(_make_tgz([("u.txt", content)]), remaining_budget=budget)
 
-    assert out == "--- u.txt ---\na" + "é" * ((cut - 1) // 2)
+    assert out == header + "a" + "é" * (want - 1)
 
 
 _MULTIBYTE = {"2-byte": "é", "3-byte": "日", "4-byte": "\U0001f600"}
@@ -1644,40 +1656,50 @@ _MULTIBYTE = {"2-byte": "é", "3-byte": "日", "4-byte": "\U0001f600"}
 
 @pytest.mark.parametrize("char", _MULTIBYTE.values(), ids=_MULTIBYTE)
 def test_tgz_member_cut_at_every_byte_of_a_character_keeps_the_whole_characters(char):
+    """The read stops at the end of its first chunk with that chunk ending at each byte
+    of a character: the held-back bytes can start a character, so they are dropped and
+    the text stays UTF-8."""
     encoded = char.encode()
     budget = 1000
-    cut = budget + 1024
+    header = "--- u.txt ---\n"
+    want = budget + 1 - len(header)
+    cut = _tgz_child._MEMBER_READ_CHUNK_BYTES
     for inside in range(len(encoded)):
         lead = (cut - inside) % len(encoded)
-        content = b"a" * lead + encoded * 2000
+        content = b"a" * lead + encoded * (cut // len(encoded) + 100)
         assert (cut - lead) % len(encoded) == inside
 
         out = _extract_tgz(_make_tgz([("u.txt", content)]), remaining_budget=budget)
 
-        assert out == "--- u.txt ---\n" + "a" * lead + char * ((cut - lead) // len(encoded))
+        assert out == header + ("a" * lead + char * cut)[:want]
 
 
 def test_tgz_cut_member_that_is_not_utf8_still_falls_back_to_latin1():
     content = b"\xe9" * 5000
     out = _extract_tgz(_make_tgz([("l.txt", content)]), remaining_budget=1000)
-    assert out == "--- l.txt ---\n" + "é" * 2024
+    # One character past the budget left after the 14-character header.
+    assert out == "--- l.txt ---\n" + "é" * 987
 
 
 def test_tgz_cut_ending_in_a_cesu8_surrogate_falls_back_to_latin1():
-    """A cut whose held-back tail can never start a UTF-8 character: the incremental
-    decoder BUFFERS a CESU-8 surrogate lead pair (ED A0) rather than raising, so the
-    whole-character path would drop it silently. The member falls back to Latin-1
-    instead, so those bytes are not lost (issue #1201 review finding 5)."""
+    """A read that stops with a held-back tail that can never start a UTF-8 character:
+    the incremental decoder BUFFERS a CESU-8 surrogate lead pair (ED A0) at the end of
+    a chunk rather than raising, so the whole-character path would drop it silently.
+    The member falls back to Latin-1 instead, as it does read whole (issue #1201 review
+    finding 5). The first chunk holds far more than the budget's characters, so the
+    read stops there, with the pair held."""
     budget = 1000
-    cut = budget + 1024
-    content = b"a" * (cut - 2) + b"\xed\xa0" + b"a" * 2000
-    assert content[:cut].endswith(b"\xed\xa0") and len(content) > cut
+    header = "--- c.txt ---\n"
+    want = budget + 1 - len(header)
+    chunk = _tgz_child._MEMBER_READ_CHUNK_BYTES
+    content = "é".encode() * ((chunk - 2) // 2) + b"\xed\xa0" + b"a" * 2000
+    assert content[:chunk].endswith(b"\xed\xa0") and len(content) > chunk
 
     out = _extract_tgz(_make_tgz([("c.txt", content)]), remaining_budget=budget)
 
-    assert out == "--- c.txt ---\n" + content[:cut].decode("latin-1")
-    # Not the silent-drop path, which would lose the two surrogate bytes.
-    assert out != "--- c.txt ---\n" + "a" * (cut - 2)
+    assert out == header + content[:want].decode("latin-1")
+    # Not the silent-drop path, which would keep the e-acutes as UTF-8.
+    assert out != header + "é" * want
 
 
 def test_tgz_whole_member_ending_inside_a_character_is_read_as_latin1():
