@@ -15,6 +15,9 @@ import { NodeChangeset, type Node } from "@xyflow/react";
  * of edit Save stores that the diff of nodes and lines alone missed (a move, a
  * rename, a line's layer) must read as unsaved, an edit put back must read as
  * clean, and a Save must leave nothing unsaved.
+ *
+ * Issue #1655 on the same real load path: a Save sends no React Flow view
+ * state, and a stored row that holds some opens without it.
  */
 
 const { toastSuccess } = vi.hoisted(() => ({ toastSuccess: vi.fn() }));
@@ -118,7 +121,7 @@ function inventoryDevice(id: string, name: string, deviceType: string) {
     status: "AVAILABLE",
     topology_type: "PHYSICAL",
     template_icon: null,
-    connection_type: null,
+    connection_type: deviceType === "Layer 3 Switch" ? "Layer 3 Switch" : null,
     serial_number: `SN-${id}`,
     created_at: "2026-05-01T00:00:00Z",
   };
@@ -135,6 +138,20 @@ const TOPOLOGY = {
 
 let stored: CanvasData = STORED;
 let puts: CanvasData[] = [];
+// The canvas History's version 1 holds.
+let restoreAnswer: CanvasData = STORED;
+
+const VERSION_1 = {
+  id: "v-1",
+  topology_id: TOPO_ID,
+  version_number: 1,
+  name: "Real canvas topology",
+  description: "first save",
+  created_by: "u",
+  author_name: "u",
+  created_at: "2026-05-02T00:00:00Z",
+  restored_from_id: null,
+};
 
 function handlers() {
   return [
@@ -158,6 +175,12 @@ function handlers() {
       HttpResponse.json({ results: [{ reachable: false, hop_count: 0, paths: [] }] }),
     ),
     http.get("/api/ai/status", () => HttpResponse.json({ enabled: false })),
+    http.get(`/api/cabling/topologies/${TOPO_ID}/versions`, () =>
+      HttpResponse.json({ items: [VERSION_1], total: 1, skip: 0, limit: 500 }),
+    ),
+    http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>
+      HttpResponse.json({ ...VERSION_1, canvas_data: restoreAnswer }),
+    ),
   ];
 }
 
@@ -276,6 +299,7 @@ afterAll(() => {
 
 beforeEach(() => {
   stored = STORED;
+  restoreAnswer = STORED;
   puts = [];
   server.use(...handlers());
   act(() => useAuthStore.getState().setTokens("access-1", "refresh-1"));
@@ -335,29 +359,113 @@ describe("TopologyEditorPage unsaved changes on the real canvas: clean on load (
     expect(beforeUnloadPrevented()).toBe(false);
   });
 
-  it("the canvas the editor itself saved (with React Flow's fields in it) reads clean when opened again", async () => {
+  it("a Save sends no React Flow view field on any node or line, and the saved canvas reads clean when opened again (issue #1655)", async () => {
     const first = await openLoaded();
     act(() =>
       useTopologyStore.getState().onNodesChange(
         new NodeChangeset<Node<CanvasNodeData>>([
           { id: "n-a", type: "select", selected: true },
           { id: "n-b", type: "dimensions", dimensions: { width: 180, height: 90 }, setAttributes: true },
+          { id: "n-v", type: "position", position: { x: 150, y: 260.75 }, dragging: true },
         ]),
       ),
     );
+    act(() =>
+      useTopologyStore
+        .getState()
+        .onNodesChange(new NodeChangeset<Node<CanvasNodeData>>([{ id: "n-v", type: "position", dragging: false }])),
+    );
+    // The store holds React Flow's fields ...
+    expect(storeNode("n-a").selected).toBe(true);
+    expect(storeNode("n-b")).toMatchObject({ width: 180, measured: { width: 180, height: 90 } });
+    expect(storeNode("n-v").dragging).toBe(false);
     save();
     await waitFor(() => expect(puts).toHaveLength(1));
-    // What a save stores carries what the store held, React Flow's fields too.
+    // ... and the PUT carries none of them, on any node or line.
+    expect(puts[0].nodes).toHaveLength(3);
+    for (const n of puts[0].nodes) {
+      for (const key of ["selected", "dragging", "measured", "width", "height", "resizing"]) {
+        expect(n).not.toHaveProperty(key);
+      }
+    }
+    for (const e of puts[0].edges) {
+      for (const key of ["selected", "animated", "style", "zIndex"]) expect(e).not.toHaveProperty(key);
+    }
+    // Everything Save keeps is still there.
     expect(puts[0].nodes.find((n) => n.id === "n-b")).toMatchObject({
       type: "deviceNode",
-      width: 180,
-      measured: { width: 180, height: 90 },
+      position: { x: 300.333, y: 40 },
+      data: { label: "spine-b", l3: STORED.nodes[1].data.l3 },
     });
     first.unmount();
     useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
 
     await openLoaded();
     expect(beforeUnloadPrevented()).toBe(false);
+  });
+
+  it("a Save after only selecting, dragging a node back, and a re-measure sends the same canvas as the Save before it (issue #1655)", async () => {
+    await openLoaded();
+    save();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+
+    act(() =>
+      useTopologyStore.getState().onNodesChange(
+        new NodeChangeset<Node<CanvasNodeData>>([
+          { id: "n-b", type: "select", selected: true },
+          { id: "n-a", type: "dimensions", dimensions: { width: 181.5, height: 77 }, setAttributes: true },
+          { id: "n-v", type: "position", position: { x: 400, y: 10 }, dragging: true },
+        ]),
+      ),
+    );
+    moveNode("n-v", { x: 150, y: 260.75 });
+    save();
+    await waitFor(() => expect(puts).toHaveLength(2));
+    // Byte-equal, so cabling's update_topology sees no canvas change and
+    // appends no version (TOPO-TVER-1).
+    expect(JSON.stringify(puts[1])).toBe(JSON.stringify(puts[0]));
+  });
+
+  it("a stored canvas that holds React Flow's view state opens with nothing selected (issue #1655)", async () => {
+    stored = {
+      ...STORED,
+      nodes: STORED.nodes.map((n) => ({ ...n, selected: true, measured: { width: 999, height: 999 }, dragging: false })),
+      edges: STORED.edges.map((e) => ({ ...e, selected: true })),
+    };
+    await openLoaded();
+    expect(useTopologyStore.getState().nodes.some((n) => n.selected)).toBe(false);
+    expect(useTopologyStore.getState().edges.some((e) => e.selected)).toBe(false);
+    // React Flow measured each node again (120 by 60 here), not the stored size.
+    expect(storeNode("n-b").measured).toEqual({ width: 120, height: 60 });
+    expect(screen.getByText("Select two devices to connect them")).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "New destination" })).not.toBeInTheDocument();
+    expect(beforeUnloadPrevented()).toBe(false);
+
+    // The control: the switch selected on the live canvas opens its Routing panel.
+    act(() =>
+      useTopologyStore
+        .getState()
+        .onNodesChange(new NodeChangeset<Node<CanvasNodeData>>([{ id: "n-b", type: "select", selected: true }])),
+    );
+    expect(await screen.findByRole("textbox", { name: "New destination" })).toBeInTheDocument();
+  });
+
+  it("Exit preview puts back the selection the live canvas had (the load's view-state drop does not reach it)", async () => {
+    await openLoaded();
+    act(() =>
+      useTopologyStore
+        .getState()
+        .onNodesChange(new NodeChangeset<Node<CanvasNodeData>>([{ id: "n-a", type: "select", selected: true }])),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    const v1Row = (await screen.findByText("v1")).closest("div.px-4") as HTMLElement;
+    fireEvent.click(within(v1Row).getByRole("button", { name: "View" }));
+    const exit = await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+    expect(useTopologyStore.getState().nodes.some((n) => n.selected)).toBe(false);
+
+    fireEvent.click(exit);
+    await waitFor(() => expect(storeNode("n-a").selected).toBe(true));
   });
 });
 

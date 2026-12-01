@@ -1,4 +1,5 @@
 import { hydrateCanvasNodes } from "@/api/inventory";
+import { withoutViewState } from "@/lib/canvasPersist";
 import type { CanvasData } from "@/types/topology.types";
 
 /**
@@ -16,6 +17,11 @@ import type { CanvasData } from "@/types/topology.types";
  * existing data internally), so the catch here is belt-and-braces for a
  * rejection above that, kept only so this helper stays provably equivalent
  * to the load path it replaces.
+ *
+ * Both branches also drop React Flow's view state (`withoutViewState`, issue
+ * #1655), so a row saved with a node selected does not open it selected. Exit
+ * preview loads the canvas it preserved without this wrapper and keeps the
+ * selection it had.
  */
 export async function hydrateAndLoadCanvas(
   canvas: CanvasData,
@@ -23,8 +29,8 @@ export async function hydrateAndLoadCanvas(
 ): Promise<void> {
   try {
     const hydrated = await hydrateCanvasNodes(canvas);
-    loadCanvas(hydrated);
+    loadCanvas(withoutViewState(hydrated));
   } catch {
-    loadCanvas(canvas);
+    loadCanvas(withoutViewState(canvas));
   }
 }

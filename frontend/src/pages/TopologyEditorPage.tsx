@@ -43,8 +43,8 @@ import {
   isDeviceNode,
   collectCanvasDeviceIds,
   canvasHasL3Intent,
-  persistableCanvasNodes,
 } from "@/lib/canvasNodes";
+import { persistableCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
 import {
   connectionRefusal,
   connectSelectedState,
@@ -204,49 +204,6 @@ const NODE_ARIA_LABEL_CONFIG_READ_ONLY = {
 // has a placeholder. A drop of one stays silent, as it always was.
 const DUPLICATE_PLACEHOLDER_MESSAGE =
   "This template already has a placeholder: change its instance count instead";
-
-// React Flow annotates edges it manages as a controlled component with its
-// own transient fields (selected, animated, style, zIndex); none of these
-// are application data HERD ever intentionally sets (LayerEdge computes its
-// own styling from `data`, never from `edge.style`). Persisting them is a
-// real bug, not a cosmetic one (issue #517 review item 1): a bundle that
-// picked up `selected: true` via a click has no way for React Flow to ever
-// ask for it to be cleared again (see groupEdgesForRender's doc comment), so
-// without this strip a save could bake a stale `selected: true` into
-// canvas_data and a later reload would render that edge pre-selected.
-// Issue #1066: `data.serverInvalidReason` is render-only too (the editor
-// overlays it on React Flow's copies, never the store); stripping it here as
-// well means no path can carry it into canvas_data.
-function stripTransientEdgeFields(edge: Edge<LayerEdgeData>): Edge<LayerEdgeData> {
-  const { selected: _selected, animated: _animated, style: _style, zIndex: _zIndex, ...rest } = edge;
-  return stripServerEdgeProblem(rest);
-}
-
-// The canvas as a save would send it: dynamic placeholders and the lines
-// touching them left out (they are a reserve-time planning aid, never
-// persisted), and every device node narrowed to what a device node needs.
-// `edges` must already be stripped of React Flow's transient fields.
-function persistableCanvasOf(
-  nodes: Node<CanvasNodeData>[],
-  edges: Edge<LayerEdgeData>[],
-  selectedEdgeLayer: CanvasData["selectedEdgeLayer"],
-): CanvasData {
-  const placeholderIds = new Set(nodes.filter(isDynamicPlaceholder).map((n) => n.id));
-  const keptNodes = placeholderIds.size === 0 ? nodes : nodes.filter((n) => !placeholderIds.has(n.id));
-  return {
-    // Hardening: reduce every device node's `data.device` to what a device
-    // node actually needs (persistableCanvasNodes/persistableDevice in
-    // lib/canvasNodes.ts) before it is ever sent to the server. The
-    // runtime store keeps the full Device for display; only what gets
-    // persisted here is narrowed.
-    nodes: persistableCanvasNodes(keptNodes),
-    edges:
-      placeholderIds.size === 0
-        ? edges
-        : edges.filter((e) => !placeholderIds.has(e.source) && !placeholderIds.has(e.target)),
-    selectedEdgeLayer,
-  };
-}
 
 const LAYER_DESCRIPTIONS: Record<EdgeLayerType, string> = {
   L1: "Physical / fiber",

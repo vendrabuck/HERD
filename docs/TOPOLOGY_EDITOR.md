@@ -263,7 +263,7 @@ The canvas is persisted by the cabling service under `/cabling/topologies/{id}`;
 
 ## Version history
 
-Every save writes a new version unless the canvas is byte-identical to the previous save, so you can roll back without cluttering the list with no-op entries.
+Every save writes a new version unless the canvas is the same as the stored one, so you can roll back without cluttering the list with no-op entries. Save does not store which devices are selected, a drag in progress, or the size a device is drawn at, so selecting, zooming, or dragging a device back where it was never makes a version on its own (issue #1655). A topology last saved from the editor before that change gets one extra version on its next save, as the drawn sizes it stored are dropped.
 
 - Open the **History** sidebar from the toolbar to see the full version list (newest first), with the author name and saved timestamp.
 - **View** opens a version in a read-only view so you can check the state before restoring; the button reads **Previewing** while that version is open.

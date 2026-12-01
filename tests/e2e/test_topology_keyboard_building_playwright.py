@@ -15,9 +15,10 @@ element.
 The effect is asserted through the API read-back, not the DOM: the saved
 canvas holds both devices at different positions (repeated adds at one centre
 must not stack) and exactly one line between them carrying the two chosen
-port names. The whole journey runs under a `JourneyWatch`
-(`tests/e2e/editor_checks.py`), so a console error or a failed same-origin
-request at any step fails it.
+port names, and none of React Flow's view state on a node or the line, though
+both nodes were selected at Save (issue #1655); reopened, nothing is selected.
+The whole journey runs under a `JourneyWatch` (`tests/e2e/editor_checks.py`),
+so a console error or a failed same-origin request at any step fails it.
 
 It is part of the per-PR smoke pass (marker `smoke`, issue #1303), so it must
 never skip: the `device_pair` fixture creates, through the API, a no-op
@@ -223,5 +224,25 @@ def test_keyboard_only_add_two_devices_connect_and_save(pw_page, device_pair):
             assert handles == expected, (handles, node_a["position"], node_b["position"])
         assert edge["data"]["source_port_name"] == port_a["name"]
         assert edge["data"]["target_port_name"] == port_b["name"]
+
+        # Issue #1655: both devices were selected when Save was pressed, and
+        # React Flow had measured both; the stored canvas holds none of its view
+        # state on a node or the line.
+        for node in nodes:
+            leaked = sorted(
+                {"selected", "dragging", "resizing", "measured", "width", "height"} & set(node)
+            )
+            assert not leaked, (node["id"], leaked)
+        leaked_edge = sorted({"selected", "animated", "style", "zIndex"} & set(edge))
+        assert not leaked_edge, leaked_edge
+
+        # Reopened, the canvas has nothing selected.
+        pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+        wait_canvas_ready(pw_page)
+        expect(pw_page.locator(".react-flow__node")).to_have_count(2, timeout=WAIT_MS)
+        expect(pw_page.locator(".react-flow__node.selected")).to_have_count(0)
+        expect(pw_page.locator("#connect-selected-note")).to_have_text(
+            "Select two devices to connect them", timeout=WAIT_MS
+        )
     finally:
         cleanup.close()

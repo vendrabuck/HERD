@@ -47,6 +47,76 @@ describe("hydrateAndLoadCanvas", () => {
     expect(loadCanvas).toHaveBeenCalledWith(canvas);
   });
 
+  // Issue #1655: a row saved before the persist path dropped React Flow's view
+  // state can hold it; the load drops it on both branches, so nothing opens
+  // selected, and keeps every other key.
+  const viewed: CanvasData = {
+    nodes: [
+      {
+        id: "n0",
+        type: "deviceNode",
+        position: { x: 4, y: 8 },
+        sourcePosition: "right",
+        data: { device: { id: "dev-1" }, label: "dev-1", topologyType: "PHYSICAL" },
+        selected: true,
+        dragging: false,
+        resizing: false,
+        measured: { width: 120, height: 60 },
+        width: 120,
+        height: 60,
+      },
+    ] as unknown as CanvasData["nodes"],
+    edges: [
+      {
+        id: "e0",
+        source: "n0",
+        target: "n0",
+        sourceHandle: "right",
+        type: "layerEdge",
+        data: { layer: "L1" },
+        selected: true,
+        animated: true,
+        style: { stroke: "red" },
+        zIndex: 3,
+      },
+    ] as unknown as CanvasData["edges"],
+    selectedEdgeLayer: "L3",
+  };
+  const withoutView: CanvasData = {
+    nodes: [
+      {
+        id: "n0",
+        type: "deviceNode",
+        position: { x: 4, y: 8 },
+        sourcePosition: "right",
+        data: { device: { id: "dev-1" }, label: "dev-1", topologyType: "PHYSICAL" },
+      },
+    ] as unknown as CanvasData["nodes"],
+    edges: [
+      { id: "e0", source: "n0", target: "n0", sourceHandle: "right", type: "layerEdge", data: { layer: "L1" } },
+    ] as unknown as CanvasData["edges"],
+    selectedEdgeLayer: "L3",
+  };
+
+  it("drops React Flow's view state from the hydrated canvas before loading it (issue #1655)", async () => {
+    hydrateCanvasNodesMock.mockResolvedValue(viewed);
+    const loadCanvas = vi.fn();
+
+    await hydrateAndLoadCanvas(canvas, loadCanvas);
+
+    expect(loadCanvas).toHaveBeenCalledTimes(1);
+    expect(loadCanvas.mock.calls[0][0]).toStrictEqual(withoutView);
+  });
+
+  it("drops React Flow's view state on the fallback branch too (issue #1655)", async () => {
+    hydrateCanvasNodesMock.mockRejectedValue(new Error("boom"));
+    const loadCanvas = vi.fn();
+
+    await hydrateAndLoadCanvas(viewed, loadCanvas);
+
+    expect(loadCanvas.mock.calls[0][0]).toStrictEqual(withoutView);
+  });
+
   it("never throws even when hydration rejects", async () => {
     hydrateCanvasNodesMock.mockRejectedValue(new Error("network down"));
 
