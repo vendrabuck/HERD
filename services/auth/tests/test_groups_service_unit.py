@@ -5,6 +5,7 @@ import uuid
 import pytest
 from app.database import Base
 from app.models.group import GroupMember
+from app.schemas.group import GroupUpdateRequest
 from app.services.auth_service import create_user
 from app.services.group_service import (
     UnknownUsersError,
@@ -126,9 +127,20 @@ async def test_get_group_by_name_found():
 async def test_update_group_partial_fields():
     async with TestSessionLocal() as db:
         group = await _make_group(db, "Original")
-        updated = await update_group(db, group, name="Renamed", description=None)
+        updated = await update_group(db, group, GroupUpdateRequest(name="Renamed"))
         assert updated.name == "Renamed"
         assert updated.description == "Original description"
+
+
+@pytest.mark.asyncio
+async def test_update_group_explicit_null_description_clears_it():
+    """issue #1654: an omitted description is kept, an explicit null clears it."""
+    async with TestSessionLocal() as db:
+        group = await _make_group(db, "Clear")
+        kept = await update_group(db, group, GroupUpdateRequest(name="Clear"))
+        assert kept.description == "Clear description"
+        cleared = await update_group(db, kept, GroupUpdateRequest(description=None))
+        assert (cleared.name, cleared.description) == ("Clear", None)
 
 
 @pytest.mark.asyncio
@@ -136,7 +148,9 @@ async def test_update_group_with_modified_by():
     async with TestSessionLocal() as db:
         group = await _make_group(db, "Mod")
         modifier = uuid.uuid4()
-        updated = await update_group(db, group, name=None, description="new", modified_by=modifier)
+        updated = await update_group(
+            db, group, GroupUpdateRequest(description="new"), modified_by=modifier
+        )
         assert updated.modified_by == modifier
 
 
@@ -146,7 +160,7 @@ async def test_update_group_duplicate_name():
         await _make_group(db, "Taken")
         group2 = await _make_group(db, "Other")
         with pytest.raises(IntegrityError):
-            await update_group(db, group2, name="Taken", description=None)
+            await update_group(db, group2, GroupUpdateRequest(name="Taken"))
 
 
 # --- delete_group ---

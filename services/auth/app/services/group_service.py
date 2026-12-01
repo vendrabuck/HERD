@@ -9,6 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.group import GroupMember, UserGroup
 from app.models.user import User
+from app.schemas.group import GroupUpdateRequest
 
 logger = logging.getLogger(__name__)
 
@@ -46,14 +47,14 @@ async def get_group_by_id(db: AsyncSession, group_id: uuid.UUID) -> UserGroup | 
 async def update_group(
     db: AsyncSession,
     group: UserGroup,
-    name: str | None,
-    description: str | None,
+    data: GroupUpdateRequest,
     modified_by: uuid.UUID | None = None,
 ) -> UserGroup:
-    if name is not None:
-        group.name = name
-    if description is not None:
-        group.description = description
+    # Only the fields the body names change: an omitted field is kept, and an
+    # explicit null description clears it (issue #1654; the group page sends null
+    # for a blank description). A null name is refused by the schema.
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(group, field, value)
     if modified_by is not None:
         group.modified_by = modified_by
     try:

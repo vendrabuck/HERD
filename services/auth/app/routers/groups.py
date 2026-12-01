@@ -116,9 +116,7 @@ async def update_group_endpoint(
     if not group:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     try:
-        updated = await update_group(
-            db, group, body.name, body.description, modified_by=current_user.id
-        )
+        updated = await update_group(db, group, body, modified_by=current_user.id)
     except IntegrityError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

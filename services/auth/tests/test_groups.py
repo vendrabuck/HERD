@@ -207,6 +207,43 @@ async def test_update_group_duplicate_name(admin_client):
     group_id = create_resp.json()["id"]
     resp = await admin_client.put(f"/groups/{group_id}", json={"name": "First"})
     assert resp.status_code == 409
+    assert resp.json()["detail"] == "A group with this name already exists"
+    assert (await admin_client.get(f"/groups/{group_id}")).json()["name"] == "Second"
+
+
+@pytest.mark.asyncio
+async def test_update_group_null_description_clears_it(admin_client):
+    """issue #1654: the group page sends the name and a null description for a
+    blank field. The null clears the description (it used to answer 200 and keep
+    the text); a fresh read answers the cleared value."""
+    create_resp = await _create_group(admin_client, name="Desc Group", description="old text")
+    group_id = create_resp.json()["id"]
+    resp = await admin_client.put(
+        f"/groups/{group_id}", json={"name": "Desc Group", "description": None}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["description"] is None
+    assert (await admin_client.get(f"/groups/{group_id}")).json()["description"] is None
+
+
+@pytest.mark.asyncio
+async def test_update_group_explicit_null_name_is_422_and_changes_nothing(admin_client):
+    """issue #1654: name is a NOT NULL column. A null used to answer 200 and change
+    nothing; it is refused by name, and nothing is written."""
+    create_resp = await _create_group(admin_client, name="Keep Name", description="kept")
+    group_id = create_resp.json()["id"]
+    before = (await admin_client.get(f"/groups/{group_id}")).json()
+    resp = await admin_client.put(
+        f"/groups/{group_id}", json={"name": None, "description": "changed"}
+    )
+    assert resp.status_code == 422
+    assert [(e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
+        (
+            ["body", "name"],
+            "Value error, name cannot be null; omit the field to leave it unchanged",
+        )
+    ]
+    assert (await admin_client.get(f"/groups/{group_id}")).json() == before
 
 
 @pytest.mark.asyncio
@@ -414,7 +451,7 @@ async def test_update_group_partial_name_only(admin_client):
     resp = await admin_client.put(f"/groups/{group_id}", json={"name": "Renamed"})
     assert resp.status_code == 200
     assert resp.json()["name"] == "Renamed"
-    # description unchanged (None sent, so not updated)
+    # description omitted, so kept (an explicit null would clear it, issue #1654)
     assert resp.json()["description"] == "Original"
 
 

@@ -55,7 +55,7 @@ export interface TemplateUpdate {
   hypervisor_id?: string | null;
   exclusive?: boolean;
   icon?: string | null;
-  description?: string;
+  description?: string | null;
   vendor?: string;
   model?: string;
   part_number?: string | null;

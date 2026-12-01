@@ -258,6 +258,42 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
     await waitFor(() => expect(mockToastSuccess).toHaveBeenCalledWith("Template updated"));
   });
 
+  // Issue #1654: the whole update body of an untouched existing template; a
+  // test that clears one field compares against this with that field changed.
+  const UNTOUCHED_BODY = {
+    name: "Edge Router",
+    driver_id: "d1",
+    hypervisor_id: null,
+    exclusive: true,
+    icon: null,
+    description: "existing description",
+    vendor: "Cisco",
+    model: "ISR4451",
+    part_number: "ISR4451-X/K9",
+    sections: EXISTING_DEVICE_TEMPLATE.sections,
+    poll_interval_seconds: 60,
+  };
+
+  it("an untouched description is sent as stored, with every other key as stored (#1654)", async () => {
+    renderEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(selectSave());
+    await waitFor(() => expect(mockUpdateTemplate.mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mockUpdateTemplate.mutateAsync.mock.calls[0][0]).toEqual({ id: "tmpl-1", data: UNTOUCHED_BODY });
+  });
+
+  it("clearing the description on edit sends null and leaves every other key as before (#1654)", async () => {
+    renderEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "" } });
+    fireEvent.click(selectSave());
+    await waitFor(() => expect(mockUpdateTemplate.mutateAsync).toHaveBeenCalledTimes(1));
+    const call = mockUpdateTemplate.mutateAsync.mock.calls[0][0];
+    // toEqual would read an undefined key as absent; the key must be present and null.
+    expect(call.data).toHaveProperty("description", null);
+    expect(call).toEqual({ id: "tmpl-1", data: { ...UNTOUCHED_BODY, description: null } });
+  });
+
   it("a successful update exits edit mode without navigating away", async () => {
     renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));

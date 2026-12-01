@@ -293,7 +293,9 @@ export function TemplateEditorPage() {
             hypervisor_id: hypervisorIdForType,
             exclusive,
             icon,
-            description: description.trim() || undefined,
+            // Issue #1654: null clears a blank description; an omitted key
+            // would keep the stored text.
+            description: description.trim() || null,
             vendor: trimmedVendor || undefined,
             model: trimmedModel || undefined,
             part_number: trimmedPartNumber || null,
@@ -302,9 +304,9 @@ export function TemplateEditorPage() {
           },
         });
         toast.success("Template updated");
-        // Issue #1342: show what the server stored (a trimmed name, a blank
-        // description that was not sent and so kept), so the next Edit opens
-        // clean; the form would otherwise keep the text as typed.
+        // Issue #1342: show what the server stored (a trimmed name, a cleared
+        // description), so the next Edit opens clean; the form would otherwise
+        // keep the text as typed.
         showForm(templateFormFrom(updated));
         setEditing(false);
       }

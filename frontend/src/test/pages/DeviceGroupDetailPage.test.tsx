@@ -314,6 +314,27 @@ describe("DeviceGroupDetailPage", () => {
     expect(navigateSpy).not.toHaveBeenCalled();
   });
 
+  it("sends null for a cleared description on edit, which the server stores as cleared (#1654)", async () => {
+    let captured: unknown = null;
+    server.use(
+      http.get(`/api/inventory/device-groups/${GROUP_ID}`, () =>
+        HttpResponse.json(makeGroupDetail()),
+      ),
+      http.put(`/api/inventory/device-groups/${GROUP_ID}`, async ({ request }) => {
+        captured = await request.json();
+        return HttpResponse.json(makeGroupDetail({ description: null }));
+      }),
+    );
+    renderWithProviders(<DeviceGroupDetailPage />);
+    await waitFor(() => expect(screen.getByLabelText("Description")).toHaveValue("Perimeter devices"));
+
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Device group updated"));
+    expect(captured).toEqual({ name: "Edge Firewalls", description: null });
+  });
+
   it("surfaces the server detail message when save fails", async () => {
     server.use(
       http.get(`/api/inventory/device-groups/${GROUP_ID}`, () =>

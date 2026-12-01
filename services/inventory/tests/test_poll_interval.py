@@ -171,6 +171,20 @@ async def test_update_device_can_clear_poll_interval_to_null(client):
 
 
 @pytest.mark.asyncio
+async def test_update_template_can_clear_poll_interval_to_null(client):
+    """issue #1654: an explicit null clears the template's override; an update
+    that omits the field keeps it."""
+    tid = await _make_template(client, poll_interval_seconds=300)
+    kept = await client.put(f"/templates/{tid}", json={"description": "x"})
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["poll_interval_seconds"] == 300
+    update = await client.put(f"/templates/{tid}", json={"poll_interval_seconds": None})
+    assert update.status_code == 200, update.text
+    assert update.json()["poll_interval_seconds"] is None
+    assert (await client.get(f"/templates/{tid}")).json()["poll_interval_seconds"] is None
+
+
+@pytest.mark.asyncio
 async def test_update_template_poll_interval_persists(client):
     tid = await _make_template(client)
     update = await client.put(

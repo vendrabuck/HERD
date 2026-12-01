@@ -9,6 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.device import Device
 from app.models.device_group import DeviceGroup, DeviceGroupDevice, DeviceGroupPermission
+from app.schemas.device_group import DeviceGroupUpdate
 
 logger = logging.getLogger(__name__)
 
@@ -58,21 +59,26 @@ async def get_device_group(db: AsyncSession, group_id: uuid.UUID) -> DeviceGroup
 async def update_device_group(
     db: AsyncSession,
     group: DeviceGroup,
-    name: str | None,
-    description: str | None,
+    data: DeviceGroupUpdate,
     modified_by: uuid.UUID | None = None,
 ) -> DeviceGroup:
-    if name is not None:
-        group.name = name
-    if description is not None:
-        group.description = description
+    # Only the fields the body names change: an omitted field is kept, and an
+    # explicit null description clears it (issue #1654; the edit form sends
+    # null for a blank description). A null name is refused by the schema.
+    # The name for a 409 is read before the commit: a rollback expires the row,
+    # and a body that does not name the group would otherwise say 'None'.
+    conflict_name = data.name or group.name
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(group, field, value)
     if modified_by is not None:
         group.modified_by = modified_by
     try:
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        raise HTTPException(status_code=409, detail=f"Device group '{name}' already exists")
+        raise HTTPException(
+            status_code=409, detail=f"Device group '{conflict_name}' already exists"
+        )
     await db.refresh(group)
     return group
 

@@ -156,12 +156,12 @@ def test_template_update_empty_sections_rejected():
         TemplateUpdate(sections=[])
 
 
-def test_template_update_explicit_none_vendor_passthrough():
-    """Explicit None vendor/model hit the None-passthrough branch of the
-    TemplateUpdate identity validator."""
-    upd = TemplateUpdate(vendor=None, model=None)
-    assert upd.vendor is None
-    assert upd.model is None
+def test_template_update_omitted_vendor_and_model_stay_unset():
+    """An update that does not name vendor or model leaves both out of the dump,
+    so the stored values are kept (an explicit null is refused,
+    test_update_explicit_null.py)."""
+    upd = TemplateUpdate(name="Renamed")
+    assert upd.model_dump(exclude_unset=True) == {"name": "Renamed"}
 
 
 def test_template_update_valid_passthrough():

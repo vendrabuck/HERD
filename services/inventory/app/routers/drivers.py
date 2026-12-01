@@ -136,6 +136,7 @@ async def update_driver_metadata(
         body.description,
         body.connection_type,
         modified_by=uuid.UUID(payload["sub"]),
+        description_set="description" in body.model_fields_set,
     )
     logger.info(
         "Driver updated: %s",

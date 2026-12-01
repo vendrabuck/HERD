@@ -12,8 +12,12 @@ from app.models.device_group import DeviceGroup
 from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
 from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
+from app.services.db_refusal import UNIQUE_VIOLATION, sqlstate_of
 
 logger = logging.getLogger(__name__)
+
+# The answer to a refusal at commit that is not a taken name (issue #1654).
+HYPERVISOR_CONSTRAINT_DETAIL = "Hypervisor violates a database constraint"
 
 # A secret whose reveal answers 409: its stored data is not valid UTF-8 text.
 SECRET_UNREADABLE_DETAIL = (
@@ -99,6 +103,24 @@ async def get_hypervisor(db: AsyncSession, hypervisor_id: uuid.UUID) -> Hypervis
     return result.scalar_one_or_none()
 
 
+def _hypervisor_write_refused(exc: IntegrityError, name: str) -> HTTPException:
+    """The answer to an integrity error on a hypervisor create or update, classified
+    by its SQLSTATE alone (``db_refusal.sqlstate_of``), never its text.
+
+    A unique violation is a taken name: the name is the only unique column these
+    writes set (the id is generated). Any other refusal (a device group deleted
+    after the check, a NOT NULL, a CHECK) answers the fixed generic detail, naming
+    no constraint and no statement; the log line names the SQLSTATE only.
+    """
+    sqlstate = sqlstate_of(exc)
+    if sqlstate == UNIQUE_VIOLATION:
+        return HTTPException(
+            status_code=409, detail=f"Hypervisor with name '{name}' already exists"
+        )
+    logger.warning("hypervisor write refused by the database: sqlstate=%s", sqlstate or "none")
+    return HTTPException(status_code=409, detail=HYPERVISOR_CONSTRAINT_DETAIL)
+
+
 async def create_hypervisor(
     db: AsyncSession, data: HypervisorCreate, modified_by: uuid.UUID | None = None
 ) -> Hypervisor:
@@ -118,12 +140,9 @@ async def create_hypervisor(
     db.add(hypervisor)
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail=f"Hypervisor with name '{data.name}' already exists",
-        )
+        raise _hypervisor_write_refused(exc, data.name) from exc
     await db.refresh(hypervisor)
     return hypervisor
 
@@ -150,12 +169,9 @@ async def update_hypervisor(
         setattr(hypervisor, field, value)
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail=f"Hypervisor with name '{conflict_name}' already exists",
-        )
+        raise _hypervisor_write_refused(exc, conflict_name) from exc
     await db.refresh(hypervisor)
     return hypervisor
 
