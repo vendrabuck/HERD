@@ -8,10 +8,13 @@ import App from "@/App";
 // stack). The route table is swapped for one empty route so only the shell
 // mounts; the real react-hot-toast Toaster positions the toast, so this pins
 // the placement through the library's own style output, not a prop snapshot.
-vi.mock("@/routes", async () => {
+vi.mock("@/routes", async (importOriginal) => {
   const { createElement } = await import("react");
   const { Route } = await import("react-router-dom");
-  return { appRouteElements: createElement(Route, { path: "*", element: null }) };
+  return {
+    ...(await importOriginal<typeof import("@/routes")>()),
+    appRouteElements: createElement(Route, { path: "*", element: null }),
+  };
 });
 
 // jsdom has no matchMedia; react-hot-toast reads prefers-reduced-motion

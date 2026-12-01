@@ -1,7 +1,8 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, waitFor, fireEvent, act, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { Routes, Route } from "react-router-dom";
+import { MemoryDataRouter } from "../dataRouter";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Node } from "@xyflow/react";
 
@@ -149,12 +150,12 @@ function renderPage() {
   });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[`/topology/${TOPO_ID}`]}>
+      <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}`]}>
         <Routes>
           <Route path="/topology/:id" element={<TopologyEditorPage />} />
           <Route path="/topology" element={<div>topology list page</div>} />
         </Routes>
-      </MemoryRouter>
+      </MemoryDataRouter>
     </QueryClientProvider>,
   );
 }
@@ -245,13 +246,13 @@ describe("TopologyEditorPage save as template", () => {
     // link and follow it, as a user would from the toast.
     const body = toastSuccess.mock.calls[0][0] as React.ReactElement;
     const toastView = render(
-      <MemoryRouter initialEntries={["/topology/x"]}>
+      <MemoryDataRouter initialEntries={["/topology/x"]}>
         <div data-testid="toast-body">{body}</div>
         <Routes>
           <Route path="/topology/x" element={null} />
           <Route path="/topology-templates" element={<div>topology templates page</div>} />
         </Routes>
-      </MemoryRouter>,
+      </MemoryDataRouter>,
     );
     const toastBody = within(toastView.getByTestId("toast-body"));
     expect(toastView.getByTestId("toast-body")).toHaveTextContent(

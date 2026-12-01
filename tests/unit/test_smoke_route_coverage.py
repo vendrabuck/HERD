@@ -20,10 +20,11 @@ guess, on: an `index` route; any other `path` expression; a spread attribute
 path, which it would have to join); a self-closing Route with no path; a
 `<Route` that the scanner finds inside a string literal; and a `<Route`
 element, or a `useRoutes(` or `create*Router(` call, in any non-test file of
-`frontend/src` other than routes.tsx (`App.tsx` only renders
-`appRouteElements`). A Route with no path that has children is a layout
-route and adds no path. An error about one Route tag names that tag's line
-(an unbalanced brace inside it included); a Route that is never closed
+`frontend/src` other than routes.tsx (`App.tsx` renders `appRouteElements`
+inside the shell it hands to routes.tsx's `createAppRouter`, issue #1342). A
+Route with no path that has children is a layout route and adds no path. An
+error about one Route tag names that tag's line (an unbalanced brace inside
+it included); a Route that is never closed
 names no line. The parser, the other-file scan (`routes_declared_elsewhere`),
 and the duplicate check (`paths_declared_twice`) are each proven on fixture
 sources in both directions, as well as run on the real tree.

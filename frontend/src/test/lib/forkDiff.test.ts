@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { buildForkDiffOverlayCanvas, diffForkCanvases, edgeIdentityKey } from "@/lib/forkDiff";
+import {
+  buildForkDiffOverlayCanvas,
+  canvasHasChanges,
+  diffForkCanvases,
+  edgeIdentityKey,
+} from "@/lib/forkDiff";
 import type { CanvasData, L3RouteIntent } from "@/types/topology.types";
 
 function node(id: string, label = id): CanvasData["nodes"][number] {
@@ -247,5 +252,40 @@ describe("diffForkCanvases: routingChangedNodes (E6, issue #34)", () => {
     expect(diff.routingChangedNodes).toHaveLength(1);
     expect(diff.routingChangedNodes[0].added).toBe(1);
     expect(diff.routingChangedNodes[0].removed).toBe(1);
+  });
+});
+
+describe("canvasHasChanges: the editor's unsaved-changes test (issue #1342)", () => {
+  const saved = canvas(
+    [node("a"), l3Node("b", [route()])],
+    [edge("e1", "a", "b", "eth1", "eth2")],
+  );
+
+  it.each([
+    ["the same canvas", false, saved],
+    ["a node added", true, canvas([...saved.nodes, node("c")], saved.edges)],
+    ["a node removed", true, canvas([saved.nodes[1]], saved.edges)],
+    ["a line added", true, canvas(saved.nodes, [...saved.edges, edge("e2", "b", "a", "x", "y")])],
+    ["a line removed", true, canvas(saved.nodes, [])],
+    ["a second line on the same ports", true, canvas(saved.nodes, [...saved.edges, edge("e9", "a", "b", "eth1", "eth2")])],
+    ["a route added", true, canvas([node("a"), l3Node("b", [route(), route({ destination: "10.1.0.0/24" })])], saved.edges)],
+    ["a route removed", true, canvas([node("a"), l3Node("b", [])], saved.edges)],
+    // Not compared by the diff, so not an unsaved change (the documented limit).
+    ["a line redrawn with a new id on the same ports", false, canvas(saved.nodes, [edge("e5", "a", "b", "eth1", "eth2")])],
+    ["a node moved and relabelled", false, canvas([{ ...node("a", "renamed"), position: { x: 40, y: 80 } }, saved.nodes[1]], saved.edges)],
+  ] as const)("%s: has changes %s", (_label, expected, after) => {
+    expect(canvasHasChanges(saved, after)).toBe(expected);
+  });
+
+  it("the same routes in another order are no change", () => {
+    const r1 = route();
+    const r2 = route({ destination: "10.9.0.0/24" });
+    expect(canvasHasChanges(canvas([l3Node("b", [r1, r2])], []), canvas([l3Node("b", [r2, r1])], []))).toBe(false);
+  });
+
+  it("a canvas never saved (null) has changes once it holds a node, and none while empty", () => {
+    expect(canvasHasChanges(null, canvas([], []))).toBe(false);
+    expect(canvasHasChanges(undefined, canvas([node("a")], []))).toBe(true);
+    expect(canvasHasChanges(saved, null)).toBe(true);
   });
 });

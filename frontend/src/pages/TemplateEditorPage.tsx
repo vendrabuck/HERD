@@ -21,6 +21,16 @@ import type {
 import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import {
+  NEW_TEMPLATE_FORM,
+  templateFormChanged,
+  templateFormFrom,
+  type TemplateFormValues,
+  type TemplateType,
+} from "@/lib/templateForm";
+import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
+import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
+import { UNSAVED_TEMPLATE_TEXT } from "@/lib/unsavedChanges";
 
 const DEFAULT_FIELD: FieldDefinition = {
   key: "",
@@ -28,11 +38,6 @@ const DEFAULT_FIELD: FieldDefinition = {
   type: "string",
   required: false,
 };
-
-const DEFAULT_SECTIONS: SectionDefinition[] = [
-  { name: "Primary Values", fields: [] },
-  { name: "Secondary Values", fields: [] },
-];
 
 const FIELD_TYPE_LABELS: Record<string, string> = {
   string: "String",
@@ -63,40 +68,64 @@ export function TemplateEditorPage() {
   const isAdmin = isAdminRole(user?.role);
 
   const [editing, setEditing] = useState(isNew);
-  const [name, setName] = useState("");
-  const [templateType, setTemplateType] = useState<"device" | "port" | "dynamic">("device");
-  const [driverId, setDriverId] = useState<string | null>(null);
-  const [hypervisorId, setHypervisorId] = useState<string | null>(null);
-  const [exclusive, setExclusive] = useState(true);
-  const [description, setDescription] = useState("");
-  const [icon, setIcon] = useState<string | null>(null);
-  const [vendor, setVendor] = useState("");
-  const [model, setModel] = useState("");
-  const [partNumber, setPartNumber] = useState("");
+  const [name, setName] = useState(NEW_TEMPLATE_FORM.name);
+  const [templateType, setTemplateType] = useState<TemplateType>(NEW_TEMPLATE_FORM.templateType);
+  const [driverId, setDriverId] = useState<string | null>(NEW_TEMPLATE_FORM.driverId);
+  const [hypervisorId, setHypervisorId] = useState<string | null>(NEW_TEMPLATE_FORM.hypervisorId);
+  const [exclusive, setExclusive] = useState(NEW_TEMPLATE_FORM.exclusive);
+  const [description, setDescription] = useState(NEW_TEMPLATE_FORM.description);
+  const [icon, setIcon] = useState<string | null>(NEW_TEMPLATE_FORM.icon);
+  const [vendor, setVendor] = useState(NEW_TEMPLATE_FORM.vendor);
+  const [model, setModel] = useState(NEW_TEMPLATE_FORM.model);
+  const [partNumber, setPartNumber] = useState(NEW_TEMPLATE_FORM.partNumber);
   // Blank string = inherit / none; numeric string = template default for new devices.
-  const [pollInterval, setPollInterval] = useState("");
-  const [sections, setSections] = useState<SectionDefinition[]>(DEFAULT_SECTIONS);
+  const [pollInterval, setPollInterval] = useState(NEW_TEMPLATE_FORM.pollInterval);
+  const [sections, setSections] = useState<SectionDefinition[]>(NEW_TEMPLATE_FORM.sections);
   const [syncedId, setSyncedId] = useState<string | undefined>();
+
+  const showForm = (values: TemplateFormValues) => {
+    setName(values.name);
+    setTemplateType(values.templateType);
+    setDriverId(values.driverId);
+    setHypervisorId(values.hypervisorId);
+    setExclusive(values.exclusive);
+    setDescription(values.description);
+    setIcon(values.icon);
+    setVendor(values.vendor);
+    setModel(values.model);
+    setPartNumber(values.partNumber);
+    setPollInterval(values.pollInterval);
+    setSections(values.sections);
+  };
 
   if (existing && existing.id !== syncedId) {
     setSyncedId(existing.id);
-    setName(existing.name);
-    setTemplateType(existing.template_type as "device" | "port" | "dynamic");
-    setDriverId(existing.driver_id);
-    setHypervisorId(existing.hypervisor_id);
-    setExclusive(existing.exclusive);
-    setDescription(existing.description ?? "");
-    setIcon(existing.icon);
-    setVendor(existing.vendor === "unknown" ? "" : existing.vendor);
-    setModel(existing.model === "unknown" ? "" : existing.model);
-    setPartNumber(existing.part_number ?? "");
-    setPollInterval(
-      existing.poll_interval_seconds !== null
-        ? String(existing.poll_interval_seconds)
-        : "",
-    );
-    setSections(existing.sections);
+    showForm(templateFormFrom(existing));
   }
+
+  // Issue #1342: while editing, the form is unsaved when any value differs
+  // from the template it opened (or, for a new one, from the blank form). A
+  // successful update leaves edit mode and a successful create navigates
+  // away, so neither leaves anything unsaved behind.
+  const savedForm = isNew ? NEW_TEMPLATE_FORM : existing ? templateFormFrom(existing) : null;
+  const hasUnsavedChanges =
+    editing &&
+    savedForm !== null &&
+    templateFormChanged(savedForm, {
+      name,
+      templateType,
+      driverId,
+      hypervisorId,
+      exclusive,
+      description,
+      icon,
+      vendor,
+      model,
+      partNumber,
+      pollInterval,
+      sections,
+    });
+  const unsavedGuard = useUnsavedChangesGuard(hasUnsavedChanges);
 
   const identityRequired = templateType === "device";
   const identityValid =
@@ -252,6 +281,8 @@ export function TemplateEditorPage() {
           poll_interval_seconds: pollIntervalValue,
         });
         toast.success("Template created");
+        // The form still reads as unsaved in this render; the create kept it.
+        unsavedGuard.allowNextNavigation();
         navigate("/templates");
       } else {
         await updateTemplate.mutateAsync({
@@ -284,24 +315,7 @@ export function TemplateEditorPage() {
       navigate("/templates");
       return;
     }
-    if (existing) {
-      setName(existing.name);
-      setTemplateType(existing.template_type as "device" | "port" | "dynamic");
-      setDriverId(existing.driver_id);
-      setHypervisorId(existing.hypervisor_id);
-      setExclusive(existing.exclusive);
-      setDescription(existing.description ?? "");
-      setIcon(existing.icon);
-      setVendor(existing.vendor === "unknown" ? "" : existing.vendor);
-      setModel(existing.model === "unknown" ? "" : existing.model);
-      setPartNumber(existing.part_number ?? "");
-      setPollInterval(
-        existing.poll_interval_seconds !== null
-          ? String(existing.poll_interval_seconds)
-          : "",
-      );
-      setSections(existing.sections);
-    }
+    if (existing) showForm(templateFormFrom(existing));
     setEditing(false);
   };
 
@@ -343,6 +357,7 @@ export function TemplateEditorPage() {
 
   return (
     <div className="h-full overflow-y-auto">
+      <UnsavedChangesDialog blocker={unsavedGuard.blocker} description={UNSAVED_TEMPLATE_TEXT} />
       {/* Issue #988: the page ends in the full-width "+ Add Section" button at
           the bottom centre; the bottom padding lets it scroll clear of a toast. */}
       <div className={`max-w-4xl mx-auto px-6 pt-6 space-y-6 ${TOAST_CLEARANCE_CLASS}`}>
@@ -431,7 +446,7 @@ export function TemplateEditorPage() {
                     id="tmpl-type"
                     value={templateType}
                     onChange={(e) => {
-                      const val = e.target.value as "device" | "port" | "dynamic";
+                      const val = e.target.value as TemplateType;
                       setTemplateType(val);
                       // The valid driver set differs per type (device drivers vs.
                       // Hypervisor-type recipe drivers), and hypervisor_id is only

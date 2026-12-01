@@ -63,7 +63,10 @@ import {
   selectRoutingPanelNode,
   type ResolvedRouteProblem,
 } from "@/lib/l3";
-import { diffForkCanvases } from "@/lib/forkDiff";
+import { canvasHasChanges } from "@/lib/forkDiff";
+import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
+import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
+import { UNSAVED_TOPOLOGY_TEXT } from "@/lib/unsavedChanges";
 import {
   EMPTY_SERVER_EDGE_PROBLEMS,
   applySkippedConstrainedEdges,
@@ -73,6 +76,7 @@ import {
   type ServerEdgeProblems,
 } from "@/lib/edgeProblems";
 import { useTopologyStore } from "@/stores/topologyStore";
+import { useAuthStore } from "@/stores/authStore";
 import { useForkAutosave } from "@/hooks/useForkAutosave";
 import { EquipmentBrowser } from "@/components/equipment-browser/EquipmentBrowser";
 import { FloatingPanel } from "@/components/ui/FloatingPanel";
@@ -216,6 +220,32 @@ const DUPLICATE_PLACEHOLDER_MESSAGE =
 function stripTransientEdgeFields(edge: Edge<LayerEdgeData>): Edge<LayerEdgeData> {
   const { selected: _selected, animated: _animated, style: _style, zIndex: _zIndex, ...rest } = edge;
   return stripServerEdgeProblem(rest);
+}
+
+// The canvas as a save would send it: dynamic placeholders and the lines
+// touching them left out (they are a reserve-time planning aid, never
+// persisted), and every device node narrowed to what a device node needs.
+// `edges` must already be stripped of React Flow's transient fields.
+function persistableCanvasOf(
+  nodes: Node<CanvasNodeData>[],
+  edges: Edge<LayerEdgeData>[],
+  selectedEdgeLayer: CanvasData["selectedEdgeLayer"],
+): CanvasData {
+  const placeholderIds = new Set(nodes.filter(isDynamicPlaceholder).map((n) => n.id));
+  const keptNodes = placeholderIds.size === 0 ? nodes : nodes.filter((n) => !placeholderIds.has(n.id));
+  return {
+    // Hardening: reduce every device node's `data.device` to what a device
+    // node actually needs (persistableCanvasNodes/persistableDevice in
+    // lib/canvasNodes.ts) before it is ever sent to the server. The
+    // runtime store keeps the full Device for display; only what gets
+    // persisted here is narrowed.
+    nodes: persistableCanvasNodes(keptNodes),
+    edges:
+      placeholderIds.size === 0
+        ? edges
+        : edges.filter((e) => !placeholderIds.has(e.source) && !placeholderIds.has(e.target)),
+    selectedEdgeLayer,
+  };
 }
 
 const LAYER_DESCRIPTIONS: Record<EdgeLayerType, string> = {
@@ -381,23 +411,10 @@ function TopologyEditorInner() {
   // (ahead of the read-only/render wiring below) because useForkVersionPreview
   // needs it as the "current draft" side of a diff and as the snapshot
   // restored when a history view exits.
-  const persistableCanvas = useMemo<CanvasData>(() => {
-    const placeholderIds = new Set(nodes.filter(isDynamicPlaceholder).map((n) => n.id));
-    const keptNodes = placeholderIds.size === 0 ? nodes : nodes.filter((n) => !placeholderIds.has(n.id));
-    return {
-      // Hardening: reduce every device node's `data.device` to what a device
-      // node actually needs (persistableCanvasNodes/persistableDevice in
-      // lib/canvasNodes.ts) before it is ever sent to the server. The
-      // runtime store keeps the full Device for display; only what gets
-      // persisted here is narrowed.
-      nodes: persistableCanvasNodes(keptNodes),
-      edges:
-        placeholderIds.size === 0
-          ? strippedEdges
-          : strippedEdges.filter((e) => !placeholderIds.has(e.source) && !placeholderIds.has(e.target)),
-      selectedEdgeLayer,
-    };
-  }, [nodes, strippedEdges, selectedEdgeLayer]);
+  const persistableCanvas = useMemo<CanvasData>(
+    () => persistableCanvasOf(nodes, strippedEdges, selectedEdgeLayer),
+    [nodes, strippedEdges, selectedEdgeLayer],
+  );
 
   // Indirection for autosave.flush (issue #622 review): useForkVersionPreview
   // needs a flush callback to call before it hijacks the canvas store, but
@@ -670,14 +687,7 @@ function TopologyEditorInner() {
   // canvas so an edit that never touched routing never warns.
   const hasUnsavedRoutingChanges = useMemo(() => {
     if (!canvasHasL3Intent(persistableCanvas.nodes)) return false;
-    const diff = diffForkCanvases(topology?.canvas_data ?? null, persistableCanvas);
-    return (
-      diff.addedNodes.length > 0 ||
-      diff.removedNodes.length > 0 ||
-      diff.addedEdges.length > 0 ||
-      diff.removedEdges.length > 0 ||
-      diff.routingChangedNodes.length > 0
-    );
+    return canvasHasChanges(topology?.canvas_data ?? null, persistableCanvas);
   }, [topology, persistableCanvas]);
 
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -775,6 +785,36 @@ function TopologyEditorInner() {
   const isPaletteLocked = isReadOnly || previewVersion !== null;
   const restoreVersion = useRestoreVersion(id);
   const createTemplate = useCreateTemplateFromTopology();
+
+  // Issue #1342: the plain editor asks before unsaved edits are thrown away.
+  // Unsaved means the canvas differs from the topology's stored one by
+  // canvasHasChanges (the same test as the unsaved-routing warning on
+  // Reserve). During a version preview the canvas on screen is the version's;
+  // the edits at stake are the canvas preserved for Exit, so that one is
+  // compared. Never before this editor's own load lands (the store is empty
+  // then), and never in live edit: the fork's draft autosaves and is flushed
+  // when the editor unmounts (useForkAutosave), so leaving loses nothing a
+  // reload would not show; an archived fork is read-only. Never while signed
+  // out either: signing out empties the canvas store (TOPO-UI-13), so no edit
+  // is left to keep, and the redirect to /login must not wait on a question.
+  const canvasAtStake = useMemo<CanvasData>(
+    () =>
+      previewVersion !== null && preservedBeforePreview
+        ? persistableCanvasOf(
+            preservedBeforePreview.nodes,
+            preservedBeforePreview.edges.map(stripTransientEdgeFields),
+            preservedBeforePreview.selectedEdgeLayer,
+          )
+        : persistableCanvas,
+    [previewVersion, preservedBeforePreview, persistableCanvas],
+  );
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const hasUnsavedChanges =
+    isAuthenticated &&
+    !isLiveEdit &&
+    canvasReady &&
+    canvasHasChanges(topology?.canvas_data ?? null, canvasAtStake);
+  const unsavedGuard = useUnsavedChangesGuard(hasUnsavedChanges);
 
   // Load canvas data from backend when the source loads. Hydrate each node's
   // device from a fresh inventory fetch first, so the editor is resilient to
@@ -2047,6 +2087,8 @@ function TopologyEditorInner() {
           </ReactFlow>
         </div>
 
+        <UnsavedChangesDialog blocker={unsavedGuard.blocker} description={UNSAVED_TOPOLOGY_TEXT} />
+
         <ConfirmDialog
           open={showClearConfirm}
           title="Clear canvas?"
@@ -2090,6 +2132,21 @@ function TopologyEditorInner() {
           onCommitted={(result) => {
             setPendingProposal(null);
             rejectProposalNodes();
+            // Issue #1342: the committed proposal now lives in the new
+            // topology, so it is not at stake here. Go there without asking
+            // unless edits besides the proposal are unsaved on this one; the
+            // store already holds the canvas without the proposal, which the
+            // guard's last render has not seen yet.
+            const after = useTopologyStore.getState();
+            const restAtStake = canvasHasChanges(
+              topology?.canvas_data ?? null,
+              persistableCanvasOf(
+                after.nodes,
+                after.edges.map(stripTransientEdgeFields),
+                after.selectedEdgeLayer,
+              ),
+            );
+            if (!restAtStake) unsavedGuard.allowNextNavigation();
             navigate(`/topology/${result.topology_id}`);
           }}
         />

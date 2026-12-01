@@ -137,6 +137,28 @@ export function diffForkCanvases(
   return { addedNodes, removedNodes, addedEdges, removedEdges, routingChangedNodes };
 }
 
+/**
+ * Whether `after` differs from `before` by the diff above: a node added or
+ * removed by id, a line added or removed by identity, or a device's routing
+ * intent changed. THE "unsaved changes" test of the topology editor (issue
+ * #1342), shared with its unsaved-routing warning on Reserve. What the diff
+ * does not compare does not count: a node moved, a label or device field
+ * edited, a line's layer changed with its ports kept, or the selected layer.
+ */
+export function canvasHasChanges(
+  before: CanvasData | null | undefined,
+  after: CanvasData | null | undefined,
+): boolean {
+  const diff = diffForkCanvases(before, after);
+  return (
+    diff.addedNodes.length > 0 ||
+    diff.removedNodes.length > 0 ||
+    diff.addedEdges.length > 0 ||
+    diff.removedEdges.length > 0 ||
+    diff.routingChangedNodes.length > 0
+  );
+}
+
 // Groups edges by identity key, preserving each key's edges in their
 // original array order (so a "take the extra N" slice below picks a stable,
 // arbitrary-but-deterministic representative when several edges share a key).

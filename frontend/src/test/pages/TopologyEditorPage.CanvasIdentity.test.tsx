@@ -2,7 +2,8 @@ import { StrictMode, useEffect } from "react";
 import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useNavigate, type NavigateFunction } from "react-router-dom";
+import { Route, Routes, useNavigate, type NavigateFunction } from "react-router-dom";
+import { MemoryDataRouter } from "../dataRouter";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Issue #1315: the canvas shown and saved for /topology/:id is always topology
@@ -223,14 +224,14 @@ function renderApp(initial: string, strict = false) {
   });
   const app = (
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[initial]}>
+      <MemoryDataRouter initialEntries={[initial]}>
         <NavProbe onNavigate={keepNavigate} />
         <Routes>
           <Route path="/topology/:id" element={<TopologyEditorPage />} />
           <Route path="/topology" element={<div>topology list page</div>} />
           <Route path="/login" element={<div>login page</div>} />
         </Routes>
-      </MemoryRouter>
+      </MemoryDataRouter>
     </QueryClientProvider>
   );
   return render(strict ? <StrictMode>{app}</StrictMode> : app);

@@ -5,7 +5,10 @@ import { AxiosError, type AxiosResponse } from "axios";
 // Mock react-router-dom; id is controlled per test via mockParamsId.
 const mockNavigate = vi.fn();
 let mockParamsId = "tmpl-1";
-vi.mock("react-router-dom", () => ({
+// useNavigate and useParams only; the page's unsaved-changes guard (issue
+// #1342) needs the real useBlocker under a data router (renderEditor).
+vi.mock("react-router-dom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-router-dom")>()),
   useNavigate: () => mockNavigate,
   useParams: () => ({ id: mockParamsId }),
 }));
@@ -58,6 +61,15 @@ vi.mock("@/api/ai", () => ({
 }));
 
 import { TemplateEditorPage } from "@/pages/TemplateEditorPage";
+import { MemoryDataRouter } from "../dataRouter";
+
+function renderEditor() {
+  return render(
+    <MemoryDataRouter>
+      <TemplateEditorPage />
+    </MemoryDataRouter>,
+  );
+}
 
 const DEVICE_DRIVER = {
   id: "d1",
@@ -116,7 +128,7 @@ beforeEach(() => {
 describe("TemplateEditorPage loading and not-found states", () => {
   it("shows a loading message while an existing template is loading", () => {
     mockUseTemplate.mockReturnValue({ data: undefined, isLoading: true });
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.getByText("Loading template...")).toBeInTheDocument();
   });
 
@@ -126,7 +138,7 @@ describe("TemplateEditorPage loading and not-found states", () => {
       data: { detail: "Template not found" },
     } as AxiosResponse);
     mockUseTemplate.mockReturnValue({ data: undefined, isLoading: false, isError: true, error });
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.getByText("Template not found")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
@@ -145,7 +157,7 @@ describe("TemplateEditorPage loading and not-found states", () => {
       error,
       refetch,
     });
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Could not load this template. inventory is restarting",
     );
@@ -160,7 +172,7 @@ describe("TemplateEditorPage loading and not-found states", () => {
 
 describe("TemplateEditorPage view mode (existing template, not editing)", () => {
   it("renders the read-only summary fields", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.getByText("Template Details")).toBeInTheDocument();
     expect(screen.getByText("Edge Router")).toBeInTheDocument();
     expect(screen.getByText("existing description")).toBeInTheDocument();
@@ -172,7 +184,7 @@ describe("TemplateEditorPage view mode (existing template, not editing)", () => 
   });
 
   it("renders section fields in the summary table with type labels and required flags", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.getByText("General")).toBeInTheDocument();
     expect(screen.getByText("hostname")).toBeInTheDocument();
     expect(screen.getByText("Hostname")).toBeInTheDocument();
@@ -184,24 +196,24 @@ describe("TemplateEditorPage view mode (existing template, not editing)", () => 
       data: { ...EXISTING_DEVICE_TEMPLATE, poll_interval_seconds: null },
       isLoading: false,
     });
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.getByText("Not polled")).toBeInTheDocument();
   });
 
   it("shows Edit button for an admin and none of the create-mode form fields", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
   });
 
   it("hides the Edit button for a non-admin", () => {
     mockUser = { id: "1", role: "user" };
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
   });
 
   it("clicking Back navigates to the templates list", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(mockNavigate).toHaveBeenCalledWith("/templates");
   });
@@ -209,7 +221,7 @@ describe("TemplateEditorPage view mode (existing template, not editing)", () => 
 
 describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () => {
   it("clicking Edit switches to the form and pre-fills fields from the existing template", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(screen.getByLabelText("Name")).toHaveValue("Edge Router");
     expect(screen.getByLabelText("Vendor *")).toHaveValue("Cisco");
@@ -217,13 +229,13 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
   });
 
   it("Type select is disabled once editing an existing template", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(screen.getByLabelText("Type")).toBeDisabled();
   });
 
   it("Cancel restores fields to the existing template's values and exits edit mode", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Mutated Name" } });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -232,7 +244,7 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
   });
 
   it("Save on an existing template calls update (not create) with id and no template_type in the payload", async () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Edge Router v2" } });
     fireEvent.click(selectSave());
@@ -247,7 +259,7 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
   });
 
   it("a successful update exits edit mode without navigating away", async () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.click(selectSave());
     await waitFor(() => expect(mockUpdateTemplate.mutateAsync).toHaveBeenCalledTimes(1));
@@ -259,7 +271,7 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
     mockUpdateTemplate.mutateAsync.mockRejectedValueOnce({
       response: { data: { detail: "name already taken" } },
     });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.click(selectSave());
     await waitFor(() => expect(mockToastError).toHaveBeenCalledWith("name already taken"));
@@ -267,7 +279,7 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
 
   it("falls back to a generic save-failure message with no response detail", async () => {
     mockUpdateTemplate.mutateAsync.mockRejectedValueOnce(new Error("network down"));
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.click(selectSave());
     await waitFor(() =>
@@ -280,7 +292,7 @@ describe("TemplateEditorPage validation on save", () => {
   it("blocks save with 'Name is required' when the name is blank", () => {
     mockParamsId = "new";
     mockUseTemplate.mockReturnValue({ data: undefined, isLoading: false });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Vendor *"), { target: { value: "Cisco" } });
     fireEvent.change(screen.getByLabelText("Model *"), { target: { value: "X" } });
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "d1" } });
@@ -292,7 +304,7 @@ describe("TemplateEditorPage validation on save", () => {
   it("blocks save with the vendor/model message when identity is missing", () => {
     mockParamsId = "new";
     mockUseTemplate.mockReturnValue({ data: undefined, isLoading: false });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "New Tmpl" } });
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "d1" } });
     // Save is disabled while !identityValid on create, so the button click is
@@ -303,7 +315,7 @@ describe("TemplateEditorPage validation on save", () => {
   it("blocks save with 'At least one section is required' once all sections are removed", () => {
     mockParamsId = "new";
     mockUseTemplate.mockReturnValue({ data: undefined, isLoading: false });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "New Tmpl" } });
     fireEvent.change(screen.getByLabelText("Vendor *"), { target: { value: "Cisco" } });
     fireEvent.change(screen.getByLabelText("Model *"), { target: { value: "X" } });
@@ -315,7 +327,7 @@ describe("TemplateEditorPage validation on save", () => {
   });
 
   it("rejects a poll interval below the 30-second floor", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Health-poll interval (seconds)"), {
       target: { value: "10" },
@@ -328,7 +340,7 @@ describe("TemplateEditorPage validation on save", () => {
   });
 
   it("rejects a non-integer poll interval", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Health-poll interval (seconds)"), {
       target: { value: "45.5" },
@@ -340,7 +352,7 @@ describe("TemplateEditorPage validation on save", () => {
   });
 
   it("accepts a blank poll interval as null (no polling)", async () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Health-poll interval (seconds)"), {
       target: { value: "" },
@@ -353,7 +365,7 @@ describe("TemplateEditorPage validation on save", () => {
 
 describe("TemplateEditorPage section and field CRUD", () => {
   beforeEach(() => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   });
 
@@ -455,7 +467,7 @@ describe("TemplateEditorPage dynamic-vs-physical field toggling", () => {
   });
 
   it("Hardware Identity block is present for device type and absent for dynamic", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     expect(screen.getByText("Hardware Identity")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     expect(screen.queryByText("Hardware Identity")).not.toBeInTheDocument();
@@ -463,7 +475,7 @@ describe("TemplateEditorPage dynamic-vs-physical field toggling", () => {
 
   it("shows the amber hint when no Hypervisor-type drivers are uploaded", () => {
     mockUseDrivers.mockReturnValue({ data: [DEVICE_DRIVER] });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     expect(
       screen.getByText(/No Hypervisor-type drivers uploaded yet/),
@@ -472,13 +484,13 @@ describe("TemplateEditorPage dynamic-vs-physical field toggling", () => {
 
   it("shows the amber hint when no hypervisors are registered", () => {
     mockUseHypervisors.mockReturnValue({ data: [] });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     expect(screen.getByText(/No hypervisors registered/)).toBeInTheDocument();
   });
 
   it("a fully valid dynamic template creates with driver_id and hypervisor_id, no vendor/model required", async () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ubuntu VM" } });
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
     fireEvent.change(screen.getByLabelText("Recipe Driver"), { target: { value: "d2" } });
@@ -506,14 +518,14 @@ describe("TemplateEditorPage AI suggest-identity", () => {
   });
 
   it("shows the Suggest with AI button only when AI is enabled", () => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(screen.getByRole("button", { name: "Suggest with AI" })).toBeInTheDocument();
   });
 
   it("hides Suggest with AI when the status reports disabled", () => {
     mockUseAIStatus.mockReturnValue({ data: { enabled: false } });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(screen.queryByRole("button", { name: "Suggest with AI" })).not.toBeInTheDocument();
   });
@@ -521,7 +533,7 @@ describe("TemplateEditorPage AI suggest-identity", () => {
   it("blocks suggest with a toast when the name is blank", async () => {
     mockParamsId = "new";
     mockUseTemplate.mockReturnValue({ data: undefined, isLoading: false });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Suggest with AI" }));
     expect(mockToastError).toHaveBeenCalledWith(
       "Enter a template name first; the AI uses it as the main signal.",
@@ -536,7 +548,7 @@ describe("TemplateEditorPage AI suggest-identity", () => {
       part_number: "DCS-7050SX3-48YC8",
       confidence: "high",
     });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.click(screen.getByRole("button", { name: "Suggest with AI" }));
 
@@ -555,7 +567,7 @@ describe("TemplateEditorPage AI suggest-identity", () => {
       part_number: null,
       confidence: "medium",
     });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Part Number"), { target: { value: "kept-value" } });
     fireEvent.click(screen.getByRole("button", { name: "Suggest with AI" }));
@@ -568,7 +580,7 @@ describe("TemplateEditorPage AI suggest-identity", () => {
     mockSuggestIdentity.mutateAsync.mockRejectedValueOnce({
       response: { data: { detail: "AI provider unavailable" } },
     });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.click(screen.getByRole("button", { name: "Suggest with AI" }));
     await waitFor(() =>
@@ -579,7 +591,7 @@ describe("TemplateEditorPage AI suggest-identity", () => {
 
 describe("TemplateEditorPage icon upload", () => {
   beforeEach(() => {
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   });
 
@@ -600,7 +612,7 @@ describe("TemplateEditorPage icon remove", () => {
       data: { ...EXISTING_DEVICE_TEMPLATE, icon: "data:image/png;base64,abc123" },
       isLoading: false,
     });
-    render(<TemplateEditorPage />);
+    renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(screen.getByAltText("Template icon")).toBeInTheDocument();
     // The icon Remove button sits beside the file input; other same-labelled
