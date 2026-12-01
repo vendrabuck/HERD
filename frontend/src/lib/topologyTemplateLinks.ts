@@ -37,7 +37,9 @@ export function templateSavedText(name: string): string {
 export const VIEW_TOPOLOGY_TEMPLATES_LABEL = "View topology templates";
 
 /**
- * How long that toast stays: long enough to reach its link (a plain success
- * toast stays react-hot-toast's default 2 s).
+ * How long that toast stays: long enough for a pointer to reach its link (a
+ * plain success toast stays react-hot-toast's default 2 s). A keyboard user
+ * cannot count on reaching it; the Topologies page header link is the path
+ * every user has (TOPO-UI-22).
  */
 export const TEMPLATE_SAVED_TOAST_MS = 6000;

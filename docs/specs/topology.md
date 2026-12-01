@@ -1566,10 +1566,13 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`submitting creates a template, closes the modal, and clears the name field`, `a failed submit shows the server's detail message and keeps the modal open`)
 - **TOPO-UI-22.** A successful Save as Template closes the dialog and shows a success
   toast reading `Template "<name>" saved.` (the trimmed name sent) with a `View topology
-  templates` link to `/topology-templates`, for 6 seconds instead of the 2-second default
-  so the link can be reached; the page cannot address one template, and the list's
-  newest-first order (TOPO-TMPL-1) puts the new one first. A refused save toasts nothing
-  and keeps its text inside the dialog (TOPO-UI-10, TOPO-TMPL-10) (issue #1328). \
+  templates` link to `/topology-templates`, for 6 seconds instead of the 2-second default.
+  The link in the toast is a pointer convenience: the toaster sits before the page in tab
+  order and pauses only while hovered, so a keyboard user cannot count on reaching it; the
+  `Topology templates` link in the Topologies page header (TOPO-UI-23) is the path every
+  user has. The templates page cannot address one template, and the list's newest-first
+  order (TOPO-TMPL-1) puts the new one first. A refused save toasts nothing and keeps its
+  text inside the dialog (TOPO-UI-10, TOPO-TMPL-10) (issue #1328). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TemplateSavedToast`, `TEMPLATE_SAVED_TOAST_MS`); `frontend/src/components/topology-editor/TemplateSavedToast.tsx` (`TemplateSavedToast`); `frontend/src/lib/topologyTemplateLinks.ts` (`templateSavedText`, `VIEW_TOPOLOGY_TEMPLATES_LABEL`, `TEMPLATE_SAVED_TOAST_MS`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`a successful save toasts the template's name with a link to the topology templates page (issue #1328)`, `a failed submit shows the server's detail message and keeps the modal open`); `tests/e2e/test_topology_templates_ui.py` (`test_save_as_template_toast_leads_to_the_new_template_and_back`)
 - **TOPO-UI-11.** A version restore refused for live reservations shows the blocking
