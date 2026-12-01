@@ -197,6 +197,80 @@ describe("TemplateEditorPage unsaved changes: an existing template (issue #1342)
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(beforeUnloadPrevented()).toBe(false);
+    // The form holds the template again, not the cancelled edit.
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(nameInput()).toHaveValue("SFP28");
+    expect(beforeUnloadPrevented()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("templates list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  // The update answers what the server stored, and the template's read answers
+  // the same from then on (the refetch after the update).
+  function serverStores(stored: Record<string, unknown>) {
+    mockUpdateTemplate.mutateAsync.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+      const updated = {
+        ...stored,
+        ...Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined)),
+      };
+      mockUseTemplate.mockReturnValue({ data: updated, isLoading: false, isError: false });
+      return updated;
+    });
+  }
+
+  it("after an update with a padded name the next Edit is clean before a keystroke", async () => {
+    serverStores(PORT_TEMPLATE);
+    renderAt("/templates/tmpl-1");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(nameInput(), { target: { value: "  SFP28 v2  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
+    expect(mockUpdateTemplate.mutateAsync.mock.calls[0][0].data.name).toBe("SFP28 v2");
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(nameInput()).toHaveValue("SFP28 v2");
+    expect(beforeUnloadPrevented()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("templates list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("after an update that blanked the description the next Edit is clean before a keystroke", async () => {
+    const described = { ...PORT_TEMPLATE, description: "Uplink optics" };
+    mockUseTemplate.mockReturnValue({ data: described, isLoading: false, isError: false });
+    serverStores(described);
+    renderAt("/templates/tmpl-1");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
+    // A blank description is not sent, so the server keeps the one it had.
+    expect(mockUpdateTemplate.mutateAsync.mock.calls[0][0].data.description).toBeUndefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByLabelText("Description")).toHaveValue("Uplink optics");
+    expect(beforeUnloadPrevented()).toBe(false);
+  });
+
+  it("a field's type changed and changed back is no edit (its null default and options read the same)", async () => {
+    const withField = {
+      ...PORT_TEMPLATE,
+      sections: [
+        {
+          name: "Primary Values",
+          fields: [{ key: "speed", label: "Speed", type: "string", required: false, default: null, options: null }],
+        },
+      ],
+    };
+    mockUseTemplate.mockReturnValue({ data: withField, isLoading: false, isError: false });
+    renderAt("/templates/tmpl-1");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const fieldType = screen.getByDisplayValue("String");
+    fireEvent.change(fieldType, { target: { value: "number" } });
+    expect(beforeUnloadPrevented()).toBe(true);
+    fireEvent.change(fieldType, { target: { value: "string" } });
+    expect(beforeUnloadPrevented()).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(await screen.findByText("templates list page")).toBeInTheDocument();
     expect(question()).not.toBeInTheDocument();

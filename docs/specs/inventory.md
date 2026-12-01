@@ -390,20 +390,24 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`TemplateEditorPage`) \
   Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`shows the not-found message when the fetch answered 404`, `shows a load error with Retry, and no editor, when the fetch failed otherwise (#1320)`); `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`a 404 keeps the deliberate 'Template not found'`, `Retry loads the template`, `a failed driver list shows its own load error under the driver picker`, `a failed hypervisor list shows its own load error under the hypervisor picker`, `keeps the record on screen and says the refresh failed, with Retry`)
 
-- **INV-TPL-28.** While the template editor is in edit mode, its form is unsaved when any
-  value differs from the template it opened (for `/templates/new`, from the blank form),
-  sections and their fields compared by value; a value typed and typed back is no change.
-  While unsaved, the browser asks before a reload, a tab close, or a navigation to another
-  document (`beforeunload`), and an in-app navigation that changes the path or the query
-  string opens `Leave without saving?` reading `This template has changes that are not
-  saved. If you leave, they are lost.`, with `Keep editing` (stays, edits intact) and
-  `Leave` (goes once), the same guard as the topology editor (`topology.md`, TOPO-UI-25 and
-  TOPO-UI-26). Viewing never asks; the form's Cancel puts the template back, so leaving
-  after it does not ask; a successful update leaves edit mode; a successful create goes to
-  `/templates` without asking, though that render still reads the form as unsaved; a
-  refused create keeps the edits at stake (issue #1342). \
+- **INV-TPL-28.** While the template editor is in edit mode, its form is unsaved when
+  any value differs from the template it opened (for `/templates/new`, from the blank
+  form), sections and their fields compared by value; a value typed and typed back is no
+  change, and a field's `default` and `options` read the same whether missing,
+  `undefined`, or `null`, so the type of a field with no default and no options changed
+  and changed back is no change. While unsaved, the browser asks before a reload, a tab
+  close, or a navigation to another document (`beforeunload`), and an in-app navigation
+  that changes the path or the query string opens `Leave without saving?` reading `This
+  template has changes that are not saved. If you leave, they are lost.`, with `Keep
+  editing` (stays, edits intact) and `Leave` (goes once), the same guard as the topology
+  editor (`topology.md`, TOPO-UI-25 and TOPO-UI-26). Viewing never asks; the form's Cancel
+  puts the template back, so leaving after it does not ask; a successful update leaves
+  edit mode and shows the template the server answered (a trimmed name, a blank
+  description that is not sent and so kept), so the next Edit opens clean; a successful
+  create goes to `/templates` without asking, though that render still reads the form as
+  unsaved; a refused create keeps the edits at stake (issue #1342). \
   Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`hasUnsavedChanges`, `savedForm`, `useUnsavedChangesGuard`, `UNSAVED_TEMPLATE_TEXT`); `frontend/src/lib/templateForm.ts` (`templateFormChanged`, `templateFormFrom`, `NEW_TEMPLATE_FORM`) \
-  Pinned by: `frontend/src/test/lib/templateForm.test.ts` (`templateFormChanged (issue #1342)`, `templateFormFrom (issue #1342)`); `frontend/src/test/pages/TemplateEditorPage.UnsavedChanges.test.tsx` (`the blank form is clean: Back goes to the list at once`, `a typed name asks before Back; Keep editing keeps it; Leave goes`, `a successful create goes to the list without asking, though the form still read as unsaved`, `a refused create keeps the edits at stake`, `viewing, and editing with nothing changed, never ask`, `an edit asks before leaving; the form's Cancel puts the template back and nothing is asked`, `a successful update leaves edit mode, so leaving does not ask`)
+  Pinned by: `frontend/src/test/lib/templateForm.test.ts` (`templateFormChanged (issue #1342)`, `templateFormFrom (issue #1342)`); `frontend/src/test/pages/TemplateEditorPage.UnsavedChanges.test.tsx` (`the blank form is clean: Back goes to the list at once`, `a typed name asks before Back; Keep editing keeps it; Leave goes`, `a successful create goes to the list without asking, though the form still read as unsaved`, `a refused create keeps the edits at stake`, `viewing, and editing with nothing changed, never ask`, `an edit asks before leaving; the form's Cancel puts the template back and nothing is asked`, `a successful update leaves edit mode, so leaving does not ask`, `after an update with a padded name the next Edit is clean before a keystroke`, `after an update that blanked the description the next Edit is clean before a keystroke`, `a field's type changed and changed back is no edit (its null default and options read the same)`)
 
 **Out of scope.** The AI identity suggestion in the editor (`ai-features.md`). What a
 dynamic template does at booking time (`dynamic-resources.md`).

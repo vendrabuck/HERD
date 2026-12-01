@@ -63,7 +63,7 @@ import {
   selectRoutingPanelNode,
   type ResolvedRouteProblem,
 } from "@/lib/l3";
-import { canvasHasChanges } from "@/lib/forkDiff";
+import { canvasHasChanges, canvasHasUnsavedEdits } from "@/lib/forkDiff";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { UNSAVED_TOPOLOGY_TEXT } from "@/lib/unsavedChanges";
@@ -787,9 +787,11 @@ function TopologyEditorInner() {
   const createTemplate = useCreateTemplateFromTopology();
 
   // Issue #1342: the plain editor asks before unsaved edits are thrown away.
-  // Unsaved means the canvas differs from the topology's stored one by
-  // canvasHasChanges (the same test as the unsaved-routing warning on
-  // Reserve). During a version preview the canvas on screen is the version's;
+  // Unsaved means Save would store something the user changed: the canvas
+  // differs from the topology's stored one by canvasHasUnsavedEdits (a node or
+  // line added or removed, a node moved, an element renamed, a line's layer
+  // changed, a route changed; not the selected layer or React Flow's view
+  // fields). During a version preview the canvas on screen is the version's;
   // the edits at stake are the canvas preserved for Exit, so that one is
   // compared. Never before this editor's own load lands (the store is empty
   // then), and never in live edit: the fork's draft autosaves and is flushed
@@ -813,7 +815,7 @@ function TopologyEditorInner() {
     isAuthenticated &&
     !isLiveEdit &&
     canvasReady &&
-    canvasHasChanges(topology?.canvas_data ?? null, canvasAtStake);
+    canvasHasUnsavedEdits(topology?.canvas_data ?? null, canvasAtStake);
   const unsavedGuard = useUnsavedChangesGuard(hasUnsavedChanges);
 
   // Load canvas data from backend when the source loads. Hydrate each node's
@@ -2138,7 +2140,7 @@ function TopologyEditorInner() {
             // store already holds the canvas without the proposal, which the
             // guard's last render has not seen yet.
             const after = useTopologyStore.getState();
-            const restAtStake = canvasHasChanges(
+            const restAtStake = canvasHasUnsavedEdits(
               topology?.canvas_data ?? null,
               persistableCanvasOf(
                 after.nodes,

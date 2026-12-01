@@ -15,10 +15,11 @@ import type { Node } from "@xyflow/react";
 
 /**
  * Issue #1342: the plain topology editor asks before unsaved edits are thrown
- * away. "Unsaved" is THE editor's diff of the canvas against the stored one
- * (`canvasHasChanges`), so these tests add and remove nodes through the
- * canvas store, as the palette and React Flow do, and read the editor's own
- * dialog, location, and requests.
+ * away. "Unsaved" is THE editor's test of the canvas against the stored one
+ * (`canvasHasUnsavedEdits`), so these tests add, remove, and move nodes through
+ * the canvas store, as the palette and React Flow do, and read the editor's own
+ * dialog, location, and requests. React Flow is mocked here; the suite in
+ * `TopologyEditorPage.UnsavedChangesCanvas.test.tsx` runs the real canvas.
  */
 
 const { toastSuccess } = vi.hoisted(() => ({ toastSuccess: vi.fn() }));
@@ -407,6 +408,20 @@ describe("TopologyEditorPage unsaved changes: the page's own navigation (issue #
     expect(await screen.findByText("Committed topology")).toBeInTheDocument();
     expect(where()).toBe(`/topology/${NEW_TOPO_ID}`);
     expect(question()).not.toBeInTheDocument();
+  });
+
+  it("after an AI commit it still asks when a node was moved here", async () => {
+    await openEditor();
+    act(() =>
+      useTopologyStore.setState({
+        nodes: useTopologyStore
+          .getState()
+          .nodes.map((n) => (n.id === "n-saved" ? { ...n, position: { x: 50, y: 0 } } : n)),
+      }),
+    );
+    await commitProposal();
+    expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();
+    expect(where()).toBe(`/topology/${TOPO_ID}`);
   });
 
   it("after an AI commit it still asks when other edits are unsaved here", async () => {

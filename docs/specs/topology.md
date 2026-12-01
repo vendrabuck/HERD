@@ -1591,19 +1591,29 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   #1328). \
   Enforced in: `frontend/src/pages/TopologyPage.tsx` (`TOPOLOGY_TEMPLATES_LINK_LABEL`); `frontend/src/pages/TopologyTemplatesPage.tsx` (`BACK_TO_TOPOLOGIES_LABEL`, `NO_TOPOLOGY_TEMPLATES_LEAD`); `frontend/src/lib/topologyTemplateLinks.ts` (`TOPOLOGY_TEMPLATES_PATH`, `TOPOLOGIES_PATH`, `NO_TOPOLOGY_TEMPLATES_REST`) \
   Pinned by: `frontend/src/test/pages/TopologyPage.test.tsx` (`TopologyPage link to the topology templates page (issue #1328)`); `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`shows the exact empty-state text with the how-to-create hint`, `the empty state is not shown while loading, on an error, or with rows (issue #1328)`, `TopologyTemplatesPage way back (issue #1328)`, `shows the exact error text on a failed fetch`); `frontend/src/test/pages/topologyTemplatesReachable.test.tsx` (`the topology templates page is reachable by clicking (issue #1328)`); `tests/e2e/test_topology_templates_ui.py` (`test_topology_templates_page_reached_by_clicking_and_back`, `test_topology_templates_page_shows_list_or_empty`)
-- **TOPO-UI-24.** The plain editor counts its canvas as unsaved when `canvasHasChanges`
-  finds it differs from the stored canvas: a node added or removed (by id), a line added
-  or removed (by its source, target, and port names, counted per pair), or a device's
-  route set changed. By decision (issue #1342 reuses the diff behind the unsaved-routing
-  warning on Reserve), a moved node, an edited label or device field, a line's layer
-  changed with its ports kept, the selected layer, and dynamic placeholders (never saved,
-  TOPO-UI-7) are not unsaved edits. During a plain version preview the canvas preserved
-  for Exit is compared, not the version on screen. Nothing counts before the editor's own
-  load lands (TOPO-UI-13), in live edit (TOPO-UI-29), or while signed out (TOPO-UI-28). A
-  successful Save leaves nothing unsaved: the stored canvas the PUT answers is the one
-  compared. \
-  Enforced in: `frontend/src/lib/forkDiff.ts` (`canvasHasChanges`); `frontend/src/pages/TopologyEditorPage.tsx` (`hasUnsavedChanges`, `canvasAtStake`, `persistableCanvasOf`) \
-  Pinned by: `frontend/src/test/lib/forkDiff.test.ts` (`canvasHasChanges: the editor's unsaved-changes test (issue #1342)`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`a freshly loaded canvas is clean: Back goes to the list at once`, `a node added and removed again is clean`, `before its canvas has loaded the editor never asks (the empty store is not an edit)`, `is dirty after a node add (beforeunload asks) and clean again after Save`, `a removed node counts as an unsaved edit too`, `previewing a version of an unedited topology is not an edit`, `edits made before a preview are still at stake while it shows`)
+- **TOPO-UI-24.** The plain editor counts its canvas as unsaved exactly when Save would
+  store something the user changed in it: `canvasHasUnsavedEdits` finds the canvas a save
+  would send differs from the stored one by a node added or removed (by id); a line added
+  or removed, or its layer or AI proposal flag changed, lines being counted per source,
+  target, port names, layer, and proposal flag (so a line deleted and redrawn on the same
+  ports with another layer counts, and one redrawn with the same layer does not); or, on
+  a node kept on both sides, a position moved by more than 0.001 flow units on either
+  axis, a network element's label edited, an AI proposal flag cleared, or a route added,
+  removed, or edited (the order of the rows aside; a route listed twice counts twice),
+  with routes read whatever the node's `type`. An edit put back the way it was stored
+  reads clean again. By decision (issue #1342) these are not unsaved edits: the selected layer (a tool
+  setting); React Flow's view fields (`selected`, `dragging`, `measured`, `width`,
+  `height`); what the load writes (a device node's label, device, and topology type from
+  inventory, a node's `type`) or the editor computes (a line's path and cabling status); a
+  line's id, handles, and port ids; key and array order; and dynamic placeholders (never
+  saved, TOPO-UI-7). The unsaved-routing warning on Reserve keeps the narrower
+  `canvasHasChanges` (nodes and lines by identity, route sets of typed device nodes).
+  During a plain version preview the canvas preserved for Exit is compared, not the
+  version on screen. Nothing counts before the editor's own load lands (TOPO-UI-13), in
+  live edit (TOPO-UI-29), or while signed out (TOPO-UI-28). A successful Save leaves
+  nothing unsaved: the stored canvas the PUT answers is the one compared. \
+  Enforced in: `frontend/src/lib/forkDiff.ts` (`canvasHasUnsavedEdits`, `POSITION_TOLERANCE`); `frontend/src/pages/TopologyEditorPage.tsx` (`hasUnsavedChanges`, `canvasAtStake`, `persistableCanvasOf`) \
+  Pinned by: `frontend/src/test/lib/forkDiff.test.ts` (`canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue #1342)`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a stored canvas the load rewrote (labels, node type, line status) and React Flow rendered is clean`, `React Flow's own view changes (select, measure, a drag that ends where it began) are not edits`, `the canvas the editor itself saved (with React Flow's fields in it) reads clean when opened again`, `a node moved with the arrow keys is unsaved; moved back it is clean; moved and saved it is clean`, `a network element renamed on the canvas is unsaved; renamed back it is clean; renamed and saved it is clean`, `a line deleted and redrawn on the same ports with another layer is unsaved; redrawn with its old layer it is clean`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`a freshly loaded canvas is clean: Back goes to the list at once`, `a node added and removed again is clean`, `before its canvas has loaded the editor never asks (the empty store is not an edit)`, `is dirty after a node add (beforeunload asks) and clean again after Save`, `a removed node counts as an unsaved edit too`, `previewing a version of an unedited topology is not an edit`, `edits made before a preview are still at stake while it shows`)
 - **TOPO-UI-25.** While the canvas is unsaved, the editor registers a `beforeunload`
   listener that cancels the event, so the browser asks before a reload, a tab close, or a
   navigation to another document; the listener is registered only while unsaved and
@@ -1632,7 +1642,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Router judges a navigate call inside the call). Save, Save as Template, and Reserve navigate nowhere; the editor has
   no Delete (issue #1342). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`allowNextNavigation`, `restAtStake`); `frontend/src/hooks/useUnsavedChangesGuard.ts` (`allowNextNavigation`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`after an AI commit it opens the new topology without asking, though the proposal made the canvas dirty`, `after an AI commit it still asks when other edits are unsaved here`); `frontend/src/test/hooks/useUnsavedChangesGuard.test.tsx` (`the page's own navigation after a save goes without asking, even though the render still reads dirty`, `allowNextNavigation lets a navigation through only in the same task`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`after an AI commit it opens the new topology without asking, though the proposal made the canvas dirty`, `after an AI commit it still asks when other edits are unsaved here`, `after an AI commit it still asks when a node was moved here`); `frontend/src/test/hooks/useUnsavedChangesGuard.test.tsx` (`the page's own navigation after a save goes without asking, even though the render still reads dirty`, `allowNextNavigation lets a navigation through only in the same task`)
 - **TOPO-UI-28.** Signing out is never held behind the confirm, by decision (issue #1342):
   a session that ends (the 401 interceptor or a logout, #1316) turns `isAuthenticated`
   false, AuthGuard then renders its redirect instead of the page, which unmounts the editor
@@ -2361,12 +2371,15 @@ None at present.
   after the first draft PUT, which needs an edit; opening the editor sends no PUT
   (TOPO-UIFORK-4, TOPO-UIFORK-10). Recorded in the comment on `serverEdgeProblems` in
   `TopologyEditorPage.tsx` (issue #1066).
-- The editor's unsaved-changes guard counts only what the canvas diff compares: a moved
-  node, an edited label, or a line's layer change is left without a question (TOPO-UI-24),
-  live edit never asks, so a tab closed within the autosave delay can lose the last edit
-  (TOPO-UI-29), and signing out drops unsaved edits without one (TOPO-UI-28). Recorded in
-  issue #1342, the docstring of `canvasHasChanges` in `frontend/src/lib/forkDiff.ts`, and
-  the comment above `hasUnsavedChanges` in `TopologyEditorPage.tsx`.
+- The editor's unsaved-changes guard leaves some changes Save would store without a
+  question (TOPO-UI-24): a redrawn line's handles and port ids, and a move under 0.001
+  flow units. A stored canvas that already holds a dynamic placeholder (from an import or
+  a raw API write; the editor never saves one) reads as unsaved as soon as it opens,
+  because a save would drop the placeholder. Live edit never asks, so a tab closed within
+  the autosave delay can lose the last edit (TOPO-UI-29), and signing out drops unsaved
+  edits without one (TOPO-UI-28). Recorded in issue #1342, the docstring of
+  `canvasHasUnsavedEdits` in `frontend/src/lib/forkDiff.ts`, and the comment above
+  `hasUnsavedChanges` in `TopologyEditorPage.tsx`.
 - CSV import and export do not carry nodes with no edge or network elements; JSON is the
   lossless format (TOPO-BULK-3). Recorded in [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md).
 - A canvas node with a label but no `data.device` object is not a topology-template role

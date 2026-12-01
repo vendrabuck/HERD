@@ -5,8 +5,9 @@ import type {
   DeviceNodeData,
   L3RouteIntent,
   LayerEdgeData,
+  NetworkElementNodeData,
 } from "@/types/topology.types";
-import { isDeviceNode, l3RoutesOf } from "@/lib/canvasNodes";
+import { isDeviceNode, l3IsMalformed, l3RoutesOf } from "@/lib/canvasNodes";
 
 // Pure client-side diff between two canvas_data payloads (issue #622). Mirrors
 // the arithmetic cabling's fork save reconcile does server-side for wires: an
@@ -139,11 +140,11 @@ export function diffForkCanvases(
 
 /**
  * Whether `after` differs from `before` by the diff above: a node added or
- * removed by id, a line added or removed by identity, or a device's routing
- * intent changed. THE "unsaved changes" test of the topology editor (issue
- * #1342), shared with its unsaved-routing warning on Reserve. What the diff
- * does not compare does not count: a node moved, a label or device field
- * edited, a line's layer changed with its ports kept, or the selected layer.
+ * removed by id, a line added or removed by identity, or a device's route set
+ * changed. The test behind the topology editor's unsaved-routing warning on
+ * Reserve. It does not compare a node's position, a label, a line's layer, or
+ * how many times one route is listed; the editor's unsaved-changes guard
+ * (issue #1342) uses `canvasHasUnsavedEdits` below, which does.
  */
 export function canvasHasChanges(
   before: CanvasData | null | undefined,
@@ -159,13 +160,104 @@ export function canvasHasChanges(
   );
 }
 
-// Groups edges by identity key, preserving each key's edges in their
-// original array order (so a "take the extra N" slice below picks a stable,
-// arbitrary-but-deterministic representative when several edges share a key).
-function groupEdgesByKey(edges: Edge<LayerEdgeData>[]): Map<string, Edge<LayerEdgeData>[]> {
+// The smallest position difference the guard counts, in flow units. A user's
+// move is never this small: a drag moves by at least one screen pixel, which is
+// half a flow unit at React Flow's default maxZoom of 2, and an arrow key moves
+// a selected node by 5. Nothing on the load path computes a position (the
+// loader and hydration copy it, and React Flow writes one only on a drag or an
+// arrow-key move), so this only keeps a float-formatting difference from
+// reading as an edit.
+const POSITION_TOLERANCE = 1e-3;
+
+// A line's key for the guard: its identity plus its layer and whether it is an
+// AI proposal ghost. A line redrawn on the same ports with another layer is a
+// different key; one redrawn with the same layer is the same.
+function edgeSaveKey(edge: Edge<LayerEdgeData>): string {
+  const data = edge.data as LayerEdgeData | undefined;
+  return `${edgeIdentityKey(edge)}|${data?.layer ?? ""}|${data?.isProposal ? "proposal" : ""}`;
+}
+
+// A node's routing intent as the guard compares it: the route keys as a
+// multiset (sorted, so the order of the rows does not count, but a route listed
+// twice does), or a marker for a malformed `data.l3`; empty when the node has
+// no route. Read from `data.l3` whatever the node's `type`, unlike
+// `diffRoutingChangedNodes`: a device node stored with no `type` (a save older
+// than the seed fix) is given `type: "deviceNode"` by the load's hydration, so
+// a reading that depends on the type would see its routes appear on load.
+function routeSaveKey(node: Node<CanvasNodeData>): string {
+  const data = node.data as DeviceNodeData | undefined;
+  if (l3IsMalformed(data)) return "malformed";
+  const routes = l3RoutesOf(data);
+  return routes.length === 0 ? "" : JSON.stringify(routes.map(routeSetDiffKey).sort());
+}
+
+function elementLabelOf(node: Node<CanvasNodeData>): string | undefined {
+  return (node.data as Partial<NetworkElementNodeData> | undefined)?.element?.label;
+}
+
+// Whether the user changed something Save stores on a node kept on both sides.
+function nodeSaveFieldsDiffer(before: Node<CanvasNodeData>, after: Node<CanvasNodeData>): boolean {
+  const dx = Math.abs((after.position?.x ?? 0) - (before.position?.x ?? 0));
+  const dy = Math.abs((after.position?.y ?? 0) - (before.position?.y ?? 0));
+  if (dx > POSITION_TOLERANCE || dy > POSITION_TOLERANCE) return true;
+  if (elementLabelOf(before) !== elementLabelOf(after)) return true;
+  if (!!before.data?.isProposal !== !!after.data?.isProposal) return true;
+  return routeSaveKey(before) !== routeSaveKey(after);
+}
+
+/**
+ * THE unsaved-changes test of the plain topology editor (issue #1342): whether
+ * Save would store something the user changed in `after` relative to the
+ * stored `before`. True when a node was added or removed (by id), when a line
+ * was added or removed or had its layer or AI proposal flag changed (lines are
+ * counted per source, target, port names, layer, and proposal flag, so a line
+ * redrawn on the same ports with another layer counts), or when a node on both
+ * sides was moved, had its network element label edited, had its AI proposal
+ * flag cleared, or had its routes changed in any way Save keeps (a route
+ * listed twice counts; row order does not).
+ *
+ * Not compared, by design: what the user cannot change in the editor or what
+ * the load rewrites (a device node's `label`, `device`, and `topologyType`,
+ * refreshed from inventory on every load; a node's `type`; an element's
+ * `element_type`, `id`, and `attrs`), what the editor computes for a line (its
+ * `pathValid`, `pathHopCount`, and `portsCabled`), a line's port ids (its port
+ * names are compared), its own id and its handles, React Flow's view fields
+ * (`selected`, `dragging`, `measured`, `width`, `height`), key and array
+ * order, position differences under `POSITION_TOLERANCE`, and the selected
+ * layer, a tool setting. Dynamic placeholders are never saved; the editor
+ * leaves them out of the canvas it passes here.
+ */
+export function canvasHasUnsavedEdits(
+  before: CanvasData | null | undefined,
+  after: CanvasData | null | undefined,
+): boolean {
+  const beforeNodes = before?.nodes ?? [];
+  const afterNodes = after?.nodes ?? [];
+  const beforeById = new Map(beforeNodes.map((n) => [n.id, n]));
+  const afterIds = new Set(afterNodes.map((n) => n.id));
+  if (beforeById.size !== afterIds.size || beforeNodes.some((n) => !afterIds.has(n.id))) return true;
+  // Counting lines per this key also counts them per identity, since the key
+  // starts with the identity: equal counts here mean equal counts there.
+  const lines = diffEdgesByKeyCount(before?.edges ?? [], after?.edges ?? [], edgeSaveKey);
+  if (lines.addedEdges.length > 0 || lines.removedEdges.length > 0) return true;
+  for (const afterNode of afterNodes) {
+    const beforeNode = beforeById.get(afterNode.id);
+    if (beforeNode && nodeSaveFieldsDiffer(beforeNode, afterNode)) return true;
+  }
+  return false;
+}
+
+// Groups edges by a key (identity by default), preserving each key's edges in
+// their original array order (so a "take the extra N" slice below picks a
+// stable, arbitrary-but-deterministic representative when several edges share
+// a key).
+function groupEdgesByKey(
+  edges: Edge<LayerEdgeData>[],
+  keyOf: (edge: Edge<LayerEdgeData>) => string,
+): Map<string, Edge<LayerEdgeData>[]> {
   const groups = new Map<string, Edge<LayerEdgeData>[]>();
   for (const edge of edges) {
-    const key = edgeIdentityKey(edge);
+    const key = keyOf(edge);
     const group = groups.get(key);
     if (group) {
       group.push(edge);
@@ -177,7 +269,8 @@ function groupEdgesByKey(edges: Edge<LayerEdgeData>[]): Map<string, Edge<LayerEd
 }
 
 /**
- * Multiset (count-based) edge diff, keyed by edgeIdentityKey. A plain Set of
+ * Multiset (count-based) edge diff, keyed by edgeIdentityKey unless `keyOf`
+ * names another key (the unsaved-changes guard adds the layer). A plain Set of
  * keys collapses same-key duplicates into one membership test, so two edges
  * sharing a key (e.g. two lines with no recorded port names, common on a
  * canvas saved before issue #531 gave each line its own source_port_name/
@@ -191,9 +284,10 @@ function groupEdgesByKey(edges: Edge<LayerEdgeData>[]): Map<string, Edge<LayerEd
 function diffEdgesByKeyCount(
   before: Edge<LayerEdgeData>[],
   after: Edge<LayerEdgeData>[],
+  keyOf: (edge: Edge<LayerEdgeData>) => string = edgeIdentityKey,
 ): { addedEdges: Edge<LayerEdgeData>[]; removedEdges: Edge<LayerEdgeData>[] } {
-  const beforeGroups = groupEdgesByKey(before);
-  const afterGroups = groupEdgesByKey(after);
+  const beforeGroups = groupEdgesByKey(before, keyOf);
+  const afterGroups = groupEdgesByKey(after, keyOf);
   const allKeys = new Set([...beforeGroups.keys(), ...afterGroups.keys()]);
 
   const addedEdges: Edge<LayerEdgeData>[] = [];

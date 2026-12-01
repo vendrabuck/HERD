@@ -5,7 +5,7 @@ import {
   templateFormFrom,
   type TemplateFormValues,
 } from "@/lib/templateForm";
-import type { DeviceTemplate } from "@/types/template.types";
+import type { DeviceTemplate, FieldDefinition } from "@/types/template.types";
 
 const STORED: DeviceTemplate = {
   id: "t1",
@@ -83,6 +83,35 @@ describe("templateFormChanged (issue #1342)", () => {
   it("a value typed and typed back is no change", () => {
     const edited = { ...base, name: "other" };
     expect(templateFormChanged(base, { ...edited, name: "Edge Router" })).toBe(false);
+  });
+
+  describe("a field's default and options: missing, undefined, and null are one value", () => {
+    // What the server answers for a field with no default and no options.
+    const storedField = { key: "speed", label: "Speed", type: "string", required: false, default: null, options: null };
+    const asField = (field: Record<string, unknown>) => field as unknown as FieldDefinition;
+    const stored: TemplateFormValues = { ...base, sections: [{ name: "Primary Values", fields: [asField(storedField)] }] };
+    const withField = (field: Record<string, unknown>): TemplateFormValues => ({
+      ...stored,
+      sections: [{ name: "Primary Values", fields: [asField(field)] }],
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      // FieldRow after a type change and back: both keys set to undefined.
+      ["undefined", { ...storedField, default: undefined, options: undefined }],
+      ["missing", { key: "speed", label: "Speed", type: "string", required: false }],
+      ["null", { ...storedField }],
+    ])("%s reads as the stored null: no change", (_label, field) => {
+      expect(templateFormChanged(stored, withField(field))).toBe(false);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["a default set", { ...storedField, default: "10G" }],
+      ["a false default set", { ...storedField, default: false }],
+      ["a zero default set", { ...storedField, default: 0 }],
+      ["options set, even empty", { ...storedField, options: [] }],
+    ])("%s is a change", (_label, field) => {
+      expect(templateFormChanged(stored, withField(field))).toBe(true);
+    });
   });
 
   it("the blank new-template form is unchanged until a value is entered", () => {

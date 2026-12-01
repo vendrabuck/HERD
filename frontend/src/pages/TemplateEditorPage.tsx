@@ -285,7 +285,7 @@ export function TemplateEditorPage() {
         unsavedGuard.allowNextNavigation();
         navigate("/templates");
       } else {
-        await updateTemplate.mutateAsync({
+        const updated = await updateTemplate.mutateAsync({
           id: id!,
           data: {
             name: name.trim(),
@@ -302,6 +302,10 @@ export function TemplateEditorPage() {
           },
         });
         toast.success("Template updated");
+        // Issue #1342: show what the server stored (a trimmed name, a blank
+        // description that was not sent and so kept), so the next Edit opens
+        // clean; the form would otherwise keep the text as typed.
+        showForm(templateFormFrom(updated));
         setEditing(false);
       }
     } catch (err: unknown) {

@@ -64,11 +64,29 @@ export function templateFormFrom(template: DeviceTemplate): TemplateFormValues {
 
 const FORM_KEYS = Object.keys(NEW_TEMPLATE_FORM) as (keyof TemplateFormValues)[];
 
+// The sections as compared: a field's optional `default` and `options` read
+// the same whether missing, `undefined` (what the field row leaves after a
+// type change or a cleared default), or `null` (what the server answers for
+// "none"), since a save stores each of them as `null`.
+function comparableSections(sections: SectionDefinition[]): string {
+  return JSON.stringify(
+    sections.map((section) => ({
+      ...section,
+      fields: section.fields.map((field) => ({
+        ...field,
+        default: field.default ?? null,
+        options: field.options ?? null,
+      })),
+    })),
+  );
+}
+
 /**
  * Whether the form differs from `baseline` in any value, sections and their
  * fields compared by value and order (issue #1342: the template editor's
  * unsaved changes). Typing a value and then typing the old one back is no
- * change.
+ * change, and neither is a field's type changed and changed back: a missing,
+ * `undefined`, or `null` `default` or `options` are the same value.
  */
 export function templateFormChanged(
   baseline: TemplateFormValues,
@@ -76,7 +94,7 @@ export function templateFormChanged(
 ): boolean {
   return FORM_KEYS.some((key) =>
     key === "sections"
-      ? JSON.stringify(baseline.sections) !== JSON.stringify(current.sections)
+      ? comparableSections(baseline.sections) !== comparableSections(current.sections)
       : baseline[key] !== current[key],
   );
 }

@@ -33,6 +33,18 @@ from .editor_lab import Cleanup, StackApi
 WAIT_MS = 15_000
 QUESTION = "Leave without saving?"
 ELEMENT_LABEL = "VLAN segment"
+# A cancelable `beforeunload` dispatched in the page: the guard's listener,
+# registered in an effect after the render that made the canvas dirty (or
+# removed in one after the render that made it clean), cancels it exactly
+# while the canvas is unsaved.
+GUARD_ARMED_JS = (
+    "() => { const e = new Event('beforeunload', {cancelable: true}); "
+    "window.dispatchEvent(e); return e.defaultPrevented; }"
+)
+GUARD_DISARMED_JS = (
+    "() => { const e = new Event('beforeunload', {cancelable: true}); "
+    "window.dispatchEvent(e); return !e.defaultPrevented; }"
+)
 
 
 def _stored_node_count(api: StackApi, topology_id: str) -> int:
@@ -107,6 +119,8 @@ def test_closing_the_page_with_an_unsaved_edit_asks_and_after_save_does_not(pw_p
     try:
         topology_id = cleanup.topology(f"e2e-pw-unsaved-close-{int(time.time() * 1000)}")
         _open_with_one_edit(pw_page, topology_id)
+        # The node is drawn before the guard's effect has run; wait for it.
+        pw_page.wait_for_function(GUARD_ARMED_JS, timeout=WAIT_MS)
         pw_page.on("dialog", dismiss)
         pw_page.close(run_before_unload=True)
         # The dismissed prompt keeps the page; wait for the browser to ask.
@@ -128,6 +142,9 @@ def test_closing_the_page_with_an_unsaved_edit_asks_and_after_save_does_not(pw_p
         assert _stored_node_count(cleanup.api, topology_id) == 1
         expect(pw_page.get_by_text("Topology saved", exact=True)).to_be_visible(timeout=WAIT_MS)
         seen.clear()
+        # The toast can show before the render that reads the canvas clean has
+        # removed the listener; wait for it.
+        pw_page.wait_for_function(GUARD_DISARMED_JS, timeout=WAIT_MS)
         with pw_page.expect_event("close", timeout=WAIT_MS):
             pw_page.close(run_before_unload=True)
         assert seen == [], seen

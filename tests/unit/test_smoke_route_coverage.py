@@ -19,10 +19,11 @@ guess, on: an `index` route; any other `path` expression; a spread attribute
 (`{...props}`); a path that is neither absolute nor `*` (a nested relative
 path, which it would have to join); a self-closing Route with no path; a
 `<Route` that the scanner finds inside a string literal; and a `<Route`
-element, or a `useRoutes(` or `create*Router(` call, in any non-test file of
-`frontend/src` other than routes.tsx (`App.tsx` renders `appRouteElements`
-inside the shell it hands to routes.tsx's `createAppRouter`, issue #1342). A
-Route with no path that has children is a layout route and adds no path. An
+element, or a `useRoutes(`, `createBrowserRouter(`, `createHashRouter(`, or
+`createMemoryRouter(` call, in any non-test file of `frontend/src` other than
+routes.tsx (`App.tsx` renders `appRouteElements` inside the shell it hands to
+routes.tsx's `createAppRouter`, issue #1342). A Route with no path that has
+children is a layout route and adds no path. An
 error about one Route tag names that tag's line (an unbalanced brace inside
 it included); a Route that is never closed
 names no line. The parser, the other-file scan (`routes_declared_elsewhere`),
@@ -309,7 +310,8 @@ _ROUTE_DECLARATION = re.compile(
 
 
 def routes_declared_elsewhere(rel: str, src: str) -> list[str]:
-    """Each `<Route` element, `useRoutes(`, or `create*Router(` in the code
+    """Each `<Route` element, `useRoutes(`, `createBrowserRouter(`,
+    `createHashRouter(`, or `createMemoryRouter(` in the code
     (not a string or comment) of the frontend source file at `rel` (a path
     relative to frontend/src, `/` separated), as `rel:line: match`; empty
     for routes.tsx itself, a file that is not .ts, .tsx, .js, or .jsx, and a

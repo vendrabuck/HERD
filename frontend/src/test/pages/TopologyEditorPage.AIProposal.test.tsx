@@ -1,7 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, waitFor, act } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Routes, Route } from "react-router-dom";
+import { Routes, Route, useLocation } from "react-router-dom";
 import { MemoryDataRouter } from "../dataRouter";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Node } from "@xyflow/react";
@@ -142,6 +142,12 @@ function baseHandlers() {
   ];
 }
 
+// Shows the router's location, so a test can see where the page navigated.
+function Where() {
+  const location = useLocation();
+  return <p data-testid="where">{location.pathname}</p>;
+}
+
 function renderPage() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -149,6 +155,7 @@ function renderPage() {
   return render(
     <QueryClientProvider client={client}>
       <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}`]}>
+        <Where />
         <Routes>
           <Route path="/topology/:id" element={<TopologyEditorPage />} />
           <Route path="/topology/:id2" element={<div>redirected</div>} />
@@ -458,5 +465,7 @@ describe("TopologyEditorPage proposal accept/modify/reject", () => {
     // Ghost proposal state is cleared and the proposal bar goes away.
     await waitFor(() => expect(screen.queryByText(/Test proposal/)).not.toBeInTheDocument());
     expect(useTopologyStore.getState().nodes).toHaveLength(0);
+    // And the page opens the committed topology.
+    await waitFor(() => expect(screen.getByTestId("where")).toHaveTextContent(/^\/topology\/topo-new-99$/));
   });
 });
