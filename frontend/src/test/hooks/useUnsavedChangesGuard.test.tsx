@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { Link, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
@@ -7,6 +8,7 @@ import { AuthGuard } from "@/components/guards";
 import { useAuthStore } from "@/stores/authStore";
 import { leavesPage } from "@/lib/unsavedChanges";
 import { MemoryDataRouter } from "../dataRouter";
+import { flushPending } from "../flushPending";
 
 /**
  * Issue #1342: the unsaved-changes guard, through a real data router. The
@@ -57,12 +59,24 @@ function Editor({ dirty }: { dirty: boolean }) {
   );
 }
 
+function Other() {
+  const navigate = useNavigate();
+  return (
+    <div>
+      <p>other page</p>
+      <button type="button" onClick={() => navigate(-1)}>
+        go back
+      </button>
+    </div>
+  );
+}
+
 function renderAt(dirty: boolean, entries = ["/edit"], index?: number) {
   const tree = (d: boolean) => (
     <MemoryDataRouter initialEntries={entries} initialIndex={index}>
       <Routes>
         <Route path="/edit" element={<Editor dirty={d} />} />
-        <Route path="/other" element={<p>other page</p>} />
+        <Route path="/other" element={<Other />} />
         <Route path="/start" element={<p>start page</p>} />
       </Routes>
     </MemoryDataRouter>
@@ -222,16 +236,6 @@ describe("useUnsavedChangesGuard in-app navigation (issue #1342)", () => {
     expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();
   });
 
-  it("a blocked navigation is reset when the page turns clean, so it never stays blocked", async () => {
-    const view = renderAt(true);
-    fireEvent.click(screen.getByRole("link", { name: "nav link" }));
-    await screen.findByRole("dialog", QUESTION);
-    view.setDirty(false);
-    await waitFor(() => expect(screen.getByTestId("blocker")).toHaveTextContent("unblocked"));
-    expect(question()).not.toBeInTheDocument();
-    expect(where()).toBe("/edit");
-  });
-
   it("a redirect that unmounts the page (signed out under AuthGuard) is never held", async () => {
     act(() => useAuthStore.getState().setTokens("access-1", "refresh-1"));
     try {
@@ -286,6 +290,168 @@ describe("useUnsavedChangesGuard in-app navigation (issue #1342)", () => {
     } finally {
       act(() => useAuthStore.getState().clearAuth());
     }
+  });
+});
+
+/**
+ * Issue #1660, owner decision: a navigation held while the page had unsaved
+ * changes, when the page then reads clean with no answer from the user, goes
+ * where the user clicked, once, and the question closes. Nothing else turns
+ * into a navigation: a question the user answered, a clean render undone
+ * before it commits, and a `beforeunload` (it has no hold).
+ */
+describe("useUnsavedChangesGuard: a held navigation when the page turns clean (issue #1660)", () => {
+  const questionShown = (spy: { mock: { contexts: unknown[] } }) =>
+    spy.mock.contexts.filter((dialog) =>
+      (dialog as HTMLDialogElement).textContent?.includes(QUESTION.name),
+    ).length;
+
+  it.each([
+    ["a nav link", "nav link", "link"],
+    ["a programmatic navigate", "programmatic", "button"],
+  ] as const)("%s held, then the page turns clean: it goes, once, and the question closes", async (_label, name, role) => {
+    const view = renderAt(true);
+    fireEvent.click(screen.getByRole(role, { name }));
+    await screen.findByRole("dialog", QUESTION);
+    view.setDirty(false);
+    expect(await screen.findByText("other page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+    // Pushed once: one step back is the editor again.
+    fireEvent.click(screen.getByRole("button", { name: "go back" }));
+    await waitFor(() => expect(where()).toBe("/edit"));
+  });
+
+  it("a query-string change held, then the page turns clean: it goes, once", async () => {
+    const view = renderAt(true);
+    fireEvent.click(screen.getByRole("button", { name: "query" }));
+    await screen.findByRole("dialog", QUESTION);
+    view.setDirty(false);
+    await waitFor(() => expect(where()).toBe("/edit?tab=2"));
+    expect(question()).not.toBeInTheDocument();
+    expect(screen.getByTestId("blocker")).toHaveTextContent("unblocked");
+    fireEvent.click(screen.getByRole("button", { name: "back" }));
+    await waitFor(() => expect(where()).toBe("/edit"));
+  });
+
+  it("browser back held, then the page turns clean: it goes back", async () => {
+    const view = renderAt(true, ["/start", "/edit"], 1);
+    fireEvent.click(screen.getByRole("button", { name: "back" }));
+    await screen.findByRole("dialog", QUESTION);
+    view.setDirty(false);
+    expect(await screen.findByText("start page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("a navigation held by the render before the page turned clean goes, and the question never shows", async () => {
+    // React Router installs the blocker's test in an effect, so a navigate
+    // fired in the same task that turns the page clean is judged by the dirty
+    // render's test and held. The render that holds it already reads clean.
+    const showModal = vi.spyOn(HTMLDialogElement.prototype, "showModal");
+    function SavingEditor() {
+      const [dirty, setDirty] = useState(true);
+      const guard = useUnsavedChangesGuard(dirty);
+      const navigate = useNavigate();
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() => {
+              setDirty(false);
+              navigate("/other");
+            }}
+          >
+            save and go
+          </button>
+          <UnsavedChangesDialog blocker={guard.blocker} description="The edits here are not saved." />
+        </div>
+      );
+    }
+    render(
+      <MemoryDataRouter initialEntries={["/edit"]}>
+        <Routes>
+          <Route path="/edit" element={<SavingEditor />} />
+          <Route path="/other" element={<Other />} />
+        </Routes>
+      </MemoryDataRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "save and go" }));
+    expect(await screen.findByText("other page")).toBeInTheDocument();
+    expect(questionShown(showModal)).toBe(0);
+  });
+
+  it("Keep editing, then the page turns clean: it stays", async () => {
+    const view = renderAt(true);
+    fireEvent.click(screen.getByRole("link", { name: "nav link" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", QUESTION)).getByRole("button", { name: "Keep editing" }),
+    );
+    await waitFor(() => expect(question()).not.toBeInTheDocument());
+    view.setDirty(false);
+    await flushPending();
+    expect(where()).toBe("/edit");
+    expect(screen.getByTestId("blocker")).toHaveTextContent("unblocked");
+  });
+
+  it("Leave, with the page turning clean before the router re-renders: it goes once, answered once", async () => {
+    // Answering the held navigation a second time throws in React Router
+    // (`Invalid blocker state transition`), which its error boundary reports
+    // through console.error and turns into its error screen.
+    const consoleError = vi.spyOn(console, "error");
+    const view = renderAt(true);
+    fireEvent.click(screen.getByRole("link", { name: "nav link" }));
+    const dialog = await screen.findByRole("dialog", QUESTION);
+    // Both in one batch: the clean render commits before the router's own
+    // update (a transition), so it still sees the blocker as blocked.
+    act(() => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Leave" }));
+      view.setDirty(false);
+    });
+    expect(await screen.findByText("other page")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "go back" }));
+    await waitFor(() => expect(where()).toBe("/edit"));
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("Leave clicked twice before the router re-renders goes once, answered once", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    renderAt(true);
+    fireEvent.click(screen.getByRole("link", { name: "nav link" }));
+    const leave = within(await screen.findByRole("dialog", QUESTION)).getByRole("button", {
+      name: "Leave",
+    });
+    act(() => {
+      fireEvent.click(leave);
+      fireEvent.click(leave);
+    });
+    expect(await screen.findByText("other page")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "go back" }));
+    await waitFor(() => expect(where()).toBe("/edit"));
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("a clean render undone before it commits does not proceed: the question stays open", async () => {
+    const view = renderAt(true);
+    fireEvent.click(screen.getByRole("link", { name: "nav link" }));
+    await screen.findByRole("dialog", QUESTION);
+    act(() => {
+      view.setDirty(false);
+      view.setDirty(true);
+    });
+    await flushPending();
+    expect(question()).toBeInTheDocument();
+    expect(where()).toBe("/edit");
+    expect(screen.getByTestId("blocker")).toHaveTextContent("blocked");
+  });
+
+  it("a beforeunload while dirty, then the page turns clean, navigates nowhere", async () => {
+    const view = renderAt(true);
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    view.setDirty(false);
+    await flushPending();
+    expect(where()).toBe("/edit");
+    expect(screen.getByTestId("blocker")).toHaveTextContent("unblocked");
   });
 });
 
