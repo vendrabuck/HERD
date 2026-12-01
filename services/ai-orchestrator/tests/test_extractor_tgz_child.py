@@ -103,10 +103,16 @@ def _tarfile_tgz(members: list[tuple[str, bytes]], tar_format: int = tarfile.GNU
 
 
 _NOTES = _member("notes.txt", b"hello")
-# Four bytes a character, 1.2 million of them: read whole under a raised budget, the
-# walk peaks at about 51 MiB of address space (measured); under the default budget it
-# reads 81,024 bytes of it and stays at the interpreter's 23 MiB.
-_WIDE = _tgz(_member("wide.log", "\U0001f600".encode() * 1_200_000))
+# Three members of four bytes a character, 1.2 million of them each, in a 15 KB upload.
+# Read whole under a raised budget, the walk peaks at about 54 MiB of address space
+# (measured since issue #1648, which read one such member whole in about 30 MiB, so
+# one no longer passes a 32 MiB limit); under the default budget it reads one character
+# past the budget of the first (about 320 KB) and stays at the interpreter's 23 MiB.
+_WIDE_CHARS = 1_200_000
+_WIDE_MEMBERS = 3
+_WIDE = _tgz(
+    *(_member(f"wide-{k}.log", "\U0001f600".encode() * _WIDE_CHARS) for k in range(_WIDE_MEMBERS))
+)
 
 
 # --- Nothing of a tgz is read in the service process ---
@@ -209,16 +215,18 @@ async def test_a_tgz_past_the_address_space_limit_is_refused_and_this_process_su
 
     monkeypatch.setattr(config_module.settings, "upload_max_extracted_chars", 80_000)
     (got,) = await extract_files([("wide.tgz", _WIDE)])
-    # The member is read to the budget plus 1024 bytes (AI-UPLOAD-9): 20,256 characters.
-    assert got.text == "--- wide.log ---\n" + "\U0001f600" * ((80_000 + 1024) // 4)
+    # The member is read by characters (AI-UPLOAD-9, issue #1648): the file's text is
+    # the budget's 80,000 characters, the header's 19 and 79,981 of the member's, cut.
+    assert got.text == "--- wide-0.log ---\n" + "\U0001f600" * (80_000 - 19)
+    assert got.truncated is True
 
 
 async def test_the_shipped_address_space_reads_the_widest_honest_walk():
     """The control for the test above: under the shipped limit, the same walk with the
     budget raised extracts whole."""
-    content = "\U0001f600" * 1_200_000
+    content = "\U0001f600" * _WIDE_CHARS
     text = await extractor._extract_tgz(_WIDE, 10_000_000)
-    assert text == "--- wide.log ---\n" + content
+    assert text == "\n\n".join(f"--- wide-{k}.log ---\n{content}" for k in range(_WIDE_MEMBERS))
 
 
 @pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGSEGV], ids=["SIGKILL", "SIGSEGV"])

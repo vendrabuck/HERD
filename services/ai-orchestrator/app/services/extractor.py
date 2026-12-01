@@ -96,11 +96,11 @@ LIMIT_REFUSAL_CHARGE_TOKENS = 20_000
 #
 # The child's address space (RLIMIT_AS). The interpreter with the walk's modules
 # imported maps 23 MiB (VmPeak); honest archives under the 5 MiB upload cap peaked at
-# 27 MiB with the default character budget and 51 MiB with it raised to 10 million
-# characters (a 3 MB member of four-byte characters read whole). 192 MiB is over three
-# times the larger, and is what the compose memory arithmetic (AI-UPLOAD-22) already
-# allows each read of the file pool, so moving the tgz walk into a child adds nothing
-# to it.
+# 27 MiB with the default character budget and 106 MiB with it raised to 10 million
+# characters (ten million four-byte characters across nine members of a 43 KB upload,
+# read whole; one such member read whole needs 31 MiB). 192 MiB is over 1.8 times the
+# larger, and is what the compose memory arithmetic (AI-UPLOAD-22) already allows each
+# read of the file pool, so moving the tgz walk into a child adds nothing to it.
 TGZ_ADDRESS_SPACE_BYTES = 192 * 1024 * 1024
 # CPU seconds the child may use (RLIMIT_CPU soft; the hard limit is one second later).
 # The slowest honest walk measured, 10,000 PAX members with long UTF-8 names, took

@@ -311,8 +311,8 @@ def extension(filename: str) -> str:
 
 
 def decode_text(data: bytes) -> str:
-    """UTF-8, or Latin-1 when the bytes are not UTF-8: every text upload and every
-    whole tgz member is decoded this way."""
+    """UTF-8, or Latin-1 when the bytes are not UTF-8: every text upload is decoded
+    this way, and a tgz member read to its end decodes the same (``_read_member``)."""
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
@@ -337,29 +337,18 @@ def _starts_a_character(tail: bytes) -> bool:
     return False
 
 
-def _decode_member_text(data: bytes, cut: bool) -> str:
-    """Decode a tgz member's text, `cut` when the read stopped before the member's end.
-
-    The read is cut by bytes against a character budget, so it can stop inside a UTF-8
-    character. A cut read is decoded with an incremental UTF-8 decoder that holds back
-    an incomplete character at the end instead of failing on it (issue #1201): before,
-    the strict decode failed and the whole member fell back to Latin-1. The held-back
-    bytes are dropped only when they can start a character; bytes that can never be
-    UTF-8 there (the decoder holds back a lead byte whose next byte is out of its range,
-    such as a CESU-8 surrogate) make the member fall back to Latin-1, as a member that
-    is not UTF-8 anywhere else does.
-    """
-    if not cut:
-        return decode_text(data)
-    decoder = codecs.getincrementaldecoder("utf-8")("strict")
-    try:
-        text = decoder.decode(data, final=False)
-    except UnicodeDecodeError:
-        return data.decode("latin-1", errors="replace")
-    held, _ = decoder.getstate()
-    if held and not _starts_a_character(held):
-        return data.decode("latin-1", errors="replace")
-    return text
+def _latin1_prefix(f: IO[bytes], read: bytes, size: int, got: int, want: int) -> str:
+    """A member's first `want` bytes (all of them when it is shorter) as Latin-1, one
+    character a byte. `read` is the member's bytes read so far, `got` how many there
+    are; the bytes still missing are read, _MEMBER_READ_CHUNK_BYTES at a time at most."""
+    head = bytearray(read[:want])
+    while len(head) < want and got < size:
+        chunk = f.read(min(_MEMBER_READ_CHUNK_BYTES, size - got, want - len(head)))
+        if not chunk:
+            break
+        got += len(chunk)
+        head += chunk
+    return head.decode("latin-1")
 
 
 def _safe_member_name(name: str) -> str:
@@ -373,17 +362,60 @@ def _safe_member_name(name: str) -> str:
     return _LONE_SURROGATE.sub("\ufffd", name)
 
 
-def _read_member(f: IO[bytes], want: int) -> bytes:
-    """Read up to `want` bytes of one tgz member, _MEMBER_READ_CHUNK_BYTES at a time."""
-    chunks: list[bytes] = []
+def _read_member(f: IO[bytes], size: int, want: int) -> str:
+    """The text of one tgz member of `size` bytes, at most its first `want` characters.
+
+    The character budget counts characters, so the member is read by characters, not
+    bytes (issue #1648): _MEMBER_READ_CHUNK_BYTES at a time through an incremental
+    UTF-8 decoder, stopping once `want` characters are decoded or at the member's end.
+    Before, it was read to a byte count, and a member of multi-byte characters came
+    back shorter than the budget left while the walk went on to the next member. What
+    is held is the text kept, at most `want` characters, and the one chunk being
+    decoded.
+
+    The text decodes as ``decode_text`` decodes a whole member, UTF-8 with a Latin-1
+    fallback, judged on the bytes read: an invalid sequence anywhere in them, in the
+    first chunk or a later one, makes the member Latin-1, one character a byte, and
+    its first `want` bytes are returned. So a member read to its end decodes exactly as
+    ``decode_text`` decodes it, one ending inside a character included (the decoder's
+    final call raises). A read stopped before the end can stop inside a character; the
+    decoder holds those bytes back (issue #1201), and they are dropped only when they
+    can start a character. Bytes that never can (a lead byte whose next byte is out of
+    its range, such as a CESU-8 surrogate, which the decoder buffers instead of
+    raising) make the member Latin-1, as an invalid sequence elsewhere does. Bytes past
+    the last chunk read are never seen: when the bytes read are UTF-8 up to a held-back
+    tail that can begin a character, the member stays UTF-8 even where the member read
+    whole would be Latin-1 (an invalid byte past the last chunk read, or a held lead
+    byte whose continuation there is invalid); the cut and the `truncated` flag are
+    exact either way (issue #1648).
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    pieces: list[str] = []
+    chars = 0
     got = 0
-    while got < want:
-        chunk = f.read(min(_MEMBER_READ_CHUNK_BYTES, want - got))
+    while chars < want and got < size:
+        chunk = f.read(min(_MEMBER_READ_CHUNK_BYTES, size - got))
         if not chunk:
             break
-        chunks.append(chunk)
         got += len(chunk)
-    return b"".join(chunks)
+        held_before, _ = decoder.getstate()
+        try:
+            text = decoder.decode(chunk, final=got >= size)
+        except UnicodeDecodeError:
+            # Every character kept so far is all of the text decoded (fewer than
+            # `want`), so its UTF-8 encoding is the member's bytes before the held ones.
+            read = "".join(pieces).encode("utf-8") + held_before + chunk
+            return _latin1_prefix(f, read, size, got, want)
+        piece = text[: want - chars]
+        pieces.append(piece)
+        chars += len(piece)
+    held, _ = decoder.getstate()
+    if held and not _starts_a_character(held):
+        # The kept text is the member's first `chars` characters: at least `want` bytes
+        # when the read stopped at `want` characters, and every byte read but the held
+        # ones when it did not.
+        return _latin1_prefix(f, "".join(pieces).encode("utf-8") + held, size, got, want)
+    return "".join(pieces)
 
 
 def read_tgz_text(data: bytes, remaining_budget: int, max_member_bytes: int) -> str:
@@ -425,6 +457,18 @@ def read_tgz_text(data: bytes, remaining_budget: int, max_member_bytes: int) -> 
     and MAX_TGZ_GLOBAL_HEADER_BYTES of global header blocks in the archive; besides
     them the walk keeps the text extracted so far, which the character budget bounds.
 
+    The text is cut only at the character budget (issue #1648). ``used`` is the length
+    of the text so far, separators and member headers included. A text member is read
+    to at most one character past the budget left after its separator and header
+    (``_read_member``; none of it when the header alone passes the budget), so a member
+    the budget cuts leaves the text longer than the budget, and one that ends exactly
+    at the budget does not. The walk ends at the next text member once the text is
+    longer than the budget, so no member follows a cut one, and a member after an exact
+    fit still adds its separator and header. The text is longer than the budget exactly
+    when the text of every member read whole would be, and it is the start of that
+    text as long as each member decodes as it would whole (``_read_member`` says when
+    one does not).
+
     tarfile reads a pax extended header or a GNU long name by calling itself for the
     header that follows, so a run of a few hundred of them in a row, a kilobyte or two
     compressed, ends in ``RecursionError``. That is not a ``tarfile.TarError``; it is
@@ -453,17 +497,19 @@ def read_tgz_text(data: bytes, remaining_budget: int, max_member_bytes: int) -> 
                             continue
                         if member.size <= 0 or member.size > max_member_bytes:
                             continue
-                        if used >= remaining_budget:
+                        if used > remaining_budget:
                             break
                         f = tar.extractfile(member)
                         if f is None:
                             continue
-                        raw = _read_member(f, min(member.size, remaining_budget - used + 1024))
-                        text = _decode_member_text(raw, cut=len(raw) < member.size)
+                        separator = "\n\n" if parts else ""
                         header = f"--- {_safe_member_name(member.name)} ---\n"
-                        chunk = header + text
-                        parts.append(chunk)
-                        used += len(chunk)
+                        # One character past the budget, so a cut text is longer than
+                        # the budget and one that fits exactly is not (issue #1648).
+                        want = remaining_budget + 1 - used - len(separator) - len(header)
+                        text = _read_member(f, member.size, want) if want > 0 else ""
+                        parts.append(header + text)
+                        used += len(separator) + len(header) + len(text)
             except _GZIP_FAILURES as e:
                 raise tarfile.ReadError("not a readable gzip stream") from e
     except TarReadLimitError as e:

@@ -350,9 +350,9 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   Pinned by: `services/ai-orchestrator/tests/test_extractor.py` (`test_extract_json_reformats_valid_json`, `test_extract_json_falls_back_to_raw_on_invalid`, `test_extract_tgz_pulls_text_members`, `test_extract_pdf_raises_for_garbage`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_skips_oversized_member`, `test_decode_text_falls_back_to_latin1`)
 - **AI-UPLOAD-6.** All files together yield at most `UPLOAD_MAX_EXTRACTED_CHARS` (default
   80000) characters; a file that is cut, or reached after the budget is spent, is marked
-  `truncated`. \
-  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`extract_files`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor.py` (`test_extract_truncates_when_over_char_budget`, `test_extract_second_file_marked_truncated_when_budget_exhausted`)
+  `truncated`. A tgz is cut only at the budget, by characters (AI-UPLOAD-9, issue #1648). \
+  Enforced in: `services/ai-orchestrator/app/services/extractor.py` (`extract_files`); `services/ai-orchestrator/app/services/_tgz_child.py` (`read_tgz_text`, `_read_member`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor.py` (`test_extract_truncates_when_over_char_budget`, `test_extract_second_file_marked_truncated_when_budget_exhausted`); `services/ai-orchestrator/tests/test_extractor_tgz_budget.py` (`test_the_text_is_cut_only_at_the_character_budget`, `test_a_member_that_ends_exactly_at_the_budget_is_not_truncated`, `test_a_text_member_after_an_exact_fit_marks_the_file_truncated`, `test_a_wide_member_cut_by_the_default_budget_is_marked_truncated`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_member_of_wide_characters_cut_by_the_budget_is_truncated`); `tests/integration/test_ai_generate_uploads.py` (`test_a_tgz_of_wide_characters_is_cut_at_the_character_budget`)
 - **AI-UPLOAD-7.** Extracted text goes to the model ahead of the prompt, framed as
   untrusted context; with no files the prompt is sent alone. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`propose_topology`) \
@@ -374,12 +374,26 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
 - **AI-UPLOAD-9.** A text member's data is read in chunks of `_MEMBER_READ_CHUNK_BYTES`
   (64 KiB), never in one call, because one read of a member is one read of up to that
   size from the bounded stream: a member larger than `MAX_TAR_READ_BYTES`, up to the per-file
-  cap, extracts whole, and a member larger than the remaining character budget is read to
-  that budget plus 1024 bytes and no further. With the default
-  `UPLOAD_MAX_EXTRACTED_CHARS` a member is read to at most 81,024 bytes; the chunks matter
-  once an operator raises that budget past the bound. \
+  cap, extracts whole. The budget counts characters, so a member is read by characters
+  (issue #1648): each chunk goes through an incremental UTF-8 decoder, and the read stops
+  once the member's text reaches one character past the budget left after its separator
+  and header, or at the member's end; when the separator and header alone pass the budget,
+  none of the member's data is read. The budget is spent on the file's text so far,
+  separators and headers included, and the walk ends at the next text member once that
+  text is longer than the budget (AI-UPLOAD-11). So a file's text is cut only at the
+  budget: either it holds every text member whole and is not truncated, or it holds
+  exactly the budget's characters and is truncated (AI-UPLOAD-6). No member is cut while
+  budget remains and none follows a cut one; a member that ends exactly at the budget is
+  whole, and the file is truncated only when another text member the walk reads (one with
+  data no larger than the per-file cap) follows it. While it decodes, the read holds the
+  text it keeps, at most one character past the budget, and the chunk it is decoding, not
+  the bytes it has decoded; a Latin-1 fallback rebuilds those bytes from the text
+  (AI-UPLOAD-18). With the default `UPLOAD_MAX_EXTRACTED_CHARS` a member's text is at most
+  80,001 characters. Before issue #1648 a member was read to the budget left plus 1024
+  bytes, so a member of multi-byte characters came back shorter than the budget left, the
+  file was not marked truncated, and the next member followed the cut one. \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_read_member`, `_MEMBER_READ_CHUNK_BYTES`, `read_tgz_text`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_larger_than_the_read_bound_extracts_whole`, `test_tgz_member_larger_than_the_budget_is_read_to_the_same_cut`, `test_tgz_second_member_is_cut_by_what_the_first_member_used`, `test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_stops_at_budget`, `test_tgz_read_refusal_and_member_chunk_follow_the_shared_bound`)
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_larger_than_the_read_bound_extracts_whole`, `test_tgz_member_larger_than_the_budget_is_read_one_character_past_it`, `test_tgz_second_member_is_cut_by_what_the_first_member_used`, `test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_stops_at_budget`, `test_tgz_read_refusal_and_member_chunk_follow_the_shared_bound`); `services/ai-orchestrator/tests/test_extractor_tgz_budget.py` (`test_the_text_is_cut_only_at_the_character_budget`, `test_a_member_that_ends_exactly_at_the_budget_is_not_truncated`, `test_a_text_member_after_an_exact_fit_marks_the_file_truncated`, `test_the_walk_keeps_one_character_past_the_budget_after_several_members`, `test_a_chunk_boundary_at_every_byte_of_a_character_reads_the_same_text`, `test_a_member_cut_by_the_budget_is_read_in_memory_bounded_by_the_budget`)
 - **AI-UPLOAD-10.** A tgz that cannot be read answers 400 `Failed to read tgz archive
   (<ExceptionClass>)`, the class name only. Every failure of the gzip layer (a body that
   is not gzip, a stream that ends early, corrupt compressed data, a wrong checksum met
@@ -499,17 +513,24 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   renames them or changes how tarfile calls them (issue #1201). \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`read_tgz_text`, `_BoundedTarInfo`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_walk_holds_one_member_at_a_time`, `test_tarfile_still_has_the_methods_the_bounded_tarinfo_overrides`, `test_tgz_global_header_copied_into_a_thousand_members_is_refused_in_bounded_memory`, `test_tgz_sparse_map_of_ten_million_numbers_is_refused_in_bounded_memory`, `test_tgz_padded_global_header_flood_is_refused_in_bounded_memory`, `test_tgz_members_each_behind_a_full_extended_header_walk_in_bounded_memory`)
-- **AI-UPLOAD-18.** A text member read short of its end, because the character budget cut
-  it (AI-UPLOAD-9 reads bytes against a character budget), decodes as UTF-8 up to the last
-  whole character before the cut; only bytes that are not UTF-8 make it fall back to
-  Latin-1. A member read whole decodes as AI-UPLOAD-5 says, so one ending inside a
-  character is Latin-1 throughout. The held-back bytes at the cut are dropped only when
-  they can begin a UTF-8 character; a tail that can never (a lead byte whose next byte is
-  out of range, such as a CESU-8 surrogate the decoder buffers) makes the member fall
-  back to Latin-1 (issue #1201; before, a cut inside a character made the whole member
-  Latin-1). \
-  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_decode_member_text`, `read_tgz_text`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_cut_inside_a_utf8_character_decodes_as_utf8`, `test_tgz_member_cut_at_every_byte_of_a_character_keeps_the_whole_characters`, `test_tgz_cut_member_that_is_not_utf8_still_falls_back_to_latin1`, `test_tgz_cut_ending_in_a_cesu8_surrogate_falls_back_to_latin1`, `test_tgz_whole_member_ending_inside_a_character_is_read_as_latin1`, `test_tgz_three_megabyte_utf8_text_member_extracts_whole`)
+- **AI-UPLOAD-18.** A text member decodes as UTF-8 with a Latin-1 fallback (AI-UPLOAD-5),
+  judged on the bytes its read took (AI-UPLOAD-9): a sequence that is not UTF-8 anywhere in
+  them, in the first chunk or a later one, makes the whole member Latin-1, one character a
+  byte, and its text is then the member's first bytes up to the budget, read on past the
+  chunks already decoded when the budget needs more. A member read to its end therefore
+  decodes as a whole member does, so one ending inside a character is Latin-1 throughout.
+  A read that stops before the member's end can stop inside a character, at the end of
+  the chunk it decoded last; the decoder holds those bytes back, and they are dropped only
+  when they can begin a UTF-8 character. A tail that can never (a lead byte whose next byte
+  is out of range, such as a CESU-8 surrogate, which the decoder buffers instead of
+  raising) makes the member Latin-1 (issue #1201; before, a cut inside a character made the
+  whole member Latin-1). Bytes past the last chunk read are never seen: when the bytes
+  read are UTF-8 up to a held-back tail that can begin a character, the member stays
+  UTF-8 even where the member read whole would be Latin-1 (an invalid byte past the last
+  chunk read, or a held lead byte whose continuation there is invalid); the cut and the
+  `truncated` flag are exact either way (issue #1648). \
+  Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`_read_member`, `_latin1_prefix`, `_starts_a_character`, `read_tgz_text`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_member_cut_inside_a_utf8_character_decodes_as_utf8`, `test_tgz_member_cut_at_every_byte_of_a_character_keeps_the_whole_characters`, `test_tgz_cut_member_that_is_not_utf8_still_falls_back_to_latin1`, `test_tgz_cut_ending_in_a_cesu8_surrogate_falls_back_to_latin1`, `test_tgz_whole_member_ending_inside_a_character_is_read_as_latin1`, `test_tgz_three_megabyte_utf8_text_member_extracts_whole`); `services/ai-orchestrator/tests/test_extractor_tgz_budget.py` (`test_an_invalid_byte_in_a_later_chunk_makes_the_whole_member_latin1`, `test_a_member_found_not_utf8_is_read_on_to_the_budget_as_latin1`, `test_an_invalid_byte_in_the_last_chunk_read_makes_the_member_latin1`, `test_an_invalid_byte_past_the_last_chunk_read_leaves_the_text_utf8`, `test_a_held_lead_byte_at_the_end_of_the_last_chunk_read_leaves_the_text_utf8`)
 
 - **AI-UPLOAD-19.** Every PDF is read in a child process, never in the service process
   (issue #1202). The child is `sys.executable -I -B _pdf_child.py` (isolated mode and no
@@ -664,9 +685,9 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   limits; no upload byte is read until they are in force. The ceilings are fixed
   constants from measurement: the interpreter with the walk's modules maps 23 MiB; honest
   archives under the 5 MiB upload cap peaked at 27 MiB with the default character budget
-  and 51 MiB with it raised to 10 million characters, so the address space is over three
-  times the larger and equals what the `file` pool's arithmetic already allows a read
-  (AI-UPLOAD-22); the slowest honest walk measured, 10,000 PAX members with long UTF-8
+  and 106 MiB with it raised to 10 million characters (ten million four-byte characters
+  across nine members read whole), so the address space is over 1.8 times the larger and
+  equals what the `file` pool's arithmetic already allows a read (AI-UPLOAD-22); the slowest honest walk measured, 10,000 PAX members with long UTF-8
   names, took 0.51 CPU seconds, so the CPU limit is about ten times that. \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`apply_limits`, `main`, `read_tgz_text`); `services/ai-orchestrator/app/services/extractor.py` (`extract_files`, `_extract_tgz`, `_extract_one`, `TGZ_ADDRESS_SPACE_BYTES`, `TGZ_CPU_SECONDS`, `TGZ_WALL_SECONDS`, `TGZ_NOFILE`); `services/ai-orchestrator/app/services/capped_child.py` (`run_capped_child`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_no_tgz_byte_is_decompressed_or_parsed_in_the_service_process`, `test_the_in_process_dispatch_refuses_a_tgz`, `test_nested_archives_and_pdfs_in_a_tgz_are_not_read`, `test_the_child_applies_every_limit_before_it_reads_the_upload`, `test_a_child_that_cannot_apply_its_limits_reads_nothing`, `test_a_child_given_the_wrong_arguments_reads_nothing`, `test_the_shipped_kernel_ceilings_are_the_pinned_values`, `test_the_shipped_address_space_reads_the_widest_honest_walk`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_tgz_of_consecutive_headers_that_recurse_answers_400`); `tests/integration/test_ai_generate_uploads.py` (`test_an_honest_tgz_and_a_text_file_are_read_and_reach_the_provider`, `test_each_kind_of_tgz_refusal_comes_back_from_the_reader_child`, `test_an_honest_tar_gz_reads_after_the_tgz_refusals`)
@@ -702,7 +723,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   detail and its status code. The tgz unit suite reads each archive it builds through the
   child and through the same walk in the test process and asserts the two agree. \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`main`, `read_tgz_text`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `extract_files`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_honest_archives_read_through_the_child_as_the_walk_reads_them`, `test_a_second_file_gets_what_the_first_left`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_member_larger_than_the_budget_is_read_to_the_same_cut`, `test_tgz_from_git_archive_extracts_the_same_text_as_without_its_global_header`, `test_tgz_pax_archive_with_long_utf8_paths_extracts`, `test_tgz_gnu_archive_of_the_entry_ceiling_with_long_names_extracts`)
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_honest_archives_read_through_the_child_as_the_walk_reads_them`, `test_a_second_file_gets_what_the_first_left`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_member_larger_than_the_budget_is_read_one_character_past_it`, `test_tgz_from_git_archive_extracts_the_same_text_as_without_its_global_header`, `test_tgz_pax_archive_with_long_utf8_paths_extracts`, `test_tgz_gnu_archive_of_the_entry_ceiling_with_long_names_extracts`)
 
 **Out of scope.** Choosing ports: the proposal never names a port for a device-to-device
 edge (section 8.3). Saving the canvas as the user's own topology, which the topology editor
@@ -2032,7 +2053,8 @@ provider, so `/generate` answered 503 there before it read an upload (AI-GEN-2).
 mock stack `tests/integration/test_ai_generate_uploads.py` sends an honest PDF, an honest
 tgz, a hostile PDF, a tgz past the entry ceiling, a tgz past each other kind of code
 ceiling and one that is not gzip (each read in the tgz child in the image since issue
-#1409), an honest tar.gz after them, a file at and one byte past the per-file cap, and
+#1409), an honest tar.gz after them, a tgz whose member of four-byte characters is cut at
+the character budget (issue #1648), a file at and one byte past the per-file cap, and
 one file past the count cap through the gateway to the built image. The aggregate
 cap (AI-UPLOAD-2) cannot be passed through the route without first passing the count or
 the per-file cap, so it stays a unit-level rule.
@@ -2047,7 +2069,7 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
 
 None at this commit. (#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
 AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9; #1409 by AI-UPLOAD-26 to
-AI-UPLOAD-28.)
+AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18.)
 
 ### Limits by decision
 
@@ -2157,9 +2179,9 @@ written.
   quota (AI-UPLOAD-25).
 - The tgz kernel ceilings are fixed constants, not settings (AI-UPLOAD-26): an honest
   archive whose walk needs more than 192 MiB of address space or 5 CPU seconds is
-  refused. The largest honest walk measured needed 51 MiB (a 3 MB member of four-byte
-  characters, the character budget raised to 10 million) and the slowest 0.51 CPU
-  seconds; raising `UPLOAD_MAX_FILE_BYTES` or `UPLOAD_MAX_EXTRACTED_CHARS` far past their
+  refused. The largest honest walk measured needed 106 MiB (ten million four-byte
+  characters across nine members, the character budget raised to 10 million) and the
+  slowest 0.51 CPU seconds; raising `UPLOAD_MAX_FILE_BYTES` or `UPLOAD_MAX_EXTRACTED_CHARS` far past their
   defaults moves honest walks toward those limits.
 - The PDF ceilings are fixed constants, not settings (AI-UPLOAD-19, AI-UPLOAD-22): an
   honest PDF that needs more than 512 MiB of address space or 20 CPU seconds is refused.
