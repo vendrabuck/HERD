@@ -269,6 +269,29 @@ async def test_update_port(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["name", "field_data"])
+async def test_update_port_explicit_null_is_422_and_changes_nothing(client, field):
+    """issue #1654: both are NOT NULL columns. A null name used to fail at the
+    commit unhandled, and a null field_data stored a JSON null the next read could
+    not answer; each is now refused by name before any database work."""
+    dt_id = await _create_device_template(client)
+    dev_id = await _create_device(client, dt_id)
+    pt_id = await _create_port_template(client)
+    create_resp = await client.post(f"/devices/{dev_id}/ports", json=_port_payload(pt_id))
+    port_id = create_resp.json()["id"]
+    before = (await client.get(f"/ports/{port_id}")).json()
+    resp = await client.put(f"/ports/{port_id}", json={field: None})
+    assert resp.status_code == 422
+    assert [(e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
+        (
+            ["body", field],
+            f"Value error, {field} cannot be null; omit the field to leave it unchanged",
+        )
+    ]
+    assert (await client.get(f"/ports/{port_id}")).json() == before
+
+
+@pytest.mark.asyncio
 async def test_update_port_field_data(client):
     dt_id = await _create_device_template(client)
     dev_id = await _create_device(client, dt_id)

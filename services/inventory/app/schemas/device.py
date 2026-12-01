@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from app.models.device import DeviceStatus, TopologyType
 from app.schemas.column_bounds import INT32_MAX, JsonObject, column_string
+from app.schemas.explicit_null import refuse_explicit_null
 
 # Minimum opt-in poll cadence. The execution scheduler only claims due rows
 # once per tick (HEALTH_POLL_SCHEDULER_TICK_SECONDS, default 30 seconds), so
@@ -75,11 +76,7 @@ class DeviceUpdate(BaseModel):
         # (update_device applies exclude_unset); an explicit null used to reach
         # the commit and fail as a NOT NULL violation that was reported as a
         # name clash (issue #1016). Refuse it here, by field name, as a 422.
-        if v is None:
-            raise ValueError(
-                f"{info.field_name} cannot be null; omit the field to leave it unchanged"
-            )
-        return v
+        return refuse_explicit_null(v, info)
 
     @field_validator("poll_interval_seconds")
     @classmethod

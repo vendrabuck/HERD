@@ -236,21 +236,26 @@ describe("TemplateEditorPage unsaved changes: an existing template (issue #1342)
     expect(question()).not.toBeInTheDocument();
   });
 
-  it("after an update that blanked the description the next Edit is clean before a keystroke", async () => {
+  it("after an update that cleared the description the next Edit is clean and empty before a keystroke", async () => {
     const described = { ...PORT_TEMPLATE, description: "Uplink optics" };
     mockUseTemplate.mockReturnValue({ data: described, isLoading: false, isError: false });
     serverStores(described);
     renderAt("/templates/tmpl-1");
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "  " } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
-    // A blank description is not sent, so the server keeps the one it had.
-    expect(mockUpdateTemplate.mutateAsync.mock.calls[0][0].data.description).toBeUndefined();
+    // Issue #1654: a blank description is sent as null, which clears it.
+    expect(mockUpdateTemplate.mutateAsync.mock.calls[0][0].data.description).toBeNull();
+    // The view shows the cleared description as "-".
+    expect(screen.getByText("Description").nextElementSibling).toHaveTextContent(/^-$/);
 
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    expect(screen.getByLabelText("Description")).toHaveValue("Uplink optics");
+    expect(screen.getByLabelText("Description")).toHaveValue("");
     expect(beforeUnloadPrevented()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("templates list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
   });
 
   it("a field's type changed and changed back is no edit (its null default and options read the same)", async () => {

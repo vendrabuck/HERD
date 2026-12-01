@@ -125,6 +125,7 @@ def test_hypervisor_registration_and_dynamic_template_authoring(pw_page):
         pw_page.fill("#hv-name", hv_name)
         pw_page.fill("#hv-endpoint", "https://e2e-proxmox.example.local:8006")
         pw_page.fill("#hv-type", "proxmox")
+        pw_page.fill("#hv-description", "transient e2e hypervisor")
         pw_page.select_option("#hv-secret", value=secret_id)
         pw_page.get_by_role("button", name="Register", exact=True).click()
 
@@ -141,6 +142,7 @@ def test_hypervisor_registration_and_dynamic_template_authoring(pw_page):
         assert match["hypervisor_type"] == "proxmox"
         assert match["secret_id"] == secret_id
         assert match["enabled"] is True
+        assert match["description"] == "transient e2e hypervisor"
 
         # --- Edit the hypervisor through the same page ---
         row = pw_page.locator("tr", has_text=hv_name)
@@ -148,12 +150,23 @@ def test_hypervisor_registration_and_dynamic_template_authoring(pw_page):
         edit_dialog = pw_page.locator("dialog[open]")
         expect(edit_dialog).to_have_accessible_name("Edit Hypervisor")
         pw_page.uncheck("#hv-enabled")
+        # Issue #1654: clearing the description clears it (it used to be kept).
+        pw_page.fill("#hv-description", "")
         pw_page.get_by_role("button", name="Save", exact=True).click()
         expect(pw_page.locator("dialog[open]")).to_have_count(0)
 
         # --- Effect assertion: edit landed via the inventory API ---
         updated = _api(pw_page, "GET", f"/inventory/hypervisors/{hypervisor_id}").json()
         assert updated["enabled"] is False
+        assert updated["description"] is None
+
+        # --- The next Edit opens with the description empty ---
+        hv_row = pw_page.locator("tr", has_text=hv_name)
+        hv_row.get_by_role("button", name="Edit", exact=True).click()
+        expect(pw_page.locator("dialog[open]")).to_have_accessible_name("Edit Hypervisor")
+        expect(pw_page.locator("#hv-description")).to_have_value("")
+        pw_page.locator("dialog[open]").get_by_role("button", name="Cancel", exact=True).click()
+        expect(pw_page.locator("dialog[open]")).to_have_count(0)
 
         # --- Create a dynamic template through the editor UI ---
         pw_page.goto(f"{HOST_BASE_URL}/templates/new")

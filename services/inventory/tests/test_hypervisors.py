@@ -7,7 +7,11 @@ import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
+from app.services.hypervisor_service import create_hypervisor, update_hypervisor
+from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -119,6 +123,133 @@ async def test_update_hypervisor_without_secret_change_skips_validation(client):
         resp = await client.put(f"/hypervisors/{hid}", json={"description": "Updated"})
     assert resp.status_code == 200
     assert resp.json()["description"] == "Updated"
+
+
+@pytest.mark.asyncio
+async def test_update_hypervisor_can_clear_description(client):
+    """issue #1654: an explicit null clears the description, which the edit form
+    sends for a blank field; an update that does not name it keeps it."""
+    with _secret_ok():
+        create = await client.post("/hypervisors", json=_hypervisor_payload())
+    hid = create.json()["id"]
+    kept = await client.put(f"/hypervisors/{hid}", json={"endpoint": "https://pve2:8006"})
+    assert kept.status_code == 200
+    assert kept.json()["description"] == "Primary lab hypervisor"
+    cleared = await client.put(f"/hypervisors/{hid}", json={"description": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["description"] is None
+    assert (await client.get(f"/hypervisors/{hid}")).json()["description"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["name", "endpoint", "hypervisor_type", "secret_id", "enabled"])
+async def test_update_hypervisor_explicit_null_on_not_null_field_is_422_and_changes_nothing(
+    client, field
+):
+    """issue #1654: an explicit null on a NOT NULL column used to reach the commit
+    and answer a false 409 name clash. It is refused by name before any database
+    or secrets-service work."""
+    with _secret_ok():
+        create = await client.post("/hypervisors", json=_hypervisor_payload())
+    hid = create.json()["id"]
+    before = (await client.get(f"/hypervisors/{hid}")).json()
+    with patch(_SECRET_GET, new=AsyncMock(side_effect=AssertionError("should not validate"))):
+        resp = await client.put(f"/hypervisors/{hid}", json={field: None})
+    assert resp.status_code == 422
+    assert [(e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
+        (
+            ["body", field],
+            f"Value error, {field} cannot be null; omit the field to leave it unchanged",
+        )
+    ]
+    assert (await client.get(f"/hypervisors/{hid}")).json() == before
+
+
+@pytest.mark.asyncio
+async def test_update_hypervisor_duplicate_name_409(client):
+    """A real name clash on rename still answers the name-clash 409."""
+    with _secret_ok():
+        await client.post("/hypervisors", json=_hypervisor_payload(name="Taken"))
+        create = await client.post("/hypervisors", json=_hypervisor_payload())
+    hid = create.json()["id"]
+    resp = await client.put(f"/hypervisors/{hid}", json={"name": "Taken"})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == "Hypervisor with name 'Taken' already exists"
+
+
+class _PgOrig(Exception):
+    """An asyncpg-shaped refusal: the class is its SQLSTATE, the text says nothing."""
+
+    def __init__(self, sqlstate: str) -> None:
+        super().__init__("refused")
+        self.sqlstate = sqlstate
+
+
+class _SqliteOrig(Exception):
+    """A sqlite3-shaped refusal: the class is its extended error name."""
+
+    def __init__(self, sqlite_errorname: str) -> None:
+        super().__init__("refused")
+        self.sqlite_errorname = sqlite_errorname
+
+
+def _refusal(orig: Exception) -> IntegrityError:
+    return IntegrityError("UPDATE hypervisors SET ...", {}, orig)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "orig",
+    [
+        _PgOrig("23503"),
+        _PgOrig("23502"),
+        _PgOrig("23514"),
+        _SqliteOrig("SQLITE_CONSTRAINT_FOREIGNKEY"),
+        _SqliteOrig("SQLITE_CONSTRAINT_NOTNULL"),
+    ],
+    ids=["pg-fk", "pg-notnull", "pg-check", "sqlite-fk", "sqlite-notnull"],
+)
+@pytest.mark.parametrize("write", ["create", "update"])
+async def test_hypervisor_write_other_integrity_error_is_not_a_name_clash(orig, write):
+    """issue #1654: only a unique violation is a taken name; any other refusal at
+    commit (a device group deleted after the check, say) answers the generic 409,
+    classified by SQLSTATE, never by the error's text."""
+    async with TestSessionLocal() as db:
+        with _secret_ok():
+            existing = await create_hypervisor(db, HypervisorCreate(**_hypervisor_payload()))
+            with patch.object(db, "commit", side_effect=_refusal(orig)):
+                with pytest.raises(HTTPException) as exc:
+                    if write == "create":
+                        await create_hypervisor(
+                            db, HypervisorCreate(**_hypervisor_payload(name="Second"))
+                        )
+                    else:
+                        await update_hypervisor(db, existing.id, HypervisorUpdate(name="Second"))
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "Hypervisor violates a database constraint"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "orig",
+    [_PgOrig("23505"), _SqliteOrig("SQLITE_CONSTRAINT_UNIQUE")],
+    ids=["pg-unique", "sqlite-unique"],
+)
+@pytest.mark.parametrize("write", ["create", "update"])
+async def test_hypervisor_write_unique_violation_is_a_taken_name(orig, write):
+    async with TestSessionLocal() as db:
+        with _secret_ok():
+            existing = await create_hypervisor(db, HypervisorCreate(**_hypervisor_payload()))
+            with patch.object(db, "commit", side_effect=_refusal(orig)):
+                with pytest.raises(HTTPException) as exc:
+                    if write == "create":
+                        await create_hypervisor(
+                            db, HypervisorCreate(**_hypervisor_payload(name="Second"))
+                        )
+                    else:
+                        await update_hypervisor(db, existing.id, HypervisorUpdate(name="Second"))
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "Hypervisor with name 'Second' already exists"
 
 
 @pytest.mark.asyncio

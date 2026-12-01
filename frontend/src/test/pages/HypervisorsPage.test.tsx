@@ -466,6 +466,54 @@ describe("HypervisorsPage", () => {
     );
   });
 
+  // Issue #1654: the whole update body of the first sample hypervisor, untouched.
+  const UNTOUCHED_H1_BODY = {
+    name: "Proxmox Lab",
+    description: "lab cluster",
+    endpoint: "https://proxmox.example.local:8006",
+    hypervisor_type: "proxmox",
+    secret_id: "s1",
+    enabled: true,
+    device_group_id: "g1",
+  };
+
+  it("edit sends an untouched description as stored, with every other key as stored (#1654)", async () => {
+    mockUpdateHypervisor.mutateAsync.mockResolvedValue({});
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    clickSubmit("Save");
+    await waitFor(() =>
+      expect(mockUpdateHypervisor.mutateAsync).toHaveBeenCalledWith({ id: "h1", data: UNTOUCHED_H1_BODY }),
+    );
+  });
+
+  it("edit sends null for a cleared description, and the next Edit opens it empty (#1654)", async () => {
+    mockUpdateHypervisor.mutateAsync.mockResolvedValue({});
+    const { rerender } = render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    expect(screen.getByLabelText("Description")).toHaveValue("lab cluster");
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "   " } });
+    clickSubmit("Save");
+    await waitFor(() => expect(mockUpdateHypervisor.mutateAsync).toHaveBeenCalledTimes(1));
+    const call = mockUpdateHypervisor.mutateAsync.mock.calls[0][0];
+    // toEqual would read an undefined key as absent; the key must be present and null.
+    expect(call.data).toHaveProperty("description", null);
+    expect(call).toEqual({ id: "h1", data: { ...UNTOUCHED_H1_BODY, description: null } });
+    await waitFor(() => expect(mockToastSuccess).toHaveBeenCalledWith("Hypervisor updated"));
+
+    // The list refetch answers what the server stored: no description.
+    mockUsePaginatedHypervisors.mockReturnValue({
+      data: {
+        items: [{ ...SAMPLE_HYPERVISORS[0], description: null }, SAMPLE_HYPERVISORS[1]],
+        total: 2,
+      },
+      isLoading: false,
+    });
+    rerender(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    expect(screen.getByLabelText("Description")).toHaveValue("");
+  });
+
   it("describes the Enabled flag as enforced", () => {
     render(<HypervisorsPage />);
     fireEvent.click(screen.getByRole("button", { name: "Register Hypervisor" }));

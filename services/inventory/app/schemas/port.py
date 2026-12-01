@@ -2,9 +2,10 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from app.schemas.column_bounds import JsonObject, column_string
+from app.schemas.explicit_null import refuse_explicit_null
 
 # Matches the ports.name column width (String(255), app/models/port.py).
 PORT_NAME_MAX_LENGTH = 255
@@ -44,6 +45,14 @@ class BulkPortCreate(BaseModel):
 class PortUpdate(BaseModel):
     name: PortName | None = None
     field_data: JsonObject | None = None
+
+    @field_validator("name", "field_data", mode="before")
+    @classmethod
+    def _refuse_explicit_null(cls, v: Any, info: ValidationInfo) -> Any:
+        # Both are NOT NULL columns (issue #1654): a null name used to fail at
+        # the commit as an unhandled error, and a null field_data stored a JSON
+        # null the next read could not answer.
+        return refuse_explicit_null(v, info)
 
 
 class PortResponse(BaseModel):

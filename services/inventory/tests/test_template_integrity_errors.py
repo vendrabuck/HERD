@@ -164,6 +164,40 @@ async def test_create_valid_dynamic_after_fk_failure(client):
     assert resp.status_code == 201, resp.text
 
 
+@pytest.mark.asyncio
+async def test_update_fk_violation_without_a_name_is_422_not_a_500(client):
+    # issue #1654: an update whose body does not name the template read the
+    # conflict name after the rollback had expired the row, which loaded it
+    # outside the async context and answered 500. The same FK refusal must
+    # answer the 422 the create path gives.
+    driver_id = await _create_hypervisor_driver(client, "Recipe Update FK")
+    hv_payload = {
+        "name": f"HV-{uuid.uuid4()}",
+        "endpoint": "https://pve.example:8006",
+        "hypervisor_type": "proxmox",
+        "secret_id": str(uuid.uuid4()),
+    }
+    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200))):
+        hv_resp = await client.post("/hypervisors", json=hv_payload)
+    created = await client.post(
+        "/templates",
+        json={
+            "name": "Dynamic To Repoint",
+            "template_type": "dynamic",
+            "driver_id": driver_id,
+            "hypervisor_id": hv_resp.json()["id"],
+            "sections": _SECTIONS,
+        },
+    )
+    assert created.status_code == 201, created.text
+    template_id = created.json()["id"]
+    resp = await client.put(f"/templates/{template_id}", json={"hypervisor_id": str(uuid.uuid4())})
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"] == "Referenced hypervisor or driver does not exist"
+    after = await client.get(f"/templates/{template_id}")
+    assert after.json()["hypervisor_id"] == hv_resp.json()["id"]
+
+
 # --- Classifier unit coverage on both engines ---
 
 

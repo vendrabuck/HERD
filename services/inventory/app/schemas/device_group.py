@@ -1,9 +1,11 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from app.schemas.column_bounds import column_string
+from app.schemas.explicit_null import refuse_explicit_null
 
 # Matches the device_groups.name column width (String(100), app/models/device_group.py).
 DEVICE_GROUP_NAME_MAX_LENGTH = 100
@@ -21,6 +23,12 @@ class DeviceGroupCreate(BaseModel):
 class DeviceGroupUpdate(BaseModel):
     name: DeviceGroupName | None = None
     description: DeviceGroupDescription | None = None
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _refuse_explicit_null(cls, v: Any, info: ValidationInfo) -> Any:
+        # name is a NOT NULL column (issue #1654); a null description clears it.
+        return refuse_explicit_null(v, info)
 
 
 class DeviceGroupDeviceResponse(BaseModel):

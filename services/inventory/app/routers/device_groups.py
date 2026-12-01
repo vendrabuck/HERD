@@ -269,9 +269,7 @@ async def update_device_group_endpoint(
     group = await get_device_group(db, group_id)
     if not group:
         raise HTTPException(status_code=404, detail="Device group not found")
-    await update_device_group(
-        db, group, body.name, body.description, modified_by=uuid.UUID(payload["sub"])
-    )
+    await update_device_group(db, group, body, modified_by=uuid.UUID(payload["sub"]))
     logger.info(
         "Device group updated: %s",
         group_id,

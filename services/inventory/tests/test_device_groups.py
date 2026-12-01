@@ -211,6 +211,36 @@ async def test_update_device_group(client):
 
 
 @pytest.mark.asyncio
+async def test_update_device_group_blank_description_from_the_form_clears_it(client):
+    """issue #1654: the edit form sends the name and a null description for a
+    blank field. The null clears the description; a body that omits it keeps it."""
+    group = await _create_device_group(client)
+    kept = await client.put(f"/device-groups/{group['id']}", json={"name": "Renamed"})
+    assert kept.status_code == 200
+    assert kept.json()["description"] == "Test group"
+    cleared = await client.put(
+        f"/device-groups/{group['id']}", json={"name": "Renamed", "description": None}
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["description"] is None
+    assert (await client.get(f"/device-groups/{group['id']}")).json()["description"] is None
+
+
+@pytest.mark.asyncio
+async def test_update_device_group_explicit_null_name_is_422_and_changes_nothing(client):
+    """issue #1654: name is a NOT NULL column; a null used to answer 200 and change
+    nothing, and is now refused by name."""
+    group = await _create_device_group(client)
+    resp = await client.put(f"/device-groups/{group['id']}", json={"name": None})
+    assert resp.status_code == 422
+    assert [(e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
+        (["body", "name"], "Value error, name cannot be null; omit the field to leave it unchanged")
+    ]
+    after = (await client.get(f"/device-groups/{group['id']}")).json()
+    assert (after["name"], after["description"]) == ("Group1", "Test group")
+
+
+@pytest.mark.asyncio
 async def test_delete_device_group(client):
     group = await _create_device_group(client)
     resp = await client.delete(f"/device-groups/{group['id']}")

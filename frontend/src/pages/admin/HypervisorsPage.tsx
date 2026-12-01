@@ -130,7 +130,9 @@ export function HypervisorsPage() {
         id: editTarget.id,
         data: {
           name: form.name.trim(),
-          description: form.description.trim() || undefined,
+          // Issue #1654: null clears a blank description; an omitted key
+          // would keep the stored text.
+          description: form.description.trim() || null,
           endpoint: form.endpoint.trim(),
           hypervisor_type: form.hypervisorType.trim(),
           secret_id: form.secretId,

@@ -1,9 +1,11 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ValidationInfo, field_validator
 
 from app.schemas.column_bounds import ColumnText, column_string
+from app.schemas.explicit_null import refuse_explicit_null
 
 # The hypervisors columns' widths (app/models/hypervisor.py).
 HYPERVISOR_NAME_MAX_LENGTH = 255
@@ -47,6 +49,14 @@ class HypervisorUpdate(BaseModel):
     secret_id: uuid.UUID | None = None
     enabled: bool | None = None
     device_group_id: uuid.UUID | None = None
+
+    @field_validator("name", "endpoint", "hypervisor_type", "secret_id", "enabled", mode="before")
+    @classmethod
+    def _refuse_explicit_null(cls, v: Any, info: ValidationInfo) -> Any:
+        # NOT NULL columns (issue #1654): an explicit null used to reach the
+        # commit and come back as a false name clash. Null still clears the
+        # description and the device group.
+        return refuse_explicit_null(v, info)
 
     @field_validator("name", "endpoint", "hypervisor_type")
     @classmethod
