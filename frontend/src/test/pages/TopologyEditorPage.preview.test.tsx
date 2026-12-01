@@ -322,6 +322,24 @@ describe("TopologyEditorPage parent-topology preview hydration (issue #627)", ()
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).not.toContain("v1-node");
     expect(screen.getByRole("button", { name: /Exit preview \(v2\)/ })).toBeInTheDocument();
   });
+
+  it("a preview asked for while another is on screen keeps the canvas the first kept: Exit puts back the live canvas", async () => {
+    server.use(...baseHandlers());
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    await openHistory();
+    await clickView("v1");
+    await screen.findByRole("button", { name: /Exit preview \(v1\)/ });
+    await clickView("v2");
+    await screen.findByRole("button", { name: /Exit preview \(v2\)/ });
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v2-node"]);
+
+    // Exit puts back the canvas from before the first preview, not the first
+    // preview's own canvas (TOPO-UI-33).
+    fireEvent.click(screen.getByRole("button", { name: /Exit preview \(v2\)/ }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument());
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
+  });
 });
 
 function restoreHandler() {

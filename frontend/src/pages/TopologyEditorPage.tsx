@@ -755,8 +755,9 @@ function TopologyEditorInner() {
   // restore's answer replaces the topology in the query cache at once, while
   // its canvas waits on the inventory batch, so for that time the canvas on
   // screen still belongs to the stored canvas it replaces; hasUnsavedChanges
-  // compares it with this one instead. Wrapped, so a topology stored with no
-  // canvas is kept as null.
+  // compares it with this one instead. A Save that succeeds in that time
+  // replaces it with the canvas the Save stored (handleSave). Wrapped, so a
+  // topology stored with no canvas is kept as null.
   const [storedBeforeRestore, setStoredBeforeRestore] = useState<{
     canvas: CanvasData | null;
   } | null>(null);
@@ -1379,12 +1380,18 @@ function TopologyEditorInner() {
     if (!id || !canvasReady) return;
     const trimmed = description.trim();
     try {
-      await updateTopology.mutateAsync({
+      const saved = await updateTopology.mutateAsync({
         id,
         // Dynamic placeholders never persist into the parent topology.
         canvas_data: persistableCanvas,
         ...(trimmed ? { description: trimmed } : {}),
       });
+      // Issue #1653 review: while a Restore is in flight the page compares
+      // the canvas on screen with storedBeforeRestore, not with the query
+      // cache, so the canvas this Save stored becomes that baseline. Outside
+      // a Restore this changes nothing: the mutation's own cache update is
+      // what reads clean.
+      setStoredBeforeRestore((s) => (s ? { canvas: saved.canvas_data ?? null } : s));
     } catch {
       // The mutation's onError already surfaced the failure as a toast.
       // Swallow here so the success path below does not run and the

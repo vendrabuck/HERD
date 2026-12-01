@@ -521,6 +521,81 @@ describe("TopologyEditorPage unsaved changes: a version Restore (issues #1342 an
     expect(question()).not.toBeInTheDocument();
   });
 
+  it("a Save made while a Restore is in flight reads clean once it is stored: Back leaves without asking", async () => {
+    await openEditor();
+    await restoreHeld();
+    // The dialog closes; the restored canvas is still held.
+    const dialog = screen.getByText("Restore version v1").closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    addNode();
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(true));
+
+    const unsavedTurns = countUnsavedTurns();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+    expect(puts.map((c) => c.nodes.map((n) => n.id))).toEqual([["n-saved", "n-added"]]);
+    expect(nodeIds()).toEqual(["n-saved", "n-added"]);
+    await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("topology list page")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+    // Clean from the Save's answer on: the page never turned unsaved again.
+    expect(unsavedTurns()).toBe(0);
+  });
+
+  it("a Save that answers before a Restore confirmed during it: Back leaves at once without asking", async () => {
+    let releasePut: () => void = () => {};
+    let releasePost: () => void = () => {};
+    const putGate = new Promise<void>((r) => (releasePut = r));
+    const postGate = new Promise<void>((r) => (releasePost = r));
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
+        const body = (await request.json()) as { canvas_data: CanvasData };
+        await putGate;
+        puts.push(body.canvas_data);
+        stored = body.canvas_data;
+        return HttpResponse.json({ ...TOPOLOGY, name, canvas_data: body.canvas_data });
+      }),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, async () => {
+        await postGate;
+        stored = V1_CANVAS;
+        name = RESTORED_NAME;
+        return HttpResponse.json({ ...TOPOLOGY, name, canvas_data: V1_CANVAS });
+      }),
+    );
+    try {
+      await openEditor();
+      addNode();
+      await waitFor(() => expect(beforeUnloadPrevented()).toBe(true));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByRole("button", { name: "Saving..." });
+
+      await openHistory();
+      fireEvent.click(within(v1Row()).getByRole("button", { name: "Restore" }));
+      const dialog = (await screen.findByText("Restore version v1")).closest("dialog") as HTMLElement;
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await waitFor(() => expect(within(dialog).getByRole("button", { name: "Restoring..." })).toBeDisabled());
+
+      // The PUT answers; the restore has not.
+      const unsavedTurns = countUnsavedTurns();
+      releasePut();
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+      expect(puts.map((c) => c.nodes.map((n) => n.id))).toEqual([["n-saved", "n-added"]]);
+      await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
+      expect(toastSuccess).not.toHaveBeenCalledWith("Restored v1");
+
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(await screen.findByText("topology list page")).toBeInTheDocument();
+      expect(question()).not.toBeInTheDocument();
+      expect(unsavedTurns()).toBe(0);
+    } finally {
+      releasePut();
+      releasePost();
+    }
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+  });
+
   it("after a failed Restore the stored canvas is compared again: an edit then saved reads clean", async () => {
     server.use(
       http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () =>
