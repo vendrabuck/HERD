@@ -184,8 +184,8 @@ function edgeSaveKey(edge: Edge<LayerEdgeData>): string {
 // A node's routing intent as the guard compares it: the route keys as a
 // multiset (sorted, so the order of the rows does not count, but a route listed
 // twice does), or a marker for a malformed `data.l3`; empty when the node has
-// no route. Read from `data.l3` whatever the node's `type`, as `l3Routes` does
-// (issue #1653): a device node stored with no `type` (a save older than the seed
+// no route. Read from `data.l3` on every node, whatever its `type` (`l3Routes`
+// also ignores the type, but reads only device-shaped nodes; issue #1653): a device node stored with no `type` (a save older than the seed
 // fix) is given `type: "deviceNode"` by the load's hydration, so a reading that
 // depends on the type would see its routes appear on load.
 function routeSaveKey(node: Node<CanvasNodeData>): string {
