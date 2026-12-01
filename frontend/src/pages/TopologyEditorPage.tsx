@@ -741,6 +741,13 @@ function TopologyEditorInner() {
   // routing panel, the edge grouping) keep their plain-preview behavior.
   const isPaletteLocked = isReadOnly || previewVersion !== null;
   const restoreVersion = useRestoreVersion(id);
+  // Issue #1653 review: a Restore is in flight from its click until the
+  // restored canvas is on screen or the restore has failed. The mutation's own
+  // pending flag turns false as soon as the restore answers, while the canvas
+  // still waits on the inventory batch, so the dialog reads this as well. The
+  // ref refuses a second confirm before React has re-rendered the dialog.
+  const [restoreLoading, setRestoreLoading] = useState(false);
+  const restoreLoadingRef = useRef(false);
   const createTemplate = useCreateTemplateFromTopology();
 
   // Issue #1342: the plain editor asks before unsaved edits are thrown away.
@@ -1630,12 +1637,6 @@ function TopologyEditorInner() {
       // so an earlier version's slow fetch can never win a race against this
       // one and clobber the canvas it just finished loading.
       const token = ++previewRequestRef.current;
-      // The canvas Exit puts back: the one preserved by a preview already on
-      // screen, else the live canvas as it is now. Kept only once this
-      // preview's canvas lands (below): set before the fetch, a failed fetch
-      // left it behind with no preview on screen, and the next preview then
-      // reused it, so Exit dropped every edit made in between.
-      const snapshot = preservedBeforePreview ?? { nodes, edges, selectedEdgeLayer };
       try {
         const resp = await apiClient.get<TopologyVersionDetail>(
           `/cabling/topologies/${id}/versions/${version.id}`,
@@ -1665,7 +1666,23 @@ function TopologyEditorInner() {
         // since been superseded or exited, its result must be dropped.
         await hydrateAndLoadCanvas(ghostCanvas, (hydrated) => {
           if (previewRequestRef.current !== token) return;
-          setPreservedBeforePreview(snapshot);
+          // The canvas Exit puts back: the one preserved by a preview already
+          // on screen, else the live canvas as it is now, read from the store
+          // as this preview lands. Kept only here: set before the fetch, a
+          // failed fetch left it behind with no preview on screen, and the
+          // next preview then reused it, so Exit dropped every edit made in
+          // between. Read here, not at the click: the live canvas stays
+          // editable while the version loads, and an edit made then was lost
+          // on Exit. No other canvas can land between the click and here, as
+          // every other write bumps the token.
+          const live = useTopologyStore.getState();
+          setPreservedBeforePreview(
+            preservedBeforePreview ?? {
+              nodes: live.nodes,
+              edges: live.edges,
+              selectedEdgeLayer: live.selectedEdgeLayer,
+            },
+          );
           // Round-2 review G2 (issue #34): a Preview swaps in a DIFFERENT
           // canvas than whatever the last L3 validation result was computed
           // against; that result must not survive onto this one.
@@ -1676,7 +1693,7 @@ function TopologyEditorInner() {
         toast.error("Failed to load version");
       }
     },
-    [id, ownsCanvas, nodes, edges, selectedEdgeLayer, preservedBeforePreview, loadCanvasAndClearRouteProblems],
+    [id, ownsCanvas, preservedBeforePreview, loadCanvasAndClearRouteProblems],
   );
 
   const handleExitPreview = useCallback(() => {
@@ -1695,7 +1712,9 @@ function TopologyEditorInner() {
 
   const handleRestoreConfirm = useCallback(
     async ({ description: desc, restoreName }: { description: string; restoreName: boolean }) => {
-      if (!restoreTarget || !id) return;
+      if (!restoreTarget || !id || restoreLoadingRef.current) return;
+      restoreLoadingRef.current = true;
+      setRestoreLoading(true);
       try {
         const updated = await restoreVersion.mutateAsync({
           versionId: restoreTarget.id,
@@ -1742,6 +1761,9 @@ function TopologyEditorInner() {
         } else {
           toast.error(errorDetail(err, "Restore failed"));
         }
+      } finally {
+        restoreLoadingRef.current = false;
+        setRestoreLoading(false);
       }
     },
     [restoreTarget, id, restoreVersion, loadCanvasAndClearRouteProblems],
@@ -2231,7 +2253,7 @@ function TopologyEditorInner() {
             setBlockingReservations(undefined);
           }}
           onConfirm={handleRestoreConfirm}
-          isPending={restoreVersion.isPending}
+          isPending={restoreVersion.isPending || restoreLoading}
           blockingReservations={blockingReservations}
         />
 

@@ -1523,9 +1523,11 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   statuses, and topology types, every node with a device id typed `deviceNode`), not the
   raw restore answer. A restore whose load resolves after a later preview or an exit
   writes nothing, by the same request token a preview takes, and nor does one that
-  resolves after the editor unmounted (TOPO-UI-13) (issue #1653). \
+  resolves after the editor unmounted (TOPO-UI-13). The restore takes a new token when
+  its answer arrives, so a preview whose load is still in flight then writes nothing over
+  the restored canvas and leaves no preview on screen (issue #1653). \
   Enforced in: `frontend/src/lib/canvasHydration.ts` (`hydrateAndLoadCanvas`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `handlePreviewVersion`, `previewRequestRef`); `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning`, `a stored canvas the load rewrote (labels, node type, line status) and React Flow rendered is clean`); `frontend/src/test/pages/TopologyEditorPage.preview.test.tsx` (`a Restore loads its canvas through hydrateAndLoadCanvas: the restore answer goes in, the hydrated canvas lands`, `a Restore whose hydration resolves after a later preview writes nothing: the preview stays on screen`, `a Restore whose hydration resolves after the editor unmounted writes nothing to the store`, `previews a version through hydrateAndLoadCanvas: the ghosted canvas goes in, the hydrated canvas lands in the store`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `restoreVersion fetches the version's canvas, calls restore, then loads the restored (hydrated) canvas`); `frontend/src/test/pages/TopologyEditorPage.CanvasIdentity.test.tsx` (`a fork hydration that resolves after leaving live edit never reaches the next editor`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_restore_shows_the_canvas_a_reload_shows_without_a_reload`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning`, `a stored canvas the load rewrote (labels, node type, line status) and React Flow rendered is clean`); `frontend/src/test/pages/TopologyEditorPage.preview.test.tsx` (`a Restore loads its canvas through hydrateAndLoadCanvas: the restore answer goes in, the hydrated canvas lands`, `a Restore whose hydration resolves after a later preview writes nothing: the preview stays on screen`, `a preview whose hydration resolves after a Restore answered writes nothing: the restored canvas stays, no preview`, `a Restore whose hydration resolves after the editor unmounted writes nothing to the store`, `previews a version through hydrateAndLoadCanvas: the ghosted canvas goes in, the hydrated canvas lands in the store`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `restoreVersion fetches the version's canvas, calls restore, then loads the restored (hydrated) canvas`); `frontend/src/test/pages/TopologyEditorPage.CanvasIdentity.test.tsx` (`a fork hydration that resolves after leaving live edit never reaches the next editor`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_restore_shows_the_canvas_a_reload_shows_without_a_reload`)
 - **TOPO-UI-31.** The load drops React Flow's view state from a stored canvas:
   `hydrateAndLoadCanvas` removes `selected`, `dragging`, `resizing`, `measured`, `width`,
   and `height` from every node and `selected`, `animated`, `style`, and `zIndex` from every
@@ -1575,11 +1577,19 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   `height` on a node and no `selected`, `animated`, `style`, or `zIndex` on a line,
   whatever the user selected, dragged, or React Flow measured before. Two canvases that
   differ only in view state are sent byte-equal, so a Save after only selecting, a drag
-  that ends where it began, or a re-measure sends what the Save before it sent, and
-  cabling appends no version for it (TOPO-TVER-1). A topology last saved from the editor
-  before this rule holds React Flow's `measured` on its rendered nodes, so its next Save
-  differs from the stored canvas and appends one version even when nothing else changed
-  (issue #1655). \
+  that ends exactly where it began, or a re-measure sends what the Save before it sent
+  (unless the path check answered differently in between), and cabling appends no version
+  for it (TOPO-TVER-1). A Save that changed nothing on the canvas appends no version only
+  when what it sends equals the stored canvas. It sends each device's fields as inventory
+  answered the load that put the canvas on screen (its name and status among them) and
+  each line's path status as the path check last answered, so a Save after a device was
+  renamed or changed status, or after a line's path status changed, since the stored save
+  appends a version. A stored canvas this editor did not write (an API create, an import,
+  a raw PUT) can differ from what the editor sends, which never carries a `viewport` key
+  and always carries `selectedEdgeLayer`, so its first Save from the editor can append one.
+  A topology last saved from the editor before this rule holds React Flow's `measured` on
+  its rendered nodes, so its next Save differs from the stored canvas and appends one
+  version even when nothing else changed (issue #1655). \
   Enforced in: `frontend/src/lib/canvasPersist.ts` (`persistableCanvasOf`, `stripTransientNodeFields`, `stripTransientEdgeFields`, `NODE_VIEW_FIELDS`, `EDGE_VIEW_FIELDS`); `frontend/src/pages/TopologyEditorPage.tsx` (`persistableCanvas`, `strippedEdges`) \
   Pinned by: `frontend/src/test/lib/canvasPersist.test.ts` (`stripTransientNodeFields (issue #1655)`, `stripTransientEdgeFields`, `persistableCanvasOf: the canvas a Save sends (issue #1655)`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a Save sends no React Flow view field on any node or line, and the saved canvas reads clean when opened again (issue #1655)`, `a Save after only selecting, dragging a node back, and a re-measure sends the same canvas as the Save before it (issue #1655)`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`the fork autosave and the fork save send no React Flow view field on a node or a line (issue #1655)`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_save_that_only_follows_a_selection_appends_no_version`); `tests/e2e/test_topology_keyboard_building_playwright.py` (`test_keyboard_only_add_two_devices_connect_and_save`)
 - **TOPO-UI-8.** After a save, when the canvas carries routing intent, the editor
@@ -1607,16 +1617,26 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TemplateSavedToast`, `TEMPLATE_SAVED_TOAST_MS`); `frontend/src/components/topology-editor/TemplateSavedToast.tsx` (`TemplateSavedToast`); `frontend/src/lib/topologyTemplateLinks.ts` (`templateSavedText`, `VIEW_TOPOLOGY_TEMPLATES_LABEL`, `TEMPLATE_SAVED_TOAST_MS`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`a successful save toasts the template's name with a link to the topology templates page (issue #1328)`, `a failed submit shows the server's detail message and keeps the modal open`); `tests/e2e/test_topology_templates_ui.py` (`test_save_as_template_toast_leads_to_the_new_template_and_back`)
 - **TOPO-UI-11.** A version restore refused for live reservations shows the blocking
-  list instead of restoring. A restore that succeeds loads its canvas as TOPO-UI-30 says. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`Restore blocked by active reservations (409) surfaces the blocking list instead of restoring`, `Restore succeeds: loads the returned canvas, shows a success toast, and clears the restore target`)
+  list instead of restoring. A restore that succeeds loads its canvas as TOPO-UI-30 says.
+  From the dialog's Restore click until the restore's canvas load has finished or the
+  restore has failed, the dialog's button reads `Restoring...` and is disabled, also in a
+  dialog closed and opened again in that time, and a second confirm sends no second
+  restore, also one that lands before the dialog re-renders. Cancel and Escape still close
+  the dialog; the restore already sent carries on and, once it succeeds, loads its canvas
+  as TOPO-UI-30 says and toasts (issue #1653). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `restoreLoading`, `restoreLoadingRef`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`Restore blocked by active reservations (409) surfaces the blocking list instead of restoring`, `Restore succeeds: loads the returned canvas, shows a success toast, and clears the restore target`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`until the restored canvas is on screen the dialog reads Restoring... and is disabled, and no second click sends a second restore`, `Cancel or Escape in the window closes the dialog, a dialog opened again still reads Restoring..., and once the canvas lands Restore is offered again`, `an editor unmounted in the window writes nothing when the load lands and logs no React error`)
 - **TOPO-UI-33.** A plain version preview keeps the canvas Exit puts back only once the
-  version's canvas lands on screen: a preview whose version fetch fails, or whose version
-  holds no canvas, keeps nothing, so an edit made after it is still on the canvas Exit
-  puts back after the next preview. A preview asked for while another is on screen keeps
-  the canvas the first one kept. \
+  version's canvas lands on screen, and keeps the live canvas as the canvas store holds it
+  at that moment: the canvas stays editable while the version loads, so an edit made after
+  the View click and before the version lands is on the canvas Exit puts back, with the
+  selection the live canvas had when the version landed. A preview that never lands keeps
+  nothing (one whose version fetch fails, whose version holds no canvas, or that is exited
+  or superseded before its canvas lands, its late load being dropped), so an edit made
+  after it is still on the canvas Exit puts back after the next preview. A preview asked
+  for while another is on screen keeps the canvas the first one kept. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handlePreviewVersion`, `handleExitPreview`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.preview.test.tsx` (`TopologyEditorPage parent-topology preview that never loads`, `discards a late hydration result once Exit preview has already run`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`edits made before a preview are still at stake while it shows`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.preview.test.tsx` (`TopologyEditorPage parent-topology preview that never loads`, `a preview exited before its late hydration lands keeps nothing: an edit made after the Exit survives the next preview's Exit`, `TopologyEditorPage parent-topology preview: an edit made while it loads`, `discards a late hydration result once Exit preview has already run`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`edits made before a preview are still at stake while it shows`)
 - **TOPO-UI-12.** The template page derives a template's roles from its canvas and
   refuses to instantiate until every role has a device. \
   Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`TopologyTemplatesPage`) \

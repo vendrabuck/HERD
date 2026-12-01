@@ -629,3 +629,150 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
     expect(storeNodesWithoutViewState()).toEqual(afterRestore);
   });
 });
+
+// A Restore answers, then its canvas waits on the inventory batch before it is
+// on screen. Through that window the dialog must keep reading as working, and
+// nothing may send a second restore: the mutation's own pending flag is false
+// by then, so it alone left the button enabled.
+describe("TopologyEditorPage version Restore on the real canvas: one restore per confirm (issue #1653)", () => {
+  const RESTORED_AT = { x: 50, y: 70 };
+  let restores = 0;
+  let batchRequests = 0;
+  let releaseBatch: () => void = () => {};
+
+  // The restore answer moves n-a, so its landing is visible in the store; the
+  // inventory batch the restore's load makes is held until releaseBatch.
+  function holdRestoreLoad() {
+    restoreAnswer = {
+      ...STORED,
+      nodes: STORED.nodes.map((n) => (n.id === "n-a" ? { ...n, position: RESTORED_AT } : n)),
+    };
+    restores = 0;
+    batchRequests = 0;
+    const held = new Promise<void>((resolve) => {
+      releaseBatch = resolve;
+    });
+    server.use(
+      http.post("/api/inventory/devices/batch", async () => {
+        batchRequests += 1;
+        await held;
+        return HttpResponse.json({
+          items: [inventoryDevice("d-a", "leaf-a", "Switch"), inventoryDevice("d-b", "spine-b", "Layer 3 Switch")],
+        });
+      }),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () => {
+        restores += 1;
+        stored = restoreAnswer;
+        return HttpResponse.json({ ...TOPOLOGY, canvas_data: restoreAnswer });
+      }),
+    );
+  }
+
+  async function openRestoreDialog(): Promise<HTMLElement> {
+    const v1Row = (await screen.findByText("v1")).closest("div.px-4") as HTMLElement;
+    fireEvent.click(within(v1Row).getByRole("button", { name: "Restore" }));
+    return (await screen.findByText("Restore version v1")).closest("dialog") as HTMLElement;
+  }
+
+  // Confirms the restore and waits until its answer is in and its load has
+  // asked inventory: the window this describe is about. With `doubleClick`
+  // the confirm is two clicks dispatched before React re-renders the dialog,
+  // so the second one still finds the button enabled.
+  async function confirmIntoTheWindow({ doubleClick = false } = {}): Promise<HTMLElement> {
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    const dialog = await openRestoreDialog();
+    const confirm = within(dialog).getByRole("button", { name: "Restore" });
+    act(() => {
+      confirm.click();
+      if (doubleClick) confirm.click();
+    });
+    await waitFor(() => expect(batchRequests).toBe(1));
+    expect(restores).toBe(1);
+    return dialog;
+  }
+
+  const restoredToasts = () => toastSuccess.mock.calls.filter(([msg]) => msg === "Restored v1").length;
+
+  it("until the restored canvas is on screen the dialog reads Restoring... and is disabled, and no second click sends a second restore", async () => {
+    pathsFound();
+    await openLoaded(true);
+    holdRestoreLoad();
+    // A double click on the confirm: the second click lands before React
+    // re-renders the dialog.
+    const dialog = await confirmIntoTheWindow({ doubleClick: true });
+
+    const button = within(dialog).getByRole("button", { name: "Restoring..." });
+    expect(button).toBeDisabled();
+    expect(restoredToasts()).toBe(0);
+    expect(storeNode("n-a").position).toEqual({ x: 10.125, y: 20.5 });
+
+    // A click in the window (Enter or Space on the focused button reaches the
+    // page as a click too).
+    fireEvent.click(button);
+
+    await act(async () => {
+      releaseBatch();
+    });
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    await waitFor(() => expect(restoredToasts()).toBe(1));
+    expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument();
+    expect(restores).toBe(1);
+  });
+
+  it("Cancel or Escape in the window closes the dialog, a dialog opened again still reads Restoring..., and once the canvas lands Restore is offered again", async () => {
+    pathsFound();
+    await openLoaded(true);
+    holdRestoreLoad();
+    let dialog = await confirmIntoTheWindow();
+
+    // Cancel closes the dialog; the restore already sent carries on.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument());
+
+    // Opened again in the window: still working, so it cannot send a restore.
+    dialog = await openRestoreDialog();
+    expect(within(dialog).getByRole("button", { name: "Restoring..." })).toBeDisabled();
+    // Escape (the dialog's cancel event) closes it the same way.
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument());
+
+    await act(async () => {
+      releaseBatch();
+    });
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    await waitFor(() => expect(restoredToasts()).toBe(1));
+    expect(restores).toBe(1);
+
+    // Nothing is left stuck: the next dialog offers Restore, and it restores.
+    dialog = await openRestoreDialog();
+    const again = within(dialog).getByRole("button", { name: "Restore" });
+    expect(again).toBeEnabled();
+    fireEvent.click(again);
+    await waitFor(() => expect(restoredToasts()).toBe(2));
+    expect(restores).toBe(2);
+  });
+
+  it("an editor unmounted in the window writes nothing when the load lands and logs no React error", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    try {
+      pathsFound();
+      const view = await openLoaded(true);
+      holdRestoreLoad();
+      await confirmIntoTheWindow();
+
+      view.unmount();
+      expect(useTopologyStore.getState().nodes).toEqual([]);
+      await act(async () => {
+        releaseBatch();
+      });
+      // The load and the handler's tail have run: the success toast is the
+      // last thing the handler does.
+      await waitFor(() => expect(restoredToasts()).toBe(1));
+      expect(useTopologyStore.getState().nodes).toEqual([]);
+      expect(restores).toBe(1);
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+});
