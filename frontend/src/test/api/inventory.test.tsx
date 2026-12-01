@@ -17,6 +17,7 @@ import {
   HYDRATION_TIMEOUT_MS,
 } from "@/api/inventory";
 import apiClient, { REFRESH_TIMEOUT_MS } from "@/api/client";
+import { useAuthStore } from "@/stores/authStore";
 import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
 
 // The real setTimeout, captured before any test fakes the timers (issue #1659).
@@ -499,6 +500,126 @@ describe("hydrateCanvasNodes", () => {
     } finally {
       vi.useRealTimers();
       post.mockRestore();
+    }
+  });
+
+  // Issue #1659: a batch that gets a 401 waits on the API client's token
+  // refresh, which the batch's signal does not reach (the refresh has its own
+  // bound, REFRESH_TIMEOUT_MS, counted from when it is sent). The batch
+  // answers 401 five seconds before the bound, so without a bound on the wait
+  // itself the load would wait until the refresh gives up, ten seconds past it.
+  async function untilWithoutAdvancing(done: () => boolean) {
+    for (let i = 0; i < 200 && !done(); i++) {
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((resolve) => realSetTimeout(resolve, 0));
+    }
+    expect(done()).toBe(true);
+  }
+
+  async function drainWithoutAdvancing() {
+    for (let i = 0; i < 20; i++) {
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((resolve) => realSetTimeout(resolve, 0));
+    }
+  }
+
+  function staleCanvas(): CanvasData {
+    return {
+      nodes: [{ id: "n0", type: null, position: { x: 0, y: 0 }, data: { device: { id: "dev-1", name: "stale" } } }],
+      edges: [],
+    } as unknown as CanvasData;
+  }
+
+  // The batch answers 401 when `answer401` is called; the refresh answers
+  // with `refreshAnswer` once it settles, or never.
+  function batch401ThenRefresh(refreshAnswer: Promise<void> | null) {
+    const seen = { batches: 0, refreshes: 0, answer401: () => {} };
+    const held = new Promise<void>((resolve) => {
+      seen.answer401 = resolve;
+    });
+    server.use(
+      http.post("/api/inventory/devices/batch", async () => {
+        seen.batches += 1;
+        await held;
+        return HttpResponse.json({ detail: "Token expired" }, { status: 401 });
+      }),
+      http.post("/api/auth/refresh", async () => {
+        seen.refreshes += 1;
+        if (!refreshAnswer) return new Promise<never>(() => {});
+        await refreshAnswer;
+        return HttpResponse.json({ access_token: "access-2", refresh_token: "refresh-2" });
+      }),
+    );
+    return seen;
+  }
+
+  // Up to the bound, both cases are the same: a 401 at the bound minus five
+  // seconds, a refresh in flight, and nothing settled one millisecond before
+  // the bound; at the bound the load goes on with the stored data.
+  async function settleAtTheBoundWithARefreshInFlight(seen: { batches: number; refreshes: number; answer401: () => void }) {
+    const settled = vi.fn();
+    void hydrateCanvasNodes(staleCanvas()).then(settled);
+    await untilWithoutAdvancing(() => seen.batches === 1);
+    await vi.advanceTimersByTimeAsync(HYDRATION_TIMEOUT_MS - 5000);
+    seen.answer401();
+    await untilWithoutAdvancing(() => seen.refreshes === 1);
+    await vi.advanceTimersByTimeAsync(4999);
+    await settleWithoutAdvancing(settled);
+    expect(settled).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    await settleWithoutAdvancing(settled);
+    expect(settled).toHaveBeenCalledTimes(1);
+    const hydrated = settled.mock.calls[0][0] as CanvasData;
+    expect(hydrated.nodes).toHaveLength(1);
+    expect(hydrated.nodes[0].type).toBe("deviceNode");
+    expect(hydrated.nodes[0].data).toEqual({ device: { id: "dev-1", name: "stale" } });
+    return settled;
+  }
+
+  it("a batch whose 401 waits on a token refresh that never answers settles at HYDRATION_TIMEOUT_MS with the stored data", async () => {
+    const seen = batch401ThenRefresh(null);
+    useAuthStore.getState().setTokens("access-1", "refresh-1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const settled = await settleAtTheBoundWithARefreshInFlight(seen);
+      // The refresh gives up at its own bound; the batch then fails late, and
+      // that changes nothing: no second batch, no second settle, and the
+      // tokens are kept (a refresh timeout is not a refusal).
+      await vi.advanceTimersByTimeAsync(REFRESH_TIMEOUT_MS);
+      await drainWithoutAdvancing();
+      expect(seen.batches).toBe(1);
+      expect(seen.refreshes).toBe(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(useAuthStore.getState().accessToken).toBe("access-1");
+    } finally {
+      vi.useRealTimers();
+      useAuthStore.getState().clearAuth();
+    }
+  });
+
+  it("a token refresh that answers after HYDRATION_TIMEOUT_MS sends no second batch", async () => {
+    let answerRefresh: () => void = () => {};
+    const refreshAnswer = new Promise<void>((resolve) => {
+      answerRefresh = resolve;
+    });
+    const seen = batch401ThenRefresh(refreshAnswer);
+    useAuthStore.getState().setTokens("access-1", "refresh-1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const settled = await settleAtTheBoundWithARefreshInFlight(seen);
+      await vi.advanceTimersByTimeAsync(1000);
+      answerRefresh();
+      // The refresh still lands for the rest of the page; the batch's retry,
+      // whose signal has fired, is never sent.
+      await untilWithoutAdvancing(() => useAuthStore.getState().accessToken === "access-2");
+      await drainWithoutAdvancing();
+      expect(seen.refreshes).toBe(1);
+      expect(seen.batches).toBe(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      useAuthStore.getState().clearAuth();
     }
   });
 

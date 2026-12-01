@@ -755,6 +755,16 @@ function TopologyEditorInner() {
   // for this version or another: its refusal becomes a toast, and its success
   // closes nothing.
   const restoreDialogRef = useRef(0);
+  // Unmounting closes whatever dialog was open, so a restore that settles
+  // after the editor unmounted toasts its refusal instead of listing it in a
+  // dialog that is gone. A bump with no restore in flight changes nothing:
+  // the counter is only compared with the value a confirm captured.
+  useEffect(
+    () => () => {
+      restoreDialogRef.current += 1;
+    },
+    [],
+  );
   const openRestoreDialog = useCallback((version: TopologyVersion) => {
     restoreDialogRef.current += 1;
     setRestoreTarget(version);
@@ -1818,8 +1828,10 @@ function TopologyEditorInner() {
         if (landed) {
           toast.success(`Restored v${target.version_number}`);
         } else if (updated.canvas_data) {
+          // Names the click, not a canvas: a View whose version fetch then
+          // failed drops the landing too, and opens nothing.
           toast(
-            `Restored v${target.version_number}, but another canvas was opened before it loaded; the canvas on screen is not the restored one`,
+            `Restored v${target.version_number}, but View or Exit preview was clicked before its canvas loaded; the canvas on screen is not the restored one`,
           );
         } else {
           toast(`Restored v${target.version_number}, which has no canvas; the canvas on screen was not changed`);

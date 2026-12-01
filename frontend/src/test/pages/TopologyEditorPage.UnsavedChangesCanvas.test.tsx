@@ -27,9 +27,15 @@ import { NodeChangeset, type Node } from "@xyflow/react";
  * bound passes, and a restore superseded in that time says so.
  */
 
-const { toastSuccess, toastError } = vi.hoisted(() => ({ toastSuccess: vi.fn(), toastError: vi.fn() }));
+// The plain `toast()` has its own spy, so a neutral toast turned into a
+// success toast fails (issue #1659).
+const { toastPlain, toastSuccess, toastError } = vi.hoisted(() => ({
+  toastPlain: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastError: vi.fn(),
+}));
 vi.mock("react-hot-toast", () => ({
-  default: Object.assign((msg: string) => toastSuccess(msg), {
+  default: Object.assign((msg: string) => toastPlain(msg), {
     error: toastError,
     success: toastSuccess,
     custom: vi.fn(),
@@ -584,7 +590,7 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
 
     reserve();
     expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
-    expect(toastSuccess).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
+    expect(toastPlain).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByLabelText("Purpose (optional)")).not.toBeInTheDocument());
 
@@ -594,7 +600,7 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
         .setNodeL3Routes("n-b", [{ destination: "10.0.0.0/24", interface: "eth9", next_hop: null, virtual_router: null }]),
     );
     reserve();
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(UNSAVED_ROUTING));
+    await waitFor(() => expect(toastPlain).toHaveBeenCalledWith(UNSAVED_ROUTING));
   });
 
   it("a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning", async () => {
@@ -624,7 +630,7 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
     expect(beforeUnloadPrevented()).toBe(false);
     reserve();
     expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
-    expect(toastSuccess).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
+    expect(toastPlain).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
 
     // The same canvas opened fresh (a reload) loads to the same nodes.
     first.unmount();
@@ -794,7 +800,7 @@ describe("TopologyEditorPage on the real canvas: an inventory batch that never a
   const RESTORED_AT = { x: 50, y: 70 };
   const STORED_AT = { x: 10.125, y: 20.5 };
   const SUPERSEDED =
-    "Restored v1, but another canvas was opened before it loaded; the canvas on screen is not the restored one";
+    "Restored v1, but View or Exit preview was clicked before its canvas loaded; the canvas on screen is not the restored one";
   let batchRequests = 0;
   let restores = 0;
 
@@ -997,9 +1003,13 @@ describe("TopologyEditorPage on the real canvas: an inventory batch that never a
 
       // The restore's bound: its landing is dropped, and the toast says what
       // is on screen.
-      await passTheBound(() => expect(toastSuccess).not.toHaveBeenCalled(), 1000);
-      await flushUntil(() => toastSuccess.mock.calls.length > 0);
-      expect(toastSuccess).toHaveBeenCalledWith(SUPERSEDED);
+      await passTheBound(() => {
+        expect(toastPlain).not.toHaveBeenCalled();
+        expect(toastSuccess).not.toHaveBeenCalled();
+      }, 1000);
+      await flushUntil(() => toastPlain.mock.calls.length > 0);
+      expect(toastPlain).toHaveBeenCalledWith(SUPERSEDED);
+      expect(toastSuccess).not.toHaveBeenCalled();
       expect(restoredToasts()).toBe(0);
       expect(storeNode("n-a").position).toEqual(STORED_AT);
       expect(screen.queryByRole("button", { name: /Exit preview/ })).not.toBeInTheDocument();
@@ -1012,7 +1022,8 @@ describe("TopologyEditorPage on the real canvas: an inventory batch that never a
     expect(await screen.findByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
     await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
     expect(storeNode("n-a").data).toMatchObject({ label: "old-a", isProposal: true });
-    expect(toastSuccess).toHaveBeenCalledTimes(1);
+    expect(toastPlain).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).not.toHaveBeenCalled();
     expect(restores).toBe(1);
 
     // Exit puts back the canvas from before the restore, which now differs

@@ -1515,12 +1515,16 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   batch keeps the stored data. A network element node is left as it is, also when it
   carries a stray `data.device` (issue #1653). The batch has a client-side bound,
   `HYDRATION_TIMEOUT_MS` (15 seconds, the refresh call's bound): a batch that has not
-  answered by then is aborted (its request too, not only the wait) and counts as failed;
-  nothing else between the browser and inventory sets a timeout (issue #1659). A batch
-  that answers before the bound is used as before. No other request takes this bound: the
-  device-list query that reads the same endpoint (`useDevicesByIds`) is unbounded. \
+  answered by then counts as failed, and its signal is aborted, so a request still in
+  flight is cancelled; nothing else between the browser and inventory sets a timeout
+  (issue #1659). The wait ends at the bound also when the batch got a 401 and waits on the
+  API client's token refresh, which the signal does not reach and which keeps its own
+  bound (`REFRESH_TIMEOUT_MS`); when that refresh answers after the bound, the batch's
+  retry is never sent. A batch that answers before the bound is used as before. No other
+  request takes this bound: the device-list query that reads the same endpoint
+  (`useDevicesByIds`) is unbounded. \
   Enforced in: `frontend/src/api/inventory.ts` (`hydrateCanvasNodes`, `HYDRATION_TIMEOUT_MS`, `fetchDevicesByIds`); `frontend/src/api/client.ts` (`withClientTimeout`); `frontend/src/lib/canvasHydration.ts` (`hydrateAndLoadCanvas`) \
-  Pinned by: `frontend/src/test/api/inventory.test.tsx` (`fills thin nodes with the fetched name, topology_type, and label`, `sets type 'deviceNode' on a typeless device node so it renders, not as a blank box`, `sets type 'deviceNode' even when the device is omitted (typeless stale node)`, `leaves a network element with a stray data.device untouched: not typed deviceNode, not fetched (issue #1653)`, `bounds the batch at 15 seconds, the refresh call's bound`, `a batch that never answers is aborted at HYDRATION_TIMEOUT_MS and every node keeps its stored data, typed deviceNode`, `a batch that answers just before HYDRATION_TIMEOUT_MS hydrates as usual and is not aborted`, `passes the caller's signal to every chunk's request, so aborting it aborts them all (issue #1659)`, `without a signal sends the request exactly as before, with no request config`); `frontend/src/test/lib/canvasHydration.test.ts` (`falls back to loading the original canvas when hydrateCanvasNodes rejects`)
+  Pinned by: `frontend/src/test/api/inventory.test.tsx` (`fills thin nodes with the fetched name, topology_type, and label`, `sets type 'deviceNode' on a typeless device node so it renders, not as a blank box`, `sets type 'deviceNode' even when the device is omitted (typeless stale node)`, `leaves a network element with a stray data.device untouched: not typed deviceNode, not fetched (issue #1653)`, `bounds the batch at 15 seconds, the refresh call's bound`, `a batch that never answers is aborted at HYDRATION_TIMEOUT_MS and every node keeps its stored data, typed deviceNode`, `a batch that answers just before HYDRATION_TIMEOUT_MS hydrates as usual and is not aborted`, `a batch whose 401 waits on a token refresh that never answers settles at HYDRATION_TIMEOUT_MS with the stored data`, `a token refresh that answers after HYDRATION_TIMEOUT_MS sends no second batch`, `passes the caller's signal to every chunk's request, so aborting it aborts them all (issue #1659)`, `without a signal sends the request exactly as before, with no request config`); `frontend/src/test/lib/canvasHydration.test.ts` (`falls back to loading the original canvas when hydrateCanvasNodes rejects`)
 - **TOPO-UI-30.** Every stored canvas the editor puts on screen goes through that one
   load, `hydrateAndLoadCanvas`: the initial load, the live-edit fork load, a plain version
   preview and restore, and the fork history's preview, diff, and restore. A plain restore
@@ -1533,7 +1537,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   the restored canvas and leaves no preview on screen (issue #1653). None of these loads
   waits on its inventory batch for longer than `HYDRATION_TIMEOUT_MS`: once that bound
   has passed since it sent the batch, it goes on with the stored data (TOPO-UI-1), also
-  when the batch never answers. A load that goes on that way is dropped by the same
+  when the batch never answers or waits on a token refresh after a 401. A load that goes on that way is dropped by the same
   checks as one whose batch answers late: superseded, or after the editor unmounted, it
   writes no canvas (issue #1659). \
   Enforced in: `frontend/src/lib/canvasHydration.ts` (`hydrateAndLoadCanvas`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `handlePreviewVersion`, `previewRequestRef`); `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`) \
@@ -1637,18 +1641,19 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   also when the batch never answers. Cancel and Escape still close the dialog; the restore already sent
   carries on and, once it succeeds, loads its canvas as TOPO-UI-30 says and toasts (issue
   #1653). A restore's outcome changes only the dialog it was confirmed in (issue #1659):
-  once that dialog is closed, a refusal for live reservations is a toast, `Restore of vN
+  once that dialog is closed (Cancel, Escape, or the editor unmounting), a refusal for live reservations is a toast, `Restore of vN
   refused: the topology is in use by K active reservations` (`reservation` for one), and a
   dialog open by then, for any version, lists nothing; a success closes no dialog opened
   since, which then offers Restore. The success toast reads `Restored vN` only when the
   restored canvas went on screen (or the editor unmounted first, when no canvas is on
   screen to contradict it); a restore whose load was dropped as superseded (TOPO-UI-30)
-  says `Restored vN, but another canvas was opened before it loaded; the canvas on screen
-  is not the restored one`, and one whose answer carries no canvas loads nothing, ends no
+  says `Restored vN, but View or Exit preview was clicked before its canvas loaded; the
+  canvas on screen is not the restored one` (it names the click, as a View whose version
+  fetch then fails supersedes it too and opens nothing), and one whose answer carries no canvas loads nothing, ends no
   preview, keeps the canvas kept for Exit, and says `Restored vN, which has no canvas; the
   canvas on screen was not changed`. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `restoreLoading`, `restoreLoadingRef`, `restoreDialogRef`, `openRestoreDialog`, `closeRestoreDialog`); `frontend/src/api/inventory.ts` (`HYDRATION_TIMEOUT_MS`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`Restore blocked by active reservations (409) surfaces the blocking list instead of restoring`, `Restore succeeds: loads the returned canvas, shows a success toast, and clears the restore target`, `a refusal with no dialog open is one toast naming the version and the reservation count`, `a refusal with the dialog opened again for the same version is a toast too, and that dialog lists nothing it was not refused`, `a refusal with a dialog open for another version is a toast, and that dialog stays as it was`, `a success with a dialog open for another version leaves that dialog open, now offering Restore`, `a success with the dialog opened again for the same version leaves that dialog open, now offering Restore`, `a success with no dialog open restores and toasts, and opens no dialog`, `a refusal in the dialog it was confirmed in lists the reservations there and shows no toast`, `keeps the preview on screen and its Exit puts back the live canvas, and the toast says nothing was loaded`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`until the restored canvas is on screen the dialog reads Restoring... and is disabled, and no second click sends a second restore`, `Cancel or Escape in the window closes the dialog, a dialog opened again still reads Restoring..., and once the canvas lands Restore is offered again`, `an editor unmounted in the window writes nothing when the load lands and logs no React error`, `a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore`, `a Restore cancelled, with its dialog opened again, lands at the bound and leaves that dialog open offering Restore`, `a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`Restore blocked by active reservations (409) surfaces the blocking list instead of restoring`, `Restore succeeds: loads the returned canvas, shows a success toast, and clears the restore target`, `a refusal with no dialog open is one toast naming the version and the reservation count`, `a refusal with the dialog opened again for the same version is a toast too, and that dialog lists nothing it was not refused`, `a refusal with a dialog open for another version is a toast, and that dialog stays as it was`, `a success with a dialog open for another version leaves that dialog open, now offering Restore`, `a success with the dialog opened again for the same version leaves that dialog open, now offering Restore`, `a success with no dialog open restores and toasts, and opens no dialog`, `a refusal in the dialog it was confirmed in lists the reservations there and shows no toast`, `a refusal that answers after the editor unmounted, with its dialog still open, is one toast`, `keeps the preview on screen and its Exit puts back the live canvas, and the toast says nothing was loaded`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`until the restored canvas is on screen the dialog reads Restoring... and is disabled, and no second click sends a second restore`, `Cancel or Escape in the window closes the dialog, a dialog opened again still reads Restoring..., and once the canvas lands Restore is offered again`, `an editor unmounted in the window writes nothing when the load lands and logs no React error`, `a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore`, `a Restore cancelled, with its dialog opened again, lands at the bound and leaves that dialog open offering Restore`, `a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound`)
 - **TOPO-UI-33.** A plain version preview keeps the canvas Exit puts back only once the
   version's canvas lands on screen, and keeps the live canvas as the canvas store holds it
   at that moment: the canvas stays editable while the version loads, so an edit made after
@@ -2482,6 +2487,18 @@ None at present.
   edits without one (TOPO-UI-28). Recorded in issue #1342, the docstring of
   `canvasHasUnsavedEdits` in `frontend/src/lib/forkDiff.ts`, and the comment above
   `hasUnsavedChanges` in `TopologyEditorPage.tsx`.
+- Three cases of a plain version Restore are left as they were by issue #1659, which
+  lists them in its comments (TOPO-UI-11). An edit made on the canvas after the Restore
+  dialog is closed, while the restore is still in flight, is replaced with no question
+  when the restored canvas lands, and the `Restored vN` toast is the only signal. A Save
+  whose PUT answers after a Restore's POST puts the saved topology in the query cache, and
+  the page compares the restored canvas with it: when the server handled the PUT last, the
+  page reads unsaved, which is the stored state, and when it handled the restore last, the
+  page can read unsaved until the topology is fetched again. A restore answer that carries
+  no canvas (cabling answers one in practice) keeps the canvas on screen, and the
+  unsaved-changes guard then compares the canvas a Save would send (during a preview, the
+  canvas kept for Exit; TOPO-UI-24) with a null stored canvas, so the page reads unsaved
+  whenever that canvas holds a node or a line.
 - CSV import and export do not carry nodes with no edge or network elements; JSON is the
   lossless format (TOPO-BULK-3). Recorded in [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md).
 - A canvas node with a label but no `data.device` object is not a topology-template role

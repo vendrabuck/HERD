@@ -14,13 +14,16 @@ import type { Node } from "@xyflow/react";
 // handful of toolbar handlers (edge layer select, quick-connect toggle,
 // description input, back navigation, MiniMap nodeColor).
 
-const { toastError, toastSuccess } = vi.hoisted(() => ({
+// The plain `toast()` has its own spy, so a neutral toast turned into a
+// success toast fails (issue #1659).
+const { toastError, toastSuccess, toastPlain } = vi.hoisted(() => ({
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
+  toastPlain: vi.fn(),
 }));
 vi.mock("react-hot-toast", () => ({
   default: Object.assign(
-    (msg: string) => toastSuccess(msg),
+    (msg: string) => toastPlain(msg),
     { error: toastError, success: toastSuccess, custom: vi.fn(), dismiss: vi.fn() },
   ),
 }));
@@ -731,7 +734,9 @@ describe("TopologyEditorPage a Restore that settles after its dialog closed (iss
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["restored-node"]),
     );
     expect(screen.getByText("Restore version v2")).toBeInTheDocument();
-    expect(within(other).getByRole("button", { name: "Restore" })).toBeEnabled();
+    // The restore's end renders after its toast.
+    await waitFor(() => expect(within(other).getByRole("button", { name: "Restore" })).toBeEnabled());
+    expect(screen.getByText("Restore version v2")).toBeInTheDocument();
     expect(toastError).not.toHaveBeenCalled();
   });
 
@@ -742,8 +747,9 @@ describe("TopologyEditorPage a Restore that settles after its dialog closed (iss
     await settle();
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["restored-node"]);
+    // The restore's end renders after its toast.
+    await waitFor(() => expect(within(reopened).getByRole("button", { name: "Restore" })).toBeEnabled());
     expect(screen.getByText("Restore version v1")).toBeInTheDocument();
-    expect(within(reopened).getByRole("button", { name: "Restore" })).toBeEnabled();
   });
 
   it("a success with no dialog open restores and toasts, and opens no dialog", async () => {
@@ -770,6 +776,23 @@ describe("TopologyEditorPage a Restore that settles after its dialog closed (iss
     expect(await within(dialog).findByText(/Restore blocked by active reservations/)).toBeInTheDocument();
     expect(within(dialog).getByText(/res-x \(ACTIVE\)/)).toBeInTheDocument();
     expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a refusal that answers after the editor unmounted, with its dialog still open, is one toast", async () => {
+    holdRestore("refused");
+    const view = await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByText("v1");
+    const dialog = await openDialog("v1");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(restores).toBe(1));
+    view.unmount();
+    await act(async () => {
+      answer();
+    });
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(REFUSAL));
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(restores).toBe(1);
   });
 });
 
@@ -802,9 +825,9 @@ describe("TopologyEditorPage a Restore whose answer carries no canvas (issue #16
     fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
 
     await waitFor(() =>
-      expect(toastSuccess).toHaveBeenCalledWith("Restored v2, which has no canvas; the canvas on screen was not changed"),
+      expect(toastPlain).toHaveBeenCalledWith("Restored v2, which has no canvas; the canvas on screen was not changed"),
     );
-    expect(toastSuccess).not.toHaveBeenCalledWith("Restored v2");
+    expect(toastSuccess).not.toHaveBeenCalled();
     expect(screen.queryByText("Restore version v2")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v1-node"]);
@@ -886,7 +909,8 @@ describe("TopologyEditorPage toolbar handlers and misc branches", () => {
     // is not open here) is the only "Save" button on screen at this point.
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
-    expect(input).toHaveValue("");
+    // The description is cleared before the toast, but renders after it.
+    await waitFor(() => expect(input).toHaveValue(""));
   });
 
   it("Clear canvas confirm empties the store and cancel leaves it untouched", async () => {
