@@ -392,6 +392,24 @@ describe("useUnsavedChangesGuard: a held navigation when the page turns clean (i
     expect(screen.getByTestId("blocker")).toHaveTextContent("unblocked");
   });
 
+  it("Keep editing, with the page turning clean before the router re-renders: it stays, answered once", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    const view = renderAt(true);
+    fireEvent.click(screen.getByRole("link", { name: "nav link" }));
+    const dialog = await screen.findByRole("dialog", QUESTION);
+    // Both in one batch: the clean render still carries the blocker the user
+    // just reset as blocked, and the guard must not proceed with it.
+    act(() => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+      view.setDirty(false);
+    });
+    await flushPending();
+    expect(where()).toBe("/edit");
+    expect(question()).not.toBeInTheDocument();
+    expect(screen.getByTestId("blocker")).toHaveTextContent("unblocked");
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
   it("Leave, with the page turning clean before the router re-renders: it goes once, answered once", async () => {
     // Answering the held navigation a second time throws in React Router
     // (`Invalid blocker state transition`), which its error boundary reports

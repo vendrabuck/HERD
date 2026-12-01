@@ -36,9 +36,9 @@ export function leavesPage(current: PathAndSearch, next: PathAndSearch): boolean
 // makes one per held navigation). React Router publishes its own state in a
 // transition, so a render can still carry a blocker that was answered after
 // the router's state changed: the user's Leave or Keep editing, or the guard
-// proceeding it once the page read clean (issue #1660). Answering it again
-// throws in React Router (`Invalid blocker state transition`) and replaces the
-// page with the router's error screen.
+// proceeding it once the page read clean (issue #1660). Proceeding with it
+// again throws in React Router (`Invalid blocker state transition`); from an
+// effect that replaces the page with the router's error screen.
 const answeredNavigations = new WeakSet<Blocker>();
 
 /**

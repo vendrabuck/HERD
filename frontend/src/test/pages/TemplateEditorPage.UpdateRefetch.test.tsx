@@ -31,6 +31,26 @@ vi.mock("@/api/ai", () => ({
   useSuggestTemplateIdentity: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
+// Every committed render of the page, as the guard saw it: the dirty flag it
+// was handed and the blocker it handed back. The real guard runs unchanged.
+const { renders } = vi.hoisted(() => ({
+  renders: [] as { dirty: boolean; blocker: string }[],
+}));
+vi.mock("@/hooks/useUnsavedChangesGuard", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useUnsavedChangesGuard")>();
+  const { useLayoutEffect } = await import("react");
+  return {
+    ...actual,
+    useUnsavedChangesGuard: (isDirty: boolean) => {
+      const guard = actual.useUnsavedChangesGuard(isDirty);
+      useLayoutEffect(() => {
+        renders.push({ dirty: isDirty, blocker: guard.blocker.state });
+      });
+      return guard;
+    },
+  };
+});
+
 import { server } from "../mocks/server";
 import { MemoryDataRouter } from "../dataRouter";
 import { TemplateEditorPage } from "@/pages/TemplateEditorPage";
@@ -139,6 +159,23 @@ function beforeUnloadPrevented(): boolean {
   return event.defaultPrevented;
 }
 
+// Holds the next Save's PUT until the returned function is called.
+function holdPut(): () => void {
+  let releasePut!: () => void;
+  putGate = new Promise<void>((resolve) => {
+    releasePut = resolve;
+  });
+  return () => releasePut();
+}
+
+// The page's committed renders from `from` on: each must read unsaved and show
+// the question, so none can send the held navigation on (issue #1660).
+function expectEveryRenderUnsavedAndHeld(from: number) {
+  const since = renders.slice(from);
+  expect(since.length).toBeGreaterThan(1);
+  expect(since.filter((r) => !r.dirty || r.blocker !== "blocked")).toEqual([]);
+}
+
 async function openAndEditName(name: string) {
   renderEditor();
   fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
@@ -155,6 +192,7 @@ beforeEach(() => {
   puts = [];
   putGate = null;
   putFails = false;
+  renders.length = 0;
   server.use(...handlers());
   act(() =>
     useAuthStore.setState({
@@ -270,6 +308,112 @@ describe("TemplateEditorPage: a navigation held while unsaved, when the page tur
     expect(stored.name).toBe("SFP28 v2");
   });
 
+  it("an update in flight, a further edit, then a nav click: once the update lands the question is still open and the further edit is kept", async () => {
+    const releasePut = holdPut();
+    await openAndEditName("SFP28 v2");
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(puts).toHaveLength(1));
+    fireEvent.change(nameInput(), { target: { value: "SFP28 v2 plus more typing" } });
+    fireEvent.click(screen.getByRole("link", { name: "Inventory nav" }));
+    expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();
+    const held = renders.length - 1;
+    expect(renders[held]).toEqual({ dirty: true, blocker: "blocked" });
+
+    releasePut();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
+    // The render after the update settles: still editing, Save enabled again.
+    await waitFor(() => expect(saveButton()).toHaveTextContent(/^Save$/));
+    expect(where()).toBe("/templates/tmpl-1");
+    expect(question()).toBeInTheDocument();
+    expect(nameInput()).toHaveValue("SFP28 v2 plus more typing");
+    expect(stored.name).toBe("SFP28 v2");
+    expect(client.getQueryData(["templates", "tmpl-1"])).toMatchObject({ name: "SFP28 v2" });
+    expect(beforeUnloadPrevented()).toBe(true);
+    expectEveryRenderUnsavedAndHeld(held);
+
+    // Keep editing, then Save: the further edit is what is stored.
+    fireEvent.click(
+      within(screen.getByRole("dialog", QUESTION)).getByRole("button", { name: "Keep editing" }),
+    );
+    await waitFor(() => expect(question()).not.toBeInTheDocument());
+    fireEvent.click(saveButton());
+    expect(await screen.findByRole("button", { name: "Edit" })).toBeInTheDocument();
+    expect(stored.name).toBe("SFP28 v2 plus more typing");
+    expect(where()).toBe("/templates/tmpl-1");
+  });
+
+  it("an update in flight that fails after a further edit, then a nav click: the question stays open and the further edit is kept", async () => {
+    const releasePut = holdPut();
+    putFails = true;
+    await openAndEditName("SFP28 v2");
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(puts).toHaveLength(1));
+    fireEvent.change(nameInput(), { target: { value: "SFP28 v2 plus more typing" } });
+    fireEvent.click(screen.getByRole("link", { name: "Inventory nav" }));
+    expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();
+    const held = renders.length - 1;
+
+    releasePut();
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("boom"));
+    await waitFor(() => expect(saveButton()).toHaveTextContent(/^Save$/));
+    expect(where()).toBe("/templates/tmpl-1");
+    expect(question()).toBeInTheDocument();
+    expect(nameInput()).toHaveValue("SFP28 v2 plus more typing");
+    expect(stored.name).toBe("SFP28");
+    expect(beforeUnloadPrevented()).toBe(true);
+    expectEveryRenderUnsavedAndHeld(held);
+  });
+
+  it("Cancel while an update is in flight, then Edit and a new edit: once the update lands the edit is kept and the question is still open", async () => {
+    const releasePut = holdPut();
+    await openAndEditName("SFP28 v2");
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(puts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(nameInput(), { target: { value: "SFP28 v3" } });
+    fireEvent.click(screen.getByRole("link", { name: "Inventory nav" }));
+    expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();
+    const held = renders.length - 1;
+
+    releasePut();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
+    await waitFor(() => expect(saveButton()).toHaveTextContent(/^Save$/));
+    expect(where()).toBe("/templates/tmpl-1");
+    expect(question()).toBeInTheDocument();
+    expect(nameInput()).toHaveValue("SFP28 v3");
+    expect(stored.name).toBe("SFP28 v2");
+    expectEveryRenderUnsavedAndHeld(held);
+
+    // The form's Cancel now puts back what the update stored.
+    fireEvent.click(
+      within(screen.getByRole("dialog", QUESTION)).getByRole("button", { name: "Keep editing" }),
+    );
+    await waitFor(() => expect(question()).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(nameInput()).toHaveValue("SFP28 v2");
+    expect(beforeUnloadPrevented()).toBe(false);
+  });
+
+  it("Cancel while an update is in flight: once the update lands the next Edit opens the stored template, clean", async () => {
+    const releasePut = holdPut();
+    await openAndEditName("SFP28 v2");
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(puts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("heading", { name: "Template Details" })).toBeInTheDocument();
+
+    releasePut();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    // The render after the update settles (Save enabled again) comes after its
+    // handler's last state change.
+    await waitFor(() => expect(saveButton()).toHaveTextContent(/^Save$/));
+    expect(nameInput()).toHaveValue("SFP28 v2");
+    expect(beforeUnloadPrevented()).toBe(false);
+  });
+
   it("an update in flight that fails, then a nav click: the question stays open and Keep editing keeps the edit", async () => {
     let releasePut!: () => void;
     putGate = new Promise<void>((resolve) => {
@@ -290,6 +434,12 @@ describe("TemplateEditorPage: a navigation held while unsaved, when the page tur
     await waitFor(() => expect(question()).not.toBeInTheDocument());
     expect(where()).toBe("/templates/tmpl-1");
     expect(nameInput()).toHaveValue("SFP28 v2");
+    // The failed update left the cached template as it was: Cancel puts back
+    // the original name.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(nameInput()).toHaveValue("SFP28");
+    expect(client.getQueryData(["templates", "tmpl-1"])).toEqual(PORT_TEMPLATE);
   });
 
   it("a refetch that lands the name the form holds (another admin stored it): the held navigation goes", async () => {
