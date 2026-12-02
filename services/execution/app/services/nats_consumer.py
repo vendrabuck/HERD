@@ -871,29 +871,25 @@ class _ReleasePassReads:
 
 
 def _route_run_identity(destination, next_hop, interface, virtual_router=None) -> tuple[str, str]:
-    """Identity of one route within a switch+action, for the idempotency guard.
+    """Identity of one route as its execution run records it in port_a and port_b.
 
     ExecutionRun exposes two free-form columns (port_a/port_b), but a route is
     uniquely identified by FOUR fields: (destination, next_hop, interface,
     virtual_router). Two routes to the same prefix out the same interface via
-    different next hops are distinct ECMP paths and must NOT collapse into one
-    guarded action; since ADR 0014 addendum X-G (issue #755) the same is true of
-    two routes differing only by VRF, which are distinct rows in cabling's
-    fork_l3_routes (the four-field `route_identity_key`, X-E) and land in
-    different kernel routing tables on the device. So destination goes in port_a,
-    and interface, next hop, and virtual router are packed into port_b, letting
-    all four fields participate in action_already_succeeded.
+    different next hops are distinct ECMP paths; since ADR 0014 addendum X-G
+    (issue #755) the same is true of two routes differing only by VRF, which are
+    distinct rows in cabling's fork_l3_routes (the four-field `route_identity_key`,
+    X-E) and land in different kernel routing tables on the device. So destination
+    goes in port_a, and interface, next hop, and virtual router are packed into
+    port_b, so each route's run names all four fields.
 
     next_hop may be None (an interface route) and virtual_router may be None (a
-    default-table route); both render as empty. Widening port_b DOES change the
-    string an existing default-table pin produced before X-G ("eth0|10.0.0.2"
-    becomes "eth0|10.0.0.2|"), so a run recorded by an older build no longer
-    satisfies ``action_already_succeeded`` and a redelivery re-drives it once.
-    That is accepted rather than worked around with a compatibility read: both
-    L3 driver methods are idempotent under redelivery by contract
-    (docs/DRIVERS.md), so the cost is one extra call per pre-upgrade route on
-    the first redelivery after the upgrade, and a dual-key lookup would have to
-    be carried forever to save it.
+    default-table route); both render as empty. Widening port_b changed the string
+    a default-table route's run carries ("eth0|10.0.0.2" became "eth0|10.0.0.2|").
+    The packing was made for a redelivery guard keyed on these columns,
+    ``execution_service.action_already_succeeded``, but that function has no
+    caller: the consumer runs no such guard (`docs/specs/dynamic-resources.md`,
+    section 13), so no code compares the identity.
     """
     return destination, f"{interface}|{next_hop or ''}|{virtual_router or ''}"
 

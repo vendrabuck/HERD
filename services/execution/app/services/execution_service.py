@@ -110,6 +110,10 @@ async def action_already_succeeded(
 
     Returns False when dedupe_key is None (no JetStream metadata, e.g. unit-test
     stubs), so the un-keyed path keeps its original at-least-once behavior.
+
+    No product code calls this function: the consumer runs no redelivery guard
+    (`docs/specs/dynamic-resources.md`, section 13), and only its own unit tests
+    exercise it.
     """
     if not dedupe_key:
         return False
