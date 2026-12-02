@@ -261,7 +261,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   templates created at the same instant by id ascending, so `skip` and `limit` pages
   never overlap or skip (issue #1589). \
   Enforced in: `services/inventory/app/services/template_service.py` (`list_templates`) \
-  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_templates_list_breaks_created_at_ties_by_id`)
+  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_templates_list_breaks_created_at_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **INV-TPL-2.** `template_type` is `device`, `port`, or `dynamic` and defaults to
   `device`. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateCreate`) \
@@ -700,12 +700,12 @@ filter pages through the device templates instead of stopping at the first 500
 - **INV-LIST-4.** `skip` is at least 0 and `limit` is 1 to 500 (default 50); `total`
   counts every matching device, not just the page. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`); `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_pagination_limit`, `test_pagination_skip`, `test_pagination_skip_exceeds_total`); `services/inventory/tests/test_inventory_service_unit.py` (`test_list_devices_pagination`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_pagination_limit`, `test_pagination_skip`, `test_pagination_skip_exceeds_total`); `services/inventory/tests/test_inventory_service_unit.py` (`test_list_devices_pagination`); `services/inventory/tests/test_list_bounds.py` (`test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`, `test_a_skip_without_a_limit_pages_fifty_and_a_limit_without_a_skip_starts_at_zero`, `test_the_published_parameters_carry_the_bounds_and_defaults`, `test_a_page_parameter_out_of_range_is_refused`, `test_the_edges_of_the_range_are_accepted_and_reach_the_query`, `test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_an_empty_list_answers_a_total_of_zero`)
 - **INV-LIST-17.** `GET /devices` is ordered newest first by `created_at`, and devices
   created at the same instant by id ascending, so `skip` and `limit` pages never overlap
   or skip (issue #1589). \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_devices_list_breaks_created_at_ties_by_id`)
+  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_devices_list_breaks_created_at_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **INV-LIST-5.** The page sends no parameter for a filter at All, one parameter per set
   filter, the search with them in the same request, and goes back to the first page on
   any filter change. \
@@ -1198,7 +1198,7 @@ under `/hypervisors`.
   hypervisors created at the same instant by id ascending, so `skip` and `limit` pages
   never overlap or skip (issue #1589). \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`list_hypervisors`) \
-  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_hypervisors_list_breaks_created_at_ties_by_id`)
+  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_hypervisors_list_breaks_created_at_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **INV-HYP-2.** A hypervisor name is unique (409
   `Hypervisor with name '<name>' already exists`); the type is free text. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `update_hypervisor`) \
