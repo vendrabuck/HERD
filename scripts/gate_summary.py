@@ -667,13 +667,13 @@ def _counts(row: Row, status: str) -> tuple[list[str] | None, list[str]]:
         return [""] * 4, notes
     totals: dict[str, int] = {}
     found = False
-    if PYTEST in row.expects and row.pytest_sessions:
+    if row.pytest_sessions:
         found = True
         for kind, number in row.pytest_counts.items():
             totals[kind] = totals.get(kind, 0) + number
         if row.pytest_sessions > 1:
             notes.append(f"{row.pytest_sessions} pytest sessions")
-    if VITEST in row.expects and row.vitest_runs:
+    if row.vitest_runs:
         found = True
         for kind, number in row.vitest_counts.items():
             totals[kind] = totals.get(kind, 0) + number
@@ -810,8 +810,8 @@ def render(parser: GateParser, outcome: Outcome) -> str:
             for kind, cell in zip(_COUNT_KINDS, cells, strict=True):
                 totals[kind] += int(cell) if cell else 0
             if cells[0]:
-                sessions += row.pytest_sessions if PYTEST in row.expects else 0
-                vitest_runs += row.vitest_runs if VITEST in row.expects else 0
+                sessions += row.pytest_sessions
+                vitest_runs += row.vitest_runs
         table.append((row.seen_title or row.title, status, times[index], *cells, "; ".join(notes)))
     widths = [max(len(r[c]) for r in table) for c in range(7)]
     for r in table:

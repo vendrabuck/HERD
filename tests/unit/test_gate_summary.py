@@ -715,6 +715,22 @@ def test_result_lines_a_failing_test_printed_are_not_counted(tmp_path, options):
     ) in text.splitlines()
 
 
+def test_a_pytest_result_line_outside_a_pytest_phase_is_not_counted():
+    # A lint step or the vitest phase printing a line shaped like pytest's result
+    # line adds no session and no count, to its own row or to the totals line.
+    stray = "========== 3 passed, 1 failed in 0.10s =========="
+    lines = list(GREEN)
+    for title in ("Frontend tests with coverage", "Linting Python"):
+        lines.insert(lines.index(header(title)) + 1, stray)
+    text = summary(lines)
+    assert counts_and_notes(text, "Frontend tests with coverage") == "not recorded 4011 0 0 0"
+    assert counts_and_notes(text, "Linting Python") == "not recorded"
+    assert (
+        "Test executions: 33110 passed, 0 failed, 0 errors, 434 skipped across 52 pytest "
+        "sessions and 2 vitest runs"
+    ) in text.splitlines()
+
+
 def test_a_q_session_inside_a_multi_session_phase_is_counted():
     # One backend session turned into `-q` output: no `test session starts` line, a
     # result line with no `=` separators. The phase still holds 16 sessions.
@@ -1156,6 +1172,18 @@ def wait_for_file(name):
         time.sleep(0.02)
 
 
+LATE = (
+    "import os, sys, time\n"
+    "gate = sys.argv[1]\n"
+    "end = time.monotonic() + 300\n"
+    "while os.path.exists('/proc/' + gate) and time.monotonic() < end:\n"
+    "    time.sleep(0.02)\n"
+    "time.sleep(2)\n"
+    "sys.stdout.buffer.write(b'written after the gate exited\\n')\n"
+    "sys.stdout.flush()\n"
+)
+
+
 if mode == "payload":
     with open(path, "rb") as source:
         data = source.read()
@@ -1190,7 +1218,15 @@ elif mode == "selfkill":
     out.write(b"=== Contract tests ===\n")
     out.flush()
     os.kill(os.getpid(), signal.SIGTERM)
+elif mode == "late":
+    # A process the gate started writes after the gate has exited and been reaped.
+    out.write(b"gate output\n")
+    out.flush()
+    subprocess.Popen([sys.executable, "-I", "-c", LATE, str(os.getpid())])
 elif mode == "holder":
+    if path != "-":
+        with open(path, "w") as pid_file:
+            pid_file.write(str(os.getpid()))
     holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
     out.write(b"gate done\n")
     out.flush()
@@ -1211,9 +1247,10 @@ def _gate(fake_gate: Path, mode: str, status: int, path) -> list[str]:
 
 # Recorded output with the bytes a byte-exact passthrough must keep: a line that is not
 # UTF-8, a CRLF line, a line with an escape sequence, and a last line with no newline;
-# before them, several megabytes of short lines, which the gate writes in one call, so
-# the pipe still holds output when the gate exits and a runner that did not wait for
-# the rest would print its summary in the middle of it or drop it.
+# before them, several megabytes of short lines, so the passthrough is judged on
+# volume. The last four lines go out in one write just before the gate exits; that
+# alone does not show the runner waits for output after the exit (its reader usually
+# wins that race), so the next test writes after the gate is gone.
 _BULK = b"".join(b"bulk line %07d\n" % n for n in range(250_000))
 _PAYLOAD = (
     (_FIXTURES / "green.txt").read_bytes()
@@ -1242,6 +1279,19 @@ def test_the_gate_s_bytes_pass_through_unchanged_then_the_summary_and_its_status
     assert LOAD_LINE in tail.splitlines()
     assert re.search(r"^Started \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC, ended ", tail, re.M)
     assert run.err.read_bytes() == b""
+
+
+def test_output_written_after_the_gate_exited_passes_through_before_the_summary(
+    processes, fake_gate
+):
+    # The writer waits until the runner has reaped the gate, then two seconds more: a
+    # runner that printed its summary at the gate's exit, without waiting for the
+    # output pipe to close, would print it first and drop the late line.
+    run = processes.start(_runner("run", *_gate(fake_gate, "late", 0, "-")))
+    assert run.wait() == 0
+    text = run.text()
+    assert text.startswith("gate output\nwritten after the gate exited\n\n=== Gate summary: "), text
+    assert "still open" not in text
 
 
 def test_a_partial_line_passes_through_before_its_newline_arrives(tmp_path, processes, fake_gate):
@@ -1411,6 +1461,34 @@ def test_a_gate_that_leaves_its_output_open_does_not_hold_the_summary(processes,
         in text
     )
     assert "=== Gate summary: everything passed in " in text
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+    except OSError:
+        return False
+
+
+def test_a_signal_after_the_gate_was_reaped_is_not_sent_on(tmp_path, processes, fake_gate):
+    # Once the gate is reaped its pid, and with it the process group id, may name
+    # another process. Here a process the gate started still holds the output pipe,
+    # so the runner waits out its drain; a SIGTERM to the runner then must not reach
+    # that process through the gate's old group id.
+    pid_file = tmp_path / "gate.pid"
+    run = processes.start(
+        _runner("run", "--drain-seconds", "10", *_gate(fake_gate, "holder", 0, pid_file))
+    )
+    run.wait_for("gate done")
+    gate_pid = int(pid_file.read_text())
+    wait_until(lambda: not os.path.exists(f"/proc/{gate_pid}"), "the runner to reap the gate")
+    run.proc.send_signal(signal.SIGTERM)
+    assert run.wait() == 0
+    assert "=== Gate summary: everything passed in " in run.text()
+    assert [pid for pid in _marked_processes(processes.token) if _alive(pid)], (
+        "the process the gate left behind was signalled"
+    )
 
 
 def test_start_and_end_are_printed_in_utc_whatever_the_local_zone(processes, fake_gate, tmp_path):
@@ -1631,6 +1709,7 @@ def _assert_stopped_at_once_with_its_teardown(text: str, head: str) -> None:
     # teardown ran to its end (twice: the TERM or INT trap, then the EXIT trap).
     assert "slow start" in text and "slow end" not in text
     assert "=== Integration tests ===" not in text
+    assert text.count("teardown start") == text.count("teardown done") == 2, text
     assert text.count("teardown start\nteardown done\n") == 2, text
     lines = _summary_of(text).splitlines()
     assert lines[0].startswith(f"=== Gate summary: everything INTERRUPTED ({head}) during "), lines[
