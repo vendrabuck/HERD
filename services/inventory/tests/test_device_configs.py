@@ -1398,8 +1398,25 @@ async def test_create_answers_409_when_version_allocation_keeps_colliding(client
 # ---- cancel versus the scheduler's claim (issue #1088) ----
 
 
-async def _schedule_job(client) -> tuple[str, str]:
-    device_id = await _create_device(client)
+async def _sibling_device(client, device_id: str) -> str:
+    """A second device on the first one's template (template names are unique)."""
+    template_id = (await client.get(f"/devices/{device_id}")).json()["template_id"]
+    resp = await client.post(
+        "/devices",
+        json={
+            "name": f"d-{uuid.uuid4().hex[:6]}",
+            "template_id": template_id,
+            "topology_type": "PHYSICAL",
+            "field_data": {"model": "X"},
+        },
+    )
+    assert resp.status_code == 201
+    return resp.json()["id"]
+
+
+async def _schedule_job(client, device_id: str | None = None) -> tuple[str, str]:
+    if device_id is None:
+        device_id = await _create_device(client)
     create = await client.post(
         f"/devices/{device_id}/config-versions", json={"config": {"vlan": 7}}
     )
@@ -1428,7 +1445,10 @@ async def test_cancel_loses_to_a_claim_that_committed_after_its_read(client):
     from fastapi import HTTPException  # noqa: PLC0415
     from sqlalchemy import update  # noqa: PLC0415
 
-    _, job_id = await _schedule_job(client)
+    device_id, job_id = await _schedule_job(client)
+    # Another device's pending job: the re-read after the lost swap reads this job's
+    # status only, and the other job stays pending.
+    _, other_job_id = await _schedule_job(client, await _sibling_device(client, device_id))
     async with TestSessionLocal() as cancel_session:
         # The cancel's read: the row is pending in this session's identity map.
         stale = await cancel_session.get(DeviceConfigApplyJob, uuid.UUID(job_id))
@@ -1450,6 +1470,7 @@ async def test_cancel_loses_to_a_claim_that_committed_after_its_read(client):
     assert exc.value.status_code == 409
     assert exc.value.detail == "Job is 'running', not cancellable"
     assert await _job_status(job_id) == "running"
+    assert await _job_status(other_job_id) == "pending"
 
 
 @pytest.mark.asyncio
@@ -1603,3 +1624,55 @@ async def test_refusal_for_a_device_name_with_a_credential_keyword_is_the_shared
         f"device {name!r}: config failed schema validation at command: "
         "must be at least 1 character long"
     )
+
+
+# ---- scoping: every per-device and per-job query leaves other rows alone ----
+
+
+@pytest.mark.asyncio
+async def test_versions_are_numbered_listed_and_read_per_device(client):
+    """CFG-VER-1, CFG-VER-5, CFG-VER-6, CFG-VER-14: a device's version numbers, its
+    list, and its latest version count only its own versions. Device A has more
+    versions than device B, so a read that crossed devices would show A's."""
+    device_a = await _create_device(client)
+    device_b = await _sibling_device(client, device_a)
+    for i in range(3):
+        resp = await client.post(
+            f"/devices/{device_a}/config-versions", json={"config": {"vlan": 100 + i}}
+        )
+        assert resp.status_code == 201
+    b_numbers = []
+    for i in range(2):
+        resp = await client.post(
+            f"/devices/{device_b}/config-versions", json={"config": {"vlan": 200 + i}}
+        )
+        assert resp.status_code == 201
+        b_numbers.append(resp.json()["version_number"])
+    assert b_numbers == [1, 2]
+
+    listing = (await client.get(f"/devices/{device_b}/config-versions")).json()
+    assert listing["total"] == 2
+    assert sorted((v["device_id"], v["version_number"]) for v in listing["items"]) == [
+        (device_b, 1),
+        (device_b, 2),
+    ]
+
+    latest = await client.get(
+        f"/devices/{device_b}/config-versions/latest/internal",
+        headers={"X-Internal-Token": "test-token"},
+    )
+    assert latest.status_code == 200
+    assert (latest.json()["device_id"], latest.json()["version_number"]) == (device_b, 2)
+    assert latest.json()["config"] == {"vlan": 201}
+
+
+@pytest.mark.asyncio
+async def test_cancel_changes_only_the_named_job(client):
+    """CFG-STATE-3: a cancel sets the named job to cancelled and leaves every other
+    pending job pending."""
+    device_id, job_id = await _schedule_job(client)
+    _, other_job_id = await _schedule_job(client, device_id)
+    resp = await client.delete(f"/apply-jobs/{job_id}")
+    assert resp.status_code == 204
+    assert await _job_status(job_id) == "cancelled"
+    assert await _job_status(other_job_id) == "pending"

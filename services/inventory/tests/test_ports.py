@@ -238,9 +238,15 @@ async def test_list_ports(client):
             "field_data": {"speed": "10G"},
         },
     )
+    other_id = await _create_other_device(client, dt_id)
+    await client.post(
+        f"/devices/{other_id}/ports",
+        json={"name": "Other0/1", "template_id": pt_id, "field_data": {"speed": "1G"}},
+    )
     resp = await client.get(f"/devices/{dev_id}/ports")
     assert resp.status_code == 200
-    assert len(resp.json()) == 2
+    assert sorted(p["name"] for p in resp.json()) == ["GigE0/1", "GigE0/2"]
+    assert {p["device_id"] for p in resp.json()} == {dev_id}
 
 
 @pytest.mark.asyncio
@@ -440,8 +446,25 @@ async def test_create_port_invalid_dropdown_value(client):
     assert "speed" in resp.json()["detail"]
 
 
+async def _create_other_device(client, template_id: str, name: str = "FW-OTHER") -> str:
+    resp = await client.post(
+        "/devices",
+        json={
+            "name": name,
+            "template_id": template_id,
+            "topology_type": "PHYSICAL",
+            "field_data": {"model": "EX3300"},
+        },
+    )
+    assert resp.status_code == 201
+    return resp.json()["id"]
+
+
 @pytest.mark.asyncio
 async def test_create_port_device_not_found(client):
+    """An unknown device id is 404 even while another device exists: the lookup is
+    by the path's id, never whichever device the table holds."""
+    await _create_other_device(client, await _create_device_template(client))
     pt_id = await _create_port_template(client)
     resp = await client.post(
         f"/devices/{uuid.uuid4()}/ports",
@@ -650,7 +673,12 @@ async def test_delete_port_template_blocked_by_ports(client):
 
 @pytest.mark.asyncio
 async def test_list_ports_nonexistent_device_returns_empty(client):
-    """GET /devices/{random-uuid}/ports returns 200 with empty list."""
+    """GET /devices/{random-uuid}/ports returns 200 with empty list, while another
+    device holds a port."""
+    dt_id = await _create_device_template(client)
+    dev_id = await _create_device(client, dt_id)
+    pt_id = await _create_port_template(client)
+    await client.post(f"/devices/{dev_id}/ports", json=_port_payload(pt_id))
     resp = await client.get(f"/devices/{uuid.uuid4()}/ports")
     assert resp.status_code == 200
     assert resp.json() == []
@@ -793,6 +821,7 @@ async def test_bulk_create_ports_missing_required_field(client):
 
 @pytest.mark.asyncio
 async def test_bulk_create_ports_device_not_found(client):
+    await _create_other_device(client, await _create_device_template(client))
     pt_id = await _create_port_template(client)
     resp = await client.post(
         f"/devices/{uuid.uuid4()}/ports/bulk",
@@ -865,3 +894,43 @@ async def test_bulk_create_ports_last_name_exactly_at_column_width_is_accepted(c
     )
     assert resp.status_code == 201, resp.text
     assert len(resp.json()[0]["name"]) == 255
+
+
+@pytest.mark.asyncio
+async def test_every_port_read_answers_its_templates_icon_and_exclusive_flag(client):
+    """A port response carries its template's name, icon, and exclusive flag as stored,
+    on every route that answers a port. The template is non-exclusive and has an
+    icon, so a field left at its schema default cannot pass."""
+    dev_id = await _create_device(client, await _create_device_template(client))
+    template = await client.post(
+        "/templates",
+        json={
+            **PORT_TEMPLATE_PAYLOAD,
+            "name": "Shared Port",
+            "icon": "data:image/png;base64,UE9SVA==",
+            "exclusive": False,
+        },
+    )
+    assert template.status_code == 201, template.text
+    pt_id = template.json()["id"]
+    created = await client.post(f"/devices/{dev_id}/ports", json=_port_payload(pt_id))
+    assert created.status_code == 201, created.text
+    port_id = created.json()["id"]
+    bulk = await client.post(
+        f"/devices/{dev_id}/ports/bulk", json=_bulk_payload(pt_id, instances=1)
+    )
+    assert bulk.status_code == 201, bulk.text
+    updated = await client.put(f"/ports/{port_id}", json={"field_data": {"speed": "10G"}})
+    assert updated.status_code == 200, updated.text
+
+    reads = {
+        "create": created.json(),
+        "bulk": bulk.json()[0],
+        "get": (await client.get(f"/ports/{port_id}")).json(),
+        "list": next(p for p in (await client.get(f"/devices/{dev_id}/ports")).json()),
+        "update": updated.json(),
+    }
+    for where, body in reads.items():
+        assert body["template_name"] == "Shared Port", where
+        assert body["template_icon"] == "data:image/png;base64,UE9SVA==", where
+        assert body["exclusive"] is False, where

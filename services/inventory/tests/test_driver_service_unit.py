@@ -581,3 +581,46 @@ async def test_download_driver_success():
                 pkg, data = await download_driver(db, driver.id)
                 assert data == b"filedata"
                 assert pkg.id == driver.id
+
+
+# --- scoping: a driver's checks read the templates of that driver only ---
+
+
+async def _driver(db, name: str, connection_type: str = "Management"):
+    with patch("app.services.driver_service.upload_object"):
+        return await create_driver(
+            db, name, None, connection_type, f"{name}.zip", b"data", "admin", 10_000_000
+        )
+
+
+@pytest.mark.asyncio
+async def test_driver_checks_read_only_the_templates_of_that_driver():
+    """INV-DRV-11 and INV-DRV-13: a driver no template uses may change its connection
+    type and be deleted while another driver is held by a device template and by a
+    dynamic template; that driver keeps both refusals."""
+    async with TestSessionLocal() as db:
+        free = await _driver(db, "Free")
+        used = await _driver(db, "Used")
+        recipe = await _driver(db, "Recipe", "Hypervisor")
+        db.add(DeviceTemplate(name="T1", template_type="device", driver_id=used.id, sections=[]))
+        db.add(DeviceTemplate(name="T2", template_type="dynamic", driver_id=recipe.id, sections=[]))
+        await db.commit()
+        free_id, used_id = free.id, used.id
+
+        # Hypervisor and back: neither direction sees another driver's templates.
+        changed = await update_driver(db, free_id, None, None, connection_type="Hypervisor")
+        assert changed.connection_type == "Hypervisor"
+        changed = await update_driver(db, free_id, None, None, connection_type="Management")
+        assert changed.connection_type == "Management"
+        with patch("app.services.driver_service.delete_object"):
+            await delete_driver(db, free_id)
+        with pytest.raises(HTTPException) as gone:
+            await get_driver(db, free_id)
+        assert gone.value.status_code == 404
+
+        with pytest.raises(HTTPException) as refused:
+            await update_driver(db, used_id, None, None, connection_type="Hypervisor")
+        assert refused.value.status_code == 409
+        with pytest.raises(HTTPException) as refused:
+            await delete_driver(db, used_id)
+        assert refused.value.status_code == 409

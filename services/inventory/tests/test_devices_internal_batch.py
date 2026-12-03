@@ -161,18 +161,24 @@ async def test_batch_wrong_token_403():
     assert exc.value.status_code == 403
 
 
+# The cap is written as a number, not read from the module under test, so a changed
+# cap fails these two tests instead of moving with them (INV-BATCH-1: at most 500).
+
+
 def test_batch_request_rejects_more_than_cap_ids():
-    from app.routers.devices import DEVICE_BATCH_MAX_IDS, InternalDeviceBatchRequest
+    from app.routers.devices import InternalDeviceBatchRequest
     from pydantic import ValidationError
 
-    too_many = [uuid.uuid4() for _ in range(DEVICE_BATCH_MAX_IDS + 1)]
-    with pytest.raises(ValidationError):
+    too_many = [uuid.uuid4() for _ in range(501)]
+    with pytest.raises(ValidationError) as exc:
         InternalDeviceBatchRequest(device_ids=too_many)
+    (error,) = exc.value.errors()
+    assert (error["type"], error["loc"]) == ("too_long", ("device_ids",))
 
 
 def test_batch_request_accepts_exactly_cap_ids():
-    from app.routers.devices import DEVICE_BATCH_MAX_IDS, InternalDeviceBatchRequest
+    from app.routers.devices import InternalDeviceBatchRequest
 
-    exactly_cap = [uuid.uuid4() for _ in range(DEVICE_BATCH_MAX_IDS)]
+    exactly_cap = [uuid.uuid4() for _ in range(500)]
     body = InternalDeviceBatchRequest(device_ids=exactly_cap)
-    assert len(body.device_ids) == DEVICE_BATCH_MAX_IDS
+    assert body.device_ids == exactly_cap

@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 from app.database import Base
 from app.models.device import Device, TopologyType
+from app.models.device_group import DeviceGroupDevice, DeviceGroupPermission
 from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.schemas.device_group import DeviceGroupUpdate
@@ -18,12 +19,15 @@ from app.services.device_group_service import (
     create_device_group,
     delete_device_group,
     get_device_group,
+    get_device_groups_for_device,
     get_no_pool_group,
+    get_permitted_device_group_ids,
     get_visible_device_ids,
     list_device_groups,
     update_device_group,
 )
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -457,7 +461,11 @@ async def test_get_no_pool_group_exists():
 
 @pytest.mark.asyncio
 async def test_get_no_pool_group_not_exists():
+    """With other groups present but none named `No Pool`, the lookup answers None:
+    the default group is found by its name, never by being the only or first group."""
     async with TestSessionLocal() as db:
+        await create_device_group(db, "Lab1", None)
+        await create_device_group(db, "No Pool 2", None)
         no_pool = await get_no_pool_group(db)
         assert no_pool is None
 
@@ -495,3 +503,199 @@ async def test_add_device_to_no_pool_duplicate():
         await add_device_to_no_pool(db, dev.id)
         # Second call should be a silent no-op
         await add_device_to_no_pool(db, dev.id)
+
+
+# --- scoping: every query keyed by a group, a device, or a user group leaves the
+# rows of every other group, device, and user group unread and unchanged. Each test
+# seeds the foreign rows first and compares the whole ledger afterwards. ---
+
+
+async def _memberships(db) -> set[tuple[uuid.UUID, uuid.UUID]]:
+    rows = await db.execute(select(DeviceGroupDevice.device_group_id, DeviceGroupDevice.device_id))
+    return {(g, d) for g, d in rows.all()}
+
+
+async def _grants(db) -> set[tuple[uuid.UUID, uuid.UUID]]:
+    rows = await db.execute(
+        select(DeviceGroupPermission.device_group_id, DeviceGroupPermission.user_group_id)
+    )
+    return {(g, u) for g, u in rows.all()}
+
+
+async def _seed_memberships(db, pairs) -> None:
+    for group_id, device_id in pairs:
+        db.add(DeviceGroupDevice(device_group_id=group_id, device_id=device_id))
+    await db.commit()
+
+
+async def _seed_grants(db, pairs) -> None:
+    for group_id, user_group_id in pairs:
+        db.add(DeviceGroupPermission(device_group_id=group_id, user_group_id=user_group_id))
+    await db.commit()
+
+
+async def _devices(db, count: int) -> list[uuid.UUID]:
+    return [(await _make_device(db, f"Dev{i}")).id for i in range(1, count + 1)]
+
+
+@pytest.mark.asyncio
+async def test_visibility_reads_only_the_grants_of_the_named_user_groups():
+    """INV-VIS-1: a device is visible through a grant held by one of the caller's own
+    user groups. Two user groups each hold a grant on their own group and a third
+    group has no grant: each answer is exactly the named user groups' devices, and
+    the permitted groups are exactly the named user groups' grants."""
+    async with TestSessionLocal() as db:
+        g1 = (await create_device_group(db, "G1", None)).id
+        g2 = (await create_device_group(db, "G2", None)).id
+        g3 = (await create_device_group(db, "G3", None)).id
+        d1, d2, d3, d4 = await _devices(db, 4)
+        ug1, ug2 = uuid.uuid4(), uuid.uuid4()
+        await _seed_memberships(db, [(g1, d1), (g1, d2), (g2, d3), (g3, d4)])
+        await _seed_grants(db, [(g1, ug1), (g2, ug2)])
+
+        assert await get_visible_device_ids(db, [ug1]) == {d1, d2}
+        assert await get_visible_device_ids(db, [ug2]) == {d3}
+        assert await get_visible_device_ids(db, [ug1, ug2]) == {d1, d2, d3}
+        assert await get_visible_device_ids(db, [uuid.uuid4()]) == set()
+
+        assert await get_permitted_device_group_ids(db, [ug1]) == {g1}
+        assert await get_permitted_device_group_ids(db, [ug2]) == {g2}
+        assert await get_permitted_device_group_ids(db, [ug1, ug2]) == {g1, g2}
+        assert await get_permitted_device_group_ids(db, [uuid.uuid4()]) == set()
+        assert await get_permitted_device_group_ids(db, []) == set()
+
+
+@pytest.mark.asyncio
+async def test_groups_for_a_device_are_only_the_groups_holding_it():
+    """INV-GRP-11: the by-device lookup lists the groups the device is in, and never
+    a group that holds only other devices."""
+    async with TestSessionLocal() as db:
+        g_b = (await create_device_group(db, "B-Lab", None)).id
+        g_a = (await create_device_group(db, "A-Lab", None)).id
+        g_other = (await create_device_group(db, "C-Other", None)).id
+        d1, d2 = await _devices(db, 2)
+        await _seed_memberships(db, [(g_b, d1), (g_a, d1), (g_other, d2)])
+
+        groups = await get_device_groups_for_device(db, d1)
+        assert sorted(g.name for g in groups) == ["A-Lab", "B-Lab"]
+        assert [g.name for g in await get_device_groups_for_device(db, d2)] == ["C-Other"]
+        assert await get_device_groups_for_device(db, uuid.uuid4()) == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_add_takes_only_the_added_devices_out_of_no_pool():
+    """INV-GRP-5: adding a device to another group removes that device, and only
+    that device, from `No Pool`."""
+    async with TestSessionLocal() as db:
+        no_pool = (await create_device_group(db, "No Pool", "Default")).id
+        lab = (await create_device_group(db, "Lab1", None)).id
+        d1, d2, d3 = await _devices(db, 3)
+        await _seed_memberships(db, [(no_pool, d1), (no_pool, d2), (no_pool, d3)])
+
+        assert await bulk_add_devices(db, lab, [d1, d3]) == (2, 0)
+        assert await _memberships(db) == {(no_pool, d2), (lab, d1), (lab, d3)}
+
+
+@pytest.mark.asyncio
+async def test_bulk_add_skips_only_a_membership_of_this_group():
+    """INV-GRP-4 and INV-GRP-9: the already-a-member check reads this group's rows
+    only, so a device or user group that belongs to another group is still added
+    here, and the other group's row stays."""
+    async with TestSessionLocal() as db:
+        g = (await create_device_group(db, "G", None)).id
+        other = (await create_device_group(db, "Other", None)).id
+        d1, d2 = await _devices(db, 2)
+        ug1, ug2 = uuid.uuid4(), uuid.uuid4()
+        await _seed_memberships(db, [(other, d1), (g, d2)])
+        await _seed_grants(db, [(other, ug1), (g, ug2)])
+
+        assert await bulk_add_devices(db, g, [d1, d2]) == (1, 1)
+        assert await _memberships(db) == {(other, d1), (g, d1), (g, d2)}
+        assert await bulk_add_user_groups(db, g, [ug1, ug2]) == (1, 1)
+        assert await _grants(db) == {(other, ug1), (g, ug1), (g, ug2)}
+
+
+def _commit_as_a_concurrent_writer(db, rows):
+    """A commit stand-in for the INV-GRP-6 race: our pending rows are discarded,
+    another writer's `rows` are committed (one of them a row we were adding), and
+    our commit then fails on the unique constraint."""
+    real_commit = db.commit
+    state = {"fired": False}
+
+    async def side_effect():
+        if state["fired"]:
+            await real_commit()
+            return
+        state["fired"] = True
+        await db.rollback()
+        for row in rows:
+            db.add(row)
+        await real_commit()
+        raise IntegrityError("INSERT ...", {}, Exception("UNIQUE constraint failed"))
+
+    return side_effect
+
+
+@pytest.mark.asyncio
+async def test_bulk_add_devices_recount_reads_only_this_group_and_the_requested_ids():
+    """INV-GRP-6: after the conflict the answer is recounted from this group's rows
+    for the requested ids. Another group holds two of the requested devices and this
+    group holds two devices nobody requested; neither may enter the count."""
+    async with TestSessionLocal() as db:
+        g = (await create_device_group(db, "G", None)).id
+        other = (await create_device_group(db, "Other", None)).id
+        d1, d2, d3, d4, d5 = await _devices(db, 5)
+        await _seed_memberships(db, [(g, d3), (g, d5), (other, d2), (other, d4)])
+
+        raced = DeviceGroupDevice(device_group_id=g, device_id=d1)
+        side_effect = _commit_as_a_concurrent_writer(db, [raced])
+        with patch.object(db, "commit", side_effect=side_effect):
+            assert await bulk_add_devices(db, g, [d1, d2, d4]) == (1, 2)
+
+        assert await _memberships(db) == {(g, d1), (g, d3), (g, d5), (other, d2), (other, d4)}
+
+
+@pytest.mark.asyncio
+async def test_bulk_add_user_groups_recount_reads_only_this_group_and_the_requested_ids():
+    """INV-GRP-6 for grants: the recount reads this group's grants for the requested
+    user groups only."""
+    async with TestSessionLocal() as db:
+        g = (await create_device_group(db, "G", None)).id
+        other = (await create_device_group(db, "Other", None)).id
+        ug1, ug2, ug3, ug4, ug5 = (uuid.uuid4() for _ in range(5))
+        await _seed_grants(db, [(g, ug3), (g, ug5), (other, ug2), (other, ug4)])
+
+        raced = DeviceGroupPermission(device_group_id=g, user_group_id=ug1)
+        side_effect = _commit_as_a_concurrent_writer(db, [raced])
+        with patch.object(db, "commit", side_effect=side_effect):
+            assert await bulk_add_user_groups(db, g, [ug1, ug2, ug4]) == (1, 2)
+
+        assert await _grants(db) == {(g, ug1), (g, ug3), (g, ug5), (other, ug2), (other, ug4)}
+
+
+@pytest.mark.asyncio
+async def test_bulk_remove_devices_deletes_only_this_groups_row_for_each_id():
+    """INV-GRP-8: a device in this group and another is removed from this group only;
+    an id that is a member only elsewhere counts as not found and stays there."""
+    async with TestSessionLocal() as db:
+        g = (await create_device_group(db, "G", None)).id
+        other = (await create_device_group(db, "Other", None)).id
+        d1, d2, d3 = await _devices(db, 3)
+        await _seed_memberships(db, [(g, d1), (g, d2), (other, d1), (other, d3)])
+
+        assert await bulk_remove_devices(db, g, [d1, d3]) == (1, 1)
+        assert await _memberships(db) == {(g, d2), (other, d1), (other, d3)}
+
+
+@pytest.mark.asyncio
+async def test_bulk_remove_user_groups_deletes_only_this_groups_grant_for_each_id():
+    """INV-GRP-9: a grant is removed from this group only; a user group granted only
+    elsewhere counts as not found and keeps that grant."""
+    async with TestSessionLocal() as db:
+        g = (await create_device_group(db, "G", None)).id
+        other = (await create_device_group(db, "Other", None)).id
+        ug1, ug2, ug3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        await _seed_grants(db, [(g, ug1), (g, ug2), (other, ug1), (other, ug3)])
+
+        assert await bulk_remove_user_groups(db, g, [ug1, ug3]) == (1, 1)
+        assert await _grants(db) == {(g, ug2), (other, ug1), (other, ug3)}

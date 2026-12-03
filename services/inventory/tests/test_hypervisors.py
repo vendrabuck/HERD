@@ -101,6 +101,28 @@ async def test_create_hypervisor(client):
 
 
 @pytest.mark.asyncio
+async def test_create_hypervisor_stores_every_field_it_is_given(client):
+    """A create stores each field of its body, including the non-default ones: a
+    disabled hypervisor bookable through a device group answers both on the create
+    and on every read (INV-HYP-12)."""
+    group = await client.post("/device-groups", json={"name": "Bookers"})
+    assert group.status_code == 201
+    group_id = group.json()["id"]
+    body = _hypervisor_payload(enabled=False, device_group_id=group_id)
+    with _secret_ok():
+        create = await client.post("/hypervisors", json=body)
+    assert create.status_code == 201, create.text
+    hid = create.json()["id"]
+    listed = (await client.get("/hypervisors")).json()["items"]
+    for answer in (create.json(), (await client.get(f"/hypervisors/{hid}")).json(), listed[0]):
+        assert answer["id"] == hid
+        for key in ("name", "description", "endpoint", "hypervisor_type", "secret_id"):
+            assert answer[key] == body[key], key
+        assert answer["enabled"] is False
+        assert answer["device_group_id"] == group_id
+
+
+@pytest.mark.asyncio
 async def test_list_and_get_hypervisor(client):
     with _secret_ok():
         create = await client.post("/hypervisors", json=_hypervisor_payload())
@@ -383,12 +405,32 @@ async def test_delete_hypervisor_blocked_by_template(mock_up, client):
     assert resp.status_code == 409
     assert resp.json()["detail"] == "Cannot delete hypervisor: templates still reference it"
 
+    # INV-HYP-7 counts this hypervisor's templates only: another hypervisor, which no
+    # template names, deletes while this one's template remains.
+    with _secret_ok():
+        free = await client.post("/hypervisors", json=_hypervisor_payload(name="Proxmox B"))
+    free_id = free.json()["id"]
+    assert (await client.delete(f"/hypervisors/{free_id}")).status_code == 204
+    assert (await client.get(f"/hypervisors/{free_id}")).status_code == 404
+    assert (await client.get(f"/hypervisors/{hid}")).status_code == 200
+
 
 # --- Not found and duplicate ---
 
 
 @pytest.mark.asyncio
 async def test_get_hypervisor_not_found(client):
+    """An unknown id is 404 while other hypervisors exist, and each known id
+    answers its own row: the read is by the path's id."""
+    ids = {}
+    for name in ("Proxmox A", "Proxmox B"):
+        with _secret_ok():
+            ids[name] = (
+                await client.post("/hypervisors", json=_hypervisor_payload(name=name))
+            ).json()["id"]
+    for name, hid in ids.items():
+        one = await client.get(f"/hypervisors/{hid}")
+        assert (one.status_code, one.json()["name"]) == (200, name)
     resp = await client.get(f"/hypervisors/{uuid.uuid4()}")
     assert resp.status_code == 404
 

@@ -275,6 +275,15 @@ async def test_delete_template_with_port_refs():
         assert exc.value.status_code == 409
         assert "ports still reference" in exc.value.detail
 
+        # INV-TPL-19 counts this template's ports only: a port template no port uses
+        # deletes while the other one's port remains.
+        free = await create_template(
+            db, TemplateCreate(name="PortFree", template_type="port", sections=[_make_section()])
+        )
+        assert await delete_template(db, free.id) is True
+        assert await get_template(db, free.id) is None
+        assert await get_template(db, port_tmpl.id) is not None
+
 
 # --- list_templates ---
 

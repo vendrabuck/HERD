@@ -341,12 +341,12 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
 - **INV-TPL-18.** The exclusive flag defaults to true and may be changed by an update;
   every device read reports its template's current flag. \
   Enforced in: `services/inventory/app/models/template.py` (`DeviceTemplate`); `services/inventory/app/routers/devices.py` (`_device_to_response`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_exclusive_default`, `test_update_template_exclusive`); `services/inventory/tests/test_devices.py` (`test_device_response_includes_exclusive`)
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_exclusive_default`, `test_update_template_exclusive`); `services/inventory/tests/test_devices.py` (`test_device_response_includes_exclusive`, `test_every_device_read_answers_the_stored_template_and_driver_fields`)
 - **INV-TPL-19.** A template that any device or port still references cannot be deleted:
   409 `Cannot delete template: devices still reference it` (checked first) or
   `Cannot delete template: ports still reference it`. \
   Enforced in: `services/inventory/app/services/template_service.py` (`delete_template`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_template_blocked_by_devices`); `services/inventory/tests/test_ports.py` (`test_delete_port_template_blocked_by_ports`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_template_blocked_by_devices`); `services/inventory/tests/test_ports.py` (`test_delete_port_template_blocked_by_ports`); `services/inventory/tests/test_template_service_unit.py` (`test_delete_template_with_port_refs`)
 - **INV-TPL-20.** A template read returns the driver's name, SHA256, filename, and
   connection type (null for a template without a driver), and returns its sections as
   stored for admin and internal callers; a non-admin read masks password-field defaults
@@ -464,7 +464,7 @@ deleted, and can be booked.
 - **INV-DEV-5.** Create records the caller's id and `username` claim as `created_by`
   and `created_by_name`. \
   Enforced in: `services/inventory/app/routers/devices.py` (`create_new_device`) \
-  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_create_device_records_created_by_and_name`)
+  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_create_device_records_created_by_and_name`, `test_device_create_and_update_stamp_each_actor_through_the_api`, `test_bulk_import_stamps_the_importing_user`)
 - **INV-DEV-6.** A device's topology type is `PHYSICAL` or `CLOUD`, set on create, and
   the list filters on it. \
   Enforced in: `services/inventory/app/schemas/device.py` (`DeviceCreate`); `services/inventory/app/services/inventory_service.py` (`list_devices`) \
@@ -485,7 +485,7 @@ deleted, and can be booked.
 - **INV-DEV-10.** An update records the caller's id and username as `modified_by` and
   `modified_by_name`. \
   Enforced in: `services/inventory/app/routers/devices.py` (`update_device_by_id`) \
-  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_update_device_records_modified_by_and_name`)
+  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_update_device_records_modified_by_and_name`, `test_device_create_and_update_stamp_each_actor_through_the_api`, `test_bulk_import_stamps_the_importing_user`)
 - **INV-DEV-11.** An update that sends an explicit null for `name`, `topology_type`,
   `status`, or `field_data` (NOT NULL columns) answers 422 `<field> cannot be null; omit
   the field to leave it unchanged`; an omitted field is left unchanged, and a null
@@ -591,7 +591,7 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   granted to any user group the auth service reports for them. A user in no user
   group, or whose groups have no grants, sees no device. \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`get_visible_device_ids`); `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`) \
-  Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_get_visible_device_ids_with_permissions`, `test_get_visible_device_ids_empty`, `test_get_visible_device_ids_no_permissions`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_visibility_requires_device_group_permission`)
+  Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_get_visible_device_ids_with_permissions`, `test_get_visible_device_ids_empty`, `test_get_visible_device_ids_no_permissions`, `test_visibility_reads_only_the_grants_of_the_named_user_groups`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_visibility_requires_device_group_permission`)
 - **INV-VIS-2.** The user groups are read from auth's `GET /groups/user/{id}` with the
   caller's own JWT. A transport error or a non-200 answer fails closed with 503; it
   never falls back to showing every device. \
@@ -856,7 +856,7 @@ device page; routes under `/devices/{id}/ports` and `/ports/{id}`.
   `Template is not a port template` otherwise), with `field_data` validated by
   INV-FIELD-1 to INV-FIELD-7. \
   Enforced in: `services/inventory/app/services/port_service.py` (`create_port`, `create_ports_bulk`) \
-  Pinned by: `services/inventory/tests/test_ports.py` (`test_create_port_device_not_found`, `test_create_port_template_not_found`, `test_create_port_wrong_template_type`, `test_create_port_unknown_field`, `test_bulk_create_ports_wrong_template_type`)
+  Pinned by: `services/inventory/tests/test_ports.py` (`test_create_port_device_not_found`, `test_create_port_template_not_found`, `test_create_port_wrong_template_type`, `test_create_port_unknown_field`, `test_bulk_create_ports_wrong_template_type`, `test_bulk_create_ports_device_not_found`)
 - **INV-PORT-4.** A port name is 1 to 255 characters. \
   Enforced in: `services/inventory/app/schemas/port.py` (`PortCreate`) \
   Pinned by: `services/inventory/tests/test_schema_bounds.py` (`test_port_name_empty_rejected`, `test_port_name_over_cap_rejected`)
@@ -925,15 +925,15 @@ to one or more user groups; that grant is what lets a non-admin see a device.
 - **INV-GRP-4.** Bulk add takes at most 500 device ids, skips a device already in the
   group, and answers `{added, skipped}`. \
   Enforced in: `services/inventory/app/schemas/device_group.py` (`BulkDeviceIds`); `services/inventory/app/services/device_group_service.py` (`bulk_add_devices`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_devices`, `test_bulk_add_devices_skip_duplicates`); `services/inventory/tests/test_schema_bounds.py` (`test_bulk_device_ids_over_cap_rejected`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_devices`, `test_bulk_add_devices_skip_duplicates`); `services/inventory/tests/test_schema_bounds.py` (`test_bulk_device_ids_over_cap_rejected`); `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_skips_only_a_membership_of_this_group`)
 - **INV-GRP-5.** Adding a device to any group other than `No Pool` removes it from
   `No Pool`. \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_add_devices`, `_remove_from_no_pool`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_devices_removes_from_no_pool`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_devices_removes_from_no_pool`); `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_takes_only_the_added_devices_out_of_no_pool`)
 - **INV-GRP-6.** A concurrent add of the same membership is recounted after the
   unique-constraint conflict instead of answering 500. \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_add_devices`) \
-  Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_devices_concurrent_duplicate_skips_gracefully`)
+  Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_devices_concurrent_duplicate_skips_gracefully`, `test_bulk_add_devices_recount_reads_only_this_group_and_the_requested_ids`, `test_bulk_add_user_groups_recount_reads_only_this_group_and_the_requested_ids`)
 - **INV-GRP-7.** Every requested device id is resolved before anything is inserted. When
   any id names no device the request answers 422 `Devices not found: <ids>` (every
   unknown id, sorted, comma separated) and no device in that request is added: the
@@ -942,11 +942,11 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_devices_mixed_unknown_id_is_422_naming_it_and_adds_nothing`, `test_bulk_add_devices_all_unknown_ids_are_422_sorted_and_deduplicated`); `services/inventory/tests/test_storage_constraints.py` (`test_group_bulk_add_mixed_unknown_id_is_422_and_adds_nothing_with_fk_on`)
 - **INV-GRP-8.** Bulk remove answers `{removed, not_found}`. \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_remove_devices`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_remove_devices`, `test_bulk_remove_devices_not_found`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_remove_devices`, `test_bulk_remove_devices_not_found`); `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_remove_devices_deletes_only_this_groups_row_for_each_id`)
 - **INV-GRP-9.** Grants take at most 500 user group ids, which are not checked against
   the auth service; add skips an existing grant. \
   Enforced in: `services/inventory/app/schemas/device_group.py` (`BulkUserGroupIds`); `services/inventory/app/services/device_group_service.py` (`bulk_add_user_groups`, `bulk_remove_user_groups`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_user_groups`, `test_bulk_add_user_groups_skip_duplicates`, `test_bulk_remove_user_groups`); `services/inventory/tests/test_schema_bounds.py` (`test_bulk_user_group_ids_over_cap_rejected`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_user_groups`, `test_bulk_add_user_groups_skip_duplicates`, `test_bulk_remove_user_groups`); `services/inventory/tests/test_schema_bounds.py` (`test_bulk_user_group_ids_over_cap_rejected`); `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_skips_only_a_membership_of_this_group`, `test_bulk_remove_user_groups_deletes_only_this_groups_grant_for_each_id`)
 - **INV-GRP-10.** `GET /device-groups/device/{id}` answers 404
   `Device <id> not found` for an unknown device and 200 `[]` for a device in no group. \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
@@ -955,7 +955,7 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   whose names are read from auth's `GET /groups` with the caller's JWT; an auth failure
   answers 503. \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`); `services/inventory/tests/test_device_group_service_unit.py` (`test_groups_for_a_device_are_only_the_groups_holding_it`)
 - **INV-GRP-12.** The name lookup pages through auth's group list at auth's maximum
   page size (500) until every wanted user group is named or the list ends, so a user
   group on any page gets its name; only a user group auth no longer lists has a null
@@ -1079,7 +1079,7 @@ download, delete); routes under `/drivers`. The package format is in
   connection_type: dynamic templates use this driver, and dynamic templates require a
   Hypervisor-type driver`. Nothing is changed on a refusal. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`, `_assert_templates_allow_connection_type`) \
-  Pinned by: `services/inventory/tests/test_dynamic_templates.py` (`test_update_driver_used_by_device_template_to_hypervisor_is_409`, `test_update_recipe_used_by_dynamic_template_to_non_hypervisor_is_409`, `test_update_driver_connection_type_within_contract_still_succeeds`)
+  Pinned by: `services/inventory/tests/test_dynamic_templates.py` (`test_update_driver_used_by_device_template_to_hypervisor_is_409`, `test_update_recipe_used_by_dynamic_template_to_non_hypervisor_is_409`, `test_update_driver_connection_type_within_contract_still_succeeds`); `services/inventory/tests/test_driver_service_unit.py` (`test_driver_checks_read_only_the_templates_of_that_driver`)
 - **INV-DRV-12.** Replacing the file stores the new archive, deletes the old one when its
   key differs (a failed delete is ignored), and updates the file name, size, and
   SHA256. \
@@ -1089,7 +1089,7 @@ download, delete); routes under `/drivers`. The package format is in
   `Cannot delete driver: templates still reference it`); otherwise the archive delete
   is attempted, its failure ignored, and the row removed. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`delete_driver`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_delete_driver_referenced_by_template`, `test_delete_driver`); `services/inventory/tests/test_driver_service_unit.py` (`test_delete_driver_swallows_storage_delete_error`); `services/inventory/tests/test_driver_storage_offload.py` (`test_a_driver_referenced_by_a_template_is_refused_before_any_storage_call`)
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_delete_driver_referenced_by_template`, `test_delete_driver`); `services/inventory/tests/test_driver_service_unit.py` (`test_delete_driver_swallows_storage_delete_error`, `test_driver_checks_read_only_the_templates_of_that_driver`); `services/inventory/tests/test_driver_storage_offload.py` (`test_a_driver_referenced_by_a_template_is_refused_before_any_storage_call`)
 - **INV-DRV-14.** Storage is MinIO when `MINIO_ENDPOINT` is set (the bucket is created
   at startup when missing) and the local directory `DRIVER_STORAGE_PATH` otherwise. \
   Enforced in: `services/inventory/app/storage.py` (`init_storage`) \
@@ -1254,7 +1254,7 @@ under `/hypervisors`.
   null (foreign key `ON DELETE SET NULL`). The hypervisors page offers it as "Bookable by
   device group" and lists it as "Bookable by" (issue #1053). \
   Enforced in: `services/inventory/app/models/hypervisor.py` (`Hypervisor`); `services/inventory/app/services/hypervisor_service.py` (`validate_device_group_exists`, `create_hypervisor`, `update_hypervisor`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`) \
-  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_hypervisor_device_group_is_stored_validated_and_cleared`, `test_hypervisor_create_refuses_an_unknown_device_group`); `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list shows the device group that may book, or Admins only`, `create sends no device group by default (admins only)`, `create sends the chosen device group`, `edit pre-selects the stored device group and can clear it`)
+  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_hypervisor_device_group_is_stored_validated_and_cleared`, `test_hypervisor_create_refuses_an_unknown_device_group`); `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list shows the device group that may book, or Admins only`, `create sends no device group by default (admins only)`, `create sends the chosen device group`, `edit pre-selects the stored device group and can clear it`); `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_stores_every_field_it_is_given`)
 - **INV-HYP-14.** On create and on update, only a unique violation at commit answers
   409 `Hypervisor with name '<name>' already exists`; any other integrity error (a
   device group deleted after the check, say) answers 409 `Hypervisor violates a
@@ -1728,19 +1728,19 @@ user is acting.
 - **INV-INT-2.** The internal device read answers the full device for any id, with no
   visibility filter; an unknown id answers 404. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_device_by_id_internal`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_get_device`, `test_internal_get_device_not_found`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_get_device`, `test_internal_get_device_not_found`, `test_every_device_read_answers_the_stored_template_and_driver_fields`)
 - **INV-INT-3.** `POST /internal/devices/batch` answers only `id`, `name`,
   `connection_type` (null without a driver), and `status`, for at most 500 ids,
   collapsing repeats and leaving out unknown ids. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch_internal`, `InternalDeviceBatchEntry`) \
-  Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`, `test_batch_device_with_no_driver_has_null_connection_type`, `test_batch_omits_ids_that_do_not_exist`, `test_batch_deduplicates_repeated_ids`, `test_batch_request_rejects_more_than_cap_ids`)
+  Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`, `test_batch_device_with_no_driver_has_null_connection_type`, `test_batch_omits_ids_that_do_not_exist`, `test_batch_deduplicates_repeated_ids`, `test_batch_request_rejects_more_than_cap_ids`, `test_batch_request_accepts_exactly_cap_ids`)
 - **INV-INT-4.** An empty id list answers `[]` without a query. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch_internal`) \
   Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_empty_ids_returns_empty_list_no_query`)
 - **INV-INT-5.** `POST /devices/resolve-by-name` maps each exact device name to its id
   and leaves out names with no device; empty names are ignored. \
   Enforced in: `services/inventory/app/routers/devices.py` (`resolve_devices_by_name`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_resolve_by_name_internal`, `test_resolve_by_name_requires_internal_token`); `services/inventory/tests/test_router_edge_cases.py` (`test_resolve_by_name_empty_names_returns_empty`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_resolve_by_name_internal`, `test_resolve_by_name_requires_internal_token`); `services/inventory/tests/test_router_edge_cases.py` (`test_resolve_by_name_empty_names_returns_empty`); `services/inventory/tests/test_devices.py` (`test_resolve_by_name_answers_only_the_named_devices`)
 
 **Out of scope.** What each caller does with the answer.
 
