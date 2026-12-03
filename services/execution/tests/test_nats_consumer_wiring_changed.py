@@ -840,24 +840,61 @@ def _collapse(actions):
     return out
 
 
+# Every keyword the wiring retry passes to the sandbox, written out: no timeout of its
+# own, no dry run, no metadata, and no per-attempt dependency install (issue #1495).
+WIRING_CALL = {
+    "driver_path": "/tmp/driver",
+    "context": AUDIT_CONTEXT,
+    "port_a": None,
+    "port_b": None,
+    "timeout": None,
+    "dry_run": False,
+    "driver_metadata": None,
+    "password_keys": {"HERD_password"},
+    "install_dependencies": False,
+}
+# The L1 actions whose run stores no output when the sandbox answers an empty one.
+L1_DROPS_EMPTY_OUTPUT = frozenset({"logout"})
+
+
 @pytest.mark.parametrize(
-    "failing",
-    [(), ("login",), ("disconnect_ports",), ("connect_ports",), ("logout",)],
-    ids=["all_succeed", "login_fails", "disconnect_fails", "connect_fails", "logout_fails"],
+    "recorder_kwargs",
+    [
+        {},
+        {"empty_output": True},
+        {"fail": ("login",)},
+        {"fail": ("disconnect_ports",)},
+        {"fail": ("connect_ports",)},
+        {"fail": ("logout",)},
+        {"raises": ("login",)},
+        {"raises": ("connect_ports",)},
+    ],
+    ids=[
+        "all_succeed",
+        "all_succeed_empty_output",
+        "login_fails",
+        "disconnect_fails",
+        "connect_fails",
+        "logout_fails",
+        "login_raises",
+        "connect_raises",
+    ],
 )
-async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(failing):
+async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(recorder_kwargs):
     """One pass that releases one pair and builds another drives login, the
     disconnect, the connect, and logout, in that order, and each writes exactly one
-    run whose status, output, error, and timestamps are the sandbox's answer, with the
-    switch, driver, reservation, nil user, ports, redacted context, and arguments as
-    WIRE-DRIVER-5 lists them. Each sandbox call gets the loaded driver path, the
-    unredacted context, the pair's arguments, and the template's password keys. A
-    failing login drives nothing more; any other failure leaves the rest of the
-    sequence to run. Each case is a success for every action but the failing one, so a
-    dropped output and a dropped error are both seen."""
+    run whose status, output, error, and timestamps are the sandbox's answer to the
+    action's last attempt, with the switch, driver, reservation, nil user, ports,
+    redacted context, and arguments as WIRE-DRIVER-5 lists them; nothing else writes
+    a run. A failure answers a different error on each attempt and a raise a different
+    message, so a row that kept an earlier attempt's error is seen; a raise is stored
+    as `driver raised: <message>`. An empty output is stored as JSON null, except on
+    the logout run, which stores none. Each sandbox call carries exactly the wiring
+    retry's keywords. A failing login drives nothing more; any other failure leaves the
+    rest of the sequence to run."""
     await _seed_state(last_applied=0)
     await _seed_active("0/0/3", "0/0/4")
-    recorder = SandboxRecorder(fail=failing)
+    recorder = SandboxRecorder(**recorder_kwargs)
 
     with no_retry_backoff():
         await _run(
@@ -867,11 +904,14 @@ async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(f
             template=TEMPLATE_WITH_SECRET,
         )
 
-    expected = ["login"] if failing == ("login",) else list(L1_ACTION_PORTS)
+    login_down = ("login",) in (recorder_kwargs.get("fail"), recorder_kwargs.get("raises"))
+    expected = ["login"] if login_down else list(L1_ACTION_PORTS)
     assert _collapse(c.action for c in recorder.calls) == expected
     runs = await read_runs(TestSessionLocal)
-    assert sorted(r.action for r in runs) == sorted(expected)
-    assert_runs_audit_calls(runs, recorder)
+    assert sorted((r.action, r.port_a, r.port_b) for r in runs) == sorted(
+        (action, *L1_ACTION_PORTS[action]) for action in expected
+    ), "exactly one run per driven action, and no other run"
+    assert_runs_audit_calls(runs, recorder, drops_empty_output=L1_DROPS_EMPTY_OUTPUT)
     for run in runs:
         port_a, port_b = L1_ACTION_PORTS[run.action]
         method_kwargs = {"port_a": port_a, "port_b": port_b} if port_a else None
@@ -897,10 +937,9 @@ async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(f
         port_a, port_b = L1_ACTION_PORTS[call.action]
         assert_sandbox_call(
             call,
-            driver_path="/tmp/driver",
-            context=AUDIT_CONTEXT,
+            **WIRING_CALL,
+            action=call.action,
             method_kwargs={"port_a": port_a, "port_b": port_b} if port_a else None,
-            password_keys={"HERD_password"},
         )
 
 

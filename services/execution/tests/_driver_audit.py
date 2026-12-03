@@ -11,15 +11,21 @@ called with the exact arguments the specification names (WIRE-DRIVER-5 in
 `SandboxRecorder` stands in for `driver_sandbox.execute_driver_method`. It binds every
 call to the real function's signature, so a call missing a required argument raises
 TypeError exactly as the real one would, and it keeps every parameter with its
-default applied, so a dropped keyword shows up as its default. Each success answers an
-output naming its own action and call number, so a row that stored another call's
-output, or none, cannot match.
+default applied. `assert_sandbox_call` takes every parameter of the signature, written
+out by the test, so a dropped, added, or changed keyword fails. Each answer names its
+own call number: a success answers an output naming its action and call number (or an
+empty output when the recorder is built with `empty_output=True`), a failure answers
+an error naming the call number, and a raise carries the call number in its message.
+So a row that stored another attempt's output or error, or none, cannot match.
 
 `assert_runs_audit_calls` pairs each row with the sandbox calls made inside its
 [started_at, completed_at] window for the same action and device, and checks the row
 against the last of them (the wiring path retries a failed action, and the row
 records the final attempt). It also checks that every sandbox call of an audited
-action falls inside exactly one row's window: one row per action, none missing.
+action falls inside exactly one row's window: one row per action, none missing. Two
+rows of one action whose windows touch at the same microsecond would read as one call
+audited twice; no tie rule is taken, since a call can share either edge of its own
+row's window at that resolution.
 """
 
 from __future__ import annotations
@@ -68,16 +74,27 @@ def no_retry_backoff():
     return patch("app.services.nats_consumer.WIRING_DRIVER_INITIAL_DELAY", 0.0)
 
 
-def failure_error(action: str) -> str:
-    """The error text a failing call of `action` answers (the same on every attempt)."""
-    return f"{action} refused by the device"
+def failure_error(action: str, call_number: int) -> str:
+    """The error text the `call_number`-th sandbox call answers when it fails, so each
+    attempt of a retried action answers a different error."""
+    return f"{action} refused by the device on call {call_number}"
+
+
+def raised_text(call_number: int) -> str:
+    """The message of the exception the `call_number`-th sandbox call raises."""
+    return f"sandbox broke on call {call_number}"
+
+
+# The wiring retry's text for a sandbox call that raised (`_run_driver_with_retry`).
+WIRING_RAISED_PREFIX = "driver raised: "
 
 
 @dataclass
 class SandboxCall:
     args: dict
-    result: dict
+    result: dict | None
     at: datetime
+    raised: str | None = None
 
     @property
     def action(self) -> str:
@@ -88,22 +105,30 @@ class SandboxCall:
         return (self.args["context"] or {}).get("HERD_device_id")
 
 
+def _matcher(spec):
+    """None matches nothing, a callable is the predicate, else a set of actions."""
+    if spec is None:
+        return lambda args: False
+    if callable(spec):
+        return spec
+    actions = set(spec)
+    return lambda args: args["action"] in actions
+
+
 class SandboxRecorder:
     """A stand-in for execute_driver_method that keeps every call whole.
 
-    `fail` names the actions whose calls answer a sandbox failure, or is a predicate
-    over the bound arguments. `transcript` is added to every successful result.
+    `fail` and `raises` each name the actions whose calls answer a sandbox failure or
+    raise RuntimeError, or are predicates over the bound arguments. `transcript` is
+    added to every successful result. With `empty_output`, a success answers the
+    output None.
     """
 
-    def __init__(self, fail=None, transcript=None):
-        if fail is None:
-            self._fail = lambda args: False
-        elif callable(fail):
-            self._fail = fail
-        else:
-            actions = set(fail)
-            self._fail = lambda args: args["action"] in actions
+    def __init__(self, fail=None, transcript=None, *, raises=None, empty_output=False):
+        self._fail = _matcher(fail)
+        self._raises = _matcher(raises)
         self._transcript = transcript
+        self._empty_output = empty_output
         self.calls: list[SandboxCall] = []
 
     def __call__(self, *args, **kwargs):
@@ -113,17 +138,20 @@ class SandboxRecorder:
         at = datetime.now(timezone.utc)
         n = len(self.calls) + 1
         action = recorded["action"]
+        if self._raises(recorded):
+            self.calls.append(SandboxCall(recorded, None, at, raised_text(n)))
+            raise RuntimeError(raised_text(n))
         if self._fail(recorded):
             result = {
                 "success": False,
                 "output": None,
-                "error": failure_error(action),
+                "error": failure_error(action, n),
                 "duration_ms": 100 + n,
             }
         else:
             result = {
                 "success": True,
-                "output": {"action": action, "call": n},
+                "output": None if self._empty_output else {"action": action, "call": n},
                 "error": None,
                 "duration_ms": 100 + n,
             }
@@ -164,16 +192,28 @@ def calls_within(run: ExecutionRun, recorder: SandboxRecorder) -> list[SandboxCa
     ]
 
 
-def assert_run_matches_result(run: ExecutionRun, result: dict, *, duration: bool = False):
-    """The row's outcome is the sandbox result's: SUCCESS with the JSON of its output
-    and no error, or FAILED with its error and no output."""
-    if result["success"]:
-        expected = ("SUCCESS", json.dumps(result["output"]), None)
+def assert_run_matches_call(
+    run: ExecutionRun,
+    call: SandboxCall,
+    *,
+    duration: bool = False,
+    drops_empty_output: bool = False,
+):
+    """The row's outcome is the call's: SUCCESS with the JSON of its output and no
+    error (no output at all when the output is empty and the path drops an empty
+    output), FAILED with its error and no output, or, for a call that raised, FAILED
+    with the wiring retry's `driver raised: <message>`."""
+    if call.raised is not None:
+        expected = ("FAILED", None, WIRING_RAISED_PREFIX + call.raised)
+    elif call.result["success"]:
+        output = call.result["output"]
+        stored = None if drops_empty_output and not output else json.dumps(output)
+        expected = ("SUCCESS", stored, None)
     else:
-        expected = ("FAILED", None, result["error"])
+        expected = ("FAILED", None, call.result["error"])
     assert (run.status, run.output, run.error) == expected, run.action
     if duration:
-        assert run.duration_ms == result["duration_ms"], run.action
+        assert run.duration_ms == call.result["duration_ms"], run.action
 
 
 def assert_runs_audit_calls(
@@ -182,14 +222,21 @@ def assert_runs_audit_calls(
     *,
     audited: set[str] | None = None,
     duration: bool = False,
+    drops_empty_output: frozenset[str] = frozenset(),
 ) -> dict[uuid.UUID, list[SandboxCall]]:
     """Every row audits the calls in its window, and every call of an `audited` action
-    (all actions when None) is audited by exactly one row. Returns the pairing."""
+    (all actions when None) is audited by exactly one row. `drops_empty_output` names
+    the actions whose path stores no output for an empty one. Returns the pairing."""
     pairing: dict[uuid.UUID, list[SandboxCall]] = {}
     for run in runs:
         calls = calls_within(run, recorder)
         assert calls, f"{run.action} run has no sandbox call inside its window"
-        assert_run_matches_result(run, calls[-1].result, duration=duration)
+        assert_run_matches_call(
+            run,
+            calls[-1],
+            duration=duration,
+            drops_empty_output=run.action in drops_empty_output,
+        )
         pairing[run.id] = calls
     for call in recorder.calls:
         if audited is not None and call.action not in audited:
@@ -199,9 +246,15 @@ def assert_runs_audit_calls(
     return pairing
 
 
+SANDBOX_PARAMETERS = frozenset(_SIGNATURE.parameters)
+
+
 def assert_sandbox_call(call: SandboxCall, **expected):
-    """The named parameters of one sandbox call are exactly `expected`."""
-    assert {k: call.args[k] for k in expected} == expected, call.action
+    """One sandbox call is exactly `expected`, which names every parameter of
+    execute_driver_method, defaults included, so any keyword the product drops, adds,
+    or changes fails."""
+    assert set(expected) == SANDBOX_PARAMETERS, sorted(SANDBOX_PARAMETERS ^ set(expected))
+    assert call.args == expected, call.action
 
 
 def redacted(context: dict) -> dict:

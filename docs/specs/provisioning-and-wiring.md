@@ -1461,13 +1461,17 @@ it fails, and counted as done only when the driver's own answer says so.
   execution run with the action, its ports or route identity, its keyword arguments, the
   reservation id, the context with password fields redacted, a start time taken before
   its first attempt and an end time after its last, and either SUCCESS with the JSON of
-  the last attempt's output (none for a logout or route call whose output is empty) or
-  FAILED with the last attempt's error and no output; the acting user is the nil UUID.
-  A VLAN definition op (`create_vlan`, `delete_vlan`) writes one run for the op alone:
-  the login and logout of its own session write none, and a failed login is recorded
-  on the op's run as `driver login failed: <error>`. Every attempt hands the sandbox the
-  loaded driver path, the context unredacted, the keyword arguments, and the template's
-  password keys. \
+  the last attempt's output or FAILED with the last attempt's error and no output; an
+  attempt whose sandbox call raises leaves the error `driver raised: <message>`. An
+  empty output is stored as JSON `null` on a login, a port or VLAN change, and a VLAN
+  definition op, and as no output on a logout or a route call. The acting user is the
+  nil UUID. A VLAN definition op (`create_vlan`, `delete_vlan`) writes one run for the
+  op alone: the login and logout of its own session write none, and a failed login is
+  recorded on the op's run as `driver login failed: <error>`, the login's last error.
+  Every attempt hands the sandbox exactly the loaded driver path, the action, the
+  context unredacted, the keyword arguments, and the template's password keys, with
+  `install_dependencies` false and no ports, timeout, dry-run flag, or metadata of its
+  own. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`WIRING_SYSTEM_USER`, `_run_driver_with_retry`, `_apply_wiring_pairs`, `_apply_one_port_action`, `_apply_l2_memberships`, `_apply_one_vlan_action`, `_undo_lost_join`, `_run_vlan_definition_op`, `_apply_l3_adjacency`, `_drive_l3_route`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_port_action_runs_carry_timestamps`, `test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call`, `test_lost_join_undo_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_vlan_definition_op_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_execution_service.py` (`test_redact_context`)
 - **WIRE-DRIVER-6.** The driver's context carries every device `field_data` key prefixed

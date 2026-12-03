@@ -101,19 +101,16 @@ async def action_already_succeeded(
 ) -> bool:
     """Has this exact driver action already SUCCEEDED for this source message?
 
-    Idempotency guard for the NATS consumer (issue #133): a message that NAKs
-    mid-handler is redelivered, and without this check every already-applied
-    driver action (connect_ports, create_vlan, add_to_vlan, ...) re-runs against
-    the real device. We key on the source message's dedupe_key plus the action's
-    identity (device, action, ports), so a redelivery skips the steps that
-    completed and only retries the one that failed.
+    A lookup written for an idempotency guard in the NATS consumer (issue #133),
+    which no product code calls: the consumer calls no guard keyed on execution
+    runs (`docs/specs/dynamic-resources.md`, section 13), and only this function's
+    own unit tests exercise it. It keys on the source message's dedupe_key plus
+    the action's identity (device, action, ports), so a caller could skip the
+    steps of a redelivered message that completed and retry only the one that
+    failed.
 
     Returns False when dedupe_key is None (no JetStream metadata, e.g. unit-test
-    stubs), so the un-keyed path keeps its original at-least-once behavior.
-
-    No product code calls this function: the consumer runs no redelivery guard
-    (`docs/specs/dynamic-resources.md`, section 13), and only its own unit tests
-    exercise it.
+    stubs).
     """
     if not dedupe_key:
         return False

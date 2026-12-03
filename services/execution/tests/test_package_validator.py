@@ -15,6 +15,7 @@ import io
 import json
 import tarfile
 import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -379,13 +380,31 @@ def test_recipe_that_cannot_destroy_without_instance_ref_fails_validation(
 # --- every lifecycle step calls the sandbox with the exact arguments (CFG-VAL-6) ---
 
 
+# The made-up context every step receives, written out but for its per-validation
+# request id.
+VALIDATION_CONTEXT = {
+    "HERD_endpoint": "https://hypervisor.invalid:8006",
+    "HERD_username": "herd-validation",
+    "HERD_password": "herd-validation-credential",
+    "HERD_name": "herd-validation-instance",
+    "HERD_image": "validation-image",
+    "HERD_cpu": 1,
+    "HERD_memory_mb": 512,
+}
+
+
+@pytest.mark.parametrize("failing", [None, "status"], ids=["all_pass", "status_fails"])
 def test_every_lifecycle_step_runs_as_a_dry_run_with_the_step_timeout_and_password_keys(
-    monkeypatch,
+    monkeypatch, failing
 ):
-    """Each of the six steps reaches the real sandbox with dry_run true, the
-    VALIDATE_DRY_RUN_TIMEOUT_SECONDS setting as its timeout (set here to a value no
-    other timeout has), the package's metadata, the made-up context with its
-    password as a password key, and the step's instance_ref argument."""
+    """Each of the six steps reaches the sandbox with exactly these keywords: one
+    package path for every step, dry_run true, the VALIDATE_DRY_RUN_TIMEOUT_SECONDS
+    setting as its timeout (set here to a value no other timeout has), the package's
+    metadata, the made-up context with one request id for the whole validation, its
+    password as a password key, the step's instance_ref argument, no ports, and the
+    sandbox's own dependency install left on. A step the sandbox fails is reported
+    failed with the sandbox's error, the report is invalid, and the remaining steps
+    still run with the same keywords."""
     import inspect
 
     from app.services import package_validator
@@ -400,15 +419,20 @@ def test_every_lifecycle_step_runs_as_a_dry_run_with_the_step_timeout_and_passwo
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
         calls.append(dict(bound.arguments))
+        if bound.arguments["action"] == failing:
+            return {
+                "success": False,
+                "output": None,
+                "error": "status refused by the sandbox",
+                "duration_ms": 5,
+            }
         return execute_driver_method(*args, **kwargs)
 
     with patch.object(package_validator, "execute_driver_method", side_effect=spy):
         report = run(good_package_b64())
 
-    assert report["valid"] is True
-    ref = {m["action"]: m for m in report["dry_run"]["methods"]}["create_instance"]["output"][
-        "instance_ref"
-    ]
+    methods = {m["action"]: m for m in report["dry_run"]["methods"]}
+    ref = methods["create_instance"]["output"]["instance_ref"]
     assert [(c["action"], c["method_kwargs"]) for c in calls] == [
         ("login", None),
         ("create_instance", None),
@@ -417,15 +441,34 @@ def test_every_lifecycle_step_runs_as_a_dry_run_with_the_step_timeout_and_passwo
         ("destroy_instance", {"instance_ref": None}),
         ("logout", None),
     ]
+    driver_path = calls[0]["driver_path"]
+    request_id = calls[0]["context"]["HERD_request_id"]
+    assert isinstance(driver_path, str) and str(uuid.UUID(request_id)) == request_id
     for c in calls:
-        assert (c["dry_run"], c["timeout"], c["password_keys"], c["driver_metadata"]) == (
-            True,
-            7,
-            {"HERD_password"},
-            GOOD_METADATA,
+        assert c == {
+            "driver_path": driver_path,
+            "action": c["action"],
+            "context": {**VALIDATION_CONTEXT, "HERD_request_id": request_id},
+            "port_a": None,
+            "port_b": None,
+            "method_kwargs": c["method_kwargs"],
+            "timeout": 7,
+            "dry_run": True,
+            "driver_metadata": GOOD_METADATA,
+            "password_keys": {"HERD_password"},
+            "install_dependencies": True,
+        }
+    if failing is None:
+        assert report["valid"] is True
+        assert all(m["passed"] for m in report["dry_run"]["methods"])
+    else:
+        assert report["valid"] is False
+        assert report["dry_run"]["passed"] is False
+        assert (methods["status"]["passed"], methods["status"]["error"]) == (
+            False,
+            "status refused by the sandbox",
         )
-        assert c["context"]["HERD_endpoint"] == "https://hypervisor.invalid:8006"
-        assert c["context"]["HERD_password"] == "herd-validation-credential"
+        assert [m["action"] for m in report["dry_run"]["methods"] if not m["passed"]] == ["status"]
 
 
 # --- the validator judges by the consumer's rule (issue #937 review) ---

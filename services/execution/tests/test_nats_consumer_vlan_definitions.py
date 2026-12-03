@@ -41,7 +41,6 @@ from tests._driver_audit import (
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
-    failure_error,
     no_retry_backoff,
     read_runs,
     run_input_params,
@@ -1683,26 +1682,69 @@ async def _audit_device_fetch(device_id, client=None):
 AUDIT_PATCHES = {"device_fetch": _audit_device_fetch, "template": TEMPLATE_WITH_SECRET}
 
 
+# Every keyword the wiring retry passes to the sandbox, written out: no timeout of its
+# own, no dry run, no metadata, and no per-attempt dependency install (issue #1495).
+WIRING_CALL = {
+    "driver_path": "/tmp/driver",
+    "context": AUDIT_CONTEXT,
+    "port_a": None,
+    "port_b": None,
+    "timeout": None,
+    "dry_run": False,
+    "driver_metadata": None,
+    "password_keys": {"HERD_password"},
+    "install_dependencies": False,
+}
+# The membership the pass joins (create) or removes (delete), on 0/0/1.
+MEMBERSHIP_ACTION = {"create_vlan": "add_to_vlan", "delete_vlan": "remove_from_vlan"}
+
+
+def _vlan_pass_kwargs(action, vlan_id):
+    if action in ("create_vlan", "delete_vlan"):
+        return {"vlan_id": vlan_id}
+    if action == "add_to_vlan":
+        return {"port": "0/0/1", "vlan_id": vlan_id, "tag": "tagged"}
+    if action == "remove_from_vlan":
+        return {"port": "0/0/1", "vlan_id": vlan_id}
+    return None
+
+
 @pytest.mark.parametrize(
     "op, failing",
     [
         ("create_vlan", "none"),
+        ("create_vlan", "none_empty_output"),
         ("create_vlan", "op"),
         ("create_vlan", "login"),
         ("delete_vlan", "none"),
+        ("delete_vlan", "none_empty_output"),
         ("delete_vlan", "op"),
         ("delete_vlan", "login"),
+    ],
+    ids=[
+        "create_succeeds",
+        "create_succeeds_empty_output",
+        "create_fails",
+        "create_login_fails",
+        "delete_succeeds",
+        "delete_succeeds_empty_output",
+        "delete_fails",
+        "delete_login_fails",
     ],
 )
 async def test_vlan_definition_op_writes_one_run_matching_its_sandbox_call(op, failing):
     """create_vlan (on the allocation's first membership) and delete_vlan (on its last
     release) each write exactly one run for the definition op itself: the sandbox's
-    status, output, and error, its timestamps around the op's own driver session, the
-    switch, driver, reservation, nil user, redacted context, and the VLAN number as its
-    argument. A login that fails inside the op's session is recorded on that run as
-    `driver login failed: <error>`, with no op call. Every sandbox call of the op gets
-    the loaded driver path, the unredacted context, the VLAN number, and the
-    template's password keys."""
+    status, output (an empty one stored as JSON null), and error for the op's last
+    attempt, its timestamps around the op's own driver session, the switch, driver,
+    reservation, nil user, redacted context, and the VLAN number as its argument. The
+    login and logout of the op's own session write no run: the pass's whole run set is
+    the op's run plus the membership session's login, membership change, and logout
+    (whose logout stores no output for an empty one), and none of those when a failed
+    create parks the membership. A login that fails inside the op's session is
+    recorded on the op's run as `driver login failed: <error>`, the last attempt's
+    error, with no op call. Every sandbox call of the pass carries exactly the wiring
+    retry's keywords."""
     wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1")]
     if op == "delete_vlan":
         await _reconcile(wires, fork_version=1, **AUDIT_PATCHES)
@@ -1720,7 +1762,7 @@ async def test_vlan_definition_op_writes_one_run_matching_its_sandbox_call(op, f
             return ended if op == "delete_vlan" else not ended
         return False
 
-    recorder = SandboxRecorder(fail=fail)
+    recorder = SandboxRecorder(fail=fail, empty_output=failing == "none_empty_output")
     with no_retry_backoff():
         await _reconcile(
             wires if op == "create_vlan" else [],
@@ -1732,9 +1774,14 @@ async def test_vlan_definition_op_writes_one_run_matching_its_sandbox_call(op, f
 
     async with TestSessionLocal() as s:
         vlan_id = (await s.execute(select(VlanAssignment))).scalar_one().vlan_id
-    runs = [r for r in await read_runs(TestSessionLocal) if r.action == op]
-    assert len(runs) == 1
-    (run,) = runs
+    membership = MEMBERSHIP_ACTION[op]
+    membership_runs = [("login", None), (membership, "0/0/1"), ("logout", None)]
+    parked = op == "create_vlan" and failing in ("op", "login")
+    all_runs = await read_runs(TestSessionLocal)
+    assert sorted((r.action, r.port_a) for r in all_runs) == sorted(
+        [(op, None)] + ([] if parked else membership_runs)
+    ), "the op's own login and logout write no run, and nothing else does"
+    (run,) = [r for r in all_runs if r.action == op]
     assert (
         run.device_id,
         run.driver_id,
@@ -1753,6 +1800,7 @@ async def test_vlan_definition_op_writes_one_run_matching_its_sandbox_call(op, f
         None,
     )
     assert run.input_params == run_input_params(AUDIT_CONTEXT, {"vlan_id": vlan_id})
+    others = [r for r in all_runs if r.action != op]
     if failing == "login":
         assert recorder.of(op) == []
         started, completed = utc(run.started_at), utc(run.completed_at)
@@ -1761,15 +1809,17 @@ async def test_vlan_definition_op_writes_one_run_matching_its_sandbox_call(op, f
         assert (run.status, run.output, run.error) == (
             "FAILED",
             None,
-            f"driver login failed: {failure_error('login')}",
+            f"driver login failed: {inside[-1].result['error']}",
         )
+        assert_runs_audit_calls(others, recorder, audited={membership})
     else:
-        assert_runs_audit_calls(runs, recorder, audited={op})
-    for call in recorder.of(op):
+        assert_runs_audit_calls(
+            all_runs, recorder, audited={op, membership}, drops_empty_output={"logout"}
+        )
+    for call in recorder.calls:
         assert_sandbox_call(
             call,
-            driver_path="/tmp/driver",
-            context=AUDIT_CONTEXT,
-            method_kwargs={"vlan_id": vlan_id},
-            password_keys={"HERD_password"},
+            **WIRING_CALL,
+            action=call.action,
+            method_kwargs=_vlan_pass_kwargs(call.action, vlan_id),
         )

@@ -173,7 +173,8 @@ job write and every run write reads the row and overwrites it, except the final
 - **CFG-RUNSTATE-3.** The run is set `RUNNING` with `started_at` before the sandbox
   call, which receives the loaded driver path, the context unredacted, the ports, the
   keyword arguments, the dry-run flag (false unless the caller asks), the driver's
-  cached metadata, and the template's password keys; a dry run the sandbox refuses
+  cached metadata, and the template's password keys, and nothing else (no timeout of
+  its own, the sandbox's dependency install left on); a dry run the sandbox refuses
   (CFG-DRY-1) ends `FAILED` with `dry-run refused: <reason>` and `completed_at`. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`) \
   Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_dry_run_refused_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`, `test_dry_run_refused_run_carries_both_timestamps`)

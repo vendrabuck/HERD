@@ -2475,29 +2475,64 @@ def _session_shape(calls):
     return out
 
 
+# Every keyword the wiring retry passes to the sandbox, written out: no timeout of its
+# own, no dry run, no metadata, and no per-attempt dependency install (issue #1495).
+WIRING_CALL = {
+    "driver_path": "/tmp/driver",
+    "context": AUDIT_CONTEXT,
+    "port_a": None,
+    "port_b": None,
+    "timeout": None,
+    "dry_run": False,
+    "driver_metadata": None,
+    "password_keys": {"HERD_password"},
+    "install_dependencies": False,
+}
+# The L3 actions whose run stores no output when the sandbox answers an empty one.
+L3_DROPS_EMPTY_OUTPUT = frozenset({"configure_route", "remove_route", "logout"})
+
+
 @pytest.mark.parametrize(
-    "method, failing",
+    "method, recorder_kwargs",
     [
-        ("configure_route", ()),
-        ("configure_route", ("login",)),
-        ("configure_route", ("configure_route",)),
-        ("configure_route", ("logout",)),
-        ("remove_route", ()),
-        ("remove_route", ("login",)),
-        ("remove_route", ("remove_route",)),
-        ("remove_route", ("logout",)),
+        ("configure_route", {}),
+        ("configure_route", {"empty_output": True}),
+        ("configure_route", {"fail": ("login",)}),
+        ("configure_route", {"fail": ("configure_route",)}),
+        ("configure_route", {"fail": ("logout",)}),
+        ("remove_route", {}),
+        ("remove_route", {"empty_output": True}),
+        ("remove_route", {"fail": ("login",)}),
+        ("remove_route", {"fail": ("remove_route",)}),
+        ("remove_route", {"fail": ("logout",)}),
+    ],
+    ids=[
+        "provision_succeeds",
+        "provision_succeeds_empty_output",
+        "provision_login_fails",
+        "provision_route_fails",
+        "provision_logout_fails",
+        "deprovision_succeeds",
+        "deprovision_succeeds_empty_output",
+        "deprovision_login_fails",
+        "deprovision_route_fails",
+        "deprovision_logout_fails",
     ],
 )
-async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(method, failing):
+async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(
+    method, recorder_kwargs
+):
     """A provision (first adjacency) drives login, configure_route per pinned route,
     and logout; a deprovision (last adjacency lost) drives login, remove_route per
-    pinned route, and logout. Each action writes exactly one run whose status, output,
-    error, and timestamps are the sandbox's answer, with the switch, driver,
-    reservation, nil user, the route's identity in port_a and port_b, the redacted
-    context, and the route as its argument (WIRE-DRIVER-5). Each sandbox call gets the
-    loaded driver path, the unredacted context, the route, and the template's password
-    keys. A failing login drives nothing more. Each case is a success for every action
-    but the failing one, so a dropped output and a dropped error are both seen."""
+    pinned route, and logout. Login comes first and logout last (WIRE-L3-9); the
+    route calls between them are compared as a set, since no rule orders them. Each
+    action writes exactly one run, and nothing else writes one, whose status, output,
+    error, and timestamps are the sandbox's answer to its last attempt, with the
+    switch, driver, reservation, nil user, the route's identity in port_a and port_b,
+    the redacted context, and the route as its argument (WIRE-DRIVER-5). An empty
+    output is stored as JSON null on the login run and as no output on the route and
+    logout runs. Each sandbox call carries exactly the wiring retry's keywords. A
+    failing login drives nothing more."""
     audit = {"device_fetch": _audit_device_fetch, "template": TEMPLATE_WITH_SECRET}
     wires = [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")]
     if method == "remove_route":
@@ -2506,7 +2541,7 @@ async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(m
             await s.execute(delete(ExecutionRun))
             await s.commit()
 
-    recorder = SandboxRecorder(fail=failing)
+    recorder = SandboxRecorder(**recorder_kwargs)
     with no_retry_backoff():
         await _reconcile(
             wires if method == "configure_route" else [],
@@ -2516,20 +2551,18 @@ async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(m
             **audit,
         )
 
-    expected = (
-        [("login", None)]
-        if failing == ("login",)
-        else [
-            ("login", None),
-            (method, "10.0.0.0/24"),
-            (method, "10.1.0.0/24"),
-            ("logout", None),
-        ]
-    )
-    assert _session_shape(recorder.calls) == expected
+    routes = [(method, "10.0.0.0/24"), (method, "10.1.0.0/24")]
+    shape = _session_shape(recorder.calls)
+    if recorder_kwargs.get("fail") == ("login",):
+        expected = [("login", None)]
+        assert shape == expected
+    else:
+        expected = [("login", None), *routes, ("logout", None)]
+        assert (shape[0], shape[-1]) == (("login", None), ("logout", None))
+        assert sorted(shape[1:-1]) == sorted(routes)
     runs = await read_runs(TestSessionLocal)
     assert sorted(((r.action, r.port_a) for r in runs), key=str) == sorted(expected, key=str)
-    assert_runs_audit_calls(runs, recorder)
+    assert_runs_audit_calls(runs, recorder, drops_empty_output=L3_DROPS_EMPTY_OUTPUT)
     for run in runs:
         destination = run.port_a
         port_a, port_b = ROUTE_RUN_IDENTITY.get(destination, (None, None))
@@ -2555,10 +2588,9 @@ async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(m
         destination = (call.args["method_kwargs"] or {}).get("destination")
         assert_sandbox_call(
             call,
-            driver_path="/tmp/driver",
-            context=AUDIT_CONTEXT,
+            **WIRING_CALL,
+            action=call.action,
             method_kwargs=ROUTE_KWARGS.get(destination),
-            password_keys={"HERD_password"},
         )
 
 
@@ -2588,6 +2620,13 @@ async def _config_with_virtual_routers(device_id, client=None):
         ("eth2", None, "l3_interface_bound_to_virtual_router"),
         ("eth2", "red", "l3_unknown_virtual_router"),
         ("eth1", "blue", "l3_interface_outside_virtual_router"),
+    ],
+    ids=[
+        "member_in_its_vrf",
+        "default_table_off_any_vrf",
+        "default_table_on_a_vrf_member",
+        "undeclared_vrf",
+        "interface_outside_its_vrf",
     ],
 )
 async def test_drive_time_revalidation_judges_a_route_against_the_declared_vrfs(

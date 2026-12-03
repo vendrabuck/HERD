@@ -819,14 +819,21 @@ def _drive_with(monkeypatch, execute_fn):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing", [(), ("connect_ports",)], ids=["succeeds", "fails"])
-async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(db, monkeypatch, failing):
+@pytest.mark.parametrize(
+    "recorder_kwargs",
+    [{}, {"empty_output": True}, {"fail": ("connect_ports",)}],
+    ids=["succeeds", "succeeds_empty_output", "fails"],
+)
+async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
+    db, monkeypatch, recorder_kwargs
+):
     """One manual run, called without a dry_run argument: one row whose status,
-    output, error, duration, and timestamps are the sandbox's answer, with the
-    redacted context and the arguments stored and dry_run recorded False; the sandbox
-    is called once with every argument the run names, dry_run False included. Both a
-    success and a failure, so a dropped output and a dropped error are both seen."""
-    recorder = SandboxRecorder(fail=failing)
+    output (none for an empty one), error, duration, and timestamps are the sandbox's
+    answer, with the redacted context and the arguments stored and dry_run recorded
+    False; the sandbox is called once with exactly the keywords the run passes: the
+    ports, the arguments, dry_run False, the cached metadata, and the password keys,
+    with no timeout of its own and the sandbox's own dependency install left on."""
+    recorder = SandboxRecorder(**recorder_kwargs)
     _drive_with(monkeypatch, recorder)
 
     returned = await run_driver_action(
@@ -843,7 +850,9 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(db, mo
 
     runs = await read_runs(TestSessionLocal)
     assert [r.id for r in runs] == [returned.id]
-    assert_runs_audit_calls(runs, recorder, duration=True)
+    assert_runs_audit_calls(
+        runs, recorder, duration=True, drops_empty_output=frozenset({"connect_ports"})
+    )
     (run,) = runs
     assert (run.user_id, run.reservation_id, run.port_a, run.port_b) == (
         USER_ID,
@@ -861,9 +870,11 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(db, mo
         port_a="1/1",
         port_b="1/2",
         method_kwargs={"speed": "10g"},
+        timeout=None,
         dry_run=False,
         driver_metadata=DRIVER_METADATA,
         password_keys={"HERD_password"},
+        install_dependencies=True,
     )
 
 

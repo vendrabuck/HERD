@@ -1056,20 +1056,53 @@ def _assert_l2_run_identity(run, port, method_kwargs):
     assert run.input_params == run_input_params(AUDIT_CONTEXT, method_kwargs)
 
 
+# Every keyword the wiring retry passes to the sandbox, written out: no timeout of its
+# own, no dry run, no metadata, and no per-attempt dependency install (issue #1495).
+WIRING_CALL = {
+    "driver_path": "/tmp/driver",
+    "context": AUDIT_CONTEXT,
+    "port_a": None,
+    "port_b": None,
+    "timeout": None,
+    "dry_run": False,
+    "driver_metadata": None,
+    "password_keys": {"HERD_password"},
+    "install_dependencies": False,
+}
+# The L2 actions whose run stores no output when the sandbox answers an empty one.
+L2_DROPS_EMPTY_OUTPUT = frozenset({"logout"})
+
+
 @pytest.mark.parametrize(
-    "failing",
-    [(), ("login",), ("remove_from_vlan",), ("add_to_vlan",), ("logout",)],
-    ids=["all_succeed", "login_fails", "remove_fails", "add_fails", "logout_fails"],
+    "recorder_kwargs",
+    [
+        {},
+        {"empty_output": True},
+        {"fail": ("login",)},
+        {"fail": ("remove_from_vlan",)},
+        {"fail": ("add_to_vlan",)},
+        {"fail": ("logout",)},
+        {"raises": ("add_to_vlan",)},
+    ],
+    ids=[
+        "all_succeed",
+        "all_succeed_empty_output",
+        "login_fails",
+        "remove_fails",
+        "add_fails",
+        "logout_fails",
+        "add_raises",
+    ],
 )
-async def test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call(failing):
+async def test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call(recorder_kwargs):
     """A port move on an already-defined VLAN drives login, the removal of the old
     port, the join of the new one, and logout, in that order, and each writes exactly
-    one run whose status, output, error, and timestamps are the sandbox's answer, with
-    the switch, driver, reservation, nil user, port, redacted context, and arguments as
-    WIRE-DRIVER-5 lists them. Each sandbox call gets the loaded driver path, the
-    unredacted context, the membership's arguments, and the template's password keys.
-    A failing login drives nothing more. Each case is a success for every action but
-    the failing one, so a dropped output and a dropped error are both seen."""
+    one run whose status, output, error, and timestamps are the sandbox's answer to the
+    action's last attempt, with the switch, driver, reservation, nil user, port,
+    redacted context, and arguments as WIRE-DRIVER-5 lists them; nothing else writes a
+    run. An empty output is stored as JSON null, except on the logout run, which
+    stores none. Each sandbox call carries exactly the wiring retry's keywords. A
+    failing login drives nothing more."""
     audit = {"device_fetch": _audit_device_fetch, "template": TEMPLATE_WITH_SECRET}
     # DUT2 on 0/0/9 stays a member through both passes, so the allocation is never
     # freed and no delete_vlan definition op joins the pass.
@@ -1084,7 +1117,7 @@ async def test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call(f
         await s.execute(delete(ExecutionRun))
         await s.commit()
 
-    recorder = SandboxRecorder(fail=failing)
+    recorder = SandboxRecorder(**recorder_kwargs)
     with no_retry_backoff():
         await _reconcile(
             [_wire(DUT1, "eth0", SW_L2, "0/0/2"), held],
@@ -1095,36 +1128,41 @@ async def test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call(f
         )
 
     expected = ["login", "remove_from_vlan", "add_to_vlan", "logout"]
-    if failing == ("login",):
+    if recorder_kwargs.get("fail") == ("login",):
         expected = ["login"]
     assert _collapse(c.action for c in recorder.calls) == expected
-    runs = await read_runs(TestSessionLocal)
-    assert sorted(r.action for r in runs) == sorted(expected)
-    assert_runs_audit_calls(runs, recorder)
     port_of = {"remove_from_vlan": "0/0/1", "add_to_vlan": "0/0/2"}
+    runs = await read_runs(TestSessionLocal)
+    assert sorted((r.action, r.port_a) for r in runs) == sorted(
+        (action, port_of.get(action)) for action in expected
+    ), "exactly one run per driven action, and no other run"
+    assert_runs_audit_calls(runs, recorder, drops_empty_output=L2_DROPS_EMPTY_OUTPUT)
     for run in runs:
         port = port_of.get(run.action)
         _assert_l2_run_identity(run, port, _l2_method_kwargs(run.action, port, vlan_id))
     for call in recorder.calls:
         assert_sandbox_call(
             call,
-            driver_path="/tmp/driver",
-            context=AUDIT_CONTEXT,
+            **WIRING_CALL,
+            action=call.action,
             method_kwargs=_l2_method_kwargs(call.action, port_of.get(call.action), vlan_id),
-            password_keys={"HERD_password"},
         )
 
 
-@pytest.mark.parametrize("failing", [(), ("remove_from_vlan",)], ids=["succeeds", "fails"])
-async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(failing):
+@pytest.mark.parametrize(
+    "recorder_kwargs",
+    [{}, {"empty_output": True}, {"fail": ("remove_from_vlan",)}],
+    ids=["succeeds", "succeeds_empty_output", "fails"],
+)
+async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(recorder_kwargs):
     """The undo of a join that lost to its allocation's release (issue #1413) is a
     driver action like any other: one remove_from_vlan run carrying the sandbox's
-    outcome, the port, and the arguments, and the sandbox gets the exact arguments.
-    The answer is whether the removal succeeded. No live membership holds the number
-    here, so the removal is driven."""
+    outcome (an empty output stored as JSON null), the port, and the arguments, and the
+    sandbox gets exactly the wiring retry's keywords. The answer is whether the removal
+    succeeded. No live membership holds the number here, so the removal is driven."""
     from app.services.nats_consumer import _undo_lost_join
 
-    recorder = SandboxRecorder(fail=failing)
+    recorder = SandboxRecorder(**recorder_kwargs)
     with (
         no_retry_backoff(),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=recorder),
@@ -1143,7 +1181,7 @@ async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(failing):
                 321,
             )
 
-    assert ok is (failing == ())
+    assert ok is ("fail" not in recorder_kwargs)
     runs = await read_runs(TestSessionLocal)
     assert [r.action for r in runs] == ["remove_from_vlan"]
     assert_runs_audit_calls(runs, recorder)
@@ -1151,10 +1189,5 @@ async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(failing):
     _assert_l2_run_identity(runs[0], "0/0/7", method_kwargs)
     for call in recorder.calls:
         assert_sandbox_call(
-            call,
-            driver_path="/tmp/driver",
-            action="remove_from_vlan",
-            context=AUDIT_CONTEXT,
-            method_kwargs=method_kwargs,
-            password_keys={"HERD_password"},
+            call, **WIRING_CALL, action="remove_from_vlan", method_kwargs=method_kwargs
         )

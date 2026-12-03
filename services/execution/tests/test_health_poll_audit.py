@@ -70,18 +70,20 @@ async def setup_db():
 
 
 @pytest.mark.parametrize(
-    "failing, actions",
+    "recorder_kwargs, actions",
     [
-        ((), ["login", "status", "logout"]),
-        (("status",), ["login", "status", "logout"]),
-        (("login",), ["login"]),
+        ({}, ["login", "status", "logout"]),
+        ({"empty_output": True}, ["login", "status", "logout"]),
+        ({"fail": ("status",)}, ["login", "status", "logout"]),
+        ({"fail": ("login",)}, ["login"]),
     ],
-    ids=["healthy", "status_fails", "login_fails"],
+    ids=["healthy", "healthy_empty_output", "status_fails", "login_fails"],
 )
-async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, failing, actions):
-    """OPS-POLL-7: each poll action writes one run matching its sandbox answer, owned by
-    the nil user with no reservation, and the sandbox gets the nil user in the context;
-    a failed login ends the poll with no status or logout call."""
+async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, recorder_kwargs, actions):
+    """OPS-POLL-7: each poll action writes one run matching its sandbox answer (no
+    output for an empty one), owned by the nil user with no reservation, and the
+    sandbox gets exactly the keywords run_driver_action passes, the nil user in the
+    context; a failed login ends the poll with no status or logout call."""
     async with TestSessionLocal() as db:
         db.add(DeviceHealthStatus(device_id=DEVICE_ID, next_poll_at=datetime.now(timezone.utc)))
         await db.commit()
@@ -91,7 +93,7 @@ async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, failing, actio
     )
     monkeypatch.setattr(ex_service, "load_driver", AsyncMock(return_value="/tmp/poll-driver"))
     monkeypatch.setattr(ex_service, "get_driver_metadata", AsyncMock(return_value={}))
-    recorder = SandboxRecorder(fail=failing)
+    recorder = SandboxRecorder(**recorder_kwargs)
     monkeypatch.setattr(ex_service, "execute_driver_method", recorder)
 
     await fire_poll(TestSessionLocal, DEVICE_ID, 60)
@@ -99,7 +101,7 @@ async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, failing, actio
     assert [c.action for c in recorder.calls] == actions
     runs = await read_runs(TestSessionLocal)
     assert sorted(r.action for r in runs) == sorted(actions)
-    assert_runs_audit_calls(runs, recorder, duration=True)
+    assert_runs_audit_calls(runs, recorder, duration=True, drops_empty_output=frozenset(actions))
     for run in runs:
         assert (run.device_id, run.driver_id, run.user_id, run.reservation_id) == (
             DEVICE_ID,
@@ -112,8 +114,14 @@ async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, failing, actio
         assert_sandbox_call(
             call,
             driver_path="/tmp/poll-driver",
+            action=call.action,
             context=POLL_CONTEXT,
+            port_a=None,
+            port_b=None,
             method_kwargs=None,
+            timeout=None,
             dry_run=False,
+            driver_metadata={},
             password_keys={"HERD_password"},
+            install_dependencies=True,
         )
