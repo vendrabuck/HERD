@@ -1215,6 +1215,11 @@ async def test_scheduled_apply_moves_pointer_only_on_a_real_success(
             db, connection_type="Management", scheduled_for=datetime.now(timezone.utc)
         )
         device_id, version_id = device.id, version.id
+        # CFG-APPLY-6 moves this device's pointer only: another device stays unset.
+        other_device, _, _ = await _seed_device_version_and_job(
+            db, connection_type="Management", scheduled_for=datetime.now(timezone.utc)
+        )
+        other_device_id = other_device.id
         job.dry_run = dry_run
         await db.commit()
         db.expire(device)
@@ -1224,6 +1229,7 @@ async def test_scheduled_apply_moves_pointer_only_on_a_real_success(
         status = job.status
     assert status == ("success" if answer._body.get("status") == "SUCCESS" else "failed")
     assert await _pointer(device_id) == (version_id if moves else None)
+    assert await _pointer(other_device_id) is None
 
 
 @pytest.mark.asyncio
@@ -1273,3 +1279,84 @@ async def test_post_internal_execute_sends_the_job_reservation_id(monkeypatch, t
         "reservation_id": str(reservation_id) if tied else None,
         "config_version_id": str(job.version_id),
     }
+
+
+# ---- scoping: each job write changes the named job only (CFG-STATE-2, CFG-STATE-5) ----
+
+
+async def _job_row(job_id):
+    async with TestSessionLocal() as s:
+        job = await s.get(DeviceConfigApplyJob, job_id)
+        return job.status, job.claimed_at, job.fired_at, job.error
+
+
+@pytest.mark.asyncio
+async def test_claim_takes_only_the_job_being_fired(monkeypatch):
+    """CFG-STATE-2: the claim is a compare-and-swap on this job's row. A second due
+    job, pending beside it, is still pending and unclaimed after the first fires."""
+    async with TestSessionLocal() as db:
+        now = datetime.now(timezone.utc)
+        _, job = await _seed_version_and_job(db, scheduled_for=now)
+        _, other = await _seed_version_and_job(db, scheduled_for=now)
+        other_id = other.id
+        monkeypatch.setattr(
+            "app.services.apply_scheduler.settings.internal_api_token", "token", raising=False
+        )
+        _patch_creator_authorized(monkeypatch)
+        client = FakeClient(
+            post_responses={"/execute/internal": FakeResponse(201, {"status": "SUCCESS"})}
+        )
+        await fire_job(db, job, client)
+        await db.refresh(job)
+        assert job.status == "success"
+    assert await _job_row(other_id) == ("pending", None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_mark_failed_in_fresh_session_writes_only_the_named_job():
+    async with TestSessionLocal() as db:
+        now = datetime.now(timezone.utc)
+        _, job = await _seed_version_and_job(db, scheduled_for=now)
+        _, other = await _seed_version_and_job(db, scheduled_for=now)
+        job.status = "running"
+        other.status = "running"
+        await db.commit()
+        job_id, other_id = job.id, other.id
+
+    await _mark_failed_in_fresh_session(TestSessionLocal, job_id, "scheduler crash")
+
+    status, _, fired_at, error = await _job_row(job_id)
+    assert (status, error) == ("failed", "scheduler crash")
+    assert fired_at is not None
+    assert await _job_row(other_id) == ("running", None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_sweep_requeues_only_running_jobs_that_never_finished():
+    """CFG-STATE-5: of four jobs scheduled long ago (the two running ones also
+    claimed long ago), only the one still `running` with no `fired_at` returns to
+    pending. A cancelled job (which has no `fired_at`) stays
+    cancelled, a pending job is not counted, and a running row that has a
+    `fired_at` is left alone."""
+    long_ago = datetime.now(timezone.utc) - timedelta(minutes=30)
+    async with TestSessionLocal() as db:
+        rows = {}
+        for name, status, fired in (
+            ("stale", "running", None),
+            ("cancelled", "cancelled", None),
+            ("pending", "pending", None),
+            ("finished", "running", long_ago),
+        ):
+            _, job = await _seed_version_and_job(db, scheduled_for=long_ago)
+            job.status = status
+            job.claimed_at = long_ago if status == "running" else None
+            job.fired_at = fired
+            rows[name] = job.id
+        await db.commit()
+
+        assert await _resweep_stale_running(db, datetime.now(timezone.utc)) == 1
+
+    assert (await _job_row(rows["stale"]))[:2] == ("pending", None)
+    assert (await _job_row(rows["cancelled"]))[0] == "cancelled"
+    assert (await _job_row(rows["pending"]))[0] == "pending"
+    assert (await _job_row(rows["finished"]))[0] == "running"
