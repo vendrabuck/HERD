@@ -1,0 +1,254 @@
+docker compose --profile e2e down --remove-orphans
+find . -path ./.claude -prune -o -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+find . -path ./.claude -prune -o -type d -name .pytest_cache -exec rm -rf {} + 2>/dev/null || true
+find . -path ./.claude -prune -o -type d -name .ruff_cache -exec rm -rf {} + 2>/dev/null || true
+find . -path ./.claude -prune -o -type d -name htmlcov -exec rm -rf {} + 2>/dev/null || true
+find . -path ./.claude -prune -o -type f -name coverage.xml -exec rm -f {} + 2>/dev/null || true
+find . -path ./.claude -prune -o -type f -name .coverage -exec rm -f {} + 2>/dev/null || true
+docker compose -p herd-gate --profile e2e down -v --remove-orphans
+
+=== Checking uv.lock is in sync (fails instead of rewriting it) ===
+
+=== Installing Python dependencies ===
+
+=== Installing frontend dependencies ===
+
+=== Checking Python formatting (fail on dirty) ===
+
+=== Linting Python ===
+
+=== Checking herd-common's declared dependencies import on their own ===
+
+=== Linting frontend ===
+
+=== Backend tests with coverage (13 services) ===
+============================= test session starts ==============================
+======================= 2905 passed in 99.17s (0:01:39) ========================
+============================= test session starts ==============================
+============================= 94 passed in 10.80s ==============================
+============================= test session starts ==============================
+============================== 81 passed in 3.85s ==============================
+============================= test session starts ==============================
+================= 1620 passed, 18 skipped in 116.58s (0:01:56) =================
+============================= test session starts ==============================
+================ 4753 passed, 117 skipped in 332.79s (0:05:32) =================
+============================= test session starts ==============================
+================= 2309 passed, 26 skipped in 156.52s (0:02:36) =================
+============================= test session starts ==============================
+================= 3524 passed, 64 skipped in 342.61s (0:05:42) =================
+============================= test session starts ==============================
+================= 1934 passed, 15 skipped in 61.18s (0:01:01) ==================
+============================= test session starts ==============================
+============================= 185 passed in 3.31s ==============================
+============================= test session starts ==============================
+================ 3211 passed, 100 skipped in 340.19s (0:05:40) =================
+============================= test session starts ==============================
+======================= 648 passed in 118.81s (0:01:58) ========================
+============================= test session starts ==============================
+================= 1457 passed, 2 skipped in 187.27s (0:03:07) ==================
+============================= test session starts ==============================
+============================= 117 passed in 2.49s ==============================
+============================= test session starts ==============================
+============================= 306 passed in 4.95s ==============================
+============================= test session starts ==============================
+============================= 339 passed in 12.02s =============================
+============================= test session starts ==============================
+============================= 162 passed in 4.73s ==============================
+
+=== Live LDAP auth tests ===
+============================= test session starts ==============================
+============================== 69 passed in 3.01s ==============================
+
+=== Live OIDC auth tests ===
+============================= test session starts ==============================
+============================== 11 passed in 3.30s ==============================
+
+=== NOS lab dialect tests (real SR Linux and FRR, no stack) ===
+============================= test session starts ==============================
+======================== 28 passed in 109.41s (0:01:49) ========================
+
+=== Frontend tests with coverage ===
+ Test Files  219 passed (219)
+      Tests  4011 passed (4011)
+
+=== Frontend tests in a non-UTC time zone ===
+ Test Files  219 passed (219)
+      Tests  4011 passed (4011)
+
+=== Building frontend ===
+
+=== Checking package-lock.json is in sync ===
+
+=== Building Docker images ===
+
+=== Checking the ai-orchestrator image matches uv.lock ===
+
+=== Starting ephemeral stack for integration + e2e + load ===
+
+=== Contract tests ===
+============================= test session starts ==============================
+============================== 12 passed in 0.75s ==============================
+
+=== Integration tests ===
+============================= test session starts ==============================
+========== 347 passed, 21 skipped, 3 deselected in 473.85s (0:07:53) ===========
+
+=== E2E tests ===
+============================= test session starts ==============================
+================= 319 passed, 64 skipped in 557.85s (0:09:17) ==================
+
+=== LDAP-mode stack tests (gate auth switched to LDAP) ===
+
+=== Recreating gate auth in LDAP mode ===
+
+=== LDAP integration tests against the gate stack ===
+============================= test session starts ==============================
+============================== 7 passed in 2.83s ===============================
+
+=== Restoring gate auth to local mode ===
+
+=== OIDC-mode stack tests (gate auth switched to OIDC) ===
+
+=== Recreating gate auth in OIDC mode ===
+
+=== OIDC integration tests against the gate stack ===
+============================= test session starts ==============================
+============================== 11 passed in 6.21s ==============================
+
+=== OIDC sign-in load (locust OidcLoginUser, 30 s) ===
+[2026-12-01 23:15:33,597] host/INFO/locust.main: Starting Locust 2.47.0
+[2026-12-01 23:15:33,597] host/INFO/locust.main: Run time limit set to 30 seconds
+[2026-12-01 23:15:34,264] host/INFO/locust.runners: Ramping to 5 users at a rate of 5.00 per second
+[2026-12-01 23:15:34,265] host/INFO/locust.runners: All users spawned: {"OidcLoginUser": 5} (5 total users)
+Type     Name                                                                          # reqs      # fails |    Avg     Min     Max    Med |   req/s  failures/s
+--------|----------------------------------------------------------------------------|-------|-------------|-------|-------|-------|-------|--------|-----------
+GET      /api/auth/me                                                                     131     0(0.00%) |      3       2      10      3 |    4.60        0.00
+--------|----------------------------------------------------------------------------|-------|-------------|-------|-------|-------|-------|--------|-----------
+         Aggregated                                                                      1310     0(0.00%) |     15       0     125      7 |   46.20        0.00
+
+[2026-12-01 23:16:03,688] host/INFO/locust.main: Shutting down (exit code 0)
+Type     Name                                                                          # reqs      # fails |    Avg     Min     Max    Med |   req/s  failures/s
+--------|----------------------------------------------------------------------------|-------|-------------|-------|-------|-------|-------|--------|-----------
+GET      /api/auth/me                                                                     131     0(0.00%) |      3       2      10      3 |    4.46        0.00
+POST     dex: login form                                                                  131     0(0.00%) |     68      53      95     71 |    4.46        0.00
+--------|----------------------------------------------------------------------------|-------|-------------|-------|-------|-------|-------|--------|-----------
+         Aggregated                                                                      1310     0(0.00%) |     15       0     125      7 |   44.59        0.00
+
+Response time percentiles (approximated)
+Type     Name                                                                                  50%    66%    75%    80%    90%    95%    98%    99%  99.9% 99.99%   100% # reqs
+--------|--------------------------------------------------------------------------------|--------|------|------|------|------|------|------|------|------|------|------|------
+GET      /api/auth/me                                                                            3      4      4      4      5      5      6      6     11     11     11    131
+POST     dex: login form                                                                        71     75     76     77     78     78     90     92     95     95     95    131
+--------|--------------------------------------------------------------------------------|--------|------|------|------|------|------|------|------|------|------|------|------
+         Aggregated                                                                              7     12     15     24     55     73     77     80    120    130    130   1310
+
+
+=== OIDC browser e2e against the gate stack ===
+============================= test session starts ==============================
+============================== 3 passed in 2.19s ===============================
+
+=== Restoring gate auth to local mode ===
+
+=== Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres) ===
+============================= test session starts ==============================
+============================== 2 passed in 0.20s ===============================
+============================= test session starts ==============================
+============================= 26 passed in 11.80s ==============================
+============================= test session starts ==============================
+============================== 9 passed in 4.22s ===============================
+============================= test session starts ==============================
+============================== 5 passed in 0.45s ===============================
+============================= test session starts ==============================
+============================== 2 passed in 3.39s ===============================
+============================= test session starts ==============================
+============================= 11 passed in 24.61s ==============================
+============================= test session starts ==============================
+============================== 4 passed in 1.80s ===============================
+============================= test session starts ==============================
+============================== 1 passed in 1.08s ===============================
+============================= test session starts ==============================
+============================== 1 passed in 0.58s ===============================
+============================= test session starts ==============================
+============================== 4 passed in 0.75s ===============================
+============================= test session starts ==============================
+============================== 5 passed in 0.93s ===============================
+============================= test session starts ==============================
+============================== 41 passed in 7.28s ==============================
+============================= test session starts ==============================
+============================== 27 passed in 4.45s ==============================
+============================= test session starts ==============================
+============================== 3 passed in 0.84s ===============================
+============================= test session starts ==============================
+============================== 17 passed in 3.31s ==============================
+============================= test session starts ==============================
+============================== 12 passed in 2.22s ==============================
+============================= test session starts ==============================
+============================== 3 passed in 4.31s ===============================
+============================= test session starts ==============================
+============================== 3 passed in 5.79s ===============================
+============================= test session starts ==============================
+============================== 39 passed in 4.23s ==============================
+============================= test session starts ==============================
+============================== 2 passed in 0.19s ===============================
+============================= test session starts ==============================
+============================== 8 passed in 0.62s ===============================
+============================= test session starts ==============================
+============================== 2 passed in 0.80s ===============================
+============================= test session starts ==============================
+============================== 6 passed in 1.64s ===============================
+============================= test session starts ==============================
+============================== 1 passed in 0.15s ===============================
+============================= test session starts ==============================
+============================== 3 passed in 1.37s ===============================
+============================= test session starts ==============================
+============================== 23 passed in 2.83s ==============================
+
+=== Seeding gate stack ===
+
+=== E2E tests (seeded, no skips allowed) ===
+============================= test session starts ==============================
+exempt (seeded_skip_ok):
+  tests/e2e/test_ai_feature_gate.py::test_use_ai_button_toggles_with_key_change: Skipped: Requires live AI config toggle and container restart, outside e2e scope
+  tests/e2e/test_config_playwright.py::test_config_save_and_restart_gated: Skipped: Save and Restart bounces the whole stack; opt in with HERD_E2E_RESTART=1
+  tests/e2e/test_ldap_login.py::test_ldap_user_can_login: Skipped: stack not configured for LDAP (AUTH_METHOD != 'ldap'). See the local LDAP setup notes for how to point the stack at the local OpenLDAP container.
+  tests/e2e/test_ldap_login.py::test_ldap_login_jit_provisions_user: Skipped: stack not configured for LDAP (AUTH_METHOD != 'ldap'). See the local LDAP setup notes for how to point the stack at the local OpenLDAP container.
+  tests/e2e/test_oidc_login_playwright.py::test_sign_in_with_dex_lands_signed_in_and_logout_returns_to_the_button: Skipped: HERD_E2E_OIDC not set; the stack is not configured for OIDC auth.
+  tests/e2e/test_oidc_login_playwright.py::test_a_cancelled_sign_in_shows_the_cancelled_message: Skipped: HERD_E2E_OIDC not set; the stack is not configured for OIDC auth.
+  tests/e2e/test_oidc_login_playwright.py::test_a_refused_provider_user_sees_the_failed_message: Skipped: HERD_E2E_OIDC not set; the stack is not configured for OIDC auth.
+================== 376 passed, 7 skipped in 681.47s (0:11:21) ==================
+
+=== Load / stress tests ===
+cd tests/load && uv run locust -f locustfile.py --host https://localhost --headless -u 20 -r 5 --run-time 1m
+[2026-12-01 23:38:14,923] host/INFO/locust.main: Starting Locust 2.47.0
+[2026-12-01 23:38:14,923] host/INFO/locust.main: Run time limit set to 60 seconds
+[2026-12-01 23:38:14,924] host/INFO/locust.runners: Ramping to 20 users at a rate of 5.00 per second
+Type     Name                                                                          # reqs      # fails |    Avg     Min     Max    Med |   req/s  failures/s
+--------|----------------------------------------------------------------------------|-------|-------------|-------|-------|-------|-------|--------|-----------
+POST     /api/acl/check                                                                    23     0(0.00%) |     22      14      31     24 |    0.40        0.00
+POST     /api/v1/webhooks [413 over the body limit]                                         2     0(0.00%) |      3       3       3      3 |    0.10        0.00
+--------|----------------------------------------------------------------------------|-------|-------------|-------|-------|-------|-------|--------|-----------
+         Aggregated                                                                       773     0(0.00%) |     50       1     577     14 |    9.90        0.00
+
+[2026-12-01 23:39:14,768] host/INFO/locust.main: --run-time limit reached, shutting down
+[2026-12-01 23:39:14,855] host/INFO/locust.main: Shutting down (exit code 0)
+Type     Name                                                                          # reqs      # fails |    Avg     Min     Max    Med |   req/s  failures/s
+--------|----------------------------------------------------------------------------|-------|-------------|-------|-------|-------|-------|--------|-----------
+POST     /api/acl/check                                                                    24     0(0.00%) |     22      14      31     24 |    0.40        0.00
+POST     /api/v1/webhooks [413 over the body limit]                                         2     0(0.00%) |      3       3       3      3 |    0.03        0.00
+--------|----------------------------------------------------------------------------|-------|-------------|-------|-------|-------|-------|--------|-----------
+         Aggregated                                                                       798     0(0.00%) |     50       1     577     14 |   13.32        0.00
+
+Response time percentiles (approximated)
+Type     Name                                                                                  50%    66%    75%    80%    90%    95%    98%    99%  99.9% 99.99%   100% # reqs
+--------|--------------------------------------------------------------------------------|--------|------|------|------|------|------|------|------|------|------|------|------
+POST     /api/acl/check                                                                         24     26     27     29     29     30     31     31     31     31     31     24
+POST     /api/v1/webhooks [413 over the body limit]                                              4      4      4      4      4      4      4      4      4      4      4      2
+--------|--------------------------------------------------------------------------------|--------|------|------|------|------|------|------|------|------|------|------|------
+         Aggregated                                                                             14     26     46     67    220    220    310    340    580    580    580    798
+
+
+=== Taking the stack off the AI mock (the stack left up uses .env's provider) ===
+
+=== everything complete: gate stack left running and seeded at https://localhost ===
+    It holds host ports 80 and 443, so 'make up' refuses to start the dev stack while it runs.
+    make gate-down   stop it and purge its database (then 'make up' restores the dev stack)
