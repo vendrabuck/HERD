@@ -2761,37 +2761,36 @@ async def test_a_format_other_than_csv_or_json_is_refused_naming_the_parameter(
 
 @pytest.mark.asyncio
 async def test_the_json_device_export_is_exactly_the_versioned_document(client):
-    """INV-BULK-2: `{resource, version: 1, items}` with a two-space indent, each
-    enumeration written as its value."""
+    """INV-BULK-2: the parsed document is `{resource, version: 1, items}`, each record
+    carrying `template_name` and each enumeration written as its value. The text is
+    parsed, so whitespace and key order, which no rule promises, are not pinned."""
     template = await _create_template(client)
     await _create_device(client, template["id"], name="FW-01")
     resp = await client.get("/devices/export", params={"format": "json"})
     assert resp.status_code == 200, resp.text
-    assert resp.text == "\n".join(
-        [
-            "{",
-            '  "resource": "devices",',
-            '  "version": 1,',
-            '  "items": [',
-            "    {",
-            '      "name": "FW-01",',
-            '      "template_name": "Firewall",',
-            '      "topology_type": "PHYSICAL",',
-            '      "status": "AVAILABLE",',
-            '      "field_data": {',
-            '        "model": "EX3300",',
-            '        "rack": "A1"',
-            "      },",
-            '      "poll_interval_seconds": null',
-            "    }",
-            "  ]",
-            "}",
-        ]
-    )
+    assert json.loads(resp.text) == {
+        "resource": "devices",
+        "version": 1,
+        "items": [
+            {
+                "name": "FW-01",
+                "template_name": "Firewall",
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "field_data": {"model": "EX3300", "rack": "A1"},
+                "poll_interval_seconds": None,
+            }
+        ],
+    }
 
 
 @pytest.mark.asyncio
 async def test_the_csv_device_export_writes_enumeration_values(client):
+    """The CSV text is the format, so it is compared whole, and it pins only what the
+    documents and RFC 4180 promise: the header in the column order
+    docs/BULK_IMPORT_EXPORT.md states, CRLF line ends, enumerations written as their
+    values and never quoted (INV-CSV-2), the `field_data` cell as JSON with its quotes
+    doubled inside one quoted cell, and an empty cell for a null poll interval."""
     template = await _create_template(client)
     await _create_device(client, template["id"], name="FW-01")
     resp = await client.get("/devices/export", params={"format": "csv"})
@@ -2864,8 +2863,8 @@ async def _template_by_name(client, name: str) -> dict:
 
 @pytest.mark.asyncio
 async def test_a_template_import_report_is_exact_and_each_cell_lands(client):
-    """INV-BULK-7, -13, -14, -16: created rows keep `exclusive` (true unless the row
-    says otherwise), `icon`, `part_number`, and the poll interval; update rows apply
+    """INV-BULK-7, -13, -14 through a JSON file: created rows keep `exclusive` (true
+    unless the row says otherwise), `icon`, `part_number`, and the poll interval; update rows apply
     the exclusive and poll cells they carry and keep the poll interval when they carry
     none; every rejected row names its template."""
     await _create_named_driver(client, "Mgmt", "Management")
@@ -2945,6 +2944,66 @@ async def test_a_template_import_report_is_exact_and_each_cell_lands(client):
     assert (updated["exclusive"], updated["poll_interval_seconds"]) == (False, 90)
     keeper = await _template_by_name(client, "Keeper")
     assert (keeper["description"], keeper["poll_interval_seconds"]) == ("kept poll", 300)
+
+
+@pytest.mark.asyncio
+async def test_the_csv_exclusive_cell_reads_its_truthy_words_and_an_empty_cell_as_the_default(
+    client,
+):
+    """INV-BULK-16 through a CSV file: `1`, `true`, `yes`, and `y` in any case read
+    true, any other non-empty cell reads false, and an empty cell reads true on a new
+    template and keeps the stored flag on an update row."""
+    await _create_named_driver(client, "Mgmt", "Management")
+    driver_id = await _create_named_driver(client, "Other", "Management")
+    for name, exclusive in (("Upd-false", True), ("Upd-keep", False), ("Upd-true", False)):
+        resp = await client.post(
+            "/templates",
+            json={
+                "name": name,
+                "driver_id": driver_id,
+                "vendor": "V",
+                "model": "M",
+                "sections": _ONE_SECTION,
+                "exclusive": exclusive,
+            },
+        )
+        assert resp.status_code == 201, resp.text
+    sections = json.dumps(_ONE_SECTION).replace('"', '""')
+    new_rows = {
+        "C-1": "1",
+        "C-TRUE": "TRUE",
+        "C-Yes": "Yes",
+        "C-y": "y",
+        "C-no": "no",
+        "C-0": "0",
+        "C-other": "maybe",
+        "C-empty": "",
+    }
+    lines = ["name,template_type,driver_name,exclusive,vendor,model,sections"]
+    lines += [f'{name},device,Mgmt,{cell},V,M,"{sections}"' for name, cell in new_rows.items()]
+    lines += ["Upd-false,,,false,,,", "Upd-keep,,,,,,", "Upd-true,,,Y,,,"]
+    resp = await client.post(
+        "/templates/import",
+        params={"format": "csv", "dry_run": "false"},
+        files={"file": ("t.csv", io.BytesIO("\r\n".join(lines).encode()), "text/csv")},
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    assert (report["created"], report["updated"], report["rejected"]) == (8, 3, 0), report
+    stored = {t["name"]: t["exclusive"] for t in (await client.get("/templates")).json()["items"]}
+    assert {name: stored[name] for name in [*new_rows, "Upd-false", "Upd-keep", "Upd-true"]} == {
+        "C-1": True,
+        "C-TRUE": True,
+        "C-Yes": True,
+        "C-y": True,
+        "C-no": False,
+        "C-0": False,
+        "C-other": False,
+        "C-empty": True,
+        "Upd-false": False,
+        "Upd-keep": False,
+        "Upd-true": True,
+    }
 
 
 @pytest.mark.asyncio

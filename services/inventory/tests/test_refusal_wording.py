@@ -1,20 +1,23 @@
-"""Every inventory refusal answers exactly its status and its fixed detail.
+"""Inventory refusals answer exactly their status and their fixed detail.
 
 A status-only assertion passes for the wrong refusal, and ``Not Found`` is the
 framework's own default text, so each case below asserts the whole body. The
 details are product wording a client reads; each kind of refusal has ONE table
 here, so an intended wording change is one edit:
 
-- ``_UNKNOWN_ID_CASES``: an id that does not exist, on every route that takes one
-  (INV-DEV-8, INV-DEL-1, INV-INT-2, INV-STATUS-5, INV-DYN-7, INV-PORT-3,
-  INV-TPL-15, INV-HYP-8, INV-GRP-10, CFG-AUTH-5, CFG-AUTH-8, CFG-VER-7,
-  CFG-VER-14, CFG-JOB-9, CFG-JOB-10);
-- ``_INTERNAL_ROUTES``: every route guarded by ``X-Internal-Token`` with a wrong
-  token (INV-INT-1), checked against the app's own route list so a new internal
-  route cannot be left out;
+- ``_UNKNOWN_ID_CASES``: an id that does not exist, on every route with a path id
+  that refuses an unknown one, as an admin (INV-DEV-8, INV-DEL-1, INV-INT-2,
+  INV-STATUS-5, INV-DYN-7, INV-PORT-3, INV-TPL-15, INV-HYP-8, INV-GRP-10,
+  CFG-AUTH-5, CFG-AUTH-8, CFG-VER-7, CFG-VER-14, CFG-JOB-9, CFG-JOB-10); the routes
+  with a path id that answer an unknown one without a refusal are listed in
+  ``_UNKNOWN_ID_NOT_REFUSED``, and a test checks the two lists against the OpenAPI
+  document;
+- ``_INTERNAL_ROUTES``: every route that declares ``X-Internal-Token`` as a header
+  parameter, with a wrong token (INV-INT-1), checked against the OpenAPI document
+  so a new route of that kind cannot be left out;
 - the non-admin device-scoped reads: a hidden device or port answers the same
-  body as an unknown one, and so does a token subject that is not a UUID
-  (INV-VIS-6, INV-PORT-2);
+  body as an unknown one (INV-VIS-6, INV-PORT-2), and so does a token subject that
+  is not a UUID (INV-VIS-7);
 - ``_CONFLICT_CASES``: the 409 duplicate-name texts (INV-DEV-1, INV-TPL-3,
   INV-DRV-8, INV-HYP-2, INV-GRP-2);
 - the race paths, where the row is gone between the read and the write;
@@ -22,7 +25,8 @@ here, so an intended wording change is one edit:
   CFG-VER-13, INV-DRV-3, INV-TPL-5, INV-VIS-3).
 
 Harness: the per-file pattern (own in-memory engine, dependency overrides,
-mocked MinIO). Rows are seeded on demand, only those a case names.
+mocked MinIO, secrets, delete guard, reservations guard, and execution's
+published-schema read). Rows are seeded on demand, only those a case names.
 """
 
 import io
@@ -74,9 +78,10 @@ async def setup_db():
 
 @pytest.fixture(autouse=True)
 def _mock_upstreams():
-    """MinIO, the secrets check of a hypervisor write, and the device delete guard
-    answer as a healthy stack would; a test that needs another answer patches its
-    own."""
+    """MinIO, the secrets check of a hypervisor write, the device delete guard, the
+    restore's reservations guard, and execution's published config schema (read on a
+    config-version write) answer as a healthy stack would, so no case makes a
+    network call; a test that needs another answer patches its own."""
     with (
         patch(
             "app.services.driver_service.upload_object",
@@ -91,6 +96,10 @@ def _mock_upstreams():
         patch(
             "app.routers.device_configs.find_blocking_reservations_for_device",
             new=AsyncMock(return_value=[]),
+        ),
+        patch(
+            "app.routers.device_configs.published_schema_for_device",
+            new=AsyncMock(return_value=None),
         ),
     ):
         yield
@@ -318,6 +327,20 @@ _UNKNOWN_ID_CASES = [
         {"json": {"name": "eth0", "template_id": "{port_template}"}},
         _DEVICE,
     ),
+    (
+        "ports-bulk-create",
+        "POST",
+        "/devices/{unknown}/ports/bulk",
+        {
+            "json": {
+                "name_prefix": "eth",
+                "starting_index": 0,
+                "instances": 2,
+                "template_id": "{port_template}",
+            }
+        },
+        _DEVICE,
+    ),
     ("port-get", "GET", "/ports/{unknown}", {}, _PORT),
     ("port-put", "PUT", "/ports/{unknown}", {"json": {"name": "eth9"}}, _PORT),
     ("port-delete", "DELETE", "/ports/{unknown}", {}, _PORT),
@@ -475,6 +498,45 @@ _UNKNOWN_ID_CASES = [
 ]
 
 
+# Routes with a path id that answer an unknown id without a refusal, as an admin:
+# (method, path, request kwargs). Each reads rows keyed by the id and finds none.
+_UNKNOWN_ID_NOT_REFUSED = [
+    ("GET", "/devices/{device_id}/ports", {}),
+    ("GET", "/devices/{device_id}/apply-jobs/internal", {"headers": TOKEN}),
+    ("GET", "/hypervisors/by-secret/{secret_id}/internal", {"headers": TOKEN}),
+]
+
+
+def _shape(method: str, path: str) -> tuple[str, str]:
+    return method.upper(), re.sub(r"{\w+}", "{}", path)
+
+
+def test_the_unknown_id_tables_name_every_route_with_a_path_id():
+    """Read from the OpenAPI document: a new route with a path id fails here until
+    one of the two tables names it."""
+    with_an_id = {
+        _shape(method, path)
+        for path, operations in app.openapi()["paths"].items()
+        if "{" in path
+        for method in operations
+    }
+    refused = {_shape(case[1], case[2]) for case in _UNKNOWN_ID_CASES}
+    not_refused = {_shape(method, path) for method, path, _ in _UNKNOWN_ID_NOT_REFUSED}
+    assert refused.isdisjoint(not_refused)
+    assert refused | not_refused == with_an_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, path, kwargs",
+    _UNKNOWN_ID_NOT_REFUSED,
+    ids=[f"{m} {p}" for m, p, _ in _UNKNOWN_ID_NOT_REFUSED],
+)
+async def test_the_routes_that_do_not_refuse_an_unknown_id_answer_200(world, method, path, kwargs):
+    resp = await _send(world, method, re.sub(r"{\w+}", "{unknown}", path), **dict(kwargs))
+    assert resp.status_code == 200, resp.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "method, path, kwargs, detail",
@@ -499,9 +561,9 @@ async def test_an_unknown_device_delete_answers_404_before_the_guard_asks_anyone
 
 # --- 403 for a wrong internal token --------------------------------------------------
 
-# Every route that takes X-Internal-Token, with a body the schema accepts, so the
-# token check is what answers. The completeness test below compares this list with
-# the app's routes.
+# Every route that declares X-Internal-Token as a header parameter, with a body the
+# schema accepts, so the token check is what answers. The completeness test below
+# compares this list with the OpenAPI document.
 _INTERNAL_ROUTES = [
     ("POST", "/devices/internal", {"template_id": "{unknown}", "reservation_id": "{unknown}"}),
     ("GET", "/devices/health-config", None),
@@ -521,7 +583,9 @@ _INTERNAL_ROUTES = [
 
 def test_the_internal_route_table_names_every_route_that_takes_the_token():
     """Read from the OpenAPI document, so a new internal route fails here until the
-    table names it."""
+    table names it. Limit: the document lists a header only when the route declares
+    it as a parameter (``Header(...)``); a route that read the token from
+    ``request.headers`` itself would not appear, and this test would not see it."""
     guarded = {
         (method.upper(), path)
         for path, operations in app.openapi()["paths"].items()
@@ -584,8 +648,9 @@ async def test_a_hidden_row_answers_the_body_of_an_unknown_one(world, real, unkn
     ids=[case[0] for case in _NON_ADMIN_READS],
 )
 async def test_a_token_subject_that_is_not_a_uuid_reads_as_unknown(world, real, unknown, detail):
-    """A malformed subject cannot be resolved to groups, so the read fails closed
-    with the route's own unknown-id body, never a 500 and never the row."""
+    """INV-VIS-7: a malformed subject cannot be resolved to groups, so the read
+    fails closed with the route's own unknown-id body, never a 500 and never the
+    row."""
     real_path = await world.fill(real)
     _as(BAD_SUB_USER)
     resp = await world.client.get(real_path, headers=BEARER)
@@ -722,8 +787,9 @@ async def test_a_taken_name_answers_409_naming_it(world, method, path, kwargs, d
 
 @pytest.mark.asyncio
 async def test_a_device_deleted_after_the_guard_answers_404(world):
-    """The device was read and the guard passed, but the delete found no row (a
-    concurrent delete won): the answer is the unknown-device 404, not a 204."""
+    """INV-DEL-7: the device was read and the guard passed, but the delete found no
+    row (a concurrent delete won): the answer is the unknown-device 404, not a
+    204."""
     device_id = await world.get("device")
     with patch("app.routers.devices.delete_device", new=AsyncMock(return_value=False)):
         resp = await world.client.delete(f"/devices/{device_id}")
@@ -812,20 +878,44 @@ class _Answer:
         return self._body
 
 
+class _ReservationsClient:
+    """Stands in for the guard module's httpx.AsyncClient only: records each GET and
+    gives the case's answer (or raises it)."""
+
+    def __init__(self, answer, asked: list) -> None:
+        self._answer = answer
+        self._asked = asked
+
+    def __call__(self, **_kwargs):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    async def get(self, url, headers=None):
+        self._asked.append((url, headers))
+        if isinstance(self._answer, Exception):
+            raise self._answer
+        return self._answer
+
+
 _GUARD_UPSTREAM_CASES = [
     (
         "unreachable",
-        AsyncMock(side_effect=httpx.ConnectError("refused")),
+        httpx.ConnectError("refused"),
         "reservations service unreachable while checking active reservations",
     ),
     (
         "non-200",
-        AsyncMock(return_value=_Answer(500, [])),
+        _Answer(500, []),
         "reservations service returned an error while checking active reservations",
     ),
     (
         "unparseable",
-        AsyncMock(return_value=_Answer(200, ValueError("Expecting value"))),
+        _Answer(200, ValueError("Expecting value")),
         "reservations service returned an unparseable body while checking active reservations",
     ),
 ]
@@ -838,19 +928,33 @@ _GUARD_UPSTREAM_CASES = [
     ids=[case[0] for case in _GUARD_UPSTREAM_CASES],
 )
 async def test_restore_answers_503_naming_how_reservations_failed(world, answer, detail):
-    """CFG-VER-13, through the route: the real guard, with only its HTTP read faked."""
-    from app.services.reservation_guard import find_blocking_reservations_for_device
+    """CFG-VER-13, through the route: the real guard, with only its HTTP client
+    replaced, and only inside the guard's module (the global httpx is untouched)."""
+    from types import SimpleNamespace
 
+    from app.services import reservation_guard
+
+    device_id = await world.get("device")
     path = await world.fill("/devices/{device}/config-versions/{version}/restore")
+    asked: list = []
+    fake_httpx = SimpleNamespace(
+        AsyncClient=_ReservationsClient(answer, asked), HTTPError=httpx.HTTPError
+    )
     with (
         patch(
             "app.routers.device_configs.find_blocking_reservations_for_device",
-            new=find_blocking_reservations_for_device,
+            new=reservation_guard.find_blocking_reservations_for_device,
         ),
-        patch("app.services.reservation_guard.httpx.AsyncClient.get", new=answer),
+        patch.object(reservation_guard, "httpx", fake_httpx),
     ):
         resp = await world.client.post(path, json={})
     assert (resp.status_code, resp.json()) == (503, {"detail": detail})
+    assert asked == [
+        (
+            f"http://reservations:8000/internal/by-device/{device_id}",
+            {"X-Internal-Token": "test-token"},
+        )
+    ]
 
 
 # --- upload, template, and visibility-lookup texts -----------------------------------
@@ -912,6 +1016,8 @@ async def test_a_visibility_lookup_without_an_authorization_header_answers_500(w
 
 @pytest.mark.asyncio
 async def test_a_group_name_lookup_without_an_authorization_header_answers_500(world):
+    """INV-VIS-3: the device's group is granted to a user group, so there is a name
+    to look up and no header to forward it with."""
     group_id = await world.get("group")
     device_id = await world.get("device")
     added = await world.client.post(
@@ -927,3 +1033,19 @@ async def test_a_group_name_lookup_without_an_authorization_header_answers_500(w
         500,
         {"detail": "internal: missing Authorization header while resolving group names"},
     )
+
+
+@pytest.mark.asyncio
+async def test_a_group_name_lookup_with_no_user_group_to_name_needs_no_header(world):
+    """INV-VIS-3's limit: with no user group granted there is nothing to look up, so
+    the read answers without asking auth and without the 500."""
+    group_id = await world.get("group")
+    device_id = await world.get("device")
+    added = await world.client.post(
+        f"/device-groups/{group_id}/devices/bulk", json={"device_ids": [device_id]}
+    )
+    assert added.status_code == 200, added.text
+    resp = await world.client.get(f"/device-groups/device/{device_id}")
+    assert resp.status_code == 200, resp.text
+    [group] = resp.json()
+    assert (group["id"], group["user_groups"]) == (group_id, [])

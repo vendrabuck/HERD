@@ -597,10 +597,11 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   never falls back to showing every device. \
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_raises_on_auth_service_5xx`, `test_fetch_user_group_ids_raises_on_connection_error`); `services/inventory/tests/test_devices.py` (`test_device_list_fails_closed_on_auth_outage`)
-- **INV-VIS-3.** A visibility lookup, or a user-group name lookup, without an
-  Authorization header to forward answers 500. \
+- **INV-VIS-3.** A visibility lookup, or a user-group name lookup that has user groups
+  to name, without an Authorization header to forward answers 500. A name lookup with
+  no user group to name answers no names and asks auth nothing, so it needs no header. \
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `fetch_user_group_names`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_with_no_user_group_to_name_needs_no_header`)
 - **INV-VIS-4.** `GET /devices` for a non-admin returns only visible devices and forces
   `dut_only` on, so a granted non-Management device is not listed. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
@@ -615,12 +616,12 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   `GET /device-groups/device/{id}` and other areas' device reads go through
   `check_device_read_visibility`. \
   Enforced in: `services/inventory/app/services/device_visibility.py` (`check_device_read_visibility`); `services/inventory/app/routers/devices.py` (`get_device_by_id`) \
-  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_hidden_device_404_matches_unknown_id_404`, `test_visibility_unavailable_fails_closed_503`, `test_non_admin_inside_groups_sees_same_body_as_admin`); `services/inventory/tests/test_devices.py` (`test_get_device_non_admin_denied_when_not_visible`, `test_single_device_read_fails_closed_on_auth_outage`); `services/inventory/tests/test_refusal_wording.py` (`test_a_hidden_row_answers_the_body_of_an_unknown_one`, `test_a_token_subject_that_is_not_a_uuid_reads_as_unknown`)
+  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_hidden_device_404_matches_unknown_id_404`, `test_visibility_unavailable_fails_closed_503`, `test_non_admin_inside_groups_sees_same_body_as_admin`); `services/inventory/tests/test_devices.py` (`test_get_device_non_admin_denied_when_not_visible`, `test_single_device_read_fails_closed_on_auth_outage`); `services/inventory/tests/test_refusal_wording.py` (`test_a_hidden_row_answers_the_body_of_an_unknown_one`)
 - **INV-VIS-7.** Admins are never filtered and never trigger a visibility lookup; a
   non-admin whose token subject is not a UUID gets the route's not-found 404 on a
-  single-device read. \
-  Enforced in: `services/inventory/app/services/device_visibility.py` (`check_device_read_visibility`); `services/inventory/app/routers/devices.py` (`get_device_by_id`) \
-  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_admin_never_consults_visibility`); `services/inventory/tests/test_router_edge_cases.py` (`test_get_device_malformed_token_subject_404`)
+  single-device read, a device's port list, and a single-port read. \
+  Enforced in: `services/inventory/app/services/device_visibility.py` (`check_device_read_visibility`); `services/inventory/app/routers/devices.py` (`get_device_by_id`); `services/inventory/app/routers/ports.py` (`get_device_ports`, `get_port_by_id`) \
+  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_admin_never_consults_visibility`); `services/inventory/tests/test_router_edge_cases.py` (`test_get_device_malformed_token_subject_404`); `services/inventory/tests/test_refusal_wording.py` (`test_a_token_subject_that_is_not_a_uuid_reads_as_unknown`)
 - **INV-VIS-8.** `GET /device-groups/visible-devices` answers only for the caller's own
   `user_id` unless the caller is an admin; another user's id answers 403
   `Cannot query visible devices for another user`. An auth failure answers 503. \
@@ -653,7 +654,7 @@ areas call `check_device_read_visibility` for their own device-scoped reads
 - **INV-RED-4.** Redaction reads the device's current template: a value stored under a
   key the template does not declare as `password` is returned as stored. \
   Enforced in: `services/inventory/app/services/field_redaction.py` (`password_field_keys`) \
-  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`, `test_password_field_keys_of_no_template_or_no_sections_is_the_empty_set`, `test_password_field_keys_names_only_password_typed_keys`)
+  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`, `test_masking_follows_the_template_as_it_is_now`, `test_password_field_keys_names_only_password_typed_keys`)
 - **INV-RED-5.** A non-admin template read (`GET /templates`, `GET /templates/{id}`)
   replaces the `default` of every `password` field with `********` when it is a
   non-empty string, because a device created without a value for the field stores that
@@ -663,7 +664,7 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   internal template reads return the default in clear; the template export is
   admin-only. \
   Enforced in: `services/inventory/app/services/field_redaction.py` (`redact_template_sections`); `services/inventory/app/routers/templates.py` (`_template_to_response`, `get_templates`, `get_template_by_id`) \
-  Pinned by: `services/inventory/tests/test_template_default_redaction.py` (`test_non_admin_get_template_masks_password_defaults`, `test_non_admin_list_templates_masks_password_defaults`, `test_template_read_without_a_role_claim_is_masked`, `test_admin_template_reads_return_password_defaults_in_clear`, `test_internal_template_read_returns_password_defaults_in_clear`, `test_non_admin_read_does_not_rewrite_the_stored_default`, `test_redact_template_sections_never_mutates_its_input`, `test_redact_template_sections_masks_only_non_empty_password_defaults`, `test_admin_template_create_and_update_answer_password_defaults_in_clear`)
+  Pinned by: `services/inventory/tests/test_template_default_redaction.py` (`test_non_admin_get_template_masks_password_defaults`, `test_non_admin_list_templates_masks_password_defaults`, `test_template_read_without_a_role_claim_is_masked`, `test_admin_template_reads_return_password_defaults_in_clear`, `test_internal_template_read_returns_password_defaults_in_clear`, `test_non_admin_read_does_not_rewrite_the_stored_default`, `test_redact_template_sections_never_mutates_its_input`, `test_redact_template_sections_masks_only_non_empty_password_defaults`, `test_admin_template_create_and_update_answer_password_defaults_in_clear`, `test_every_template_of_a_non_admin_read_masks_its_own_password_defaults`)
 
 **Out of scope.** Cabling's and reservations' use of visibility (`topology.md`,
 `reservations.md`); granting user groups to device groups is section 8.9.
@@ -850,7 +851,7 @@ device page; routes under `/devices/{id}/ports` and `/ports/{id}`.
 - **INV-PORT-2.** A non-admin reading the port list of a hidden or unknown device, or a
   single port on a hidden device, gets 404. \
   Enforced in: `services/inventory/app/routers/ports.py` (`get_device_ports`, `get_port_by_id`) \
-  Pinned by: `services/inventory/tests/test_ports.py` (`test_user_denied_ports_of_invisible_device`, `test_user_lists_ports_of_visible_device`, `test_user_gets_port_of_visible_device`); `services/inventory/tests/test_refusal_wording.py` (`test_a_hidden_row_answers_the_body_of_an_unknown_one`, `test_a_token_subject_that_is_not_a_uuid_reads_as_unknown`)
+  Pinned by: `services/inventory/tests/test_ports.py` (`test_user_denied_ports_of_invisible_device`, `test_user_lists_ports_of_visible_device`, `test_user_gets_port_of_visible_device`); `services/inventory/tests/test_refusal_wording.py` (`test_a_hidden_row_answers_the_body_of_an_unknown_one`)
 - **INV-PORT-3.** A port is created on an existing device (404 `Device not found`
   otherwise) from a template of type `port` (422 `Template not found` or
   `Template is not a port template` otherwise), with `field_data` validated by
@@ -1229,7 +1230,8 @@ under `/hypervisors`.
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_delete_hypervisor_blocked_by_template`, `test_delete_hypervisor`)
 - **INV-HYP-8.** The internal read answers exactly `id`, `name`, `endpoint`,
-  `hypervisor_type`, `secret_id`, and `enabled`. \
+  `hypervisor_type`, `secret_id`, and `enabled`; an unknown id answers 404
+  `Hypervisor not found`. \
   Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorInternalResponse`); `services/inventory/app/routers/hypervisors.py` (`get_hypervisor_internal`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_internal_get_hypervisor`, `test_internal_get_hypervisor_not_found`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-HYP-9.** The by-secret lookup lists `{id, name}` of every hypervisor whose
@@ -1375,9 +1377,10 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`, `template_to_record`); `services/inventory/app/routers/bulk.py` (`export_templates`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_dynamic_template_round_trips_into_an_instance_without_it`, `test_template_import_rejects_unknown_hypervisor_name`, `test_template_import_hypervisor_on_device_template_is_rejected`, `test_template_reimport_moves_dynamic_template_to_named_hypervisor`)
 - **INV-BULK-16.** The CSV `exclusive` cell reads true for `1`, `true`, `yes`, or `y`
-  (any case) and false for any other non-empty value. \
-  Enforced in: `services/inventory/app/services/bulk_service.py` (`_coerce_bool`) \
-  Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_coerce_bool_string_truthiness`, `test_coerce_bool_empty_returns_default`); `services/inventory/tests/test_bulk.py` (`test_a_template_import_report_is_exact_and_each_cell_lands`)
+  (any case) and false for any other non-empty value. An empty cell reads true on a
+  new template and keeps the stored flag on an update row. \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`_coerce_bool`, `import_templates`) \
+  Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_coerce_bool_string_truthiness`, `test_coerce_bool_empty_returns_default`); `services/inventory/tests/test_bulk.py` (`test_the_csv_exclusive_cell_reads_its_truthy_words_and_an_empty_cell_as_the_default`)
 - **INV-CSV-1.** CSV export passes each free-text cell (device `name` and
   `template_name`; template `name`, `driver_name`, `hypervisor_name`, `icon`,
   `description`, `vendor`,
@@ -1592,7 +1595,7 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
 
 - **INV-DEL-1.** An unknown device id answers 404 before any upstream is asked. \
   Enforced in: `services/inventory/app/routers/devices.py` (`delete_device_by_id`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_device_not_found`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`, `test_an_unknown_device_delete_answers_404_before_the_guard_asks_anyone`, `test_a_device_deleted_after_the_guard_answers_404`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_device_not_found`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`, `test_an_unknown_device_delete_answers_404_before_the_guard_asks_anyone`)
 - **INV-DEL-2.** The guard asks reservations' `GET /internal/by-device/{id}` for the
   reservations booking the device and counts those in `PENDING`, `PENDING_PROVISION`,
   or `ACTIVE`, and asks cabling's `GET /internal/forks/by-device/{id}` for the
@@ -1625,9 +1628,10 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
   Enforced in: `services/inventory/app/services/reservation_guard.py` (`find_blocking_reservations_for_device`) \
   Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_reservations_unparseable_body_blocks_delete_with_503`); `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_find_blocking_reservations_unparseable_body_raises_503`)
 - **INV-DEL-7.** With both answers empty the device is deleted (204). There is no force
-  flag. \
+  flag. A device already gone when the delete runs, after the guard passed, answers 404
+  `Device not found`. \
   Enforced in: `services/inventory/app/routers/devices.py` (`delete_device_by_id`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_device_proceeds_when_no_blocking_reservations`); `tests/integration/test_device_delete_guard.py` (`test_delete_succeeds_for_unreserved_device`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_device_proceeds_when_no_blocking_reservations`); `tests/integration/test_device_delete_guard.py` (`test_delete_succeeds_for_unreserved_device`); `services/inventory/tests/test_refusal_wording.py` (`test_a_device_deleted_after_the_guard_answers_404`)
 - **INV-DEL-8.** The guard and the delete are not atomic: a reservation or cable created
   between the check and the commit is not seen. A fork is archived when its reservation
   ends, before execution's asynchronous teardown, so a delete just after a cancel can
@@ -1903,7 +1907,7 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `Invalid CSV: line <n> could not be read; fix it and retry` | a CSV import the csv module refuses | INV-BULK-25 |
 | 422 | `Secret data cannot be read; an admin must replace it in the secrets service` | hypervisor with a secret whose stored data the secrets service cannot return | INV-HYP-4, INV-HYP-6 |
 | 422 | `generated port names would exceed 255 characters; ...` (validation list) | a bulk port create whose last generated name is too long | INV-PORT-6 |
-| 500 | `internal: missing Authorization header while resolving user groups` or `... group names` | a visibility or name lookup with no header to forward | INV-VIS-3 |
+| 500 | `internal: missing Authorization header while resolving user groups` or `... group names` | a visibility lookup, or a name lookup with a user group to name, with no header to forward | INV-VIS-3 |
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | the driver archive could not be stored on upload or file replace; no row is committed or changed | INV-DRV-20 |
 | 503 | `auth service unreachable while fetching user groups` or `auth service returned <status> when fetching user groups` | visibility lookup failed | INV-VIS-2, INV-VIS-6, INV-VIS-8, INV-BATCH-5 |
 | 503 | `auth service unreachable while fetching group names` or `auth service returned <status> when fetching group names` | by-device group name lookup failed | INV-GRP-11 |

@@ -268,3 +268,59 @@ def test_redact_template_sections_tolerates_malformed_entries():
     # schema accepts; it is returned as stored.
     assert out[3] == original[3]
     assert out[4]["fields"][0]["default"] == REDACTED_VALUE
+
+
+def _swapped(password_key: str, text_key: str) -> list[dict]:
+    return [
+        {
+            "name": "Access",
+            "fields": [
+                {"key": password_key, "label": "P", "type": "password", "default": "pw-default"},
+                {"key": text_key, "label": "T", "type": "string", "default": "text-default"},
+            ],
+        }
+    ]
+
+
+def _defaults(sections: list[dict]) -> dict:
+    return {f["key"]: (f["type"], f["default"]) for s in sections for f in s["fields"]}
+
+
+@pytest.mark.asyncio
+async def test_every_template_of_a_non_admin_read_masks_its_own_password_defaults(client):
+    """Two templates, each declaring as `password` the key the other declares as
+    text: the list masks both rows (the second as well as the first), each by its
+    own sections, and so do the single reads; the admin reads are in clear."""
+    created = {}
+    for name, keys in (("Tpl first", ("alpha", "beta")), ("Tpl second", ("beta", "alpha"))):
+        resp = await client.post(
+            "/templates",
+            json={"name": name, "template_type": "port", "sections": _swapped(*keys)},
+        )
+        assert resp.status_code == 201, resp.text
+        created[name] = resp.json()["id"]
+
+    async def reads() -> dict:
+        listed = await client.get("/templates")
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["total"] == 2
+        out = {"list": {t["name"]: _defaults(t["sections"]) for t in listed.json()["items"]}}
+        for name, tid in created.items():
+            single = await client.get(f"/templates/{tid}")
+            assert single.status_code == 200, single.text
+            out.setdefault("single", {})[name] = _defaults(single.json()["sections"])
+        return out
+
+    pw, text = ("password", "pw-default"), ("string", "text-default")
+    masked_pw = ("password", REDACTED_VALUE)
+    clear = {
+        "Tpl first": {"alpha": pw, "beta": text},
+        "Tpl second": {"beta": pw, "alpha": text},
+    }
+    masked = {
+        "Tpl first": {"alpha": masked_pw, "beta": text},
+        "Tpl second": {"beta": masked_pw, "alpha": text},
+    }
+    assert await reads() == {"list": clear, "single": clear}
+    app.dependency_overrides[get_current_user_payload] = override_auth_user
+    assert await reads() == {"list": masked, "single": masked}
