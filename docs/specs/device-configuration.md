@@ -284,7 +284,7 @@ and `user_has_manage_or_owns_active_reservation` in
   otherwise 403
   `manage permission required on this device (or active reservation ownership)`. \
   Enforced in: `services/inventory/app/services/manage_guard.py` (`_user_can_manage_device`); `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation`, `_explicit_acl_manage`, `_owns_active_reservation`) \
-  Pinned by: `services/inventory/tests/test_device_configs_rbac.py` (`test_non_admin_create_version_denied_without_acl_grant`, `test_non_admin_create_version_succeeds_with_acl_grant`, `test_non_admin_restore_denied_without_acl_grant`, `test_non_admin_schedule_denied_without_acl_grant`, `test_non_admin_schedule_succeeds_with_acl_grant`); `services/inventory/tests/test_apply_jobs_reservation_owner.py` (`test_reservation_owner_can_schedule_without_explicit_grant`, `test_reservation_owner_can_create_config_version`, `test_non_owner_without_grant_still_rejected`); `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_non_admin_without_grant_rejected`, `test_confirm_non_admin_owner_allowed`); `services/common/tests/test_acl.py` (`test_explicit_grant_returns_true`, `test_no_explicit_grant_falls_through_to_reservation_check`, `test_no_grant_no_reservation_returns_false`)
+  Pinned by: `services/inventory/tests/test_device_configs_rbac.py` (`test_non_admin_create_version_denied_without_acl_grant`, `test_non_admin_create_version_succeeds_with_acl_grant`, `test_non_admin_restore_denied_without_acl_grant`, `test_non_admin_schedule_denied_without_acl_grant`, `test_non_admin_schedule_succeeds_with_acl_grant`); `services/inventory/tests/test_apply_jobs_reservation_owner.py` (`test_reservation_owner_can_schedule_without_explicit_grant`, `test_reservation_owner_can_create_config_version`, `test_non_owner_without_grant_still_rejected`); `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_non_admin_without_grant_rejected`, `test_confirm_non_admin_owner_allowed`); `services/common/tests/test_acl.py` (`test_explicit_grant_returns_true`, `test_no_explicit_grant_falls_through_to_reservation_check`, `test_no_grant_no_reservation_returns_false`); `services/inventory/tests/test_refusal_wording.py` (`test_restore_without_manage_answers_403_with_its_detail`)
 - **CFG-AUTH-4.** The check fails closed. With no bearer token, or when acl is
   unreachable, answers non-200, or answers non-JSON, the grant counts as absent and the
   reservation check still runs; that check answers no when no internal token is
@@ -300,7 +300,7 @@ and `user_has_manage_or_owns_active_reservation` in
   unanswerable visibility lookup is 503, and admins are not filtered. The device's
   existence is checked first. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`list_config_versions`, `diff_config_versions`, `get_config_version`); `services/inventory/app/routers/apply_jobs.py` (`list_apply_jobs`, `get_apply_job`); `services/inventory/app/services/device_visibility.py` (`check_device_read_visibility`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_list_config_versions_non_admin_denied_when_not_visible`, `test_list_config_versions_non_admin_allowed_when_visible`, `test_list_config_versions_admin_unfiltered`, `test_get_config_version_non_admin_denied_when_not_visible`, `test_diff_config_versions_non_admin_denied_when_not_visible`, `test_config_version_reads_404_detail_matches_device_read`); `services/inventory/tests/test_device_read_visibility_gate.py` (`test_hidden_device_404_matches_unknown_id_404`, `test_non_admin_inside_groups_sees_same_body_as_admin`, `test_visibility_unavailable_fails_closed_503`, `test_admin_never_consults_visibility`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_list_config_versions_non_admin_denied_when_not_visible`, `test_list_config_versions_non_admin_allowed_when_visible`, `test_list_config_versions_admin_unfiltered`, `test_get_config_version_non_admin_denied_when_not_visible`, `test_diff_config_versions_non_admin_denied_when_not_visible`, `test_config_version_reads_404_detail_matches_device_read`); `services/inventory/tests/test_device_read_visibility_gate.py` (`test_hidden_device_404_matches_unknown_id_404`, `test_non_admin_inside_groups_sees_same_body_as_admin`, `test_visibility_unavailable_fails_closed_503`, `test_admin_never_consults_visibility`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **CFG-AUTH-6.** The write routes do not check visibility: a `manage` grant or an active
   reservation is enough, whatever the caller's device groups. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`create_config_version`, `restore_config_version`, `apply_config_version`); `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`, `confirm_dry_run_apply`) \
@@ -315,7 +315,7 @@ and `user_has_manage_or_owns_active_reservation` in
   Create looks up the device, and apply and schedule the device and the version, before
   the authorization check; restore checks authorization between the two lookups. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`_load_device`, `_load_version`, `create_config_version`, `restore_config_version`, `apply_config_version`); `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_for_unknown_device`, `test_restore_not_found`, `test_schedule_apply_job_unknown_version`, `test_a_version_of_another_device_answers_as_an_unknown_version`); `services/inventory/tests/test_router_edge_cases.py` (`test_schedule_unknown_device_404`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_for_unknown_device`, `test_restore_not_found`, `test_schedule_apply_job_unknown_version`, `test_a_version_of_another_device_answers_as_an_unknown_version`); `services/inventory/tests/test_router_edge_cases.py` (`test_schedule_unknown_device_404`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 
 **Out of scope.** The acl grant model and its check routes (`identity-and-access.md`);
 how reservations answers `GET /internal/active` (`reservations.md`). The assistant's
@@ -364,7 +364,7 @@ internal route of section 7.
   `Could not allocate a config version number under concurrent writes; retry the request`.
   Only a unique violation is retried. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`_commit_new_version`, `_next_version_number`, `VERSION_ALLOCATION_CONFLICT_DETAIL`); `services/inventory/app/models/device_config_version.py` (`DeviceConfigVersion`); `services/inventory/migrations/versions/0023_config_version_unique_index.py` (`upgrade`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_model_declares_unique_device_version_index`, `test_create_all_schema_refuses_duplicate_version_number`, `test_create_retries_after_version_number_collision`, `test_restore_retries_after_version_number_collision`, `test_create_answers_409_when_version_allocation_keeps_colliding`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_get_distinct_numbers`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_model_declares_unique_device_version_index`, `test_create_all_schema_refuses_duplicate_version_number`, `test_create_retries_after_version_number_collision`, `test_restore_retries_after_version_number_collision`, `test_create_answers_409_when_version_allocation_keeps_colliding`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_get_distinct_numbers`); `services/inventory/tests/test_config_diff.py` (`test_a_refusal_that_is_not_a_unique_violation_propagates_without_a_retry`, `test_a_unique_violation_is_retried`)
 - **CFG-VER-6.** The list answers the device's versions newest number first, without
   their `config`, as `{items, total, skip, limit}`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`list_config_versions`) \
@@ -372,13 +372,13 @@ internal route of section 7.
 - **CFG-VER-7.** The detail answers one version with its `config`; a version id that is
   unknown or belongs to another device is 404 `Config version not found`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`get_config_version`, `_load_version`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_get_config_version_detail`, `test_get_config_version_not_found`, `test_a_version_of_another_device_answers_as_an_unknown_version`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_get_config_version_detail`, `test_get_config_version_not_found`, `test_a_version_of_another_device_answers_as_an_unknown_version`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **CFG-VER-8.** The diff needs both `from` and `to`, each a version of this device
   (404 otherwise), and answers `{version_a, version_b, diff}`, a unified diff of the two
   configs written as JSON with sorted keys and two-space indent, labelled `v<N>`; two
   identical configs give an empty string. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`diff_config_versions`, `_load_version`); `services/inventory/app/services/config_diff.py` (`render_unified_diff`, `_canonicalize`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_diff_config_versions`, `test_diff_with_same_versions`, `test_a_version_of_another_device_answers_as_an_unknown_version`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_diff_config_versions`, `test_diff_with_same_versions`, `test_a_version_of_another_device_answers_as_an_unknown_version`); `services/inventory/tests/test_config_diff.py` (`test_the_diff_is_the_unified_diff_of_sorted_two_space_json`, `test_the_labels_head_the_diff_in_order`, `test_configs_that_differ_only_in_key_order_have_an_empty_diff`, `test_no_line_of_the_diff_carries_its_own_line_ending`, `test_the_route_labels_each_side_with_its_version_number`, `test_the_route_answers_an_empty_diff_for_versions_that_differ_in_key_order`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **CFG-VER-9.** A restore writes a new version that copies the source's `config` and
   `connection_type`, records `restored_from_id`, and records the restoring caller as
   `created_by` and `author_name` the way a create does (CFG-VER-1), and answers 201. \
@@ -406,13 +406,13 @@ internal route of section 7.
   body that is not a JSON list of objects
   `reservations service returned an unparseable body while checking active reservations`. \
   Enforced in: `services/inventory/app/services/reservation_guard.py` (`find_blocking_reservations_for_device`) \
-  Pinned by: `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_restore_blocked_by_reservation_upstream_unreachable_503`, `test_find_blocking_reservations_transport_error_raises_503`, `test_find_blocking_reservations_non_200_raises_503`, `test_find_blocking_reservations_unparseable_body_raises_503`)
+  Pinned by: `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_restore_blocked_by_reservation_upstream_unreachable_503`, `test_find_blocking_reservations_transport_error_raises_503`, `test_find_blocking_reservations_non_200_raises_503`, `test_find_blocking_reservations_unparseable_body_raises_503`); `services/inventory/tests/test_refusal_wording.py` (`test_restore_answers_503_naming_how_reservations_failed`)
 - **CFG-VER-14.** The internal latest-version read answers the device's highest
   version number with its config, which is not necessarily the applied one; an unknown
   device is 404 `Device not found` and a device with no versions 404
   `No config versions for device`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`get_latest_config_version_internal`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_latest_internal_returns_highest_version`, `test_latest_internal_bad_token`, `test_latest_internal_missing_token`, `test_latest_internal_no_versions_404`, `test_latest_internal_unknown_device_404`, `test_versions_are_numbered_listed_and_read_per_device`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_latest_internal_returns_highest_version`, `test_latest_internal_bad_token`, `test_latest_internal_missing_token`, `test_latest_internal_no_versions_404`, `test_latest_internal_unknown_device_404`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **CFG-VER-15.** No route deletes or edits a version; deleting the device deletes its
   versions and its apply jobs through the foreign keys. \
   Enforced in: `services/inventory/app/models/device_config_version.py` (`DeviceConfigVersion`); `services/inventory/app/models/device_config_apply_job.py` (`DeviceConfigApplyJob`) \
@@ -722,13 +722,13 @@ apply-job routes of sections 5 and 7.
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_list_apply_jobs`); `services/inventory/tests/test_router_edge_cases.py` (`test_list_apply_jobs_unknown_device_404`); `services/inventory/tests/test_list_order_tiebreak.py` (`test_apply_jobs_list_breaks_scheduled_for_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **CFG-JOB-9.** A single job read answers the job, or 404 `Apply job not found`. \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`get_apply_job`) \
-  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_get_apply_job_returns_job`, `test_get_apply_job_not_found_404`)
+  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_get_apply_job_returns_job`, `test_get_apply_job_not_found_404`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **CFG-JOB-10.** Only the job's creator or an admin may cancel (403
   `Not authorized to cancel this job`), only a `pending` job (409
   `Job is '<status>', not cancellable`); an unknown job is 404 `Apply job not found`. The
   cancel does not check device visibility. \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`cancel_apply_job`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_cancel_pending_job`, `test_cancel_other_users_job_forbidden`, `test_cancel_already_cancelled_job`); `services/inventory/tests/test_device_configs_rbac.py` (`test_admin_can_cancel_other_users_pending_job`); `services/inventory/tests/test_router_edge_cases.py` (`test_cancel_unknown_job_404`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_cancel_pending_job`, `test_cancel_other_users_job_forbidden`, `test_cancel_already_cancelled_job`); `services/inventory/tests/test_device_configs_rbac.py` (`test_admin_can_cancel_other_users_pending_job`); `services/inventory/tests/test_router_edge_cases.py` (`test_cancel_unknown_job_404`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`, `test_a_job_gone_before_the_cancel_swap_answers_404`, `test_cancel_of_another_users_job_answers_403_with_its_detail`, `test_cancel_of_a_job_that_is_not_pending_answers_409_naming_its_status`)
 - **CFG-JOB-11.** A confirm needs a source job that is a dry run (409
   `Source job is not a dry-run; nothing to promote`) and `success` (409
   `Source dry-run is '<status>'; only successful dry-runs can be promoted`). The order

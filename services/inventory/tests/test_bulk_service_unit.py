@@ -1057,3 +1057,76 @@ def test_a_cell_decode_that_fails_otherwise_keeps_the_chosen_reason(monkeypatch)
     rows = [{"field_data": '{"k": "v"}'}]
     _decode_json_cells(rows, "field_data", {})
     assert rows[0]["field_data"].reason == ROW_UNEXPECTED_REASON
+
+
+# A refused row is rolled back by the importer itself (INV-BULK-7) -------------------
+#
+# The create and update functions roll back their own integrity errors, so a row they
+# refuse usually leaves nothing behind. The importer's rollback is the guarantee for
+# every other case: here the create function writes part of the row (flushed, not
+# committed) and then fails, the way a refusal raised after a write would, and the next
+# row's commit must not carry that write with it. One case per except branch.
+
+
+def _a_validation_error() -> ValidationError:
+    from pydantic import TypeAdapter
+
+    try:
+        TypeAdapter(int).validate_python("not a number")
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("the adapter accepted the value")
+
+
+_FAILURES_AFTER_A_WRITE = [
+    pytest.param(lambda: HTTPException(status_code=422, detail="refused"), id="http"),
+    pytest.param(_a_validation_error, id="validation"),
+    pytest.param(lambda: RuntimeError("unexpected"), id="unexpected"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("importer", ["devices", "templates"])
+@pytest.mark.parametrize("make_failure", _FAILURES_AFTER_A_WRITE)
+async def test_a_row_refused_after_a_write_leaves_nothing_once_the_next_row_commits(
+    db_setup, importer, make_failure
+):
+    from app.models.device import Device
+    from app.services import bulk_service
+    from sqlalchemy import select
+
+    section = {"name": "S", "fields": [{"key": "k", "label": "K", "type": "string"}]}
+    async with TestSessionLocal() as db:
+        if importer == "devices":
+            tmpl = await _seed_template(db, "Tpl")
+            model = Device
+            leftover = Device(name="leftover", template_id=tmpl.id, topology_type="PHYSICAL")
+            base = {"template_name": "Tpl", "topology_type": "PHYSICAL", "field_data": {}}
+        else:
+            model = DeviceTemplate
+            leftover = DeviceTemplate(
+                name="leftover", template_type="port", vendor="V", model="M", sections=[]
+            )
+            base = {"template_type": "port", "vendor": "V", "model": "M", "sections": [section]}
+        real = getattr(bulk_service, f"create_{importer[:-1]}")
+
+        async def writes_then_fails(session, data, **kwargs):
+            if data.name == "bad":
+                session.add(leftover)
+                await session.flush()
+                raise make_failure()
+            return await real(session, data, **kwargs)
+
+        items = [{**base, "name": "bad"}, {**base, "name": "good"}]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(bulk_service, f"create_{importer[:-1]}", writes_then_fails)
+            if importer == "devices":
+                report = await import_devices(db, _json_bytes(items), "json", False, None, "a")
+            else:
+                report = await import_templates(db, _json_bytes(items), "json", False, None)
+
+    assert [(r.identity, r.action) for r in report.rows] == [("bad", "reject"), ("good", "create")]
+    async with TestSessionLocal() as fresh:
+        names = set((await fresh.execute(select(model.name))).scalars().all())
+    assert "leftover" not in names
+    assert "good" in names
