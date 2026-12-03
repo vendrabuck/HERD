@@ -2,9 +2,9 @@
 table matches the phases `everything` prints (issue #1664).
 
 No stack, no Docker, no gate run: this parses the Makefile, in the style of
-tests/unit/test_pg_live_gate_wiring.py, whose `recipe_lines` and `recipe_commands` it
-reuses, so a commented-out line, a `-` or `@` prefix, and a make variable read the
-same way in both guards.
+tests/unit/test_pg_live_gate_wiring.py, whose `recipe_lines`, `recipe_commands`, and
+target-specific variable reading it reuses, so a commented-out line, a `-` or `@`
+prefix, and a make variable read the same way in both guards.
 
 scripts/gate_summary.py names each phase by the `=== <title> ===` header the
 `everything` recipe echoes when the phase starts (GATE_HEADERS). A header the table
@@ -15,39 +15,56 @@ no longer prints would show a phase as `not run` on every green run. So:
   the GATE_HEADERS titles in table order. A header counts when a simple command of the
   recipe is `echo` (after any `then`, `else`, `elif`, `do`, `{`, or `!` that opens it)
   and its arguments, joined by single spaces, read `=== <title> ===`. A table title is
-  compared after the same reading the recipe gets (`$(NAME)` becomes `${NAME}`, `$$`
-  becomes `$`), so a header that holds a make expression matches an entry spelled as
-  in the Makefile;
+  compared after the same reading the recipe gets (`$(NAME)` becomes `${NAME}`), so a
+  header that holds a make expression matches an entry spelled as in the Makefile;
+- a header whose printed text the shell decides at run time (a `$$` or a backtick in
+  the Makefile, so a shell variable or command substitution) fails, and so does a
+  table title holding a `$` that is not a `$(...)` or `${...}` make expression or
+  holding a backtick: the summary could not know such a header's text statically;
 - each `load_skip_prefix` in the table starts a header the `_gate-oidc-stack-tests`
   recipe echoes, read the same way;
-- `everything-withsummary` has exactly one rule line, with no prerequisite and a `## `
-  help comment; it is listed in `.PHONY`; no target-specific variable is set for it;
-  and its recipe is one logical line holding one simple command, exactly `python3 -I
-  scripts/gate_summary.py run -- $(SUBMAKE) everything`, whose failure fails the
-  recipe (no `-` prefix, nothing after it). That pins, among others, no `uv` word, no
-  `$(MAKE)` literal (so `make -n` starts nothing), no copy of a gate command, and no
-  variable assigned on the call;
-- the `everything` and `everything-noload` recipes do not mention gate_summary, so
-  `make everything` alone stays as it was;
+- `everything-withsummary` has exactly one rule line, with no prerequisite and a help
+  comment that `make help` lists (the help target's own pattern: `## ` with a space,
+  then text); it is listed in `.PHONY`; no target-specific variable is set for it, by
+  name or by a `%` pattern that matches it (so no `SHELL` or `.SHELLFLAGS` of its
+  own); `.IGNORE` neither names it nor stands bare (which ignores every error); and
+  its recipe is one logical line that reads, byte for byte, `python3 -I
+  scripts/gate_summary.py run -- $(SUBMAKE) everything`, or the same behind one `@`
+  (which only stops make echoing it). That pins, among others, no `+` (which would
+  run the gate under `make -n`), no `-` (which would hide its failure), no `uv` word,
+  no `$(MAKE)` literal (so `make -n` starts nothing), no copy of a gate command, and
+  no variable assigned on the call;
+- the `everything` and `everything-noload` recipes do not mention gate_summary, read
+  after expanding every make variable the Makefile assigns at make level except
+  `ROOT_PY` (the lint list, which names the script as a file to lint), so a variable
+  holding the script's path does not hide a call; `make everything` alone runs no
+  summary;
 - scripts/gate_summary.py is in the Makefile's ROOT_PY and in both ruff steps of
   .github/workflows/ci.yml.
 
 The detector tests below feed broken and honest variants of the real Makefile to the
 same scans.
 
-Limits. The shell is read by the pg-live guard's scanner, not a shell:
+Limits. The shell is read by the pg-live guard's scanner, not a shell, and this
+guard inherits that scanner's documented limits (its module docstring): not seen are
+`.ONESHELL`, a global `SHELL` or `.SHELLFLAGS`, a changed `.RECIPEPREFIX`, `MAKEFLAGS`
+set in the Makefile, an `include`d makefile, and variables from the environment or
+the command line; `.IGNORE` is the one of those this guard reads, for the wrapper.
+Beyond those:
 
 - not seen: a header printed by anything but `echo` (`printf`, a script, a sub-make's
   own recipe), a header inside a shell variable or a function body called later, a
   header behind a condition that is never true, and the order in which a
   multi-branch `if` prints its headers at run time (the branches are read in source
   order, so the skip header must stay right after the load header in the table);
+  the script run by a target that `everything` calls or lists as a prerequisite
+  (only the two gate recipes are read); a variable assigned by `define`, by a
+  pattern-specific or target-specific assignment, or by `$(eval ...)`;
 - not checked: which results each phase prints (the table's `expects`), and that a
   header's run-time text matches its title once make expands it (the unit tests in
   tests/unit/test_gate_summary.py run the parser over recorded gate output for that);
-- read conservatively: an `@` prefix on the wrapper's line is accepted (it only stops
-  make echoing the command), any other change to the command's words is refused,
-  including a harmless one such as `python3 -I ./scripts/gate_summary.py`.
+- read conservatively: any change to the wrapper's recipe text but one `@` is
+  refused, including a harmless one such as `python3 -I ./scripts/gate_summary.py`.
 """
 
 from __future__ import annotations
@@ -58,8 +75,11 @@ import pytest
 
 from tests.unit.test_gate_summary import gs
 from tests.unit.test_pg_live_gate_wiring import (
+    _TARGET_SPECIFIC,
     MAKEFILE_PATH,
     REPO_ROOT,
+    _make_lines,
+    _target_matches,
     recipe_commands,
     recipe_lines,
 )
@@ -68,22 +88,26 @@ CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 GATE = "everything"
 WRAPPER = "everything-withsummary"
 SCRIPT = "scripts/gate_summary.py"
-# The one command the wrapper's recipe runs, as recipe_commands reads it.
-WRAPPER_WORDS = ("python3", "-I", SCRIPT, "run", "--", "${SUBMAKE}", GATE)
+# The wrapper's one recipe line, byte for byte (an `@` in front is also accepted).
+WRAPPER_COMMAND = f"python3 -I {SCRIPT} run -- $(SUBMAKE) {GATE}"
 
 _OPENING_WORDS = {"then", "else", "elif", "do", "{", "!"}
 _HEADER = re.compile(r"=== (.+) ===")
 _WRAPPER_RULE = re.compile(rf"^{re.escape(WRAPPER)}\s*:(?!=)(.*)$")
-_TARGET_SPECIFIC = re.compile(
-    rf"^{re.escape(WRAPPER)}\s*::?\s*(?:(?:export|override|private)\s+)*"
-    r"[A-Za-z_.][A-Za-z0-9_.-]*\s*(?:::=|:::=|:=|\+=|\?=|!=|=)"
+# The help target's awk: a rule line it lists, and the text it prints for it.
+_HELP_LINE = re.compile(r"^[a-zA-Z0-9_-]+:.*## (.*)$")
+# Stands in for `$$` while a recipe is scanned, so a shell expansion stays visible.
+_SHELL_DOLLAR = "\x00"
+_MAKE_ASSIGNMENT = re.compile(
+    r"^(?:(?:export|override)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(::?=|:::=|\?=|\+=|!=|=)\s*(.*)$"
 )
 
 
 def recipe_headers(makefile_text: str, target: str) -> list[str]:
-    """The titles of the `=== <title> ===` headers a target's recipe echoes, in order."""
+    """The titles of the `=== <title> ===` headers a target's recipe echoes, in order.
+    A `$$` in the Makefile reads as the stand-in _SHELL_DOLLAR, not as `$`."""
     titles = []
-    for command in recipe_commands(makefile_text, target):
+    for command in recipe_commands(makefile_text.replace("$$", _SHELL_DOLLAR), target):
         words = list(command.words)
         while words and words[0] in _OPENING_WORDS:
             words.pop(0)
@@ -99,8 +123,31 @@ def as_scanned(title: str) -> str:
     return recipe_headers(f'_title:\n\t@echo "=== {title} ==="\n', "_title")[0]
 
 
+def _decided_at_run_time(title: str) -> bool:
+    return _SHELL_DOLLAR in title or "`" in title
+
+
+def _table_title_problem(title: str) -> bool:
+    without_make_expressions = re.sub(r"\$[({]", "", title)
+    return "$" in without_make_expressions or "`" in title
+
+
 def phase_table_problems(makefile_text: str, headers=gs.GATE_HEADERS) -> list[str]:
     recipe = recipe_headers(makefile_text, GATE)
+    problems = [
+        f"the {GATE} recipe prints a header whose text the shell decides at run time "
+        f"('{title.replace(_SHELL_DOLLAR, '$$')}'); the summary cannot know it statically"
+        for title in recipe
+        if _decided_at_run_time(title)
+    ]
+    problems += [
+        f"the phase table entry '{h.title}' holds a shell expansion; the summary cannot "
+        "know its text statically"
+        for h in headers
+        if _table_title_problem(h.title)
+    ]
+    if problems:
+        return problems
     table = [as_scanned(h.title) for h in headers]
     problems = [
         f"the {GATE} recipe prints '{title}' and the phase table has no entry for it"
@@ -125,13 +172,40 @@ def phase_table_problems(makefile_text: str, headers=gs.GATE_HEADERS) -> list[st
     return problems
 
 
+def _logical_make_lines(makefile_text: str) -> list[str]:
+    """Make-level lines (not recipe lines), with backslash continuations joined and
+    make comments cut off."""
+    joined = makefile_text.replace("\\\n", " ")
+    return [line for _, line in _make_lines(joined)]
+
+
 def _phony_words(makefile_text: str) -> set[str]:
     words: set[str] = set()
-    logical = makefile_text.replace("\\\n", " ").splitlines()
-    for line in logical:
+    for line in _logical_make_lines(makefile_text):
         if line.startswith(".PHONY:"):
             words.update(line[len(".PHONY:") :].split())
     return words
+
+
+def _ignore_problems(makefile_text: str) -> list[str]:
+    problems = []
+    for line in _logical_make_lines(makefile_text):
+        if re.match(r"^\.IGNORE\s*:(?!=)", line):
+            names = line.split(":", 1)[1].split()
+            if not names or WRAPPER in names:
+                problems.append(f"`.IGNORE` ignores the errors of {WRAPPER}: {line.strip()}")
+    return problems
+
+
+def _target_specific_lines(makefile_text: str) -> list[str]:
+    """Target-specific variable lines whose targets (names or `%` patterns) include
+    the wrapper."""
+    found = []
+    for _, line in _make_lines(makefile_text):
+        match = _TARGET_SPECIFIC.match(line)
+        if match and any(_target_matches(p, WRAPPER) for p in match.group(1).split()):
+            found.append(line.strip())
+    return found
 
 
 def wrapper_problems(makefile_text: str) -> list[str]:
@@ -143,38 +217,70 @@ def wrapper_problems(makefile_text: str) -> list[str]:
         return [f"{WRAPPER} has {len(rules)} rule lines, not one"]
     problems = []
     after_colon = _WRAPPER_RULE.match(rules[0]).group(1)
-    prerequisites, _, help_text = after_colon.partition("##")
+    prerequisites = after_colon.partition("#")[0]
     if prerequisites.strip():
         problems.append(f"{WRAPPER} has a prerequisite ({prerequisites.strip()})")
-    if not help_text.startswith(" ") or not help_text.strip():
-        problems.append(f"{WRAPPER} has no `## ` help comment on its rule line")
+    help_line = _HELP_LINE.match(rules[0])
+    if not help_line or not help_line.group(1).strip():
+        problems.append(f"{WRAPPER} has no help comment that `make help` lists (`## ` and text)")
     if WRAPPER not in _phony_words(makefile_text):
         problems.append(f"{WRAPPER} is not listed in .PHONY")
-    specific = [line for line in lines if _TARGET_SPECIFIC.match(line)]
+    specific = _target_specific_lines(makefile_text)
     if specific:
         problems.append(f"a target-specific variable is set for {WRAPPER}: {specific}")
+    problems += _ignore_problems(makefile_text)
     recipe = recipe_lines(makefile_text, WRAPPER)
-    commands = recipe_commands(makefile_text, WRAPPER)
-    words = [word for command in commands for word in command.words]
+    words = [word for command in recipe_commands(makefile_text, WRAPPER) for word in command.words]
     if "uv" in words:
         problems.append(f"the {WRAPPER} recipe holds a `uv` word")
     if "${MAKE}" in words or "make" in words:
         problems.append(f"the {WRAPPER} recipe holds `$(MAKE)` or `make`, not `$(SUBMAKE)`")
-    if (
-        len(recipe) != 1
-        or len(commands) != 1
-        or commands[0].words != WRAPPER_WORDS
-        or commands[0].env
-        or not commands[0].failure_fails_the_recipe
-    ):
+    if recipe not in ([WRAPPER_COMMAND], ["@" + WRAPPER_COMMAND]):
         problems.append(
-            f"the {WRAPPER} recipe is not the one command "
-            f"`python3 -I {SCRIPT} run -- $(SUBMAKE) {GATE}` whose failure fails it: {recipe}"
+            f"the {WRAPPER} recipe is not the one line `{WRAPPER_COMMAND}` (an `@` in front "
+            f"aside): {recipe}"
         )
     for gate in (GATE, "everything-noload"):
-        if any("gate_summary" in line for line in recipe_lines(makefile_text, gate)):
+        if any("gate_summary" in line for line in expanded_recipe(makefile_text, gate)):
             problems.append(f"the {gate} recipe mentions gate_summary")
     return problems
+
+
+def make_variables(makefile_text: str) -> dict[str, str]:
+    """The make-level variable assignments of a Makefile (`+=` appends), by name."""
+    values: dict[str, str] = {}
+    for line in _logical_make_lines(makefile_text):
+        if _TARGET_SPECIFIC.match(line):
+            continue
+        match = _MAKE_ASSIGNMENT.match(line)
+        if match:
+            name, operator, value = match.groups()
+            if operator == "+=" and name in values:
+                values[name] += " " + value
+            else:
+                values[name] = value
+    return values
+
+
+def expanded_recipe(makefile_text: str, target: str, keep: frozenset = frozenset({"ROOT_PY"})):
+    """A target's recipe lines with every `$(NAME)` or `${NAME}` of a make-level
+    variable expanded (repeatedly, for a variable that names another), except those
+    in `keep`."""
+    values = make_variables(makefile_text)
+
+    def expand(text: str, depth: int = 0) -> str:
+        if depth > 20:
+            return text
+
+        def one(match: re.Match) -> str:
+            name = match.group(1)
+            if name in keep or name not in values:
+                return match.group(0)
+            return expand(values[name], depth + 1)
+
+        return re.sub(r"(?<!\$)\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]", one, text)
+
+    return [expand(line) for line in recipe_lines(makefile_text, target)]
 
 
 def lint_scope_problems(makefile_text: str, ci_text: str) -> list[str]:
@@ -250,7 +356,7 @@ def test_a_new_phase_added_with_its_entry_passes():
 
 
 def test_a_new_header_holding_make_expressions_passes_with_its_entry_spelled_as_in_the_makefile():
-    title = "Checking $(words $(SERVICES)) moons at $(GATEWAY_URL) for $$HOME"
+    title = "Checking $(words $(SERVICES)) moons at $(GATEWAY_URL) for ${USER_NAME}"
     text = _gate_with(LINT_FRONTEND, LINT_FRONTEND + f'\t@echo "=== {title} ==="\n\ttrue\n')
     headers = _table_with(gs.Header(title), after="Linting frontend")
     assert phase_table_problems(text, headers) == []
@@ -258,7 +364,38 @@ def test_a_new_header_holding_make_expressions_passes_with_its_entry_spelled_as_
     other = _table_with(gs.Header("Checking $(words $(SERVICES)) moons"), after="Linting frontend")
     assert len(phase_table_problems(text, other)) == 2
     # And the script reads the expanded header as that phase.
-    assert gs.title_pattern(title).fullmatch("Checking 13 moons at https://localhost for $HOME")
+    assert gs.title_pattern(title).fullmatch("Checking 13 moons at https://localhost for ann")
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Checking moons for $$HOME",
+        "Checking $${COUNT} moons",
+        "Checking $$(date) moons",
+        "Checking `date` moons",
+    ],
+)
+def test_a_header_whose_text_the_shell_decides_at_run_time_fails(title):
+    # The shell expands `$HOME` inside double quotes: neither the guard nor the
+    # summary can know the printed text, whatever the table says.
+    text = _gate_with(LINT_FRONTEND, LINT_FRONTEND + f'\t@echo "=== {title} ==="\n\ttrue\n')
+    for spelled in (title, title.replace("$$", "$")):
+        headers = _table_with(gs.Header(spelled), after="Linting frontend")
+        problems = phase_table_problems(text, headers)
+        assert problems and all("cannot know" in p for p in problems), problems
+        assert any(
+            p.startswith("the everything recipe prints a header whose text") for p in problems
+        )
+
+
+@pytest.mark.parametrize("title", ["Checking $HOME", "Checking $$HOME", "Checking `date`"])
+def test_a_table_title_holding_a_shell_expansion_fails(title):
+    headers = _table_with(gs.Header(title), after="Linting frontend")
+    assert phase_table_problems(MAKEFILE, headers) == [
+        f"the phase table entry '{title}' holds a shell expansion; the summary cannot know "
+        "its text statically"
+    ]
 
 
 def test_a_stale_entry_whose_header_the_recipe_no_longer_prints_fails():
@@ -331,28 +468,43 @@ RULE = (
 )
 RUN = "python3 -I scripts/gate_summary.py run -- "
 COMMAND = f"\t{RUN}$(SUBMAKE) everything\n"
+NOT_ONE_LINE = "is not the one line"
+NO_HELP = "has no help comment that `make help` lists"
 
 
 @pytest.mark.parametrize(
     ("old", "new", "problem"),
     [
-        (COMMAND, "\tuv lock --check\n" + COMMAND, "is not the one command"),
+        (COMMAND, "\tuv lock --check\n" + COMMAND, NOT_ONE_LINE),
         (COMMAND, f"\tuv run {RUN}$(SUBMAKE) everything\n", "holds a `uv` word"),
         (COMMAND, f"\t{RUN}$(MAKE) everything\n", "holds `$(MAKE)`"),
         (COMMAND, f"\t{RUN}make everything\n", "holds `$(MAKE)`"),
-        (COMMAND, f"\t-{RUN}$(SUBMAKE) everything\n", "is not the one command"),
-        (COMMAND, f"\t{RUN}$(SUBMAKE) everything || true\n", "is not the one command"),
-        (COMMAND, f"\t{RUN}$(SUBMAKE) everything EVERYTHING_LOAD=0\n", "is not the one command"),
-        (COMMAND, f"\t{RUN}$(SUBMAKE) everything-noload\n", "is not the one command"),
-        (COMMAND, f"\tFOO=1 {RUN}$(SUBMAKE) everything\n", "is not the one command"),
-        (COMMAND, f"\t# {RUN}$(SUBMAKE) everything\n", "is not the one command"),
+        (COMMAND, f"\t-{RUN}$(SUBMAKE) everything\n", NOT_ONE_LINE),
+        # `+` makes make run the line under `make -n`: a dry run would start the gate.
+        (COMMAND, f"\t+{RUN}$(SUBMAKE) everything\n", NOT_ONE_LINE),
+        (COMMAND, f"\t@+{RUN}$(SUBMAKE) everything\n", NOT_ONE_LINE),
+        (COMMAND, f"\t+@{RUN}$(SUBMAKE) everything\n", NOT_ONE_LINE),
+        (COMMAND, f"\t@-{RUN}$(SUBMAKE) everything\n", NOT_ONE_LINE),
+        (COMMAND, f"\t@@{RUN}$(SUBMAKE) everything\n", NOT_ONE_LINE),
+        (COMMAND, f"\t{RUN}$(SUBMAKE) everything || true\n", NOT_ONE_LINE),
+        (COMMAND, f"\t{RUN}$(SUBMAKE) everything EVERYTHING_LOAD=0\n", NOT_ONE_LINE),
+        (COMMAND, f"\t{RUN}$(SUBMAKE) everything-noload\n", NOT_ONE_LINE),
+        (COMMAND, f"\tFOO=1 {RUN}$(SUBMAKE) everything\n", NOT_ONE_LINE),
+        (COMMAND, f"\t# {RUN}$(SUBMAKE) everything\n", NOT_ONE_LINE),
         (RULE, RULE.replace(":  ##", ": gate-clean  ##"), "has a prerequisite (gate-clean)"),
-        (RULE, RULE.split("  ##")[0] + "\n", "has no `## ` help comment"),
+        (RULE, RULE.split("  ##")[0] + "\n", NO_HELP),
+        # `make help` lists only `## ` followed by a space (its awk), never a tab.
+        (RULE, RULE.replace("## ", "##\t"), NO_HELP),
+        (RULE, RULE.split("## ")[0] + "## \n", NO_HELP),
         (
             RULE,
             "everything-withsummary: export PYTEST_ADDOPTS = -k nothing\n" + RULE,
             "a target-specific variable",
         ),
+        (RULE, "%-withsummary: SHELL = /bin/true\n" + RULE, "a target-specific variable"),
+        (RULE, "everything-%: .SHELLFLAGS = -c true\n" + RULE, "a target-specific variable"),
+        (RULE, ".IGNORE: everything-withsummary\n" + RULE, "`.IGNORE` ignores the errors"),
+        (RULE, ".IGNORE:\n" + RULE, "`.IGNORE` ignores the errors"),
         (
             " everything-noload everything-withsummary \\\n",
             " everything-noload \\\n",
@@ -365,22 +517,47 @@ def test_a_wrapper_that_is_not_one_command_over_the_gate_fails(old, new, problem
     assert any(problem in p for p in problems), problems
 
 
-def test_a_gate_recipe_that_mentions_the_summary_script_fails():
-    tail = next(
-        line for line in MAKEFILE.splitlines(keepends=True) if "make gate-down   stop" in line
+TAIL = next(line for line in MAKEFILE.splitlines(keepends=True) if "make gate-down   stop" in line)
+NOLOAD = "\t$(MAKE) everything EVERYTHING_LOAD=0\n"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "gate"),
+    [
+        (TAIL, TAIL + f"\tpython3 -I {SCRIPT} summarize gate.txt\n", "everything"),
+        (NOLOAD, NOLOAD + f"\tpython3 -I {SCRIPT} summarize gate.txt\n", "everything-noload"),
+        # Through a variable, and through a variable that names another.
+        (TAIL, TAIL + "\tpython3 -I $(GATE_SUMMARY) summarize gate.txt\n", "everything"),
+        (TAIL, TAIL + "\tpython3 -I ${SUMMARY_RUN} summarize gate.txt\n", "everything"),
+        (NOLOAD, NOLOAD + "\t$(SUMMARY_RUN) summarize gate.txt\n", "everything-noload"),
+    ],
+)
+def test_a_gate_recipe_that_mentions_the_summary_script_fails(old, new, gate):
+    variables = f"GATE_SUMMARY := {SCRIPT}\nSUMMARY_RUN = python3 -I $(GATE_SUMMARY)\n"
+    text = variables + _with(MAKEFILE, old, new)
+    assert wrapper_problems(text) == [f"the {gate} recipe mentions gate_summary"]
+
+
+def test_the_lint_list_naming_the_script_in_the_gate_recipe_is_not_a_mention():
+    # `everything` runs ruff over $(ROOT_PY), which lists the script as a file to lint.
+    assert any("$(ROOT_PY)" in line for line in recipe_lines(MAKEFILE, "everything"))
+    assert not any("gate_summary" in line for line in expanded_recipe(MAKEFILE, "everything"))
+    assert any(
+        "gate_summary" in line for line in expanded_recipe(MAKEFILE, "everything", keep=frozenset())
     )
-    text = _with(MAKEFILE, tail, tail + "\tpython3 -I scripts/gate_summary.py summarize gate.txt\n")
-    assert wrapper_problems(text) == ["the everything recipe mentions gate_summary"]
 
 
 @pytest.mark.parametrize(
     ("old", "new"),
     [
         (COMMAND, COMMAND.replace("\tpython3", "\t@python3")),
+        (RULE, RULE.replace(":  ##", ":\t## ")),
         (
             "# The release gate plus a summary (issue #1664).",
             "# The release gate, then its summary (issue #1664).",
         ),
+        # A target-specific variable or `.IGNORE` for other targets is not the wrapper's.
+        (RULE, "master-%: SHELL = /bin/sh\n.IGNORE: some-other-target\n" + RULE),
     ],
 )
 def test_an_honest_change_to_the_wrapper_passes(old, new):

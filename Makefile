@@ -463,20 +463,26 @@ everything-noload:  ## everything minus the load-test tail (stack still seeded a
 
 # The release gate plus a summary (issue #1664). It wraps `everything`; it is not a
 # copy of it. scripts/gate_summary.py runs `$(SUBMAKE) everything` as one child
-# process, passes every byte of its output through unchanged, and then prints each
-# phase with its status, wall time, and test counts, the locust figures, and the
-# total time, with the failing phase named first on a red run. It exits with the
-# gate's own status (128 plus N when the gate died by signal N), so this target
-# fails exactly when `everything` does. A copy of the recipe would have to be kept
+# process in a session of its own, passes every byte of its output through
+# unchanged, and then prints each phase with its status, wall time, and test counts,
+# the locust figures, and the total time, with the failing phase named first on a
+# red run. It exits with the gate's own status (128 plus N when the gate died by
+# signal N), so this target fails exactly when `everything` does, and it sends a
+# SIGINT, SIGTERM, or SIGHUP it gets on to the gate's whole process group (stop
+# guidance: docs/specs/DEVELOPMENT.md). A copy of the recipe would have to be kept
 # in step by hand, and the guards that pin the gate's shape read only `master` and
 # `everything`, so a copy would run unguarded; tests/unit/test_gate_summary_wiring.py
 # keeps the script's phase table and this recipe in step with `everything`.
+# The `everything` recipe is unchanged; ROOT_PY lists the script, so the format and
+# lint phases, `make lint`, and `make format` cover it.
 # No prerequisite: `everything` runs gate-clean itself. `$(SUBMAKE)`, not
 # `$(MAKE)`, so `make -n everything-withsummary` prints the command and starts
-# nothing. `python3 -I`, not `uv run`: `uv run` syncs the environment, and can
-# rewrite uv.lock, before the gate's own `uv lock --check`; the script is stdlib
-# only. Command-line variables reach the gate through MAKEFLAGS, so
-# `make everything-withsummary EVERYTHING_LOAD=0` runs the no-load gate.
+# nothing; for the same reason make passes the inner make no jobserver, so
+# `make -j everything-withsummary` warns `jobserver unavailable: using -j1` and runs
+# the gate serially. `python3 -I`, not `uv run`: `uv run` syncs the environment, and
+# can rewrite uv.lock, before the gate's own `uv lock --check`; the script is stdlib
+# only (Python 3.10 or newer). Command-line variables reach the gate through
+# MAKEFLAGS, so `make everything-withsummary EVERYTHING_LOAD=0` runs the no-load gate.
 everything-withsummary:  ## everything, then a summary of each phase (tests, wall time), the load figures, and the total time
 	python3 -I scripts/gate_summary.py run -- $(SUBMAKE) everything
 
