@@ -26,6 +26,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._driver_audit import (
+    NIL_USER,
+    SECRET_VALUE,
+    TEMPLATE_WITH_SECRET,
+    SandboxRecorder,
+    assert_runs_audit_calls,
+    assert_sandbox_call,
+    no_retry_backoff,
+    read_runs,
+    run_input_params,
+)
+
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
     echo=False,
@@ -196,12 +208,10 @@ def _sandbox_recorder(fail_pairs=None, fail_actions=None):
     return execute_fn, calls
 
 
-def _patches(execute_fn, device_fetch, fork_wires=None, fork_raises=None):
+def _patches(execute_fn, device_fetch, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA):
     ps = [
         patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
+        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ]
@@ -276,9 +286,13 @@ def _event(fork_version, released, built):
     }
 
 
-async def _run(event, execute_fn, device_fetch=None, fork_wires=None, fork_raises=None):
+async def _run(
+    event, execute_fn, device_fetch=None, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA
+):
     device_fetch = device_fetch or _device_lookup()
-    ps = _patches(execute_fn, device_fetch, fork_wires=fork_wires, fork_raises=fork_raises)
+    ps = _patches(
+        execute_fn, device_fetch, fork_wires=fork_wires, fork_raises=fork_raises, template=template
+    )
     for p in ps:
         p.start()
     try:
@@ -787,6 +801,107 @@ async def test_port_action_runs_carry_timestamps():
         assert run.started_at is not None
         assert run.completed_at is not None
         assert run.started_at <= run.completed_at
+
+
+# --- Every L1 driver action is audited and called exactly (WIRE-DRIVER-5) ----
+
+# The switch as these tests serve it: a password-typed field, so the sandbox's
+# password_keys and the row's redaction are both observable.
+AUDIT_SWITCH = {**SWITCH_DATA, "field_data": {"ip": "10.0.0.1", "password": SECRET_VALUE}}
+# The context the driver must receive, written out: the password as stored on the
+# device, the reservation, and the nil UUID as the acting user.
+AUDIT_CONTEXT = {
+    "HERD_ip": "10.0.0.1",
+    "HERD_password": SECRET_VALUE,
+    "HERD_device_id": SWITCH_ID,
+    "HERD_device_name": "L1-Switch",
+    "HERD_connection_type": "Layer 1 Switch",
+    "HERD_reservation_id": RES_ID,
+    "HERD_user_id": "00000000-0000-0000-0000-000000000000",
+}
+RELEASE_34 = [
+    _wire(DUT1, "eth0", SWITCH_ID, "0/0/3", str(uuid.uuid4())),
+    _wire(SWITCH_ID, "0/0/4", DUT2, "eth0", str(uuid.uuid4())),
+]
+L1_ACTION_PORTS = {
+    "login": (None, None),
+    "disconnect_ports": ("0/0/3", "0/0/4"),
+    "connect_ports": ("0/0/1", "0/0/2"),
+    "logout": (None, None),
+}
+
+
+def _collapse(actions):
+    """Consecutive repeats (one action's retried attempts) collapsed to one."""
+    out = []
+    for action in actions:
+        if not out or out[-1] != action:
+            out.append(action)
+    return out
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [(), ("login",), ("disconnect_ports",), ("connect_ports",), ("logout",)],
+    ids=["all_succeed", "login_fails", "disconnect_fails", "connect_fails", "logout_fails"],
+)
+async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(failing):
+    """One pass that releases one pair and builds another drives login, the
+    disconnect, the connect, and logout, in that order, and each writes exactly one
+    run whose status, output, error, and timestamps are the sandbox's answer, with the
+    switch, driver, reservation, nil user, ports, redacted context, and arguments as
+    WIRE-DRIVER-5 lists them. Each sandbox call gets the loaded driver path, the
+    unredacted context, the pair's arguments, and the template's password keys. A
+    failing login drives nothing more; any other failure leaves the rest of the
+    sequence to run. Each case is a success for every action but the failing one, so a
+    dropped output and a dropped error are both seen."""
+    await _seed_state(last_applied=0)
+    await _seed_active("0/0/3", "0/0/4")
+    recorder = SandboxRecorder(fail=failing)
+
+    with no_retry_backoff():
+        await _run(
+            _event(1, released=RELEASE_34, built=PAIR_12),
+            recorder,
+            device_fetch=_device_lookup(**{SWITCH_ID: AUDIT_SWITCH}),
+            template=TEMPLATE_WITH_SECRET,
+        )
+
+    expected = ["login"] if failing == ("login",) else list(L1_ACTION_PORTS)
+    assert _collapse(c.action for c in recorder.calls) == expected
+    runs = await read_runs(TestSessionLocal)
+    assert sorted(r.action for r in runs) == sorted(expected)
+    assert_runs_audit_calls(runs, recorder)
+    for run in runs:
+        port_a, port_b = L1_ACTION_PORTS[run.action]
+        method_kwargs = {"port_a": port_a, "port_b": port_b} if port_a else None
+        assert (
+            run.device_id,
+            run.driver_id,
+            run.driver_sha256,
+            run.user_id,
+            run.reservation_id,
+            run.port_a,
+            run.port_b,
+        ) == (
+            uuid.UUID(SWITCH_ID),
+            uuid.UUID(DRIVER_ID),
+            "sha256abc",
+            NIL_USER,
+            uuid.UUID(RES_ID),
+            port_a,
+            port_b,
+        )
+        assert run.input_params == run_input_params(AUDIT_CONTEXT, method_kwargs)
+    for call in recorder.calls:
+        port_a, port_b = L1_ACTION_PORTS[call.action]
+        assert_sandbox_call(
+            call,
+            driver_path="/tmp/driver",
+            context=AUDIT_CONTEXT,
+            method_kwargs={"port_a": port_a, "port_b": port_b} if port_a else None,
+            password_keys={"HERD_password"},
+        )
 
 
 # --- Verbatim-hop / unresolvable (Decision 5) -------------------------------

@@ -376,6 +376,58 @@ def test_recipe_that_cannot_destroy_without_instance_ref_fails_validation(
     assert report["valid"] is False
 
 
+# --- every lifecycle step calls the sandbox with the exact arguments (CFG-VAL-6) ---
+
+
+def test_every_lifecycle_step_runs_as_a_dry_run_with_the_step_timeout_and_password_keys(
+    monkeypatch,
+):
+    """Each of the six steps reaches the real sandbox with dry_run true, the
+    VALIDATE_DRY_RUN_TIMEOUT_SECONDS setting as its timeout (set here to a value no
+    other timeout has), the package's metadata, the made-up context with its
+    password as a password key, and the step's instance_ref argument."""
+    import inspect
+
+    from app.services import package_validator
+    from app.services.driver_sandbox import execute_driver_method
+
+    monkeypatch.setattr(settings, "validate_dry_run_timeout_seconds", 7)
+    signature = inspect.signature(execute_driver_method)
+    calls = []
+
+    def spy(*args, **kwargs):
+        # Every parameter with its default applied, so a dropped keyword shows up.
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        calls.append(dict(bound.arguments))
+        return execute_driver_method(*args, **kwargs)
+
+    with patch.object(package_validator, "execute_driver_method", side_effect=spy):
+        report = run(good_package_b64())
+
+    assert report["valid"] is True
+    ref = {m["action"]: m for m in report["dry_run"]["methods"]}["create_instance"]["output"][
+        "instance_ref"
+    ]
+    assert [(c["action"], c["method_kwargs"]) for c in calls] == [
+        ("login", None),
+        ("create_instance", None),
+        ("status", None),
+        ("destroy_instance", {"instance_ref": ref}),
+        ("destroy_instance", {"instance_ref": None}),
+        ("logout", None),
+    ]
+    for c in calls:
+        assert (c["dry_run"], c["timeout"], c["password_keys"], c["driver_metadata"]) == (
+            True,
+            7,
+            {"HERD_password"},
+            GOOD_METADATA,
+        )
+        assert c["context"]["HERD_endpoint"] == "https://hypervisor.invalid:8006"
+        assert c["context"]["HERD_password"] == "herd-validation-credential"
+
+
 # --- the validator judges by the consumer's rule (issue #937 review) ---
 
 

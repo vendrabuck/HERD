@@ -1362,7 +1362,7 @@ removes exactly that when the switch is no longer needed.
   ports this fork's hops land on; the first failing route refuses the whole switch with
   its reason. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_gate_l3_drive_routes`, `_validate_route_at_drive_time`, `_wired_ports_by_device`); `services/common/herd_common/l3_validation.py` (`validate_one_route`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_gate_unknown_interface_among_intent_fails_whole_switch_no_driver_call`, `test_gate_route_on_an_unwired_interface_fails_the_switch`, `test_gate_route_on_a_logical_interface_drives_normally`, `test_gate_declared_port_is_what_the_interface_resolves_against`, `test_wired_ports_by_device_groups_both_endpoints_and_skips_malformed_rows`)
+  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_gate_unknown_interface_among_intent_fails_whole_switch_no_driver_call`, `test_gate_route_on_an_unwired_interface_fails_the_switch`, `test_gate_route_on_a_logical_interface_drives_normally`, `test_gate_declared_port_is_what_the_interface_resolves_against`, `test_wired_ports_by_device_groups_both_endpoints_and_skips_malformed_rows`, `test_drive_time_revalidation_judges_a_route_against_the_declared_vrfs`)
 - **WIRE-L3-17.** A driver that declares `supports_vrf` receives `virtual_router` on every
   route call (null for a default-table route); any other driver never receives the
   keyword. \
@@ -1457,12 +1457,19 @@ it fails, and counted as done only when the driver's own answer says so.
   the message is acked. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_one_port_action`, `_apply_one_vlan_action`, `_apply_l3_adjacency`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_driver_failure_acks_and_does_not_raise`)
-- **WIRE-DRIVER-5.** Every login, logout, and change writes an execution run with the
-  action, its ports or route identity, its keyword arguments, the reservation id, the
-  context with password fields redacted, start and end times, and SUCCESS or FAILED; the
-  acting user is the nil UUID. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`WIRING_SYSTEM_USER`, `_apply_one_port_action`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_port_action_runs_carry_timestamps`); `services/execution/tests/test_execution_service.py` (`test_redact_context`)
+- **WIRE-DRIVER-5.** Every login, logout, and change of a switch session writes one
+  execution run with the action, its ports or route identity, its keyword arguments, the
+  reservation id, the context with password fields redacted, a start time taken before
+  its first attempt and an end time after its last, and either SUCCESS with the JSON of
+  the last attempt's output (none for a logout or route call whose output is empty) or
+  FAILED with the last attempt's error and no output; the acting user is the nil UUID.
+  A VLAN definition op (`create_vlan`, `delete_vlan`) writes one run for the op alone:
+  the login and logout of its own session write none, and a failed login is recorded
+  on the op's run as `driver login failed: <error>`. Every attempt hands the sandbox the
+  loaded driver path, the context unredacted, the keyword arguments, and the template's
+  password keys. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`WIRING_SYSTEM_USER`, `_run_driver_with_retry`, `_apply_wiring_pairs`, `_apply_one_port_action`, `_apply_l2_memberships`, `_apply_one_vlan_action`, `_undo_lost_join`, `_run_vlan_definition_op`, `_apply_l3_adjacency`, `_drive_l3_route`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_port_action_runs_carry_timestamps`, `test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call`, `test_lost_join_undo_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_vlan_definition_op_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_execution_service.py` (`test_redact_context`)
 - **WIRE-DRIVER-6.** The driver's context carries every device `field_data` key prefixed
   `HERD_`, plus the device id, name, connection type, reservation id, and user id. \
   Enforced in: `services/execution/app/services/execution_service.py` (`build_context`) \

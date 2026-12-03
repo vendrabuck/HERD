@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from app.database import Base
+from app.models.execution_run import ExecutionRun
 from app.models.route_assignment import RouteAssignment
 from app.services.nats_consumer import (
     ForkIntent,
@@ -37,9 +38,21 @@ from app.services.nats_consumer import (
 from app.services.route_service import record_route_active, record_route_failed
 from herd_common.l3_route_identity import route_identity_key
 from herd_common.l3_route_limit import MAX_ROUTES_PER_SWITCH
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._driver_audit import (
+    NIL_USER,
+    SECRET_VALUE,
+    TEMPLATE_WITH_SECRET,
+    SandboxRecorder,
+    assert_runs_audit_calls,
+    assert_sandbox_call,
+    no_retry_backoff,
+    read_runs,
+    run_input_params,
+)
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -189,7 +202,13 @@ def _l3_recorder(fail=None):
 
 
 def _patches(
-    execute_fn, fork_wires, config_fetch=_config_fetch, l3_routes=None, driver_metadata=None
+    execute_fn,
+    fork_wires,
+    config_fetch=_config_fetch,
+    l3_routes=None,
+    driver_metadata=None,
+    device_fetch=_device_fetch,
+    template=TEMPLATE_DATA,
 ):
     wires_return = ForkIntent(fork_wires, l3_routes) if l3_routes is not None else fork_wires
     # ADR 0014 addendum X-G (issue #755): the capability claim execution reads
@@ -207,10 +226,8 @@ def _patches(
         else []
     )
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
+        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         *metadata_patches,
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -234,10 +251,11 @@ async def _reconcile(
     config_fetch=None,
     l3_routes=None,
     driver_metadata=None,
+    **patch_kwargs,
 ):
     if execute_fn is None:
         execute_fn, calls = _l3_recorder()
-    kwargs = {}
+    kwargs = dict(patch_kwargs)
     if config_fetch is not None:
         kwargs["config_fetch"] = config_fetch
     if l3_routes is not None:
@@ -2411,3 +2429,210 @@ async def test_a_reconcile_route_limit_refusal_after_the_freeze_keeps_the_teardo
     ), "the refusal must not set the parked pin back to a build"
     assert row.routes == stored
     assert row.claimed_until is None
+
+
+# --- Every L3 driver action is audited and called exactly (WIRE-DRIVER-5) ----
+
+# The switch as these tests serve it: a password-typed field, so the sandbox's
+# password_keys and the row's redaction are both observable.
+AUDIT_DEVICES = {
+    **DEVICES,
+    SW_L3: {**DEVICES[SW_L3], "field_data": {"ip": "10.0.0.1", "password": SECRET_VALUE}},
+}
+# The context the driver must receive, written out: the password as stored on the
+# device, the reservation, and the nil UUID as the acting user.
+AUDIT_CONTEXT = {
+    "HERD_ip": "10.0.0.1",
+    "HERD_password": SECRET_VALUE,
+    "HERD_device_id": SW_L3,
+    "HERD_device_name": "L3-A",
+    "HERD_connection_type": "Layer 3 Switch",
+    "HERD_reservation_id": RES_ID,
+    "HERD_user_id": "00000000-0000-0000-0000-000000000000",
+}
+# Each of ROUTES as its run records it (port_a, port_b) and as the driver receives it.
+ROUTE_RUN_IDENTITY = {
+    "10.0.0.0/24": ("10.0.0.0/24", "eth0|192.168.1.1|"),
+    "10.1.0.0/24": ("10.1.0.0/24", "eth1||"),
+}
+ROUTE_KWARGS = {
+    "10.0.0.0/24": {"destination": "10.0.0.0/24", "next_hop": "192.168.1.1", "interface": "eth0"},
+    "10.1.0.0/24": {"destination": "10.1.0.0/24", "next_hop": None, "interface": "eth1"},
+}
+
+
+async def _audit_device_fetch(device_id, client=None):
+    return AUDIT_DEVICES.get(str(device_id))
+
+
+def _session_shape(calls):
+    """The (action, destination) sequence with each action's retried attempts collapsed."""
+    out = []
+    for call in calls:
+        key = (call.action, (call.args["method_kwargs"] or {}).get("destination"))
+        if not out or out[-1] != key:
+            out.append(key)
+    return out
+
+
+@pytest.mark.parametrize(
+    "method, failing",
+    [
+        ("configure_route", ()),
+        ("configure_route", ("login",)),
+        ("configure_route", ("configure_route",)),
+        ("configure_route", ("logout",)),
+        ("remove_route", ()),
+        ("remove_route", ("login",)),
+        ("remove_route", ("remove_route",)),
+        ("remove_route", ("logout",)),
+    ],
+)
+async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(method, failing):
+    """A provision (first adjacency) drives login, configure_route per pinned route,
+    and logout; a deprovision (last adjacency lost) drives login, remove_route per
+    pinned route, and logout. Each action writes exactly one run whose status, output,
+    error, and timestamps are the sandbox's answer, with the switch, driver,
+    reservation, nil user, the route's identity in port_a and port_b, the redacted
+    context, and the route as its argument (WIRE-DRIVER-5). Each sandbox call gets the
+    loaded driver path, the unredacted context, the route, and the template's password
+    keys. A failing login drives nothing more. Each case is a success for every action
+    but the failing one, so a dropped output and a dropped error are both seen."""
+    audit = {"device_fetch": _audit_device_fetch, "template": TEMPLATE_WITH_SECRET}
+    wires = [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")]
+    if method == "remove_route":
+        await _reconcile(wires, fork_version=1, **audit)
+        async with TestSessionLocal() as s:
+            await s.execute(delete(ExecutionRun))
+            await s.commit()
+
+    recorder = SandboxRecorder(fail=failing)
+    with no_retry_backoff():
+        await _reconcile(
+            wires if method == "configure_route" else [],
+            fork_version=1 if method == "configure_route" else 2,
+            execute_fn=recorder,
+            calls=[],
+            **audit,
+        )
+
+    expected = (
+        [("login", None)]
+        if failing == ("login",)
+        else [
+            ("login", None),
+            (method, "10.0.0.0/24"),
+            (method, "10.1.0.0/24"),
+            ("logout", None),
+        ]
+    )
+    assert _session_shape(recorder.calls) == expected
+    runs = await read_runs(TestSessionLocal)
+    assert sorted(((r.action, r.port_a) for r in runs), key=str) == sorted(expected, key=str)
+    assert_runs_audit_calls(runs, recorder)
+    for run in runs:
+        destination = run.port_a
+        port_a, port_b = ROUTE_RUN_IDENTITY.get(destination, (None, None))
+        assert (
+            run.device_id,
+            run.driver_id,
+            run.driver_sha256,
+            run.user_id,
+            run.reservation_id,
+            run.port_a,
+            run.port_b,
+        ) == (
+            uuid.UUID(SW_L3),
+            uuid.UUID(DRIVER_ID),
+            "sha256abc",
+            NIL_USER,
+            uuid.UUID(RES_ID),
+            port_a,
+            port_b,
+        )
+        assert run.input_params == run_input_params(AUDIT_CONTEXT, ROUTE_KWARGS.get(destination))
+    for call in recorder.calls:
+        destination = (call.args["method_kwargs"] or {}).get("destination")
+        assert_sandbox_call(
+            call,
+            driver_path="/tmp/driver",
+            context=AUDIT_CONTEXT,
+            method_kwargs=ROUTE_KWARGS.get(destination),
+            password_keys={"HERD_password"},
+        )
+
+
+# --- the drive-time re-validation reads the switch's declared VRFs -----------
+
+
+async def _config_with_virtual_routers(device_id, client=None):
+    """eth2 (logical) is a member of the declared VRF "blue"; eth1 is in none."""
+    return {
+        "id": CFG_WITH_INTERFACES_ID,
+        "config": {
+            "interfaces": [
+                {"name": "eth1", "ip": "10.20.0.1/24", "port": "ge-0/0/1"},
+                {"name": "eth2", "ip": None, "kind": "logical"},
+            ],
+            "virtual_routers": [{"name": "blue", "interfaces": ["eth2"]}],
+            "routes": [],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "interface, virtual_router, refusal",
+    [
+        ("eth2", "blue", None),
+        ("eth1", None, None),
+        ("eth2", None, "l3_interface_bound_to_virtual_router"),
+        ("eth2", "red", "l3_unknown_virtual_router"),
+        ("eth1", "blue", "l3_interface_outside_virtual_router"),
+    ],
+)
+async def test_drive_time_revalidation_judges_a_route_against_the_declared_vrfs(
+    interface, virtual_router, refusal
+):
+    """A route re-validated at drive time (no current validation stamp) is judged
+    against the VRFs the switch's current config declares (ADR 0014 addendum X-I): a
+    route in a declared VRF on a member interface drives, as does a default-table
+    route on an interface no VRF claims; a default-table route on a VRF member, a
+    route naming an undeclared VRF, and a route whose interface is outside its VRF
+    each fail the switch with that reason and drive nothing. The driver declares VRF
+    support, so the X-F capability gate passes every case."""
+    intent = [
+        _intent_route(
+            "10.30.0.0/24",
+            interface,
+            virtual_router=virtual_router,
+            validated_config_version_id=None,
+        )
+    ]
+    execute_fn, calls = _kwargs_recorder()
+    await _reconcile(
+        [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")],
+        execute_fn=execute_fn,
+        l3_routes={SW_L3: intent},
+        config_fetch=_config_with_virtual_routers,
+        driver_metadata={"supports_dry_run": False, "supports_vrf": True},
+    )
+    configured = [kw for action, kw in calls if action == "configure_route"]
+    rows = await _rows()
+    assert len(rows) == 1
+    if refusal is None:
+        assert configured == [
+            {
+                "destination": "10.30.0.0/24",
+                "next_hop": None,
+                "interface": interface,
+                "virtual_router": virtual_router,
+            }
+        ]
+        assert (rows[0].status, rows[0].last_error) == ("ACTIVE", None)
+    else:
+        assert calls == [], "a refused route set reaches no driver"
+        assert (rows[0].status, rows[0].intended, rows[0].last_error) == (
+            "FAILED",
+            "ACTIVE",
+            refusal,
+        )

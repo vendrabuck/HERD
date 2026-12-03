@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from app.database import Base
+from app.models.execution_run import ExecutionRun
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.nats_consumer import (
@@ -22,9 +23,21 @@ from app.services.nats_consumer import (
     _FetchContext,
     handle_wiring_changed,
 )
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._driver_audit import (
+    NIL_USER,
+    SECRET_VALUE,
+    TEMPLATE_WITH_SECRET,
+    SandboxRecorder,
+    assert_runs_audit_calls,
+    assert_sandbox_call,
+    no_retry_backoff,
+    read_runs,
+    run_input_params,
+)
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -127,12 +140,10 @@ def _l2_recorder(fail=None):
     return execute_fn, calls
 
 
-def _patches(execute_fn, fork_wires):
+def _patches(execute_fn, fork_wires, device_fetch=_device_fetch, template=TEMPLATE_DATA):
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
+        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(
@@ -143,13 +154,13 @@ def _patches(execute_fn, fork_wires):
     ]
 
 
-async def _reconcile(fork_wires, fork_version=1, execute_fn=None, calls=None):
+async def _reconcile(fork_wires, fork_version=1, execute_fn=None, calls=None, **patch_kwargs):
     if execute_fn is None:
         execute_fn, calls = _l2_recorder()
     from contextlib import ExitStack
 
     with ExitStack() as stack:
-        for p in _patches(execute_fn, fork_wires):
+        for p in _patches(execute_fn, fork_wires, **patch_kwargs):
             stack.enter_context(p)
         await handle_wiring_changed(
             {"reservation_id": RES_ID, "fork_version": fork_version},
@@ -980,3 +991,170 @@ async def test_apply_l2_memberships_remove_not_live_is_skipped_no_driver_call():
     actions = [(a, p) for a, p, _v in calls]
     assert ("remove_from_vlan", "0/0/5") not in actions, "not-believed-live skips the driver"
     assert ("remove_from_vlan", "0/0/9") in actions, "the genuinely live remove still drives"
+
+
+# --- Every L2 driver action is audited and called exactly (WIRE-DRIVER-5) ----
+
+# The switch as these tests serve it: a password-typed field, so the sandbox's
+# password_keys and the row's redaction are both observable.
+AUDIT_DEVICES = {
+    **DEVICES,
+    SW_L2: {**DEVICES[SW_L2], "field_data": {"ip": "10.0.0.1", "password": SECRET_VALUE}},
+}
+# The context the driver must receive, written out: the password as stored on the
+# device, the reservation, and the nil UUID as the acting user.
+AUDIT_CONTEXT = {
+    "HERD_ip": "10.0.0.1",
+    "HERD_password": SECRET_VALUE,
+    "HERD_device_id": SW_L2,
+    "HERD_device_name": "L2-A",
+    "HERD_connection_type": "Layer 2 Switch",
+    "HERD_reservation_id": RES_ID,
+    "HERD_user_id": "00000000-0000-0000-0000-000000000000",
+}
+
+
+async def _audit_device_fetch(device_id, client=None):
+    return AUDIT_DEVICES.get(str(device_id))
+
+
+def _collapse(actions):
+    """Consecutive repeats (one action's retried attempts) collapsed to one."""
+    out = []
+    for action in actions:
+        if not out or out[-1] != action:
+            out.append(action)
+    return out
+
+
+def _l2_method_kwargs(action, port, vlan_id):
+    if action == "add_to_vlan":
+        return {"port": port, "vlan_id": vlan_id, "tag": "tagged"}
+    if action == "remove_from_vlan":
+        return {"port": port, "vlan_id": vlan_id}
+    return None
+
+
+def _assert_l2_run_identity(run, port, method_kwargs):
+    assert (
+        run.device_id,
+        run.driver_id,
+        run.driver_sha256,
+        run.user_id,
+        run.reservation_id,
+        run.port_a,
+        run.port_b,
+    ) == (
+        uuid.UUID(SW_L2),
+        uuid.UUID(DRIVER_ID),
+        "sha256abc",
+        NIL_USER,
+        uuid.UUID(RES_ID),
+        port,
+        None,
+    )
+    assert run.input_params == run_input_params(AUDIT_CONTEXT, method_kwargs)
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [(), ("login",), ("remove_from_vlan",), ("add_to_vlan",), ("logout",)],
+    ids=["all_succeed", "login_fails", "remove_fails", "add_fails", "logout_fails"],
+)
+async def test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call(failing):
+    """A port move on an already-defined VLAN drives login, the removal of the old
+    port, the join of the new one, and logout, in that order, and each writes exactly
+    one run whose status, output, error, and timestamps are the sandbox's answer, with
+    the switch, driver, reservation, nil user, port, redacted context, and arguments as
+    WIRE-DRIVER-5 lists them. Each sandbox call gets the loaded driver path, the
+    unredacted context, the membership's arguments, and the template's password keys.
+    A failing login drives nothing more. Each case is a success for every action but
+    the failing one, so a dropped output and a dropped error are both seen."""
+    audit = {"device_fetch": _audit_device_fetch, "template": TEMPLATE_WITH_SECRET}
+    # DUT2 on 0/0/9 stays a member through both passes, so the allocation is never
+    # freed and no delete_vlan definition op joins the pass.
+    held = _wire(DUT2, "eth0", SW_L2, "0/0/9")
+    await _reconcile([_wire(DUT1, "eth0", SW_L2, "0/0/1"), held], fork_version=1, **audit)
+    async with TestSessionLocal() as s:
+        vlan_id = (
+            (await s.execute(select(VlanAssignment).where(VlanAssignment.status == "ACTIVE")))
+            .scalar_one()
+            .vlan_id
+        )
+        await s.execute(delete(ExecutionRun))
+        await s.commit()
+
+    recorder = SandboxRecorder(fail=failing)
+    with no_retry_backoff():
+        await _reconcile(
+            [_wire(DUT1, "eth0", SW_L2, "0/0/2"), held],
+            fork_version=2,
+            execute_fn=recorder,
+            calls=[],
+            **audit,
+        )
+
+    expected = ["login", "remove_from_vlan", "add_to_vlan", "logout"]
+    if failing == ("login",):
+        expected = ["login"]
+    assert _collapse(c.action for c in recorder.calls) == expected
+    runs = await read_runs(TestSessionLocal)
+    assert sorted(r.action for r in runs) == sorted(expected)
+    assert_runs_audit_calls(runs, recorder)
+    port_of = {"remove_from_vlan": "0/0/1", "add_to_vlan": "0/0/2"}
+    for run in runs:
+        port = port_of.get(run.action)
+        _assert_l2_run_identity(run, port, _l2_method_kwargs(run.action, port, vlan_id))
+    for call in recorder.calls:
+        assert_sandbox_call(
+            call,
+            driver_path="/tmp/driver",
+            context=AUDIT_CONTEXT,
+            method_kwargs=_l2_method_kwargs(call.action, port_of.get(call.action), vlan_id),
+            password_keys={"HERD_password"},
+        )
+
+
+@pytest.mark.parametrize("failing", [(), ("remove_from_vlan",)], ids=["succeeds", "fails"])
+async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(failing):
+    """The undo of a join that lost to its allocation's release (issue #1413) is a
+    driver action like any other: one remove_from_vlan run carrying the sandbox's
+    outcome, the port, and the arguments, and the sandbox gets the exact arguments.
+    The answer is whether the removal succeeded. No live membership holds the number
+    here, so the removal is driven."""
+    from app.services.nats_consumer import _undo_lost_join
+
+    recorder = SandboxRecorder(fail=failing)
+    with (
+        no_retry_backoff(),
+        patch("app.services.driver_sandbox.execute_driver_method", side_effect=recorder),
+    ):
+        async with TestSessionLocal() as db:
+            ok = await _undo_lost_join(
+                db,
+                "/tmp/driver",
+                AUDIT_CONTEXT,
+                {"HERD_password"},
+                uuid.UUID(SW_L2),
+                uuid.UUID(DRIVER_ID),
+                "sha256abc",
+                uuid.UUID(RES_ID),
+                "0/0/7",
+                321,
+            )
+
+    assert ok is (failing == ())
+    runs = await read_runs(TestSessionLocal)
+    assert [r.action for r in runs] == ["remove_from_vlan"]
+    assert_runs_audit_calls(runs, recorder)
+    method_kwargs = {"port": "0/0/7", "vlan_id": 321}
+    _assert_l2_run_identity(runs[0], "0/0/7", method_kwargs)
+    for call in recorder.calls:
+        assert_sandbox_call(
+            call,
+            driver_path="/tmp/driver",
+            action="remove_from_vlan",
+            context=AUDIT_CONTEXT,
+            method_kwargs=method_kwargs,
+            password_keys={"HERD_password"},
+        )
