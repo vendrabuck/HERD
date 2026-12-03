@@ -324,6 +324,11 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   is INV-COL-5). An unknown id answers 404. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/services/template_service.py` (`update_template`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_update_template`, `test_update_template_icon`, `test_update_template_can_clear_part_number`, `test_update_template_can_clear_description`, `test_update_template_omitted_description_is_kept`, `test_update_template_not_found`); `services/inventory/tests/test_poll_interval.py` (`test_update_template_can_clear_poll_interval_to_null`)
+- **INV-TPL-30.** A template has no creator field. Create leaves `modified_by` null; an
+  update, through `PUT /templates/{id}` or a bulk import, records the caller's id as
+  `modified_by`, and an update that changes a stored value advances `updated_at`. \
+  Enforced in: `services/inventory/app/routers/templates.py` (`update_template_by_id`); `services/inventory/app/services/template_service.py` (`create_template`, `update_template`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`); `services/inventory/app/models/template.py` (`DeviceTemplate`) \
+  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`, `test_bulk_import_stamps_the_importing_user`)
 - **INV-TPL-16.** An update whose body names `driver_id` or `hypervisor_id` re-runs the
   create-time requirements of INV-TPL-9, INV-TPL-11, and INV-TPL-12 and the
   connection-type rule of INV-TPL-13 on the merged driver and hypervisor against the
@@ -462,8 +467,8 @@ deleted, and can be booked.
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`); `services/inventory/app/services/device_group_service.py` (`add_device_to_no_pool`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_new_device_auto_assigned_to_no_pool`); `services/inventory/tests/test_device_group_service_unit.py` (`test_add_device_to_no_pool_no_group`)
 - **INV-DEV-5.** Create records the caller's id and `username` claim as `created_by`
-  and `created_by_name`. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`create_new_device`) \
+  and `created_by_name`, and leaves `modified_by` and `modified_by_name` null. \
+  Enforced in: `services/inventory/app/routers/devices.py` (`create_new_device`); `services/inventory/app/services/inventory_service.py` (`create_device`) \
   Pinned by: `services/inventory/tests/test_device_audit.py` (`test_create_device_records_created_by_and_name`, `test_device_create_and_update_stamp_each_actor_through_the_api`, `test_bulk_import_stamps_the_importing_user`)
 - **INV-DEV-6.** A device's topology type is `PHYSICAL` or `CLOUD`, set on create, and
   the list filters on it. \
@@ -483,8 +488,8 @@ deleted, and can be booked.
   Enforced in: `services/inventory/app/services/inventory_service.py` (`update_device`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_update_device_field_data`, `test_update_device_invalid_field_data`)
 - **INV-DEV-10.** An update records the caller's id and username as `modified_by` and
-  `modified_by_name`. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_by_id`) \
+  `modified_by_name`, and an update that changes a stored value advances `updated_at`. \
+  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_by_id`); `services/inventory/app/models/device.py` (`Device`) \
   Pinned by: `services/inventory/tests/test_device_audit.py` (`test_update_device_records_modified_by_and_name`, `test_device_create_and_update_stamp_each_actor_through_the_api`, `test_bulk_import_stamps_the_importing_user`)
 - **INV-DEV-11.** An update that sends an explicit null for `name`, `topology_type`,
   `status`, or `field_data` (NOT NULL columns) answers 422 `<field> cannot be null; omit
@@ -929,11 +934,13 @@ to one or more user groups; that grant is what lets a non-admin see a device.
 - **INV-GRP-5.** Adding a device to any group other than `No Pool` removes it from
   `No Pool`. \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_add_devices`, `_remove_from_no_pool`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_devices_removes_from_no_pool`); `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_takes_only_the_added_devices_out_of_no_pool`)
-- **INV-GRP-6.** A concurrent add of the same membership is recounted after the
-  unique-constraint conflict instead of answering 500. \
-  Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_add_devices`) \
-  Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_devices_concurrent_duplicate_skips_gracefully`, `test_bulk_add_devices_recount_reads_only_this_group_and_the_requested_ids`, `test_bulk_add_user_groups_recount_reads_only_this_group_and_the_requested_ids`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_bulk_add_devices_removes_from_no_pool`); `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_takes_only_the_added_devices_out_of_no_pool`, `test_bulk_add_into_no_pool_keeps_the_new_memberships`)
+- **INV-GRP-6.** A concurrent add of the same membership, or of the same grant, is
+  recounted after the unique-constraint conflict instead of answering 500: `added` is
+  the number of requested ids this group then holds, and `skipped` the rest of the
+  distinct requested ids. \
+  Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_add_devices`, `bulk_add_user_groups`) \
+  Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_devices_concurrent_duplicate_skips_gracefully`, `test_bulk_add_devices_recount_reads_only_this_group_and_the_requested_ids`, `test_bulk_add_user_groups_concurrent_duplicate_skips_gracefully`, `test_bulk_add_user_groups_recount_reads_only_this_group_and_the_requested_ids`)
 - **INV-GRP-7.** Every requested device id is resolved before anything is inserted. When
   any id names no device the request answers 422 `Devices not found: <ids>` (every
   unknown id, sorted, comma separated) and no device in that request is added: the
@@ -988,6 +995,12 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   description could not be cleared). \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`update_device_group`); `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`DeviceGroupDetailPage`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_update_device_group_blank_description_from_the_form_clears_it`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_partial`, `test_update_device_group_explicit_null_description_clears_it`); `frontend/src/test/pages/DeviceGroupDetailPage.test.tsx` (`sends null for a cleared description on edit, which the server stores as cleared (#1654)`)
+- **INV-GRP-19.** Create records the caller's id as `created_by` and leaves
+  `modified_by` null; an update records the caller's id as `modified_by`, and an update
+  that changes a stored value advances `updated_at`; a grant records the granting
+  caller's id as `assigned_by`, which the group detail and the by-device lookup answer. \
+  Enforced in: `services/inventory/app/routers/device_groups.py` (`create_device_group_endpoint`, `update_device_group_endpoint`, `bulk_add_user_groups_endpoint`); `services/inventory/app/services/device_group_service.py` (`create_device_group`, `update_device_group`, `bulk_add_user_groups`); `services/inventory/app/models/device_group.py` (`DeviceGroup`, `DeviceGroupPermission`) \
+  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_group_create_update_and_grant_stamp_each_actor`)
 
 **Out of scope.** User groups and their membership are the auth service's
 (`identity-and-access.md`). Cabling's device-group boundary check on connections calls
@@ -1071,6 +1084,11 @@ download, delete); routes under `/drivers`. The package format is in
   used to be ignored, so a description could not be cleared). \
   Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`); `services/inventory/app/routers/drivers.py` (`update_driver_metadata`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`, `test_update_driver_explicit_null_description_clears_it`, `test_update_driver_omitted_description_is_kept`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`)
+- **INV-DRV-24.** An upload leaves the package's `modified_by` null; a metadata update
+  records the caller's id as `modified_by`, and an update that changes a stored value
+  advances `updated_at`. \
+  Enforced in: `services/inventory/app/routers/drivers.py` (`update_driver_metadata`); `services/inventory/app/services/driver_service.py` (`create_driver`, `update_driver`); `services/inventory/app/models/driver_package.py` (`DriverPackage`) \
+  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`)
 - **INV-DRV-11.** Changing a package's connection type re-checks the templates that use
   it against INV-TPL-13: a change to `Hypervisor` while a device template uses the
   package answers 409 `Cannot change connection_type: device templates use this driver,
@@ -1220,6 +1238,13 @@ under `/hypervisors`.
   absent or unchanged. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_without_secret_change_skips_validation`, `test_update_hypervisor_can_clear_description`)
+- **INV-HYP-16.** A hypervisor has no creator field. Create records the caller's id as
+  `modified_by`, so a new hypervisor names its creator there, where a new device,
+  template, driver package, or device group leaves `modified_by` null (INV-DEV-5,
+  INV-TPL-30, INV-DRV-24, INV-GRP-19). An update records the caller's id as
+  `modified_by`, and an update that changes a stored value advances `updated_at`. \
+  Enforced in: `services/inventory/app/routers/hypervisors.py` (`create_new_hypervisor`, `update_hypervisor_by_id`); `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `update_hypervisor`); `services/inventory/app/models/hypervisor.py` (`Hypervisor`) \
+  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`)
 - **INV-HYP-6.** An update that changes `secret_id` validates the new one as INV-HYP-3
   and INV-HYP-4. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`) \

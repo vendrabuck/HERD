@@ -191,7 +191,10 @@ async def test_summary_reads_only_this_devices_jobs_and_their_own_versions(clien
 async def test_summary_null_description_takes_no_slot_under_the_cap(client):
     """CFG-JOB-14: twenty distinct labels plus a job whose version has no description
     answer all twenty labels; the unlabeled job is counted but holds none of the
-    twenty name slots (seeded first, so it would be read first)."""
+    twenty name slots. On correct code the test passes in any row order. It can tell
+    a query that lets the null into the capped read from a correct one only when the
+    engine reads the unlabeled job among the first twenty; it is seeded first, and
+    SQLite reads it first, an order no SQL standard promises."""
     device_id = uuid.uuid4()
     async with TestSessionLocal() as db:
         await _seed_job(db, device_id, description=None, version_number=1)

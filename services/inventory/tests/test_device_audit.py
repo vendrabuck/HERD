@@ -1,13 +1,16 @@
-"""Audit fields on every write: the actor stamps and `updated_at`.
+"""Audit fields on writes: the actor stamps and `updated_at`.
 
 The service-level tests at the top pin `create_device` and `update_device`. The
-route tests below pin the same rule for every resource through the API: each write
-stamps the acting user (`created_by`, `modified_by`, `assigned_by`, `author_name`,
-and the denormalized names) and advances `updated_at` (INV-DEV-5, INV-DEV-10,
-INV-GRP-11, INV-HYP-5, INV-TPL-18, CFG-VER-1, CFG-JOB-7). Two different users act,
-so a write that dropped its actor cannot pass on the creator's stamp, and every row
-is set to a fixed past `updated_at` before the write, since SQLite's `now()` has
-one-second resolution.
+route tests below pin the stamps through the API: the acting user (`created_by`,
+`modified_by`, `assigned_by`, `author_name`, and the denormalized names) on the
+writes of devices, templates, drivers, hypervisors, groups and grants, config
+versions and apply jobs, and the bulk import, and `updated_at` advancing on an
+update (INV-DEV-5, INV-DEV-10, INV-TPL-30, INV-DRV-24, INV-HYP-16, INV-GRP-19,
+CFG-VER-1, CFG-JOB-7). Where a resource records an actor, a second user makes the
+later write, so a write that dropped its actor cannot pass on the creator's stamp.
+Where an update's `updated_at` is checked, the row is first set to a fixed past
+instant, since SQLite's `now()` has one-second resolution. Ports record no actor,
+and config versions and apply jobs have no `updated_at`.
 """
 
 import io
@@ -294,8 +297,9 @@ async def _post_device(client, template_id: str | None = None) -> dict:
 
 @pytest.mark.asyncio
 async def test_device_create_and_update_stamp_each_actor_through_the_api(client):
-    """INV-DEV-5 and INV-DEV-10: the creator is recorded on create and kept on update;
-    the editor, a different user, is recorded on update; both are read back."""
+    """INV-DEV-5 and INV-DEV-10: the creator is recorded on create, with no modifier,
+    and kept on update; the editor, a different user, is recorded on update, which
+    advances `updated_at`; both are read back."""
     created = await _post_device(client)
     assert created["created_by"] == CREATOR["sub"]
     assert created["created_by_name"] == "alice"
@@ -317,8 +321,10 @@ async def test_device_create_and_update_stamp_each_actor_through_the_api(client)
 
 @pytest.mark.asyncio
 async def test_template_driver_and_hypervisor_updates_stamp_the_editor(client):
-    """A template, driver, or hypervisor update records the editor as `modified_by`
-    and advances `updated_at`; the read after the write answers the stored value."""
+    """INV-TPL-30, INV-DRV-24, INV-HYP-16: a template or driver create leaves
+    `modified_by` null, and a hypervisor create records the creator there. An update by
+    another user records the editor as `modified_by` and advances `updated_at`; the
+    read after the write answers the stored value."""
     template = await _post_template(client)
     driver = await _post_driver(client)
     # The secret-existence call shares httpx.AsyncClient with the test client, so
@@ -367,6 +373,8 @@ async def test_template_driver_and_hypervisor_updates_stamp_the_editor(client):
 
 @pytest.mark.asyncio
 async def test_port_update_advances_updated_at(client):
+    """A port records no actor; an update advances its `updated_at` from a fixed past
+    instant."""
     template = await _post_template(client)
     device = await _post_device(client, template["id"])
     port_template = await client.post(
@@ -402,10 +410,10 @@ async def test_port_update_advances_updated_at(client):
 
 @pytest.mark.asyncio
 async def test_group_create_update_and_grant_stamp_each_actor(client):
-    """A group records its creator; an update by another user records that user as
-    `modified_by` and advances `updated_at` on the update answer, the list, and the
-    detail; a grant records the granting user as `assigned_by` on the detail and on
-    the by-device lookup."""
+    """INV-GRP-19: a group records its creator and no modifier; an update by another
+    user records that user as `modified_by` and advances `updated_at` on the update
+    answer, the list, and the detail; a grant records the granting user as
+    `assigned_by` on the detail and on the by-device lookup."""
     created = await client.post("/device-groups", json={"name": _next("grp")})
     assert created.status_code == 201, created.text
     group = created.json()
@@ -445,8 +453,9 @@ async def test_group_create_update_and_grant_stamp_each_actor(client):
 
 @pytest.mark.asyncio
 async def test_config_version_restore_and_schedule_stamp_the_acting_user(client):
-    """CFG-VER-1, CFG-VER-9, CFG-JOB-7: a version created by one user and restored by
-    another names the restorer as its author; a job names its scheduler."""
+    """CFG-VER-1 and CFG-JOB-7: a version names its creator and a job its scheduler. A
+    restore (CFG-VER-9) by another user names the restorer as the new version's
+    author."""
     device = await _post_device(client)
     created = await client.post(
         f"/devices/{device['id']}/config-versions", json={"config": {"vlan": 10}}
@@ -490,9 +499,12 @@ async def _import(client, resource: str, items: list) -> dict:
 @pytest.mark.asyncio
 async def test_bulk_import_stamps_the_importing_user(client):
     """A device the import creates names the importer as creator; a device and a
-    template the import updates name the importer as modifier, not the creator."""
+    template the import updates name the importer as modifier, not the creator, and
+    advance `updated_at` from a fixed past instant."""
     template = await _post_template(client)
     existing = await _post_device(client, template["id"])
+    await _backdate(Device, existing["id"])
+    await _backdate(DeviceTemplate, template["id"])
 
     _act_as(EDITOR)
     report = await _import(
@@ -520,6 +532,7 @@ async def test_bulk_import_stamps_the_importing_user(client):
     old = devices[existing["name"]]
     assert (old["created_by"], old["created_by_name"]) == (CREATOR["sub"], "alice")
     assert (old["modified_by"], old["modified_by_name"]) == (EDITOR["sub"], "bob")
+    assert _after_past(old["updated_at"])
 
     row = (await client.get("/templates/export", params={"format": "json"})).json()["items"]
     row = [dict(r, description="imported") for r in row if r["name"] == template["name"]]
@@ -528,3 +541,4 @@ async def test_bulk_import_stamps_the_importing_user(client):
     after = (await client.get(f"/templates/{template['id']}")).json()
     assert after["description"] == "imported"
     assert after["modified_by"] == EDITOR["sub"]
+    assert _after_past(after["updated_at"])

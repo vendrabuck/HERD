@@ -1,3 +1,4 @@
+import inspect
 import io
 import uuid
 from unittest.mock import AsyncMock, patch
@@ -6,10 +7,14 @@ import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.services import auth_groups
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+
+# Read before any test patches the function: a recorded call is bound to it.
+_FETCH_NAMES_SIGNATURE = inspect.signature(auth_groups.fetch_user_group_names)
 
 engine = create_async_engine(TEST_DATABASE_URL, echo=False)
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -946,9 +951,10 @@ async def test_device_groups_for_device_resolves_names(mock_names, client):
     )
     assert resp.status_code == 200
     mock_names.assert_awaited_once()
-    asked, authorization = mock_names.await_args.args
-    assert sorted(asked) == sorted([ug_id, ug_b, ug_c])
-    assert authorization == "Bearer t"
+    # Bound to the real signature, so a positional or a keyword call reads the same.
+    call = _FETCH_NAMES_SIGNATURE.bind(*mock_names.await_args.args, **mock_names.await_args.kwargs)
+    assert sorted(call.arguments["user_group_ids"]) == sorted([ug_id, ug_b, ug_c])
+    assert call.arguments["authorization"] == "Bearer t"
     by_name = {g["name"]: g for g in resp.json()}
     assert set(by_name) == {"FmtGroup", "FmtSecond"}
     first = by_name["FmtGroup"]["user_groups"]

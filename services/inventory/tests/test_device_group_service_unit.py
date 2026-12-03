@@ -597,6 +597,21 @@ async def test_bulk_add_takes_only_the_added_devices_out_of_no_pool():
 
 
 @pytest.mark.asyncio
+async def test_bulk_add_into_no_pool_keeps_the_new_memberships():
+    """INV-GRP-5, the other half: adding devices to `No Pool` itself removes nothing
+    from it. The new rows stay and are reported added, and a device's membership of
+    another group stays too."""
+    async with TestSessionLocal() as db:
+        no_pool = (await create_device_group(db, "No Pool", "Default")).id
+        lab = (await create_device_group(db, "Lab1", None)).id
+        d1, d2, d3 = await _devices(db, 3)
+        await _seed_memberships(db, [(lab, d1), (no_pool, d3)])
+
+        assert await bulk_add_devices(db, no_pool, [d1, d2]) == (2, 0)
+        assert await _memberships(db) == {(lab, d1), (no_pool, d1), (no_pool, d2), (no_pool, d3)}
+
+
+@pytest.mark.asyncio
 async def test_bulk_add_skips_only_a_membership_of_this_group():
     """INV-GRP-4 and INV-GRP-9: the already-a-member check reads this group's rows
     only, so a device or user group that belongs to another group is still added
@@ -657,8 +672,8 @@ async def test_bulk_add_devices_recount_reads_only_this_group_and_the_requested_
 
 @pytest.mark.asyncio
 async def test_bulk_add_user_groups_recount_reads_only_this_group_and_the_requested_ids():
-    """INV-GRP-6 for grants: the recount reads this group's grants for the requested
-    user groups only."""
+    """INV-GRP-6 for a grant: after the conflict the answer is recounted from this
+    group's grants for the requested user groups only."""
     async with TestSessionLocal() as db:
         g = (await create_device_group(db, "G", None)).id
         other = (await create_device_group(db, "Other", None)).id

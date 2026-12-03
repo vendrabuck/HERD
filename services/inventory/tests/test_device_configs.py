@@ -9,7 +9,7 @@ import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -1676,3 +1676,121 @@ async def test_cancel_changes_only_the_named_job(client):
     assert resp.status_code == 204
     assert await _job_status(job_id) == "cancelled"
     assert await _job_status(other_job_id) == "pending"
+
+
+# ---- a version of another device answers as an unknown version ----
+#
+# The inventory routes that take a device id and the id of a row a device owns are
+# the five below, the diff taking two version ids. Every other route that names a
+# port or an apply job takes that id alone, with no device id beside it, and no
+# request body or import file carries the id of a version, a job, or a port.
+
+
+async def _config_ledger() -> dict[str, list[dict]]:
+    """Every column of every device, config version, and apply job row."""
+    from app.models.device import Device  # noqa: PLC0415
+    from app.models.device_config_apply_job import DeviceConfigApplyJob  # noqa: PLC0415
+    from app.models.device_config_version import DeviceConfigVersion  # noqa: PLC0415
+    from sqlalchemy import select  # noqa: PLC0415
+
+    ledger = {}
+    async with TestSessionLocal() as session:
+        for model in (Device, DeviceConfigVersion, DeviceConfigApplyJob):
+            rows = (await session.execute(select(model))).unique().scalars().all()
+            columns = [c.key for c in model.__table__.columns]
+            ledger[model.__tablename__] = sorted(
+                ({c: getattr(row, c) for c in columns} for row in rows),
+                key=lambda r: str(r["id"]),
+            )
+    return ledger
+
+
+_VERSION_PATH = "/devices/{device}/config-versions/{version}"
+_DIFF_PATH = "/devices/{device}/config-versions/diff?from={a}&to={b}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "body", "own_status"),
+    [
+        pytest.param("GET", _VERSION_PATH, None, 200, id="read"),
+        pytest.param(
+            "GET",
+            _DIFF_PATH.format(device="{device}", a="{version}", b="{own}"),
+            None,
+            200,
+            id="diff-from",
+        ),
+        pytest.param(
+            "GET",
+            _DIFF_PATH.format(device="{device}", a="{own}", b="{version}"),
+            None,
+            200,
+            id="diff-to",
+        ),
+        pytest.param("POST", _VERSION_PATH + "/restore", {}, 201, id="restore"),
+        pytest.param("POST", _VERSION_PATH + "/apply", None, 200, id="apply"),
+        pytest.param("POST", _VERSION_PATH + "/schedule", "schedule", 201, id="schedule"),
+    ],
+)
+async def test_a_version_of_another_device_answers_as_an_unknown_version(
+    client, method, path, body, own_status
+):
+    """CFG-AUTH-8, CFG-VER-7, CFG-VER-8: a route that takes a device id and a config
+    version id answers a version of another device exactly as an unknown version id,
+    404 `Config version not found`, and changes no device, version, or apply-job row
+    of either device and calls execution never. The same version under its own device
+    is answered, so the 404 is about which device the version belongs to."""
+    device = await _create_device(client)
+    sibling = await _sibling_device(client, device)
+    own = (
+        await client.post(f"/devices/{device}/config-versions", json={"config": {"vlan": 1}})
+    ).json()["id"]
+    foreign = (
+        await client.post(f"/devices/{sibling}/config-versions", json={"config": {"vlan": 2}})
+    ).json()["id"]
+    # A pending job on each device, so a write to either device's jobs would show.
+    await _schedule_job(client, device)
+    await _schedule_job(client, sibling)
+
+    async def call(device_id: str, version_id: str, own_id: str):
+        url = path.format(device=device_id, version=version_id, own=own_id)
+        if method == "GET":
+            return await client.get(url)
+        json = {"scheduled_for": _future()} if body == "schedule" else body
+        return await client.post(url, json=json, headers={"Authorization": "Bearer t"})
+
+    executed: list[dict] = []
+
+    class RecordingClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json, headers=None):
+            executed.append(json)
+            return Response(200, json={"id": str(uuid.uuid4()), "status": "SUCCESS"})
+
+    before = await _config_ledger()
+    with (
+        patch("app.routers.device_configs.httpx.AsyncClient", lambda **kw: RecordingClient()),
+        patch(
+            "app.routers.device_configs.published_schema_for_device",
+            new=AsyncMock(return_value=None),
+        ) as schema_read,
+    ):
+        crossed = await call(device, foreign, own)
+        unknown = await call(device, str(uuid.uuid4()), own)
+        assert (crossed.status_code, crossed.json()) == (
+            404,
+            {"detail": "Config version not found"},
+        )
+        assert (unknown.status_code, unknown.json()) == (crossed.status_code, crossed.json())
+        assert await _config_ledger() == before
+        assert executed == []
+        schema_read.assert_not_awaited()
+
+        answered = await call(sibling, foreign, foreign)
+    assert answered.status_code == own_status, answered.text

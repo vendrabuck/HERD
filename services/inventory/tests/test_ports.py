@@ -1,5 +1,6 @@
 import io
 import uuid
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -896,41 +897,129 @@ async def test_bulk_create_ports_last_name_exactly_at_column_width_is_accepted(c
     assert len(resp.json()[0]["name"]) == 255
 
 
+# Two distinct past instants for a port's times, so a read that swapped or
+# defaulted either one cannot pass.
+_PORT_CREATED = datetime(2020, 1, 1, 8, 0, 0)
+_PORT_UPDATED = datetime(2021, 6, 1, 9, 30, 0)
+_PORT_ICON = "data:image/png;base64,UE9SVA=="
+
+
+def _naive_utc(stamp: str | datetime) -> datetime:
+    parsed = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _port_fields(body: dict, keys) -> dict:
+    """The response's value for each expected key, its two times as naive UTC."""
+    fields = {k: body[k] for k in keys}
+    for key in ("created_at", "updated_at"):
+        fields[key] = _naive_utc(fields[key])
+    return fields
+
+
+async def _stored_port_times(port_id: str) -> dict:
+    from app.models.port import Port  # noqa: PLC0415
+
+    async with TestSessionLocal() as db:
+        port = await db.get(Port, uuid.UUID(port_id))
+        return {
+            "created_at": _naive_utc(port.created_at),
+            "updated_at": _naive_utc(port.updated_at),
+        }
+
+
+async def _set_port_times(port_id: str, created_at: datetime, updated_at: datetime) -> None:
+    from app.models.port import Port  # noqa: PLC0415
+    from sqlalchemy import update  # noqa: PLC0415
+
+    async with TestSessionLocal() as db:
+        await db.execute(
+            update(Port)
+            .where(Port.id == uuid.UUID(port_id))
+            .values(created_at=created_at, updated_at=updated_at)
+        )
+        await db.commit()
+
+
 @pytest.mark.asyncio
-async def test_every_port_read_answers_its_templates_icon_and_exclusive_flag(client):
-    """A port response carries its template's name, icon, and exclusive flag as stored,
-    on every route that answers a port. The template is non-exclusive and has an
-    icon, so a field left at its schema default cannot pass."""
-    dev_id = await _create_device(client, await _create_device_template(client))
+async def test_every_port_read_answers_every_stored_field(client):
+    """A port response answers every field of the port as stored (id, name, device,
+    template, `field_data`, both times) and its template's name, icon, and exclusive
+    flag, on every route that answers a port: create, bulk create, the single read,
+    the device's list, and update. The template is non-exclusive and has an icon, so a
+    field left at its schema default cannot pass; another device's port is present, so
+    a read that crossed devices would show."""
+    dt_id = await _create_device_template(client)
+    dev_id = await _create_device(client, dt_id)
     template = await client.post(
         "/templates",
         json={
             **PORT_TEMPLATE_PAYLOAD,
             "name": "Shared Port",
-            "icon": "data:image/png;base64,UE9SVA==",
+            "icon": _PORT_ICON,
             "exclusive": False,
         },
     )
     assert template.status_code == 201, template.text
     pt_id = template.json()["id"]
+    other_id = await _create_other_device(client, dt_id)
+    other = await client.post(
+        f"/devices/{other_id}/ports",
+        json={"name": "Other0/1", "template_id": pt_id, "field_data": {"speed": "25G"}},
+    )
+    assert other.status_code == 201, other.text
+
     created = await client.post(f"/devices/{dev_id}/ports", json=_port_payload(pt_id))
     assert created.status_code == 201, created.text
     port_id = created.json()["id"]
+    expected = {
+        "id": port_id,
+        "name": "GigE0/1",
+        "device_id": dev_id,
+        "template_id": pt_id,
+        "template_name": "Shared Port",
+        "template_icon": _PORT_ICON,
+        "exclusive": False,
+        "field_data": {"speed": "1G", "duplex": "full", "enabled": True},
+    }
+    assert _port_fields(created.json(), [*expected, "created_at", "updated_at"]) == {
+        **expected,
+        **await _stored_port_times(port_id),
+    }
+
     bulk = await client.post(
         f"/devices/{dev_id}/ports/bulk", json=_bulk_payload(pt_id, instances=1)
     )
     assert bulk.status_code == 201, bulk.text
-    updated = await client.put(f"/ports/{port_id}", json={"field_data": {"speed": "10G"}})
-    assert updated.status_code == 200, updated.text
+    bulk_port = bulk.json()[0]
+    assert _port_fields(bulk_port, [*expected, "created_at", "updated_at"]) == {
+        **expected,
+        "id": bulk_port["id"],
+        "name": "GigE0/1/1",
+        "field_data": {"speed": "1G"},
+        **await _stored_port_times(bulk_port["id"]),
+    }
 
+    await _set_port_times(port_id, _PORT_CREATED, _PORT_UPDATED)
+    expected = {**expected, "created_at": _PORT_CREATED, "updated_at": _PORT_UPDATED}
+    listed = (await client.get(f"/devices/{dev_id}/ports")).json()
+    assert sorted(p["name"] for p in listed) == ["GigE0/1", "GigE0/1/1"]
     reads = {
-        "create": created.json(),
-        "bulk": bulk.json()[0],
         "get": (await client.get(f"/ports/{port_id}")).json(),
-        "list": next(p for p in (await client.get(f"/devices/{dev_id}/ports")).json()),
-        "update": updated.json(),
+        "list": next(p for p in listed if p["id"] == port_id),
     }
     for where, body in reads.items():
-        assert body["template_name"] == "Shared Port", where
-        assert body["template_icon"] == "data:image/png;base64,UE9SVA==", where
-        assert body["exclusive"] is False, where
+        assert _port_fields(body, expected) == expected, where
+
+    updated = await client.put(f"/ports/{port_id}", json={"field_data": {"speed": "10G"}})
+    assert updated.status_code == 200, updated.text
+    stored = await _stored_port_times(port_id)
+    assert stored["created_at"] == _PORT_CREATED
+    assert stored["updated_at"] > _PORT_UPDATED
+    assert _port_fields(updated.json(), expected) == {
+        **expected,
+        "field_data": {"speed": "10G"},
+        **stored,
+    }

@@ -315,7 +315,7 @@ and `user_has_manage_or_owns_active_reservation` in
   Create looks up the device, and apply and schedule the device and the version, before
   the authorization check; restore checks authorization between the two lookups. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`_load_device`, `_load_version`, `create_config_version`, `restore_config_version`, `apply_config_version`); `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_for_unknown_device`, `test_restore_not_found`, `test_schedule_apply_job_unknown_version`); `services/inventory/tests/test_router_edge_cases.py` (`test_schedule_unknown_device_404`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_for_unknown_device`, `test_restore_not_found`, `test_schedule_apply_job_unknown_version`, `test_a_version_of_another_device_answers_as_an_unknown_version`); `services/inventory/tests/test_router_edge_cases.py` (`test_schedule_unknown_device_404`)
 
 **Out of scope.** The acl grant model and its check routes (`identity-and-access.md`);
 how reservations answers `GET /internal/active` (`reservations.md`). The assistant's
@@ -372,17 +372,18 @@ internal route of section 7.
 - **CFG-VER-7.** The detail answers one version with its `config`; a version id that is
   unknown or belongs to another device is 404 `Config version not found`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`get_config_version`, `_load_version`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_get_config_version_detail`, `test_get_config_version_not_found`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_get_config_version_detail`, `test_get_config_version_not_found`, `test_a_version_of_another_device_answers_as_an_unknown_version`)
 - **CFG-VER-8.** The diff needs both `from` and `to`, each a version of this device
   (404 otherwise), and answers `{version_a, version_b, diff}`, a unified diff of the two
   configs written as JSON with sorted keys and two-space indent, labelled `v<N>`; two
   identical configs give an empty string. \
-  Enforced in: `services/inventory/app/routers/device_configs.py` (`diff_config_versions`); `services/inventory/app/services/config_diff.py` (`render_unified_diff`, `_canonicalize`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_diff_config_versions`, `test_diff_with_same_versions`)
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`diff_config_versions`, `_load_version`); `services/inventory/app/services/config_diff.py` (`render_unified_diff`, `_canonicalize`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_diff_config_versions`, `test_diff_with_same_versions`, `test_a_version_of_another_device_answers_as_an_unknown_version`)
 - **CFG-VER-9.** A restore writes a new version that copies the source's `config` and
-  `connection_type` and records `restored_from_id`, and answers 201. \
+  `connection_type`, records `restored_from_id`, and records the restoring caller as
+  `created_by` and `author_name` the way a create does (CFG-VER-1), and answers 201. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`restore_config_version`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_restore_creates_new_version`); `tests/e2e/test_flows_effects_playwright.py` (`test_device_config_version_cycle`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_restore_creates_new_version`); `tests/e2e/test_flows_effects_playwright.py` (`test_device_config_version_cycle`); `services/inventory/tests/test_device_audit.py` (`test_config_version_restore_and_schedule_stamp_the_acting_user`)
 - **CFG-VER-10.** A restore without a `description` gets `Restored from v<N>`, N being
   the source's number; a given `description` is kept as sent. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`restore_config_version`) \
