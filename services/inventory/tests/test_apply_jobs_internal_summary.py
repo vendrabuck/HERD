@@ -154,3 +154,59 @@ async def test_summary_requires_internal_token(client):
         headers={"X-Internal-Token": "wrong-token"},
     )
     assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_summary_reads_only_this_devices_jobs_and_their_own_versions(client):
+    """CFG-JOB-14: the count and the names come from this device's jobs, each joined
+    to the version that job applies. Another device's job and a version of this
+    device that no job applies stay out of both."""
+    device_id, other_device = uuid.uuid4(), uuid.uuid4()
+    async with TestSessionLocal() as db:
+        await _seed_job(db, device_id, description="mine", version_number=1)
+        await _seed_job(db, other_device, description="theirs", version_number=1)
+        await _seed_job(db, other_device, description="theirs-too", version_number=2)
+        db.add(
+            DeviceConfigVersion(
+                device_id=device_id,
+                version_number=2,
+                connection_type="Management",
+                config={},
+                description="draft never applied",
+                created_by=uuid.uuid4(),
+                author_name="tester",
+            )
+        )
+        await db.commit()
+
+    resp = await client.get(
+        f"/devices/{device_id}/apply-jobs/internal",
+        headers={"X-Internal-Token": TOKEN},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"count": 1, "names": ["mine"]}
+
+
+@pytest.mark.asyncio
+async def test_summary_null_description_takes_no_slot_under_the_cap(client):
+    """CFG-JOB-14: twenty distinct labels plus a job whose version has no description
+    answer all twenty labels; the unlabeled job is counted but holds none of the
+    twenty name slots. On correct code the test passes in any row order. It can tell
+    a query that lets the null into the capped read from a correct one only when the
+    engine reads the unlabeled job among the first twenty; it is seeded first, and
+    SQLite reads it first, an order no SQL standard promises."""
+    device_id = uuid.uuid4()
+    async with TestSessionLocal() as db:
+        await _seed_job(db, device_id, description=None, version_number=1)
+        for i in range(20):
+            await _seed_job(db, device_id, description=f"label-{i:02d}", version_number=i + 2)
+        await db.commit()
+
+    resp = await client.get(
+        f"/devices/{device_id}/apply-jobs/internal",
+        headers={"X-Internal-Token": TOKEN},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["count"] == 21
+    assert sorted(body["names"]) == [f"label-{i:02d}" for i in range(20)]

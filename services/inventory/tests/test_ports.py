@@ -1,5 +1,6 @@
 import io
 import uuid
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -238,9 +239,15 @@ async def test_list_ports(client):
             "field_data": {"speed": "10G"},
         },
     )
+    other_id = await _create_other_device(client, dt_id)
+    await client.post(
+        f"/devices/{other_id}/ports",
+        json={"name": "Other0/1", "template_id": pt_id, "field_data": {"speed": "1G"}},
+    )
     resp = await client.get(f"/devices/{dev_id}/ports")
     assert resp.status_code == 200
-    assert len(resp.json()) == 2
+    assert sorted(p["name"] for p in resp.json()) == ["GigE0/1", "GigE0/2"]
+    assert {p["device_id"] for p in resp.json()} == {dev_id}
 
 
 @pytest.mark.asyncio
@@ -440,8 +447,25 @@ async def test_create_port_invalid_dropdown_value(client):
     assert "speed" in resp.json()["detail"]
 
 
+async def _create_other_device(client, template_id: str, name: str = "FW-OTHER") -> str:
+    resp = await client.post(
+        "/devices",
+        json={
+            "name": name,
+            "template_id": template_id,
+            "topology_type": "PHYSICAL",
+            "field_data": {"model": "EX3300"},
+        },
+    )
+    assert resp.status_code == 201
+    return resp.json()["id"]
+
+
 @pytest.mark.asyncio
 async def test_create_port_device_not_found(client):
+    """An unknown device id is 404 even while another device exists: the lookup is
+    by the path's id, never whichever device the table holds."""
+    await _create_other_device(client, await _create_device_template(client))
     pt_id = await _create_port_template(client)
     resp = await client.post(
         f"/devices/{uuid.uuid4()}/ports",
@@ -650,7 +674,12 @@ async def test_delete_port_template_blocked_by_ports(client):
 
 @pytest.mark.asyncio
 async def test_list_ports_nonexistent_device_returns_empty(client):
-    """GET /devices/{random-uuid}/ports returns 200 with empty list."""
+    """GET /devices/{random-uuid}/ports returns 200 with empty list, while another
+    device holds a port."""
+    dt_id = await _create_device_template(client)
+    dev_id = await _create_device(client, dt_id)
+    pt_id = await _create_port_template(client)
+    await client.post(f"/devices/{dev_id}/ports", json=_port_payload(pt_id))
     resp = await client.get(f"/devices/{uuid.uuid4()}/ports")
     assert resp.status_code == 200
     assert resp.json() == []
@@ -793,6 +822,7 @@ async def test_bulk_create_ports_missing_required_field(client):
 
 @pytest.mark.asyncio
 async def test_bulk_create_ports_device_not_found(client):
+    await _create_other_device(client, await _create_device_template(client))
     pt_id = await _create_port_template(client)
     resp = await client.post(
         f"/devices/{uuid.uuid4()}/ports/bulk",
@@ -865,3 +895,131 @@ async def test_bulk_create_ports_last_name_exactly_at_column_width_is_accepted(c
     )
     assert resp.status_code == 201, resp.text
     assert len(resp.json()[0]["name"]) == 255
+
+
+# Two distinct past instants for a port's times, so a read that swapped or
+# defaulted either one cannot pass.
+_PORT_CREATED = datetime(2020, 1, 1, 8, 0, 0)
+_PORT_UPDATED = datetime(2021, 6, 1, 9, 30, 0)
+_PORT_ICON = "data:image/png;base64,UE9SVA=="
+
+
+def _naive_utc(stamp: str | datetime) -> datetime:
+    parsed = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _port_fields(body: dict, keys) -> dict:
+    """The response's value for each expected key, its two times as naive UTC."""
+    fields = {k: body[k] for k in keys}
+    for key in ("created_at", "updated_at"):
+        fields[key] = _naive_utc(fields[key])
+    return fields
+
+
+async def _stored_port_times(port_id: str) -> dict:
+    from app.models.port import Port  # noqa: PLC0415
+
+    async with TestSessionLocal() as db:
+        port = await db.get(Port, uuid.UUID(port_id))
+        return {
+            "created_at": _naive_utc(port.created_at),
+            "updated_at": _naive_utc(port.updated_at),
+        }
+
+
+async def _set_port_times(port_id: str, created_at: datetime, updated_at: datetime) -> None:
+    from app.models.port import Port  # noqa: PLC0415
+    from sqlalchemy import update  # noqa: PLC0415
+
+    async with TestSessionLocal() as db:
+        await db.execute(
+            update(Port)
+            .where(Port.id == uuid.UUID(port_id))
+            .values(created_at=created_at, updated_at=updated_at)
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_every_port_read_answers_every_stored_field(client):
+    """A port response answers every field of the port as stored (id, name, device,
+    template, `field_data`, both times) and its template's name, icon, and exclusive
+    flag, on every route that answers a port: create, bulk create, the single read,
+    the device's list, and update. The template is non-exclusive and has an icon, so a
+    field left at its schema default cannot pass; another device's port is present, so
+    a read that crossed devices would show."""
+    dt_id = await _create_device_template(client)
+    dev_id = await _create_device(client, dt_id)
+    template = await client.post(
+        "/templates",
+        json={
+            **PORT_TEMPLATE_PAYLOAD,
+            "name": "Shared Port",
+            "icon": _PORT_ICON,
+            "exclusive": False,
+        },
+    )
+    assert template.status_code == 201, template.text
+    pt_id = template.json()["id"]
+    other_id = await _create_other_device(client, dt_id)
+    other = await client.post(
+        f"/devices/{other_id}/ports",
+        json={"name": "Other0/1", "template_id": pt_id, "field_data": {"speed": "25G"}},
+    )
+    assert other.status_code == 201, other.text
+
+    created = await client.post(f"/devices/{dev_id}/ports", json=_port_payload(pt_id))
+    assert created.status_code == 201, created.text
+    port_id = created.json()["id"]
+    expected = {
+        "id": port_id,
+        "name": "GigE0/1",
+        "device_id": dev_id,
+        "template_id": pt_id,
+        "template_name": "Shared Port",
+        "template_icon": _PORT_ICON,
+        "exclusive": False,
+        "field_data": {"speed": "1G", "duplex": "full", "enabled": True},
+    }
+    assert _port_fields(created.json(), [*expected, "created_at", "updated_at"]) == {
+        **expected,
+        **await _stored_port_times(port_id),
+    }
+
+    bulk = await client.post(
+        f"/devices/{dev_id}/ports/bulk", json=_bulk_payload(pt_id, instances=1)
+    )
+    assert bulk.status_code == 201, bulk.text
+    bulk_port = bulk.json()[0]
+    assert _port_fields(bulk_port, [*expected, "created_at", "updated_at"]) == {
+        **expected,
+        "id": bulk_port["id"],
+        "name": "GigE0/1/1",
+        "field_data": {"speed": "1G"},
+        **await _stored_port_times(bulk_port["id"]),
+    }
+
+    await _set_port_times(port_id, _PORT_CREATED, _PORT_UPDATED)
+    expected = {**expected, "created_at": _PORT_CREATED, "updated_at": _PORT_UPDATED}
+    listed = (await client.get(f"/devices/{dev_id}/ports")).json()
+    assert sorted(p["name"] for p in listed) == ["GigE0/1", "GigE0/1/1"]
+    reads = {
+        "get": (await client.get(f"/ports/{port_id}")).json(),
+        "list": next(p for p in listed if p["id"] == port_id),
+    }
+    for where, body in reads.items():
+        assert _port_fields(body, expected) == expected, where
+
+    updated = await client.put(f"/ports/{port_id}", json={"field_data": {"speed": "10G"}})
+    assert updated.status_code == 200, updated.text
+    stored = await _stored_port_times(port_id)
+    assert stored["created_at"] == _PORT_CREATED
+    assert stored["updated_at"] > _PORT_UPDATED
+    assert _port_fields(updated.json(), expected) == {
+        **expected,
+        "field_data": {"speed": "10G"},
+        **stored,
+    }
