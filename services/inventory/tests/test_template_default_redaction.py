@@ -6,7 +6,8 @@ A device created without a value for a password field inherits the field's
 of ``GET /templates`` or ``GET /templates/{id}`` returns ``********`` for a
 password field's non-empty default, an empty or null default and every
 non-password default are returned as stored, admin, superadmin, and internal
-reads return the clear value, and the stored sections are never rewritten.
+reads and the admin create and update answers return the clear value, and the
+stored sections are never rewritten.
 The helper is also exercised directly.
 """
 
@@ -167,6 +168,24 @@ async def test_admin_template_reads_return_password_defaults_in_clear(client, ov
     listed = await client.get("/templates")
     assert listed.status_code == 200
     _assert_clear(next(t for t in listed.json()["items"] if t["id"] == tid))
+
+
+@pytest.mark.asyncio
+async def test_admin_template_create_and_update_answer_password_defaults_in_clear(client):
+    """The create and update answers go to the admin who wrote the defaults, so they
+    hold them in clear, as the admin reads do."""
+    created = await client.post(
+        "/templates",
+        json={"name": "Shared credential port", "template_type": "port", "sections": _SECTIONS},
+    )
+    assert created.status_code == 201, created.text
+    _assert_clear(created.json())
+    updated = await client.put(
+        f"/templates/{created.json()['id']}", json={"description": "rack 4", "sections": _SECTIONS}
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["description"] == "rack 4"
+    _assert_clear(updated.json())
 
 
 @pytest.mark.asyncio

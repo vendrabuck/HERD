@@ -2717,3 +2717,259 @@ async def test_an_unexpected_row_failure_is_reported_without_its_text(client, mo
     assert _ROW_SENTINEL not in json.dumps(report)
     assert _ROW_SENTINEL not in caplog.text
     assert "bulk import row failed: RuntimeError" in caplog.text
+
+
+# The report and the export file are exact (INV-BULK-2, -7, -13 to -16, -19) ---------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource", ["devices", "templates"])
+@pytest.mark.parametrize(
+    "fmt, media", [("json", "application/json"), ("csv", "text/csv")], ids=["json", "csv"]
+)
+async def test_an_export_is_an_attachment_named_for_its_resource_and_format(
+    client, resource, fmt, media
+):
+    resp = await client.get(f"/{resource}/export", params={"format": fmt})
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-disposition"] == f'attachment; filename="{resource}.{fmt}"'
+    assert resp.headers["content-type"].split(";")[0] == media
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("GET", "/devices/export"),
+        ("GET", "/templates/export"),
+        ("POST", "/devices/import"),
+        ("POST", "/templates/import"),
+    ],
+)
+async def test_a_format_other_than_csv_or_json_is_refused_naming_the_parameter(
+    client, method, path
+):
+    """INV-BULK-19: the route's own query check answers, before any file is read."""
+    kwargs = {"params": {"format": "xml"}}
+    if method == "POST":
+        kwargs["files"] = {"file": ("x.xml", io.BytesIO(b"[]"), "text/plain")}
+    resp = await client.request(method, path, **kwargs)
+    assert resp.status_code == 422, resp.text
+    [item] = resp.json()["detail"]
+    assert (item["loc"], item["type"]) == (["query", "format"], "string_pattern_mismatch")
+
+
+@pytest.mark.asyncio
+async def test_the_json_device_export_is_exactly_the_versioned_document(client):
+    """INV-BULK-2: `{resource, version: 1, items}` with a two-space indent, each
+    enumeration written as its value."""
+    template = await _create_template(client)
+    await _create_device(client, template["id"], name="FW-01")
+    resp = await client.get("/devices/export", params={"format": "json"})
+    assert resp.status_code == 200, resp.text
+    assert resp.text == "\n".join(
+        [
+            "{",
+            '  "resource": "devices",',
+            '  "version": 1,',
+            '  "items": [',
+            "    {",
+            '      "name": "FW-01",',
+            '      "template_name": "Firewall",',
+            '      "topology_type": "PHYSICAL",',
+            '      "status": "AVAILABLE",',
+            '      "field_data": {',
+            '        "model": "EX3300",',
+            '        "rack": "A1"',
+            "      },",
+            '      "poll_interval_seconds": null',
+            "    }",
+            "  ]",
+            "}",
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_csv_device_export_writes_enumeration_values(client):
+    template = await _create_template(client)
+    await _create_device(client, template["id"], name="FW-01")
+    resp = await client.get("/devices/export", params={"format": "csv"})
+    assert resp.status_code == 200, resp.text
+    assert resp.text == (
+        "name,template_name,topology_type,status,field_data,poll_interval_seconds\r\n"
+        'FW-01,Firewall,PHYSICAL,AVAILABLE,"{""model"": ""EX3300"", ""rack"": ""A1""}",\r\n'
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_device_import_report_is_exact_and_each_row_names_its_device(client):
+    """INV-BULK-7, -9: one result per row in file order, every rejected row naming the
+    device it was about, and counts that add up (no importer reports `skip`)."""
+    template = await _create_template(client)
+    await _create_device(client, template["id"], name="FW-01")
+    items = [
+        {
+            "name": "new-1",
+            "template_name": "Firewall",
+            "topology_type": "PHYSICAL",
+            "field_data": {"model": "M"},
+            "poll_interval_seconds": 60,
+        },
+        {"name": "FW-01", "template_name": "Firewall", "status": "OFFLINE"},
+        {"name": "new-2", "template_name": "Firewall", "field_data": {"model": "M"}},
+        {"name": "new-3", "template_name": "Nope", "topology_type": "PHYSICAL"},
+        {"name": "new-4", "topology_type": "PHYSICAL"},
+    ]
+    report = await _post_import(client, "devices", items, dry_run=False)
+    assert report == {
+        "dry_run": False,
+        "total": 5,
+        "created": 1,
+        "updated": 1,
+        "skipped": 0,
+        "rejected": 3,
+        "rows": [
+            {"row": 0, "action": "create", "identity": "new-1", "reason": None},
+            {"row": 1, "action": "update", "identity": "FW-01", "reason": None},
+            {
+                "row": 2,
+                "action": "reject",
+                "identity": "new-2",
+                "reason": "missing required field: topology_type",
+            },
+            {
+                "row": 3,
+                "action": "reject",
+                "identity": "new-3",
+                "reason": "template not found by name: 'Nope'",
+            },
+            {
+                "row": 4,
+                "action": "reject",
+                "identity": "new-4",
+                "reason": "missing required field: template_name",
+            },
+        ],
+    }
+    created = await _device_by_name(client, "new-1")
+    assert (created["poll_interval_seconds"], created["field_data"]) == (60, {"model": "M"})
+    assert (await _device_by_name(client, "FW-01"))["status"] == "OFFLINE"
+
+
+async def _template_by_name(client, name: str) -> dict:
+    templates = (await client.get("/templates")).json()["items"]
+    return next(t for t in templates if t["name"] == name)
+
+
+@pytest.mark.asyncio
+async def test_a_template_import_report_is_exact_and_each_cell_lands(client):
+    """INV-BULK-7, -13, -14, -16: created rows keep `exclusive` (true unless the row
+    says otherwise), `icon`, `part_number`, and the poll interval; update rows apply
+    the exclusive and poll cells they carry and keep the poll interval when they carry
+    none; every rejected row names its template."""
+    await _create_named_driver(client, "Mgmt", "Management")
+    await _create_named_driver(client, "HvDrv", "Hypervisor")
+    await _create_template(client, name="Firewall")
+    kept = await client.post(
+        "/templates",
+        json={
+            "name": "Keeper",
+            "driver_id": (await _template_by_name(client, "Firewall"))["driver_id"],
+            "vendor": "V",
+            "model": "M",
+            "sections": _ONE_SECTION,
+            "poll_interval_seconds": 300,
+        },
+    )
+    assert kept.status_code == 201, kept.text
+    base = {"template_type": "device", "vendor": "V", "model": "M", "sections": _ONE_SECTION}
+    items = [
+        {
+            **base,
+            "name": "T-new",
+            "driver_name": "Mgmt",
+            "icon": "data:image/png;base64,QUJD",
+            "part_number": "PN-1",
+            "poll_interval_seconds": 120,
+        },
+        {**base, "name": "T-shared", "driver_name": "Mgmt", "exclusive": False},
+        {"name": "Firewall", "exclusive": "no", "poll_interval_seconds": 90},
+        {"name": "Keeper", "description": "kept poll"},
+        {**base, "name": "T-nodrv", "driver_name": "Nope"},
+        {**base, "name": "T-hv", "driver_name": "HvDrv"},
+        {**base, "name": "T-invalid"},
+    ]
+    report = await _post_import(client, "templates", items, dry_run=False)
+    assert report == {
+        "dry_run": False,
+        "total": 7,
+        "created": 2,
+        "updated": 2,
+        "skipped": 0,
+        "rejected": 3,
+        "rows": [
+            {"row": 0, "action": "create", "identity": "T-new", "reason": None},
+            {"row": 1, "action": "create", "identity": "T-shared", "reason": None},
+            {"row": 2, "action": "update", "identity": "Firewall", "reason": None},
+            {"row": 3, "action": "update", "identity": "Keeper", "reason": None},
+            {
+                "row": 4,
+                "action": "reject",
+                "identity": "T-nodrv",
+                "reason": "driver not found by name: 'Nope'",
+            },
+            {
+                "row": 5,
+                "action": "reject",
+                "identity": "T-hv",
+                "reason": "Device templates cannot use a Hypervisor-type driver",
+            },
+            {
+                "row": 6,
+                "action": "reject",
+                "identity": "T-invalid",
+                "reason": "row: Value error, Device templates must have a driver",
+            },
+        ],
+    }
+    new = await _template_by_name(client, "T-new")
+    assert (new["exclusive"], new["icon"], new["part_number"], new["poll_interval_seconds"]) == (
+        True,
+        "data:image/png;base64,QUJD",
+        "PN-1",
+        120,
+    )
+    assert (await _template_by_name(client, "T-shared"))["exclusive"] is False
+    updated = await _template_by_name(client, "Firewall")
+    assert (updated["exclusive"], updated["poll_interval_seconds"]) == (False, 90)
+    keeper = await _template_by_name(client, "Keeper")
+    assert (keeper["description"], keeper["poll_interval_seconds"]) == ("kept poll", 300)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_update_row_leaves_no_trace_once_a_later_row_commits(client):
+    """INV-BULK-7 on the real path: the device update sets its actor stamp before the
+    field check refuses the row, so only the importer's own rollback keeps that stamp
+    out of the next row's commit."""
+    template = await _create_template(client)
+    device = await _create_device(client, template["id"], name="FW-01")
+    assert (device["modified_by"], device["modified_by_name"]) == (None, None)
+    items = [
+        {"name": "FW-01", "template_name": "Firewall", "field_data": {"bogus": "x"}},
+        {
+            "name": "new-1",
+            "template_name": "Firewall",
+            "topology_type": "PHYSICAL",
+            "field_data": {"model": "M"},
+        },
+    ]
+    report = await _post_import(client, "devices", items, dry_run=False)
+    assert [(r["action"], r["identity"], r["reason"]) for r in report["rows"]] == [
+        ("reject", "FW-01", "Unknown fields: bogus"),
+        ("create", "new-1", None),
+    ]
+    after = (await client.get(f"/devices/{device['id']}")).json()
+    assert {
+        k: after[k] for k in ("modified_by", "modified_by_name", "field_data", "updated_at")
+    } == {k: device[k] for k in ("modified_by", "modified_by_name", "field_data", "updated_at")}

@@ -106,7 +106,7 @@ is no compare-and-swap and no lock, so the last writer wins (INV-STATUS-7).
   reservations, which uses it to write holds (`reservations.md`, RES-HOLD-1 and
   RES-HOLD-6). \
   Enforced in: `services/inventory/app/routers/devices.py` (`update_device_status_internal`); `services/inventory/app/services/inventory_service.py` (`set_device_status`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update`, `test_internal_status_update_to_available`, `test_internal_status_update_to_maintenance`, `test_internal_status_update_nonexistent_device`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update`, `test_internal_status_update_to_available`, `test_internal_status_update_to_maintenance`, `test_internal_status_update_nonexistent_device`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-STATUS-6.** When `HERD_FAULT_INJECTION` is on (`1`, `true`, `yes`, or `on`) and
   the device's name contains `__herd_fault_status__`, `POST /devices/{id}/status`
   answers 503 and writes nothing. With the variable unset, or for any other device, the
@@ -269,7 +269,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
 - **INV-TPL-3.** A template name is unique; a duplicate answers 409
   `Template with name '<name>' already exists`. \
   Enforced in: `services/inventory/app/services/template_service.py` (`create_template`, `_integrity_http_error`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_duplicate_name`); `services/inventory/tests/test_template_integrity_errors.py` (`test_create_duplicate_name_still_409`)
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_duplicate_name`); `services/inventory/tests/test_template_integrity_errors.py` (`test_create_duplicate_name_still_409`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
 - **INV-TPL-4.** A template has at least one section, and every section name is
   non-blank. \
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`, `validate_name_not_empty`) \
@@ -277,7 +277,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
 - **INV-TPL-5.** A field key is non-empty and contains only letters, digits, and
   underscores; keys are unique within one section. \
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_key_format`, `validate_unique_field_keys`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_invalid_field_key`, `test_create_template_duplicate_field_keys`); `services/inventory/tests/test_template_schema_validators.py` (`test_field_key_empty_rejected`)
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_invalid_field_key`, `test_create_template_duplicate_field_keys`); `services/inventory/tests/test_template_schema_validators.py` (`test_field_key_empty_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_duplicate_field_keys_are_refused_naming_only_the_repeats`)
 - **INV-TPL-6.** The same key may appear in two sections; device validation then treats
   it as one field defined by the later section. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
@@ -323,7 +323,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   `description`, `part_number`, `poll_interval_seconds`; a null on a NOT NULL field
   is INV-COL-5). An unknown id answers 404. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/services/template_service.py` (`update_template`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_update_template`, `test_update_template_icon`, `test_update_template_can_clear_part_number`, `test_update_template_can_clear_description`, `test_update_template_omitted_description_is_kept`, `test_update_template_not_found`); `services/inventory/tests/test_poll_interval.py` (`test_update_template_can_clear_poll_interval_to_null`)
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_update_template`, `test_update_template_icon`, `test_update_template_can_clear_part_number`, `test_update_template_can_clear_description`, `test_update_template_omitted_description_is_kept`, `test_update_template_not_found`); `services/inventory/tests/test_poll_interval.py` (`test_update_template_can_clear_poll_interval_to_null`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-TPL-16.** An update whose body names `driver_id` or `hypervisor_id` re-runs the
   create-time requirements of INV-TPL-9, INV-TPL-11, and INV-TPL-12 and the
   connection-type rule of INV-TPL-13 on the merged driver and hypervisor against the
@@ -449,7 +449,7 @@ deleted, and can be booked.
 - **INV-DEV-1.** A device name is 1 to 255 characters and unique; a duplicate answers
   409 `Device with name '<name>' already exists` on create and on rename. \
   Enforced in: `services/inventory/app/schemas/device.py` (`DeviceCreate`, `DEVICE_NAME_MAX_LENGTH`); `services/inventory/app/services/inventory_service.py` (`create_device`, `update_device`, `_device_write_refused`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_create_device_duplicate_name`, `test_update_device_duplicate_name`); `services/inventory/tests/test_schema_bounds.py` (`test_device_create_name_empty_rejected`, `test_device_create_name_over_cap_rejected`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_device_create_whose_name_is_taken_is_a_name_clash`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_create_device_duplicate_name`, `test_update_device_duplicate_name`); `services/inventory/tests/test_schema_bounds.py` (`test_device_create_name_empty_rejected`, `test_device_create_name_over_cap_rejected`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_device_create_whose_name_is_taken_is_a_name_clash`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
 - **INV-DEV-2.** `POST /devices` accepts only a template of type `device`: an unknown
   template answers 422 `Template not found`, a port or dynamic template 422. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`) \
@@ -477,7 +477,7 @@ deleted, and can be booked.
 - **INV-DEV-8.** `PUT /devices/{id}` changes only the fields the body names (name,
   topology type, status, `field_data`, poll interval); an unknown id answers 404. \
   Enforced in: `services/inventory/app/schemas/device.py` (`DeviceUpdate`); `services/inventory/app/services/inventory_service.py` (`update_device`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_update_device`, `test_update_device_not_found`, `test_update_device_name_to_same_name`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_update_device`, `test_update_device_not_found`, `test_update_device_name_to_same_name`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-DEV-9.** An update that names `field_data` replaces the whole object after
   validating it against the device's template (INV-FIELD-1 to INV-FIELD-7). \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`update_device`) \
@@ -597,10 +597,10 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   never falls back to showing every device. \
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_raises_on_auth_service_5xx`, `test_fetch_user_group_ids_raises_on_connection_error`); `services/inventory/tests/test_devices.py` (`test_device_list_fails_closed_on_auth_outage`)
-- **INV-VIS-3.** A visibility lookup without an Authorization header to forward answers
-  500. \
-  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`)
+- **INV-VIS-3.** A visibility lookup, or a user-group name lookup, without an
+  Authorization header to forward answers 500. \
+  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `fetch_user_group_names`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`)
 - **INV-VIS-4.** `GET /devices` for a non-admin returns only visible devices and forces
   `dut_only` on, so a granted non-Management device is not listed. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
@@ -615,7 +615,7 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   `GET /device-groups/device/{id}` and other areas' device reads go through
   `check_device_read_visibility`. \
   Enforced in: `services/inventory/app/services/device_visibility.py` (`check_device_read_visibility`); `services/inventory/app/routers/devices.py` (`get_device_by_id`) \
-  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_hidden_device_404_matches_unknown_id_404`, `test_visibility_unavailable_fails_closed_503`, `test_non_admin_inside_groups_sees_same_body_as_admin`); `services/inventory/tests/test_devices.py` (`test_get_device_non_admin_denied_when_not_visible`, `test_single_device_read_fails_closed_on_auth_outage`)
+  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_hidden_device_404_matches_unknown_id_404`, `test_visibility_unavailable_fails_closed_503`, `test_non_admin_inside_groups_sees_same_body_as_admin`); `services/inventory/tests/test_devices.py` (`test_get_device_non_admin_denied_when_not_visible`, `test_single_device_read_fails_closed_on_auth_outage`); `services/inventory/tests/test_refusal_wording.py` (`test_a_hidden_row_answers_the_body_of_an_unknown_one`, `test_a_token_subject_that_is_not_a_uuid_reads_as_unknown`)
 - **INV-VIS-7.** Admins are never filtered and never trigger a visibility lookup; a
   non-admin whose token subject is not a UUID gets the route's not-found 404 on a
   single-device read. \
@@ -641,7 +641,7 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   list, single port) replaces the value of each field the template declares as a
   `password` field with `********`, keeping the key. \
   Enforced in: `services/inventory/app/services/field_redaction.py` (`password_field_keys`, `redact_field_data`); `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/routers/ports.py` (`_port_to_response`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_non_admin_get_device_masks_password_fields`, `test_non_admin_list_devices_masks_password_fields`, `test_batch_non_admin_gets_only_visible_with_passwords_redacted`); `services/inventory/tests/test_ports.py` (`test_port_password_field_redacted_for_non_admin`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_non_admin_get_device_masks_password_fields`, `test_non_admin_list_devices_masks_password_fields`, `test_batch_non_admin_gets_only_visible_with_passwords_redacted`); `services/inventory/tests/test_ports.py` (`test_port_password_field_redacted_for_non_admin`); `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`)
 - **INV-RED-2.** An empty or null password value is left as it is, so a masked value
   always means a secret is set. \
   Enforced in: `services/inventory/app/services/field_redaction.py` (`redact_field_data`) \
@@ -653,7 +653,7 @@ areas call `check_device_read_visibility` for their own device-scoped reads
 - **INV-RED-4.** Redaction reads the device's current template: a value stored under a
   key the template does not declare as `password` is returned as stored. \
   Enforced in: `services/inventory/app/services/field_redaction.py` (`password_field_keys`) \
-  Pinned by: none
+  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`, `test_password_field_keys_of_no_template_or_no_sections_is_the_empty_set`, `test_password_field_keys_names_only_password_typed_keys`)
 - **INV-RED-5.** A non-admin template read (`GET /templates`, `GET /templates/{id}`)
   replaces the `default` of every `password` field with `********` when it is a
   non-empty string, because a device created without a value for the field stores that
@@ -663,7 +663,7 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   internal template reads return the default in clear; the template export is
   admin-only. \
   Enforced in: `services/inventory/app/services/field_redaction.py` (`redact_template_sections`); `services/inventory/app/routers/templates.py` (`_template_to_response`, `get_templates`, `get_template_by_id`) \
-  Pinned by: `services/inventory/tests/test_template_default_redaction.py` (`test_non_admin_get_template_masks_password_defaults`, `test_non_admin_list_templates_masks_password_defaults`, `test_template_read_without_a_role_claim_is_masked`, `test_admin_template_reads_return_password_defaults_in_clear`, `test_internal_template_read_returns_password_defaults_in_clear`, `test_non_admin_read_does_not_rewrite_the_stored_default`, `test_redact_template_sections_never_mutates_its_input`, `test_redact_template_sections_masks_only_non_empty_password_defaults`)
+  Pinned by: `services/inventory/tests/test_template_default_redaction.py` (`test_non_admin_get_template_masks_password_defaults`, `test_non_admin_list_templates_masks_password_defaults`, `test_template_read_without_a_role_claim_is_masked`, `test_admin_template_reads_return_password_defaults_in_clear`, `test_internal_template_read_returns_password_defaults_in_clear`, `test_non_admin_read_does_not_rewrite_the_stored_default`, `test_redact_template_sections_never_mutates_its_input`, `test_redact_template_sections_masks_only_non_empty_password_defaults`, `test_admin_template_create_and_update_answer_password_defaults_in_clear`)
 
 **Out of scope.** Cabling's and reservations' use of visibility (`topology.md`,
 `reservations.md`); granting user groups to device groups is section 8.9.
@@ -850,13 +850,13 @@ device page; routes under `/devices/{id}/ports` and `/ports/{id}`.
 - **INV-PORT-2.** A non-admin reading the port list of a hidden or unknown device, or a
   single port on a hidden device, gets 404. \
   Enforced in: `services/inventory/app/routers/ports.py` (`get_device_ports`, `get_port_by_id`) \
-  Pinned by: `services/inventory/tests/test_ports.py` (`test_user_denied_ports_of_invisible_device`, `test_user_lists_ports_of_visible_device`, `test_user_gets_port_of_visible_device`)
+  Pinned by: `services/inventory/tests/test_ports.py` (`test_user_denied_ports_of_invisible_device`, `test_user_lists_ports_of_visible_device`, `test_user_gets_port_of_visible_device`); `services/inventory/tests/test_refusal_wording.py` (`test_a_hidden_row_answers_the_body_of_an_unknown_one`, `test_a_token_subject_that_is_not_a_uuid_reads_as_unknown`)
 - **INV-PORT-3.** A port is created on an existing device (404 `Device not found`
   otherwise) from a template of type `port` (422 `Template not found` or
   `Template is not a port template` otherwise), with `field_data` validated by
   INV-FIELD-1 to INV-FIELD-7. \
   Enforced in: `services/inventory/app/services/port_service.py` (`create_port`, `create_ports_bulk`) \
-  Pinned by: `services/inventory/tests/test_ports.py` (`test_create_port_device_not_found`, `test_create_port_template_not_found`, `test_create_port_wrong_template_type`, `test_create_port_unknown_field`, `test_bulk_create_ports_wrong_template_type`)
+  Pinned by: `services/inventory/tests/test_ports.py` (`test_create_port_device_not_found`, `test_create_port_template_not_found`, `test_create_port_wrong_template_type`, `test_create_port_unknown_field`, `test_bulk_create_ports_wrong_template_type`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-PORT-4.** A port name is 1 to 255 characters. \
   Enforced in: `services/inventory/app/schemas/port.py` (`PortCreate`) \
   Pinned by: `services/inventory/tests/test_schema_bounds.py` (`test_port_name_empty_rejected`, `test_port_name_over_cap_rejected`)
@@ -918,7 +918,7 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   body sent, or the group's current name when the body sends none (issue #1654: it
   read `'None'`). \
   Enforced in: `services/inventory/app/schemas/device_group.py` (`DeviceGroupCreate`); `services/inventory/app/services/device_group_service.py` (`create_device_group`, `update_device_group`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_create_device_group_duplicate_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_duplicate_name`, `test_update_device_group_refusal_without_a_name_names_the_current_group`); `services/inventory/tests/test_schema_bounds.py` (`test_device_group_description_over_cap_rejected`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_create_device_group_duplicate_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_duplicate_name`, `test_update_device_group_refusal_without_a_name_names_the_current_group`); `services/inventory/tests/test_schema_bounds.py` (`test_device_group_description_over_cap_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
 - **INV-GRP-3.** Deleting a group removes its memberships and grants. \
   Enforced in: `services/inventory/app/models/device_group.py` (`DeviceGroup`); `services/inventory/app/services/device_group_service.py` (`delete_device_group`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_delete_device_group_cascades`)
@@ -950,7 +950,7 @@ to one or more user groups; that grant is what lets a non-admin see a device.
 - **INV-GRP-10.** `GET /device-groups/device/{id}` answers 404
   `Device <id> not found` for an unknown device and 200 `[]` for a device in no group. \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_nonexistent_device_returns_404`, `test_device_groups_for_device_ungrouped_device_returns_empty_list`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_nonexistent_device_returns_404`, `test_device_groups_for_device_ungrouped_device_returns_empty_list`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-GRP-11.** It lists each group the device is in with its granted user groups,
   whose names are read from auth's `GET /groups` with the caller's JWT; an auth failure
   answers 503. \
@@ -1025,7 +1025,7 @@ download, delete); routes under `/drivers`. The package format is in
 - **INV-DRV-3.** The file name must end in `.zip` or `.tar.gz` (case-insensitive) and
   may not contain `/`, `\`, `..`, or start with `~`; otherwise 422. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`_validate_filename`, `ALLOWED_EXTENSIONS`) \
-  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_validate_filename_zip`, `test_validate_filename_tar_gz`, `test_validate_filename_invalid`, `test_validate_filename_rejects_path_traversal`); `services/inventory/tests/test_drivers.py` (`test_create_driver_invalid_extension`)
+  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_validate_filename_zip`, `test_validate_filename_tar_gz`, `test_validate_filename_invalid`, `test_validate_filename_rejects_path_traversal`); `services/inventory/tests/test_drivers.py` (`test_create_driver_invalid_extension`); `services/inventory/tests/test_refusal_wording.py` (`test_a_driver_upload_with_a_traversal_file_name_answers_its_fixed_422`)
 - **INV-DRV-4.** A file larger than `DRIVER_MAX_SIZE_BYTES` (default 10 MB) answers 422
   `File too large: max <N> bytes`. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`, `replace_driver_file`) \
@@ -1058,7 +1058,7 @@ download, delete); routes under `/drivers`. The package format is in
 - **INV-DRV-8.** A package name is unique; a duplicate answers 409
   `Driver with name '<name>' already exists`. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_create_driver_duplicate_name`); `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_duplicate_name`)
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_create_driver_duplicate_name`); `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_duplicate_name`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
 - **INV-DRV-9.** The archive is stored under `<driver id>/<file name>` before the row is
   committed, and a duplicate-name refusal deletes it again (a failed delete is
   ignored). \
@@ -1070,7 +1070,7 @@ download, delete); routes under `/drivers`. The package format is in
   description (a null name or connection type is INV-COL-5; issue #1654: the null
   used to be ignored, so a description could not be cleared). \
   Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`); `services/inventory/app/routers/drivers.py` (`update_driver_metadata`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`, `test_update_driver_explicit_null_description_clears_it`, `test_update_driver_omitted_description_is_kept`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`)
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`, `test_update_driver_explicit_null_description_clears_it`, `test_update_driver_omitted_description_is_kept`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
 - **INV-DRV-11.** Changing a package's connection type re-checks the templates that use
   it against INV-TPL-13: a change to `Hypervisor` while a device template uses the
   package answers 409 `Cannot change connection_type: device templates use this driver,
@@ -1202,7 +1202,7 @@ under `/hypervisors`.
 - **INV-HYP-2.** A hypervisor name is unique (409
   `Hypervisor with name '<name>' already exists`); the type is free text. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `update_hypervisor`) \
-  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_duplicate_name_409`, `test_create_hypervisor`)
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_duplicate_name_409`, `test_create_hypervisor`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
 - **INV-HYP-3.** Registration asks the secrets service whether `secret_id` exists: a 404
   answers 422 `Secret does not exist`. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`validate_secret_exists`) \
@@ -1231,7 +1231,7 @@ under `/hypervisors`.
 - **INV-HYP-8.** The internal read answers exactly `id`, `name`, `endpoint`,
   `hypervisor_type`, `secret_id`, and `enabled`. \
   Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorInternalResponse`); `services/inventory/app/routers/hypervisors.py` (`get_hypervisor_internal`) \
-  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_internal_get_hypervisor`, `test_internal_get_hypervisor_not_found`)
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_internal_get_hypervisor`, `test_internal_get_hypervisor_not_found`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-HYP-9.** The by-secret lookup lists `{id, name}` of every hypervisor whose
   `secret_id` is the given id, sorted by name, without paging; an unknown secret id is
   an empty list. \
@@ -1298,7 +1298,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   JSON export is
   `{resource, version: 1, items}`. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`, `template_to_record`, `records_to_json`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_devices_json_carries_template_name_not_uuid`, `test_export_templates_json_carries_driver_name`, `test_export_templates_carries_hypervisor_name`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_devices_json_carries_template_name_not_uuid`, `test_export_templates_json_carries_driver_name`, `test_export_templates_carries_hypervisor_name`, `test_the_json_device_export_is_exactly_the_versioned_document`, `test_the_csv_device_export_writes_enumeration_values`)
 - **INV-BULK-3.** A device export includes `field_data` with password values in clear. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`) \
   Pinned by: none
@@ -1326,18 +1326,18 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   rolled back with a `reason` and the rest still run; the report counts created,
   updated, skipped, and rejected rows and lists one result per row. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_tally`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_one_bad_row_does_not_abort_batch`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_failing_row_before_valid_row_still_creates`, `test_import_templates_failing_row_before_valid_row_still_creates`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_one_bad_row_does_not_abort_batch`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_refused_update_row_leaves_no_trace_once_a_later_row_commits`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_failing_row_before_valid_row_still_creates`, `test_import_templates_failing_row_before_valid_row_still_creates`, `test_a_row_refused_after_a_write_leaves_nothing_once_the_next_row_commits`)
 - **INV-BULK-8.** A row matches an existing resource by its exact (trimmed) name and
   updates it in place; no other row matches. No importer ever reports `skip`. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_import_existing_device_is_update`, `test_template_reexport_reimport_is_noop_update`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_import_existing_device_is_update`, `test_template_reexport_reimport_is_noop_update`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`)
 - **INV-BULK-9.** A device row without a name, without a template name, or naming a
   template that does not exist is rejected with that reason, and so is a new device row
   without a topology type (`missing required field: topology_type`). A schema error
   rejects the row with each failing field and its message (`<field>: <message>`), never
   the row's input values. No reason is the text of an exception (INV-BULK-28). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_missing_name_is_rejected`, `test_one_bad_row_does_not_abort_batch`, `test_device_import_create_without_topology_type_names_the_field`, `test_device_import_schema_error_reason_names_field_and_omits_input`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_missing_template_name_rejected`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_missing_name_is_rejected`, `test_one_bad_row_does_not_abort_batch`, `test_device_import_create_without_topology_type_names_the_field`, `test_device_import_schema_error_reason_names_field_and_omits_input`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_missing_template_name_rejected`)
 - **INV-BULK-10.** A device row goes through the same create or update functions as the
   interactive routes, so their rules (INV-DEV-1 to INV-DEV-3, INV-FIELD-1 to
   INV-FIELD-7, INV-POLL-1) reject it on a committed import. \
@@ -1359,12 +1359,12 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
 - **INV-BULK-13.** A template row resolves its driver by name (rejected when the name is
   unknown) and goes through the template create or update functions. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_import_resolves_driver_by_name`, `test_template_import_rejects_unknown_driver`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_hypervisor_driver_on_device_rejects_via_http_exception`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_import_resolves_driver_by_name`, `test_template_import_rejects_unknown_driver`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_hypervisor_driver_on_device_rejects_via_http_exception`)
 - **INV-BULK-14.** A template update row leaves out every column it does not carry, so
   an omitted driver, vendor, model, exclusive flag, or other field keeps its stored
   value. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`)
 - **INV-BULK-15.** A template row resolves its hypervisor by `hypervisor_name` the way it
   resolves its driver (rejected `hypervisor not found by name: '<name>'` when the name is
   unknown), so a dynamic template exported from one instance is created on another that
@@ -1377,7 +1377,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
 - **INV-BULK-16.** The CSV `exclusive` cell reads true for `1`, `true`, `yes`, or `y`
   (any case) and false for any other non-empty value. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`_coerce_bool`) \
-  Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_coerce_bool_string_truthiness`, `test_coerce_bool_empty_returns_default`)
+  Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_coerce_bool_string_truthiness`, `test_coerce_bool_empty_returns_default`); `services/inventory/tests/test_bulk.py` (`test_a_template_import_report_is_exact_and_each_cell_lands`)
 - **INV-CSV-1.** CSV export passes each free-text cell (device `name` and
   `template_name`; template `name`, `driver_name`, `hypervisor_name`, `icon`,
   `description`, `vendor`,
@@ -1415,7 +1415,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
 - **INV-BULK-19.** `format` is `csv` or `json` (default `json`); any other value answers
   422. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`export_devices`, `import_devices_endpoint`); `services/inventory/app/services/bulk_service.py` (`parse_import`) \
-  Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_parse_import_unknown_format_rejected`)
+  Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_parse_import_unknown_format_rejected`); `services/inventory/tests/test_bulk.py` (`test_a_format_other_than_csv_or_json_is_refused_naming_the_parameter`)
 - **INV-BULK-20.** A file that is not valid UTF-8 answers 422 `Import file must be UTF-8
   encoded; re-save it as UTF-8 and retry` for the whole file, and nothing is written. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`parse_import`) \
@@ -1592,7 +1592,7 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
 
 - **INV-DEL-1.** An unknown device id answers 404 before any upstream is asked. \
   Enforced in: `services/inventory/app/routers/devices.py` (`delete_device_by_id`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_device_not_found`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_device_not_found`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`, `test_an_unknown_device_delete_answers_404_before_the_guard_asks_anyone`, `test_a_device_deleted_after_the_guard_answers_404`)
 - **INV-DEL-2.** The guard asks reservations' `GET /internal/by-device/{id}` for the
   reservations booking the device and counts those in `PENDING`, `PENDING_PROVISION`,
   or `ACTIVE`, and asks cabling's `GET /internal/forks/by-device/{id}` for the
@@ -1690,7 +1690,7 @@ instance lifecycle is `dynamic-resources.md`'s.
 - **INV-DYN-7.** The internal delete answers 204 for a dynamic-instance device, 404 for
   an unknown id, and 409 `Device is not a dynamic instance` for any other device. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`delete_dynamic_instance_device`); `services/inventory/app/routers/devices.py` (`delete_dynamic_device_internal`) \
-  Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_delete_204`, `test_internal_delete_absent_404`, `test_internal_delete_non_dynamic_409`)
+  Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_delete_204`, `test_internal_delete_absent_404`, `test_internal_delete_non_dynamic_409`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-DYN-8.** The admin `POST /devices` refuses a dynamic template (INV-DEV-2), so a
   dynamic-instance device exists only through the internal create. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`) \
@@ -1724,11 +1724,11 @@ user is acting.
 - **INV-INT-1.** Every internal route answers 403 `Invalid internal token` to a wrong
   token (and when the server has none configured) and 422 when the header is missing. \
   Enforced in: `services/inventory/app/routers/devices.py` (`update_device_status_internal`, `get_device_by_id_internal`); `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update_bad_token`, `test_internal_status_update_missing_token`, `test_internal_get_device_bad_token`); `services/common/tests/test_internal_auth.py` (`test_empty_configured_token_refuses_even_with_empty_header`, `test_none_configured_token_refuses_any_provided_value`); `services/inventory/tests/test_hypervisors.py` (`test_by_secret_internal_bad_token_403`); `services/inventory/tests/test_templates.py` (`test_internal_get_template_bad_token`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update_bad_token`, `test_internal_status_update_missing_token`, `test_internal_get_device_bad_token`); `services/common/tests/test_internal_auth.py` (`test_empty_configured_token_refuses_even_with_empty_header`, `test_none_configured_token_refuses_any_provided_value`); `services/inventory/tests/test_hypervisors.py` (`test_by_secret_internal_bad_token_403`); `services/inventory/tests/test_templates.py` (`test_internal_get_template_bad_token`); `services/inventory/tests/test_refusal_wording.py` (`test_the_internal_route_table_names_every_route_that_takes_the_token`, `test_a_wrong_internal_token_answers_403_invalid_internal_token`)
 - **INV-INT-2.** The internal device read answers the full device for any id, with no
   visibility filter; an unknown id answers 404. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_device_by_id_internal`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_get_device`, `test_internal_get_device_not_found`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_get_device`, `test_internal_get_device_not_found`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-INT-3.** `POST /internal/devices/batch` answers only `id`, `name`,
   `connection_type` (null without a driver), and `status`, for at most 500 ids,
   collapsing repeats and leaving out unknown ids. \
@@ -2010,7 +2010,6 @@ exist); #1025 tracks the corrections.
 - INV-STATUS-9: an admin status write ignores reservation holds.
 - INV-TPL-6: a key repeated across sections.
 - INV-TPL-24: a template's type cannot change.
-- INV-RED-4: redaction covers only the template's password keys.
 - INV-BATCH-4: the batch does not force `dut_only`.
 - INV-PORT-9: repeated port names on one device.
 - INV-GRP-15: a device left in no group is not returned to `No Pool`.
