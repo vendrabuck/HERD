@@ -7,12 +7,19 @@
 the caller's own unknown-id 404 uses, so none of the three can be used to
 tell "hidden" from "absent". Admins stay unfiltered.
 
+The same file pins the password masking on a non-admin's device and port reads
+(INV-RED-1, INV-RED-4): two devices of two device templates, and two ports of two
+port templates on one device, read through the real visibility resolution. Each
+template declares as `password` a key the other declares as plain text, so every
+row of every read, the second included, must mask exactly its own template's keys.
+
 Follows the harness pattern from test_device_configs.py's group-visibility
 tests (issue #718): one shared AsyncClient per phase, built directly rather
 than via a fixture, with the identity override switched between phases
 against the same app instance.
 """
 
+import copy
 import io
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -347,5 +354,267 @@ async def test_device_groups_for_device_non_admin_visible_returns_group_data():
                 user_resp = await ac.get(f"/device-groups/device/{device_id}")
         assert user_resp.status_code == 200
         assert user_resp.json() == admin_resp.json()
+    finally:
+        app.dependency_overrides.clear()
+
+
+# --- Password values on a non-admin's device and port reads (INV-RED-1, INV-RED-4) ---
+#
+# Two device templates, and two port templates, each declaring as `password` a key
+# its partner declares as plain text, so a password-key set reused across templates
+# (or none at all), or a read that masks only its first row, shows. The non-admin's
+# visibility is resolved for real: only the auth service's group lookup is faked,
+# and it names a user group granted on a device group holding both devices.
+
+_ACCESS_A = [
+    {
+        "name": "Access",
+        "fields": [
+            {"key": "login", "label": "Login", "type": "string"},
+            {"key": "secret", "label": "Secret", "type": "password"},
+            {"key": "token", "label": "Token", "type": "string"},
+        ],
+    }
+]
+_ACCESS_B = [
+    {
+        "name": "Access",
+        "fields": [
+            {"key": "secret", "label": "Secret", "type": "string"},
+            {"key": "token", "label": "Token", "type": "password"},
+        ],
+    }
+]
+_PORT_FIELDS_A = [
+    {
+        "name": "Port",
+        "fields": [
+            {"key": "label", "label": "Label", "type": "string"},
+            {"key": "port_pw", "label": "Port password", "type": "password"},
+            {"key": "snmp", "label": "SNMP community", "type": "string"},
+        ],
+    }
+]
+_PORT_FIELDS_B = [
+    {
+        "name": "Port",
+        "fields": [
+            {"key": "port_pw", "label": "Port password", "type": "string"},
+            {"key": "snmp", "label": "SNMP community", "type": "password"},
+        ],
+    }
+]
+
+_STORED = {
+    "dev-a": {"login": "admin", "secret": "a-secret-value", "token": "a-token-is-text"},
+    "dev-b": {"secret": "b-secret-is-text", "token": "b-token-value"},
+}
+_MASKED = {
+    "dev-a": {"login": "admin", "secret": "********", "token": "a-token-is-text"},
+    "dev-b": {"secret": "b-secret-is-text", "token": "********"},
+}
+_PORT_STORED = {
+    "eth0": {"label": "uplink", "port_pw": "eth0-secret-value", "snmp": "eth0-snmp-is-text"},
+    "eth1": {"port_pw": "eth1-pw-is-text", "snmp": "eth1-snmp-value"},
+}
+_PORT_MASKED = {
+    "eth0": {"label": "uplink", "port_pw": "********", "snmp": "eth0-snmp-is-text"},
+    "eth1": {"port_pw": "eth1-pw-is-text", "snmp": "********"},
+}
+
+
+async def _seed_two_template_page(ac: AsyncClient) -> dict:
+    """As admin: two Management devices of two templates in one granted group, and
+    two ports of two port templates on the first. Returns the ids and the granted
+    user group."""
+    driver_id = await _create_driver(ac)
+    ids: dict = {}
+    for name, sections in (("dev-a", _ACCESS_A), ("dev-b", _ACCESS_B)):
+        tpl = await ac.post(
+            "/templates",
+            json={
+                "name": f"Tpl {name}",
+                "vendor": "V",
+                "model": "M",
+                "driver_id": driver_id,
+                "sections": sections,
+            },
+        )
+        assert tpl.status_code == 201, tpl.text
+        dev = await ac.post(
+            "/devices",
+            json={
+                "name": name,
+                "template_id": tpl.json()["id"],
+                "topology_type": "PHYSICAL",
+                "field_data": _STORED[name],
+            },
+        )
+        assert dev.status_code == 201, dev.text
+        ids[name] = dev.json()["id"]
+    for name, sections in (("eth0", _PORT_FIELDS_A), ("eth1", _PORT_FIELDS_B)):
+        port_tpl = await ac.post(
+            "/templates",
+            json={"name": f"Port tpl {name}", "template_type": "port", "sections": sections},
+        )
+        assert port_tpl.status_code == 201, port_tpl.text
+        port = await ac.post(
+            f"/devices/{ids['dev-a']}/ports",
+            json={
+                "name": name,
+                "template_id": port_tpl.json()["id"],
+                "field_data": _PORT_STORED[name],
+            },
+        )
+        assert port.status_code == 201, port.text
+        ids[name] = port.json()["id"]
+    group = await ac.post("/device-groups", json={"name": "Granted"})
+    assert group.status_code == 201, group.text
+    added = await ac.post(
+        f"/device-groups/{group.json()['id']}/devices/bulk",
+        json={"device_ids": [ids["dev-a"], ids["dev-b"]]},
+    )
+    assert added.status_code == 200, added.text
+    ids["user_group"] = str(uuid.uuid4())
+    granted = await ac.post(
+        f"/device-groups/{group.json()['id']}/permissions/bulk",
+        json={"user_group_ids": [ids["user_group"]]},
+    )
+    assert granted.status_code == 200, granted.text
+    return ids
+
+
+async def _reads(ac: AsyncClient, ids: dict) -> dict:
+    """Every device and port read a non-admin has, by name: the field_data each
+    answers."""
+    headers = {"Authorization": "Bearer t"}
+    listed = await ac.get("/devices", headers=headers)
+    assert listed.status_code == 200, listed.text
+    batch = await ac.post(
+        "/devices/batch", json={"device_ids": [ids["dev-a"], ids["dev-b"]]}, headers=headers
+    )
+    assert batch.status_code == 200, batch.text
+    out = {
+        "list": {d["name"]: d["field_data"] for d in listed.json()["items"]},
+        "batch": {d["name"]: d["field_data"] for d in batch.json()["items"]},
+    }
+    for name in ("dev-a", "dev-b"):
+        single = await ac.get(f"/devices/{ids[name]}", headers=headers)
+        assert single.status_code == 200, single.text
+        out.setdefault("single", {})[name] = single.json()["field_data"]
+    ports = await ac.get(f"/devices/{ids['dev-a']}/ports", headers=headers)
+    assert ports.status_code == 200, ports.text
+    assert len(ports.json()) == 2
+    out["port list"] = {p["name"]: p["field_data"] for p in ports.json()}
+    for name in ("eth0", "eth1"):
+        port = await ac.get(f"/ports/{ids[name]}", headers=headers)
+        assert port.status_code == 200, port.text
+        out.setdefault("port", {})[name] = port.json()["field_data"]
+    return out
+
+
+@pytest.mark.asyncio
+async def test_every_non_admin_read_masks_each_devices_own_password_fields():
+    """The list, the batch, the single read, the port list, and the single port all
+    mask exactly the keys the row's own template declares as `password`, on both
+    rows of each; the admin reads of the same rows hold the values in clear, so
+    there was something to mask."""
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        app.dependency_overrides[get_current_user_payload] = override_admin
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            ids = await _seed_two_template_page(ac)
+            admin = await _reads(ac, ids)
+        assert admin == {
+            "list": _STORED,
+            "batch": _STORED,
+            "single": _STORED,
+            "port list": _PORT_STORED,
+            "port": _PORT_STORED,
+        }
+
+        app.dependency_overrides[get_current_user_payload] = override_user
+        with patch(
+            "app.services.auth_groups.fetch_user_group_ids",
+            new=AsyncMock(return_value=[uuid.UUID(ids["user_group"])]),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+                user = await _reads(ac, ids)
+        assert user == {
+            "list": _MASKED,
+            "batch": _MASKED,
+            "single": _MASKED,
+            "port list": _PORT_MASKED,
+            "port": _PORT_MASKED,
+        }
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_password_field_keys_of_no_template_or_no_sections_is_the_empty_set():
+    """The helper's contract for a row whose template is absent or declares no
+    sections: an empty set, never None and never an error."""
+    from app.models.template import DeviceTemplate
+    from app.services.field_redaction import password_field_keys
+
+    for template in (None, DeviceTemplate(sections=None), DeviceTemplate(sections=[])):
+        keys = password_field_keys(template)
+        assert isinstance(keys, set)
+        assert keys == set()
+
+
+def test_password_field_keys_names_only_password_typed_keys():
+    from app.models.template import DeviceTemplate
+    from app.services.field_redaction import password_field_keys
+
+    template = DeviceTemplate(
+        sections=[
+            *_ACCESS_A,
+            "not a section",
+            {"name": "odd", "fields": ["not a field", {"type": "password"}]},
+            {"name": "more", "fields": [{"key": "enable", "type": "password"}]},
+        ]
+    )
+    assert password_field_keys(template) == {"secret", "enable"}
+
+
+@pytest.mark.asyncio
+async def test_masking_follows_the_template_as_it_is_now():
+    """INV-RED-4: a key the template declares as text is returned as stored; once the
+    template is updated to declare it `password`, the same stored value is masked on
+    the next read, with no write to the device."""
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        app.dependency_overrides[get_current_user_payload] = override_admin
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            ids = await _seed_two_template_page(ac)
+            device = (await ac.get(f"/devices/{ids['dev-a']}")).json()
+        as_text = {"login": "admin", "secret": "a-secret-value", "token": "a-token-is-text"}
+
+        async def user_read() -> dict:
+            app.dependency_overrides[get_current_user_payload] = override_user
+            with patch(
+                "app.services.auth_groups.fetch_user_group_ids",
+                new=AsyncMock(return_value=[uuid.UUID(ids["user_group"])]),
+            ):
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test"
+                ) as ac:
+                    resp = await ac.get(f"/devices/{ids['dev-a']}", headers={"Authorization": "t"})
+            assert resp.status_code == 200, resp.text
+            return resp.json()["field_data"]
+
+        assert await user_read() == {**as_text, "secret": "********"}
+
+        app.dependency_overrides[get_current_user_payload] = override_admin
+        sections = copy.deepcopy(_ACCESS_A)
+        sections[0]["fields"][2]["type"] = "password"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            updated = await ac.put(
+                f"/templates/{device['template_id']}", json={"sections": sections}
+            )
+        assert updated.status_code == 200, updated.text
+
+        assert await user_read() == {**as_text, "secret": "********", "token": "********"}
     finally:
         app.dependency_overrides.clear()

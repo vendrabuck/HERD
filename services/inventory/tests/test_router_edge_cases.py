@@ -127,8 +127,7 @@ async def test_schedule_unknown_device_404(client):
         f"/devices/{uuid.uuid4()}/config-versions/{uuid.uuid4()}/schedule",
         json={"scheduled_for": future},
     )
-    assert resp.status_code == 404
-    assert "Device not found" in resp.json()["detail"]
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Device not found"})
 
 
 @pytest.mark.asyncio
@@ -148,20 +147,19 @@ async def test_schedule_accepts_naive_future_timestamp(client):
 @pytest.mark.asyncio
 async def test_list_apply_jobs_unknown_device_404(client):
     resp = await client.get(f"/devices/{uuid.uuid4()}/apply-jobs")
-    assert resp.status_code == 404
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Device not found"})
 
 
 @pytest.mark.asyncio
 async def test_get_apply_job_not_found_404(client):
     resp = await client.get(f"/apply-jobs/{uuid.uuid4()}")
-    assert resp.status_code == 404
-    assert "Apply job not found" in resp.json()["detail"]
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Apply job not found"})
 
 
 @pytest.mark.asyncio
 async def test_cancel_unknown_job_404(client):
     resp = await client.delete(f"/apply-jobs/{uuid.uuid4()}")
-    assert resp.status_code == 404
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Apply job not found"})
 
 
 @pytest.mark.asyncio
@@ -201,8 +199,10 @@ async def test_create_config_version_without_driver_connection_type_422(client):
         await db.commit()
 
     resp = await client.post(f"/devices/{device_id}/config-versions", json={"config": {"vlan": 1}})
-    assert resp.status_code == 422
-    assert "connection_type" in resp.json()["detail"]
+    assert (resp.status_code, resp.json()) == (
+        422,
+        {"detail": "Device has no driver-defined connection_type; cannot validate config"},
+    )
 
 
 @pytest.mark.asyncio
@@ -317,8 +317,7 @@ async def test_list_devices_malformed_token_subject_401():
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
             resp = await ac.get("/devices", headers={"Authorization": "Bearer t"})
-        assert resp.status_code == 401
-        assert "invalid token subject" in resp.json()["detail"]
+        assert (resp.status_code, resp.json()) == (401, {"detail": "invalid token subject"})
     finally:
         app.dependency_overrides.clear()
 
@@ -330,7 +329,7 @@ async def test_get_device_malformed_token_subject_404(client):
     app.dependency_overrides[get_current_user_payload] = lambda: BAD_SUB_USER
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         resp = await ac.get(f"/devices/{device_id}", headers={"Authorization": "Bearer t"})
-    assert resp.status_code == 404
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Device not found"})
 
 
 @pytest.mark.asyncio

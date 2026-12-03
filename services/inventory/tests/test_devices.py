@@ -1186,51 +1186,67 @@ async def test_default_not_overridden(client):
     assert device_resp.json()["field_data"]["region"] == "eu-central-1"
 
 
+async def _post_template_with_one_field(client, field: dict):
+    """POST a device template that is valid in every other respect (driver, vendor,
+    model), so the field's own rule is the only one that can refuse it."""
+    driver_id = await _create_driver(client)
+    return await client.post(
+        "/templates",
+        json={
+            "name": "OneField",
+            "driver_id": driver_id,
+            "vendor": "V",
+            "model": "M",
+            "sections": [{"name": "Info", "fields": [field]}],
+        },
+    )
+
+
 @pytest.mark.asyncio
 async def test_template_default_type_mismatch(client):
-    """Template with wrong-type default returns 422."""
-    template_payload = {
-        "name": "BadDefault",
-        "sections": [
-            {
-                "name": "Info",
-                "fields": [
-                    {
-                        "key": "count",
-                        "label": "Count",
-                        "type": "number",
-                        "default": "not-a-number",
-                    },
-                ],
-            }
-        ],
-    }
-    resp = await client.post("/templates", json=template_payload)
+    """INV-TPL-8: a number field whose default is a string is refused, and the one
+    error item points at that field."""
+    resp = await _post_template_with_one_field(
+        client,
+        {"key": "count", "label": "Count", "type": "number", "default": "not-a-number"},
+    )
     assert resp.status_code == 422
+    assert resp.json()["detail"] == [
+        {
+            "type": "value_error",
+            "loc": ["body", "sections", 0, "fields", 0],
+            "msg": "Value error, Default for number field must be a number",
+        }
+    ]
+    # The same field with a number default is accepted.
+    ok = await _post_template_with_one_field(
+        client, {"key": "count", "label": "Count", "type": "number", "default": 3}
+    )
+    assert ok.status_code == 201, ok.text
 
 
 @pytest.mark.asyncio
 async def test_template_dropdown_default_not_in_options(client):
-    """Dropdown default not in options returns 422."""
-    template_payload = {
-        "name": "BadDropdown",
-        "sections": [
-            {
-                "name": "Info",
-                "fields": [
-                    {
-                        "key": "color",
-                        "label": "Color",
-                        "type": "dropdown",
-                        "options": ["red", "blue"],
-                        "default": "green",
-                    },
-                ],
-            }
-        ],
-    }
-    resp = await client.post("/templates", json=template_payload)
+    """INV-TPL-8: a dropdown default outside its options is refused, and the one error
+    item points at that field."""
+    resp = await _post_template_with_one_field(
+        client,
+        {
+            "key": "color",
+            "label": "Color",
+            "type": "dropdown",
+            "options": ["red", "blue"],
+            "default": "green",
+        },
+    )
     assert resp.status_code == 422
+    assert resp.json()["detail"] == [
+        {
+            "type": "value_error",
+            "loc": ["body", "sections", 0, "fields", 0],
+            "msg": "Value error, Default 'green' is not in options: 'red', 'blue'",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1914,3 +1930,96 @@ async def test_non_admin_empty_password_value_not_falsely_masked(client):
     fd = resp.json()["field_data"]
     assert fd["password"] == ""
     assert "enable_secret" not in fd
+
+
+# --- every device read answers the stored template, driver, and audit values ---
+
+
+@pytest.mark.asyncio
+async def test_every_device_read_answers_the_stored_template_and_driver_fields(client):
+    """Section 5's device response: each template and driver field is read from the
+    device's own template and driver, on the create answer, the single read, the
+    list, the batch, and the internal read. The template is non-exclusive and has a
+    part number, so a field left at its schema default cannot pass."""
+    driver = await client.post(
+        "/drivers",
+        data={"name": "Fields Driver", "connection_type": "Layer 2 Switch"},
+        files={"file": ("fields.zip", io.BytesIO(b"PK\x03\x04f"), "application/zip")},
+    )
+    assert driver.status_code == 201, driver.text
+    driver = driver.json()
+    template = await client.post(
+        "/templates",
+        json={
+            "name": "Fields Template",
+            "driver_id": driver["id"],
+            "vendor": "Acme",
+            "model": "X1",
+            "part_number": "PN-77",
+            "icon": "data:image/png;base64,QUJD",
+            "exclusive": False,
+            "sections": [{"name": "S", "fields": [{"key": "k", "label": "K", "type": "string"}]}],
+        },
+    )
+    assert template.status_code == 201, template.text
+    template = template.json()
+    # A second device on another template, so a read that mixed rows would show.
+    await client.post("/devices", json=_device_payload(await _create_template(client)))
+    created = await client.post(
+        "/devices",
+        json={
+            "name": "FIELDS-01",
+            "template_id": template["id"],
+            "topology_type": "PHYSICAL",
+            "field_data": {"k": "v"},
+        },
+    )
+    assert created.status_code == 201, created.text
+    device_id = created.json()["id"]
+
+    expected = {
+        "template_id": template["id"],
+        "template_name": "Fields Template",
+        "template_icon": "data:image/png;base64,QUJD",
+        "template_vendor": "Acme",
+        "template_model": "X1",
+        "template_part_number": "PN-77",
+        "driver_id": driver["id"],
+        "driver_name": "Fields Driver",
+        "driver_sha256": driver["sha256"],
+        "driver_filename": "fields.zip",
+        "connection_type": "Layer 2 Switch",
+        "exclusive": False,
+        "field_data": {"k": "v"},
+    }
+    listed = (await client.get("/devices", params={"search": "FIELDS-01"})).json()["items"]
+    batch = (await client.post("/devices/batch", json={"device_ids": [device_id]})).json()
+    internal = await client.get(
+        f"/devices/{device_id}/internal", headers={"X-Internal-Token": "test-token"}
+    )
+    reads = {
+        "create": created.json(),
+        "get": (await client.get(f"/devices/{device_id}")).json(),
+        "list": listed[0],
+        "batch": batch["items"][0],
+        "internal": internal.json(),
+    }
+    for where, body in reads.items():
+        assert body["id"] == device_id, where
+        assert {k: body[k] for k in expected} == expected, where
+
+
+@pytest.mark.asyncio
+async def test_resolve_by_name_answers_only_the_named_devices(client):
+    """INV-INT-5: the cross-instance name lookup answers the named devices only; a
+    device whose name was not asked for is never in the map."""
+    tid = await _create_template(client)
+    wanted = (await client.post("/devices", json={**_device_payload(tid), "name": "R-1"})).json()
+    await client.post("/devices", json={**_device_payload(tid), "name": "R-2"})
+    resp = await client.post(
+        "/devices/resolve-by-name",
+        json={"names": ["R-1", "R-missing"]},
+        headers={"X-Internal-Token": "test-token"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"resolved": {"R-1": wanted["id"]}}

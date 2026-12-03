@@ -1,3 +1,4 @@
+import inspect
 import io
 import uuid
 from unittest.mock import AsyncMock, patch
@@ -6,10 +7,14 @@ import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.services import auth_groups
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+
+# Read before any test patches the function: a recorded call is bound to it.
+_FETCH_NAMES_SIGNATURE = inspect.signature(auth_groups.fetch_user_group_names)
 
 engine = create_async_engine(TEST_DATABASE_URL, echo=False)
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -169,28 +174,67 @@ async def test_create_device_group_duplicate_name(client):
     assert resp.status_code == 409
 
 
+async def _populate(client: AsyncClient, group_id: str, device_ids: list, ug_ids: list):
+    if device_ids:
+        added = await client.post(
+            f"/device-groups/{group_id}/devices/bulk", json={"device_ids": device_ids}
+        )
+        assert added.json() == {"added": len(device_ids), "skipped": 0}
+    if ug_ids:
+        granted = await client.post(
+            f"/device-groups/{group_id}/permissions/bulk", json={"user_group_ids": ug_ids}
+        )
+        assert granted.json() == {"added": len(ug_ids), "skipped": 0}
+
+
 @pytest.mark.asyncio
 async def test_list_device_groups(client):
-    await _create_device_group(client, "GroupA")
-    await _create_device_group(client, "GroupB")
+    """Each listed group answers its own member and grant counts: an empty group 0
+    and 0, a populated one its exact numbers."""
+    template = await _create_template(client)
+    devices = [(await _create_device(client, template["id"], f"ld{i}"))["id"] for i in range(3)]
+    empty = await _create_device_group(client, "GroupA")
+    full = await _create_device_group(client, "GroupB")
+    await _populate(client, full["id"], devices, [str(uuid.uuid4()), str(uuid.uuid4())])
     resp = await client.get("/device-groups")
     assert resp.status_code == 200
-    groups = resp.json()["items"]
-    assert len(groups) >= 2
-    names = [g["name"] for g in groups]
-    assert "GroupA" in names
-    assert "GroupB" in names
+    groups = {g["name"]: g for g in resp.json()["items"]}
+    assert set(groups) == {"GroupA", "GroupB"}
+    assert (groups["GroupA"]["device_count"], groups["GroupA"]["user_group_count"]) == (0, 0)
+    assert (groups["GroupB"]["device_count"], groups["GroupB"]["user_group_count"]) == (3, 2)
+    assert groups["GroupA"]["id"] == empty["id"]
+    assert groups["GroupB"]["id"] == full["id"]
 
 
 @pytest.mark.asyncio
 async def test_get_device_group(client):
+    """INV-GRP-1: the detail carries each member device with its name and template
+    name and each granted user group with its grantor and time, and counts them.
+    Another group's member and grant stay out."""
+    template = await _create_template(client, "DetailTpl")
+    dev1 = await _create_device(client, template["id"], "detail-1")
+    dev2 = await _create_device(client, template["id"], "detail-2")
+    other_dev = await _create_device(client, template["id"], "detail-other")
     group = await _create_device_group(client)
+    other = await _create_device_group(client, "Other")
+    ug1, ug2 = str(uuid.uuid4()), str(uuid.uuid4())
+    await _populate(client, group["id"], [dev1["id"], dev2["id"]], [ug1, ug2])
+    await _populate(client, other["id"], [other_dev["id"]], [str(uuid.uuid4())])
+
     resp = await client.get(f"/device-groups/{group['id']}")
     assert resp.status_code == 200
     detail = resp.json()
     assert detail["name"] == "Group1"
-    assert "devices" in detail
-    assert "user_groups" in detail
+    assert (detail["device_count"], detail["user_group_count"]) == (2, 2)
+    members = sorted(detail["devices"], key=lambda d: d["device_id"])
+    assert [(d["device_id"], d["device_name"], d["template_name"]) for d in members] == sorted(
+        [(dev1["id"], "detail-1", "DetailTpl"), (dev2["id"], "detail-2", "DetailTpl")]
+    )
+    assert all(d["added_at"] for d in members)
+    grants = sorted(detail["user_groups"], key=lambda g: g["user_group_id"])
+    assert [g["user_group_id"] for g in grants] == sorted([ug1, ug2])
+    assert [g["assigned_by"] for g in grants] == [override_auth_admin()["sub"]] * 2
+    assert all(g["assigned_at"] for g in grants)
 
 
 @pytest.mark.asyncio
@@ -375,12 +419,10 @@ async def test_bulk_remove_user_groups(client):
     )
     resp = await client.post(
         f"/device-groups/{group['id']}/permissions/bulk-remove",
-        json={"user_group_ids": [ug1]},
+        json={"user_group_ids": [ug1, str(uuid.uuid4())]},
     )
     assert resp.status_code == 200
-    result = resp.json()
-    assert result["removed"] == 1
-    assert result["not_found"] == 0
+    assert resp.json() == {"removed": 1, "not_found": 1}
 
 
 # --- Cascade tests ---
@@ -895,14 +937,33 @@ async def test_device_groups_for_device_resolves_names(mock_names, client):
         json={"user_group_ids": [str(ug_id)]},
     )
 
-    mock_names.return_value = {ug_id: "Network Engineers"}
-    resp = await client.get(f"/device-groups/device/{dev['id']}")
+    # A second group holding the device, with two grants, and a third group that
+    # does not hold it: the name lookup asks for exactly the holding groups' grants.
+    second = await _create_device_group(client, "FmtSecond")
+    ug_b, ug_c = uuid.uuid4(), uuid.uuid4()
+    await _populate(client, second["id"], [dev["id"]], [str(ug_b), str(ug_c)])
+    third = await _create_device_group(client, "FmtThird")
+    await _populate(client, third["id"], [], [str(uuid.uuid4())])
+
+    mock_names.return_value = {ug_id: "Network Engineers", ug_b: "Ops"}
+    resp = await client.get(
+        f"/device-groups/device/{dev['id']}", headers={"Authorization": "Bearer t"}
+    )
     assert resp.status_code == 200
-    body = resp.json()
-    assert len(body) == 1
-    assert body[0]["name"] == "FmtGroup"
-    assert body[0]["user_groups"][0]["user_group_id"] == str(ug_id)
-    assert body[0]["user_groups"][0]["user_group_name"] == "Network Engineers"
+    mock_names.assert_awaited_once()
+    # Bound to the real signature, so a positional or a keyword call reads the same.
+    call = _FETCH_NAMES_SIGNATURE.bind(*mock_names.await_args.args, **mock_names.await_args.kwargs)
+    assert sorted(call.arguments["user_group_ids"]) == sorted([ug_id, ug_b, ug_c])
+    assert call.arguments["authorization"] == "Bearer t"
+    by_name = {g["name"]: g for g in resp.json()}
+    assert set(by_name) == {"FmtGroup", "FmtSecond"}
+    first = by_name["FmtGroup"]["user_groups"]
+    assert [(g["user_group_id"], g["user_group_name"]) for g in first] == [
+        (str(ug_id), "Network Engineers")
+    ]
+    assert first[0]["assigned_by"] == override_auth_admin()["sub"]
+    named = {g["user_group_id"]: g["user_group_name"] for g in by_name["FmtSecond"]["user_groups"]}
+    assert named == {str(ug_b): "Ops", str(ug_c): None}
 
 
 # --- fetch_user_group_ids / fetch_user_group_names success branches ---
