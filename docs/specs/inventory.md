@@ -185,7 +185,8 @@ nothing), `skip`, and `limit` (same bounds) and orders by `created_at` descendin
 id ascending (INV-TPL-27). `GET /drivers` orders by name, `GET /hypervisors` by
 `created_at` descending, then id ascending (INV-HYP-13), and `GET /device-groups` by
 name (driver and group names are unique, so both orders are total); each takes `skip`
-and `limit` with the same bounds. A device response carries the template's name, icon, vendor, model, part
+and `limit` with the same bounds. `GET /devices/{id}/ports` takes no `skip` or `limit`
+and orders a device's ports oldest first by `created_at`, with no tie-break. A device response carries the template's name, icon, vendor, model, part
 number, the driver's id, name, SHA256, filename, and connection type, the template's
 exclusive flag, the audit fields, `poll_interval_seconds`, and
 `resolved_poll_interval_seconds`.
@@ -261,7 +262,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   templates created at the same instant by id ascending, so `skip` and `limit` pages
   never overlap or skip (issue #1589). \
   Enforced in: `services/inventory/app/services/template_service.py` (`list_templates`) \
-  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_templates_list_breaks_created_at_ties_by_id`)
+  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_templates_list_breaks_created_at_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **INV-TPL-2.** `template_type` is `device`, `port`, or `dynamic` and defaults to
   `device`. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateCreate`) \
@@ -700,12 +701,12 @@ filter pages through the device templates instead of stopping at the first 500
 - **INV-LIST-4.** `skip` is at least 0 and `limit` is 1 to 500 (default 50); `total`
   counts every matching device, not just the page. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`); `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_pagination_limit`, `test_pagination_skip`, `test_pagination_skip_exceeds_total`); `services/inventory/tests/test_inventory_service_unit.py` (`test_list_devices_pagination`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_pagination_limit`, `test_pagination_skip`, `test_pagination_skip_exceeds_total`); `services/inventory/tests/test_inventory_service_unit.py` (`test_list_devices_pagination`); `services/inventory/tests/test_list_bounds.py` (`test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`, `test_a_skip_without_a_limit_pages_fifty_and_a_limit_without_a_skip_starts_at_zero`, `test_the_published_parameters_carry_the_bounds_and_defaults`, `test_a_page_parameter_out_of_range_is_refused`, `test_the_edges_of_the_range_are_accepted_and_reach_the_query`, `test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_an_empty_list_answers_a_total_of_zero`)
 - **INV-LIST-17.** `GET /devices` is ordered newest first by `created_at`, and devices
   created at the same instant by id ascending, so `skip` and `limit` pages never overlap
   or skip (issue #1589). \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_devices_list_breaks_created_at_ties_by_id`)
+  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_devices_list_breaks_created_at_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **INV-LIST-5.** The page sends no parameter for a filter at All, one parameter per set
   filter, the search with them in the same request, and goes back to the first page on
   any filter change. \
@@ -951,11 +952,11 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   `Device <id> not found` for an unknown device and 200 `[]` for a device in no group. \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_nonexistent_device_returns_404`, `test_device_groups_for_device_ungrouped_device_returns_empty_list`)
-- **INV-GRP-11.** It lists each group the device is in with its granted user groups,
-  whose names are read from auth's `GET /groups` with the caller's JWT; an auth failure
-  answers 503. \
-  Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`)
+- **INV-GRP-11.** It lists each group the device is in, by group name (group names are
+  unique, so the order is total), with its granted user groups, whose names are read
+  from auth's `GET /groups` with the caller's JWT; an auth failure answers 503. \
+  Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/device_group_service.py` (`get_device_groups_for_device`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`); `services/inventory/tests/test_list_bounds.py` (`test_a_devices_groups_are_listed_by_name`)
 - **INV-GRP-12.** The name lookup pages through auth's group list at auth's maximum
   page size (500) until every wanted user group is named or the list ends, so a user
   group on any page gets its name; only a user group auth no longer lists has a null
@@ -1198,7 +1199,7 @@ under `/hypervisors`.
   hypervisors created at the same instant by id ascending, so `skip` and `limit` pages
   never overlap or skip (issue #1589). \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`list_hypervisors`) \
-  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_hypervisors_list_breaks_created_at_ties_by_id`)
+  Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_hypervisors_list_breaks_created_at_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **INV-HYP-2.** A hypervisor name is unique (409
   `Hypervisor with name '<name>' already exists`); the type is free text. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `update_hypervisor`) \
@@ -1296,9 +1297,10 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   and a template record carries `driver_name` instead of the driver id and
   `hypervisor_name` instead of the hypervisor id (null when the template has none);
   JSON export is
-  `{resource, version: 1, items}`. \
-  Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`, `template_to_record`, `records_to_json`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_devices_json_carries_template_name_not_uuid`, `test_export_templates_json_carries_driver_name`, `test_export_templates_carries_hypervisor_name`)
+  `{resource, version: 1, items}`. Both exports, CSV or JSON, list their records by
+  name (device and template names are unique, so the order is total). \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`, `template_to_record`, `records_to_json`); `services/inventory/app/routers/bulk.py` (`export_devices`, `export_templates`) \
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_devices_json_carries_template_name_not_uuid`, `test_export_templates_json_carries_driver_name`, `test_export_templates_carries_hypervisor_name`); `services/inventory/tests/test_list_bounds.py` (`test_the_device_export_is_in_name_order`, `test_the_template_export_is_in_name_order`)
 - **INV-BULK-3.** A device export includes `field_data` with password values in clear. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`) \
   Pinned by: none

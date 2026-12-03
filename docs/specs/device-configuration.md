@@ -368,7 +368,7 @@ internal route of section 7.
 - **CFG-VER-6.** The list answers the device's versions newest number first, without
   their `config`, as `{items, total, skip, limit}`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`list_config_versions`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_versions_list_paginated`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_versions_list_paginated`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **CFG-VER-7.** The detail answers one version with its `config`; a version id that is
   unknown or belongs to another device is 404 `Config version not found`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`get_config_version`, `_load_version`) \
@@ -718,7 +718,7 @@ apply-job routes of sections 5 and 7.
   jobs scheduled for the same instant by id ascending, so `skip` and `limit` pages never
   overlap or skip (issue #1589); an unknown device is 404 `Device not found`. \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`list_apply_jobs`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_list_apply_jobs`); `services/inventory/tests/test_router_edge_cases.py` (`test_list_apply_jobs_unknown_device_404`); `services/inventory/tests/test_list_order_tiebreak.py` (`test_apply_jobs_list_breaks_scheduled_for_ties_by_id`)
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_list_apply_jobs`); `services/inventory/tests/test_router_edge_cases.py` (`test_list_apply_jobs_unknown_device_404`); `services/inventory/tests/test_list_order_tiebreak.py` (`test_apply_jobs_list_breaks_scheduled_for_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **CFG-JOB-9.** A single job read answers the job, or 404 `Apply job not found`. \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`get_apply_job`) \
   Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_get_apply_job_returns_job`, `test_get_apply_job_not_found_404`)
