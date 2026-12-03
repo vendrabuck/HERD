@@ -3,22 +3,31 @@
 A handler that returns a schema object answers the same body with or without
 `response_model=`, but without it the OpenAPI document no longer names the
 answer's schema, and a client generated from the document loses the type. The
-table below names, by hand, the success status and the schema of every operation
-in the document; an operation that answers JSON without a named schema (a free-form
-object, a file, or an empty 204) is listed with `None` and the reason.
+tables below name, by hand, the success status and the schema of every operation in
+the document: `NAMED` for an operation whose success answer names a schema, and
+`UNNAMED`, with its status and the reason, for one whose answer names none (a
+free-form object, a file, or an empty 204).
 
 The table must cover the document exactly: a new route with no row fails
 `test_the_table_covers_every_published_operation`, and so does a route that drops
-out of the document.
+out of the document. A route excluded from the document (`include_in_schema=False`)
+fails `test_every_served_route_is_in_the_document`, which reads the served routes
+through public attributes only: the `router` of every module in `app.routers` and the
+routes declared on the app itself. A route on a router defined anywhere else is not
+seen by that walk; a router nested inside one of those fails the walk's own check
+instead of passing silently.
 """
+
+import importlib
+import pkgutil
 
 import pytest
 from app.main import app
+from fastapi.routing import APIRoute
 
 REF = "#/components/schemas/"
 
 # (method, path): (success status, schema name, whether the answer is a list of it).
-# A schema name of None means the success answer names no schema; the comment says why.
 NAMED = {
     # devices
     ("get", "/devices"): ("200", "PaginatedDeviceResponse", False),
@@ -124,6 +133,7 @@ NAMED = {
     ("get", "/version"): ("200", "VersionResponse", False),
 }
 
+# (method, path): success status, for an answer that names no schema; the comments say why.
 UNNAMED = {
     # A file in the requested format (JSON or CSV), built by hand.
     ("get", "/devices/export"): "200",
@@ -160,6 +170,23 @@ def _operations(document: dict) -> set[tuple[str, str]]:
 def _success(operation: dict) -> dict[str, dict]:
     """The operation's 2xx responses by status."""
     return {code: body for code, body in operation["responses"].items() if code.startswith("2")}
+
+
+def _served() -> set[tuple[str, str]]:
+    """(method, path) of every route the app's routers and the app itself declare."""
+    package = importlib.import_module("app.routers")
+    routes = [route for route in app.routes if isinstance(route, APIRoute)]
+    for module in pkgutil.iter_modules(package.__path__, prefix=f"{package.__name__}."):
+        routes += importlib.import_module(module.name).router.routes
+    served = set()
+    for route in routes:
+        assert isinstance(route, APIRoute), f"not a plain route, extend this walk: {route!r}"
+        served |= {(method.lower(), route.path) for method in route.methods}
+    return served
+
+
+def test_every_served_route_is_in_the_document(document):
+    assert sorted(_served() ^ _operations(document)) == []
 
 
 def test_the_table_covers_every_published_operation(document):

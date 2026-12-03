@@ -185,7 +185,8 @@ nothing), `skip`, and `limit` (same bounds) and orders by `created_at` descendin
 id ascending (INV-TPL-27). `GET /drivers` orders by name, `GET /hypervisors` by
 `created_at` descending, then id ascending (INV-HYP-13), and `GET /device-groups` by
 name (driver and group names are unique, so both orders are total); each takes `skip`
-and `limit` with the same bounds. A device response carries the template's name, icon, vendor, model, part
+and `limit` with the same bounds. `GET /devices/{id}/ports` takes no `skip` or `limit`
+and orders a device's ports oldest first by `created_at`, with no tie-break. A device response carries the template's name, icon, vendor, model, part
 number, the driver's id, name, SHA256, filename, and connection type, the template's
 exclusive flag, the audit fields, `poll_interval_seconds`, and
 `resolved_poll_interval_seconds`.
@@ -951,11 +952,11 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   `Device <id> not found` for an unknown device and 200 `[]` for a device in no group. \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_nonexistent_device_returns_404`, `test_device_groups_for_device_ungrouped_device_returns_empty_list`)
-- **INV-GRP-11.** It lists each group the device is in with its granted user groups,
-  whose names are read from auth's `GET /groups` with the caller's JWT; an auth failure
-  answers 503. \
-  Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`)
+- **INV-GRP-11.** It lists each group the device is in, by group name (group names are
+  unique, so the order is total), with its granted user groups, whose names are read
+  from auth's `GET /groups` with the caller's JWT; an auth failure answers 503. \
+  Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/device_group_service.py` (`get_device_groups_for_device`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`); `services/inventory/tests/test_list_bounds.py` (`test_a_devices_groups_are_listed_by_name`)
 - **INV-GRP-12.** The name lookup pages through auth's group list at auth's maximum
   page size (500) until every wanted user group is named or the list ends, so a user
   group on any page gets its name; only a user group auth no longer lists has a null
@@ -1296,9 +1297,10 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   and a template record carries `driver_name` instead of the driver id and
   `hypervisor_name` instead of the hypervisor id (null when the template has none);
   JSON export is
-  `{resource, version: 1, items}`. \
-  Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`, `template_to_record`, `records_to_json`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_devices_json_carries_template_name_not_uuid`, `test_export_templates_json_carries_driver_name`, `test_export_templates_carries_hypervisor_name`)
+  `{resource, version: 1, items}`. Both exports, CSV or JSON, list their records by
+  name (device and template names are unique, so the order is total). \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`, `template_to_record`, `records_to_json`); `services/inventory/app/routers/bulk.py` (`export_devices`, `export_templates`) \
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_devices_json_carries_template_name_not_uuid`, `test_export_templates_json_carries_driver_name`, `test_export_templates_carries_hypervisor_name`); `services/inventory/tests/test_list_bounds.py` (`test_the_device_export_is_in_name_order`, `test_the_template_export_is_in_name_order`)
 - **INV-BULK-3.** A device export includes `field_data` with password values in clear. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`) \
   Pinned by: none
