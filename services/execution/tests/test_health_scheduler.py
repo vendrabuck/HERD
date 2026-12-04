@@ -854,6 +854,21 @@ async def test_fire_poll_status_falsy_reachable_fails_poll(monkeypatch, status_o
             '{"success": true, "output": {"reachable": true}}',
         ),
         ({"success": True, "output": "text"}, '{"success": true, "output": "text"}'),
+        # A dict `output` with no `reachable` key, and an `output` that is a
+        # string containing the word, are not read as unreachable.
+        (
+            {"success": True, "output": {"version": "FRR"}},
+            '{"success": true, "output": {"version": "FRR"}}',
+        ),
+        (
+            {"reachable": True, "output": {"ref": 1}},
+            '{"reachable": true, "output": {"ref": 1}}',
+        ),
+        (
+            {"success": True, "output": "unreachable host"},
+            '{"success": true, "output": "unreachable host"}',
+        ),
+        ({"success": True, "output": {}}, '{"success": true, "output": {}}'),
         ({"success": True, "output": None}, '{"success": true, "output": null}'),
         (
             {"success": True, "output": [{"reachable": False}]},
