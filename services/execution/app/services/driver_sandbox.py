@@ -427,7 +427,15 @@ def execute_driver_method(
         returned to an API caller.
 
     Raises:
-        Nothing; errors are captured in the return dict.
+        DryRunRefused for a dry run the driver does not support. A failure of the
+        driver child (an exception in the driver, a non-zero exit, a signal, the
+        timeout) is captured in the return dict. An exception raised in this
+        process is not: for example an OSError from the temporary files or the
+        spawn, a UnicodeDecodeError from decoding the child's output or transcript,
+        a RecursionError from parsing a deeply nested one, or a TypeError from a
+        context that is not JSON. Callers that store a run record such a raise by
+        its class name only (`execution_service._fail_run_unexpected`,
+        `nats_consumer._run_driver_with_retry`, `nats_consumer._run_recipe_step`).
     """
     if timeout is None:
         if action == "status":
@@ -583,7 +591,7 @@ def execute_driver_method(
                     return {
                         "success": False,
                         "output": None,
-                        "error": f"driver raised {exception_class}",
+                        "error": driver_raised_text(exception_class),
                         "exception_class": exception_class,
                         "exception_message": exception_message,
                         "duration_ms": elapsed_ms,
@@ -646,6 +654,17 @@ def extract_config_schema(driver_path: str, timeout: int | None = None) -> dict:
         context={},
         timeout=timeout,
     )
+
+
+def driver_raised_text(exception_class: str) -> str:
+    """The stored error of a driver call that raised: `driver raised <ClassName>`.
+
+    The one wording, used by `execute_driver_method` for a driver that raised in its
+    child and by the wiring retry (`nats_consumer._run_driver_with_retry`) for a
+    sandbox call that raised in the service. Only the class name is stored or
+    returned (issue #840); the exception's message goes to the log.
+    """
+    return f"driver raised {exception_class}"
 
 
 def _parse_driver_exception(stderr: str | None) -> tuple[str, str] | None:

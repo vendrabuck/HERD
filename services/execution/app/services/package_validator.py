@@ -112,7 +112,8 @@ def _parse_python_files(package_dir: Path) -> dict[Path, ast.Module | DriverSour
     Each file goes through ``parse_python_file``, the load path's own reader, so
     it is read as bytes (a PEP 263 coding cookie is honored) and every parse
     failure is the same ``DriverSourceError``. The structural and policy sections
-    both judge driver.py from this one result (issue #1179).
+    both judge driver.py from this one result (issue #1179). A failure other than a
+    SyntaxError is logged here, once per file, with its text in the log message.
     """
     parsed: dict[Path, ast.Module | DriverSourceError] = {}
     for py_file in sorted(package_dir.rglob("*.py")):
@@ -121,7 +122,29 @@ def _parse_python_files(package_dir: Path) -> dict[Path, ast.Module | DriverSour
             parsed[rel] = parse_python_file(py_file, str(rel))
         except DriverSourceError as exc:
             parsed[rel] = exc
+            cause = exc.__cause__
+            if not isinstance(cause, SyntaxError):
+                logger.warning(
+                    "%s in the package under validation could not be read (%s): %s",
+                    rel,
+                    type(cause).__name__,
+                    cause,
+                )
     return parsed
+
+
+def _parse_failure_text(error: DriverSourceError) -> str:
+    """What the report says after `failed to parse: ` for a .py file.
+
+    A SyntaxError keeps the parser's message (it names the package-relative file and
+    the line, the drafting loop's repair signal); any other read or parse failure is
+    reported by its class name only, its text going to the log message
+    (`_parse_python_files`).
+    """
+    cause = error.__cause__
+    if isinstance(cause, SyntaxError):
+        return str(cause)
+    return type(cause).__name__
 
 
 def _structural_errors(
@@ -133,13 +156,15 @@ def _structural_errors(
 
     The shared check (driver_structure_errors) never imports the module;
     import-time failures surface from the sandboxed steps instead, where
-    arbitrary top-level code cannot touch this process. A parse failure keeps
-    the parser's message: it is the repair signal for the drafting loop.
+    arbitrary top-level code cannot touch this process. A syntax error keeps
+    the parser's message: it is the repair signal for the drafting loop. Any
+    other failure to read or parse driver.py is reported by its class name
+    (`_parse_failure_text`).
     """
     try:
         return driver_structure_errors(package_dir, connection_type, parsed=parsed.get(DRIVER_PY))
     except DriverSourceError as exc:
-        return [f"driver.py failed to parse: {exc.__cause__}"]
+        return [f"driver.py failed to parse: {_parse_failure_text(exc)}"]
 
 
 def _import_roots(tree: ast.AST) -> set[str]:
@@ -229,7 +254,10 @@ def _policy_errors(
 
     - driver_metadata.json must exist, parse, and declare supports_dry_run
       true (the dry-run section depends on it, and DryRunRefused is the
-      sandbox backstop).
+      sandbox backstop). JSON the parser refuses is reported with the parser's
+      message (the parse position is the repair signal); a file that cannot be
+      read, is not UTF-8, or nests deeper than the parser allows is reported by
+      its class name, its text going to the log message.
     - Standard-library imports only in v1: no _deps/ vendoring, no
       requirements.txt, every absolute import resolves to the stdlib or to
       a module shipped inside the package.
@@ -243,9 +271,20 @@ def _policy_errors(
     else:
         try:
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as exc:
+        except json.JSONDecodeError as exc:
             metadata = None
             errors.append(f"driver_metadata.json failed to parse: {exc}")
+        except (ValueError, RecursionError, OSError) as exc:
+            # UnicodeDecodeError is the ValueError left once JSONDecodeError is
+            # handled above. The class name only in the report, the text in the log
+            # message, as for an extraction failure.
+            metadata = None
+            logger.warning(
+                "driver_metadata.json in the package under validation could not be read (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+            errors.append(f"driver_metadata.json failed to parse: {type(exc).__name__}")
         if isinstance(metadata, dict):
             if metadata.get("supports_dry_run") is not True:
                 errors.append(
@@ -263,7 +302,7 @@ def _policy_errors(
     trees: dict[Path, ast.Module] = {}
     for rel, result in parsed.items():
         if isinstance(result, DriverSourceError):
-            errors.append(f"{rel}: failed to parse: {result.__cause__}")
+            errors.append(f"{rel}: failed to parse: {_parse_failure_text(result)}")
         else:
             trees[rel] = result
 

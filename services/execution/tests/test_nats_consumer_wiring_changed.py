@@ -26,6 +26,20 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._driver_audit import (
+    DRIVER_RAISED_ERROR,
+    NIL_USER,
+    SECRET_VALUE,
+    TEMPLATE_WITH_SECRET,
+    SandboxRecorder,
+    assert_runs_audit_calls,
+    assert_sandbox_call,
+    assert_text_stored_nowhere,
+    no_retry_backoff,
+    read_runs,
+    run_input_params,
+)
+
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
     echo=False,
@@ -196,12 +210,10 @@ def _sandbox_recorder(fail_pairs=None, fail_actions=None):
     return execute_fn, calls
 
 
-def _patches(execute_fn, device_fetch, fork_wires=None, fork_raises=None):
+def _patches(execute_fn, device_fetch, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA):
     ps = [
         patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
+        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ]
@@ -276,9 +288,13 @@ def _event(fork_version, released, built):
     }
 
 
-async def _run(event, execute_fn, device_fetch=None, fork_wires=None, fork_raises=None):
+async def _run(
+    event, execute_fn, device_fetch=None, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA
+):
     device_fetch = device_fetch or _device_lookup()
-    ps = _patches(execute_fn, device_fetch, fork_wires=fork_wires, fork_raises=fork_raises)
+    ps = _patches(
+        execute_fn, device_fetch, fork_wires=fork_wires, fork_raises=fork_raises, template=template
+    )
     for p in ps:
         p.start()
     try:
@@ -787,6 +803,172 @@ async def test_port_action_runs_carry_timestamps():
         assert run.started_at is not None
         assert run.completed_at is not None
         assert run.started_at <= run.completed_at
+
+
+# --- Every L1 driver action is audited and called exactly (WIRE-DRIVER-5) ----
+
+# The switch as these tests serve it: a password-typed field, so the sandbox's
+# password_keys and the row's redaction are both observable.
+AUDIT_SWITCH = {**SWITCH_DATA, "field_data": {"ip": "10.0.0.1", "password": SECRET_VALUE}}
+# The context the driver must receive, written out: the password as stored on the
+# device, the reservation, and the nil UUID as the acting user.
+AUDIT_CONTEXT = {
+    "HERD_ip": "10.0.0.1",
+    "HERD_password": SECRET_VALUE,
+    "HERD_device_id": SWITCH_ID,
+    "HERD_device_name": "L1-Switch",
+    "HERD_connection_type": "Layer 1 Switch",
+    "HERD_reservation_id": RES_ID,
+    "HERD_user_id": "00000000-0000-0000-0000-000000000000",
+}
+RELEASE_34 = [
+    _wire(DUT1, "eth0", SWITCH_ID, "0/0/3", str(uuid.uuid4())),
+    _wire(SWITCH_ID, "0/0/4", DUT2, "eth0", str(uuid.uuid4())),
+]
+L1_ACTION_PORTS = {
+    "login": (None, None),
+    "disconnect_ports": ("0/0/3", "0/0/4"),
+    "connect_ports": ("0/0/1", "0/0/2"),
+    "logout": (None, None),
+}
+
+
+def _collapse(actions):
+    """Consecutive repeats (one action's retried attempts) collapsed to one."""
+    out = []
+    for action in actions:
+        if not out or out[-1] != action:
+            out.append(action)
+    return out
+
+
+# Every keyword the wiring retry passes to the sandbox, written out: no timeout of its
+# own, no dry run, no metadata, and no per-attempt dependency install (issue #1495).
+WIRING_CALL = {
+    "driver_path": "/tmp/driver",
+    "context": AUDIT_CONTEXT,
+    "port_a": None,
+    "port_b": None,
+    "timeout": None,
+    "dry_run": False,
+    "driver_metadata": None,
+    "password_keys": {"HERD_password"},
+    "install_dependencies": False,
+}
+# The L1 actions whose run stores no output when the sandbox answers an empty one.
+L1_DROPS_EMPTY_OUTPUT = frozenset({"logout"})
+# The FAILED cross-connect rows a pass leaves when the named action's sandbox call
+# raises, as (port_a, port_b, intended, last_error): the class name only, behind the
+# login prefix when the login raised.
+L1_ROWS_AFTER_RAISE = {
+    "login": {
+        ("0/0/3", "0/0/4", "RELEASED", f"driver login failed: {DRIVER_RAISED_ERROR}"),
+        ("0/0/1", "0/0/2", "ACTIVE", f"driver login failed: {DRIVER_RAISED_ERROR}"),
+    },
+    "disconnect_ports": {("0/0/3", "0/0/4", "RELEASED", DRIVER_RAISED_ERROR)},
+    "connect_ports": {("0/0/1", "0/0/2", "ACTIVE", DRIVER_RAISED_ERROR)},
+    "logout": set(),
+}
+
+
+@pytest.mark.parametrize(
+    "recorder_kwargs",
+    [
+        {},
+        {"empty_output": True},
+        {"fail": ("login",)},
+        {"fail": ("disconnect_ports",)},
+        {"fail": ("connect_ports",)},
+        {"fail": ("logout",)},
+        {"raises": ("login",)},
+        {"raises": ("disconnect_ports",)},
+        {"raises": ("connect_ports",)},
+        {"raises": ("logout",)},
+    ],
+    ids=[
+        "all_succeed",
+        "all_succeed_empty_output",
+        "login_fails",
+        "disconnect_fails",
+        "connect_fails",
+        "logout_fails",
+        "login_raises",
+        "disconnect_raises",
+        "connect_raises",
+        "logout_raises",
+    ],
+)
+async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(recorder_kwargs):
+    """One pass that releases one pair and builds another drives login, the
+    disconnect, the connect, and logout, in that order, and each writes exactly one
+    run whose status, output, error, and timestamps are the sandbox's answer to the
+    action's last attempt, with the switch, driver, reservation, nil user, ports,
+    redacted context, and arguments as WIRE-DRIVER-5 lists them; nothing else writes
+    a run. A failure answers a different error on each attempt, so a row that kept an
+    earlier attempt's error is seen. A raise is recorded by its class name,
+    `driver raised SandboxCallRaised`, on the action's run and on the cross-connect
+    rows it fails, and its message is stored in no row. An empty output is stored as
+    JSON null, except on the logout run, which stores none. Each sandbox call carries
+    exactly the wiring retry's keywords. A failing login drives nothing more; any other
+    failure leaves the rest of the sequence to run."""
+    await _seed_state(last_applied=0)
+    await _seed_active("0/0/3", "0/0/4")
+    recorder = SandboxRecorder(**recorder_kwargs)
+
+    with no_retry_backoff():
+        await _run(
+            _event(1, released=RELEASE_34, built=PAIR_12),
+            recorder,
+            device_fetch=_device_lookup(**{SWITCH_ID: AUDIT_SWITCH}),
+            template=TEMPLATE_WITH_SECRET,
+        )
+
+    login_down = ("login",) in (recorder_kwargs.get("fail"), recorder_kwargs.get("raises"))
+    expected = ["login"] if login_down else list(L1_ACTION_PORTS)
+    assert _collapse(c.action for c in recorder.calls) == expected
+    runs = await read_runs(TestSessionLocal)
+    assert sorted((r.action, r.port_a, r.port_b) for r in runs) == sorted(
+        (action, *L1_ACTION_PORTS[action]) for action in expected
+    ), "exactly one run per driven action, and no other run"
+    assert_runs_audit_calls(runs, recorder, drops_empty_output=L1_DROPS_EMPTY_OUTPUT)
+    for run in runs:
+        port_a, port_b = L1_ACTION_PORTS[run.action]
+        method_kwargs = {"port_a": port_a, "port_b": port_b} if port_a else None
+        assert (
+            run.device_id,
+            run.driver_id,
+            run.driver_sha256,
+            run.user_id,
+            run.reservation_id,
+            run.port_a,
+            run.port_b,
+        ) == (
+            uuid.UUID(SWITCH_ID),
+            uuid.UUID(DRIVER_ID),
+            "sha256abc",
+            NIL_USER,
+            uuid.UUID(RES_ID),
+            port_a,
+            port_b,
+        )
+        assert run.input_params == run_input_params(AUDIT_CONTEXT, method_kwargs)
+    for call in recorder.calls:
+        port_a, port_b = L1_ACTION_PORTS[call.action]
+        assert_sandbox_call(
+            call,
+            **WIRING_CALL,
+            action=call.action,
+            method_kwargs={"port_a": port_a, "port_b": port_b} if port_a else None,
+        )
+    if "raises" in recorder_kwargs:
+        (raised,) = recorder_kwargs["raises"]
+        async with TestSessionLocal() as s:
+            rows = (await s.execute(select(L1ConnectionAssignment))).scalars().all()
+        failed = {
+            (r.port_a, r.port_b, r.intended, r.last_error) for r in rows if r.status == "FAILED"
+        }
+        assert failed == L1_ROWS_AFTER_RAISE[raised]
+    await assert_text_stored_nowhere(TestSessionLocal)
 
 
 # --- Verbatim-hop / unresolvable (Decision 5) -------------------------------
