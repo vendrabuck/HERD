@@ -478,7 +478,7 @@ once) are fixed too, and its 400, 500, and 503 refusals are listed in
 
 ### Driver upload fails with `422`
 
-File type or size issue. Allowed: `.zip` or `.tar.gz`, max 10 MB. Check filename and size. A package under that cap is still refused when its `driver_metadata.json` is over 1 MiB (`driver_metadata.json is larger than 1048576 bytes; nothing was stored`) or a `.tar.gz` holds a pax extended header or GNU long name over 1 MiB (`Driver package has a tar header record over 1048576 bytes ...`); nothing is stored. See [DRIVERS.md](DRIVERS.md).
+File type or size issue. Allowed: `.zip` or `.tar.gz`, max 10 MB. Check filename and size. A package under that cap is still refused when its `driver_metadata.json` is over 1 MiB (`driver_metadata.json is larger than 1048576 bytes; nothing was stored`) or a `.tar.gz` holds a pax extended header or GNU long name over 1 MiB (`Driver package has a tar header record over 1048576 bytes ...`), or is past one of the tar ceilings (`Driver package has more than 10000 entries; ...`, `... more than 104857600 bytes uncompressed, headers and padding included; ...`, `... more than 1048576 bytes of pax extended headers and GNU long names in front of one member; ...`, `... more than 4096 bytes of pax global headers; ...`, or `Driver package has a sparse member, which is not supported; ...`); nothing is stored. See [DRIVERS.md](DRIVERS.md).
 
 ### Driver upload fails with `409`
 
@@ -588,8 +588,8 @@ wiring, so no driver call ran. The reason tells the two cases apart (issue #1002
   `ACTIVE`. Each failed load counts one attempt, so a lasting outage stops the auto
   retries at `WIRING_RETRY_MAX_ATTEMPTS`; a manual retry still works after that.
 - `recorded hop unresolvable: driver load failed: DriverPackageError`: the package is
-  broken (a corrupt archive, an archive past the extraction ceilings of 10,000 entries
-  or 100 MiB uncompressed, a missing or unparseable `driver.py`, a missing required
+  broken (a corrupt archive, an archive past the extraction ceilings of 10,000 entries,
+  100 MiB uncompressed, or the tar header ceilings in [DRIVERS.md](DRIVERS.md), a missing or unparseable `driver.py`, a missing required
   method). The load parses `driver.py` and never imports it, so a `driver.py` whose
   imports fail fails the driver call instead (`driver raised <ClassName>`). It is reported not retryable. Fix and re-upload the driver, then re-save the
   fork wiring. The execution log line `Wiring driver load failed for switch ...` carries

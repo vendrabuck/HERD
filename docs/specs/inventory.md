@@ -1057,7 +1057,10 @@ download, delete); routes under `/drivers`. The package format is in
 - **INV-DRV-7.** `supports_dry_run` and `supports_vrf` are read from a top-level
   `driver_metadata.json` in the archive and are false unless the file declares them;
   an unreadable archive, a missing or malformed file, or a non-object value reads as
-  false. The read is bounded (issue #1180): a `driver_metadata.json` larger than
+  false. In a `.tar.gz` the entry read is the last one of that name, the one
+  execution's extraction leaves on disk, and only a regular file is read: a last entry
+  of that name that is not a regular file (a directory or a link) reads as no metadata. The read is bounded
+  (issue #1180): a `driver_metadata.json` larger than
   `MAX_DRIVER_METADATA_BYTES` (1 MiB), by its declared size (zip `file_size`, tar
   `size`) or by what a capped read of at most that many bytes plus one returns, is
   refused with 422 `driver_metadata.json is larger than 1048576 bytes; nothing was
@@ -1065,11 +1068,31 @@ download, delete); routes under `/drivers`. The package format is in
   so a pax extended header or GNU long name over `MAX_TAR_READ_BYTES` (1 MiB) is
   refused at its header block, before it is read into memory (issue #1279), with 422 `Driver package has a tar header
   record over 1048576 bytes (a pax extended header or GNU long name); nothing was
-  stored` (the execution-side rule is CFG-LOAD-3). Both refusals happen before the file
-  is stored, on create and on file replace, so a refused replace leaves the stored file
-  and the row unchanged. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`_parse_driver_metadata`, `_read_metadata_bytes`, `MAX_DRIVER_METADATA_BYTES`, `create_driver`, `replace_driver_file`) \
-  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_persists_the_declared_capability_flags`, `test_parse_supports_dry_run_malformed_json_returns_false`, `test_parse_supports_dry_run_corrupt_zip_returns_false`, `test_parse_supports_dry_run_non_dict_metadata_returns_false`, `test_the_two_capability_flags_are_read_independently`); `services/inventory/tests/test_driver_metadata_bounds.py` (`test_metadata_bound_is_the_documented_constant_and_fits_the_tar_read_bound`, `test_oversized_metadata_is_refused_and_nothing_is_stored`, `test_metadata_exactly_at_the_bound_still_uploads`, `test_oversized_metadata_on_file_replace_leaves_the_stored_file`, `test_a_large_declared_size_is_refused_before_it_is_decompressed`, `test_an_entry_holding_more_than_it_declares_is_refused_by_the_read_cap`, `test_a_real_zip_understating_its_entry_decompresses_only_up_to_the_read_cap`, `test_a_tar_header_record_over_the_read_bound_is_refused_at_upload`, `test_a_tar_header_record_over_the_read_bound_is_never_read_into_memory`, `test_a_pax_header_under_the_read_bound_still_uploads`, `test_malformed_metadata_still_uploads_with_flags_closed`)
+  stored` (the execution-side rule is CFG-LOAD-3). Since issue #1649 the tar is walked
+  through `herd_common.bounded_tar.BoundedTarWalk` with `DRIVER_PACKAGE_CEILINGS`, the
+  ceilings execution's extraction walks with, fixed constants with no setting; the
+  walk holds one member at a time and reads to the end of the archive, so the ceilings
+  apply before and after the metadata entry. A package past one is refused with a
+  fixed 422: more than 10,000 entries
+  (`Driver package has more than 10000 entries; nothing was stored`); a decompressed
+  stream longer than 104,857,600 bytes, header blocks, extended headers, member data,
+  and padding all counted
+  (`Driver package has more than 104857600 bytes uncompressed, headers and padding included; nothing was stored`);
+  more than 1,048,576 bytes of pax extended headers and GNU long names in front of one
+  member
+  (`Driver package has more than 1048576 bytes of pax extended headers and GNU long names in front of one member; nothing was stored`);
+  more than 4,096 bytes of pax global headers in the archive
+  (`Driver package has more than 4096 bytes of pax global headers; nothing was stored`);
+  or a sparse member of any GNU format
+  (`Driver package has a sparse member, which is not supported; nothing was stored`).
+  Both header ceilings count each header's declared size rounded up to the 512-byte
+  block; a single extended header over `MAX_TAR_READ_BYTES` keeps the refusal above.
+  Each refusal comes at the header, read, or seek that passes its ceiling, before the
+  stream moves past it. All of these refusals happen before the file is stored, on
+  create and on file replace, so a refused replace leaves the stored file and the row
+  unchanged. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`_parse_driver_metadata`, `_read_tar_metadata`, `_read_tar_member`, `_read_metadata_bytes`, `tar_ceiling_detail`, `MAX_DRIVER_METADATA_BYTES`, `create_driver`, `replace_driver_file`); `services/common/herd_common/bounded_tar.py` (`BoundedTarWalk`, `DRIVER_PACKAGE_CEILINGS`, `TarCeilings`, `TarCeilingError`, `ceiling_text`) \
+  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_persists_the_declared_capability_flags`, `test_parse_supports_dry_run_malformed_json_returns_false`, `test_parse_supports_dry_run_corrupt_zip_returns_false`, `test_parse_supports_dry_run_non_dict_metadata_returns_false`, `test_the_two_capability_flags_are_read_independently`); `services/inventory/tests/test_driver_archive_ceilings.py` (`test_a_package_past_a_ceiling_is_refused_on_upload_and_nothing_is_stored`, `test_a_package_past_a_ceiling_on_file_replace_leaves_the_stored_file`, `test_a_refused_package_is_read_no_further_than_its_ceiling`, `test_the_stream_ceiling_stops_the_read_at_100_mib`, `test_a_member_declaring_a_terabyte_is_refused_before_the_read_passes_over_it`, `test_a_package_at_every_ceiling_uploads_with_its_flags`, `test_one_entry_past_the_ceiling_is_refused_even_after_the_metadata`, `test_the_read_holds_one_member_at_a_time`, `test_the_last_entry_of_the_name_is_the_one_read`, `test_a_last_entry_over_the_bound_is_refused_after_a_small_one`, `test_a_link_named_driver_metadata_reads_as_no_metadata`, `test_a_link_named_driver_metadata_is_passed_over_by_a_later_file`, `test_a_truncated_package_uploads_with_its_flags_closed`, `test_a_package_gzipped_twice_uploads_with_its_flags_closed`); `services/common/tests/test_bounded_tar_walk.py` (`test_the_driver_package_ceilings_are_the_documented_values`, `test_each_ceiling_has_a_fixed_text_naming_it_and_its_value`, `test_the_walk_holds_one_member_at_a_time`); `tests/integration/test_driver_archive_ceilings.py` (`test_packages_past_a_ceiling_are_refused_and_inventory_stays_up`); `services/inventory/tests/test_driver_metadata_bounds.py` (`test_metadata_bound_is_the_documented_constant_and_fits_the_tar_read_bound`, `test_oversized_metadata_is_refused_and_nothing_is_stored`, `test_metadata_exactly_at_the_bound_still_uploads`, `test_oversized_metadata_on_file_replace_leaves_the_stored_file`, `test_a_large_declared_size_is_refused_before_it_is_decompressed`, `test_an_entry_holding_more_than_it_declares_is_refused_by_the_read_cap`, `test_a_real_zip_understating_its_entry_decompresses_only_up_to_the_read_cap`, `test_a_tar_header_record_over_the_read_bound_is_refused_at_upload`, `test_a_tar_header_record_over_the_read_bound_is_never_read_into_memory`, `test_a_pax_header_under_the_read_bound_still_uploads`, `test_malformed_metadata_still_uploads_with_flags_closed`)
 - **INV-DRV-8.** A package name is unique; a duplicate answers 409
   `Driver with name '<name>' already exists`. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`) \
@@ -1978,8 +2001,8 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28) |
-| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_template_description_clear.py` | Run by the advisory CI `integration` job and the gates |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28) |
+| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_template_description_clear.py` | Run by the advisory CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`) | Read and export load only; no write load on inventory |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
 

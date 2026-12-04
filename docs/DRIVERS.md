@@ -80,8 +80,18 @@ refused the same way at its header block, before the header is read into memory
 (issues #1179, #1279). That bound lives in `herd_common.bounded_tar` and applies at upload too: inventory refuses
 such a `.tar.gz` with 422, and refuses a `driver_metadata.json` larger than 1 MiB
 (declared or read) with 422 `driver_metadata.json is larger than 1048576 bytes; nothing
-was stored`, storing nothing (issue #1180). The archive must contain the following at
-its root:
+was stored`, storing nothing (issue #1180). Both services also read a `.tar.gz` under
+the same fixed ceilings (issue #1649): at most 10,000 entries, at most 100 MiB
+(104,857,600 bytes) of decompressed tar stream with every header and padding byte
+counted, at most 1 MiB of pax extended headers and GNU long names in front of one
+member, at most 4 KiB of pax global headers in the archive, and no sparse members.
+Inventory refuses a package past one at upload with 422
+`Driver package has <the ceiling>; nothing was stored`; execution refuses it at load
+as a permanent failure (`driver load failed: PackageLimitError`). Archives made by
+`tar`, `git archive`, or Python's `tarfile` from a few files are far under all of them.
+When an archive holds `driver_metadata.json` more than once, the last one counts, at
+upload and at load; at upload only a regular file is read, so a link of that name reads
+as no metadata there. The archive must contain the following at its root:
 
 ```
 driver.py             # REQUIRED: must contain a class named Driver
