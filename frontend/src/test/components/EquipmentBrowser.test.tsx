@@ -42,6 +42,8 @@ function makeDevice(overrides: Partial<Device>): Device {
     exclusive: false,
     driver_id: null,
     driver_name: null,
+    driver_sha256: null,
+    driver_filename: null,
     connection_type: null,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",

@@ -10,11 +10,20 @@ MEDIUM, LOW) and a concrete target file path.
 ## Contract and drift
 
 - **[MEDIUM] Generated TypeScript types.** No pipeline generates `frontend/src/types/*`
-  from the backend OpenAPI. Manual drift between Pydantic models and TS interfaces
-  is caught only at runtime. Consider `openapi-typescript` against each service.
-  Note: `tests/contract/test_openapi_schema.py` already pins backend shape against
-  committed snapshots, so unintended backend-side drift surfaces in code review;
-  this gap is about the missing forward-generation step into the frontend.
+  from the backend OpenAPI; the types are written by hand. Since issue #1322 a key-level
+  guard, `frontend/src/test/contract/apiTypeDrift.test.ts` (run by `npm test`, so by CI's
+  `frontend` job), compares every exported shape in `frontend/src/types/` and
+  `frontend/src/api/` with the committed snapshots in `tests/contract/snapshots/`, which
+  CI's `integration` job keeps equal to each live service: a key the backend sends that a
+  response type lacks, a key a type has that the schema lacks, a new exported type, and a
+  new snapshot schema each fail it until mapped or exempted with a reason in
+  `frontend/src/test/contract/apiTypeMap.ts`. What remains: the guard compares key NAMES
+  only (no value types, nullability, array items, or `?` against `required`, which the
+  snapshots cannot carry); types declared outside those two folders (for example
+  `frontend/src/lib/sso.ts`) and inline anonymous response types are not seen; and the
+  forward-generation step itself (for example `openapi-typescript` against each service's
+  live `openapi.json` during the contract refresh, re-exported from `frontend/src/types/`)
+  is still missing.
 
 ## Security and cross-cutting
 

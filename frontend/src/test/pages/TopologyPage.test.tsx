@@ -53,33 +53,29 @@ vi.mock("@/api/topologies", () => ({
 
 import { flushPending } from "../flushPending";
 import { TopologyPage } from "@/pages/TopologyPage";
-import type { Topology } from "@/types/topology.types";
+import type { TopologyListItem } from "@/types/topology.types";
 
-const TOPO_MINE: Topology = {
+// List rows as GET /cabling/topologies sends them (cabling's TopologyResponse):
+// no canvas_data, which only the detail routes carry.
+const TOPO_MINE: TopologyListItem = {
   id: "topo-mine",
   name: "My Lab",
-  description: null,
-  topology_type: "PHYSICAL",
-  canvas_data: null,
-  version_number: 1,
   created_by: "user-1",
   owner_name: "Me",
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-02T00:00:00Z",
-} as unknown as Topology;
+  modified_by: null,
+};
 
-const TOPO_OTHER: Topology = {
+const TOPO_OTHER: TopologyListItem = {
   id: "topo-other",
   name: "Their Lab",
-  description: null,
-  topology_type: "PHYSICAL",
-  canvas_data: null,
-  version_number: 1,
   created_by: "user-2",
   owner_name: "Someone Else",
   created_at: "2026-01-03T00:00:00Z",
   updated_at: "2026-01-04T00:00:00Z",
-} as unknown as Topology;
+  modified_by: null,
+};
 
 function renderPage() {
   const client = new QueryClient({

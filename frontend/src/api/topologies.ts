@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import toast from "react-hot-toast";
 import type {
-  Topology,
+  TopologyDetail,
+  TopologyListItem,
   TopologyCreate,
   TopologyUpdate,
   TopologyVersion,
@@ -43,25 +44,25 @@ async function fetchPaginatedTopologies(
   skip = 0,
   limit = 50,
   query?: TopologyListQuery,
-): Promise<PaginatedResponse<Topology>> {
-  const resp = await apiClient.get<PaginatedResponse<Topology>>("/cabling/topologies", {
+): Promise<PaginatedResponse<TopologyListItem>> {
+  const resp = await apiClient.get<PaginatedResponse<TopologyListItem>>("/cabling/topologies", {
     params: topologyListParams(skip, limit, query),
   });
   return resp.data;
 }
 
-async function fetchTopology(id: string): Promise<Topology> {
-  const resp = await apiClient.get<Topology>(`/cabling/topologies/${id}`);
+async function fetchTopology(id: string): Promise<TopologyDetail> {
+  const resp = await apiClient.get<TopologyDetail>(`/cabling/topologies/${id}`);
   return resp.data;
 }
 
-async function createTopology(data: TopologyCreate): Promise<Topology> {
-  const resp = await apiClient.post<Topology>("/cabling/topologies", data);
+async function createTopology(data: TopologyCreate): Promise<TopologyDetail> {
+  const resp = await apiClient.post<TopologyDetail>("/cabling/topologies", data);
   return resp.data;
 }
 
-async function updateTopology({ id, ...data }: TopologyUpdate & { id: string }): Promise<Topology> {
-  const resp = await apiClient.put<Topology>(`/cabling/topologies/${id}`, data);
+async function updateTopology({ id, ...data }: TopologyUpdate & { id: string }): Promise<TopologyDetail> {
+  const resp = await apiClient.put<TopologyDetail>(`/cabling/topologies/${id}`, data);
   return resp.data;
 }
 
@@ -69,8 +70,8 @@ async function deleteTopology(id: string): Promise<void> {
   await apiClient.delete(`/cabling/topologies/${id}`);
 }
 
-async function cloneTopology({ id, name }: { id: string; name: string }): Promise<Topology> {
-  const resp = await apiClient.post<Topology>(`/cabling/topologies/${id}/clone`, { name });
+async function cloneTopology({ id, name }: { id: string; name: string }): Promise<TopologyDetail> {
+  const resp = await apiClient.post<TopologyDetail>(`/cabling/topologies/${id}/clone`, { name });
   return resp.data;
 }
 
@@ -207,8 +208,8 @@ async function restoreVersion(
   topologyId: string,
   versionId: string,
   body: RestoreRequest,
-): Promise<Topology> {
-  const resp = await apiClient.post<Topology>(
+): Promise<TopologyDetail> {
+  const resp = await apiClient.post<TopologyDetail>(
     `/cabling/topologies/${topologyId}/versions/${versionId}/restore`,
     body,
   );
