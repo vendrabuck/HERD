@@ -57,7 +57,7 @@ routes (#1080). Rules beyond role are numbered in section 8.
 | Published contract | The hand-maintained OpenAPI document external clients read | integration | `docs/api/v1-openapi.json` |
 | Contract snapshot | The method, path, and schema-signature record the contract test compares against | tests | `tests/contract/snapshots/v1.json` |
 | Webhook subscription | An admin-registered target URL, the event names it wants, the id of its HMAC signing key in the secrets service (`signing_key_id`, bare, no foreign key; never the key), an `is_active` flag, and the creator's user id (bare, no foreign key) | integration | `webhook_subscriptions` (`WebhookSubscription` in `services/integration/app/models/webhook.py`) |
-| Webhook signing key | The shared HMAC key a receiver verifies deliveries with, stored as a secret named `webhook-signing-key-<subscription id>` whose data is `{"hmac_key": <key>}` | secrets (stored), integration (writes, reads, deletes) | the secrets service's encrypted store (`operations-and-observability.md`) |
+| Webhook signing key | The shared HMAC key a receiver verifies deliveries with, stored as a secret named `webhook-signing-key-<subscription id>` whose data is `{"hmac_key": <key>}`, managed by the integration service (`managed_by` `integration`, OPS-SECRET-20) | secrets (stored), integration (writes, reads, deletes) | the secrets service's encrypted store (`operations-and-observability.md`) |
 | Delivery ledger row | One row per (subscription, source event): status, attempts, last response status, last error text, timestamps. It is the redelivery dedupe record and the dead-letter record | integration | `webhook_deliveries` (`WebhookDelivery`), unique on `(subscription_id, event_id)`, foreign key to the subscription with `ON DELETE CASCADE` |
 | Event id | The producer-stamped `event_id` in an event payload, else the JetStream `<stream>:<sequence>`; the idempotency key both services use | the producing service; read here | the event payload |
 | Notification | One in-app message for one user: event name, title, body, a copy of the event payload, read time | notifications | `notifications` (`Notification` in `services/notifications/app/models/notification.py`), partial unique on `(user_id, dedupe_key)` where the key is not null |
@@ -385,41 +385,49 @@ and read each one's delivery history.
 
 - **INTEG-HOOK-24.** A registration stores the signing key (the given `secret`, or the
   generated one) in the secrets service before the subscription row is written: one
-  `POST /secrets` carrying the registering admin's own token, the secret named
+  `POST /internal/secrets` with `INTERNAL_API_TOKEN` (OPS-SECRET-22), the secret named
   `webhook-signing-key-<subscription id>`, of type `token`, with the data
-  `{"hmac_key": <key>}`. The row keeps only the new secret's id in `signing_key_id`; no
-  column of any integration table holds the key, and no answer of the integration
-  service other than the 201 carries it (INTEG-HOOK-5). The secrets service does: its
-  admin reveal `GET /secrets/{secret_id}/value` returns it to an admin (OPS-SECRET-7)
-  and its internal reveal to a caller with the internal token (OPS-SECRET-9); see
-  Limits by decision. When the secrets service cannot store it (unreachable, timed
-  out, or any answer but a 201 whose body carries a UUID `id`), the answer is 503
+  `{"hmac_key": <key>}` and `managed_by` `integration`; the admin's token never reaches
+  the secrets service (issue #1650). The row keeps only the new secret's id in
+  `signing_key_id`; no column of any integration table holds the key, and no answer of
+  the integration service other than the 201 carries it (INTEG-HOOK-5). The secrets
+  service does only to a caller with the internal token (OPS-SECRET-9): its admin
+  reveal, replace, and delete refuse the managed secret (OPS-SECRET-21), and inventory
+  refuses it as a hypervisor credential (INV-HYP-17 in `inventory.md`); see Limits by
+  decision. When the secrets service cannot store it (unreachable, timed out, no
+  internal token configured, or any answer but a 201 whose body carries a UUID `id`),
+  the answer is 503
   `Secrets service unavailable`, nothing is stored, and the log action is
   `webhook_signing_key_store_failed`. When the commit of the row raises after the key
   was stored, or the request is cancelled while the commit runs, a cleanup runs to its
   end, shielded from cancellation, before the error or the cancellation propagates: it
   rolls the session back and reads the row again by id. When no row is found the key is
-  deleted with the same token, and a delete that fails is logged with action
+  deleted through the internal delete of INTEG-HOOK-25, and a delete that fails is logged with action
   `webhook_signing_key_orphaned`, naming the secret. When the row is found (the commit
   reached the database before the error) the key is kept and the log action is
   `webhook_signing_key_kept`. When the read fails the key is kept and the log action is
   `webhook_signing_key_orphaned`, naming the secret and the subscription id to check. \
-  Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_run_to_completion`, `_settle_unwritten_registration`, `_remove_orphaned_key`); `services/integration/app/services/signing_keys.py` (`store_signing_key`, `delete_signing_key`, `signing_key_name`, `SIGNING_KEY_FIELD`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_registration_stores_the_key_in_secrets_and_only_its_id_in_the_row`, `test_no_table_of_the_integration_schema_holds_the_key`, `test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_stored`, `test_a_row_that_cannot_be_written_removes_the_stored_key`, `test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_name`, `test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key`, `test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key`, `test_a_request_cancelled_at_the_commit_still_removes_the_stored_key`, `test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_and_propagates`, `test_store_posts_the_key_as_the_admin_and_returns_the_new_id`, `test_store_refuses_every_answer_but_a_201_with_an_id`)
+  Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_run_to_completion`, `_settle_unwritten_registration`, `_remove_orphaned_key`); `services/integration/app/services/signing_keys.py` (`store_signing_key`, `delete_signing_key`, `signing_key_name`, `SIGNING_KEY_FIELD`, `MANAGED_BY`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_registration_stores_the_key_in_secrets_and_only_its_id_in_the_row`, `test_no_table_of_the_integration_schema_holds_the_key`, `test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_stored`, `test_a_row_that_cannot_be_written_removes_the_stored_key`, `test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_name`, `test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key`, `test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key`, `test_a_request_cancelled_at_the_commit_still_removes_the_stored_key`, `test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_and_propagates`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_store_without_an_internal_token_stores_nothing_and_sends_nothing`, `test_store_refuses_every_answer_but_a_201_with_an_id`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
 - **INTEG-HOOK-25.** A delete removes the subscription's signing key from the secrets
-  service before it deletes the row: one `DELETE /secrets/{signing_key_id}` carrying the
-  deleting admin's own token, where a 204 or a 404 (the key is already gone) counts as
-  removed. A 409 (a hypervisor references the secret, OPS-SECRET-13) answers 409 `The
+  service before it deletes the row: one `DELETE
+  /internal/secrets/{signing_key_id}?managed_by=integration` with `INTERNAL_API_TOKEN`
+  (OPS-SECRET-23; the admin's token never reaches the secrets service), where a 204 or
+  a 404 (the key is already gone) counts as removed. A 409 whose detail's `error` is
+  `secret_in_use` (a hypervisor references the secret, OPS-SECRET-13; since issue #1650
+  only a hypervisor pointed at the key before the key was marked managed, INV-HYP-17)
+  answers 409 `The
   signing key of this subscription is in use elsewhere in the secrets service; release
   it there first, then delete the subscription again`, nothing is deleted, the log
   action is `webhook_signing_key_in_use`, and the secrets service's detail is not
   relayed. When the key cannot be removed for any other reason (unreachable, timed out,
-  or any other answer, a 401, a 403, every 5xx, and the secrets service's OPS-SECRET-14
-  refusal included), the answer is 503 `Secrets service unavailable`, nothing is
+  no internal token configured, or any other answer, a 401, a 403, every 5xx, the
+  secrets service's OPS-SECRET-14 refusal, and any other 409, such as `This secret is
+  not managed by the calling service`, included), the answer is 503 `Secrets service unavailable`, nothing is
   deleted, and the log action is `webhook_signing_key_delete_failed`. A row with no
   `signing_key_id` (INTEG-HOOK-26) is deleted without a call. \
-  Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`, `SIGNING_KEY_IN_USE_DETAIL`); `services/integration/app/services/signing_keys.py` (`delete_signing_key`, `SigningKeyInUse`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delete_removes_the_key_then_the_row`, `test_delete_of_a_key_already_gone_still_deletes_the_row`, `test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed`, `test_delete_of_a_key_in_use_is_409_and_deletes_nothing`, `test_delete_of_a_row_without_a_key_id_calls_no_secrets_route`, `test_delete_direct_503_raises_with_the_fixed_detail`, `test_delete_sends_the_admin_token_and_accepts_204_and_404`, `test_delete_refuses_every_other_answer`)
+  Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`, `SIGNING_KEY_IN_USE_DETAIL`); `services/integration/app/services/signing_keys.py` (`delete_signing_key`, `_is_in_use_refusal`, `SigningKeyInUse`, `MANAGED_BY`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delete_removes_the_key_then_the_row`, `test_delete_of_a_key_already_gone_still_deletes_the_row`, `test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed`, `test_delete_of_a_key_in_use_is_409_and_deletes_nothing`, `test_delete_of_a_row_without_a_key_id_calls_no_secrets_route`, `test_delete_direct_503_raises_with_the_fixed_detail`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`, `test_delete_without_an_internal_token_removes_nothing_and_sends_nothing`, `test_delete_refuses_every_other_answer`, `test_delete_of_a_key_not_managed_here_is_503_and_deletes_nothing`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
 - **INTEG-HOOK-26.** Migration 0003 removes the keys stored in the integration schema
   before issue #1106: it overwrites every stored key with an empty string, sets every
   existing subscription's `is_active` to false, adds the nullable `signing_key_id`, and
@@ -435,8 +443,8 @@ and read each one's delivery history.
 
 **Out of scope.** Changing a subscription's URL, event names, or description (the only
 update is `is_active`); rotating a signing key other than by deleting and re-registering
-(an admin can also replace or delete the stored secret through the secrets service's
-own routes, OPS-SECRET-11 and OPS-SECRET-12, which the next delivery reads).
+(the stored secret is managed by this service, so the secrets service's admin routes
+refuse to replace or delete it, OPS-SECRET-21).
 
 ### 8.4 Webhook delivery
 
@@ -547,10 +555,10 @@ and then recorded as dead without holding up anyone else.
   delivery is ever signed with an empty or placeholder key. The read, the store, and the
   delete each use a 10 second timeout for every phase (connect, read, write, and pool). \
   Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`, `SIGNING_KEY_NOT_FOUND`, `SIGNING_KEY_UNAVAILABLE`, `KEY_UNAVAILABLE`); `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `SigningKeyMissing`, `SigningKeyUnavailable`, `SECRETS_TIMEOUT_SECONDS`); `services/integration/app/services/nats_consumer.py` (`handle_event`, `SigningKeyRetry`, `NATS_NAK_BACKOFF_SECONDS`, `NATS_MAX_DELIVER`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it`, `test_a_key_that_is_gone_fails_the_delivery_without_sending`, `test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_for_a_retry`, `test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_what_is_owed`, `test_a_key_still_unavailable_at_the_last_delivery_is_dead_lettered`, `test_a_missing_key_does_not_nak_the_event`, `test_a_refused_destination_reads_no_key`, `test_fetch_reads_the_internal_route_with_the_internal_token_only`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_fetch_without_a_key_id_is_missing_and_sends_nothing`, `test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing`, `test_store_posts_the_key_as_the_admin_and_returns_the_new_id`, `test_delete_sends_the_admin_token_and_accepts_204_and_404`); `tests/integration/test_webhooks_flow.py` (`test_signing_key_lives_in_the_secrets_service`)
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it`, `test_a_key_that_is_gone_fails_the_delivery_without_sending`, `test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_for_a_retry`, `test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_what_is_owed`, `test_a_key_still_unavailable_at_the_last_delivery_is_dead_lettered`, `test_a_missing_key_does_not_nak_the_event`, `test_a_refused_destination_reads_no_key`, `test_fetch_reads_the_internal_route_with_the_internal_token_only`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_fetch_without_a_key_id_is_missing_and_sends_nothing`, `test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`); `tests/integration/test_webhooks_flow.py` (`test_signing_key_lives_in_the_secrets_service`)
 - **INTEG-HOOK-28.** No log line, ledger row, or exception message of the integration
   service, and no answer of it other than the registration's 201, carries a signing key
-  (the secrets service's reveal routes do, INTEG-HOOK-24): a failure to store, read, or
+  (the secrets service's internal reveals do, INTEG-HOOK-24): a failure to store, read, or
   remove one is
   logged and raised with a fixed reason only (an HTTP status, a transport exception's
   class name, or a fixed code), and the exceptions of `signing_keys` carry neither a
@@ -1165,7 +1173,7 @@ the log action.
 | Out (integration) | reservations | `POST /`, `GET /`, `GET /{id}`, `DELETE /{id}`, `PUT /{id}/release`, `GET /{id}/wiring-status` (caller's JWT, 10 s) | every facade route | Fail closed: 503 (INTEG-FACADE-14); a refusal is relayed (INTEG-FACADE-12) |
 | Out (integration) | external receiver | `POST <target_url>` (`WEBHOOK_DELIVERY_TIMEOUT_SECONDS` per attempt, redirects not followed) | deliver an event | Retried, then a `dead` row; never fails the message (INTEG-HOOK-14, INTEG-HOOK-19); a destination not allowed is a `failed` row with no POST (INTEG-HOOK-23) |
 | Out (integration) | DNS | resolve the `target_url` host at registration and before each delivery | the destination rule | Fail closed: 422 at registration, a `failed` row at delivery (INTEG-HOOK-2, INTEG-HOOK-23) |
-| Out (integration) | secrets | `POST /secrets`, `DELETE /secrets/{id}` (the admin's own token, 10 s) | store and remove a webhook signing key | Fail closed: nothing stored or deleted; 503, or 409 with fixed wording for a delete the secrets service refuses with 409 (INTEG-HOOK-24, INTEG-HOOK-25) |
+| Out (integration) | secrets | `POST /internal/secrets`, `DELETE /internal/secrets/{id}?managed_by=integration` (internal token, 10 s) | store and remove a webhook signing key, a secret this service manages | Fail closed: nothing stored or deleted; 503, or 409 with fixed wording for a delete the secrets service refuses with 409 (INTEG-HOOK-24, INTEG-HOOK-25) |
 | Out (integration) | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s), not cached | read a signing key for one delivery | Fail closed: nothing sent; a key that is gone is a `failed` row, a key that cannot be read is a `failed` row and a NAK (INTEG-HOOK-27) |
 | Out (notifications) | auth | `GET /internal/admins` (internal token, 5 s), cached | health recipients | Fail open: no admin recipients for that event, not cached (INTEG-HEALTH-4, INTEG-HEALTH-5) |
 | Out (notifications) | reservations | `GET /internal/active-users?device_id` (internal token, 5 s) | health recipients | Fail open: no holder recipients (INTEG-HEALTH-6) |
@@ -1253,10 +1261,13 @@ None at present.
   subscriptions are paused and must be registered again (INTEG-HOOK-26), because those
   keys are also in every backup and write-ahead log taken before the upgrade. The
   migration cannot remove them from those copies. Recorded in the migration's docstring.
-- A webhook's signing key is an ordinary secret in the secrets service, so an admin can
-  list, reveal (`GET /secrets/{secret_id}/value`, OPS-SECRET-7), replace, or delete it
-  through that service's routes (OPS-SECRET-5 to OPS-SECRET-12), and a caller with the
-  internal token can read it (OPS-SECRET-9). Recorded in the docstring of
+- A webhook's signing key is a secret the integration service manages (OPS-SECRET-20):
+  an admin sees it in the secrets service's list and metadata, but no admin route
+  reveals, replaces, or deletes it (OPS-SECRET-21), and inventory refuses it as a
+  hypervisor credential (INV-HYP-17); a caller with the internal token can read it
+  (OPS-SECRET-9). A hypervisor pointed at a key before the key was marked managed keeps
+  working and still blocks the webhook's delete with 409 (INTEG-HOOK-25) until an admin
+  points it at another secret. Recorded in issue #1650 and the docstring of
   `services/integration/app/services/signing_keys.py`.
 - The cleanup after a registration commit that raised or was cancelled (INTEG-HOOK-24)
   decides by reading the row again. When that read fails the key is kept and logged
