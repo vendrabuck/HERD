@@ -29,6 +29,9 @@ action falls inside exactly one row's window: one row per action, none missing. 
 rows of one action whose windows touch at the same microsecond would read as one call
 audited twice; no tie rule is taken, since a call can share either edge of its own
 row's window at that resolution.
+
+`record_extras` returns the `extra` fields of a log record, so a test can check that
+an exception's text is in the record's message and not in those fields.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -312,3 +316,13 @@ async def assert_text_stored_nowhere(session_factory, *bodies, text: str = RAISE
                     assert text not in json.dumps(value, default=str), f"{table.name}.{column}"
     for body in bodies:
         assert text not in json.dumps(body, default=str), body
+
+
+# The attributes every LogRecord carries, plus the two a formatter adds; anything else
+# on a record came from the log call's `extra`.
+_STANDARD = set(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
+
+
+def record_extras(record: logging.LogRecord) -> dict:
+    """The `extra` fields of a log record: every attribute a plain record lacks."""
+    return {k: v for k, v in vars(record).items() if k not in _STANDARD}

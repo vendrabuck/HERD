@@ -6,6 +6,7 @@ pipeline tests for fire_poll and the supporting helpers. The full
 loop is integration-shaped and exercised separately.
 """
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
@@ -27,6 +28,8 @@ from app.services.health_scheduler import (
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._driver_audit import record_extras
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -365,7 +368,7 @@ async def test_fire_poll_fetch_device_failure_marks_unreachable(monkeypatch, cap
 
     (record,) = [r for r in caplog.records if r.getMessage().startswith("health_poll_failed: ")]
     assert (record.action, record.error_class) == ("health_poll_failed", "RuntimeError")
-    assert not hasattr(record, "error"), "the error text stays out of extra"
+    assert "inventory down" not in json.dumps(record_extras(record), default=str)
     assert record.getMessage() == (
         f"health_poll_failed: fetch for device {device_id} failed (RuntimeError): inventory down"
     )

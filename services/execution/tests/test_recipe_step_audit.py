@@ -10,6 +10,8 @@ a step counts as done, what a failed create tears down) are pinned in
 test_nats_consumer_dynamic.py; this file pins only the run and the call.
 """
 
+import json
+import logging
 import uuid
 from unittest.mock import patch
 
@@ -21,6 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._driver_audit import (
     DRIVER_RAISED_ERROR,
+    RAISED_MARKER,
     SECRET_VALUE,
     SandboxCallRaised,
     SandboxRecorder,
@@ -28,6 +31,7 @@ from tests._driver_audit import (
     assert_sandbox_call,
     assert_text_stored_nowhere,
     read_runs,
+    record_extras,
     redacted,
     run_input_params,
     utc,
@@ -154,16 +158,18 @@ async def _raising_step(db, recorder):
             )
 
 
-async def test_a_recipe_step_whose_sandbox_call_raises_is_recorded_by_class_name():
+async def test_a_recipe_step_whose_sandbox_call_raises_is_recorded_by_class_name(caplog):
     """A recipe step whose sandbox call raises ends its run FAILED with
     `driver raised SandboxCallRaised`, no output, no duration, and its start and end
     times around the call, and the exception still reaches the step's caller (the
     create and teardown paths, whose event handling owns it). The exception's message
-    is in no row."""
+    is in no row. One warning carries the message and the traceback, with the class
+    name, not the message, in its extra fields."""
     recorder = SandboxRecorder(raises=("create_instance",))
 
-    async with TestSessionLocal() as db:
-        await _raising_step(db, recorder)
+    with caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"):
+        async with TestSessionLocal() as db:
+            await _raising_step(db, recorder)
 
     (call,) = recorder.calls
     runs = await read_runs(TestSessionLocal)
@@ -173,6 +179,16 @@ async def test_a_recipe_step_whose_sandbox_call_raises_is_recorded_by_class_name
     assert (run.status, run.error, run.output) == ("FAILED", DRIVER_RAISED_ERROR, None)
     assert utc(run.started_at) <= call.at <= utc(run.completed_at)
     await assert_text_stored_nowhere(TestSessionLocal)
+
+    (log,) = [r for r in caplog.records if getattr(r, "action", None) == "recipe_step_raised"]
+    assert (log.driver_action, log.run_id, log.error_class) == (
+        "create_instance",
+        str(run.id),
+        "SandboxCallRaised",
+    )
+    assert RAISED_MARKER in log.getMessage()
+    assert log.exc_info
+    assert RAISED_MARKER not in json.dumps(record_extras(log), default=str)
 
 
 async def test_a_recipe_step_raise_reaches_the_caller_when_its_failed_write_fails(monkeypatch):

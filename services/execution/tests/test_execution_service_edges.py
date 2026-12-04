@@ -42,6 +42,7 @@ from tests._driver_audit import (
     assert_sandbox_call,
     assert_text_stored_nowhere,
     read_runs,
+    record_extras,
     run_input_params,
     utc,
 )
@@ -618,7 +619,7 @@ async def test_configure_unsafe_published_schema_falls_back_to_registry(db, monk
         r for r in caplog.records if r.getMessage().startswith("Driver-published schema unusable")
     ]
     assert record.error_class == "PublishedSchemaError"
-    assert not hasattr(record, "error"), "the error text stays out of extra"
+    assert "169.254.169.254" not in json.dumps(record_extras(record), default=str)
     assert "169.254.169.254" in record.getMessage()
 
     # Fell back to registry, which rejects commands: the hostile schema did not

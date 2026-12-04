@@ -9,6 +9,8 @@ max-attempts cutoff, the loop backoff schedule, and the poller-only enable split
 """
 
 import asyncio
+import json
+import logging
 import types
 import uuid
 from unittest.mock import AsyncMock, patch
@@ -19,6 +21,7 @@ from app.database import Base
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.services.nats_consumer import (
+    WIRING_DRIVER_ATTEMPTS,
     WIRING_NOT_SIMPLE_CHAIN_REASON,
     WIRING_STALE_BUILD_REASON,
     WIRING_UNRESOLVABLE_REASON,
@@ -39,10 +42,12 @@ from sqlalchemy.pool import StaticPool
 
 from tests._driver_audit import (
     DRIVER_RAISED_ERROR,
+    RAISED_MARKER,
     SandboxRecorder,
     assert_text_stored_nowhere,
     no_retry_backoff,
     read_runs,
+    record_extras,
 )
 
 test_engine = create_async_engine(
@@ -515,16 +520,21 @@ async def test_retry_failed_reattempt_accumulates_attempts_and_updates_error():
     ],
     ids=["manual_build", "manual_release", "tick_build", "tick_release"],
 )
-async def test_retry_records_a_raised_driver_call_by_class_name(channel, intended, action):
+async def test_retry_records_a_raised_driver_call_by_class_name(channel, intended, action, caplog):
     """A reattempt whose sandbox call raises, on either retry channel and in either
     direction, records the raise by its class name like every other driver failure
     (WIRE-DRIVER-5): the row stays FAILED with `driver raised SandboxCallRaised` as its
     last_error, the action's run carries the same error, and the manual channel's
     answer reports it. The exception's message is in no row and in neither channel's
-    answer."""
+    answer. Each attempt logs one warning whose message carries the exception's text
+    and whose record carries its traceback, with the class name, not the text, in its
+    extra fields."""
     await _seed_failed("0/0/1", "0/0/2", attempts=0, last_error="old boom", intended=intended)
     recorder = SandboxRecorder(raises=(action,))
-    with no_retry_backoff():
+    with (
+        no_retry_backoff(),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+    ):
         if channel == "manual":
             answer = await _run_reattempt(recorder)
         else:
@@ -539,6 +549,14 @@ async def test_retry_records_a_raised_driver_call_by_class_name(channel, intende
         (outcome,) = answer["results"]
         assert (outcome["outcome"], outcome["last_error"]) == ("still_failed", DRIVER_RAISED_ERROR)
     await assert_text_stored_nowhere(TestSessionLocal, answer)
+
+    logs = [r for r in caplog.records if getattr(r, "action", None) == "wiring_driver_call_raised"]
+    assert [(r.driver_action, r.attempt, r.error_class) for r in logs] == [
+        (action, n, "SandboxCallRaised") for n in range(1, WIRING_DRIVER_ATTEMPTS + 1)
+    ]
+    assert len(recorder.of(action)) == WIRING_DRIVER_ATTEMPTS
+    assert all(RAISED_MARKER in r.getMessage() and r.exc_info for r in logs)
+    assert all(RAISED_MARKER not in json.dumps(record_extras(r), default=str) for r in logs)
 
 
 # --- Background auto-retry channel ------------------------------------------
