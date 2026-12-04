@@ -25,15 +25,27 @@ no longer prints would show a phase as `not run` on every green run. So:
   recipe echoes, read the same way;
 - `everything-withsummary` has exactly one rule line, with no prerequisite and a help
   comment that `make help` lists (the help target's own pattern: `## ` with a space,
-  then text); it is listed in `.PHONY`; no target-specific variable is set for it, by
-  name or by a `%` pattern that matches it (so no `SHELL` or `.SHELLFLAGS` of its
-  own); `.IGNORE` neither names it nor stands bare (which ignores every error); and
-  its recipe is one logical line that reads, byte for byte, `python3 -I
-  scripts/gate_summary.py run -- $(SUBMAKE) everything`, or the same behind one `@`
-  (which only stops make echoing it). That pins, among others, no `+` (which would
-  run the gate under `make -n`), no `-` (which would hide its failure), no `uv` word,
-  no `$(MAKE)` literal (so `make -n` starts nothing), no copy of a gate command, and
-  no variable assigned on the call;
+  then text). Every make-level logical line (continuations joined, comments cut off)
+  is read as a rule when it has targets, then `:` or `::` that does not start an
+  assignment operator (`:=`, `::=`, `:::=`); the
+  wrapper may be among the targets, read after expanding make-level variables, of
+  that one line only, and that line must read `everything-withsummary:` and nothing
+  more, because make merges the prerequisites of every rule line naming a target
+  (`help everything-withsummary: gate-clean` adds `gate-clean`). A pattern rule
+  (`%-withsummary: gate-clean`) is not read as naming it: make never applies one to
+  a target with a recipe of its own. It is listed in `.PHONY`; no target-specific
+  variable is set for it, by name or by a `%` pattern that matches it (so no `SHELL`
+  or `.SHELLFLAGS` of its own); `.IGNORE` neither names it nor stands bare (which
+  ignores every error); and its recipe is one logical line that reads, byte for
+  byte, `python3 -I scripts/gate_summary.py run -- $(SUBMAKE) everything`, or the
+  same behind one `@` (which only stops make echoing it). That pins, among others,
+  no `+` (which would run the gate under `make -n`), no `-` (which would hide its
+  failure), no `uv` word, no `$(MAKE)` literal (so `make -n` starts nothing), no copy
+  of a gate command, and no variable assigned on the call;
+- `SUBMAKE`'s make-level value (the last assignment, `+=` appending and `?=` setting
+  it only while unset) is `$(MAKE)` or `${MAKE}`, so the wrapper
+  runs the gate with the make that runs the wrapper (`SUBMAKE := true` would report a
+  green gate after running nothing);
 - the `everything` and `everything-noload` recipes do not mention gate_summary, read
   after expanding every make variable the Makefile assigns at make level except
   `ROOT_PY` (the lint list, which names the script as a file to lint), so a variable
@@ -59,7 +71,9 @@ Beyond those:
   order, so the skip header must stay right after the load header in the table);
   the script run by a target that `everything` calls or lists as a prerequisite
   (only the two gate recipes are read); a variable assigned by `define`, by a
-  pattern-specific or target-specific assignment, or by `$(eval ...)`;
+  pattern-specific or target-specific assignment, or by `$(eval ...)`, which also
+  means a rule line made by `$(eval ...)` or a target list using a function
+  (`$(addprefix ...)`) is not read as naming the wrapper;
 - not checked: which results each phase prints (the table's `expects`), and that a
   header's run-time text matches its title once make expands it (the unit tests in
   tests/unit/test_gate_summary.py run the parser over recorded gate output for that);
@@ -93,7 +107,10 @@ WRAPPER_COMMAND = f"python3 -I {SCRIPT} run -- $(SUBMAKE) {GATE}"
 
 _OPENING_WORDS = {"then", "else", "elif", "do", "{", "!"}
 _HEADER = re.compile(r"=== (.+) ===")
-_WRAPPER_RULE = re.compile(rf"^{re.escape(WRAPPER)}\s*:(?!=)(.*)$")
+_WRAPPER_RULE = re.compile(rf"^{re.escape(WRAPPER)}\s*::?(?![=:])(.*)$")
+# A make-level rule line: its targets, then `:` or `::` that does not start an
+# assignment operator (`:=`, `::=`, `:::=`).
+_RULE_LINE = re.compile(r"^([^:=#\t][^:=#]*?)\s*::?(?![=:])")
 # The help target's awk: a rule line it lists, and the text it prints for it.
 _HELP_LINE = re.compile(r"^[a-zA-Z0-9_-]+:.*## (.*)$")
 # Stands in for `$$` while a recipe is scanned, so a shell expansion stays visible.
@@ -213,16 +230,20 @@ def wrapper_problems(makefile_text: str) -> list[str]:
     rules = [
         line for line in lines if _WRAPPER_RULE.match(line) and not _TARGET_SPECIFIC.match(line)
     ]
+    problems = wrapper_rule_line_problems(makefile_text)
     if len(rules) != 1:
-        return [f"{WRAPPER} has {len(rules)} rule lines, not one"]
-    problems = []
-    after_colon = _WRAPPER_RULE.match(rules[0]).group(1)
-    prerequisites = after_colon.partition("#")[0]
-    if prerequisites.strip():
-        problems.append(f"{WRAPPER} has a prerequisite ({prerequisites.strip()})")
-    help_line = _HELP_LINE.match(rules[0])
-    if not help_line or not help_line.group(1).strip():
-        problems.append(f"{WRAPPER} has no help comment that `make help` lists (`## ` and text)")
+        problems.append(f"{WRAPPER} has {len(rules)} rule lines, not one")
+    else:
+        after_colon = _WRAPPER_RULE.match(rules[0]).group(1)
+        prerequisites = after_colon.partition("#")[0]
+        if prerequisites.strip():
+            problems.append(f"{WRAPPER} has a prerequisite ({prerequisites.strip()})")
+        help_line = _HELP_LINE.match(rules[0])
+        if not help_line or not help_line.group(1).strip():
+            problems.append(
+                f"{WRAPPER} has no help comment that `make help` lists (`## ` and text)"
+            )
+    problems += submake_problems(makefile_text)
     if WRAPPER not in _phony_words(makefile_text):
         problems.append(f"{WRAPPER} is not listed in .PHONY")
     specific = _target_specific_lines(makefile_text)
@@ -247,7 +268,8 @@ def wrapper_problems(makefile_text: str) -> list[str]:
 
 
 def make_variables(makefile_text: str) -> dict[str, str]:
-    """The make-level variable assignments of a Makefile (`+=` appends), by name."""
+    """The make-level variable assignments of a Makefile (`+=` appends, `?=` sets only
+    an unset variable), by name."""
     values: dict[str, str] = {}
     for line in _logical_make_lines(makefile_text):
         if _TARGET_SPECIFIC.match(line):
@@ -255,6 +277,8 @@ def make_variables(makefile_text: str) -> dict[str, str]:
         match = _MAKE_ASSIGNMENT.match(line)
         if match:
             name, operator, value = match.groups()
+            if operator == "?=" and name in values:
+                continue
             if operator == "+=" and name in values:
                 values[name] += " " + value
             else:
@@ -262,25 +286,50 @@ def make_variables(makefile_text: str) -> dict[str, str]:
     return values
 
 
+def expand(text: str, values: dict[str, str], keep: frozenset = frozenset(), depth: int = 0) -> str:
+    """`text` with every `$(NAME)` or `${NAME}` of a variable in `values` expanded
+    (repeatedly, for a variable that names another), except those in `keep`."""
+    if depth > 20:
+        return text
+
+    def one(match: re.Match) -> str:
+        name = match.group(1)
+        if name in keep or name not in values:
+            return match.group(0)
+        return expand(values[name], values, keep, depth + 1)
+
+    return re.sub(r"(?<!\$)\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]", one, text)
+
+
 def expanded_recipe(makefile_text: str, target: str, keep: frozenset = frozenset({"ROOT_PY"})):
-    """A target's recipe lines with every `$(NAME)` or `${NAME}` of a make-level
-    variable expanded (repeatedly, for a variable that names another), except those
-    in `keep`."""
+    """A target's recipe lines with every make-level variable expanded but those in
+    `keep`."""
     values = make_variables(makefile_text)
+    return [expand(line, values, keep) for line in recipe_lines(makefile_text, target)]
 
-    def expand(text: str, depth: int = 0) -> str:
-        if depth > 20:
-            return text
 
-        def one(match: re.Match) -> str:
-            name = match.group(1)
-            if name in keep or name not in values:
-                return match.group(0)
-            return expand(values[name], depth + 1)
+def wrapper_rule_line_problems(makefile_text: str) -> list[str]:
+    """Every make-level rule line whose targets, read after expanding make variables,
+    include the wrapper: make merges the prerequisites of all of them, so the one
+    allowed is the wrapper's own rule, `everything-withsummary:` with nothing after
+    the colon once the comment is cut off."""
+    values = make_variables(makefile_text)
+    found = []
+    for line in _logical_make_lines(makefile_text):
+        rule = _RULE_LINE.match(line)
+        if rule and WRAPPER in expand(rule.group(1), values).split():
+            found.append(line.strip())
+    if found == [f"{WRAPPER}:"]:
+        return []
+    return [f"rule lines other than its own one name {WRAPPER} as a target: {found}"]
 
-        return re.sub(r"(?<!\$)\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]", one, text)
 
-    return [expand(line) for line in recipe_lines(makefile_text, target)]
+def submake_problems(makefile_text: str) -> list[str]:
+    """The wrapper runs `$(SUBMAKE) everything`: SUBMAKE must be the make that runs it."""
+    value = make_variables(makefile_text).get("SUBMAKE")
+    if value is None or value.strip() not in ("$(MAKE)", "${MAKE}"):
+        return [f"SUBMAKE is {value!r}, not `$(MAKE)`, so the wrapper would not run the gate"]
+    return []
 
 
 def lint_scope_problems(makefile_text: str, ci_text: str) -> list[str]:
@@ -562,6 +611,87 @@ def test_the_lint_list_naming_the_script_in_the_gate_recipe_is_not_a_mention():
 )
 def test_an_honest_change_to_the_wrapper_passes(old, new):
     assert wrapper_problems(_with(MAKEFILE, old, new)) == []
+
+
+TAIL_OF_MAKEFILE = "\n# appended by the test\n"
+OTHER_RULES = "rule lines other than its own one name everything-withsummary as a target"
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        # make merges the prerequisites of every rule line that names a target.
+        "help everything-withsummary: gate-clean\n",
+        "everything-withsummary help: gate-clean\n",
+        "everything-noload \\\n\teverything-withsummary: gate-clean\n",
+        "help everything-withsummary: | gate-clean\n",
+        "help everything-withsummary:\n",
+        "WRAPPED := everything-withsummary\nhelp $(WRAPPED): gate-clean\n",
+        "everything-withsummary: %-withsummary: gate-%\n",
+    ],
+)
+def test_another_rule_line_naming_the_wrapper_among_its_targets_fails(added):
+    problems = wrapper_problems(MAKEFILE + TAIL_OF_MAKEFILE + added)
+    assert any(p.startswith(OTHER_RULES) for p in problems), problems
+
+
+def test_the_rule_line_scan_allows_only_the_wrapper_s_own_bare_rule():
+    # The other wrapper checks also refuse a lone rule line of another form; the scan
+    # refuses it by itself.
+    assert wrapper_rule_line_problems(MAKEFILE) == []
+    for rule in (
+        "everything-withsummary: gate-clean",
+        "everything-withsummary:: ",
+        "help everything-withsummary:",
+    ):
+        text = _with(MAKEFILE, RULE, rule + "  ## help text\n")
+        assert wrapper_rule_line_problems(text) == [
+            f"rule lines other than its own one name everything-withsummary as a target: "
+            f"[{rule.strip()!r}]"
+        ]
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        # A pattern rule never adds prerequisites to a target with its own recipe.
+        "%-withsummary: gate-clean\n",
+        "# help everything-withsummary: gate-clean\n",
+        "NOTE := everything-withsummary: gate-clean\n",
+        "foo bar: everything-withsummary\n",
+        "_note:\n\t@echo help everything-withsummary: gate-clean\n",
+        # An assignment to a variable that make lets carry the wrapper's name.
+        "everything-withsummary ::= gate-clean\n",
+    ],
+)
+def test_text_that_only_mentions_the_wrapper_is_not_a_rule_for_it(added):
+    assert wrapper_problems(MAKEFILE + TAIL_OF_MAKEFILE + added) == []
+
+
+@pytest.mark.parametrize(
+    ("added", "value"),
+    [
+        ("SUBMAKE := true\n", "true"),
+        ("override SUBMAKE = /bin/true\n", "/bin/true"),
+        ("SUBMAKE += -k\n", "$(MAKE) -k"),
+        ("SUBMAKE := $(MAKE) -i\n", "$(MAKE) -i"),
+        # `?=` sets only an unset variable: make keeps `true`.
+        ("SUBMAKE := true\nSUBMAKE ?= $(MAKE)\n", "true"),
+        # Honest spellings of the same make, and a `?=` that changes nothing.
+        ("SUBMAKE ?= true\n", None),
+        ("SUBMAKE = $(MAKE)\n", None),
+        ("SUBMAKE := ${MAKE}\n", None),
+    ],
+)
+def test_submake_must_be_the_make_that_runs_the_wrapper(added, value):
+    # `SUBMAKE := true` would make the wrapper report a green gate after running nothing.
+    problems = wrapper_problems(MAKEFILE + TAIL_OF_MAKEFILE + added)
+    expected = (
+        []
+        if value is None
+        else [f"SUBMAKE is {value!r}, not `$(MAKE)`, so the wrapper would not run the gate"]
+    )
+    assert problems == expected
 
 
 def test_a_script_missing_from_root_py_or_from_a_ci_ruff_step_fails():
