@@ -15,8 +15,10 @@ wall-clock bound.
 Where the producer of a format can be called, the input comes from it, not from a
 copy, so a format change fails here instead of the summary quietly reading `not
 found`: the seeded e2e blocks from tests/e2e/conftest.py, pytest's summary line from
-an inner pytest run, and locust's tables from locust's own formatters (in a
-subprocess, so gevent's monkey patching never touches this process).
+an inner pytest run (and a failing test's captured output from an inner run whose
+test runs a pytest session of its own, or prints the gate's headers), and locust's
+tables from locust's own formatters (in a subprocess, so gevent's monkey patching
+never touches this process).
 
 Functional tests run the real CLI as a subprocess over a fake gate (passthrough
 bytes, exit status, signal forwarding, environment and stdin, a summary that
@@ -30,6 +32,7 @@ import importlib.util
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -715,6 +718,196 @@ def test_result_lines_a_failing_test_printed_are_not_counted(tmp_path, options):
     ) in text.splitlines()
 
 
+# An outer test module whose failing test runs an inner pytest session without
+# capturing it, so the outer pytest shows the whole inner session (its header, its
+# report, its result line) as the failing test's captured output. `run_inner` writes
+# the inner module into a directory made at run time, after the outer collection;
+# `cut=True` kills the inner session once it has started, before its result line.
+_RUN_INNER = """
+import pathlib, subprocess, sys, time
+
+
+def run_inner(name, source, *options, cut=False):
+    here = pathlib.Path(__file__).parent / ("nested_" + name)
+    here.mkdir()
+    (here / "test_inner.py").write_text(source)
+    args = [sys.executable, "-u", "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:randomly"]
+    args += [*options, str(here)]
+    if not cut:
+        subprocess.run(args, check=False, timeout=120)
+        return
+    inner = subprocess.Popen(args)
+    end = time.monotonic() + 120
+    while not (here / "started").exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    inner.kill()
+    inner.wait()
+"""
+_INNER_PASSES = "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n"
+_INNER_FAILS = "def test_a():\n    pass\n\n\ndef test_b():\n    assert False\n"
+_INNER_CUT = (
+    "import pathlib, time\n\n\ndef test_a():\n"
+    "    (pathlib.Path(__file__).parent / 'started').touch()\n    time.sleep(300)\n"
+)
+_OUTER_ERRORS = """
+
+import pytest
+
+
+@pytest.fixture
+def broken():
+    raise RuntimeError("fixture error")
+
+
+def test_errors(broken):
+    pass
+"""
+
+
+def _outer(call: str, extra: str = "") -> str:
+    """The outer module: `test_meta` runs `call`, then fails; `test_ok` passes."""
+    return (
+        _RUN_INNER
+        + f"\n\ndef test_meta():\n    {call}\n    assert False\n\n\ndef test_ok():\n    pass\n"
+        + extra
+    )
+
+
+_MIDDLE = (
+    _RUN_INNER + f"\n\ndef test_mid():\n    run_inner('i', {_INNER_FAILS!r})\n    assert False\n"
+)
+_CONTRACT_FAILED = [
+    "make[2]: *** [Makefile:740: test-contract] Error 1",
+    "make[1]: *** [Makefile:425: everything] Error 2",
+]
+_OUTER_FAILED = "FAILED test_inner.py::test_meta"
+
+
+@pytest.mark.parametrize(
+    ("source", "counts", "failures"),
+    [
+        pytest.param(
+            _outer(f"run_inner('p', {_INNER_PASSES!r})"), "1 1 0 0", [_OUTER_FAILED], id="passes"
+        ),
+        pytest.param(
+            _outer(f"run_inner('f', {_INNER_FAILS!r})"), "1 1 0 0", [_OUTER_FAILED], id="fails"
+        ),
+        pytest.param(
+            _outer(f"run_inner('m', {_MIDDLE!r})"), "1 1 0 0", [_OUTER_FAILED], id="nested-twice"
+        ),
+        # A `-q` session prints no `test session starts`: a passing one is only a
+        # result line, and a failing one is known by its FAILURES header, which pytest
+        # never prints twice in one session.
+        pytest.param(
+            _outer(f"run_inner('qp', {_INNER_PASSES!r}, '-q')"),
+            "1 1 0 0",
+            [_OUTER_FAILED],
+            id="q-passes",
+        ),
+        pytest.param(
+            _outer(f"run_inner('qf', {_INNER_FAILS!r}, '-q')"),
+            "1 1 0 0",
+            [_OUTER_FAILED],
+            id="q-fails",
+        ),
+        # The outer ERRORS section comes first; FAILURES after it is in pytest's order,
+        # the inner run's FAILURES after that is not.
+        pytest.param(
+            _outer(f"run_inner('qe', {_INNER_FAILS!r}, '-q')", _OUTER_ERRORS),
+            "1 1 1 0",
+            [_OUTER_FAILED, "ERROR test_inner.py::test_errors"],
+            id="q-fails-after-errors",
+        ),
+        # A nested session with no result line of its own takes the outer one's: the
+        # outer session then reads as having none, never as a wrong count.
+        pytest.param(
+            _outer(f"run_inner('c', {_INNER_CUT!r}, cut=True)"),
+            "not found counts not found; 1 pytest session(s) with no result line",
+            [],
+            id="cut-off",
+        ),
+    ],
+)
+def test_a_pytest_session_in_a_failing_test_s_captured_output_is_not_read(
+    tmp_path, source, counts, failures
+):
+    # The inner session's header, report, FAILED lines, and result line are output of
+    # the outer test, not results: only the outer session counts.
+    output = _inner_pytest(tmp_path, source)
+    # The outer session prints one header and one result line; the inner one adds at
+    # least one more of either, so the input really holds a nested session.
+    starts_and_results = [
+        line
+        for line in output
+        if "test session starts" in line or gs.parse_pytest_summary(line) is not None
+    ]
+    assert len(starts_and_results) >= 3, output
+    text = summary(upto(GREEN, header("Contract tests")) + output + _CONTRACT_FAILED)
+    assert counts_and_notes(text, "Contract tests") == f"not recorded {counts}"
+    shown = [line[2:] for line in text.splitlines() if line.startswith(("  FAILED", "  ERROR"))]
+    assert shown == failures
+    lines = text.splitlines()
+    assert lines[1].startswith('=== Gate summary: everything FAILED in "Contract tests"')
+    assert lines[2] == "Failing target: test-contract (Makefile:740, Error 1)"
+    statuses = row_status(text)
+    assert statuses["Integration tests"] == "not run"
+    for title, cells in GREEN_COUNTS.items():
+        if list(statuses).index(title) < list(statuses).index("Contract tests"):
+            assert counts_and_notes(text, title) == f"not recorded {cells}", title
+
+
+def _expanded(title: str) -> str:
+    return title.replace("$(words $(SERVICES))", "13").replace(
+        "$(GATEWAY_URL)", "https://localhost"
+    )
+
+
+def test_gate_headers_in_a_failing_test_s_captured_output_open_no_phase(tmp_path):
+    # A failing backend test prints every header of the gate, the closing banner and
+    # the first phase's header (which starts a new run) among them, raw at the start
+    # of a line. Spliced into the green run as one more backend session, it adds
+    # that session's counts to the backend row and changes no other row.
+    printed = [header(_expanded(h.title)) for h in gs.GATE_HEADERS]
+    printed.append(header("Tearing down ephemeral gate stack"))
+    source = _outer(f"print({chr(10).join(printed)!r})")
+    output = _inner_pytest(tmp_path, source)
+    assert all(line in output for line in printed)
+    backend = GREEN.index(header("Backend tests with coverage (13 services)"))
+    first_result = next(
+        i for i in range(backend, len(GREEN)) if gs.parse_pytest_summary(GREEN[i]) is not None
+    )
+    lines = GREEN[: first_result + 1] + output + GREEN[first_result + 1 :]
+    text = summary(lines)
+    assert "The log holds" not in text
+    assert set(row_status(text).values()) == {"ok"}
+    for title, cells in GREEN_COUNTS.items():
+        if title.startswith("Backend"):
+            cells = "23646 1 0 342 17 pytest sessions"
+        assert counts_and_notes(text, title) == f"not recorded {cells}", title
+    assert (
+        "Test executions: 33111 passed, 1 failed, 0 errors, 434 skipped across 53 pytest "
+        "sessions and 2 vitest runs"
+    ) in text.splitlines()
+
+
+def test_a_captured_section_with_no_closing_header_ends_at_make_s_error_line(tmp_path):
+    # With `-rN` pytest prints no short test summary, so nothing but its result line
+    # follows the FAILURES section; that line reads as captured output (the session
+    # then has no result line), and make's error line after it ends the section, so
+    # the failing target is named and a run appended to the log reads as usual.
+    output = _inner_pytest(tmp_path, _outer(f"run_inner('p', {_INNER_PASSES!r})"), "-rN")
+    assert not any("short test summary info" in line for line in output)
+    failed = upto(GREEN, header("Contract tests")) + output + _CONTRACT_FAILED
+    text = summary(failed)
+    assert counts_and_notes(text, "Contract tests") == (
+        "not recorded not found counts not found; 1 pytest session(s) with no result line"
+    )
+    assert text.splitlines()[2] == "Failing target: test-contract (Makefile:740, Error 1)"
+    appended = summary(failed + GREEN).splitlines()
+    assert appended[2].startswith("The log holds 2 runs of the gate")
+    assert appended[:2] + appended[3:] == summary(GREEN).splitlines()
+
+
 def test_a_pytest_result_line_outside_a_pytest_phase_is_not_counted():
     # A lint step or the vitest phase printing a line shaped like pytest's result
     # line adds no session and no count, to its own row or to the totals line.
@@ -792,6 +985,63 @@ def test_lines_that_only_look_like_a_q_summary_are_refused(line):
     assert gs.parse_pytest_summary(line) is None
 
 
+@pytest.mark.parametrize(
+    ("line", "refused"),
+    [
+        # The shape of a `-q` result line, refused only for a kind not in the list.
+        ("3 passed, 2 subtests passed in 0.40s", True),
+        ("5 subtests passed in 0.10s", True),
+        ("5 passed, 2 packages in 1.00s", True),
+        # Read, so not refused.
+        ("5 passed in 0.10s", False),
+        ("=== 3 passed, 2 subtests passed in 0.40s ===", False),
+        # Not the shape at all.
+        ("added 3 packages in 12s", False),
+        ("5 Passed in 0.10s", False),
+        ("  5 passed in 0.10s", False),
+        ("5 passed", False),
+        ("Done: 5 passed in 0.10s", False),
+        ("=== 5 passed, lots skipped in 1.00s ===", False),
+    ],
+)
+def test_a_q_shaped_line_refused_for_its_kind_is_told_apart(line, refused):
+    assert gs.quiet_line_refused(line) is refused
+
+
+UNREAD = "1 -q result line(s) not read (unknown kind)"
+
+
+def test_a_q_result_line_with_an_unknown_kind_is_noted_on_its_phase_not_dropped():
+    # One backend session (94 passed) turned into `-q` output that names a plugin's
+    # kind: the line is not read, and the phase says so instead of quietly showing
+    # 15 sessions.
+    backend = header("Backend tests with coverage (13 services)")
+    start = next(i for i in range(GREEN.index(backend), len(GREEN)) if "94 passed" in GREEN[i]) - 1
+    assert "test session starts" in GREEN[start]
+    quiet = "94 passed, 2 subtests passed in 10.80s"
+    lines = GREEN[:start] + [quiet] + GREEN[start + 2 :]
+    text = summary(lines)
+    assert counts_and_notes(text, "Backend tests with coverage (13 services)") == (
+        f"not recorded 23551 0 0 342 15 pytest sessions; {UNREAD}"
+    )
+    # The only result of a one-session phase: no counts, and the reason shown.
+    contract = GREEN.index(header("Contract tests"))
+    integration = GREEN.index(header("Integration tests"))
+    lines = GREEN[: contract + 1] + ["12 passed, 1 subtests passed in 0.75s"] + GREEN[integration:]
+    text = summary(lines)
+    assert counts_and_notes(text, "Contract tests") == (
+        f"not recorded not found no test results found; {UNREAD}"
+    )
+    # Outside a pytest phase the line is nothing to the summary.
+    frontend = GREEN.index(header("Frontend tests with coverage"))
+    lines = (
+        GREEN[: frontend + 1] + ["12 passed, 1 subtests passed in 0.75s"] + GREEN[frontend + 1 :]
+    )
+    assert counts_and_notes(summary(lines), "Frontend tests with coverage") == (
+        "not recorded 4011 0 0 0"
+    )
+
+
 def test_failed_lines_are_read_only_in_the_short_test_summary():
     lines = [
         header("Contract tests"),
@@ -855,10 +1105,15 @@ def test_the_user_count_is_the_first_ramp_target_locust_logs():
         ("Error 130", 2, "SIGINT"),
         ("Error 137", 9, "SIGKILL"),
         ("Error 129", 1, "SIGHUP"),
+        ("Error 131", 3, "SIGQUIT"),
         ("Terminated", 15, "SIGTERM"),
         ("Interrupt", 2, "SIGINT"),
         ("Killed", 9, "SIGKILL"),
         ("Hangup", 1, "SIGHUP"),
+        ("Quit", 3, "SIGQUIT"),
+        # Make adds the kernel's core-dumped flag; with a core pattern that pipes to a
+        # crash handler the flag is set even when no core file is written.
+        ("Quit (core dumped)", 3, "SIGQUIT"),
     ],
 )
 def test_a_log_of_a_killed_gate_reads_interrupted_with_the_signal(reason, signum, name):
@@ -880,7 +1135,9 @@ def test_a_log_of_a_killed_gate_reads_interrupted_with_the_signal(reason, signum
     assert row_status(text)["E2E tests"] == "INTERRUPTED"
 
 
-@pytest.mark.parametrize("reason", ["Error 2", "Error 1", "Error 128", "Error 144"])
+@pytest.mark.parametrize(
+    "reason", ["Error 2", "Error 1", "Error 128", "Error 144", "Aborted (core dumped)"]
+)
 def test_a_gate_line_with_any_other_error_reads_failed(reason):
     lines = upto(GREEN, header("E2E tests")) + [f"make: *** [Makefile:425: everything] {reason}"]
     assert (
@@ -1741,6 +1998,59 @@ def test_a_signal_to_the_runner_alone_stops_the_whole_gate_at_once(
     run.proc.send_signal(signum)
     assert run.wait() == status
     _assert_stopped_at_once_with_its_teardown(run.text(), head)
+
+
+def _no_core_files() -> None:
+    """Runs in a started process before it execs: neither it nor anything it starts
+    writes a core file when SIGQUIT kills it (the core size limit is inherited)."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+
+
+@_needs_make
+def test_sigquit_to_the_runner_alone_ends_the_gate_as_a_group_sigquit_ends_a_plain_one(
+    processes, make_dir, tmp_path
+):
+    # Ctrl-\ signals the terminal's foreground group, which holds the runner and the
+    # outer make, never the gate in its own session. The runner sends SIGQUIT on
+    # unchanged, so the gate ends as a plain gate does when the whole group gets it:
+    # make stops, and the stack line, which traps EXIT, INT, and TERM, dies with no
+    # teardown. Before the runner handled it, SIGQUIT killed the runner alone and the
+    # gate ran on.
+    plain = processes.start(
+        _make(make_dir, "everything", "SLOW=300", "TEARDOWN=0"),
+        stderr=subprocess.STDOUT,
+        preexec_fn=_no_core_files,
+    )
+    plain.wait_for("slow start")
+    os.killpg(plain.proc.pid, signal.SIGQUIT)
+    plain_status = plain.wait()
+    assert plain_status > 0
+    plain_text = plain.text()
+    assert "slow end" not in plain_text and "teardown start" not in plain_text
+    # Its log reads INTERRUPTED from make's own line, whatever make says of a core.
+    assert (
+        summary(plain_text.splitlines())
+        .splitlines()[1]
+        .startswith("=== Gate summary: everything INTERRUPTED (signal 3, SIGQUIT) during ")
+    )
+
+    run = processes.start(
+        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=0")),
+        preexec_fn=_no_core_files,
+    )
+    run.wait_for("slow start")
+    run.proc.send_signal(signal.SIGQUIT)
+    assert run.wait() == plain_status
+    text = run.text()
+    assert "slow start" in text and "slow end" not in text
+    assert "=== Integration tests ===" not in text and "teardown start" not in text
+    lines = _summary_of(text).splitlines()
+    assert lines[0].startswith(
+        '=== Gate summary: everything INTERRUPTED (signal 3, SIGQUIT) during "Contract tests" '
+    ), lines[0]
+    assert lines[0].endswith(f"(exit {plain_status}) ===")
+    assert row_status("\n".join(lines))["Contract tests"] == "INTERRUPTED"
+    assert not [p for p in tmp_path.rglob("core*") if p.is_file()]
 
 
 @_needs_make

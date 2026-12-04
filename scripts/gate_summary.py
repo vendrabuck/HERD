@@ -15,17 +15,21 @@ needs Python 3.10 or newer (`zip(..., strict=True)` and the one-argument
   128 plus N when the child died by signal N. The child gets the runner's
   environment and stdin unchanged.
 
-  Signals: SIGINT and SIGTERM delivered to the runner are sent on to the gate's
-  whole process group (`os.killpg`), and SIGHUP is sent on as SIGTERM (the stack
-  line traps EXIT, INT, and TERM, not HUP, and a SIGHUP would kill its shell with no
-  teardown). So every process of the gate gets the signal at once and the stack
-  line's trap tears the gate stack down; the runner keeps passing output through
-  until the child exits. Each signal is sent on once: a repeat of a signal already
-  sent (a group signal reaches the runner directly and again through the outer make,
-  which passes SIGTERM to its children) is not sent again, so it cannot interrupt
-  the teardown the first one started. A signal that arrives after the child exited
-  is not sent on. The summary names the first signal the runner received and sent
-  on (or, when it sent none, the signal that killed the gate).
+  Signals: SIGINT, SIGTERM, and SIGQUIT delivered to the runner are sent on to the
+  gate's whole process group (`os.killpg`), and SIGHUP is sent on as SIGTERM (the
+  stack line traps EXIT, INT, and TERM, not HUP, and a SIGHUP would kill its shell
+  with no teardown). So every process of the gate gets the signal at once; on
+  SIGINT or SIGTERM the stack line's trap tears the gate stack down, and SIGQUIT,
+  which it does not trap, ends the gate with no teardown, as it ends a plain `make
+  everything` when Ctrl-\\ sends it to the terminal's foreground group. The runner
+  keeps passing output through until the child exits. Each signal is sent on once:
+  a repeat of a signal already sent (a group signal reaches the runner directly and
+  again through the outer make, which passes SIGTERM to its children) is not sent
+  again, so it cannot interrupt the teardown the first one started; a different
+  signal is sent on, so a SIGTERM after a SIGINT cuts short the teardown the SIGINT
+  started (the TERM and EXIT traps then run it again). A signal that arrives after
+  the child exited is not sent on. The summary names the first signal the runner
+  received and sent on (or, when it sent none, the signal that killed the gate).
 
   The gate runs in a session of its own, not only a process group, because a
   background process group on the user's terminal is stopped by SIGTTOU when it
@@ -33,9 +37,11 @@ needs Python 3.10 or newer (`zip(..., strict=True)` and the one-argument
   terminal); a terminal that is not the gate's controlling terminal stops nothing. A
   Ctrl-C in the terminal reaches the runner (and the outer make), never the gate
   directly, and the runner sends it on. A SIGKILL to the runner cannot be sent on:
-  the gate keeps running with nobody reading its output, the first process of it
-  that writes output after that dies of SIGPIPE, which fails the running step, and
-  the trap's teardown dies at its first output line, leaving the gate stack up.
+  the outer make (under `make everything-withsummary`) exits at once, while the
+  gate keeps running in its own session with nobody reading its output, until its
+  next process to write fails or dies at that write (a shell or make dies of
+  SIGPIPE; Python, pytest among it, ignores SIGPIPE and fails with an EPIPE error).
+  No teardown completes, and the gate stack is left up.
 
   Once the child has exited, the runner waits at most `--drain-seconds` (default
   30) for the rest of its output: a process the gate left behind that still holds
@@ -49,8 +55,9 @@ needs Python 3.10 or newer (`zip(..., strict=True)` and the one-argument
   be written. The verdict comes from the log: passed when the closing `everything
   complete` header is in it; INTERRUPTED (with the signal named) when a `***` line
   of the gate target, or a top-level `make: ***` line, after the last phase header
-  reads `Interrupt`, `Terminated`, `Killed`, `Hangup`, or `Error 129`, `Error 130`,
-  `Error 137`, or `Error 143` (128 plus the signal); FAILED for any other such line;
+  reads `Hangup`, `Interrupt`, `Quit`, `Killed`, or `Terminated` (each also with
+  ` (core dumped)` after it), or `Error 129`, `Error 130`, `Error 131`, `Error 137`,
+  or `Error 143` (128 plus the signal); FAILED for any other such line;
   otherwise INCOMPLETE (the log ends inside a phase). A log that holds more than one
   run (a second run appended with `>>`) is summarized for its LAST run, which the
   summary says: a header equal to the first phase's, seen after the first phase,
@@ -69,16 +76,28 @@ vitest; the totals line is the sum of the rows.
   separators (`==== 1 failed, 365 passed, 7 skipped in 648.00s (0:10:47) ====`,
   any kind of count accepted) or, from a `-q` run, without them (`5 passed in
   0.10s`), which is read only when every comma-separated part is `<number> <kind>`
-  for a kind pytest prints (passed, failed, error, errors, skipped, deselected,
-  xfailed, xpassed, warning, warnings, rerun) and the line ends in ` in <duration>`.
-  Each such line is one session's result. A line inside pytest's FAILURES, ERRORS,
-  PASSES, XFAILURES, or XPASSES section (up to the next `short test summary info`,
-  `warnings summary`, or `tests coverage` header) is a failing test's captured
-  output, not a result, and is not read. `error` and `errors` count as errors; other
-  kinds (`deselected`, `xfailed`, `xpassed`, anything new) are shown as notes. A
-  `test session starts` line with no result line after it in the phase is reported
-  as a session with no result line. The `FAILED` and `ERROR` lines of a `short test
-  summary info` block are kept (the failing phase shows the first ten).
+  for a kind in _PYTEST_QUIET_KINDS (passed, failed, error, errors, skipped,
+  deselected, xfailed, xpassed, warning, warnings, and pytest-rerunfailures' rerun)
+  and the line ends in ` in <duration>`. Each such line is one session's result. A
+  line of that `-q` shape refused only for an unlisted kind (pytest-subtests' `2
+  subtests passed`, say) is noted on its phase as a result line not read. `error`
+  and `errors` count as errors; other kinds (`deselected`, `xfailed`, `xpassed`,
+  anything new) are shown as notes. A `test session starts` line with no result
+  line after it in the phase is reported as a session with no result line. The
+  `FAILED` and `ERROR` lines of a `short test summary info` block are kept (the
+  failing phase shows the first ten).
+
+  Captured output: pytest's FAILURES, ERRORS, XFAILURES, PASSES, and XPASSES
+  sections show the tests' captured output, so nothing in them is read: no result
+  line, no `FAILED` line, no phase header, nothing else the summary looks for. A
+  section runs to the next `short test summary info`, `warnings summary`, or `tests
+  coverage` header, or to a make error line (make prints one only after the step
+  has exited), whichever comes first outside a pytest session nested in the
+  output. A nested session runs from its `test session starts` to its own result
+  line, nested to any depth; a `-q` session prints no `test session starts`, so its
+  report is taken as nested from a captured-section header that is not later in
+  pytest's order (ERRORS, FAILURES, XFAILURES, PASSES, XPASSES; each at most once
+  per session) than the current section's, to its result line.
 - vitest: the `Tests  N failed | M passed | K skipped (T)` line.
 - seeded e2e: the number of entries in the `exempt (seeded_skip_ok):` block and the
   count in the `HERD_E2E_REQUIRE_NO_SKIP=1: N test(s) skipped on a seeded stack:`
@@ -106,12 +125,21 @@ differ. A header that matches no entry at or after the current position (a sub-s
 such as `Tearing down ephemeral gate stack`, or a pytest separator that happens to
 read `=== ... ===`) starts nothing, so a sub-step is never named as the failed phase.
 
-Limits: a header printed by anything other than the recipe's own `echo` is matched
-only if its text equals a GATE_HEADERS entry at or after the current position; a
-pytest summary line printed by a test run with capturing off (`-s`), or inside a
-failures section of a session run with `-rN` (no short test summary), is misread
-(the first counts, the second hides the real result line, and the session then
-reads as having no result line); an appended run whose gate-clean step fails before
+Limits: a header printed by anything other than the recipe's own `echo` outside
+captured output is matched only if its text equals a GATE_HEADERS entry at or after
+the current position; a pytest summary line printed by a test run with capturing off
+(`-s`) counts. Captured output that no closing header follows hides every line after
+it up to the next make error line outside a nested session: the session's own
+result line after a captured section of a session run with `-rN` (no short test
+summary), so that session reads as having no result line, and, in a log cut inside
+captured output and appended to, the appended run. A nested session cut off before
+its result line takes the outer session's result line as its own, and the outer
+session reads as having no result line. A `-q` session whose report starts with a
+section header later in pytest's order than the current one (FAILURES inside the
+outer ERRORS section) is not taken as nested: its `short test summary info` header
+ends the section, and its `FAILED` lines and result line are read as the outer
+session's. A make error line printed inside captured output, outside a nested
+session, ends the section there. An appended run whose gate-clean step fails before
 the first header is folded into the run before it.
 """
 
@@ -200,7 +228,7 @@ GATE_CLEAN_TITLE = "gate-clean (before the first phase)"
 GATE_TARGETS = frozenset({"everything", "everything-noload", "everything-withsummary"})
 FIRST_FAILURES_SHOWN = 10
 DEFAULT_DRAIN_SECONDS = 30.0
-FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # The gate's stack line traps EXIT, INT, and TERM, not HUP: a SIGHUP would kill its
 # shell with no teardown, so a hangup is sent on as SIGTERM.
 SENT_AS = {signal.SIGHUP: signal.SIGTERM}
@@ -230,8 +258,10 @@ _PYTEST_QUIET_KINDS = frozenset(
 )
 _PYTEST_SESSION_START = re.compile(r"^=+ test session starts =+$")
 _PYTEST_SHORT_SUMMARY = re.compile(r"^=+ short test summary info =+$")
-# pytest's sections that show a test's captured output, and the headers that end them.
-_PYTEST_CAPTURED_SECTION = re.compile(r"^=+ (?:FAILURES|ERRORS|PASSES|XFAILURES|XPASSES) =+$")
+# pytest's sections that show a test's captured output, in the order one session
+# prints them (each at most once), and the headers that end them.
+_CAPTURED_SECTIONS = ("ERRORS", "FAILURES", "XFAILURES", "PASSES", "XPASSES")
+_PYTEST_CAPTURED_SECTION = re.compile(r"^=+ (ERRORS|FAILURES|XFAILURES|PASSES|XPASSES) =+$")
 _PYTEST_SECTION_END = re.compile(
     r"^=+ (?:short test summary info|warnings summary|tests coverage) =+$"
 )
@@ -261,9 +291,17 @@ _MAKE_ERROR = re.compile(
     r"\[(?P<file>[^\]]+?):(?P<line>\d+): (?P<target>[^\]]+)\] (?P<reason>.+)$"
 )
 # How make reports a recipe killed by a signal: the signal's own text when make saw
-# the signal kill its child, `Error 128+N` when a shell died of it after a trap ran.
-_SIGNAL_REASONS = {"Hangup": 1, "Interrupt": 2, "Killed": 9, "Terminated": 15}
-_SIGNAL_STATUSES = {"Error 129": 1, "Error 130": 2, "Error 137": 9, "Error 143": 15}
+# the signal kill its child (followed by ` (core dumped)` when the kernel says so),
+# `Error 128+N` when a shell died of it after a trap ran.
+_SIGNAL_REASONS = {"Hangup": 1, "Interrupt": 2, "Quit": 3, "Killed": 9, "Terminated": 15}
+_SIGNAL_STATUSES = {
+    "Error 129": 1,
+    "Error 130": 2,
+    "Error 131": 3,
+    "Error 137": 9,
+    "Error 143": 15,
+}
+_CORE_DUMPED = " (core dumped)"
 
 
 def title_pattern(title: str) -> re.Pattern[str]:
@@ -341,6 +379,7 @@ class Row:
     pytest_sessions: int = 0
     pytest_session_open: bool = False
     pytest_no_result: int = 0
+    pytest_unread: int = 0
     vitest_counts: dict[str, int] = field(default_factory=dict)
     vitest_runs: int = 0
     exempt: int | None = None
@@ -391,6 +430,10 @@ class GateParser:
         self.ended_at: float | None = None
         self._in_short_summary = False
         self._in_captured = False
+        # How many pytest sessions printed inside captured output are still open, and
+        # the place in _CAPTURED_SECTIONS of the captured section being read.
+        self._nested = 0
+        self._section = 0
         self._in_exempt_block = False
         self._locust: LocustRun | None = None
         self._locust_final = False
@@ -406,6 +449,8 @@ class GateParser:
                 self.row.exempt = (self.row.exempt or 0) + 1
                 return
             self._in_exempt_block = False
+        if self._in_captured and self._swallow_captured(text):
+            return
         header = _HEADER.match(text)
         if header and self._open_phase(header.group(1), at):
             return
@@ -445,7 +490,6 @@ class GateParser:
             return False
         self._position = index + 1
         self._in_short_summary = False
-        self._in_captured = False
         self._locust = None
         if self.headers[index].end:
             self.end_seen = True
@@ -460,22 +504,54 @@ class GateParser:
         row.seen_title = None if row.opened_as_skipped else title
         return True
 
+    def _swallow_captured(self, text: str) -> bool:
+        """Inside a captured-output section: whether the line is that output (True),
+        or ends the section and is read as usual (False). A pytest session printed
+        in the output, from its `test session starts` to its own result line, is
+        output whatever it holds, nested to any depth; so is a `-q` session's report
+        (it prints no `test session starts`), from a captured section header that is
+        not later in pytest's order than the current section, to its result line.
+        Outside such a session the section ends at a header that ends it, or at a
+        make error line."""
+        if self._nested:
+            if _PYTEST_SESSION_START.match(text):
+                self._nested += 1
+            elif parse_pytest_summary(text) is not None:
+                self._nested -= 1
+            return True
+        if _PYTEST_SESSION_START.match(text):
+            self._nested = 1
+            return True
+        section = _PYTEST_CAPTURED_SECTION.match(text)
+        if section:
+            order = _CAPTURED_SECTIONS.index(section.group(1))
+            if order <= self._section:
+                self._nested = 1
+            self._section = max(self._section, order)
+            return True
+        if _MAKE_ERROR.match(text):
+            self._in_captured = False
+            return False
+        return not _PYTEST_SECTION_END.match(text)
+
     def _read_pytest(self, text: str) -> None:
         row = self.row
         if _PYTEST_SESSION_START.match(text):
             row.pytest_no_result += int(row.pytest_session_open)
             row.pytest_session_open = True
-            self._in_short_summary = self._in_captured = False
+            self._in_short_summary = False
             return
-        if _PYTEST_CAPTURED_SECTION.match(text):
+        section = _PYTEST_CAPTURED_SECTION.match(text)
+        if section:
             self._in_captured = True
+            self._section = _CAPTURED_SECTIONS.index(section.group(1))
             self._in_short_summary = False
             return
         if _PYTEST_SECTION_END.match(text):
             self._in_captured = False
             self._in_short_summary = bool(_PYTEST_SHORT_SUMMARY.match(text))
             return
-        counts = None if self._in_captured else parse_pytest_summary(text)
+        counts = parse_pytest_summary(text)
         if counts is not None:
             if PYTEST in row.expects:
                 row.pytest_sessions += 1
@@ -483,6 +559,9 @@ class GateParser:
                 for kind, number in counts.items():
                     row.pytest_counts[kind] = row.pytest_counts.get(kind, 0) + number
             self._in_short_summary = False
+            return
+        if PYTEST in row.expects and quiet_line_refused(text):
+            row.pytest_unread += 1
             return
         if self._in_short_summary:
             failure = _PYTEST_FAILURE.match(text)
@@ -562,6 +641,17 @@ def parse_pytest_summary(text: str) -> dict[str, int] | None:
     return counts
 
 
+def quiet_line_refused(text: str) -> bool:
+    """Whether a line has the `-q` result line's shape (no `=` separators, every part
+    `<number> <kind>`, ending in ` in <seconds>s`) but was refused for a kind that is
+    not in _PYTEST_QUIET_KINDS, such as pytest-subtests' `2 subtests passed`."""
+    match = _PYTEST_SUMMARY.match(text)
+    if not match or match["left"] or match["right"]:
+        return False
+    parts = [_PYTEST_PART.match(part) for part in match["body"].split(", ")]
+    return all(parts) and any(part.group(2) not in _PYTEST_QUIET_KINDS for part in parts)
+
+
 def parse_vitest_tests_line(text: str) -> dict[str, int] | None:
     """The counts of vitest's summary `Tests` line, or None when the line is not one."""
     match = _VITEST_TESTS.match(text)
@@ -600,7 +690,7 @@ def _gate_errors(row: Row) -> list[MakeError]:
 
 def _signal_in_log(row: Row) -> int | None:
     for error in _gate_errors(row):
-        reason = error.reason.strip()
+        reason = error.reason.strip().removesuffix(_CORE_DUMPED)
         if reason in _SIGNAL_REASONS:
             return _SIGNAL_REASONS[reason]
         if reason in _SIGNAL_STATUSES:
@@ -681,6 +771,8 @@ def _counts(row: Row, status: str) -> tuple[list[str] | None, list[str]]:
             notes.append(f"{row.vitest_runs} vitest runs")
     if row.sessions_without_result:
         notes.append(f"{row.sessions_without_result} pytest session(s) with no result line")
+    if row.pytest_unread:
+        notes.append(f"{row.pytest_unread} -q result line(s) not read (unknown kind)")
     if not found:
         notes.insert(
             0, "no test results found" if status in ("ok", "skipped") else "counts not found"

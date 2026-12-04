@@ -468,8 +468,8 @@ everything-noload:  ## everything minus the load-test tail (stack still seeded a
 # the locust figures, and the total time, with the failing phase named first on a
 # red run. It exits with the gate's own status (128 plus N when the gate died by
 # signal N), so this target fails exactly when `everything` does, and it sends a
-# SIGINT, SIGTERM, or SIGHUP it gets on to the gate's whole process group (stop
-# guidance: docs/specs/DEVELOPMENT.md). A copy of the recipe would have to be kept
+# SIGINT, SIGTERM, SIGHUP, or SIGQUIT it gets on to the gate's whole process group
+# (stop guidance: docs/specs/DEVELOPMENT.md). A copy of the recipe would have to be kept
 # in step by hand, and the guards that pin the gate's shape read only `master` and
 # `everything`, so a copy would run unguarded; tests/unit/test_gate_summary_wiring.py
 # keeps the script's phase table and this recipe in step with `everything`.
