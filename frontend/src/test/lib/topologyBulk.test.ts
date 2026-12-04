@@ -7,11 +7,11 @@ import {
   partitionTopologies,
   summarizeDelete,
 } from "@/lib/topologyBulk";
-import type { Topology } from "@/types/topology.types";
+import type { TopologyListItem } from "@/types/topology.types";
 
 const OWNER_ID = "owner-id";
 
-function topology(id: string, createdBy = OWNER_ID): Topology {
+function topology(id: string, createdBy = OWNER_ID): TopologyListItem {
   return {
     id,
     name: `topo ${id}`,
@@ -19,6 +19,7 @@ function topology(id: string, createdBy = OWNER_ID): Topology {
     owner_name: "owner",
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
+    modified_by: null,
   };
 }
 

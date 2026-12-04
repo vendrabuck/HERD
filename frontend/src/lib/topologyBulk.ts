@@ -1,7 +1,7 @@
 import { isAdminRole } from "@/lib/roles";
 import { sharedReason } from "@/lib/reservationBulk";
 import type { BulkOutcome } from "@/lib/reservationBulk";
-import type { Topology } from "@/types/topology.types";
+import type { TopologyListItem } from "@/types/topology.types";
 
 /**
  * Pure logic behind the Topologies page's delete gate and multi-select Delete
@@ -19,7 +19,7 @@ type Caller = { id: string; role?: string | null } | null | undefined;
  * the bulk action.
  */
 export function canDeleteTopologyAs(
-  topology: Pick<Topology, "created_by">,
+  topology: Pick<TopologyListItem, "created_by">,
   user: Caller,
 ): boolean {
   if (!user) return false;
@@ -27,18 +27,18 @@ export function canDeleteTopologyAs(
 }
 
 export interface TopologyPartition {
-  eligible: Topology[];
+  eligible: TopologyListItem[];
   /** Every skipped row is skipped for one reason: the caller may not delete it. */
-  notYours: Topology[];
+  notYours: TopologyListItem[];
 }
 
 /** Split a selection per row, never per batch, through canDeleteTopologyAs. */
 export function partitionTopologies(
-  selected: readonly Topology[],
+  selected: readonly TopologyListItem[],
   user: Caller,
 ): TopologyPartition {
-  const eligible: Topology[] = [];
-  const notYours: Topology[] = [];
+  const eligible: TopologyListItem[] = [];
+  const notYours: TopologyListItem[] = [];
   for (const topology of selected) {
     if (canDeleteTopologyAs(topology, user)) eligible.push(topology);
     else notYours.push(topology);

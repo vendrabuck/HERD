@@ -71,6 +71,7 @@ function makePort(overrides: Partial<Port> = {}): Port {
     template_id: PORT_TEMPLATE.id,
     template_name: "Ethernet Port",
     template_icon: null,
+    exclusive: true,
     field_data: { speed: "1G" },
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",

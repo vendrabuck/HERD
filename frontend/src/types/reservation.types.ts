@@ -1,5 +1,5 @@
 import type { TopologyType } from "./device.types";
-import type { CanvasData, InvalidRoute } from "./topology.types";
+import type { CanvasData, ForkL3Route, InvalidRoute } from "./topology.types";
 
 export type ReservationStatus =
   | "PENDING"
@@ -77,6 +77,9 @@ export interface Reservation {
   // Non-null only when an admin cancelled a reservation they do not own (#340).
   // Optional here so fixtures and pre-#340 cached responses stay valid.
   cancelled_by?: string | null;
+  // The user behind the row's latest write (null until one is recorded). Always
+  // present in backend responses; optional here so fixtures stay valid.
+  modified_by?: string | null;
   // Always present in backend responses (defaults to []); optional here so
   // fixtures and cached responses that predate dynamic requests stay valid.
   dynamic_requests?: DynamicRequestResponse[];
@@ -231,6 +234,10 @@ export interface ReservationFork {
   connections: ForkConnection[];
   versions: ForkVersionSummary[];
   draft_restored_from_id: string | null;
+  // ADR 0014 phase 1 (issue #34): the fork's resolved Layer 3 routes, sorted by
+  // device and route. No component reads them yet (issue #1322 added the field
+  // so the type matches what cabling sends).
+  l3_routes: ForkL3Route[];
 }
 
 // PUT /reservations/{id}/fork/canvas: the loose-draft store result (no version,
@@ -265,6 +272,10 @@ export interface ForkConnectionDelta {
   device_b_id: string;
   port_b: string;
   layer: string;
+  // The cable this hop rides (null when none backs it), and the canvas edge id
+  // the hop was resolved from (null: ungrouped).
+  physical_connection_id: string | null;
+  edge_key: string | null;
 }
 
 // POST /reservations/{id}/fork/save: the reconcile result. The parent topology's

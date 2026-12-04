@@ -44,7 +44,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { BulkImportExport } from "@/components/ui/BulkImportExport";
 import { exportTopologies, importTopologies } from "@/api/bulk";
-import type { Topology } from "@/types/topology.types";
+import type { TopologyListItem } from "@/types/topology.types";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 
@@ -95,9 +95,9 @@ function TopologyRow({
   onToggleSelected,
   failure,
 }: {
-  topology: Topology;
+  topology: TopologyListItem;
   onDelete: (id: string) => void;
-  onClone: (topology: Topology) => void;
+  onClone: (topology: TopologyListItem) => void;
   canDelete: boolean;
   selected: boolean;
   onToggleSelected: () => void;
@@ -334,7 +334,7 @@ export function TopologyPage() {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newName, setNewName] = useState("");
   const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [cloneSource, setCloneSource] = useState<Topology | null>(null);
+  const [cloneSource, setCloneSource] = useState<TopologyListItem | null>(null);
   const [cloneName, setCloneName] = useState("");
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -363,7 +363,7 @@ export function TopologyPage() {
     setDeleteId(null);
   };
 
-  const handleCloneOpen = (topology: Topology) => {
+  const handleCloneOpen = (topology: TopologyListItem) => {
     setCloneSource(topology);
     setCloneName(`${topology.name} (copy)`);
   };

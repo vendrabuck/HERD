@@ -10,11 +10,29 @@ MEDIUM, LOW) and a concrete target file path.
 ## Contract and drift
 
 - **[MEDIUM] Generated TypeScript types.** No pipeline generates `frontend/src/types/*`
-  from the backend OpenAPI. Manual drift between Pydantic models and TS interfaces
-  is caught only at runtime. Consider `openapi-typescript` against each service.
-  Note: `tests/contract/test_openapi_schema.py` already pins backend shape against
-  committed snapshots, so unintended backend-side drift surfaces in code review;
-  this gap is about the missing forward-generation step into the frontend.
+  from the backend OpenAPI; the types are written by hand. Since issue #1322 a key-level
+  guard, `frontend/src/test/contract/apiTypeDrift.test.ts` (run by `npm test`, so by CI's
+  `frontend` job), compares every exported shape in `frontend/src/types/` and
+  `frontend/src/api/` with the committed snapshots in `tests/contract/snapshots/`, which
+  CI's `integration` job keeps equal to each live service: a key the backend sends that a
+  response type lacks, a key a type has that the schema lacks, a new exported type, and a
+  new snapshot schema each fail it until mapped or exempted with a reason in
+  `frontend/src/test/contract/apiTypeMap.ts`. What remains: the guard compares key NAMES
+  only (no value types, nullability, array items, or `?` against `required`, which the
+  snapshots cannot carry); it compares only exported shapes declared in those two
+  folders, so a type declared elsewhere (`OidcExchangeResult` in `frontend/src/lib/sso.ts`),
+  an inline anonymous type on a call (the token refresh in `frontend/src/api/client.ts`),
+  and a nested inline object (`PurposePreviewRequest.dynamic_requests`) are not compared;
+  request bodies the UI builds inline are not compared at all (33 of the 61 schemas in the
+  map's two request-body groups are bodies the UI sends, such as `auth.SetRoleRequest` and
+  `cabling.PathfindRequest`); it checks each type against the schema the map names, not
+  which type a call uses for which route (the snapshots record no route-to-schema link and
+  store `items` only as `array`), so a list call typed `PaginatedResponse<TopologyDetail>`
+  would pass; a snapshot schema with no properties and a `type` of `object` is read as an
+  empty object, although the snapshot writer also records a schema with no `type` (a
+  RootModel union) that way; and the forward-generation step itself (for example `openapi-typescript` against each service's
+  live `openapi.json` during the contract refresh, re-exported from `frontend/src/types/`)
+  is still missing.
 
 ## Security and cross-cutting
 

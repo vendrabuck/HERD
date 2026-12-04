@@ -9,6 +9,8 @@ export interface SecretSummary {
   type: string;
   description: string | null;
   key_version: number;
+  created_by: string | null;
+  updated_by: string | null;
   created_at: string;
   updated_at: string;
 }
