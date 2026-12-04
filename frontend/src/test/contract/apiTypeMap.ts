@@ -1,8 +1,9 @@
 /**
  * Issue #1322: THE mapping table between the hand-written API types (every
- * exported shape in src/types/*.ts and src/api/*.ts) and the OpenAPI shape
- * snapshots (tests/contract/snapshots/<service>.json). apiTypeDrift.ts says
- * what each section means and what the check does and does not compare.
+ * exported shape in the .ts and .tsx files under src/types and src/api) and
+ * the OpenAPI shape snapshots (tests/contract/snapshots/<service>.json).
+ * apiTypeDrift.ts says what each section means and what the check does and
+ * does not compare.
  *
  * Schema ids are `<snapshot file name>.<SchemaName>`, so the ai-orchestrator
  * service is `ai` and the integration facade is `v1`.
@@ -107,6 +108,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     PaginatedDeviceHealth: ["execution.PaginatedDeviceHealthResponse"],
     // inventory
     Device: ["inventory.DeviceResponse"],
+    DeviceBatchResponse: ["inventory.DeviceBatchResponse"],
     DeviceGroupDevice: ["inventory.DeviceGroupDeviceResponse"],
     DeviceGroupPermission: ["inventory.DeviceGroupPermissionResponse"],
     DeviceGroup: ["inventory.DeviceGroupResponse"],
@@ -158,10 +160,13 @@ export const API_TYPE_MAP: ApiTypeMap = {
     SecretSummary: ["secrets.SecretResponse"],
     // user-profile
     Preferences: ["user-profile.PreferencesResponse"],
-    // every service's GET /version (the About page)
+    // GET /version of 11 of the 12 services (the About page); the integration
+    // facade's /api/v1/version has no schema in the v1 snapshot.
     ServiceVersion: VERSION_SCHEMAS,
-    // The generic list envelope: only its own four keys are compared here; the
-    // item type of each list is checked through its own entry above.
+    // The generic list envelope: only its own four keys are compared here. Each
+    // item type is compared through its own entry above, but nothing checks that
+    // a call's `PaginatedResponse<T>` names the right item type: the snapshot
+    // stores `items` only as `array`.
     PaginatedResponse: [
       "acl.PaginatedGrantResponse",
       "auth.PaginatedGroupResponse",
@@ -271,70 +276,72 @@ export const API_TYPE_MAP: ApiTypeMap = {
   },
 
   unmappedSchemas: {
-    "A request body or multipart form the guard does not compare: the UI builds it inline with no named type, or never sends it": [
-      "acl.BatchCheckRequest",
-      "acl.CheckRequest",
+    "A request body the UI sends but builds inline with no named type, so the guard cannot compare it (docs/GAPS.md)": [
       "ai.AssistantRequest",
       "ai.DraftRequest",
       "ai.DynamicRequestItem",
-      "ai.InternalClassifyRequest",
       "ai.RefineRequest",
       "auth.AddMemberRequest",
       "auth.BulkAddMembersRequest",
       "auth.BulkRemoveMembersRequest",
-      "auth.BulkUserGroupsRequest",
-      "auth.CreateApiTokenRequest",
-      "auth.ExchangeTokenRequest",
-      "auth.FederatedIdentityLinkRequest",
-      "auth.IssuerRewriteRequest",
       "auth.LogoutRequest",
       "auth.RefreshRequest",
       "auth.SetRoleRequest",
       "cabling.Body_import_topologies_endpoint_topologies_import_post",
       "cabling.ConnectionBulkCreate",
-      "cabling.ForkCanvasUpdate",
-      "cabling.ForkCreate",
-      "cabling.ForkDevicesBatchRequest",
-      "cabling.ForkPruneRequest",
-      "cabling.ForkSaveRequest",
       "cabling.InstantiateRequest",
       "cabling.PathfindBatchRequest",
       "cabling.PathfindRequest",
-      "cabling.TemplateCreate",
       "cabling.TemplateFromTopologyRequest",
-      "cabling.TemplateUpdate",
       "cabling.TopologyClone",
       "config.ChangePasswordRequest",
       "config.LoginRequest",
       "config.SaveSettingsRequest",
-      "execution.DeviceCheckRequest",
-      "execution.ManualExecuteRequest",
-      "execution.ValidatePackageRequest",
       "inventory.ApplyJobScheduleRequest",
       "inventory.Body_create_new_driver_drivers_post",
       "inventory.Body_import_devices_endpoint_devices_import_post",
       "inventory.Body_import_templates_endpoint_templates_import_post",
-      "inventory.Body_replace_driver_file_endpoint_drivers__driver_id__file_put",
       "inventory.BulkDeviceIds",
       "inventory.BulkUserGroupIds",
       "inventory.DeviceBatchRequest",
       "inventory.DeviceConfigRestoreRequest",
       "inventory.DeviceConfigVersionCreate",
+      "reservations.ForkCanvasBody",
+      "reservations.ForkSaveBody",
+      "reservations.PurposeCategoryUpdate",
+      "reservations.PurposeReviewAcceptBody",
+    ],
+    "A request body the UI never sends (a service-to-service route, or a user route with no UI)": [
+      "acl.BatchCheckRequest",
+      "acl.CheckRequest",
+      "ai.InternalClassifyRequest",
+      "auth.BulkUserGroupsRequest",
+      "auth.CreateApiTokenRequest",
+      "auth.ExchangeTokenRequest",
+      "auth.FederatedIdentityLinkRequest",
+      "auth.IssuerRewriteRequest",
+      "cabling.ForkCanvasUpdate",
+      "cabling.ForkCreate",
+      "cabling.ForkDevicesBatchRequest",
+      "cabling.ForkPruneRequest",
+      "cabling.ForkSaveRequest",
+      "cabling.TemplateCreate",
+      "cabling.TemplateUpdate",
+      "execution.DeviceCheckRequest",
+      "execution.ManualExecuteRequest",
+      "execution.ValidatePackageRequest",
+      "inventory.Body_replace_driver_file_endpoint_drivers__driver_id__file_put",
       "inventory.DeviceStatusUpdate",
       "inventory.InternalDeviceBatchEntry",
       "inventory.InternalDeviceBatchRequest",
       "inventory.InternalDeviceCreate",
       "inventory.ResolveByNameRequest",
-      "reservations.ForkCanvasBody",
-      "reservations.ForkSaveBody",
       "reservations.ProvisionResultRequest",
-      "reservations.PurposeCategoryUpdate",
-      "reservations.PurposeReviewAcceptBody",
       "secrets.SecretCreate",
       "secrets.SecretUpdate",
       "user-profile.PreferencesReplaceRequest",
     ],
-    "The integration facade (/api/v1) for external clients; the UI never calls it": [
+    "The integration facade (/api/v1) for external clients; the UI calls only /api/v1/version, which the v1 snapshot does not record": [
       "v1.V1ReservationList",
       "v1.V1ReservationRequest",
       "v1.V1ReservationResponse",
@@ -370,7 +377,6 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "execution.ExecutionRunResponse",
       "execution.PaginatedExecutionRunResponse",
       "inventory.ApplyJobsInternalSummary",
-      "inventory.DeviceBatchResponse",
       "inventory.HealthConfigEntry",
       "inventory.HypervisorInternalResponse",
       "inventory.HypervisorSecretRefResponse",

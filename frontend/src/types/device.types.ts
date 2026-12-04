@@ -1,6 +1,11 @@
 export type TopologyType = "PHYSICAL" | "CLOUD";
 export type DeviceStatus = "AVAILABLE" | "RESERVED" | "OFFLINE" | "MAINTENANCE";
 
+// POST /inventory/devices/batch (inventory's DeviceBatchResponse).
+export interface DeviceBatchResponse {
+  items: Device[];
+}
+
 export interface Device {
   id: string;
   name: string;

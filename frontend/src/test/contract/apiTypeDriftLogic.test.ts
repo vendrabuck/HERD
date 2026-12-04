@@ -6,9 +6,10 @@
 // class the guard exists for has a case that must produce its problem line,
 // and the faithful pair and the legitimate exemptions must produce none.
 import * as ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import {
   collectShapes,
+  discoverSourceFiles,
   findDrift,
   indexSnapshots,
   type ApiTypeMap,
@@ -16,6 +17,18 @@ import {
   type SchemaSignature,
   type TypeShape,
 } from "./apiTypeDrift";
+
+// This tsconfig carries no Node types, so the file system comes through
+// process.getBuiltinModule with a local type (the manualSearch.test.ts way).
+interface NodeFs {
+  mkdirSync(path: string, options: { recursive: true }): void;
+  mkdtempSync(prefix: string): string;
+  rmSync(path: string, options: { recursive: true; force: true }): void;
+  writeFileSync(path: string, data: string): void;
+}
+const nodeProcess = (globalThis as unknown as { process: { getBuiltinModule(id: string): unknown } }).process;
+const nodeFs = nodeProcess.getBuiltinModule("node:fs") as NodeFs;
+const tmpRoot = (nodeProcess.getBuiltinModule("node:os") as { tmpdir(): string }).tmpdir();
 
 function shapesOf(sources: Record<string, string>): TypeShape[] {
   const options: ts.CompilerOptions = { strict: true, noEmit: true, target: ts.ScriptTarget.ES2020 };
@@ -188,6 +201,28 @@ describe("findDrift", () => {
     ]);
   });
 
+  it("fails a keyless schema of a type the guard cannot classify, unless it is listed with a reason", () => {
+    const withList: SchemaIndex = {
+      ...schemas,
+      "svc.Items": { type: "array", required: [], properties: {} },
+      "svc.Count": { type: "integer", required: [], properties: {} },
+      "svc.Empty": { type: "object", required: [], properties: {} },
+      "svc.Status": { type: "string", required: [], properties: {} },
+    };
+    const base = { responses: { Widget: ["svc.Widget"] }, unmappedSchemas: { r: ["svc.WidgetCreate"] } };
+    expect(findDrift([shape("Widget", ["id", "name"])], withList, emptyMap(base))).toEqual([
+      "unclassifiable schema svc.Items (type array): the guard cannot compare it; " +
+        "list it in unmappedSchemas under a reason, or teach apiTypeDrift.ts its shape",
+      "unclassifiable schema svc.Count (type integer): the guard cannot compare it; " +
+        "list it in unmappedSchemas under a reason, or teach apiTypeDrift.ts its shape",
+    ]);
+    const listed = emptyMap({
+      responses: base.responses,
+      unmappedSchemas: { r: ["svc.WidgetCreate"], "a list answer, not an object": ["svc.Items", "svc.Count"] },
+    });
+    expect(findDrift([shape("Widget", ["id", "name"])], withList, listed)).toEqual([]);
+  });
+
   it("fails a stale, doubled, keyless, or reasonless unmappedSchemas entry", () => {
     const withEnum: SchemaIndex = { ...schemas, "svc.Status": { type: "string", required: [], properties: {} } };
     const map = emptyMap({
@@ -238,5 +273,35 @@ describe("findDrift", () => {
       "duplicate exported shape name Widget (/virtual/Widget.ts and /virtual/other.ts): " +
         "the map keys types by name, so rename one",
     ]);
+  });
+});
+
+describe("discoverSourceFiles", () => {
+  const root = nodeFs.mkdtempSync(`${tmpRoot}/api-type-drift-`) + "/";
+  afterAll(() => nodeFs.rmSync(root, { recursive: true, force: true }));
+
+  it("finds .ts and .tsx files at any depth and skips test files", () => {
+    nodeFs.mkdirSync(root + "types/sub/deep", { recursive: true });
+    nodeFs.mkdirSync(root + "api", { recursive: true });
+    for (const name of [
+      "types/top.ts",
+      "types/sibling.tsx",
+      "types/sub/hidden.ts",
+      "types/sub/deep/deeper.tsx",
+      "api/client.ts",
+      "types/top.test.ts",
+      "types/sub/hidden.test.tsx",
+      "types/notes.md",
+    ]) {
+      nodeFs.writeFileSync(root + name, "export const x = 1;\n");
+    }
+    const relative = discoverSourceFiles(root, ["types", "api"]).map((f) => f.slice(root.length));
+    expect(relative).toEqual([
+      "types/sibling.tsx",
+      "types/sub/deep/deeper.tsx",
+      "types/sub/hidden.ts",
+      "types/top.ts",
+      "api/client.ts",
+    ].sort());
   });
 });

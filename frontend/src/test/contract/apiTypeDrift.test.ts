@@ -14,7 +14,14 @@
 // them); see apiTypeDrift.ts.
 import * as ts from "typescript";
 import { beforeAll, describe, expect, it } from "vitest";
-import { collectShapes, findDrift, indexSnapshots, type SchemaIndex, type TypeShape } from "./apiTypeDrift";
+import {
+  collectShapes,
+  discoverSourceFiles,
+  findDrift,
+  indexSnapshots,
+  type SchemaIndex,
+  type TypeShape,
+} from "./apiTypeDrift";
 import { API_TYPE_MAP } from "./apiTypeMap";
 
 // A variable base keeps Vite from rewriting `new URL(..., import.meta.url)`
@@ -38,9 +45,7 @@ beforeAll(() => {
   const config = ts.readConfigFile(configPath, (p) => ts.sys.readFile(p));
   if (config.error) throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, "\n"));
   const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, FRONTEND_ROOT);
-  const files = SCANNED_DIRS.flatMap((dir) =>
-    ts.sys.readDirectory(FRONTEND_ROOT + dir, [".ts"], undefined, undefined, 1),
-  ).sort();
+  const files = discoverSourceFiles(FRONTEND_ROOT, SCANNED_DIRS);
   const program = ts.createProgram(files, parsed.options);
   shapes = collectShapes(program, files);
 

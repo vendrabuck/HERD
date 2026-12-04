@@ -1,6 +1,12 @@
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import type { Node } from "@xyflow/react";
-import type { Device, DeviceCreate, DeviceUpdate, DeviceFilters } from "@/types/device.types";
+import type {
+  Device,
+  DeviceBatchResponse,
+  DeviceCreate,
+  DeviceUpdate,
+  DeviceFilters,
+} from "@/types/device.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
 import apiClient, { withClientTimeout } from "./client";
@@ -55,7 +61,7 @@ const DEVICE_BATCH_LIMIT = 500;
 // whole batch over one id), matching how the old per-id GET's 404 was treated.
 // `signal` aborts the request (hydrateCanvasNodes passes its time bound).
 async function fetchDevicesBatch(ids: string[], signal?: AbortSignal): Promise<Device[]> {
-  const resp = await apiClient.post<{ items: Device[] }>(
+  const resp = await apiClient.post<DeviceBatchResponse>(
     "/inventory/devices/batch",
     { device_ids: ids },
     signal ? { signal } : undefined,

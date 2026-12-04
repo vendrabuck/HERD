@@ -74,7 +74,9 @@ export interface ApiTypeMap {
   notApiShapes: Record<string, string>;
   /**
    * Snapshot schemas no TypeScript type mirrors, grouped under the reason that
-   * covers them. Only object schemas need a place (see `isObjectSchema`).
+   * covers them. Only an object schema with properties needs a place (see
+   * `isObjectSchema`); a keyless enum or empty object does not (see
+   * `isKeylessSchema`), and a schema of any other shape must have one.
    */
   unmappedSchemas: Record<string, readonly string[]>;
   allowedDrift: DriftException[];
@@ -87,6 +89,33 @@ export interface ApiTypeMap {
  */
 export function isObjectSchema(schema: SchemaSignature): boolean {
   return schema.type === "object" && Object.keys(schema.properties).length > 0;
+}
+
+/**
+ * A schema the guard knows has no keys to compare: no properties and `type`
+ * `string` (an enum) or `object` (an empty object). The snapshot writer records
+ * a schema with no `type` as `object`, so a RootModel union with no `type`
+ * looks like an empty object here; the snapshot cannot tell them apart. A
+ * schema that is neither keyless nor an object schema with properties (for
+ * example `type: "array"`) is one findDrift fails as unclassifiable, unless it
+ * is listed in `unmappedSchemas` under a reason.
+ */
+export function isKeylessSchema(schema: SchemaSignature): boolean {
+  return (
+    Object.keys(schema.properties).length === 0 && (schema.type === "string" || schema.type === "object")
+  );
+}
+
+/**
+ * Every `.ts` and `.tsx` file under each of `dirs` (relative to `root`, which
+ * ends in a slash), at any depth, test files (`*.test.ts`, `*.test.tsx`)
+ * excluded, sorted. The one file list the guard builds its program from.
+ */
+export function discoverSourceFiles(root: string, dirs: readonly string[]): string[] {
+  return dirs
+    .flatMap((dir) => ts.sys.readDirectory(root + dir, [".ts", ".tsx"]))
+    .filter((file) => !/\.test\.tsx?$/.test(file))
+    .sort();
 }
 
 /** Flattens `{ "<service>": { schemas: {...} } }` snapshot files into ids. */
@@ -231,14 +260,21 @@ export function findDrift(shapes: TypeShape[], schemas: SchemaIndex, map: ApiTyp
       listedSchemas.set(id, reason);
       if (!has(schemas, id)) {
         problems.push(`stale unmappedSchemas entry: ${id} is not in any snapshot`);
-      } else if (!isObjectSchema(schemas[id])) {
+      } else if (isKeylessSchema(schemas[id])) {
         problems.push(`unmappedSchemas entry ${id} has no keys to check; remove it`);
       }
       if (mappedSchemas.has(id)) problems.push(`schema ${id} is both mapped and in unmappedSchemas`);
     }
   }
   for (const [id, schema] of Object.entries(schemas)) {
-    if (!isObjectSchema(schema)) continue;
+    if (isKeylessSchema(schema)) continue;
+    if (!isObjectSchema(schema) && !listedSchemas.has(id)) {
+      problems.push(
+        `unclassifiable schema ${id} (type ${schema.type}): the guard cannot ` +
+          "compare it; list it in unmappedSchemas under a reason, or teach apiTypeDrift.ts its shape",
+      );
+      continue;
+    }
     if (!mappedSchemas.has(id) && !listedSchemas.has(id)) {
       problems.push(
         `unclassified schema ${id}: map a type to it, or list it in unmappedSchemas under a reason`,
