@@ -46,9 +46,11 @@ from tests._driver_audit import (
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
+    WIRING_RAISED_ERROR,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
+    assert_text_stored_nowhere,
     no_retry_backoff,
     read_runs,
     run_input_params,
@@ -2500,11 +2502,17 @@ L3_DROPS_EMPTY_OUTPUT = frozenset({"configure_route", "remove_route", "logout"})
         ("configure_route", {"fail": ("login",)}),
         ("configure_route", {"fail": ("configure_route",)}),
         ("configure_route", {"fail": ("logout",)}),
+        ("configure_route", {"raises": ("login",)}),
+        ("configure_route", {"raises": ("configure_route",)}),
+        ("configure_route", {"raises": ("logout",)}),
         ("remove_route", {}),
         ("remove_route", {"empty_output": True}),
         ("remove_route", {"fail": ("login",)}),
         ("remove_route", {"fail": ("remove_route",)}),
         ("remove_route", {"fail": ("logout",)}),
+        ("remove_route", {"raises": ("login",)}),
+        ("remove_route", {"raises": ("remove_route",)}),
+        ("remove_route", {"raises": ("logout",)}),
     ],
     ids=[
         "provision_succeeds",
@@ -2512,11 +2520,17 @@ L3_DROPS_EMPTY_OUTPUT = frozenset({"configure_route", "remove_route", "logout"})
         "provision_login_fails",
         "provision_route_fails",
         "provision_logout_fails",
+        "provision_login_raises",
+        "provision_route_raises",
+        "provision_logout_raises",
         "deprovision_succeeds",
         "deprovision_succeeds_empty_output",
         "deprovision_login_fails",
         "deprovision_route_fails",
         "deprovision_logout_fails",
+        "deprovision_login_raises",
+        "deprovision_route_raises",
+        "deprovision_logout_raises",
     ],
 )
 async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(
@@ -2532,7 +2546,9 @@ async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(
     the redacted context, and the route as its argument (WIRE-DRIVER-5). An empty
     output is stored as JSON null on the login run and as no output on the route and
     logout runs. Each sandbox call carries exactly the wiring retry's keywords. A
-    failing login drives nothing more."""
+    failing login drives nothing more. A raise is recorded by its class name,
+    `driver raised SandboxCallRaised`, on the action's run and on the route row it
+    fails, and its message is stored in no row."""
     audit = {"device_fetch": _audit_device_fetch, "template": TEMPLATE_WITH_SECRET}
     wires = [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")]
     if method == "remove_route":
@@ -2553,7 +2569,7 @@ async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(
 
     routes = [(method, "10.0.0.0/24"), (method, "10.1.0.0/24")]
     shape = _session_shape(recorder.calls)
-    if recorder_kwargs.get("fail") == ("login",):
+    if ("login",) in (recorder_kwargs.get("fail"), recorder_kwargs.get("raises")):
         expected = [("login", None)]
         assert shape == expected
     else:
@@ -2592,6 +2608,14 @@ async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(
             action=call.action,
             method_kwargs=ROUTE_KWARGS.get(destination),
         )
+    if recorder_kwargs.get("raises") in (("login",), (method,)):
+        login = "driver login failed: " if recorder_kwargs["raises"] == ("login",) else ""
+        async with TestSessionLocal() as s:
+            rows = (await s.execute(select(RouteAssignment))).scalars().all()
+        assert [(r.status, r.last_error) for r in rows] == [
+            ("FAILED", f"{login}{WIRING_RAISED_ERROR}")
+        ]
+    await assert_text_stored_nowhere(TestSessionLocal)
 
 
 # --- the drive-time re-validation reads the switch's declared VRFs -----------

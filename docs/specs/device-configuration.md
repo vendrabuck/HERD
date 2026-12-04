@@ -195,7 +195,7 @@ job write and every run write reads the row and overwrites it, except the final
   is gone after it, the original exception is raised. The 422 of a refused `configure` input (CFG-EXEC-10)
   passes through unchanged. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_fail_run_unexpected`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_unexpected_load_error_records_failed`, `test_run_driver_action_unexpected_sandbox_error_records_failed`, `test_fail_run_unexpected_keeps_a_final_status`, `test_fail_run_unexpected_reraises_original_when_the_write_fails`, `test_fail_run_unexpected_reraises_original_when_the_run_is_gone`); `services/execution/tests/test_router_endpoints.py` (`test_execute_unexpected_load_error_answers_201_with_failed_run`)
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_unexpected_load_error_records_failed`, `test_run_driver_action_unexpected_sandbox_error_records_failed`, `test_fail_run_unexpected_keeps_a_final_status`, `test_fail_run_unexpected_reraises_original_when_the_write_fails`, `test_fail_run_unexpected_reraises_original_when_the_run_is_gone`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`); `services/execution/tests/test_router_endpoints.py` (`test_execute_unexpected_load_error_answers_201_with_failed_run`); `services/execution/tests/test_api_endpoints.py` (`test_a_raised_sandbox_call_is_answered_by_class_name_only`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
 
 ## 5. API surface
 
@@ -963,7 +963,7 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
 - **CFG-EXEC-11.** A driver that raised is recorded as `driver raised <ClassName>`, its
   message logged only; a failure the driver returned keeps the driver's own `error`, or
   `driver reported failure` when it gave none. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `driver_result_failed`); `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`) \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `driver_result_failed`); `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `driver_raised_text`) \
   Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_raised_exception_stores_class_name_only`, `test_run_driver_action_raised_exception_logs_full_text_with_run_id`, `test_run_driver_action_returned_failure_keeps_driver_message`, `test_run_driver_action_driver_result_failure_without_error_message`)
 - **CFG-EXEC-12.** A failure to store the command transcript is logged and does not
   change the run's outcome. \

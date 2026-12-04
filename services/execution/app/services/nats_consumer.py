@@ -2273,7 +2273,13 @@ async def _run_driver_with_retry(
     timeout; a failed or timed-out install is logged and is not repeated by the
     remaining attempts, which run the driver child without the missing dependencies.
     The next action (or the next pass) tries the install again, once.
+
+    An attempt whose sandbox call raises leaves the error `driver raised <ClassName>`
+    (`driver_sandbox.driver_raised_text`), the form a driver that raised in its child
+    has; the exception's message goes to the log only, with its traceback.
     """
+    from app.services.driver_sandbox import driver_raised_text
+
     await _prepare_driver_dependencies(driver_path)
     delay = WIRING_DRIVER_INITIAL_DELAY
     last_error: str | None = None
@@ -2290,7 +2296,24 @@ async def _run_driver_with_retry(
                 install_dependencies=False,
             )
         except Exception as exc:  # noqa: BLE001 - sandbox failures are per-connection
-            last_error = f"driver raised: {exc}"
+            # Class name only on the row (issue #840's rule); the text and the
+            # traceback go to this log record alone.
+            logger.warning(
+                "Wiring driver call %s raised %s on attempt %d of %d: %s",
+                action,
+                type(exc).__name__,
+                attempt,
+                WIRING_DRIVER_ATTEMPTS,
+                exc,
+                exc_info=exc,
+                extra={
+                    "action": "wiring_driver_call_raised",
+                    "driver_action": action,
+                    "attempt": attempt,
+                    "error_class": type(exc).__name__,
+                },
+            )
+            last_error = driver_raised_text(type(exc).__name__)
             last_result = None
         else:
             last_result = result

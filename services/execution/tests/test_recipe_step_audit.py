@@ -21,9 +21,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._driver_audit import (
     SECRET_VALUE,
+    SandboxCallRaised,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
+    assert_text_stored_nowhere,
     read_runs,
     redacted,
     run_input_params,
@@ -130,3 +132,33 @@ async def test_recipe_step_writes_one_run_matching_its_sandbox_call(monkeypatch,
         password_keys={"HERD_password"},
         install_dependencies=True,
     )
+
+
+async def test_a_recipe_step_whose_sandbox_call_raises_stores_none_of_its_message():
+    """A recipe step whose sandbox call raises lets the exception reach its caller
+    (the create and teardown paths, whose event handling owns it); the run written
+    before the call stores no error and no output, and the exception's message is in
+    no row."""
+    recorder = SandboxRecorder(raises=("create_instance",))
+
+    with patch("app.services.driver_sandbox.execute_driver_method", side_effect=recorder):
+        async with TestSessionLocal() as db:
+            with pytest.raises(SandboxCallRaised):
+                await _run_recipe_step(
+                    db,
+                    HYPERVISOR_ID,
+                    DRIVER_ID,
+                    "sha256-recipe",
+                    "create_instance",
+                    USER_ID,
+                    redacted(RECIPE_CONTEXT),
+                    RES_ID,
+                    "/tmp/recipe-driver",
+                    RECIPE_CONTEXT,
+                    {"HERD_password"},
+                )
+
+    assert [c.action for c in recorder.calls] == ["create_instance"]
+    runs = await read_runs(TestSessionLocal)
+    assert [(r.action, r.error, r.output) for r in runs] == [("create_instance", None, None)]
+    await assert_text_stored_nowhere(TestSessionLocal)

@@ -37,6 +37,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._driver_audit import (
+    WIRING_RAISED_ERROR,
+    SandboxRecorder,
+    assert_text_stored_nowhere,
+    no_retry_backoff,
+    read_runs,
+)
+
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
     echo=False,
@@ -494,6 +502,43 @@ async def test_retry_failed_reattempt_accumulates_attempts_and_updates_error():
     assert await _rows("ACTIVE") == []
     assert result["results"][0]["outcome"] == "still_failed"
     assert ("connect_ports", "0/0/1", "0/0/2") in calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "channel, intended, action",
+    [
+        ("manual", "ACTIVE", "connect_ports"),
+        ("manual", "RELEASED", "disconnect_ports"),
+        ("tick", "ACTIVE", "connect_ports"),
+        ("tick", "RELEASED", "disconnect_ports"),
+    ],
+    ids=["manual_build", "manual_release", "tick_build", "tick_release"],
+)
+async def test_retry_records_a_raised_driver_call_by_class_name(channel, intended, action):
+    """A reattempt whose sandbox call raises, on either retry channel and in either
+    direction, records the raise by its class name like every other driver failure
+    (WIRE-DRIVER-5): the row stays FAILED with `driver raised SandboxCallRaised` as its
+    last_error, the action's run carries the same error, and the manual channel's
+    answer reports it. The exception's message is in no row and in neither channel's
+    answer."""
+    await _seed_failed("0/0/1", "0/0/2", attempts=0, last_error="old boom", intended=intended)
+    recorder = SandboxRecorder(raises=(action,))
+    with no_retry_backoff():
+        if channel == "manual":
+            answer = await _run_reattempt(recorder)
+        else:
+            answer = await _run_tick(recorder)
+
+    assert recorder.of(action), "the reattempt drove the row's action"
+    (row,) = await _rows()
+    assert (row.status, row.intended, row.last_error) == ("FAILED", intended, WIRING_RAISED_ERROR)
+    action_runs = [r for r in await read_runs(TestSessionLocal) if r.action == action]
+    assert [(r.status, r.error) for r in action_runs] == [("FAILED", WIRING_RAISED_ERROR)]
+    if channel == "manual":
+        (outcome,) = answer["results"]
+        assert (outcome["outcome"], outcome["last_error"]) == ("still_failed", WIRING_RAISED_ERROR)
+    await assert_text_stored_nowhere(TestSessionLocal, answer)
 
 
 # --- Background auto-retry channel ------------------------------------------

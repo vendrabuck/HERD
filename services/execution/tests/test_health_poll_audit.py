@@ -13,20 +13,25 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
+from app.config import settings
 from app.database import Base
 from app.models.device_health_status import DeviceHealthStatus
+from app.models.outbox import OutboxEvent
 from app.services import execution_service as ex_service
 from app.services import health_scheduler
 from app.services.health_scheduler import fire_poll
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._driver_audit import (
     NIL_USER,
+    RUN_RAISED_ERROR,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
+    assert_text_stored_nowhere,
     read_runs,
     run_input_params,
 )
@@ -76,14 +81,30 @@ async def setup_db():
         ({"empty_output": True}, ["login", "status", "logout"]),
         ({"fail": ("status",)}, ["login", "status", "logout"]),
         ({"fail": ("login",)}, ["login"]),
+        ({"raises": ("status",)}, ["login", "status", "logout"]),
+        ({"raises": ("login",)}, ["login"]),
+        ({"raises": ("logout",)}, ["login", "status", "logout"]),
     ],
-    ids=["healthy", "healthy_empty_output", "status_fails", "login_fails"],
+    ids=[
+        "healthy",
+        "healthy_empty_output",
+        "status_fails",
+        "login_fails",
+        "status_raises",
+        "login_raises",
+        "logout_raises",
+    ],
 )
 async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, recorder_kwargs, actions):
     """OPS-POLL-7: each poll action writes one run matching its sandbox answer (no
     output for an empty one), owned by the nil user with no reservation, and the
     sandbox gets exactly the keywords run_driver_action passes, the nil user in the
-    context; a failed login ends the poll with no status or logout call."""
+    context; a failed login ends the poll with no status or logout call. A sandbox
+    call that raises ends its run FAILED with `execution failed: SandboxCallRaised`,
+    and the exception's message is in no row, the health row and the transition event
+    the poll stages included (the notify path is on, crossing at one failure)."""
+    monkeypatch.setattr(settings, "health_poll_notify_enabled", True)
+    monkeypatch.setattr(settings, "health_poll_max_consecutive_failures", 1)
     async with TestSessionLocal() as db:
         db.add(DeviceHealthStatus(device_id=DEVICE_ID, next_poll_at=datetime.now(timezone.utc)))
         await db.commit()
@@ -101,7 +122,13 @@ async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, recorder_kwarg
     assert [c.action for c in recorder.calls] == actions
     runs = await read_runs(TestSessionLocal)
     assert sorted(r.action for r in runs) == sorted(actions)
-    assert_runs_audit_calls(runs, recorder, duration=True, drops_empty_output=frozenset(actions))
+    assert_runs_audit_calls(
+        runs,
+        recorder,
+        duration=True,
+        drops_empty_output=frozenset(actions),
+        raised_error=RUN_RAISED_ERROR,
+    )
     for run in runs:
         assert (run.device_id, run.driver_id, run.user_id, run.reservation_id) == (
             DEVICE_ID,
@@ -125,3 +152,11 @@ async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, recorder_kwarg
             password_keys={"HERD_password"},
             install_dependencies=True,
         )
+    poll_failed = "fail" in recorder_kwargs or recorder_kwargs.get("raises") in (
+        ("login",),
+        ("status",),
+    )
+    async with TestSessionLocal() as db:
+        events = (await db.execute(select(OutboxEvent))).scalars().all()
+    assert len(events) == (1 if poll_failed else 0), "a failed poll stages one transition"
+    await assert_text_stored_nowhere(TestSessionLocal)

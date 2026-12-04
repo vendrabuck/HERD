@@ -350,9 +350,11 @@ goes live.
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_recipe_download_failure_still_naks`)
 - **DYN-CREATE-14.** The recipe runs `login`, `create_instance`, and `logout`, in that
   order, each as its own sandbox call, each recorded as an execution run whose device id
-  is the hypervisor id, with the reservation id and the event's `user_id`. \
+  is the hypervisor id, with the reservation id and the event's `user_id`. A recipe
+  call whose sandbox call raises leaves its run as it was written before the call, with
+  no error and no output, and the exception goes to the step's caller. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_run_recipe_step`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`); `tests/integration/test_dynamic_resources.py` (`test_dynamic_reservation_materializes_device_and_activates`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`, `test_a_recipe_step_whose_sandbox_call_raises_stores_none_of_its_message`); `tests/integration/test_dynamic_resources.py` (`test_dynamic_reservation_materializes_device_and_activates`)
 - **DYN-CREATE-15.** Every recipe call, in create, teardown, and compensation, runs
   under `RECIPE_TIMEOUT_SECONDS` (default 300) instead of the driver default. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`); `services/execution/app/config.py` (`recipe_timeout_seconds`) \

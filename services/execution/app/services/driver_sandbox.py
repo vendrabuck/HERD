@@ -583,7 +583,7 @@ def execute_driver_method(
                     return {
                         "success": False,
                         "output": None,
-                        "error": f"driver raised {exception_class}",
+                        "error": driver_raised_text(exception_class),
                         "exception_class": exception_class,
                         "exception_message": exception_message,
                         "duration_ms": elapsed_ms,
@@ -646,6 +646,17 @@ def extract_config_schema(driver_path: str, timeout: int | None = None) -> dict:
         context={},
         timeout=timeout,
     )
+
+
+def driver_raised_text(exception_class: str) -> str:
+    """The stored error of a driver call that raised: `driver raised <ClassName>`.
+
+    The one wording, used by `execute_driver_method` for a driver that raised in its
+    child and by the wiring retry (`nats_consumer._run_driver_with_retry`) for a
+    sandbox call that raised in the service. Only the class name is stored or
+    returned (issue #840); the exception's message goes to the log.
+    """
+    return f"driver raised {exception_class}"
 
 
 def _parse_driver_exception(stderr: str | None) -> tuple[str, str] | None:

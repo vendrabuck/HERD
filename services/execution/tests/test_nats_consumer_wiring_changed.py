@@ -30,9 +30,11 @@ from tests._driver_audit import (
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
+    WIRING_RAISED_ERROR,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
+    assert_text_stored_nowhere,
     no_retry_backoff,
     read_runs,
     run_input_params,
@@ -855,6 +857,18 @@ WIRING_CALL = {
 }
 # The L1 actions whose run stores no output when the sandbox answers an empty one.
 L1_DROPS_EMPTY_OUTPUT = frozenset({"logout"})
+# The FAILED cross-connect rows a pass leaves when the named action's sandbox call
+# raises, as (port_a, port_b, intended, last_error): the class name only, behind the
+# login prefix when the login raised.
+L1_ROWS_AFTER_RAISE = {
+    "login": {
+        ("0/0/3", "0/0/4", "RELEASED", f"driver login failed: {WIRING_RAISED_ERROR}"),
+        ("0/0/1", "0/0/2", "ACTIVE", f"driver login failed: {WIRING_RAISED_ERROR}"),
+    },
+    "disconnect_ports": {("0/0/3", "0/0/4", "RELEASED", WIRING_RAISED_ERROR)},
+    "connect_ports": {("0/0/1", "0/0/2", "ACTIVE", WIRING_RAISED_ERROR)},
+    "logout": set(),
+}
 
 
 @pytest.mark.parametrize(
@@ -867,7 +881,9 @@ L1_DROPS_EMPTY_OUTPUT = frozenset({"logout"})
         {"fail": ("connect_ports",)},
         {"fail": ("logout",)},
         {"raises": ("login",)},
+        {"raises": ("disconnect_ports",)},
         {"raises": ("connect_ports",)},
+        {"raises": ("logout",)},
     ],
     ids=[
         "all_succeed",
@@ -877,7 +893,9 @@ L1_DROPS_EMPTY_OUTPUT = frozenset({"logout"})
         "connect_fails",
         "logout_fails",
         "login_raises",
+        "disconnect_raises",
         "connect_raises",
+        "logout_raises",
     ],
 )
 async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(recorder_kwargs):
@@ -886,12 +904,13 @@ async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(r
     run whose status, output, error, and timestamps are the sandbox's answer to the
     action's last attempt, with the switch, driver, reservation, nil user, ports,
     redacted context, and arguments as WIRE-DRIVER-5 lists them; nothing else writes
-    a run. A failure answers a different error on each attempt and a raise a different
-    message, so a row that kept an earlier attempt's error is seen; a raise is stored
-    as `driver raised: <message>`. An empty output is stored as JSON null, except on
-    the logout run, which stores none. Each sandbox call carries exactly the wiring
-    retry's keywords. A failing login drives nothing more; any other failure leaves the
-    rest of the sequence to run."""
+    a run. A failure answers a different error on each attempt, so a row that kept an
+    earlier attempt's error is seen. A raise is recorded by its class name,
+    `driver raised SandboxCallRaised`, on the action's run and on the cross-connect
+    rows it fails, and its message is stored in no row. An empty output is stored as
+    JSON null, except on the logout run, which stores none. Each sandbox call carries
+    exactly the wiring retry's keywords. A failing login drives nothing more; any other
+    failure leaves the rest of the sequence to run."""
     await _seed_state(last_applied=0)
     await _seed_active("0/0/3", "0/0/4")
     recorder = SandboxRecorder(**recorder_kwargs)
@@ -941,6 +960,15 @@ async def test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call(r
             action=call.action,
             method_kwargs={"port_a": port_a, "port_b": port_b} if port_a else None,
         )
+    if "raises" in recorder_kwargs:
+        (raised,) = recorder_kwargs["raises"]
+        async with TestSessionLocal() as s:
+            rows = (await s.execute(select(L1ConnectionAssignment))).scalars().all()
+        failed = {
+            (r.port_a, r.port_b, r.intended, r.last_error) for r in rows if r.status == "FAILED"
+        }
+        assert failed == L1_ROWS_AFTER_RAISE[raised]
+    await assert_text_stored_nowhere(TestSessionLocal)
 
 
 # --- Verbatim-hop / unresolvable (Decision 5) -------------------------------

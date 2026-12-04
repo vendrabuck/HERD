@@ -1441,7 +1441,7 @@ it fails, and counted as done only when the driver's own answer says so.
 - **WIRE-DRIVER-1.** Each driver action runs in its own sandboxed child process with
   `EXECUTION_TIMEOUT_SECONDS`; a driver exception comes back as the error
   `driver raised <ClassName>`, never its message. \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`) \
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`, `driver_raised_text`) \
   Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_failing_driver`, `test_execute_timeout`, `test_execute_connect_ports_via_method_kwargs`)
 - **WIRE-DRIVER-2.** A failed action is retried in line, three attempts in all, sleeping
   0.2 seconds then doubling to at most 2 seconds; the attempts made are added to the row
@@ -1461,8 +1461,13 @@ it fails, and counted as done only when the driver's own answer says so.
   execution run with the action, its ports or route identity, its keyword arguments, the
   reservation id, the context with password fields redacted, a start time taken before
   its first attempt and an end time after its last, and either SUCCESS with the JSON of
-  the last attempt's output or FAILED with the last attempt's error and no output; an
-  attempt whose sandbox call raises leaves the error `driver raised: <message>`. An
+  the last attempt's output or FAILED with the last attempt's error and no output. An
+  attempt whose sandbox call raises is recorded by the exception's class name,
+  `driver raised <ClassName>` (`driver_sandbox.driver_raised_text`, the form
+  WIRE-DRIVER-1 gives a driver that raised in its child), on the run and in the reason
+  of each wiring row the failure is written to (after `driver login failed: ` for a
+  login, and after `create_vlan failed: ` on a join a failed definition parks), and its
+  message goes to the log only. An
   empty output is stored as JSON `null` on a login, a port or VLAN change, and a VLAN
   definition op, and as no output on a logout or a route call. The acting user is the
   nil UUID. A VLAN definition op (`create_vlan`, `delete_vlan`) writes one run for the
@@ -1472,8 +1477,8 @@ it fails, and counted as done only when the driver's own answer says so.
   context unredacted, the keyword arguments, and the template's password keys, with
   `install_dependencies` false and no ports, timeout, dry-run flag, or metadata of its
   own. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`WIRING_SYSTEM_USER`, `_run_driver_with_retry`, `_apply_wiring_pairs`, `_apply_one_port_action`, `_apply_l2_memberships`, `_apply_one_vlan_action`, `_undo_lost_join`, `_run_vlan_definition_op`, `_apply_l3_adjacency`, `_drive_l3_route`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_port_action_runs_carry_timestamps`, `test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call`, `test_lost_join_undo_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_vlan_definition_op_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_execution_service.py` (`test_redact_context`)
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`WIRING_SYSTEM_USER`, `_run_driver_with_retry`, `_apply_wiring_pairs`, `_apply_one_port_action`, `_apply_l2_memberships`, `_apply_one_vlan_action`, `_undo_lost_join`, `_run_vlan_definition_op`, `_apply_l3_adjacency`, `_drive_l3_route`); `services/execution/app/services/driver_sandbox.py` (`driver_raised_text`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_port_action_runs_carry_timestamps`, `test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call`, `test_lost_join_undo_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_vlan_definition_op_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_wiring_retry_service.py` (`test_retry_records_a_raised_driver_call_by_class_name`); `services/execution/tests/test_execution_service.py` (`test_redact_context`)
 - **WIRE-DRIVER-6.** The driver's context carries every device `field_data` key prefixed
   `HERD_`, plus the device id, name, connection type, reservation id, and user id. \
   Enforced in: `services/execution/app/services/execution_service.py` (`build_context`) \

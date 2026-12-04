@@ -34,11 +34,13 @@ from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._driver_audit import (
+    RUN_RAISED_ERROR,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
+    assert_text_stored_nowhere,
     read_runs,
     run_input_params,
     utc,
@@ -821,8 +823,8 @@ def _drive_with(monkeypatch, execute_fn):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "recorder_kwargs",
-    [{}, {"empty_output": True}, {"fail": ("connect_ports",)}],
-    ids=["succeeds", "succeeds_empty_output", "fails"],
+    [{}, {"empty_output": True}, {"fail": ("connect_ports",)}, {"raises": ("connect_ports",)}],
+    ids=["succeeds", "succeeds_empty_output", "fails", "raises"],
 )
 async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
     db, monkeypatch, recorder_kwargs
@@ -832,7 +834,9 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
     answer, with the redacted context and the arguments stored and dry_run recorded
     False; the sandbox is called once with exactly the keywords the run passes: the
     ports, the arguments, dry_run False, the cached metadata, and the password keys,
-    with no timeout of its own and the sandbox's own dependency install left on."""
+    with no timeout of its own and the sandbox's own dependency install left on. A
+    sandbox call that raises ends the run FAILED with `execution failed:
+    SandboxCallRaised` and no duration, and no row holds the exception's message."""
     recorder = SandboxRecorder(**recorder_kwargs)
     _drive_with(monkeypatch, recorder)
 
@@ -851,8 +855,13 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
     runs = await read_runs(TestSessionLocal)
     assert [r.id for r in runs] == [returned.id]
     assert_runs_audit_calls(
-        runs, recorder, duration=True, drops_empty_output=frozenset({"connect_ports"})
+        runs,
+        recorder,
+        duration=True,
+        drops_empty_output=frozenset({"connect_ports"}),
+        raised_error=RUN_RAISED_ERROR,
     )
+    await assert_text_stored_nowhere(TestSessionLocal)
     (run,) = runs
     assert (run.user_id, run.reservation_id, run.port_a, run.port_b) == (
         USER_ID,

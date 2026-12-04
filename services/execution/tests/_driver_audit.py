@@ -14,9 +14,12 @@ TypeError exactly as the real one would, and it keeps every parameter with its
 default applied. `assert_sandbox_call` takes every parameter of the signature, written
 out by the test, so a dropped, added, or changed keyword fails. Each answer names its
 own call number: a success answers an output naming its action and call number (or an
-empty output when the recorder is built with `empty_output=True`), a failure answers
-an error naming the call number, and a raise carries the call number in its message.
-So a row that stored another attempt's output or error, or none, cannot match.
+empty output when the recorder is built with `empty_output=True`), and a failure
+answers an error naming the call number, so a row that stored another attempt's output
+or error, or none, cannot match. A raise is a `SandboxCallRaised` whose message holds
+`RAISED_MARKER` and the call number; a row stores only its class name, so
+`assert_text_stored_nowhere` reads every row the path could have written for the
+marker.
 
 `assert_runs_audit_calls` pairs each row with the sandbox calls made inside its
 [started_at, completed_at] window for the same action and device, and checks the row
@@ -38,6 +41,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+from app.database import Base
 from app.models.execution_run import ExecutionRun
 from app.services.driver_sandbox import execute_driver_method
 from sqlalchemy import select
@@ -80,13 +84,26 @@ def failure_error(action: str, call_number: int) -> str:
     return f"{action} refused by the device on call {call_number}"
 
 
+# A string no product code writes, carried in the message of every exception the
+# recorder raises: it must reach no row, payload, or response.
+RAISED_MARKER = "raised-message-marker-6d1f0b"
+
+
+class SandboxCallRaised(Exception):
+    """What the recorder raises: a class name no product code uses, so the class name a
+    row stores can only have come from this raise."""
+
+
 def raised_text(call_number: int) -> str:
     """The message of the exception the `call_number`-th sandbox call raises."""
-    return f"sandbox broke on call {call_number}"
+    return f"{RAISED_MARKER} on call {call_number}"
 
 
-# The wiring retry's text for a sandbox call that raised (`_run_driver_with_retry`).
-WIRING_RAISED_PREFIX = "driver raised: "
+# The error of a run whose sandbox call raised, written out: the wiring retry's
+# (`_run_driver_with_retry`, WIRE-DRIVER-5) and the manual and health path's
+# (`execution_service._fail_run_unexpected`, CFG-RUNSTATE-5).
+WIRING_RAISED_ERROR = "driver raised SandboxCallRaised"
+RUN_RAISED_ERROR = "execution failed: SandboxCallRaised"
 
 
 @dataclass
@@ -119,7 +136,7 @@ class SandboxRecorder:
     """A stand-in for execute_driver_method that keeps every call whole.
 
     `fail` and `raises` each name the actions whose calls answer a sandbox failure or
-    raise RuntimeError, or are predicates over the bound arguments. `transcript` is
+    raise `SandboxCallRaised`, or are predicates over the bound arguments. `transcript` is
     added to every successful result. With `empty_output`, a success answers the
     output None.
     """
@@ -140,7 +157,7 @@ class SandboxRecorder:
         action = recorded["action"]
         if self._raises(recorded):
             self.calls.append(SandboxCall(recorded, None, at, raised_text(n)))
-            raise RuntimeError(raised_text(n))
+            raise SandboxCallRaised(raised_text(n))
         if self._fail(recorded):
             result = {
                 "success": False,
@@ -198,13 +215,15 @@ def assert_run_matches_call(
     *,
     duration: bool = False,
     drops_empty_output: bool = False,
+    raised_error: str = WIRING_RAISED_ERROR,
 ):
     """The row's outcome is the call's: SUCCESS with the JSON of its output and no
     error (no output at all when the output is empty and the path drops an empty
     output), FAILED with its error and no output, or, for a call that raised, FAILED
-    with the wiring retry's `driver raised: <message>`."""
+    with `raised_error`, the class name of what was raised (the wiring retry's
+    `driver raised SandboxCallRaised` unless the path says otherwise)."""
     if call.raised is not None:
-        expected = ("FAILED", None, WIRING_RAISED_PREFIX + call.raised)
+        expected = ("FAILED", None, raised_error)
     elif call.result["success"]:
         output = call.result["output"]
         stored = None if drops_empty_output and not output else json.dumps(output)
@@ -213,7 +232,8 @@ def assert_run_matches_call(
         expected = ("FAILED", None, call.result["error"])
     assert (run.status, run.output, run.error) == expected, run.action
     if duration:
-        assert run.duration_ms == call.result["duration_ms"], run.action
+        expected_ms = None if call.raised is not None else call.result["duration_ms"]
+        assert run.duration_ms == expected_ms, run.action
 
 
 def assert_runs_audit_calls(
@@ -223,10 +243,12 @@ def assert_runs_audit_calls(
     audited: set[str] | None = None,
     duration: bool = False,
     drops_empty_output: frozenset[str] = frozenset(),
+    raised_error: str = WIRING_RAISED_ERROR,
 ) -> dict[uuid.UUID, list[SandboxCall]]:
     """Every row audits the calls in its window, and every call of an `audited` action
     (all actions when None) is audited by exactly one row. `drops_empty_output` names
-    the actions whose path stores no output for an empty one. Returns the pairing."""
+    the actions whose path stores no output for an empty one; `raised_error` is the
+    error the path stores for a call that raised. Returns the pairing."""
     pairing: dict[uuid.UUID, list[SandboxCall]] = {}
     for run in runs:
         calls = calls_within(run, recorder)
@@ -236,6 +258,7 @@ def assert_runs_audit_calls(
             calls[-1],
             duration=duration,
             drops_empty_output=run.action in drops_empty_output,
+            raised_error=raised_error,
         )
         pairing[run.id] = calls
     for call in recorder.calls:
@@ -273,3 +296,18 @@ def run_input_params(
         params["method_kwargs_redacted"] = False
     params["dry_run"] = dry_run
     return params
+
+
+async def assert_text_stored_nowhere(session_factory, *bodies, text: str = RAISED_MARKER):
+    """`text` is in no column of any row of any table the service owns (every run,
+    command, wiring ledger, VLAN allocation, dynamic-instance, health, and outbox row:
+    `Base.metadata`, read in a fresh session), nor in any of `bodies` (response bodies
+    or results, compared as their JSON). The callers also check the rows the path wrote
+    carry the class name, so the scan is not read over an empty database."""
+    async with session_factory() as s:
+        for table in Base.metadata.sorted_tables:
+            for row in (await s.execute(select(table))).mappings().all():
+                for column, value in row.items():
+                    assert text not in json.dumps(value, default=str), f"{table.name}.{column}"
+    for body in bodies:
+        assert text not in json.dumps(body, default=str), body
