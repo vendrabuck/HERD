@@ -12,6 +12,15 @@
 # fixtures collide with a `make seed`-seeded stack's local users).
 # --copy-service is required for the bootstrap LDIF mount to be picked up.
 #
+# Stays on the osixia/openldap 1.x line. The 2.x tags (from 2.6.15, 2026-11)
+# are a different image, built from osixia/container-openldap: its entrypoint
+# refuses --copy-service, slapd listens on 3890 and 6360, it reads
+# OPENLDAP_BOOTSTRAP_* settings instead of LDAP_*, and it loads bootstrap LDIF
+# from other paths. With this file unchanged the 2.6.15 container exits 1 at
+# once, which turned the nightly red on 2026-12-03. Moving to 2.x means
+# rewriting this file and re-proving the live LDAP suites, so
+# .github/dependabot.yml ignores its majors and the move is made by hand.
+#
 # Deliberately stateless: no named volumes, so `docker compose down` discards
 # the directory and the next `up` reseeds it from the LDIF. Plain LDAP on
 # port 389 only (LDAP_TLS false); the tests bind without TLS.
@@ -31,7 +40,7 @@ x-logging: &default-logging
 services:
   ldap:
     logging: *default-logging
-    image: osixia/openldap:2.6.15@sha256:b804ae8b3f3e50be7315916e929ad7b21897a2f7eb3a482096967f509c61d264
+    image: osixia/openldap:1.5.0@sha256:18742e9c449c9c1afe129d3f2f3ee15fb34cc43e5f940a20f3399728f41d7c28
     container_name: ldap-test
     command: [--copy-service]
     environment:

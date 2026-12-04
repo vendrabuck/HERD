@@ -14,8 +14,11 @@ export interface DriverPackageInfo {
   size_bytes: number;
   sha256: string;
   uploaded_by: string;
+  supports_dry_run: boolean;
+  supports_vrf: boolean;
   created_at: string;
   updated_at: string;
+  modified_by: string | null;
 }
 
 export interface DriverUpdate {

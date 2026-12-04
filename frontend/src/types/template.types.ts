@@ -20,6 +20,8 @@ export interface DeviceTemplate {
   template_type: string;
   driver_id: string | null;
   driver_name: string | null;
+  driver_sha256: string | null;
+  driver_filename: string | null;
   connection_type: string | null;
   hypervisor_id: string | null;
   exclusive: boolean;
@@ -31,6 +33,7 @@ export interface DeviceTemplate {
   sections: SectionDefinition[];
   created_at: string;
   updated_at: string;
+  modified_by: string | null;
   poll_interval_seconds: number | null;
 }
 

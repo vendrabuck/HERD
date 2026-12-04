@@ -45,7 +45,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # The same uv release the service images copy (tests/unit/test_uv_pins.py).
-          version: "0.13.10"
+          version: "0.13.12"
 
       - name: Cache uv
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -262,7 +262,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # The same uv release the service images copy (tests/unit/test_uv_pins.py).
-          version: "0.13.10"
+          version: "0.13.12"
 
       - name: Cache uv
         if: steps.scope.outputs.mode != 'docs-only'
@@ -354,6 +354,34 @@ jobs:
         timeout-minutes: 10
         run: make test-smoke
 
+      # The LDAP and OIDC test labs boot on every PR, so a change that breaks a
+      # lab start (the osixia/openldap 2.6.15 bump of PR #1605 was green here and
+      # red in the nightly) fails its own PR. Each is started and stopped, no suite
+      # runs against it here; the nightly and the gates run those. They run after
+      # the stack's tests and whatever those tests did (`!cancelled()`), so a red
+      # lab and a red test both report in one run, and beside the running stack
+      # the way the nightly runs them: own compose projects (`-p` in the
+      # Makefile), own networks, host ports 389 and 5556, which the stack does not
+      # publish. A failed start prints the lab's container log (the Makefile's
+      # lab_start_failed); each stop runs whatever the start did.
+      - name: Start LDAP test server
+        if: ${{ !cancelled() && steps.scope.outputs.mode != 'docs-only' }}
+        timeout-minutes: 5
+        run: make ldap-up
+
+      - name: Stop LDAP test server
+        if: ${{ always() && steps.scope.outputs.mode != 'docs-only' }}
+        run: make ldap-down
+
+      - name: Start OIDC test provider
+        if: ${{ !cancelled() && steps.scope.outputs.mode != 'docs-only' }}
+        timeout-minutes: 5
+        run: make oidc-up
+
+      - name: Stop OIDC test provider
+        if: ${{ always() && steps.scope.outputs.mode != 'docs-only' }}
+        run: make oidc-down
+
       # Issue #648: a flake that shows only pytest's assertion (the polled
       # notification never arrived) gives no way to tell an ordering bug at
       # boot from a slow cold path apart, and container-state snapshots
@@ -417,7 +445,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # The same uv release the service images copy (tests/unit/test_uv_pins.py).
-          version: "0.13.10"
+          version: "0.13.12"
 
       - name: Cache uv
         if: steps.scope.outputs.mode != 'docs-only'
