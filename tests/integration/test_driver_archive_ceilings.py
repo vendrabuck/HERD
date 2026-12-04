@@ -74,6 +74,19 @@ _HOSTILE = {
         ),
         "Driver package has more than 4096 bytes of pax global headers; nothing was stored",
     ),
+    "global-size": (
+        gzip.compress(
+            _DRIVER
+            + _METADATA
+            + _header("pax_global_header", 15, tarfile.XGLTYPE)
+            + _pax_record(b"size", b"140000").ljust(512, b"\0")
+            + _header("driver_metadata.json") * 3
+            + b"\0" * 140_000
+            + _END
+        ),
+        "Driver package has a pax global header that sets a member size, which is not "
+        "supported; nothing was stored",
+    ),
     "sparse": (
         gzip.compress(
             _DRIVER

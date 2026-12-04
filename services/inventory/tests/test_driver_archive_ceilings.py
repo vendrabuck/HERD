@@ -49,6 +49,10 @@ REFUSALS = {
     "global-headers": (
         "Driver package has more than 4096 bytes of pax global headers; nothing was stored"
     ),
+    "global-size": (
+        "Driver package has a pax global header that sets a member size, which is not "
+        "supported; nothing was stored"
+    ),
     "sparse": "Driver package has a sparse member, which is not supported; nothing was stored",
 }
 
@@ -191,6 +195,14 @@ _HOSTILE = {
             for i in range(9)
         ),
     ),
+    # A pax global header setting size=140000, then three empty metadata entries and
+    # the 140,000 bytes the global size would have each of them read.
+    "global-size": _tgz(
+        _METADATA,
+        _record(tarfile.XGLTYPE, _pax_record(b"size", b"140000"), "pax_global_header"),
+        _header("driver_metadata.json") * 3,
+        b"\0" * 140_000,
+    ),
     "sparse": _tgz(
         _METADATA,
         _record(
@@ -264,6 +276,8 @@ async def test_a_package_past_a_ceiling_on_file_replace_leaves_the_stored_file(c
         ("member-headers", 1024 + 512 + 1200 * 512 + 512),
         # The metadata, eight global headers with records and members, the ninth block.
         ("global-headers", 1024 + 8 * (1024 + 512) + 512),
+        # The metadata, the global header and its record, the next member's header.
+        ("global-size", 1024 + 1024 + 512),
         # The metadata, the pax header and its record, the member's header; no map.
         ("sparse", 1024 + 512 + 512 + 512),
     ],
@@ -294,6 +308,30 @@ def test_a_member_declaring_a_terabyte_is_refused_before_the_read_passes_over_it
     assert exc.value.detail == REFUSALS["stream-bytes"]
     # The metadata, and the big member's header block; none of its data.
     assert stream_reached == [1024 + 512]
+
+
+async def test_a_global_size_record_is_refused_at_upload(client, monkeypatch):
+    """tarfile would give each metadata entry after the global header 140,000 bytes its
+    header block did not declare, so reading one would leave the stream past the next
+    header and tarfile would seek back, which a gzip stream does by decompressing again
+    from its start. The upload is refused at the first entry after the global header,
+    and the gzip stream is never rewound."""
+    rewinds = []
+    real_rewind = gzip._GzipReader._rewind
+
+    def counting_rewind(self):
+        rewinds.append(self)
+        return real_rewind(self)
+
+    monkeypatch.setattr(gzip._GzipReader, "_rewind", counting_rewind)
+
+    resp = await _upload(client, _HOSTILE["global-size"])
+
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == REFUSALS["global-size"]
+    assert rewinds == []
+    assert _storage == {}
+    assert await _row_count() == 0
 
 
 # --- Honest packages, at the ceilings --------------------------------------------------------

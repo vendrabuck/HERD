@@ -234,20 +234,26 @@ def extract_driver_package(package_bytes: bytes, filename: str, dest_dir: Path) 
     memory, and no single read from the decompressed stream exceeds that bound; either
     refusal is raised here as ``PackageLimitError`` with TAR_READ_REFUSAL (issues
     #1179 and #1279). The walk also refuses, under ``DRIVER_PACKAGE_CEILINGS``, the
-    member after the entry ceiling (10,000, MAX_ARCHIVE_ENTRIES), a
-    decompressed stream (headers, extended headers, data, and padding) longer than
-    104,857,600 bytes, more than MAX_TAR_READ_BYTES of extended headers in front of one
-    member, more than 4,096 bytes of pax global headers, and a sparse member; each is
-    raised here as ``PackageLimitError`` ``Driver package has <the walk's text>;
-    nothing was extracted`` (issue #1649). The walk holds one member at a time.
+    member after the entry ceiling (10,000, MAX_ARCHIVE_ENTRIES), more than
+    104,857,600 bytes of decompressed stream (headers, extended headers, data, and
+    padding, a backward seek counted as reading again from the start), more than
+    MAX_TAR_READ_BYTES of extended headers in front of one member, more than 4,096
+    bytes of pax global headers, a member after a pax global header that sets a member
+    size, and a sparse member; each is raised here as ``PackageLimitError`` ``Driver
+    package has <the walk's text>; nothing was extracted`` (issue #1649).
 
     The check walks the whole archive first, writing nothing, and stops at the first
-    header or read past a ceiling; skipping over member data still decompresses it in
-    small chunks. Extraction then walks the stream a second time from the start,
-    through the same ceilings, and hands the walk to ``extractall``, which keeps only
-    its directory members until it sets their attributes at the end. The work is
-    synchronous, and load_driver calls it on the event loop (a limit: up to about twice
-    the stream ceiling of gunzip per cache miss blocks the loop).
+    header, read, or seek past a ceiling; skipping over member data still decompresses
+    it in small chunks. Extraction then walks the stream a second time from the start,
+    through the same ceilings, and hands the walk to ``extractall``. Each walk holds one
+    member at a time, except the members tarfile reads ahead when ``extractall`` looks
+    up the target of a hard link it cannot make on disk (at most the entry ceiling,
+    which the check pass has counted; the lookup then fails the extraction) and the
+    directory members ``extractall`` keeps until it sets their attributes at the end
+    (at most the entry ceiling). The work is synchronous, and load_driver calls it on
+    the event loop (a limit: each walk decompresses at most the stream ceiling, plus
+    the gzip layer's read-ahead, so up to about twice the stream ceiling of gunzip per
+    cache miss blocks the loop).
     """
     if filename.endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(package_bytes)) as zf:

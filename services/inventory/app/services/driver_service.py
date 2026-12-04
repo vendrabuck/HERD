@@ -134,8 +134,9 @@ def _parse_driver_metadata(filename: str, file_data: bytes) -> dict:
     ``herd_common.bounded_tar.open_bounded_tar`` to refuse at its header block,
     before it is read into memory (issue #1279); and a tar past one of
     ``DRIVER_PACKAGE_CEILINGS`` (entries, uncompressed stream bytes, extended header
-    bytes in front of one member, pax global header bytes, or a sparse member), which
-    the walk refuses before it reads past the ceiling (issue #1649).
+    bytes in front of one member, pax global header bytes, a pax global header that
+    sets a member size, or a sparse member), which the walk refuses before it reads
+    past the ceiling (issue #1649).
     """
     lower = filename.lower()
     try:

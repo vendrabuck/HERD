@@ -1059,7 +1059,9 @@ download, delete); routes under `/drivers`. The package format is in
   an unreadable archive, a missing or malformed file, or a non-object value reads as
   false. In a `.tar.gz` the entry read is the last one of that name, the one
   execution's extraction leaves on disk, and only a regular file is read: a last entry
-  of that name that is not a regular file (a directory or a link) reads as no metadata. The read is bounded
+  of that name that is not a regular file (a directory or a link) reads as no metadata;
+  at load execution reads the extracted file, so it reads a link's target, and the two
+  can disagree. The read is bounded
   (issue #1180): a `driver_metadata.json` larger than
   `MAX_DRIVER_METADATA_BYTES` (1 MiB), by its declared size (zip `file_size`, tar
   `size`) or by what a capped read of at most that many bytes plus one returns, is
@@ -1071,18 +1073,23 @@ download, delete); routes under `/drivers`. The package format is in
   stored` (the execution-side rule is CFG-LOAD-3). Since issue #1649 the tar is walked
   through `herd_common.bounded_tar.BoundedTarWalk` with `DRIVER_PACKAGE_CEILINGS`, the
   ceilings execution's extraction walks with, fixed constants with no setting; the
-  walk holds one member at a time and reads to the end of the archive, so the ceilings
-  apply before and after the metadata entry. A package past one is refused with a
-  fixed 422: more than 10,000 entries
-  (`Driver package has more than 10000 entries; nothing was stored`); a decompressed
-  stream longer than 104,857,600 bytes, header blocks, extended headers, member data,
-  and padding all counted
+  walk holds one member at a time (the read opens only regular files, so tarfile never
+  reads ahead here) and reads to the end of the archive, so the ceilings apply before
+  and after the metadata entry. A package past one is refused with a fixed 422: more
+  than 10,000 entries
+  (`Driver package has more than 10000 entries; nothing was stored`); more than
+  104,857,600 bytes of decompressed stream, header blocks, extended headers, member
+  data, and padding all counted, and a backward seek counted as every byte from the
+  start of the stream to its target
   (`Driver package has more than 104857600 bytes uncompressed, headers and padding included; nothing was stored`);
   more than 1,048,576 bytes of pax extended headers and GNU long names in front of one
   member
   (`Driver package has more than 1048576 bytes of pax extended headers and GNU long names in front of one member; nothing was stored`);
   more than 4,096 bytes of pax global headers in the archive
   (`Driver package has more than 4096 bytes of pax global headers; nothing was stored`);
+  a member read while the pax global headers hold a `size` record, at that member's
+  header block
+  (`Driver package has a pax global header that sets a member size, which is not supported; nothing was stored`);
   or a sparse member of any GNU format
   (`Driver package has a sparse member, which is not supported; nothing was stored`).
   Both header ceilings count each header's declared size rounded up to the 512-byte
@@ -1092,7 +1099,7 @@ download, delete); routes under `/drivers`. The package format is in
   create and on file replace, so a refused replace leaves the stored file and the row
   unchanged. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`_parse_driver_metadata`, `_read_tar_metadata`, `_read_tar_member`, `_read_metadata_bytes`, `tar_ceiling_detail`, `MAX_DRIVER_METADATA_BYTES`, `create_driver`, `replace_driver_file`); `services/common/herd_common/bounded_tar.py` (`BoundedTarWalk`, `DRIVER_PACKAGE_CEILINGS`, `TarCeilings`, `TarCeilingError`, `ceiling_text`) \
-  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_persists_the_declared_capability_flags`, `test_parse_supports_dry_run_malformed_json_returns_false`, `test_parse_supports_dry_run_corrupt_zip_returns_false`, `test_parse_supports_dry_run_non_dict_metadata_returns_false`, `test_the_two_capability_flags_are_read_independently`); `services/inventory/tests/test_driver_archive_ceilings.py` (`test_a_package_past_a_ceiling_is_refused_on_upload_and_nothing_is_stored`, `test_a_package_past_a_ceiling_on_file_replace_leaves_the_stored_file`, `test_a_refused_package_is_read_no_further_than_its_ceiling`, `test_the_stream_ceiling_stops_the_read_at_100_mib`, `test_a_member_declaring_a_terabyte_is_refused_before_the_read_passes_over_it`, `test_a_package_at_every_ceiling_uploads_with_its_flags`, `test_one_entry_past_the_ceiling_is_refused_even_after_the_metadata`, `test_the_read_holds_one_member_at_a_time`, `test_the_last_entry_of_the_name_is_the_one_read`, `test_a_last_entry_over_the_bound_is_refused_after_a_small_one`, `test_a_link_named_driver_metadata_reads_as_no_metadata`, `test_a_link_named_driver_metadata_is_passed_over_by_a_later_file`, `test_a_truncated_package_uploads_with_its_flags_closed`, `test_a_package_gzipped_twice_uploads_with_its_flags_closed`); `services/common/tests/test_bounded_tar_walk.py` (`test_the_driver_package_ceilings_are_the_documented_values`, `test_each_ceiling_has_a_fixed_text_naming_it_and_its_value`, `test_the_walk_holds_one_member_at_a_time`); `tests/integration/test_driver_archive_ceilings.py` (`test_packages_past_a_ceiling_are_refused_and_inventory_stays_up`); `services/inventory/tests/test_driver_metadata_bounds.py` (`test_metadata_bound_is_the_documented_constant_and_fits_the_tar_read_bound`, `test_oversized_metadata_is_refused_and_nothing_is_stored`, `test_metadata_exactly_at_the_bound_still_uploads`, `test_oversized_metadata_on_file_replace_leaves_the_stored_file`, `test_a_large_declared_size_is_refused_before_it_is_decompressed`, `test_an_entry_holding_more_than_it_declares_is_refused_by_the_read_cap`, `test_a_real_zip_understating_its_entry_decompresses_only_up_to_the_read_cap`, `test_a_tar_header_record_over_the_read_bound_is_refused_at_upload`, `test_a_tar_header_record_over_the_read_bound_is_never_read_into_memory`, `test_a_pax_header_under_the_read_bound_still_uploads`, `test_malformed_metadata_still_uploads_with_flags_closed`)
+  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_persists_the_declared_capability_flags`, `test_parse_supports_dry_run_malformed_json_returns_false`, `test_parse_supports_dry_run_corrupt_zip_returns_false`, `test_parse_supports_dry_run_non_dict_metadata_returns_false`, `test_the_two_capability_flags_are_read_independently`); `services/inventory/tests/test_driver_archive_ceilings.py` (`test_a_package_past_a_ceiling_is_refused_on_upload_and_nothing_is_stored`, `test_a_package_past_a_ceiling_on_file_replace_leaves_the_stored_file`, `test_a_refused_package_is_read_no_further_than_its_ceiling`, `test_a_global_size_record_is_refused_at_upload`, `test_the_stream_ceiling_stops_the_read_at_100_mib`, `test_a_member_declaring_a_terabyte_is_refused_before_the_read_passes_over_it`, `test_a_package_at_every_ceiling_uploads_with_its_flags`, `test_one_entry_past_the_ceiling_is_refused_even_after_the_metadata`, `test_the_read_holds_one_member_at_a_time`, `test_the_last_entry_of_the_name_is_the_one_read`, `test_a_last_entry_over_the_bound_is_refused_after_a_small_one`, `test_a_link_named_driver_metadata_reads_as_no_metadata`, `test_a_link_named_driver_metadata_is_passed_over_by_a_later_file`, `test_a_truncated_package_uploads_with_its_flags_closed`, `test_a_package_gzipped_twice_uploads_with_its_flags_closed`); `services/common/tests/test_bounded_tar_walk.py` (`test_the_driver_package_ceilings_are_the_documented_values`, `test_each_ceiling_has_a_fixed_text_naming_it_and_its_value`, `test_a_global_size_record_is_refused`, `test_a_backward_seek_is_charged_as_a_rewind`, `test_the_walk_holds_one_member_at_a_time`); `tests/integration/test_driver_archive_ceilings.py` (`test_packages_past_a_ceiling_are_refused_and_inventory_stays_up`); `services/inventory/tests/test_driver_metadata_bounds.py` (`test_metadata_bound_is_the_documented_constant_and_fits_the_tar_read_bound`, `test_oversized_metadata_is_refused_and_nothing_is_stored`, `test_metadata_exactly_at_the_bound_still_uploads`, `test_oversized_metadata_on_file_replace_leaves_the_stored_file`, `test_a_large_declared_size_is_refused_before_it_is_decompressed`, `test_an_entry_holding_more_than_it_declares_is_refused_by_the_read_cap`, `test_a_real_zip_understating_its_entry_decompresses_only_up_to_the_read_cap`, `test_a_tar_header_record_over_the_read_bound_is_refused_at_upload`, `test_a_tar_header_record_over_the_read_bound_is_never_read_into_memory`, `test_a_pax_header_under_the_read_bound_still_uploads`, `test_malformed_metadata_still_uploads_with_flags_closed`)
 - **INV-DRV-8.** A package name is unique; a duplicate answers 409
   `Driver with name '<name>' already exists`. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`) \

@@ -41,11 +41,15 @@ END = b"\0" * 1024
 
 
 class _Counting:
-    """A decompressed tar stream that records the furthest position reached.
+    """A decompressed tar stream that records the furthest position reached and the
+    work a gzip layer would have done.
 
     ``prefix`` is served first; past it, ``fill`` repeats up to ``length`` bytes, so an
-    archive of any size costs nothing to build. ``high_water`` counts what a gzip
-    layer would have had to decompress: every byte read and every byte a seek passed.
+    archive of any size costs nothing to build. ``high_water`` is the furthest position
+    any read or seek reached. ``work`` counts what a gzip layer would have had to
+    decompress: every byte read, every byte a forward seek passed, and for a backward
+    seek every byte from the start to its target, which a gzip stream decompresses
+    again. For a walk that only moves forward the two are equal.
     """
 
     def __init__(self, prefix: bytes, length: int | None = None, fill: bytes = b"\0") -> None:
@@ -54,6 +58,8 @@ class _Counting:
         self._fill = fill
         self._pos = 0
         self.high_water = 0
+        self.work = 0
+        self.backward_seeks = 0
 
     def _byte_slice(self, start: int, end: int) -> bytes:
         out = bytearray()
@@ -70,14 +76,21 @@ class _Counting:
     def read(self, size: int = -1) -> bytes:
         end = min(self._pos + size, self._length)
         data = self._byte_slice(self._pos, end) if end > self._pos else b""
+        self.work += len(data)
         self._pos = max(self._pos, end)
         self.high_water = max(self.high_water, self._pos)
         return data
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
         assert whence == io.SEEK_SET
+        target = min(offset, self._length)
+        if offset < self._pos:
+            self.backward_seeks += 1
+            self.work += target
+        else:
+            self.work += target - min(self._pos, self._length)
         self._pos = offset
-        self.high_water = max(self.high_water, min(offset, self._length))
+        self.high_water = max(self.high_water, target)
         return offset
 
     def tell(self) -> int:
@@ -157,7 +170,14 @@ def test_the_driver_package_ceilings_are_the_documented_values():
 def test_each_ceiling_has_a_fixed_text_naming_it_and_its_value():
     texts = {
         name: ceiling_text(name, DRIVER_PACKAGE_CEILINGS)
-        for name in ("entries", "stream-bytes", "member-headers", "global-headers", "sparse")
+        for name in (
+            "entries",
+            "stream-bytes",
+            "member-headers",
+            "global-headers",
+            "global-size",
+            "sparse",
+        )
     }
     assert texts == {
         "entries": "more than 10000 entries",
@@ -167,6 +187,7 @@ def test_each_ceiling_has_a_fixed_text_naming_it_and_its_value():
             "one member"
         ),
         "global-headers": "more than 4096 bytes of pax global headers",
+        "global-size": "a pax global header that sets a member size, which is not supported",
         "sparse": "a sparse member, which is not supported",
     }
     assert issubclass(TarCeilingError, ValueError)
@@ -214,6 +235,9 @@ def test_the_stream_ceiling_passes_at_the_bytes_the_walk_moves_and_refuses_one_l
     assert _names(measured, UNBOUNDED) == ["a.bin", "b.bin"]
     moved = measured.high_water
     assert moved == 512 + 1024 + 512 + 3072 + 512
+    # The walk only moved forward, so what it made the stream produce is its position.
+    assert measured.backward_seeks == 0
+    assert measured.work == moved
 
     at = TarCeilings(10, moved, 2048, 1024)
     assert _names(_Counting(_two_members()), at) == ["a.bin", "b.bin"]
@@ -295,22 +319,24 @@ def test_a_long_name_record_at_the_member_header_ceiling_passes_and_one_byte_mor
     assert over.high_water == 512
 
 
-def test_a_run_of_extended_headers_is_counted_together():
-    pax = _pax_records_of_length(1024)
-    at = (
-        _record(tarfile.XHDTYPE, pax, "././@PaxHeader")
-        + _record(tarfile.GNUTYPE_LONGNAME, b"n" * 1024)
-        + _member("x")
-        + END
-    )
+@pytest.mark.parametrize(
+    "first",
+    [tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK],
+    ids=["x", "X", "L", "K"],
+)
+def test_a_run_of_extended_headers_is_counted_together(first):
+    """Each type counted against one member's run: a header of `first` taking 1,024
+    bytes, then a long name. At 2,048 bytes together the run passes; one byte more in
+    the long name (a block more) is refused, though either header alone is under the
+    ceiling."""
+    if first in (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE):
+        head = _record(first, _pax_records_of_length(1024), "././@PaxHeader")
+    else:
+        head = _record(first, b"n" * 1024)
+    at = head + _record(tarfile.GNUTYPE_LONGNAME, b"n" * 1024) + _member("x") + END
     assert _names(_Counting(at)) == ["n" * 1024]
 
-    over = _Counting(
-        _record(tarfile.XHDTYPE, pax, "././@PaxHeader")
-        + _record(tarfile.GNUTYPE_LONGNAME, b"n" * 1025)
-        + _member("x")
-        + END
-    )
+    over = _Counting(head + _record(tarfile.GNUTYPE_LONGNAME, b"n" * 1025) + _member("x") + END)
     assert _refusal(over).ceiling == "member-headers"
     # The pax header and its record, then the long name's header block only.
     assert over.high_water == 512 + 1024 + 512
@@ -437,6 +463,72 @@ def test_a_flood_of_global_headers_is_refused_after_the_ceiling():
     assert flood.high_water == 8 * 1024 + 512
 
 
+def test_a_global_size_record_is_refused():
+    """tarfile finds the next header from the size in a member's own header block, then
+    applies the global records, so a global ``size`` would give every later member a
+    size its header block did not use. The member after it is refused at its header
+    block, before any of its data is read."""
+    size_record = _global(_pax_record(b"size", b"140000"))
+    raw = _Counting(
+        _member("before.txt", b"ok")
+        + size_record
+        + _header("driver_metadata.json")
+        + b"\0" * 140_000
+        + END
+    )
+    refusal = _refusal(raw, DRIVER_PACKAGE_CEILINGS)
+    assert refusal.ceiling == "global-size"
+    assert str(refusal) == "a pax global header that sets a member size, which is not supported"
+    # before.txt, the global header and its record, the member's header block.
+    assert raw.high_water == 1024 + 1024 + 512
+    assert raw.backward_seeks == 0
+
+
+def test_a_global_record_that_does_not_set_a_size_walks():
+    """Only ``size`` is refused: the other records tarfile applies to every member (here
+    an owner and a time) leave the offset to the next header where it was."""
+    records = _pax_record(b"uid", b"7") + _pax_record(b"mtime", b"1700000000")
+    archive = _global(records) + _member("a.txt", b"alpha") + _member("b.txt", b"b") + END
+    with BoundedTarWalk(_Counting(archive), SMALL) as walk:
+        members = [(m.name, m.uid, m.size) for m in walk]
+    assert members == [("a.txt", 7, 5), ("b.txt", 7, 1)]
+
+
+def test_a_backward_seek_is_charged_as_a_rewind(monkeypatch):
+    """With the global-size refusal taken out, the global ``size`` makes each member's
+    data read end past the next header, and tarfile seeks back to it. A gzip stream
+    does that by decompressing again from the start, so the stream ceiling counts the
+    seek as every byte up to its target: under a 1 MiB ceiling, with a 600 KiB member
+    in front, the first seek back is refused, although the stream's position never
+    passes 640 KiB."""
+    monkeypatch.setattr(_CeilingTarInfo, "_proc_builtin", tarfile.TarInfo._proc_builtin)
+    filler = 600 * 1024
+    raw = _Counting(
+        _global(_pax_record(b"size", b"4096"))
+        + _header("filler.bin", filler)
+        + b"f" * filler
+        + _header("m0")
+        + _header("m1")
+        + _header("m2")
+        + b"\0" * 8192
+        + END
+    )
+    ceilings = TarCeilings(10, 1024 * 1024, 2048, 1024)
+    with pytest.raises(TarCeilingError) as exc:
+        with BoundedTarWalk(raw, ceilings) as walk:
+            for member in walk:
+                if member.name.startswith("m"):
+                    extracted = walk.tar.extractfile(member)
+                    assert extracted is not None
+                    extracted.read(member.size)
+    assert exc.value.ceiling == "stream-bytes"
+    # Refused before the seek: what a gzip layer did is under the ceiling, and the
+    # position alone would never have reached it.
+    assert raw.backward_seeks == 0
+    assert raw.work <= 1024 * 1024
+    assert raw.high_water < 640 * 1024
+
+
 def test_git_archive_global_header_walks_under_the_driver_ceilings():
     """git archive writes one pax global header of 52 bytes, a commit id comment."""
     git_comment = _pax_record(b"comment", b"0" * 40)
@@ -532,6 +624,7 @@ def test_tarfile_still_has_the_methods_the_walk_overrides():
     one, or changes how it is called, fails here instead of dropping a refusal."""
     overridden = {
         "_proc_member": ["archive"],
+        "_proc_builtin": ["archive"],
         "_apply_pax_info": ["pax_headers", "encoding", "errors"],
         "_proc_gnusparse_00": ["next_info", "raw_headers"],
         "_proc_gnusparse_01": ["next_info", "pax_headers"],
@@ -549,6 +642,12 @@ def test_tarfile_still_has_the_methods_the_walk_overrides():
     assert "_apply_pax_info(" in pax_source
     assert "self._block(self.size)" in pax_source
     assert "self._block(self.size)" in inspect.getsource(tarfile.TarInfo._proc_gnulong)
+    # The global-size refusal guards this order: the next header's offset from the size
+    # in the header block, then the global records applied to the member.
+    builtin_source = inspect.getsource(tarfile.TarInfo._proc_builtin)
+    assert builtin_source.index("tarfile.offset = offset") < builtin_source.index(
+        "self._apply_pax_info(tarfile.pax_headers"
+    )
     assert "self.members.append(tarinfo)" in inspect.getsource(tarfile.TarFile.next)
 
 

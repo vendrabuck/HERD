@@ -5,10 +5,11 @@ headers, pax global headers, and GNU long names are read inside tarfile and are 
 members, so no ceiling counted their bytes beyond one record's MAX_TAR_READ_BYTES, and
 the scan kept every member it had read. Now both passes (the check, then the
 extraction) walk the archive through ``herd_common.bounded_tar.BoundedTarWalk``: the
-member after the entry ceiling, a decompressed stream longer than 100 MiB with its
+member after the entry ceiling, more than 100 MiB of decompressed stream with its
 headers and padding, more than 1 MiB of extended headers in front of one member, more
-than 4 KiB of pax global headers, and a sparse member are each refused with
-PackageLimitError before anything is written, and the walk holds one member at a time.
+than 4 KiB of pax global headers, a pax global header that sets a member size, and a
+sparse member are each refused with PackageLimitError before anything is written, and
+the walk of an honest package holds one member at a time.
 
 Archives are built in the tests. A large decompressed stream is built from gzip members
 compressed once and repeated (gzip reads concatenated members as one stream), so no
@@ -70,6 +71,10 @@ REFUSALS = {
     ),
     "global-headers": (
         "Driver package has more than 4096 bytes of pax global headers; nothing was extracted"
+    ),
+    "global-size": (
+        "Driver package has a pax global header that sets a member size, which is not "
+        "supported; nothing was extracted"
     ),
     "sparse": "Driver package has a sparse member, which is not supported; nothing was extracted",
 }
@@ -162,6 +167,13 @@ _HOSTILE = {
             for i in range(9)
         )
     ),
+    # A pax global header setting size=140000, then three empty members and the 140,000
+    # bytes the global size would have each of them extract.
+    "global-size": _tgz(
+        _record(tarfile.XGLTYPE, _pax_record(b"size", b"140000"), "pax_global_header"),
+        _header("lib/a.py") * 3,
+        b"\0" * 140_000,
+    ),
     # A GNU sparse 1.0 member claiming a terabyte.
     "sparse": _tgz(
         _record(
@@ -212,6 +224,31 @@ def test_a_package_past_a_ceiling_is_refused_before_anything_is_written(tmp_path
     assert not dest.exists()
 
 
+def test_a_global_size_record_is_refused_by_the_check_pass(tmp_path, monkeypatch, stream_reached):
+    """The extraction pass would write 140,000 bytes for each member, past the next
+    header, and tarfile would seek back, which a gzip stream does by decompressing
+    again from its start. The check pass refuses the package at the first member after
+    the global header: nothing is written and the stream is never rewound."""
+    rewinds = []
+    real_rewind = gzip._GzipReader._rewind
+
+    def counting_rewind(self):
+        rewinds.append(self)
+        return real_rewind(self)
+
+    monkeypatch.setattr(gzip._GzipReader, "_rewind", counting_rewind)
+    dest = tmp_path / "driver"
+
+    with pytest.raises(PackageLimitError) as exc:
+        extract_driver_package(_HOSTILE["global-size"], "pkg.tar.gz", dest)
+
+    assert str(exc.value) == REFUSALS["global-size"]
+    assert not dest.exists()
+    assert rewinds == []
+    # One stream opened, the check pass's.
+    assert stream_reached == [_REACHED["global-size"]]
+
+
 def test_header_bytes_count_toward_the_stream_ceiling(tmp_path):
     """The stream-bytes package's members declare 101 bytes in total, far under
     MAX_EXTRACTED_BYTES, so only its header bytes can be what refuses it."""
@@ -238,6 +275,8 @@ _REACHED = {
     "member-headers": len(_DRIVER) + 512 + 1200 * 512 + 512,
     # eight global headers with their records and members, then the ninth header's block;
     "global-headers": len(_DRIVER) + 8 * (1024 + 512) + 512,
+    # the global header and its record, then the next member's header block;
+    "global-size": len(_DRIVER) + 1024 + 512,
     # the pax header, its record, and the member's header; none of the member's map.
     "sparse": len(_DRIVER) + 512 + 512 + 512,
 }
@@ -358,7 +397,7 @@ def test_a_large_honest_package_extracts_unchanged(tmp_path):
         for path in sorted(root.rglob("*")):
             key = str(path.relative_to(root))
             if path.is_symlink():
-                out[key] = "-> " + str(path.readlink())
+                out[key] = "link to " + str(path.readlink())
             elif path.is_file():
                 out[key] = path.read_bytes()
             else:

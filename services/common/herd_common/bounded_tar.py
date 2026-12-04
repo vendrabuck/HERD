@@ -35,9 +35,11 @@ which the read bound cannot see, so do not swap it back.
 
 The stream bounds one read, not how far the stream goes: many reads under the bound
 can still pass over any amount of data. ``BoundedTarWalk`` (below, issue #1649) bounds
-that and the rest of one walk with ceilings its caller passes: the entries, the
-decompressed stream's position, the extended header bytes in front of one member, the
-pax global header bytes, and sparse members, and it holds one member at a time. The
+that and the rest of one walk with ceilings its caller passes: the entries, the bytes
+the decompressed stream produces (a backward seek counted as reading again from the
+start), the extended header bytes in front of one member, and the pax global header
+bytes; it refuses sparse members and a pax global header that sets a member size, and
+it holds one member at a time (see its docstring for what tarfile reads ahead). The
 two driver package readers walk through it with ``DRIVER_PACKAGE_CEILINGS``:
 execution's extraction (``driver_loader._extract_tar_gz``) and inventory's metadata
 read (``driver_service._read_tar_metadata``). ai-orchestrator's extractor keeps its own
@@ -185,11 +187,12 @@ def open_bounded_tar(
 # --- The ceiling walk (issue #1649) ---
 #
 # open_bounded_tar bounds one header record and one read. It does not bound how many
-# members an archive has, how far the decompressed stream goes, how many extended header
-# bytes come in front of one member, how many pax global header bytes the archive has,
-# or what tarfile keeps of the members it has passed. BoundedTarWalk bounds all five
-# with ceilings a caller passes, so the memory and CPU one walk costs are bounded by
-# those constants, whatever the archive's bytes are.
+# members an archive has, how many bytes the decompressed stream produces, how many
+# extended header bytes come in front of one member, how many pax global header bytes
+# the archive has, or what tarfile keeps of the members it has passed. BoundedTarWalk
+# bounds all five with ceilings a caller passes. The stream ceiling counts every byte
+# the stream below produces for the walk, a backward seek counted as reading again from
+# the start; only the read-ahead the gzip layer keeps in its own buffer is not counted.
 
 
 @dataclass(frozen=True)
@@ -198,9 +201,12 @@ class TarCeilings:
 
     - ``entries``: members the walk yields; the member after the last one allowed is
       refused before it is yielded.
-    - ``stream_bytes``: how far the decompressed tar stream may move: header blocks,
-      extended headers, member data, and padding, every byte tarfile reads or passes
-      over by seeking.
+    - ``stream_bytes``: the bytes the decompressed tar stream may produce for the walk:
+      each byte read, each byte a forward seek passes over, and for a backward seek
+      every byte from the start of the stream to its target, which a gzip stream
+      decompresses again. Header blocks, extended headers, member data, and padding all
+      count. A walk that only moves forward, and asks for nothing past the end of the
+      stream, counts each byte once, so its count is its position.
     - ``member_header_bytes``: the pax extended headers (types x and X) and GNU long
       names and long links (L and K) in front of one member, together.
     - ``global_header_bytes``: the pax global headers (type g) of the whole archive,
@@ -238,9 +244,10 @@ class TarCeilingError(ValueError):
     """A BoundedTarWalk refused the archive at one of its ceilings.
 
     ``ceiling`` names it: ``entries``, ``stream-bytes``, ``member-headers``,
-    ``global-headers``, or ``sparse``. The message is HERD-authored, names the ceiling
-    and its value, holds nothing from the archive, and reads after "Driver package has"
-    (for example ``more than 10000 entries``); each caller wraps it in its own sentence.
+    ``global-headers``, ``global-size``, or ``sparse``. The message is HERD-authored,
+    names the ceiling and, where it has one, its value, holds nothing from the archive,
+    and reads after "Driver package has" (for example ``more than 10000 entries``); each
+    caller wraps it in its own sentence.
     """
 
     def __init__(self, ceiling: str, text: str) -> None:
@@ -260,6 +267,7 @@ def ceiling_text(ceiling: str, ceilings: TarCeilings) -> str:
             "GNU long names in front of one member"
         ),
         "global-headers": f"more than {ceilings.global_header_bytes} bytes of pax global headers",
+        "global-size": "a pax global header that sets a member size, which is not supported",
         "sparse": "a sparse member, which is not supported",
     }
     return texts[ceiling]
@@ -278,13 +286,26 @@ class _WalkState:
 
 
 class _CeilingStream:
-    """The decompressed tar stream, refusing to move past ``ceilings.stream_bytes``.
+    """The decompressed tar stream, refusing to produce more than
+    ``ceilings.stream_bytes`` for one walk.
 
     Every byte tarfile takes from the archive comes through ``read`` or is passed over
     by ``seek``: member data, the data of a member skipped by seeking forward (which
     gzip decompresses and discards), extended headers (read inside tarfile and never
-    yielded as members), and padding. A read or a seek that would end past the ceiling
-    is refused before the stream moves. The gzip layer below decompresses ahead of the
+    yielded as members), and padding. ``_work`` counts them: a read counts the bytes
+    it asks for, a forward seek the bytes it passes over, and a backward seek every
+    byte from the start of the stream to its target, because a gzip stream seeks
+    backward by decompressing again from its start (counted so even when the gzip
+    layer could serve the seek from its buffer). A read or a seek that would take the
+    count past the ceiling is refused before the stream moves.
+
+    A walk that only moves forward, and asks for nothing past the end of the stream,
+    counts each byte once, so its count is its position. tarfile seeks backward when a
+    caller reads data the stream has already passed, and when its offset to the next
+    header and the stream disagree: after a caller has made it read to the end of the
+    archive (it then reads the end block again), or when a member's size is not the one
+    it used to find the next header (a pax global ``size`` record, which
+    ``_CeilingTarInfo`` refuses first). The gzip layer below decompresses ahead of the
     position into its own read buffer; that read-ahead is not counted. It sits inside
     ``BoundedTarStream``, which has already refused an unbounded read.
     """
@@ -292,13 +313,15 @@ class _CeilingStream:
     def __init__(self, raw: _Readable, state: _WalkState) -> None:
         self._raw = raw
         self._state = state
+        self._work = 0
 
-    def _refuse_past_ceiling(self, end: int) -> None:
-        if end > self._state.ceilings.stream_bytes:
+    def _charge(self, size: int) -> None:
+        if self._work + size > self._state.ceilings.stream_bytes:
             raise self._state.refuse("stream-bytes")
+        self._work += size
 
     def read(self, size: int = -1) -> bytes:
-        self._refuse_past_ceiling(self._raw.tell() + size)
+        self._charge(size)
         return self._raw.read(size)
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
@@ -306,7 +329,8 @@ class _CeilingStream:
         # (io.UnsupportedOperation), so no seek goes unchecked.
         if whence != io.SEEK_SET:
             raise io.UnsupportedOperation("the tar stream seeks from the start only")
-        self._refuse_past_ceiling(offset)
+        here = self._raw.tell()
+        self._charge(offset - here if offset >= here else offset)
         return self._raw.seek(offset)
 
     def tell(self) -> int:
@@ -326,8 +350,15 @@ class _CeilingTarInfo(BoundedTarInfo):
     header's 512-byte block is read and before any of its data is. The check of
     ``BoundedTarInfo`` runs first, so a single extended header over MAX_TAR_READ_BYTES
     is refused with TarReadLimitError as it is without the walk; then the two header
-    ceilings and the old GNU sparse type. The pax sparse formats are named only inside
-    a pax header's records, so they are refused where tarfile hands them over
+    ceilings and the old GNU sparse type. ``_proc_builtin``, which tarfile calls for
+    every member once its header is read, refuses the member while the archive's pax
+    global headers hold a ``size`` record: tarfile finds the next header from the size
+    in the member's own header block and then applies the global ``size`` to the
+    member, so reading that member's data would leave the stream elsewhere than the
+    next header, and tarfile would seek back to it. Of the records tarfile applies to
+    every member, only ``size`` and the ``GNU.sparse.`` sizes change a member's size.
+    The pax sparse formats are named only inside a pax header's records, so they are
+    refused where tarfile hands them over
     (``_proc_gnusparse_00``, ``_01``, ``_10``), and ``_apply_pax_info`` refuses any
     other ``GNU.sparse.`` record, from an extended or a global header, before tarfile
     converts its value: a sparse map is read into Python lists that only the stream
@@ -355,6 +386,11 @@ class _CeilingTarInfo(BoundedTarInfo):
             # A member: the run of extended headers in front of the next one starts here.
             walk.member_header_bytes = 0
         return super()._proc_member(archive)
+
+    def _proc_builtin(self, archive):
+        if "size" in archive.pax_headers:
+            raise self._herd_walk.refuse("global-size")
+        return super()._proc_builtin(archive)
 
     def _apply_pax_info(self, pax_headers, encoding, errors):
         if any(keyword.startswith("GNU.sparse.") for keyword in pax_headers):
@@ -391,21 +427,28 @@ class BoundedTarWalk:
     refuses with TarCeilingError:
 
     - the member after ``ceilings.entries``, before it is yielded (``entries``);
-    - a read or seek that would move the decompressed stream past
-      ``ceilings.stream_bytes`` (``stream-bytes``);
+    - a read or seek that would take the bytes the decompressed stream produces past
+      ``ceilings.stream_bytes``, a backward seek counted as reading again from the
+      start (``stream-bytes``);
     - more than ``ceilings.member_header_bytes`` of extended headers in front of one
       member (``member-headers``), or more than ``ceilings.global_header_bytes`` of pax
       global headers in the archive (``global-headers``), at the header block that
       passes it, before its record is read;
+    - a member read while the pax global headers hold a ``size`` record
+      (``global-size``), at the member's header block;
     - a sparse member, of any GNU format (``sparse``).
 
     tarfile appends every member it reads to ``TarFile.members``; the walk empties that
-    list at each step, so it holds one member at a time. When the caller makes tarfile
-    read ahead during a step (``extractall`` looking up the target of a hard link whose
-    file is not on disk loads the rest of the archive into that list), the members read
-    ahead are taken out of the list and yielded in order, counted the same way; tarfile
-    read them together, so the walk holds them until each is yielded, and the stream and
-    header ceilings bound that read as they bound the walk.
+    list at each step, so it holds one member at a time, except in one case. When the
+    caller makes tarfile read ahead during a step (``extractall`` looking up the target
+    of a hard link that cannot be made on disk loads the rest of the archive into that
+    list), the members read ahead are taken out of the list and yielded in order,
+    counted the same way; tarfile read them together, so the walk holds them until each
+    is yielded, and the stream and header ceilings bound that read as they bound the
+    walk. The entry ceiling counts them only as they are yielded, so a caller that can
+    make tarfile read ahead walks an archive it has already walked once, as execution's
+    check pass does. ``extractall`` also keeps the directory members it extracted until
+    it sets their attributes at the end, at most the entry ceiling of them.
 
     Errors other than the ceilings propagate unchanged: ``TarReadLimitError``, tarfile's
     own errors, and whatever the stream below raises (a gzip stream's ``BadGzipFile``,
