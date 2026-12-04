@@ -53,15 +53,18 @@ needs Python 3.10 or newer (`zip(..., strict=True)` and the one-argument
   `make everything-noload`) run and prints the same summary, with times shown as
   `not recorded`. It exits 0, or 1 when the log cannot be read or the summary cannot
   be written. The verdict comes from the log: passed when the closing `everything
-  complete` header is in it; INTERRUPTED (with the signal named) when a `***` line
-  of the gate target, or a top-level `make: ***` line, after the last phase header
-  reads `Hangup`, `Interrupt`, `Quit`, `Killed`, or `Terminated` (each also with
-  ` (core dumped)` after it), or `Error 129`, `Error 130`, `Error 131`, `Error 137`,
-  or `Error 143` (128 plus the signal); FAILED for any other such line;
-  otherwise INCOMPLETE (the log ends inside a phase). A log that holds more than one
-  run (a second run appended with `>>`) is summarized for its LAST run, which the
-  summary says: a header equal to the first phase's, seen after the first phase,
-  starts the parse over.
+  complete` header is in it; INTERRUPTED (with the signal named) when the LAST of the
+  `***` lines of the gate target and the top-level `make: ***` lines after the last
+  phase header reads `Hangup`, `Interrupt`, `Quit`, `Killed`, or `Terminated` (each
+  also with ` (core dumped)` after it), or `Error 129`, `Error 130`, `Error 131`,
+  `Error 137`, or `Error 143` (128 plus the signal); FAILED when it reads anything
+  else; otherwise INCOMPLETE (the log ends inside a phase). In the log of
+  `make everything-withsummary`, the outer make's `everything-withsummary` line,
+  printed after the summary with the runner's exit status, is not one of those
+  lines (a log in which it is the only one reads FAILED). A log that holds more than
+  one run (a second run appended with `>>`) is summarized for its LAST run, which
+  the summary says: a header equal to the first phase's, seen after the first
+  phase, starts the parse over.
 
 The summary only reports. In `run` mode the exit status is always the gate's: a
 summary that cannot be built prints a one-line notice (its traceback goes to stderr),
@@ -112,9 +115,11 @@ vitest; the totals line is the sum of the rows.
   after the failing phase's header, innermost first, without the gate target itself.
   The chain is the first such line and each line after it whose level is one less
   (its caller); a later line that does not continue the chain (the trap's teardown
-  failing too) is listed separately as having failed afterwards. When the only such
-  line is the gate target's own, a recipe line of the gate itself failed, and that
-  line is named.
+  failing too) is listed separately as having failed afterwards. When the gate
+  target's own line is there (not the wrapper's), a line at its level or above it is
+  not read as a step: make prints a step's line one level or more below the make
+  that ran it. When the only such line is the gate target's own, a recipe line of
+  the gate itself failed, and that line is named.
 
 ANSI colour codes are removed before any line is read. Every reader reports "not
 found" rather than zero when its line is missing.
@@ -140,8 +145,12 @@ section header later in pytest's order than the current one (FAILURES inside the
 outer ERRORS section) is not taken as nested: its `short test summary info` header
 ends the section, and its `FAILED` lines and result line are read as the outer
 session's. A make error line printed inside captured output, outside a nested
-session, ends the section there. An appended run whose gate-clean step fails before
-the first header is folded into the run before it.
+session, ends the section there and is read as make's: a gate-level one decides the
+verdict only when no later gate-level line but the wrapper's follows it; one at or
+above the level of the gate target's own line, when that line is there, is not read
+as a step; a deeper one is named as the failing target, ahead of the real step,
+which is then listed as having failed afterwards. An appended run whose gate-clean
+step fails before the first header is folded into the run before it.
 """
 
 from __future__ import annotations
@@ -225,8 +234,12 @@ GATE_HEADERS: tuple[Header, ...] = (
 
 # The row for the gate's `gate-clean` prerequisite, which prints no header.
 GATE_CLEAN_TITLE = "gate-clean (before the first phase)"
+# The wrapper's target. In the log of `make everything-withsummary` its outer make
+# prints its `***` line after the summary, with the runner's exit status, which on a
+# SIGQUIT or on a signal that follows another differs from how the gate's line reads.
+WRAPPER_TARGET = "everything-withsummary"
 # The targets whose `***` line is the gate's own failure, not a failing step in it.
-GATE_TARGETS = frozenset({"everything", "everything-noload", "everything-withsummary"})
+GATE_TARGETS = frozenset({"everything", "everything-noload", WRAPPER_TARGET})
 FIRST_FAILURES_SHOWN = 10
 DEFAULT_DRAIN_SECONDS = 30.0
 FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
@@ -690,13 +703,17 @@ def _gate_errors(row: Row) -> list[MakeError]:
 
 
 def _signal_in_log(row: Row) -> int | None:
-    for error in _gate_errors(row):
-        reason = error.reason.strip().removesuffix(_CORE_DUMPED)
-        if reason in _SIGNAL_REASONS:
-            return _SIGNAL_REASONS[reason]
-        if reason in _SIGNAL_STATUSES:
-            return _SIGNAL_STATUSES[reason]
-    return None
+    """The signal the gate's exit line names, if any. That line is the LAST gate-level
+    line but the wrapper's: a failing test can print a line of the same shape in its
+    captured output, and make prints the gate's own line only once the gate's recipe
+    has ended, after what its tests printed."""
+    errors = [e for e in _gate_errors(row) if e.target != WRAPPER_TARGET]
+    if not errors:
+        return None
+    reason = errors[-1].reason.strip().removesuffix(_CORE_DUMPED)
+    if reason in _SIGNAL_REASONS:
+        return _SIGNAL_REASONS[reason]
+    return _SIGNAL_STATUSES.get(reason)
 
 
 def verdict(parser: GateParser, outcome: Outcome) -> tuple[str, int | None]:
@@ -824,10 +841,16 @@ def _load_line(row: Row, status: str) -> str:
 def failure_chain(row: Row) -> tuple[list[MakeError], list[MakeError]]:
     """(the failing step and its callers, innermost first; the step failures after
     that chain, such as a failed teardown). With no step failure, the gate target's
-    own first failure is the chain: a recipe line of the gate itself failed."""
+    own first failure is the chain: a recipe line of the gate itself failed. A step's
+    line comes from a make below the gate's, so when the gate target's own line is
+    there (the wrapper's aside), a line at its level or above it is no step (a failing
+    test can print one in its captured output)."""
+    own = [e for e in row.make_errors if e.target in GATE_TARGETS]
     steps = [e for e in row.make_errors if e.target not in GATE_TARGETS]
+    gate = [e for e in own if e.target != WRAPPER_TARGET]
+    if gate:
+        steps = [e for e in steps if (e.level or 0) > (gate[-1].level or 0)]
     if not steps:
-        own = [e for e in row.make_errors if e.target in GATE_TARGETS]
         return own[:1], []
     chain = [steps[0]]
     for error in steps[1:]:

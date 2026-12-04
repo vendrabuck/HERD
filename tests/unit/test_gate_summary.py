@@ -16,9 +16,9 @@ Where the producer of a format can be called, the input comes from it, not from 
 copy, so a format change fails here instead of the summary quietly reading `not
 found`: the seeded e2e blocks from tests/e2e/conftest.py, pytest's summary line from
 an inner pytest run (and a failing test's captured output from an inner run whose
-test runs a pytest session of its own, or prints the gate's headers), and locust's
-tables from locust's own formatters (in a subprocess, so gevent's monkey patching
-never touches this process).
+test runs a pytest session of its own, or prints the gate's headers or a make
+error line), and locust's tables from locust's own formatters (in a subprocess, so
+gevent's monkey patching never touches this process).
 
 Functional tests run the real CLI as a subprocess over a fake gate (passthrough
 bytes, exit status, signal forwarding, environment and stdin, a summary that
@@ -906,6 +906,64 @@ def test_a_captured_section_with_no_closing_header_ends_at_make_s_error_line(tmp
     appended = summary(failed + GREEN).splitlines()
     assert appended[2].startswith("The log holds 2 runs of the gate")
     assert appended[:2] + appended[3:] == summary(GREEN).splitlines()
+
+
+_QUIT_PRINTED = "make: *** [Makefile:12: slow] Quit (core dumped)"
+_CONTRACT = "Failing target: test-contract (Makefile:740, "
+
+
+@pytest.mark.parametrize(
+    ("printed", "cut", "gate", "head", "reason"),
+    [
+        # A red plain run: the session ends with its result line, then make's lines.
+        pytest.param(
+            _QUIT_PRINTED,
+            False,
+            [
+                "make[1]: *** [Makefile:740: test-contract] Error 1",
+                "make: *** [Makefile:425: everything] Error 2",
+            ],
+            'everything FAILED in "Contract tests"',
+            "Error 1",
+            id="red",
+        ),
+        # Killed while pytest printed its FAILURES section: no result line follows.
+        pytest.param(
+            _QUIT_PRINTED,
+            True,
+            [
+                "make[1]: *** [Makefile:740: test-contract] Terminated",
+                "make: *** [Makefile:425: everything] Error 143",
+            ],
+            'everything INTERRUPTED (signal 15, SIGTERM) during "Contract tests"',
+            "Terminated",
+            id="killed",
+        ),
+        # Under the wrapper the gate is make[1]: a printed make[1] line is at its level.
+        pytest.param(
+            _QUIT_PRINTED.replace("make:", "make[1]:"),
+            False,
+            _CONTRACT_FAILED,
+            'everything FAILED in "Contract tests"',
+            "Error 1",
+            id="red-under-the-wrapper",
+        ),
+    ],
+)
+def test_a_make_line_a_failing_test_prints_is_neither_the_verdict_nor_the_failing_step(
+    tmp_path, printed, cut, gate, head, reason
+):
+    # A make error line ends a captured section and is read, so one a test printed
+    # is read too. The verdict comes from the gate's own line, the last one, and a
+    # step is a line below the gate's level, so neither is the printed `slow`.
+    output = _inner_pytest(tmp_path, _outer(f"print({printed!r})"))
+    assert printed in output
+    if cut:
+        output = output[: output.index(printed) + 2]
+    lines = summary(upto(GREEN, header("Contract tests")) + output + gate).splitlines()
+    assert lines[1].startswith(f"=== Gate summary: {head} (summarized from a log"), lines[1]
+    assert lines[2] == f"{_CONTRACT}{reason})"
+    assert not any(line.startswith("Failed afterwards") or "slow" in line for line in lines)
 
 
 def test_a_pytest_result_line_outside_a_pytest_phase_is_not_counted():
@@ -2068,6 +2126,46 @@ def test_the_documented_group_stop_of_a_detached_run_stops_the_gate_once_with_it
     text = run.text()
     _assert_stopped_at_once_with_its_teardown(text, "signal 15, SIGTERM")
     assert _outer_make_failed(text, 143)
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    "signals",
+    [
+        # The gate's line reads `Quit`; the outer make's reads the runner's status.
+        (signal.SIGQUIT,),
+        # The gate's line reads `Error 130`; the outer make's reads `Error 143`.
+        (signal.SIGINT, signal.SIGTERM),
+    ],
+    ids=["SIGQUIT", "SIGINT-then-SIGTERM"],
+)
+def test_a_wrapper_log_is_summarized_from_the_gate_s_line_not_the_outer_make_s(
+    processes, make_dir, tmp_path, signals
+):
+    # The outer make prints its own line after the summary, with the runner's exit
+    # status: summarizing the whole log reads the signal the run's own summary names.
+    first = signals[0]
+    teardown = "TEARDOWN=0" if first == signal.SIGQUIT else "TEARDOWN=3"
+    run = processes.start(
+        _make(make_dir, "everything-withsummary", "SLOW=300", teardown),
+        stderr=subprocess.STDOUT,
+        preexec_fn=_no_core_files,
+    )
+    run.wait_for("slow start")
+    os.killpg(run.proc.pid, first)
+    if len(signals) > 1:
+        run.wait_for("teardown start")
+        os.killpg(run.proc.pid, signals[1])
+    run.wait()
+    text = run.text()
+    expected = f"=== Gate summary: everything INTERRUPTED (signal {first}, {first.name}) during "
+    assert _summary_of(text).startswith(expected), text
+    # The outer make's line names another signal or none, so reading it would differ.
+    outer = re.findall(r"^make: \*\*\* \[Makefile:\d+: everything-withsummary\] (.+)$", text, re.M)
+    assert len(outer) == 1, text
+    assert gs._SIGNAL_STATUSES.get(outer[0], gs._SIGNAL_REASONS.get(outer[0])) != first, text
+    assert summary(text.splitlines()).splitlines()[1].startswith(expected)
+    assert not [p for p in tmp_path.rglob("core*") if p.is_file()]
 
 
 @_needs_make
