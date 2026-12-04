@@ -3,6 +3,7 @@ import uuid
 
 import httpx
 from fastapi import HTTPException
+from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,18 +24,30 @@ HYPERVISOR_CONSTRAINT_DETAIL = "Hypervisor violates a database constraint"
 SECRET_UNREADABLE_DETAIL = (
     "Secret data cannot be read; an admin must replace it in the secrets service"
 )
+# A secret another service manages on a subscription's behalf (issue #1650): never
+# a hypervisor credential.
+SECRET_MANAGED_DETAIL = (
+    "Secret is managed by a service and cannot be used as a hypervisor credential"
+)
+# A 200 that does not say whether the secret is managed: the check cannot be made.
+SECRETS_ANSWER_UNREADABLE_DETAIL = (
+    "secrets service returned an unreadable answer while validating secret"
+)
 
 
 async def validate_secret_exists(secret_id: uuid.UUID) -> None:
-    """Confirm the secret exists in the secrets service, over the internal API.
+    """Confirm the secret exists in the secrets service, over the internal API,
+    and may be used as a hypervisor credential.
 
     A 404 means the referenced secret does not exist and the registration is
     rejected with 422. A 409 means it exists but its stored data cannot be read
     until an admin replaces it (OPS-SECRET-19), also a 422. A transport error or
     any other non-2xx (including 5xx) is an upstream-unreachable condition and
-    standardizes to 503. The returned
-    plaintext is never read, stored, or logged; only the existence check
-    (status code) matters here. The secret UUID is also kept out of log lines
+    standardizes to 503. On a 200 only the answer's `managed_by` is read (issue
+    #1650): a secret a service manages is refused with 422, and an answer that is
+    not a JSON object holding `managed_by` fails closed with 503, since it cannot
+    say whether the secret is managed. The returned plaintext is never read,
+    stored, or logged. The secret UUID is also kept out of log lines
     deliberately: nothing secret-named reaches a logger, so scanners cannot
     mistake the reference for credential material.
     """
@@ -66,6 +79,23 @@ async def validate_secret_exists(secret_id: uuid.UUID) -> None:
             status_code=503,
             detail=f"secrets service returned {resp.status_code} while validating secret",
         )
+    unreadable: str | None = None
+    try:
+        body = read_json_body(resp, expect=dict)
+    except UpstreamBodyUnusable as exc:
+        unreadable = exc.reason
+    else:
+        if "managed_by" not in body:
+            unreadable = "no managed_by"
+    if unreadable is not None:
+        logger.error(
+            "secrets service answered 200 without a readable managed_by while validating "
+            "a reference (%s)",
+            unreadable,
+        )
+        raise HTTPException(status_code=503, detail=SECRETS_ANSWER_UNREADABLE_DETAIL)
+    if body["managed_by"] is not None:
+        raise HTTPException(status_code=422, detail=SECRET_MANAGED_DETAIL)
 
 
 async def validate_device_group_exists(db: AsyncSession, device_group_id: uuid.UUID) -> None:

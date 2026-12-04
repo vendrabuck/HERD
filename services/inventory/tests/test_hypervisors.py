@@ -9,7 +9,12 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
-from app.services.hypervisor_service import create_hypervisor, update_hypervisor
+from app.services.hypervisor_service import (
+    SECRET_MANAGED_DETAIL,
+    SECRETS_ANSWER_UNREADABLE_DETAIL,
+    create_hypervisor,
+    update_hypervisor,
+)
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import IntegrityError
@@ -65,9 +70,14 @@ async def user_client():
     app.dependency_overrides.clear()
 
 
+# The internal reveal's answer for a secret no service manages; only `managed_by`
+# is read (issue #1650).
+_UNMANAGED = {"id": str(uuid.uuid4()), "name": "pve-root", "data": {}, "managed_by": None}
+
+
 def _secret_ok():
-    """Patch the secret-existence call to report the secret exists (200)."""
-    return patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200)))
+    """Patch the secret-existence call to report an unmanaged secret exists (200)."""
+    return patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, json=_UNMANAGED)))
 
 
 def _hypervisor_payload(**overrides) -> dict:
@@ -356,6 +366,110 @@ async def test_create_hypervisor_secrets_5xx_503(client):
         resp = await client.post("/hypervisors", json=_hypervisor_payload())
     assert resp.status_code == 503
     assert resp.json()["detail"] == "secrets service returned 500 while validating secret"
+
+
+# --- Issue #1650: a secret a service manages is never a hypervisor credential ---
+
+
+def _secret_answer(body=None, raw=None):
+    if raw is not None:
+        return patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, content=raw)))
+    return patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, json=body)))
+
+
+# Every non-null manager refuses, the ones the secrets service does not list too.
+_MANAGERS = ["integration", "another-service", ""]
+
+# A 200 that cannot say whether the secret is managed: fail closed.
+_UNREADABLE_ANSWERS = [
+    (None, b""),
+    (None, b"<html>proxy</html>"),
+    ([_UNMANAGED], None),
+    ({"id": "x", "name": "pve-root", "data": {}}, None),
+    ("managed_by", None),
+]
+_UNREADABLE_IDS = ["empty", "not-json", "list", "no-managed-by", "string"]
+
+
+async def _create_with_unmanaged_secret(client) -> dict:
+    with _secret_ok():
+        create = await client.post("/hypervisors", json=_hypervisor_payload())
+    assert create.status_code == 201
+    return create.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_by", _MANAGERS)
+async def test_create_hypervisor_with_a_managed_secret_is_422_and_stores_nothing(
+    client, managed_by
+):
+    with _secret_answer({**_UNMANAGED, "managed_by": managed_by}):
+        resp = await client.post("/hypervisors", json=_hypervisor_payload())
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == SECRET_MANAGED_DETAIL
+    assert (await client.get("/hypervisors")).json()["total"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_by", _MANAGERS)
+async def test_update_pointing_a_hypervisor_at_a_managed_secret_is_422_and_changes_nothing(
+    client, managed_by
+):
+    created = await _create_with_unmanaged_secret(client)
+    with _secret_answer({**_UNMANAGED, "managed_by": managed_by}):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}",
+            json={"secret_id": str(uuid.uuid4()), "description": "changed"},
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == SECRET_MANAGED_DETAIL
+    assert (await client.get(f"/hypervisors/{created['id']}")).json() == created
+
+
+@pytest.mark.asyncio
+async def test_a_hypervisor_already_pointing_at_a_managed_secret_can_still_be_edited(client):
+    """A reference made before the secret was marked managed is kept: an update
+    that does not change `secret_id` asks the secrets service nothing (INV-HYP-5),
+    so the hypervisor stays editable and keeps working."""
+    created = await _create_with_unmanaged_secret(client)
+    managed = AsyncMock(return_value=httpx.Response(200, json={**_UNMANAGED, "managed_by": "x"}))
+    with patch(_SECRET_GET, new=managed):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}",
+            json={"secret_id": created["secret_id"], "description": "changed"},
+        )
+    assert resp.status_code == 200
+    assert resp.json()["description"] == "changed"
+    assert managed.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "raw"), _UNREADABLE_ANSWERS, ids=_UNREADABLE_IDS)
+async def test_create_hypervisor_fails_closed_on_an_answer_without_managed_by(
+    client, caplog, body, raw
+):
+    caplog.set_level(logging.ERROR, logger="app.services.hypervisor_service")
+    with _secret_answer(body, raw):
+        resp = await client.post("/hypervisors", json=_hypervisor_payload())
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == SECRETS_ANSWER_UNREADABLE_DETAIL
+    assert (await client.get("/hypervisors")).json()["total"] == 0
+    assert "proxy" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "raw"), _UNREADABLE_ANSWERS, ids=_UNREADABLE_IDS)
+async def test_update_to_a_new_secret_fails_closed_on_an_answer_without_managed_by(
+    client, body, raw
+):
+    created = await _create_with_unmanaged_secret(client)
+    with _secret_answer(body, raw):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}", json={"secret_id": str(uuid.uuid4())}
+        )
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == SECRETS_ANSWER_UNREADABLE_DETAIL
+    assert (await client.get(f"/hypervisors/{created['id']}")).json() == created
 
 
 # --- Delete-block when a template references the hypervisor ---

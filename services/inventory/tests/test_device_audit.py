@@ -331,7 +331,7 @@ async def test_template_driver_and_hypervisor_updates_stamp_the_editor(client):
     # it is answered only around this one request.
     with patch(
         "app.services.hypervisor_service.httpx.AsyncClient.get",
-        new=AsyncMock(return_value=httpx.Response(200)),
+        new=AsyncMock(return_value=httpx.Response(200, json={"managed_by": None})),
     ):
         hv_resp = await client.post(
             "/hypervisors",
