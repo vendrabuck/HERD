@@ -809,6 +809,7 @@ async def test_fire_poll_status_reachable_false_marks_degraded(monkeypatch):
         {"reachable": ""},
         {"reachable": None},
         {"reachable": []},
+        {"reachable": {}},
         {"reachable": False, "success": True, "output": {"version": "FRRouting"}},
         # The Management shape the driver guide's example used before #1694.
         {"success": True, "output": {"reachable": False}},
