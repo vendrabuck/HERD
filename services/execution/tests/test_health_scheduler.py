@@ -717,3 +717,245 @@ async def test_fire_poll_driver_result_login_failure_marks_unreachable(monkeypat
         row = await db.get(DeviceHealthStatus, device_id)
         assert row.last_status == "UNREACHABLE"
         assert row.consecutive_failures == 1
+
+
+# --- fire_poll reads the status answer's `reachable` (issue #1694) ---
+
+# The run-level gate (`driver_result_failed`, issue #370) keeps a `status`
+# run SUCCESS when the driver answers `{"reachable": False}` (no `success`
+# key: bare data). The poller reads the answer itself: a present falsy
+# `reachable`, at the top level or inside a dict `output`, fails the poll as
+# DEGRADED (OPS-POLL-7). These tests stub only the sandbox seam, so the real
+# run_driver_action gate decides the run status and writes the stored output
+# the poller decodes.
+
+
+def _status_answer_stub(status_output):
+    """execute_driver_method stub: `status` answers `status_output` with
+    transport success; login and logout answer bare data."""
+
+    def _run(**kwargs):
+        if kwargs["action"] == "status":
+            return {"success": True, "output": status_output, "duration_ms": 2}
+        return {"success": True, "output": {"ok": True}, "duration_ms": 1}
+
+    return _run
+
+
+def _patch_status_answer(monkeypatch, status_output) -> None:
+    monkeypatch.setattr(ex_service, "load_driver", AsyncMock(return_value="/tmp/driver"))
+    monkeypatch.setattr(ex_service, "get_driver_metadata", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        ex_service,
+        "execute_driver_method",
+        MagicMock(side_effect=_status_answer_stub(status_output)),
+    )
+
+
+async def _poll_with_status_answer(
+    monkeypatch, status_output, *, consecutive_failures: int = 0, last_status: str = "UNKNOWN"
+) -> uuid.UUID:
+    device = _device_data()
+    device_id = uuid.UUID(device["id"])
+    await _existing_row(
+        device_id,
+        datetime.now(timezone.utc),
+        consecutive_failures=consecutive_failures,
+        last_status=last_status,
+    )
+    monkeypatch.setattr(health_scheduler, "fetch_device", AsyncMock(return_value=device))
+    monkeypatch.setattr(
+        health_scheduler, "fetch_template", AsyncMock(return_value=_template_data())
+    )
+    _patch_status_answer(monkeypatch, status_output)
+    await fire_poll(TestSessionLocal, device_id, 60)
+    return device_id
+
+
+async def _status_runs(device_id: uuid.UUID) -> list[ExecutionRun]:
+    async with TestSessionLocal() as db:
+        result = await db.execute(
+            select(ExecutionRun)
+            .where(ExecutionRun.device_id == device_id, ExecutionRun.action == "status")
+            .order_by(ExecutionRun.created_at)
+        )
+        return list(result.scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_fire_poll_status_reachable_false_marks_degraded(monkeypatch):
+    """The issue's case: login succeeds, then `status` answers unreachable."""
+    answer = {"reachable": False, "error": "connection refused"}
+    device_id = await _poll_with_status_answer(monkeypatch, answer)
+
+    (run,) = await _status_runs(device_id)
+    # The run-level rule from #370 is unchanged: the driver answered, so the
+    # run is SUCCESS and keeps the answer as its output.
+    assert run.status == "SUCCESS"
+    assert run.error is None
+    assert json.loads(run.output) == answer
+    async with TestSessionLocal() as db:
+        row = await db.get(DeviceHealthStatus, device_id)
+        assert row.last_status == "DEGRADED"
+        assert row.consecutive_failures == 1
+        assert row.last_run_id == run.id
+
+
+@pytest.mark.parametrize(
+    "status_output",
+    [
+        {"reachable": False},
+        {"reachable": 0},
+        {"reachable": ""},
+        {"reachable": None},
+        {"reachable": []},
+        {"reachable": False, "success": True, "output": {"version": "FRRouting"}},
+        # The Management shape the driver guide's example used before #1694.
+        {"success": True, "output": {"reachable": False}},
+        {"success": True, "output": {"reachable": 0}},
+        {"success": True, "output": {"reachable": ""}},
+        {"success": True, "output": {"reachable": None}},
+        {"success": True, "output": {"reachable": False}, "error": "banner mismatch"},
+        # Either place saying unreachable is enough.
+        {"reachable": True, "output": {"reachable": False}},
+        {"reachable": False, "output": {"reachable": True}},
+    ],
+    ids=repr,
+)
+@pytest.mark.asyncio
+async def test_fire_poll_status_falsy_reachable_fails_poll(monkeypatch, status_output):
+    device_id = await _poll_with_status_answer(monkeypatch, status_output)
+
+    (run,) = await _status_runs(device_id)
+    assert run.status == "SUCCESS"
+    async with TestSessionLocal() as db:
+        row = await db.get(DeviceHealthStatus, device_id)
+        assert row.last_status == "DEGRADED"
+        assert row.consecutive_failures == 1
+        assert row.last_run_id == run.id
+
+
+@pytest.mark.parametrize(
+    ("status_output", "stored_output"),
+    [
+        ({"reachable": True}, '{"reachable": true}'),
+        ({"reachable": 1}, '{"reachable": 1}'),
+        ({"reachable": "yes"}, '{"reachable": "yes"}'),
+        ({"reachable": True, "simulated": True}, '{"reachable": true, "simulated": true}'),
+        # Bare data with no `reachable` key: today's result is kept.
+        ({"ok": True}, '{"ok": true}'),
+        ({"version": "FRRouting 10.2"}, '{"version": "FRRouting 10.2"}'),
+        # `reachable` is read at the top level and in `output` only.
+        ({"data": {"reachable": False}}, '{"data": {"reachable": false}}'),
+        # Management shape reporting reachable, or no reachability at all.
+        (
+            {"success": True, "output": {"reachable": True}},
+            '{"success": true, "output": {"reachable": true}}',
+        ),
+        ({"success": True, "output": "text"}, '{"success": true, "output": "text"}'),
+        ({"success": True, "output": None}, '{"success": true, "output": null}'),
+        (
+            {"success": True, "output": [{"reachable": False}]},
+            '{"success": true, "output": [{"reachable": false}]}',
+        ),
+        # Empty output: run_driver_action stores None for a falsy return.
+        (None, None),
+        ({}, None),
+        ([], None),
+        # JSON that is not an object.
+        ([{"reachable": False}], '[{"reachable": false}]'),
+        ("reachable: false", '"reachable: false"'),
+        (42, "42"),
+    ],
+    ids=repr,
+)
+@pytest.mark.asyncio
+async def test_fire_poll_status_without_falsy_reachable_stays_healthy(
+    monkeypatch, status_output, stored_output
+):
+    device_id = await _poll_with_status_answer(
+        monkeypatch, status_output, consecutive_failures=0, last_status="HEALTHY"
+    )
+
+    (run,) = await _status_runs(device_id)
+    assert run.status == "SUCCESS"
+    # The stored text is what the poller decodes; pinning it shows which
+    # branch (no output, non-object JSON, object) each case exercises.
+    assert run.output == stored_output
+    async with TestSessionLocal() as db:
+        row = await db.get(DeviceHealthStatus, device_id)
+        assert row.last_status == "HEALTHY"
+        assert row.consecutive_failures == 0
+        assert row.last_run_id == run.id
+
+
+@pytest.mark.parametrize("stored_output", ["not json {", '{"reachable": false', ""])
+@pytest.mark.asyncio
+async def test_fire_poll_status_output_that_does_not_decode_stays_healthy(
+    monkeypatch, stored_output
+):
+    """Stored text that is not JSON keeps the run's verdict.
+
+    run_driver_action always stores `json.dumps` text or None, so this branch
+    cannot be reached through the sandbox seam; the status run is stubbed one
+    level up, with the stored text set directly.
+    """
+    device = _device_data()
+    device_id = uuid.UUID(device["id"])
+    await _existing_row(device_id, datetime.now(timezone.utc))
+    monkeypatch.setattr(health_scheduler, "fetch_device", AsyncMock(return_value=device))
+    monkeypatch.setattr(
+        health_scheduler, "fetch_template", AsyncMock(return_value=_template_data())
+    )
+    status_run = _make_run()
+    status_run.output = stored_output
+    monkeypatch.setattr(
+        health_scheduler,
+        "run_driver_action",
+        AsyncMock(side_effect=[_make_run(), status_run, _make_run()]),
+    )
+
+    await fire_poll(TestSessionLocal, device_id, 60)
+
+    async with TestSessionLocal() as db:
+        row = await db.get(DeviceHealthStatus, device_id)
+        assert row.last_status == "HEALTHY"
+        assert row.consecutive_failures == 0
+        assert row.last_run_id == status_run.id
+
+
+@pytest.mark.asyncio
+async def test_fire_poll_status_reachable_false_stages_bad_news_then_recovery(monkeypatch):
+    """At threshold - 1, an unreachable answer crosses the threshold (bad_news,
+    OPS-POLL-11); a later reachable answer resets the count (recovery)."""
+    threshold = settings.health_poll_max_consecutive_failures
+    device_id = await _poll_with_status_answer(
+        monkeypatch,
+        {"reachable": False, "error": "connection refused"},
+        consecutive_failures=threshold - 1,
+        last_status="DEGRADED",
+    )
+
+    rows = await _outbox_rows()
+    assert len(rows) == 1
+    bad_news = rows[0].payload
+    assert bad_news["transition_kind"] == "bad_news"
+    assert bad_news["old_status"] == "DEGRADED"
+    assert bad_news["new_status"] == "DEGRADED"
+    assert bad_news["consecutive_failures"] == threshold
+    (failed_run,) = await _status_runs(device_id)
+    assert bad_news["last_run_id"] == str(failed_run.id)
+
+    _patch_status_answer(monkeypatch, {"reachable": True})
+    await fire_poll(TestSessionLocal, device_id, 60)
+
+    rows = await _outbox_rows()
+    assert len(rows) == 2
+    recovery = next(r.payload for r in rows if r.payload["transition_kind"] == "recovery")
+    assert recovery["old_status"] == "DEGRADED"
+    assert recovery["new_status"] == "HEALTHY"
+    assert recovery["consecutive_failures"] == 0
+    async with TestSessionLocal() as db:
+        row = await db.get(DeviceHealthStatus, device_id)
+        assert row.last_status == "HEALTHY"
+        assert row.consecutive_failures == 0
