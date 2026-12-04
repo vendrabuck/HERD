@@ -263,6 +263,33 @@ def test_reference_recipe_survives_a_keyed_destroy(dry_run):
     assert by_ref["success"] is True
 
 
+# --- status answers the one status contract (issue #1694) ---
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_reference_recipe_status_answers_a_top_level_bool_reachable(dry_run):
+    """Every driver type answers status with a top-level bool `reachable`
+    (docs/DRIVERS.md, "The `status` contract"); the reference shape the model
+    is told to match must too, in both branches, or drafted recipes never
+    report reachability."""
+    driver = _reference_driver_cls()({"HERD_request_id": str(uuid.uuid4()), "dry_run": dry_run})
+    result = driver.status()
+    assert type(result["reachable"]) is bool
+    assert result["reachable"] is True
+    assert result.get("simulated", False) is dry_run
+
+
+def test_prompt_states_the_status_contract():
+    from app.services.recipe_author import RECIPE_SYSTEM_PROMPT
+
+    assert 'status returns a top-level "reachable": bool in every branch' in (
+        RECIPE_SYSTEM_PROMPT
+    )
+    assert 'except status, which reports {"reachable": False, "error": "..."}' in (
+        RECIPE_SYSTEM_PROMPT
+    )
+
+
 def test_reference_recipe_names_create_and_keyed_destroy_alike():
     request_id = str(uuid.uuid4())
     driver = _reference_driver_cls()({"HERD_request_id": request_id, "dry_run": True})
