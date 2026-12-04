@@ -383,6 +383,15 @@ What the execution service does with the answer:
   when the run is `SUCCESS`. A string such as `"false"` is not falsy, so it reads as
   reachable.
 
+A driver must not write to stdout, from any method: no `print`, and no logging handler
+bound to `sys.stdout`. The sandbox reads the method's answer from the child's stdout as
+one JSON document, so any other text there makes it unparsable and the run stores
+`{"raw_output": <everything on stdout>}` instead (CFG-SBX-7). Neither the run-level rule
+nor the health poll can then read your `success` or `reachable`: a `{"success": False}`
+answer runs `SUCCESS` and a `{"reachable": False}` answer reads `HEALTHY`. Send
+diagnostics to stderr (where Python's `logging` writes by default) or through
+`record_command`.
+
 ---
 
 ## Golden-transcript regression tests
