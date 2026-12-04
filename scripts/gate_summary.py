@@ -131,7 +131,8 @@ the current position; a pytest summary line printed by a test run with capturing
 (`-s`) counts. Captured output that no closing header follows hides every line after
 it up to the next make error line outside a nested session: the session's own
 result line after a captured section of a session run with `-rN` (no short test
-summary), so that session reads as having no result line, and, in a log cut inside
+summary), so that session reads as having no result line and every later pytest
+session of that phase is neither counted nor noted, and, in a log cut inside
 captured output and appended to, the appended run. A nested session cut off before
 its result line takes the outer session's result line as its own, and the outer
 session reads as having no result line. A `-q` session whose report starts with a
