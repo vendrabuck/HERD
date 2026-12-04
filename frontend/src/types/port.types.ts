@@ -5,6 +5,7 @@ export interface Port {
   template_id: string;
   template_name: string | null;
   template_icon: string | null;
+  exclusive: boolean;
   field_data: Record<string, unknown>;
   created_at: string;
   updated_at: string;

@@ -112,3 +112,12 @@ updates:
           - "version-update:semver-minor"
       # Bumped by hand with an e2e run; per-PR CI runs no e2e.
       - dependency-name: "selenium/standalone-chrome"
+      # The LDAP test directory stays on the 1.x line: the 2.x tags are a
+      # rewritten image that refuses infra/ldap-test's command, settings, and
+      # LDIF paths (the header of that compose file lists them). Per-PR CI did
+      # not start it when 2.6.15 arrived, so that PR (#1605) was green there and
+      # red in the nightly; ci.yml's integration job now boots the lab, so such
+      # a bump fails its own PR, and a move to 2.x is still made by hand.
+      - dependency-name: "osixia/openldap"
+        update-types:
+          - "version-update:semver-major"

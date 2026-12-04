@@ -1,5 +1,13 @@
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tanstack/react-query";
-import type { Group, GroupDetail, GroupCreate, GroupUpdate, GroupMember } from "@/types/group.types";
+import type {
+  Group,
+  GroupDetail,
+  GroupCreate,
+  GroupUpdate,
+  GroupMember,
+  MemberBulkAddResult,
+  MemberBulkRemoveResult,
+} from "@/types/group.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import apiClient from "./client";
 import { fetchAllPages } from "./paging";
@@ -50,8 +58,8 @@ async function bulkAddMembers({
 }: {
   groupId: string;
   userIds: string[];
-}): Promise<{ added: number; skipped: number }> {
-  const resp = await apiClient.post<{ added: number; skipped: number }>(
+}): Promise<MemberBulkAddResult> {
+  const resp = await apiClient.post<MemberBulkAddResult>(
     `/auth/groups/${groupId}/members/bulk`,
     { user_ids: userIds }
   );
@@ -64,8 +72,8 @@ async function bulkRemoveMembers({
 }: {
   groupId: string;
   userIds: string[];
-}): Promise<{ removed: number; not_found: number }> {
-  const resp = await apiClient.post<{ removed: number; not_found: number }>(
+}): Promise<MemberBulkRemoveResult> {
+  const resp = await apiClient.post<MemberBulkRemoveResult>(
     `/auth/groups/${groupId}/members/bulk-remove`,
     { user_ids: userIds }
   );

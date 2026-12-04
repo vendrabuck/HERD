@@ -73,12 +73,24 @@ export interface RecipeDryRunMethod {
   transcript: Record<string, unknown>[];
 }
 
+export interface RecipeSchemaReport {
+  present: boolean;
+  schema: Record<string, unknown> | null;
+  error: string | null;
+}
+
+export interface RecipeDryRunReport {
+  passed: boolean;
+  methods: RecipeDryRunMethod[];
+  error: string | null;
+}
+
 export interface RecipeValidationReport {
   valid: boolean;
   structural: RecipeValidationSection;
   policy: RecipeValidationSection;
-  schema: { present: boolean; schema: Record<string, unknown> | null; error: string | null };
-  dry_run: { passed: boolean; methods: RecipeDryRunMethod[]; error: string | null };
+  schema: RecipeSchemaReport;
+  dry_run: RecipeDryRunReport;
 }
 
 export interface RecipeDraftResponse {

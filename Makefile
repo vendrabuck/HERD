@@ -11,13 +11,14 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # explicitly. Add new repo-root packages or scripts here so they are linted and
 # format-checked locally and in CI. Today this is the seedtools seeding package
 # (issue #791), the CI image-vs-lock guard script (issue #593), the manual search
-# index generator (issue #1298), the CI change-scope classifier, all of tests/ (the e2e, integration, contract,
+# index generator (issue #1298), the CI change-scope classifier, the gate summary
+# script (issue #1664), all of tests/ (the e2e, integration, contract,
 # load, NOS lab, AI eval, and repo-root unit suites; issue #1557), the driver
 # packages under drivers/ (issue #1557), and the restarter with its tests
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -121,7 +122,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 # Self-documenting help is the default goal: a bare `make` prints the target list.
 .DEFAULT_GOAL := help
 
-.PHONY: help version gateway-url change-scope certs audit master master-quick master-clean everything everything-noload \
+.PHONY: help version gateway-url change-scope certs audit master master-quick master-clean everything everything-noload everything-withsummary \
 	up dev prod down build logs restart \
 	migrate test coverage \
 	$(addprefix test-,$(SERVICES)) \
@@ -459,6 +460,31 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 
 everything-noload:  ## everything minus the load-test tail (stack still seeded and left up)
 	$(MAKE) everything EVERYTHING_LOAD=0
+
+# The release gate plus a summary (issue #1664). It wraps `everything`; it is not a
+# copy of it. scripts/gate_summary.py runs `$(SUBMAKE) everything` as one child
+# process in a session of its own, passes every byte of its output through
+# unchanged, and then prints each phase with its status, wall time, and test counts,
+# the locust figures, and the total time, with the failing phase named first on a
+# red run. It exits with the gate's own status (128 plus N when the gate died by
+# signal N), so this target fails exactly when `everything` does, and it sends a
+# SIGINT, SIGTERM, SIGHUP, or SIGQUIT it gets on to the gate's whole process group
+# (stop guidance: docs/specs/DEVELOPMENT.md). A copy of the recipe would have to be kept
+# in step by hand, and the guards that pin the gate's shape read only `master` and
+# `everything`, so a copy would run unguarded; tests/unit/test_gate_summary_wiring.py
+# keeps the script's phase table and this recipe in step with `everything`.
+# The `everything` recipe is unchanged; ROOT_PY lists the script, so the format and
+# lint phases, `make lint`, and `make format` cover it.
+# No prerequisite: `everything` runs gate-clean itself. `$(SUBMAKE)`, not
+# `$(MAKE)`, so `make -n everything-withsummary` prints the command and starts
+# nothing; for the same reason make passes the inner make no jobserver, so
+# `make -j everything-withsummary` warns `jobserver unavailable: using -j1` and runs
+# the gate serially. `python3 -I`, not `uv run`: `uv run` syncs the environment, and
+# can rewrite uv.lock, before the gate's own `uv lock --check`; the script is stdlib
+# only (Python 3.10 or newer). Command-line variables reach the gate through
+# MAKEFLAGS, so `make everything-withsummary EVERYTHING_LOAD=0` runs the no-load gate.
+everything-withsummary:  ## everything, then a summary of each phase (tests, wall time), the load figures, and the total time
+	python3 -I scripts/gate_summary.py run -- $(SUBMAKE) everything
 
 # Public name for stopping a gate stack that a successful `make everything`
 # left running (master always tears its stack down itself). After gate-down,
@@ -923,8 +949,19 @@ LDAP_COMPOSE := docker compose -p herd-ldap-test -f infra/ldap-test/docker-compo
 HERD_TEST_LDAP_HOST ?= 127.0.0.1
 HERD_TEST_LDAP_PORT ?= 389
 
+# What every `up --wait` of a test lab (LDAP_COMPOSE, OIDC_COMPOSE, NOS_COMPOSE)
+# runs when it fails, before the recipe exits non-zero: print the lab's own
+# container logs. `up --wait` reports only `container ldap-test exited (1)`; the
+# reason is in the container's log, and a CI runner is gone by the time anyone
+# could read it (the 2026-12-03 nightly). $(1) names the lab, $(2) is its pinned
+# compose command. tests/unit/test_makefile_stack_lifecycle.py pins this
+# definition and fails on a lab `up` that is not written as
+# `up ... --wait ... || { $(call lab_start_failed,<lab>,$(<LAB>_COMPOSE)); exit 1; }`
+# (a `$(<LAB>_COMPOSE) down ...;` may sit before the `exit 1`).
+lab_start_failed = echo "$(1) did not start; its container log follows:"; $(2) logs --no-color --timestamps
+
 ldap-up:  ## Start the checked-in LDAP test server (infra/ldap-test), wait until seeded
-	HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) $(LDAP_COMPOSE) up -d --wait
+	HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) $(LDAP_COMPOSE) up -d --wait || { $(call lab_start_failed,LDAP test server,$(LDAP_COMPOSE)); exit 1; }
 	@echo "LDAP test server up on ldap://$(HERD_TEST_LDAP_HOST):$(HERD_TEST_LDAP_PORT)"
 
 # --remove-orphans is safe here (unlike the calls _gate-ldap-stack-tests used
@@ -993,7 +1030,7 @@ HERD_TEST_OIDC_HOST ?= $(if $(filter-out 0.0.0.0,$(GATEWAY_BIND)),$(GATEWAY_BIND
 HERD_TEST_OIDC_PORT ?= 5556
 
 oidc-up:  ## Start the checked-in OIDC test provider (infra/oidc-test, Dex), wait until it answers
-	HERD_GATEWAY_BIND=$(GATEWAY_BIND) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) $(OIDC_COMPOSE) up -d --wait
+	HERD_GATEWAY_BIND=$(GATEWAY_BIND) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) $(OIDC_COMPOSE) up -d --wait || { $(call lab_start_failed,OIDC test provider,$(OIDC_COMPOSE)); exit 1; }
 	@echo "OIDC test provider up: issuer http://oidc-test:5556/dex, published on $(HERD_TEST_OIDC_HOST):$(HERD_TEST_OIDC_PORT)"
 
 # --remove-orphans is safe for the reason it is in ldap-down: the project is
@@ -1044,7 +1081,7 @@ HERD_TEST_FRR_PORT ?= 2224
 
 nos-up:  ## Start the checked-in NOS test lab (infra/nos-test), wait until healthy
 	HERD_TEST_SRL_PORT=$(HERD_TEST_SRL_PORT) HERD_TEST_FRR_PORT=$(HERD_TEST_FRR_PORT) \
-		$(NOS_COMPOSE) up -d --build --wait
+		$(NOS_COMPOSE) up -d --build --wait || { $(call lab_start_failed,NOS test lab,$(NOS_COMPOSE)); exit 1; }
 	@echo "NOS test lab up: SR Linux ssh://$(HERD_TEST_SRL_HOST):$(HERD_TEST_SRL_PORT), FRR ssh://$(HERD_TEST_FRR_HOST):$(HERD_TEST_FRR_PORT)"
 
 nos-down:  ## Stop and remove the NOS test lab
@@ -1439,7 +1476,7 @@ _gate-ldap-stack-tests:
 	ldap_started=0; \
 	if ! docker ps --format '{{.Names}}' | grep -q '^ldap-test$$'; then \
 		echo "Starting infra/ldap-test (LDAP test server)..."; \
-		HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) $(LDAP_COMPOSE) up -d --wait; \
+		HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) $(LDAP_COMPOSE) up -d --wait || { $(call lab_start_failed,LDAP test server,$(LDAP_COMPOSE)); $(LDAP_COMPOSE) down -v; exit 1; }; \
 		ldap_started=1; \
 	else \
 		echo "LDAP test server already running; leaving it up afterward."; \
@@ -1560,7 +1597,7 @@ _gate-oidc-stack-tests:
 	oidc_started=0; \
 	if ! docker ps --format '{{.Names}}' | grep -q '^oidc-test$$'; then \
 		echo "Starting infra/oidc-test (OIDC test provider)..."; \
-		HERD_GATEWAY_BIND=$(GATEWAY_BIND) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) $(OIDC_COMPOSE) up -d --wait; \
+		HERD_GATEWAY_BIND=$(GATEWAY_BIND) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) $(OIDC_COMPOSE) up -d --wait || { $(call lab_start_failed,OIDC test provider,$(OIDC_COMPOSE)); $(OIDC_COMPOSE) down -v --remove-orphans; exit 1; }; \
 		oidc_started=1; \
 	else \
 		echo "OIDC test provider already running; leaving it up afterward."; \

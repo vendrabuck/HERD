@@ -10,6 +10,13 @@ from app.routers.executions import _require_internal_token, get_current_user_pay
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from tests._driver_audit import (
+    RAISED_MARKER,
+    RUN_RAISED_ERROR,
+    SandboxRecorder,
+    assert_text_stored_nowhere,
+)
+
 ADMIN_ID = str(uuid.uuid4())
 USER_ID = str(uuid.uuid4())
 DEVICE_ID = str(uuid.uuid4())
@@ -242,6 +249,52 @@ async def test_execute_driver_load_failure_never_returns_foreign_text(admin_clie
     body_text = resp.text
     assert sentinel not in body_text
     assert "Driver validation failed" not in body_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, raising",
+    [("/execute", "login"), ("/device-check", "login"), ("/device-check", "status")],
+    ids=["execute", "device_check_login", "device_check_status"],
+)
+async def test_a_raised_sandbox_call_is_answered_by_class_name_only(
+    admin_client, internal_client, route, raising
+):
+    """A manual run and a device check whose sandbox call raises answer the run's
+    error as `execution failed: SandboxCallRaised` (CFG-RUNSTATE-5), and the exception's
+    message is in neither that answer, the run list, nor any row."""
+    recorder = SandboxRecorder(raises=(raising,))
+    with (
+        patch(
+            "app.routers.executions.fetch_device",
+            side_effect=_mock_fetch_device(MOCK_DEVICE),
+        ),
+        patch(
+            "app.routers.executions.fetch_template",
+            side_effect=_mock_fetch_template(MOCK_TEMPLATE),
+        ),
+        patch(
+            "app.services.execution_service.load_driver",
+            new_callable=AsyncMock,
+            return_value="/tmp/driver",
+        ),
+        patch("app.services.execution_service.execute_driver_method", side_effect=recorder),
+    ):
+        body = {"device_id": DEVICE_ID, "user_id": USER_ID}
+        if route == "/execute":
+            body["action"] = "login"
+            resp = await admin_client.post(route, json=body)
+        else:
+            resp = await internal_client.post(route, json=body)
+    assert resp.status_code == (201 if route == "/execute" else 200), resp.text
+    assert recorder.of(raising), "the raising call was made"
+    assert (resp.json()["status"], resp.json()["error"]) == ("FAILED", RUN_RAISED_ERROR)
+    listed = await admin_client.get("/runs")
+    assert listed.status_code == 200
+    raised_runs = [r for r in listed.json()["items"] if r["action"] == raising]
+    assert [(r["status"], r["error"]) for r in raised_runs] == [("FAILED", RUN_RAISED_ERROR)]
+    assert RAISED_MARKER not in resp.text + listed.text
+    await assert_text_stored_nowhere(TestSessionLocal)
 
 
 async def _execute_with_load_failure(admin_client, load_driver_exc: Exception):

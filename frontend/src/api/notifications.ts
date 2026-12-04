@@ -35,6 +35,14 @@ export interface NotificationPreferencesUpdate {
   events?: Record<string, boolean>;
 }
 
+export interface UnreadCount {
+  count: number;
+}
+
+export interface MarkAllReadResponse {
+  updated: number;
+}
+
 export async function fetchNotifications(params?: {
   limit?: number;
   offset?: number;
@@ -47,7 +55,7 @@ export async function fetchNotifications(params?: {
 }
 
 export async function fetchUnreadCount(): Promise<number> {
-  const resp = await apiClient.get<{ count: number }>("/notifications/notifications/unread-count");
+  const resp = await apiClient.get<UnreadCount>("/notifications/notifications/unread-count");
   return resp.data.count;
 }
 
@@ -57,7 +65,7 @@ export async function markNotificationRead(id: string): Promise<Notification> {
 }
 
 export async function markAllNotificationsRead(): Promise<number> {
-  const resp = await apiClient.post<{ updated: number }>(
+  const resp = await apiClient.post<MarkAllReadResponse>(
     "/notifications/notifications/read-all",
   );
   return resp.data.updated;

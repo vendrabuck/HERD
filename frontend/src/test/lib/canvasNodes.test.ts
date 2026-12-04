@@ -75,6 +75,8 @@ function fullDevice(id: string): Device {
     exclusive: true,
     driver_id: "driver-1",
     driver_name: "mock_l1",
+    driver_sha256: null,
+    driver_filename: null,
     connection_type: "Layer 3 Switch",
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",

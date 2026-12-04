@@ -52,6 +52,8 @@ const DEVICE_TEMPLATE: DeviceTemplate = {
   template_type: "device",
   driver_id: "drv-ios",
   driver_name: "cisco_ios",
+  driver_sha256: null,
+  driver_filename: null,
   connection_type: "management",
   hypervisor_id: null,
   exclusive: true,
@@ -63,6 +65,7 @@ const DEVICE_TEMPLATE: DeviceTemplate = {
   sections: SECTIONS,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
+  modified_by: null,
   poll_interval_seconds: 60,
 };
 
@@ -72,6 +75,8 @@ const DYNAMIC_TEMPLATE: DeviceTemplate = {
   template_type: "dynamic",
   driver_id: "drv-recipe",
   driver_name: "proxmox_vm",
+  driver_sha256: null,
+  driver_filename: null,
   connection_type: "hypervisor",
   hypervisor_id: "hv-1",
   exclusive: true,
@@ -83,6 +88,7 @@ const DYNAMIC_TEMPLATE: DeviceTemplate = {
   sections: SECTIONS,
   created_at: "2026-01-02T00:00:00Z",
   updated_at: "2026-01-02T00:00:00Z",
+  modified_by: null,
   poll_interval_seconds: null,
 };
 

@@ -15,6 +15,7 @@ import io
 import json
 import tarfile
 import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -227,6 +228,99 @@ def test_missing_metadata_fails_policy():
     assert report["valid"] is False
 
 
+def test_metadata_the_json_parser_refuses_reports_the_parser_message():
+    """The parse position is the drafting loop's repair signal, so a JSON syntax error
+    keeps the parser's message."""
+    report = run(good_package_b64(**{"driver_metadata.json": "{not json"}))
+    assert report["policy"]["errors"] == [
+        "driver_metadata.json failed to parse: "
+        "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+    ]
+    assert report["valid"] is False
+
+
+# A metadata file that is not UTF-8, one nested deeper than the JSON parser allows
+# (built as a string, so the test never builds the deep object), and a directory in
+# the file's place: each is reported by class name, with the exception's text in the
+# log message and not in the report.
+_UNREADABLE_METADATA = [
+    pytest.param(
+        {"driver_metadata.json": b"\xff\xfe{}"},
+        "UnicodeDecodeError",
+        "codec can't decode",
+        id="not_utf8",
+    ),
+    pytest.param(
+        {"driver_metadata.json": "[" * 100_000 + "]" * 100_000},
+        "RecursionError",
+        "maximum recursion depth",
+        id="nested_too_deep",
+    ),
+    pytest.param(
+        {"driver_metadata.json/": ""},
+        "IsADirectoryError",
+        "Is a directory",
+        id="a_directory",
+    ),
+]
+
+
+def _package_with(files: dict[str, str | bytes]) -> str:
+    return make_package_b64({"driver.py": GOOD_DRIVER, **files})
+
+
+@pytest.mark.parametrize("files, class_name, text", _UNREADABLE_METADATA)
+def test_metadata_that_cannot_be_read_is_reported_by_class_name(files, class_name, text, caplog):
+    with caplog.at_level("WARNING", logger="app.services.package_validator"):
+        report = run(_package_with(files))
+
+    assert report["valid"] is False
+    assert report["structural"] == {"passed": True, "errors": []}
+    assert report["policy"]["errors"] == [f"driver_metadata.json failed to parse: {class_name}"]
+    assert report["dry_run"]["error"] == "not run"
+    serialized = json.dumps(report)
+    assert text not in serialized
+    assert tempfile.gettempdir() not in serialized
+    (logged,) = [r.getMessage() for r in caplog.records if class_name in r.getMessage()]
+    assert text in logged
+
+
+@pytest.mark.parametrize(
+    "files, structural, policy",
+    [
+        pytest.param(
+            {"driver.py": GOOD_DRIVER, "helper.py/": ""},
+            [],
+            ["helper.py: failed to parse: IsADirectoryError"],
+            id="helper_py",
+        ),
+        pytest.param(
+            {"driver.py/": ""},
+            ["driver.py failed to parse: IsADirectoryError"],
+            ["driver.py: failed to parse: IsADirectoryError"],
+            id="driver_py",
+        ),
+    ],
+)
+def test_a_python_file_that_cannot_be_read_is_reported_by_class_name(
+    files, structural, policy, caplog
+):
+    """A `.py` path that is a directory fails its read with an OSError: both sections
+    report the class name, and the text goes to one log message per file."""
+    package = make_package_b64({**files, "driver_metadata.json": json.dumps(GOOD_METADATA)})
+    with caplog.at_level("WARNING", logger="app.services.package_validator"):
+        report = run(package)
+
+    assert report["valid"] is False
+    assert report["structural"]["errors"] == structural
+    assert report["policy"]["errors"] == policy
+    serialized = json.dumps(report)
+    assert "Is a directory" not in serialized
+    assert tempfile.gettempdir() not in serialized
+    (logged,) = [r.getMessage() for r in caplog.records if "IsADirectoryError" in r.getMessage()]
+    assert "Is a directory" in logged
+
+
 def test_supports_dry_run_false_fails_policy():
     meta = dict(GOOD_METADATA, supports_dry_run=False)
     report = run(good_package_b64(**{"driver_metadata.json": json.dumps(meta)}))
@@ -374,6 +468,100 @@ def test_recipe_that_cannot_destroy_without_instance_ref_fails_validation(
     assert by_action[KEYED_DESTROY_STEP]["error"] == expected_error
     assert report["dry_run"]["passed"] is False
     assert report["valid"] is False
+
+
+# --- every lifecycle step calls the sandbox with the exact arguments (CFG-VAL-6) ---
+
+
+# The made-up context every step receives, written out but for its per-validation
+# request id.
+VALIDATION_CONTEXT = {
+    "HERD_endpoint": "https://hypervisor.invalid:8006",
+    "HERD_username": "herd-validation",
+    "HERD_password": "herd-validation-credential",
+    "HERD_name": "herd-validation-instance",
+    "HERD_image": "validation-image",
+    "HERD_cpu": 1,
+    "HERD_memory_mb": 512,
+}
+
+
+@pytest.mark.parametrize("failing", [None, "status"], ids=["all_pass", "status_fails"])
+def test_every_lifecycle_step_runs_as_a_dry_run_with_the_step_timeout_and_password_keys(
+    monkeypatch, failing
+):
+    """Each of the six steps reaches the sandbox with exactly these keywords: one
+    package path for every step, dry_run true, the VALIDATE_DRY_RUN_TIMEOUT_SECONDS
+    setting as its timeout (set here to a value no other timeout has), the package's
+    metadata, the made-up context with one request id for the whole validation, its
+    password as a password key, the step's instance_ref argument, no ports, and the
+    sandbox's own dependency install left on. A step the sandbox fails is reported
+    failed with the sandbox's error, the report is invalid, and the remaining steps
+    still run with the same keywords."""
+    import inspect
+
+    from app.services import package_validator
+    from app.services.driver_sandbox import execute_driver_method
+
+    monkeypatch.setattr(settings, "validate_dry_run_timeout_seconds", 7)
+    signature = inspect.signature(execute_driver_method)
+    calls = []
+
+    def spy(*args, **kwargs):
+        # Every parameter with its default applied, so a dropped keyword shows up.
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        calls.append(dict(bound.arguments))
+        if bound.arguments["action"] == failing:
+            return {
+                "success": False,
+                "output": None,
+                "error": "status refused by the sandbox",
+                "duration_ms": 5,
+            }
+        return execute_driver_method(*args, **kwargs)
+
+    with patch.object(package_validator, "execute_driver_method", side_effect=spy):
+        report = run(good_package_b64())
+
+    methods = {m["action"]: m for m in report["dry_run"]["methods"]}
+    ref = methods["create_instance"]["output"]["instance_ref"]
+    assert [(c["action"], c["method_kwargs"]) for c in calls] == [
+        ("login", None),
+        ("create_instance", None),
+        ("status", None),
+        ("destroy_instance", {"instance_ref": ref}),
+        ("destroy_instance", {"instance_ref": None}),
+        ("logout", None),
+    ]
+    driver_path = calls[0]["driver_path"]
+    request_id = calls[0]["context"]["HERD_request_id"]
+    assert isinstance(driver_path, str) and str(uuid.UUID(request_id)) == request_id
+    for c in calls:
+        assert c == {
+            "driver_path": driver_path,
+            "action": c["action"],
+            "context": {**VALIDATION_CONTEXT, "HERD_request_id": request_id},
+            "port_a": None,
+            "port_b": None,
+            "method_kwargs": c["method_kwargs"],
+            "timeout": 7,
+            "dry_run": True,
+            "driver_metadata": GOOD_METADATA,
+            "password_keys": {"HERD_password"},
+            "install_dependencies": True,
+        }
+    if failing is None:
+        assert report["valid"] is True
+        assert all(m["passed"] for m in report["dry_run"]["methods"])
+    else:
+        assert report["valid"] is False
+        assert report["dry_run"]["passed"] is False
+        assert (methods["status"]["passed"], methods["status"]["error"]) == (
+            False,
+            "status refused by the sandbox",
+        )
+        assert [m["action"] for m in report["dry_run"]["methods"] if not m["passed"]] == ["status"]
 
 
 # --- the validator judges by the consumer's rule (issue #937 review) ---
@@ -648,6 +836,27 @@ async def test_route_returns_red_report_not_error_for_broken_package(client):
     assert (
         "Driver class is missing required method: create_instance" in (data["structural"]["errors"])
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("files, class_name, text", _UNREADABLE_METADATA[:2])
+async def test_route_returns_red_report_for_metadata_that_cannot_be_decoded(
+    client, files, class_name, text
+):
+    """Metadata the validator cannot decode answers the ordinary failing report."""
+    resp = await client.post(
+        "/internal/validate-package",
+        json={"package_b64": _package_with(files)},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["valid"] is False
+    assert data["policy"] == {
+        "passed": False,
+        "errors": [f"driver_metadata.json failed to parse: {class_name}"],
+    }
+    assert text not in resp.text
 
 
 # --- driver.py is read once, as bytes, and both sections judge that one parse (#1179) ---

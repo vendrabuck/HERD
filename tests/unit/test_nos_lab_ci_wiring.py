@@ -15,6 +15,20 @@ as well: the L2 feature suite reuses the nos-lab-* devices `make seed-nos`
 creates, so it must come after the seeded e2e pass, and it holds real
 reservations over real devices, so it must come before the locust load test
 rather than racing it for the same ports.
+
+The LDAP and OIDC test labs are pinned here too, in ci.yml's `integration` job
+(a required check), so a change that breaks a lab start, such as the
+osixia/openldap 2.6.15 bump of PR #1605, fails its own PR instead of only the
+nightly. For each lab the job has exactly one step whose `run` is exactly
+`make ldap-up` (`make oidc-up`) and exactly one later step whose `run` is
+exactly `make ldap-down` (`make oidc-down`); the start has no
+`continue-on-error` and its condition is the two conjuncts `!cancelled()` and
+the full-run condition, so it runs in every full run after a red earlier step
+too; the stop's condition is `always()` and the full-run condition. Limits: the
+conjuncts are compared as text after `${{ }}` is cut, so an equivalent
+condition written another way is refused, and a condition with `||` counts as
+no conjunct; what the targets do is pinned by
+tests/unit/test_makefile_stack_lifecycle.py, not here.
 """
 
 from __future__ import annotations
@@ -22,6 +36,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -201,3 +216,119 @@ def test_nightly_collects_stack_diagnostics_after_the_feature_tests():
     diagnostics = _step_index(steps, "make _collect-stack-diagnostics")
     assert feature < diagnostics
     assert steps[diagnostics].get("if") == "failure()"
+
+
+# --- the LDAP and OIDC labs boot on every PR ---
+
+PR_LABS = {
+    "ldap": ("make ldap-up", "make ldap-down"),
+    "oidc": ("make oidc-up", "make oidc-down"),
+}
+FULL_RUN = "steps.scope.outputs.mode != 'docs-only'"
+
+
+def _conjuncts(step: dict) -> set[str]:
+    condition = str(step.get("if", "")).strip()
+    if condition.startswith("${{") and condition.endswith("}}"):
+        condition = condition[3:-2].strip()
+    if not condition or "||" in condition:
+        return set()
+    return {part.strip() for part in condition.split("&&")}
+
+
+def pr_lab_problems(steps: list[dict]) -> list[str]:
+    """Why the integration job's `steps` would not boot and stop each lab on every PR."""
+    problems = []
+    for lab, (start_run, stop_run) in PR_LABS.items():
+        starts = [
+            i for i, step in enumerate(steps) if str(step.get("run", "")).strip() == start_run
+        ]
+        stops = [i for i, step in enumerate(steps) if str(step.get("run", "")).strip() == stop_run]
+        if len(starts) != 1 or len(stops) != 1:
+            problems.append(
+                f"{lab}: {len(starts)} steps run exactly `{start_run}` and "
+                f"{len(stops)} run exactly `{stop_run}`; one of each is required"
+            )
+            continue
+        start, stop = steps[starts[0]], steps[stops[0]]
+        if start.get("continue-on-error"):
+            problems.append(f"{lab}: `{start_run}` may fail without failing the job")
+        if _conjuncts(start) != {"!cancelled()", FULL_RUN}:
+            problems.append(f"{lab}: `{start_run}` does not run as `!cancelled() && {FULL_RUN}`")
+        if stops[0] < starts[0]:
+            problems.append(f"{lab}: `{stop_run}` runs before `{start_run}`")
+        if _conjuncts(stop) != {"always()", FULL_RUN}:
+            problems.append(f"{lab}: `{stop_run}` does not run as `always() && {FULL_RUN}`")
+    return problems
+
+
+def _integration_steps() -> list[dict]:
+    return yaml.safe_load(CI_WORKFLOW_PATH.read_text())["jobs"]["integration"]["steps"]
+
+
+def test_ci_integration_job_boots_and_stops_the_ldap_and_oidc_labs():
+    assert pr_lab_problems(_integration_steps()) == []
+
+
+def _named(steps: list[dict], run: str) -> dict:
+    return next(step for step in steps if str(step.get("run", "")).strip() == run)
+
+
+def _drop_start(steps):
+    steps.remove(_named(steps, "make oidc-up"))
+
+
+def _swallow_start(steps):
+    _named(steps, "make ldap-up")["run"] = "make ldap-up || true"
+
+
+def _optional_start(steps):
+    _named(steps, "make oidc-up")["continue-on-error"] = True
+
+
+def _start_only_on_success(steps):
+    _named(steps, "make ldap-up")["if"] = f"${{{{ {FULL_RUN} }}}}"
+
+
+def _start_in_docs_only_mode(steps):
+    _named(steps, "make oidc-up")["if"] = "${{ !cancelled() }}"
+
+
+def _stop_only_on_success(steps):
+    _named(steps, "make ldap-down")["if"] = f"${{{{ {FULL_RUN} }}}}"
+
+
+def _stop_before_start(steps):
+    stop = _named(steps, "make oidc-down")
+    steps.remove(stop)
+    steps.insert(steps.index(_named(steps, "make oidc-up")), stop)
+
+
+def _second_start(steps):
+    steps.append(dict(_named(steps, "make ldap-up")))
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _drop_start,
+        _swallow_start,
+        _optional_start,
+        _start_only_on_success,
+        _start_in_docs_only_mode,
+        _stop_only_on_success,
+        _stop_before_start,
+        _second_start,
+    ],
+)
+def test_pr_lab_scan_refuses_a_broken_job(mutate):
+    steps = _integration_steps()
+    mutate(steps)
+    assert pr_lab_problems(steps), mutate.__name__
+
+
+def test_pr_lab_scan_accepts_an_honest_rewrite():
+    steps = _integration_steps()
+    _named(steps, "make ldap-up")["if"] = "!cancelled() && steps.scope.outputs.mode != 'docs-only'"
+    _named(steps, "make oidc-down")["name"] = "Tear down the OIDC lab"
+    assert pr_lab_problems(steps) == []

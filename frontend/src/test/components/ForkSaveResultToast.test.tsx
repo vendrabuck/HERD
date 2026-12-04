@@ -9,10 +9,12 @@ const RESULT: ForkSaveResult = {
   fork_id: "f-1",
   version_number: 2,
   released: [
-    { device_a_id: "aaaaaaaa1111", port_a: "eth1", device_b_id: "bbbbbbbb2222", port_b: "eth2", layer: "L2" },
+    { device_a_id: "aaaaaaaa1111", port_a: "eth1", device_b_id: "bbbbbbbb2222", port_b: "eth2", layer: "L2",
+      physical_connection_id: null, edge_key: null },
   ],
   built: [
-    { device_a_id: "aaaaaaaa1111", port_a: "eth1", device_b_id: "cccccccc3333", port_b: "eth3", layer: "L3" },
+    { device_a_id: "aaaaaaaa1111", port_a: "eth1", device_b_id: "cccccccc3333", port_b: "eth3", layer: "L3",
+      physical_connection_id: null, edge_key: null },
   ],
   unchanged_count: 4,
 };
@@ -185,6 +187,8 @@ describe("ForkSaveResultToast layer summary (issue #1321)", () => {
     device_b_id: "bbbbbbbb2222",
     port_b: "eth2",
     layer,
+    physical_connection_id: null,
+    edge_key: null,
   });
 
   function summary(result: ForkSaveResult): string[] {

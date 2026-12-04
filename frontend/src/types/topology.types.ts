@@ -16,6 +16,16 @@ export interface L3RouteIntent {
   virtual_router: string | null;
 }
 
+// One resolved route of a reservation fork (cabling's ForkL3RouteResponse,
+// ReservationFork.l3_routes): the canvas intent's own fields plus the switch
+// it belongs to and the inventory config version its save-time validation
+// judged it against (null for a route written at activation, which never
+// validates).
+export interface ForkL3Route extends L3RouteIntent {
+  device_id: string;
+  validated_config_version_id: string | null;
+}
+
 export interface DeviceNodeData extends Record<string, unknown> {
   device: Device;
   label: string;
@@ -103,14 +113,23 @@ export type DynamicPlaceholderNode = Node<DynamicPlaceholderNodeData, "dynamicPl
 export type NetworkElementNode = Node<NetworkElementNodeData, "networkElementNode">;
 export type LayerEdge = Edge<LayerEdgeData>;
 
-export interface Topology {
+// One row of GET /cabling/topologies (cabling's TopologyResponse). A list row
+// carries no canvas: only TopologyDetail does (issue #1322).
+export interface TopologyListItem {
   id: string;
   name: string;
   created_by: string;
   owner_name: string;
   created_at: string;
   updated_at: string;
-  canvas_data?: CanvasData | null;
+  modified_by: string | null;
+}
+
+// cabling's TopologyDetail: what every single-topology route answers (GET,
+// POST, PUT, clone, version restore, template instantiate). canvas_data is
+// null for a topology saved without one.
+export interface TopologyDetail extends TopologyListItem {
+  canvas_data: CanvasData | null;
 }
 
 export interface CanvasData {
