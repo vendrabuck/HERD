@@ -115,8 +115,9 @@ updates:
       # The LDAP test directory stays on the 1.x line: the 2.x tags are a
       # rewritten image that refuses infra/ldap-test's command, settings, and
       # LDIF paths (the header of that compose file lists them). Per-PR CI never
-      # starts it, so a major PR is green there and red in the nightly and the
-      # gates, as 2.6.15 was (PR #1605). A move to 2.x is made by hand.
+      # starts it, so a major PR is green there and red in the nightly (and in
+      # any gate), as 2.6.15 was in the nightly (PR #1605). A move to 2.x is
+      # made by hand.
       - dependency-name: "osixia/openldap"
         update-types:
           - "version-update:semver-major"
