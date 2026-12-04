@@ -71,9 +71,15 @@ Beyond those:
   order, so the skip header must stay right after the load header in the table);
   the script run by a target that `everything` calls or lists as a prerequisite
   (only the two gate recipes are read); a variable assigned by `define`, by a
-  pattern-specific or target-specific assignment, or by `$(eval ...)`, which also
-  means a rule line made by `$(eval ...)` or a target list using a function
-  (`$(addprefix ...)`) is not read as naming the wrapper;
+  pattern-specific or target-specific assignment, or by `$(eval ...)` (the lines of
+  a `define` ... `endef` block are not read as assignments either, the way make
+  reads them), which also means a rule line that `$(eval ...)` makes from a
+  variable's value (`$(eval $(RULE))`) or a target list using a function
+  (`$(addprefix ...)`) is not read as naming the wrapper. A line that spells a rule
+  out is read as one wherever it stands: `$(eval everything-withsummary: gate-clean)`
+  is a rule line whose first target is the word `$(eval`, and a rule-shaped line in
+  the body of a `define` block is read as a rule line too (whether or not anything
+  evaluates the block), so either fails when it names the wrapper;
 - not checked: which results each phase prints (the table's `expects`), and that a
   header's run-time text matches its title once make expands it (the unit tests in
   tests/unit/test_gate_summary.py run the parser over recorded gate output for that);
@@ -118,6 +124,14 @@ _SHELL_DOLLAR = "\x00"
 _MAKE_ASSIGNMENT = re.compile(
     r"^(?:(?:export|override)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(::?=|:::=|\?=|\+=|!=|=)\s*(.*)$"
 )
+# A `define` that opens a block at make level, behind any `export`, `override`, or
+# `private` (`define := x` assigns a variable named `define`); inside a block, a bare
+# `define` that nests and the `endef` that closes.
+_DEFINE = re.compile(
+    r"^\s*(?:(?:export|override|private)\s+)*define(?:[ \t]|$)(?!\s*(?:::?=|:::=|[?+!]?=))"
+)
+_DEFINE_IN_BODY = re.compile(r"^\s*define(?:[ \t]|$)")
+_ENDEF = re.compile(r"^\s*endef(?:[ \t]|$)")
 
 
 def recipe_headers(makefile_text: str, target: str) -> list[str]:
@@ -267,11 +281,35 @@ def wrapper_problems(makefile_text: str) -> list[str]:
     return problems
 
 
+def _outside_define_blocks(makefile_text: str) -> list[str]:
+    """The logical make-level lines that are not in a `define` ... `endef` block, whose
+    body make stores as a variable's text and never reads as assignments. GNU make's
+    own reading of a body (read.c, `do_define`): a line that starts with a tab is
+    neither; a first word of exactly `define` nests one level, so its `endef` does not
+    end the block, while a prefixed `override define` or `export define` in a body
+    does not nest; `endef` is matched before comments are cut, so `endef#x` ends
+    nothing."""
+    joined = makefile_text.replace("\\\n", " ")
+    raw = joined.splitlines()
+    kept, depth = [], 0
+    for number, line in _make_lines(joined):
+        if depth:
+            if _DEFINE_IN_BODY.match(raw[number - 1]):
+                depth += 1
+            elif _ENDEF.match(raw[number - 1]):
+                depth -= 1
+        elif _DEFINE.match(line):
+            depth = 1
+        else:
+            kept.append(line)
+    return kept
+
+
 def make_variables(makefile_text: str) -> dict[str, str]:
     """The make-level variable assignments of a Makefile (`+=` appends, `?=` sets only
-    an unset variable), by name."""
+    an unset variable), by name. A line inside a `define` block is not one."""
     values: dict[str, str] = {}
-    for line in _logical_make_lines(makefile_text):
+    for line in _outside_define_blocks(makefile_text):
         if _TARGET_SPECIFIC.match(line):
             continue
         match = _MAKE_ASSIGNMENT.match(line)
@@ -628,6 +666,12 @@ OTHER_RULES = "rule lines other than its own one name everything-withsummary as 
         "help everything-withsummary:\n",
         "WRAPPED := everything-withsummary\nhelp $(WRAPPED): gate-clean\n",
         "everything-withsummary: %-withsummary: gate-%\n",
+        # make adds the prerequisite of a rule an `$(eval ...)` spells out; the scan
+        # reads the line as a rule whose first target is the word `$(eval`.
+        "$(eval everything-withsummary: gate-clean)\n",
+        "$(eval help everything-withsummary: gate-clean)\n",
+        # A rule-shaped line in a `define` body is read as one, evaluated or not.
+        "define WRAPPED_RULE\neverything-withsummary: gate-clean\nendef\n$(eval $(WRAPPED_RULE))\n",
     ],
 )
 def test_another_rule_line_naming_the_wrapper_among_its_targets_fails(added):
@@ -677,10 +721,33 @@ def test_text_that_only_mentions_the_wrapper_is_not_a_rule_for_it(added):
         ("SUBMAKE := $(MAKE) -i\n", "$(MAKE) -i"),
         # `?=` sets only an unset variable: make keeps `true`.
         ("SUBMAKE := true\nSUBMAKE ?= $(MAKE)\n", "true"),
+        # A `define` body is a variable's text, never an assignment: make keeps `true`,
+        # behind any prefix, through a nested block, and past an `endef` make does not
+        # read as one (a tab in front, or `#` right after the word).
+        ("SUBMAKE := true\ndefine NOTE\nSUBMAKE := $(MAKE)\nendef\n", "true"),
+        ("SUBMAKE := true\noverride define NOTE\nSUBMAKE := $(MAKE)\nendef\n", "true"),
+        ("SUBMAKE := true\nexport define NOTE =\nSUBMAKE := $(MAKE)\nendef\n", "true"),
+        ("SUBMAKE := true\nprivate define NOTE\nSUBMAKE := $(MAKE)\nendef\n", "true"),
+        (
+            "SUBMAKE := true\ndefine OUTER\ndefine INNER\nendef\nSUBMAKE := $(MAKE)\nendef\n",
+            "true",
+        ),
+        ("SUBMAKE := true\ndefine NOTE\n\tendef\nSUBMAKE := $(MAKE)\nendef\n", "true"),
+        ("SUBMAKE := true\ndefine NOTE\nendef#x\nSUBMAKE := $(MAKE)\nendef\n", "true"),
+        # A prefixed `define` in a body does not nest, so the first `endef` ends the
+        # block; `define := 3` assigns a variable named `define` and opens no block.
+        ("define OUTER\nexport define INNER\nendef\nSUBMAKE := true\n", "true"),
+        ("define := 3\nSUBMAKE := true\n", "true"),
         # Honest spellings of the same make, and a `?=` that changes nothing.
         ("SUBMAKE ?= true\n", None),
         ("SUBMAKE = $(MAKE)\n", None),
         ("SUBMAKE := ${MAKE}\n", None),
+        # An honest `define` block elsewhere, whatever its body says.
+        ("define NOTE\nSUBMAKE := true\nendef\n", None),
+        ("export define NOTE\nSUBMAKE := true\nendef\n", None),
+        ("override define NOTE :=\nSUBMAKE := true\nendef\n", None),
+        ("define OUTER\ndefine INNER\nendef\nSUBMAKE := true\nendef\n", None),
+        ("  define NOTE # a note\nSUBMAKE := true\n  endef # done\n", None),
     ],
 )
 def test_submake_must_be_the_make_that_runs_the_wrapper(added, value):
