@@ -91,9 +91,24 @@ const SAMPLE_HYPERVISORS = [
 ];
 
 const SAMPLE_SECRETS = [
-  { id: "s1", name: "proxmox-cred", type: "password", description: null, key_version: 1, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
-  { id: "s2", name: "vsphere-cred", type: "password", description: null, key_version: 1, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
+  { id: "s1", name: "proxmox-cred", type: "password", description: null, managed_by: null, key_version: 1, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
+  { id: "s2", name: "vsphere-cred", type: "password", description: null, managed_by: null, key_version: 1, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
 ];
+
+// Issue #1650: a webhook signing key the integration service manages.
+const MANAGED_SECRET = {
+  id: "m1",
+  name: "webhook-signing-key-abc",
+  type: "token",
+  description: null,
+  managed_by: "integration",
+  key_version: 1,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+};
+
+const optionValues = (select: HTMLSelectElement) =>
+  Array.from(select.options).map((o) => ({ value: o.value, disabled: o.disabled }));
 
 describe("HypervisorsPage", () => {
   beforeEach(() => {
@@ -386,6 +401,95 @@ describe("HypervisorsPage", () => {
     expect(
       screen.queryByText(/references a secret that no longer exists/),
     ).not.toBeInTheDocument();
+  });
+
+  // Issue #1650: a secret a service manages is never offered as a credential.
+  // Any manager counts, not only the one the UI knows today.
+
+  it.each(["integration", "another-service"])(
+    "the register picker never offers a secret managed by %s",
+    (managedBy) => {
+      mockUseSecrets.mockReturnValue({
+        data: [{ ...MANAGED_SECRET, managed_by: managedBy }, ...SAMPLE_SECRETS],
+      });
+      render(<HypervisorsPage />);
+      fireEvent.click(screen.getByRole("button", { name: "Register Hypervisor" }));
+      const select = screen.getByLabelText("Secret") as HTMLSelectElement;
+      expect(optionValues(select)).toEqual([
+        { value: "", disabled: false },
+        { value: "s1", disabled: false },
+        { value: "s2", disabled: false },
+      ]);
+      expect(screen.queryByText(/webhook-signing-key-abc/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("the edit picker of another hypervisor never offers a managed secret", () => {
+    mockUseSecrets.mockReturnValue({ data: [...SAMPLE_SECRETS, MANAGED_SECRET] });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    const select = screen.getByLabelText("Secret") as HTMLSelectElement;
+    expect(optionValues(select).map((o) => o.value)).toEqual(["", "s1", "s2"]);
+  });
+
+  it("only managed secrets: nothing is offered and the page says why", () => {
+    mockUseSecrets.mockReturnValue({ data: [MANAGED_SECRET] });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Register Hypervisor" }));
+    const select = screen.getByLabelText("Secret") as HTMLSelectElement;
+    expect(optionValues(select)).toEqual([{ value: "", disabled: false }]);
+    expect(screen.getByText(/Every secret is managed by a service/)).toBeInTheDocument();
+    expect(screen.queryByText(/No secrets exist yet/)).not.toBeInTheDocument();
+  });
+
+  const POINTS_AT_MANAGED = {
+    ...SAMPLE_HYPERVISORS[0],
+    id: "h4",
+    name: "Legacy HV",
+    secret_id: "m1",
+  };
+
+  it("a hypervisor already pointing at a managed secret keeps it as a disabled current choice", async () => {
+    mockUsePaginatedHypervisors.mockReturnValue({
+      data: { items: [POINTS_AT_MANAGED], total: 1 },
+      isLoading: false,
+    });
+    mockUseSecrets.mockReturnValue({ data: [...SAMPLE_SECRETS, MANAGED_SECRET] });
+    render(<HypervisorsPage />);
+    // Listed by name, not as a deleted secret.
+    expect(within(screen.getByRole("table")).getByText("webhook-signing-key-abc")).toBeInTheDocument();
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    const select = screen.getByLabelText("Secret") as HTMLSelectElement;
+    expect(select.value).toBe("m1");
+    expect(optionValues(select)).toEqual([
+      { value: "", disabled: false },
+      { value: "m1", disabled: true },
+      { value: "s1", disabled: false },
+      { value: "s2", disabled: false },
+    ]);
+    expect(screen.getByText(/uses a secret the integration service manages/)).toBeInTheDocument();
+    expect(screen.queryByText(/no longer exists/)).not.toBeInTheDocument();
+    // Saving without choosing another keeps the stored reference.
+    clickSubmit("Save");
+    await waitFor(() =>
+      expect(mockUpdateHypervisor.mutateAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "h4", data: expect.objectContaining({ secret_id: "m1" }) }),
+      ),
+    );
+  });
+
+  it("choosing another secret replaces the managed one and the disabled choice goes", () => {
+    mockUsePaginatedHypervisors.mockReturnValue({
+      data: { items: [POINTS_AT_MANAGED], total: 1 },
+      isLoading: false,
+    });
+    mockUseSecrets.mockReturnValue({ data: [...SAMPLE_SECRETS, MANAGED_SECRET] });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    const select = screen.getByLabelText("Secret") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "s1" } });
+    expect(optionValues(select).map((o) => o.value)).toEqual(["", "s1", "s2"]);
+    expect(screen.queryByText(/service manages/)).not.toBeInTheDocument();
   });
 
   // Issue #1053: the hypervisor's device group decides who may book its
