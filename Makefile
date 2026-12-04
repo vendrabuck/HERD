@@ -923,8 +923,17 @@ LDAP_COMPOSE := docker compose -p herd-ldap-test -f infra/ldap-test/docker-compo
 HERD_TEST_LDAP_HOST ?= 127.0.0.1
 HERD_TEST_LDAP_PORT ?= 389
 
+# What every `up -d --wait` of a test lab (LDAP_COMPOSE, OIDC_COMPOSE) runs when
+# it fails, before the recipe exits non-zero: print the lab's own container log.
+# `up --wait` reports only `container ldap-test exited (1)`; the reason is in
+# the container's log, and a CI runner is gone by the time anyone could read it
+# (the 2026-12-03 nightly). $(1) names the lab, $(2) is its pinned compose
+# command. tests/unit/test_makefile_stack_lifecycle.py fails on a lab `up` line
+# that does not call it.
+lab_start_failed = echo "$(1) did not start; its container log follows:"; $(2) logs --no-color --timestamps
+
 ldap-up:  ## Start the checked-in LDAP test server (infra/ldap-test), wait until seeded
-	HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) $(LDAP_COMPOSE) up -d --wait
+	HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) $(LDAP_COMPOSE) up -d --wait || { $(call lab_start_failed,LDAP test server,$(LDAP_COMPOSE)); exit 1; }
 	@echo "LDAP test server up on ldap://$(HERD_TEST_LDAP_HOST):$(HERD_TEST_LDAP_PORT)"
 
 # --remove-orphans is safe here (unlike the calls _gate-ldap-stack-tests used
@@ -993,7 +1002,7 @@ HERD_TEST_OIDC_HOST ?= $(if $(filter-out 0.0.0.0,$(GATEWAY_BIND)),$(GATEWAY_BIND
 HERD_TEST_OIDC_PORT ?= 5556
 
 oidc-up:  ## Start the checked-in OIDC test provider (infra/oidc-test, Dex), wait until it answers
-	HERD_GATEWAY_BIND=$(GATEWAY_BIND) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) $(OIDC_COMPOSE) up -d --wait
+	HERD_GATEWAY_BIND=$(GATEWAY_BIND) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) $(OIDC_COMPOSE) up -d --wait || { $(call lab_start_failed,OIDC test provider,$(OIDC_COMPOSE)); exit 1; }
 	@echo "OIDC test provider up: issuer http://oidc-test:5556/dex, published on $(HERD_TEST_OIDC_HOST):$(HERD_TEST_OIDC_PORT)"
 
 # --remove-orphans is safe for the reason it is in ldap-down: the project is
@@ -1439,7 +1448,7 @@ _gate-ldap-stack-tests:
 	ldap_started=0; \
 	if ! docker ps --format '{{.Names}}' | grep -q '^ldap-test$$'; then \
 		echo "Starting infra/ldap-test (LDAP test server)..."; \
-		HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) $(LDAP_COMPOSE) up -d --wait; \
+		HERD_TEST_LDAP_PORT=$(HERD_TEST_LDAP_PORT) $(LDAP_COMPOSE) up -d --wait || { $(call lab_start_failed,LDAP test server,$(LDAP_COMPOSE)); $(LDAP_COMPOSE) down -v; exit 1; }; \
 		ldap_started=1; \
 	else \
 		echo "LDAP test server already running; leaving it up afterward."; \
@@ -1560,7 +1569,7 @@ _gate-oidc-stack-tests:
 	oidc_started=0; \
 	if ! docker ps --format '{{.Names}}' | grep -q '^oidc-test$$'; then \
 		echo "Starting infra/oidc-test (OIDC test provider)..."; \
-		HERD_GATEWAY_BIND=$(GATEWAY_BIND) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) $(OIDC_COMPOSE) up -d --wait; \
+		HERD_GATEWAY_BIND=$(GATEWAY_BIND) HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) $(OIDC_COMPOSE) up -d --wait || { $(call lab_start_failed,OIDC test provider,$(OIDC_COMPOSE)); $(OIDC_COMPOSE) down -v --remove-orphans; exit 1; }; \
 		oidc_started=1; \
 	else \
 		echo "OIDC test provider already running; leaving it up afterward."; \
