@@ -282,9 +282,7 @@ def test_reference_recipe_status_answers_a_top_level_bool_reachable(dry_run):
 def test_prompt_states_the_status_contract():
     from app.services.recipe_author import RECIPE_SYSTEM_PROMPT
 
-    assert 'status returns a top-level "reachable": bool in every branch' in (
-        RECIPE_SYSTEM_PROMPT
-    )
+    assert 'status returns a top-level "reachable": bool in every branch' in RECIPE_SYSTEM_PROMPT
     assert 'except status, which reports {"reachable": False, "error": "..."}' in (
         RECIPE_SYSTEM_PROMPT
     )
