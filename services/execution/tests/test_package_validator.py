@@ -228,6 +228,99 @@ def test_missing_metadata_fails_policy():
     assert report["valid"] is False
 
 
+def test_metadata_the_json_parser_refuses_reports_the_parser_message():
+    """The parse position is the drafting loop's repair signal, so a JSON syntax error
+    keeps the parser's message."""
+    report = run(good_package_b64(**{"driver_metadata.json": "{not json"}))
+    assert report["policy"]["errors"] == [
+        "driver_metadata.json failed to parse: "
+        "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+    ]
+    assert report["valid"] is False
+
+
+# A metadata file that is not UTF-8, one nested deeper than the JSON parser allows
+# (built as a string, so the test never builds the deep object), and a directory in
+# the file's place: each is reported by class name, with the exception's text in the
+# log message and not in the report.
+_UNREADABLE_METADATA = [
+    pytest.param(
+        {"driver_metadata.json": b"\xff\xfe{}"},
+        "UnicodeDecodeError",
+        "codec can't decode",
+        id="not_utf8",
+    ),
+    pytest.param(
+        {"driver_metadata.json": "[" * 100_000 + "]" * 100_000},
+        "RecursionError",
+        "maximum recursion depth",
+        id="nested_too_deep",
+    ),
+    pytest.param(
+        {"driver_metadata.json/": ""},
+        "IsADirectoryError",
+        "Is a directory",
+        id="a_directory",
+    ),
+]
+
+
+def _package_with(files: dict[str, str | bytes]) -> str:
+    return make_package_b64({"driver.py": GOOD_DRIVER, **files})
+
+
+@pytest.mark.parametrize("files, class_name, text", _UNREADABLE_METADATA)
+def test_metadata_that_cannot_be_read_is_reported_by_class_name(files, class_name, text, caplog):
+    with caplog.at_level("WARNING", logger="app.services.package_validator"):
+        report = run(_package_with(files))
+
+    assert report["valid"] is False
+    assert report["structural"] == {"passed": True, "errors": []}
+    assert report["policy"]["errors"] == [f"driver_metadata.json failed to parse: {class_name}"]
+    assert report["dry_run"]["error"] == "not run"
+    serialized = json.dumps(report)
+    assert text not in serialized
+    assert tempfile.gettempdir() not in serialized
+    (logged,) = [r.getMessage() for r in caplog.records if class_name in r.getMessage()]
+    assert text in logged
+
+
+@pytest.mark.parametrize(
+    "files, structural, policy",
+    [
+        pytest.param(
+            {"driver.py": GOOD_DRIVER, "helper.py/": ""},
+            [],
+            ["helper.py: failed to parse: IsADirectoryError"],
+            id="helper_py",
+        ),
+        pytest.param(
+            {"driver.py/": ""},
+            ["driver.py failed to parse: IsADirectoryError"],
+            ["driver.py: failed to parse: IsADirectoryError"],
+            id="driver_py",
+        ),
+    ],
+)
+def test_a_python_file_that_cannot_be_read_is_reported_by_class_name(
+    files, structural, policy, caplog
+):
+    """A `.py` path that is a directory fails its read with an OSError: both sections
+    report the class name, and the text goes to one log message per file."""
+    package = make_package_b64({**files, "driver_metadata.json": json.dumps(GOOD_METADATA)})
+    with caplog.at_level("WARNING", logger="app.services.package_validator"):
+        report = run(package)
+
+    assert report["valid"] is False
+    assert report["structural"]["errors"] == structural
+    assert report["policy"]["errors"] == policy
+    serialized = json.dumps(report)
+    assert "Is a directory" not in serialized
+    assert tempfile.gettempdir() not in serialized
+    (logged,) = [r.getMessage() for r in caplog.records if "IsADirectoryError" in r.getMessage()]
+    assert "Is a directory" in logged
+
+
 def test_supports_dry_run_false_fails_policy():
     meta = dict(GOOD_METADATA, supports_dry_run=False)
     report = run(good_package_b64(**{"driver_metadata.json": json.dumps(meta)}))
@@ -743,6 +836,27 @@ async def test_route_returns_red_report_not_error_for_broken_package(client):
     assert (
         "Driver class is missing required method: create_instance" in (data["structural"]["errors"])
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("files, class_name, text", _UNREADABLE_METADATA[:2])
+async def test_route_returns_red_report_for_metadata_that_cannot_be_decoded(
+    client, files, class_name, text
+):
+    """Metadata the validator cannot decode answers the ordinary failing report."""
+    resp = await client.post(
+        "/internal/validate-package",
+        json={"package_b64": _package_with(files)},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["valid"] is False
+    assert data["policy"] == {
+        "passed": False,
+        "errors": [f"driver_metadata.json failed to parse: {class_name}"],
+    }
+    assert text not in resp.text
 
 
 # --- driver.py is read once, as bytes, and both sections judge that one parse (#1179) ---

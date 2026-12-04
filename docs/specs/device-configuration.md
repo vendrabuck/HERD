@@ -1470,22 +1470,29 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
 - **CFG-VAL-4.** The structural section is checked by parsing, never importing, through
   the load path's own check (CFG-LOAD-4): `driver.py` exists, parses, and holds a plain
   top-level `class Driver` that provides every required Hypervisor method under that
-  rule's terms, inherited methods included. A parse failure reports
-  `driver.py failed to parse: <parser message>`. Every `.py` file in the package is
+  rule's terms, inherited methods included. A syntax error reports
+  `driver.py failed to parse: <parser message>`; any other failure to read or parse it
+  reports the exception's class name in place of the message, the text going to the
+  log message, and the policy section reports any `.py` file that fails as
+  `<file>: failed to parse: ` followed by the same text. Every `.py` file in the package is
   read once, as bytes (a PEP 263 coding cookie is honored), and parsed once through
   the load path's own reader (`parse_python_file`), and the structural and policy
   sections both judge driver.py from that one parse, so they cannot disagree about
   whether it parses (issue #1179). \
   Enforced in: `services/execution/app/services/package_validator.py` (`_parse_python_files`, `_structural_errors`); `services/execution/app/services/driver_structure.py` (`driver_structure_errors`, `parse_python_file`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_driver_py_fails_structural`, `test_missing_required_method_fails_structural`, `test_unparseable_driver_py_fails_structural`, `test_missing_driver_class_fails_structural`, `test_driver_not_bound_by_a_top_level_class_fails_structural`, `test_methods_inherited_from_a_base_in_driver_py_pass_structural`, `test_a_coding_cookie_is_honored_by_both_sections`, `test_a_non_utf8_byte_without_a_cookie_fails_both_sections`, `test_driver_py_is_parsed_once_per_validation`)
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_driver_py_fails_structural`, `test_missing_required_method_fails_structural`, `test_unparseable_driver_py_fails_structural`, `test_missing_driver_class_fails_structural`, `test_driver_not_bound_by_a_top_level_class_fails_structural`, `test_methods_inherited_from_a_base_in_driver_py_pass_structural`, `test_a_coding_cookie_is_honored_by_both_sections`, `test_a_non_utf8_byte_without_a_cookie_fails_both_sections`, `test_driver_py_is_parsed_once_per_validation`, `test_a_python_file_that_cannot_be_read_is_reported_by_class_name`)
 - **CFG-VAL-5.** The policy section requires `driver_metadata.json` to exist, parse to
   an object, and declare `supports_dry_run` true; forbids `_deps/` and
   `requirements.txt`; allows only absolute imports of the standard library, of modules
   shipped in the package, and of `driver_transcript`; and refuses a credential-like name
   (`password`, `passwd`, `secret`, `token`, `api_key`, `apikey`) assigned a non-empty
-  string literal. \
+  string literal. A `driver_metadata.json` the JSON parser refuses reports
+  `driver_metadata.json failed to parse: <parser message>`; one that cannot be read, is
+  not UTF-8, or nests deeper than the parser allows reports
+  `driver_metadata.json failed to parse: <ClassName>`, the text going to the log
+  message, and the request answers the failing report (CFG-VAL-9). \
   Enforced in: `services/execution/app/services/package_validator.py` (`_policy_errors`, `_credential_literal_errors`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_metadata_fails_policy`, `test_supports_dry_run_false_fails_policy`, `test_non_stdlib_import_fails_policy`, `test_package_local_import_is_allowed`, `test_deps_dir_and_requirements_fail_policy`, `test_inline_credential_literal_fails_policy`, `test_non_literal_or_empty_credentials_are_allowed`)
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_metadata_fails_policy`, `test_supports_dry_run_false_fails_policy`, `test_non_stdlib_import_fails_policy`, `test_package_local_import_is_allowed`, `test_deps_dir_and_requirements_fail_policy`, `test_inline_credential_literal_fails_policy`, `test_non_literal_or_empty_credentials_are_allowed`, `test_metadata_the_json_parser_refuses_reports_the_parser_message`, `test_metadata_that_cannot_be_read_is_reported_by_class_name`)
 - **CFG-VAL-6.** Nothing runs unless both sections pass. Then the published schema is
   read (optional, never decisive) and the dry-run lifecycle runs in the sandbox with
   `dry_run` true and `VALIDATE_DRY_RUN_TIMEOUT_SECONDS` per step: `login`,
@@ -1511,7 +1518,7 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   `dry_run.methods` carrying its action, verdict, output, error, duration, and
   transcript. \
   Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
 
 **Out of scope.** Uploading a validated draft, which goes through inventory's ordinary
 driver upload (`inventory.md`); validating any connection type other than Hypervisor.
