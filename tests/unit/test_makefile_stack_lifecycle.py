@@ -27,7 +27,9 @@ Limits: a lab started without one of those three variables (the compose
 command written out, or an alias variable that holds only `$(LDAP_COMPOSE)`)
 is not seen; `--wait-timeout` alone does not count as `--wait`; a `.IGNORE`
 target, `make -i`, and the workflows and scripts outside the Makefile are not
-read; a recipe line written as a comment (`\t# ...`) is scanned like any other
+read; a start inside a tab-indented `define` body is read as a recipe line, so
+its call site's `-` prefix is not seen; makefiles pulled in by `include` are
+not read; a recipe line written as a comment (`\t# ...`) is scanned like any other
 recipe line.
 """
 

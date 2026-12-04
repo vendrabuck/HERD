@@ -247,8 +247,8 @@ nightly say nothing about them.
   test-auth-oidc`, which `make master` and `make everything` call through
   `_gate-oidc-tests`. ci.yml's backend job has no provider, so it skips there, and
   nightly.yml boots the provider (`make oidc-up`, for the OIDC-mode stack phase of
-  ADR 0016 phase 5b), as ci.yml's integration job does, but neither runs this
-  suite. Target: a `make test-auth-oidc` step
+  ADR 0016 phase 5b) and ci.yml's integration job boots it too, but neither runs
+  this suite. Target: a `make test-auth-oidc` step
   in `.github/workflows/nightly.yml` after the existing `make oidc-up` step.
 - **[LOW] Live OpenAI-compatible provider smoke.**
   `services/ai-orchestrator/tests/integration/test_vllm_live.py` (2 tests) skips
