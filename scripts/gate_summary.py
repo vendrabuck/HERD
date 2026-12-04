@@ -1080,8 +1080,13 @@ def run(
 
         reader = threading.Thread(target=pump, name="gate-output", daemon=True)
         reader.start()
-        returncode = proc.wait()
+        # Wait for the gate to exit without reaping it, and stop sending signals on
+        # before the reap: until then the gate's pid, and with it the process group
+        # id, cannot name another process, so no signal handled in between reaches
+        # a group that is not the gate's.
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
         gate["reaped"] = True
+        returncode = proc.wait()
         ended_at, wall_end = clock(), wall()
         reader.join(drain_seconds)
         status = returncode if returncode >= 0 else 128 - returncode
