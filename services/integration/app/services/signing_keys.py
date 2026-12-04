@@ -6,9 +6,11 @@ writes the key to its schema, a log line, or an exception message, and no answer
 this service but the show-once creation response carries it (the secrets service's
 own reveal routes return it, see below).
 
-- `store_signing_key` writes the key through the secrets service's admin route
-  `POST /secrets`, carrying the registering admin's own token, under the name
-  `webhook-signing-key-<subscription id>`.
+- `store_signing_key` writes the key through the secrets service's internal route
+  `POST /internal/secrets` with `INTERNAL_API_TOKEN`, under the name
+  `webhook-signing-key-<subscription id>`, as a secret the integration service
+  manages (`managed_by` `integration`, issue #1650). No admin token reaches the
+  secrets service.
 - `fetch_signing_key` reads it for one delivery through
   `GET /internal/secrets/{id}/value` with `INTERNAL_API_TOKEN`, and uses it only
   when the secret's name is this subscription's key name. Nothing caches
@@ -16,15 +18,16 @@ own reveal routes return it, see below).
   credential for each recipe run, so a key replaced or deleted in the secrets
   service binds at the next delivery and the cleartext lives only in memory
   while one delivery is signed.
-- `delete_signing_key` removes it through `DELETE /secrets/{id}`, carrying the
-  deleting admin's token. A 404 counts as removed; a 409 (a hypervisor references
-  the secret, OPS-SECRET-13) is SigningKeyInUse.
+- `delete_signing_key` removes it through `DELETE /internal/secrets/{id}` with
+  `INTERNAL_API_TOKEN` and `managed_by=integration`. A 404 counts as removed; a 409
+  whose detail is `secret_in_use` (a hypervisor was pointed at the key before it was
+  marked managed, OPS-SECRET-13) is SigningKeyInUse; any other 409 (the secret is not
+  managed by this service) is SigningKeyStoreError.
 
-The stored key is an ordinary secret: an admin can list, reveal, replace, or delete it
-through the secrets service's own routes (OPS-SECRET-5 to OPS-SECRET-12), and a caller
-with the internal token can read it (OPS-SECRET-9). A replaced value is read by the
-next delivery; a deleted one makes each later delivery a `failed` row (`signing key
-not found`).
+The stored key is a managed secret: an admin sees it in the secrets service's list,
+with its `managed_by`, but its admin reveal, replace, and delete answer 409, and
+inventory refuses it as a hypervisor credential. Only this service changes or
+removes it, and a caller with the internal token can read it (OPS-SECRET-9).
 
 Every call goes through `herd_common.internal_client.call_service` and every body
 is read through `herd_common.upstream_body.read_json_body`. Each failure is one of
@@ -36,7 +39,7 @@ three exceptions whose message is a fixed reason code; each is raised outside th
 import uuid
 
 import httpx
-from herd_common.internal_client import ForwardedAuth, InternalTokenAuth, call_service
+from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
@@ -44,6 +47,9 @@ from app.config import settings
 # The one field of the stored secret's data that holds the key.
 SIGNING_KEY_FIELD = "hmac_key"
 SIGNING_KEY_NAME_PREFIX = "webhook-signing-key-"
+# The name this service manages its secrets under (issue #1650): one of the
+# secrets service's fixed `ManagedBy` names.
+MANAGED_BY = "integration"
 SECRETS_TIMEOUT_SECONDS = 10.0
 KEY_STORE_UNAVAILABLE_DETAIL = "Secrets service unavailable"
 MISSING_TOKEN_MESSAGE = "INTERNAL_API_TOKEN is not configured"
@@ -71,8 +77,9 @@ class SigningKeyStoreError(_ReasonError):
 
 
 class SigningKeyInUse(SigningKeyStoreError):
-    """The secrets service refused to remove the key with 409: a hypervisor
-    references the secret (OPS-SECRET-13). Its detail is not read."""
+    """The secrets service refused to remove the key with 409 `secret_in_use`: a
+    hypervisor references the secret (OPS-SECRET-13). Only the detail's `error` code
+    is read; the hypervisor names it carries are not."""
 
 
 class SigningKeyUnavailable(_ReasonError):
@@ -96,6 +103,12 @@ def _transport_reason(exc: Exception) -> str:
     return f"unreachable, {type(exc).__name__}"
 
 
+def _internal_auth() -> InternalTokenAuth:
+    return InternalTokenAuth(
+        token=settings.internal_api_token, missing_token_message=MISSING_TOKEN_MESSAGE
+    )
+
+
 async def fetch_signing_key(key_id: uuid.UUID | None, subscription_id: uuid.UUID) -> str:
     """Return the key stored under `key_id` for the subscription `subscription_id`,
     or raise SigningKeyUnavailable or SigningKeyMissing. Never returns an empty
@@ -111,9 +124,7 @@ async def fetch_signing_key(key_id: uuid.UUID | None, subscription_id: uuid.UUID
             "GET",
             f"/internal/secrets/{key_id}/value",
             timeout=SECRETS_TIMEOUT_SECONDS,
-            auth=InternalTokenAuth(
-                token=settings.internal_api_token, missing_token_message=MISSING_TOKEN_MESSAGE
-            ),
+            auth=_internal_auth(),
         )
     except RuntimeError:
         failure = SigningKeyUnavailable("internal token not configured")
@@ -140,28 +151,31 @@ async def fetch_signing_key(key_id: uuid.UUID | None, subscription_id: uuid.UUID
     return value
 
 
-async def store_signing_key(subscription_id: uuid.UUID, key: str, authorization: str) -> uuid.UUID:
-    """Store `key` in the secrets service as the admin `authorization` names and
+async def store_signing_key(subscription_id: uuid.UUID, key: str) -> uuid.UUID:
+    """Store `key` in the secrets service as a secret this service manages and
     return the new secret's id, or raise SigningKeyStoreError."""
     failure: SigningKeyStoreError | None = None
     try:
         resp = await call_service(
             settings.secrets_service_url,
             "POST",
-            "/secrets",
+            "/internal/secrets",
             json_body={
                 "name": signing_key_name(subscription_id),
                 "type": "token",
                 "description": (
                     f"HMAC signing key of webhook subscription {subscription_id}, "
-                    "managed by the integration service; deleting it stops that "
-                    "subscription's deliveries"
+                    "managed by the integration service; removed when the "
+                    "subscription is deleted"
                 ),
                 "data": {SIGNING_KEY_FIELD: key},
+                "managed_by": MANAGED_BY,
             },
             timeout=SECRETS_TIMEOUT_SECONDS,
-            auth=ForwardedAuth(authorization=authorization),
+            auth=_internal_auth(),
         )
+    except RuntimeError:
+        failure = SigningKeyStoreError("internal token not configured")
     except httpx.HTTPError as exc:
         failure = SigningKeyStoreError(_transport_reason(exc))
     if failure is not None:
@@ -181,24 +195,40 @@ async def store_signing_key(subscription_id: uuid.UUID, key: str, authorization:
     raise failure
 
 
-async def delete_signing_key(key_id: uuid.UUID, authorization: str) -> None:
-    """Remove the key from the secrets service as the admin `authorization` names.
-    A 204 or a 404 (already gone) returns; a 409 raises SigningKeyInUse; anything
-    else raises SigningKeyStoreError."""
+def _is_in_use_refusal(resp: httpx.Response) -> bool:
+    """Whether a 409 is the reference check's `secret_in_use` (OPS-SECRET-13)."""
+    try:
+        body = read_json_body(resp, expect=dict)
+    except UpstreamBodyUnusable:
+        return False
+    detail = body.get("detail")
+    return isinstance(detail, dict) and detail.get("error") == "secret_in_use"
+
+
+async def delete_signing_key(key_id: uuid.UUID) -> None:
+    """Remove the key from the secrets service as the service that manages it.
+    A 204 or a 404 (already gone) returns; a 409 `secret_in_use` raises
+    SigningKeyInUse; anything else, another 409 included, raises
+    SigningKeyStoreError."""
     failure: SigningKeyStoreError | None = None
     try:
         resp = await call_service(
             settings.secrets_service_url,
             "DELETE",
-            f"/secrets/{key_id}",
+            f"/internal/secrets/{key_id}",
+            params={"managed_by": MANAGED_BY},
             timeout=SECRETS_TIMEOUT_SECONDS,
-            auth=ForwardedAuth(authorization=authorization),
+            auth=_internal_auth(),
         )
+    except RuntimeError:
+        failure = SigningKeyStoreError("internal token not configured")
     except httpx.HTTPError as exc:
         failure = SigningKeyStoreError(_transport_reason(exc))
     if failure is not None:
         raise failure
     if resp.status_code == 409:
-        raise SigningKeyInUse("HTTP 409")
+        if _is_in_use_refusal(resp):
+            raise SigningKeyInUse("HTTP 409")
+        raise SigningKeyStoreError("HTTP 409, not managed here")
     if resp.status_code not in (204, 404):
         raise SigningKeyStoreError(f"HTTP {resp.status_code}")
