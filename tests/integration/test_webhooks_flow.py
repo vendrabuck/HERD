@@ -481,8 +481,10 @@ async def test_signing_key_lives_in_the_secrets_service(admin_client, fresh_devi
     """Issue #1106 (INTEG-HOOK-24, INTEG-HOOK-25, INTEG-HOOK-27): the signing key is a
     secret in the secrets service and the integration schema holds only its id.
 
-    Registration with an explicit key stores it as `webhook-signing-key-<id>`; no
-    row of either integration table, read as text, contains the key; the echo sink
+    Registration with an explicit key stores it as `webhook-signing-key-<id>`, a
+    secret the integration service manages (issue #1650, so the admin reveal is
+    refused and the stored value is proven by the signature instead); no row of
+    either integration table, read as text, contains the key; the echo sink
     received the event with `X-HERD-Signature` equal to the HMAC of the published
     bytes under that key (INTEG-SINK-3 records each distinct signature per event, so
     a neighboring subscription's delivery of the same event cannot satisfy the
@@ -510,10 +512,10 @@ async def test_signing_key_lives_in_the_secrets_service(admin_client, fresh_devi
         assert key_id.returncode == 0, key_id.stderr
         key_id = str(uuid.UUID(key_id.stdout.strip()))
 
-        stored = await admin_client.get(f"/secrets/secrets/{key_id}/value")
+        stored = await admin_client.get(f"/secrets/secrets/{key_id}")
         assert stored.status_code == 200, stored.text
         assert stored.json()["name"] == f"webhook-signing-key-{webhook_id}"
-        assert stored.json()["data"] == {"hmac_key": signing_key}
+        assert stored.json()["managed_by"] == "integration"
 
         payload = _health_transition_payload(fresh_device["id"])
         await _publish_health_event(payload)
@@ -554,5 +556,83 @@ async def test_signing_key_lives_in_the_secrets_service(admin_client, fresh_devi
         after = await admin_client.get(f"/secrets/secrets/{key_id}")
         assert after.status_code == 404, after.text
     finally:
+        if not deleted:
+            await admin_client.delete(f"/v1/webhooks/{webhook_id}")
+
+
+MANAGED_DETAIL = (
+    "This secret is managed by the integration service; it can be changed or removed "
+    "only through that service"
+)
+
+
+async def test_a_webhook_signing_key_is_managed_by_the_integration_service(admin_client):
+    """Issue #1650 (OPS-SECRET-20 to OPS-SECRET-22, INV-HYP-17, INTEG-HOOK-24,
+    INTEG-HOOK-25), through the gateway: a registered webhook's signing key is listed
+    by the secrets service with `managed_by` `integration`; the admin reveal, replace,
+    and delete each answer the fixed 409 and leave it in place; inventory refuses it
+    as a hypervisor credential with 422 and registers nothing; and deleting the
+    webhook (which no longer forwards the admin's token) removes the key."""
+    resp = await admin_client.post(
+        "/v1/webhooks",
+        json={"target_url": ECHO_TARGET, "event_types": ["device.health_transition"]},
+    )
+    assert resp.status_code == 201, resp.text
+    webhook_id = resp.json()["id"]
+    deleted = False
+    hypervisor_id = None
+    try:
+        key_id = _psql(
+            "SELECT signing_key_id FROM integration.webhook_subscriptions "
+            f"WHERE id = '{webhook_id}'",
+            tuples_only=True,
+        )
+        assert key_id.returncode == 0, key_id.stderr
+        key_id = str(uuid.UUID(key_id.stdout.strip()))
+
+        listed = await admin_client.get("/secrets/secrets")
+        assert listed.status_code == 200, listed.text
+        [row] = [s for s in listed.json() if s["id"] == key_id]
+        assert row["managed_by"] == "integration"
+
+        refusals = (
+            await admin_client.get(f"/secrets/secrets/{key_id}/value"),
+            await admin_client.put(
+                f"/secrets/secrets/{key_id}", json={"data": {"hmac_key": "replaced"}}
+            ),
+            await admin_client.delete(f"/secrets/secrets/{key_id}"),
+        )
+        for refused in refusals:
+            assert refused.status_code == 409, refused.text
+            assert refused.json() == {"detail": MANAGED_DETAIL}
+        meta = await admin_client.get(f"/secrets/secrets/{key_id}")
+        assert meta.status_code == 200, meta.text
+        assert meta.json()["key_version"] == row["key_version"]
+        assert meta.json()["updated_at"] == row["updated_at"]
+
+        hv = await admin_client.post(
+            "/inventory/hypervisors",
+            json={
+                "name": f"it-1650-hv-{uuid.uuid4().hex[:8]}",
+                "endpoint": "https://it-1650.example.local:8006",
+                "hypervisor_type": "proxmox",
+                "secret_id": key_id,
+            },
+        )
+        if hv.status_code == 201:
+            hypervisor_id = hv.json()["id"]
+        assert hv.status_code == 422, hv.text
+        assert hv.json()["detail"] == (
+            "Secret is managed by a service and cannot be used as a hypervisor credential"
+        )
+
+        gone = await admin_client.delete(f"/v1/webhooks/{webhook_id}")
+        assert gone.status_code == 204, gone.text
+        deleted = True
+        after = await admin_client.get(f"/secrets/secrets/{key_id}")
+        assert after.status_code == 404, after.text
+    finally:
+        if hypervisor_id is not None:
+            await admin_client.delete(f"/inventory/hypervisors/{hypervisor_id}")
         if not deleted:
             await admin_client.delete(f"/v1/webhooks/{webhook_id}")

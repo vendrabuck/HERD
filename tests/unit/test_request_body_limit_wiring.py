@@ -354,6 +354,9 @@ UNBOUNDED_AT_THE_DEFAULT = {
         " full public CA bundle in PEM"
     ),
     ("secrets", "PUT", "/secrets/{secret_id}"): "by decision: as the secret create",
+    ("secrets", "POST", "/internal/secrets"): (
+        "by decision: as the secret create, plus a manager name from a fixed list"
+    ),
 }
 
 
@@ -533,13 +536,13 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     (
         "services/integration/app/services/signing_keys.py",
         "store_signing_key",
-        "call_service POST /secrets",
+        "call_service POST /internal/secrets",
     ): (
         "bounded",
         (
             4000,
-            "a generated name, a fixed description, and a key of at most 512 characters,"
-            " each at most six bytes when escaped",
+            "a generated name, a fixed description, a fixed manager name, and a key of at"
+            " most 512 characters, each at most six bytes when escaped",
         ),
     ),
     (
