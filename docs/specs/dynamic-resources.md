@@ -350,13 +350,16 @@ goes live.
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_recipe_download_failure_still_naks`)
 - **DYN-CREATE-14.** The recipe runs `login`, `create_instance`, and `logout`, in that
   order, each as its own sandbox call, each recorded as an execution run whose device id
-  is the hypervisor id, with the reservation id and the event's `user_id`. \
+  is the hypervisor id, with the reservation id and the event's `user_id`. A recipe
+  call whose sandbox call raises ends its run `FAILED` with `driver raised <ClassName>`,
+  no output, and its start and end times, its message going to the log only; the
+  exception then still goes to the step's caller, also when that write fails. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_run_recipe_step`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`); `tests/integration/test_dynamic_resources.py` (`test_dynamic_reservation_materializes_device_and_activates`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`, `test_a_recipe_step_whose_sandbox_call_raises_is_recorded_by_class_name`, `test_a_recipe_step_raise_reaches_the_caller_when_its_failed_write_fails`); `tests/integration/test_dynamic_resources.py` (`test_dynamic_reservation_materializes_device_and_activates`)
 - **DYN-CREATE-15.** Every recipe call, in create, teardown, and compensation, runs
   under `RECIPE_TIMEOUT_SECONDS` (default 300) instead of the driver default. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`); `services/execution/app/config.py` (`recipe_timeout_seconds`) \
-  Pinned by: none
+  Pinned by: `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`)
 - **DYN-CREATE-16.** `logout` runs after `create_instance` whatever create returned;
   when `login` fails (DYN-CREATE-17), neither `create_instance` nor `logout` runs, the
   row stays `CREATING`, and the event is nacked like a failed create. \
@@ -1078,7 +1081,6 @@ None at present.
 - DYN-REQ-3: dynamic requests cannot change after booking.
 - DYN-CREATE-4: a `provision_requested` without `reservation_id`.
 - DYN-CREATE-9: a missing hypervisor or secret on create.
-- DYN-CREATE-15: the recipe timeout applied to recipe calls.
 - DYN-CREATE-23: inventory refusing the device create.
 - DYN-CREATE-27: earlier instances of an event kept when a later one fails.
 - DYN-CREATE-28: an abandoned event skips its remaining requests.

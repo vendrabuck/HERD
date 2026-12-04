@@ -171,26 +171,31 @@ job write and every run write reads the row and overwrites it, except the final
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `update_execution_run`) \
   Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_driver_package_error_records_failed`); `services/execution/tests/test_router_endpoints.py` (`test_manual_execute_validates_configure_kwargs`, `test_run_driver_action_driver_load_failure`)
 - **CFG-RUNSTATE-3.** The run is set `RUNNING` with `started_at` before the sandbox
-  call; a dry run the sandbox refuses (CFG-DRY-1) ends `FAILED` with
-  `dry-run refused: <reason>` and `completed_at`. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_dry_run_refused_records_failed`)
+  call, which receives the loaded driver path, the context unredacted, the ports, the
+  keyword arguments, the dry-run flag (false unless the caller asks), the driver's
+  cached metadata, and the template's password keys, and nothing else (no timeout of
+  its own, the sandbox's dependency install left on); a dry run the sandbox refuses
+  (CFG-DRY-1) ends `FAILED` with `dry-run refused: <reason>` and `completed_at`. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`) \
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_dry_run_refused_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`, `test_dry_run_refused_run_carries_both_timestamps`)
 - **CFG-RUNSTATE-4.** When the child exited cleanly the run is `SUCCESS`, or `FAILED`
   when the driver's own result reports failure (the rule of WIRE-DRIVER-3 in
   `provisioning-and-wiring.md`), with the output stored either way; when the child did
-  not, the run is `TIMEOUT` if the sandbox error contains `timed out`, else `FAILED`. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `driver_result_failed`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_run_driver_action_success`, `test_run_driver_action_execution_timeout`, `test_run_driver_action_execution_failure`); `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_driver_result_failure_records_failed`, `test_run_driver_action_bare_data_output_stays_success`, `test_run_driver_action_falsy_success_value_records_failed`)
+  not, the run is `TIMEOUT` if the sandbox error contains `timed out`, else `FAILED`,
+  with the sandbox's error. Either way the run records `completed_at` and the sandbox's
+  `duration_ms`. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`, `driver_result_failed`) \
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_run_driver_action_success`, `test_run_driver_action_execution_timeout`, `test_run_driver_action_execution_failure`); `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_driver_result_failure_records_failed`, `test_run_driver_action_bare_data_output_stays_success`, `test_run_driver_action_falsy_success_value_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
 - **CFG-RUNSTATE-5.** An exception nothing else handles that escapes the work after
   the row is written (a database error, a sandbox call that raises) ends the run
   `FAILED` with `execution failed: <ClassName>` and `completed_at`, through a
   compare-and-swap on `PENDING` or `RUNNING` after a session rollback, so a run already
   in a final status keeps it; the exception text goes to the log message only, and the
-  call answers as any other finished run (CFG-EXEC-5). If that write fails, the
-  original exception is raised. The 422 of a refused `configure` input (CFG-EXEC-10)
+  call answers as any other finished run (CFG-EXEC-5). If that write fails, or the row
+  is gone after it, the original exception is raised. The 422 of a refused `configure` input (CFG-EXEC-10)
   passes through unchanged. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_fail_run_unexpected`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_unexpected_load_error_records_failed`, `test_run_driver_action_unexpected_sandbox_error_records_failed`, `test_fail_run_unexpected_keeps_a_final_status`, `test_fail_run_unexpected_reraises_original_when_the_write_fails`); `services/execution/tests/test_router_endpoints.py` (`test_execute_unexpected_load_error_answers_201_with_failed_run`)
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_unexpected_load_error_records_failed`, `test_run_driver_action_unexpected_sandbox_error_records_failed`, `test_fail_run_unexpected_keeps_a_final_status`, `test_fail_run_unexpected_reraises_original_when_the_write_fails`, `test_fail_run_unexpected_reraises_original_when_the_run_is_gone`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`); `services/execution/tests/test_router_endpoints.py` (`test_execute_unexpected_load_error_answers_201_with_failed_run`); `services/execution/tests/test_api_endpoints.py` (`test_a_raised_sandbox_call_is_answered_by_class_name_only`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
 
 ## 5. API surface
 
@@ -942,9 +947,9 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Pinned by: `services/execution/tests/test_run_arguments_storage.py` (`test_configure_run_stores_no_credential_value_from_an_frr_config`, `test_run_without_credentials_stores_its_arguments_as_sent`, `test_internal_execute_records_the_config_version`, `test_create_execution_run_masks_any_action_arguments`); `services/common/tests/test_config_redaction.py` (`test_frr_config_keeps_no_credential_value`, `test_value_under_a_credential_named_key_is_masked_whole`, `test_configuration_without_credentials_is_unchanged`, `test_words_that_only_contain_a_keyword_are_not_keywords`, `test_frr_lines_whose_secret_follows_an_authentication_keyword_are_masked`, `test_a_line_that_ends_at_an_authentication_keyword_is_unchanged`, `test_words_that_only_contain_auth_are_not_keywords`, `test_known_limits_are_left_as_written`, `test_keys_the_line_keywords_name_are_masked_as_keys`, `test_keys_whose_parts_are_not_keywords_are_left_alone`, `test_a_keyword_with_punctuation_attached_masks_its_value`, `test_ordinary_colons_and_equals_are_left_alone`, `test_new_keywords_mask_the_rest_of_their_line`, `test_a_url_password_is_masked`, `test_json_inside_a_string_is_masked_as_a_structure`, `test_json_without_credentials_is_kept_byte_for_byte`, `test_text_that_only_looks_like_json_is_line_masked`, `test_embedded_json_is_bounded_in_size_and_depth`, `test_json_escaped_text_is_masked_like_raw_text`, `test_escaped_text_the_parser_cannot_read_is_masked_per_escaped_line`, `test_an_escaped_line_break_ends_the_masked_value`, `test_json_over_the_parse_bound_is_still_masked_line_by_line`, `test_xml_elements_named_by_a_keyword_have_their_text_masked`, `test_xml_elements_without_text_or_closing_tags_are_left_alone`, `test_a_python_repr_is_masked_but_a_quoted_field_name_is_not`); `services/common/tests/test_config_redaction_cost.py` (`test_masking_cost_grows_linearly`)
 - **CFG-EXEC-9.** A driver load failure ends the run `FAILED` with
   `driver load failed: <ClassName>` (the wrapped cause's class when there is one); the
-  exception text goes to the log message only. \
+  exception text goes to the log message only, a line that names the same class. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`); `services/execution/app/services/driver_loader.py` (`driver_load_failure_text`) \
-  Pinned by: `services/execution/tests/test_driver_load_sanitize_run.py` (`test_run_driver_action_download_failure_stores_class_name_only`, `test_run_driver_action_extraction_failure_stores_class_name_only`, `test_run_driver_action_validate_parse_failure_stores_class_name_only`); `services/execution/tests/test_api_endpoints.py` (`test_execute_driver_load_failure_never_returns_foreign_text`)
+  Pinned by: `services/execution/tests/test_driver_load_sanitize_run.py` (`test_run_driver_action_download_failure_stores_class_name_only`, `test_run_driver_action_extraction_failure_stores_class_name_only`, `test_run_driver_action_validate_parse_failure_stores_class_name_only`); `services/execution/tests/test_api_endpoints.py` (`test_execute_driver_load_failure_never_returns_foreign_text`); `services/execution/tests/test_execution_service_edges.py` (`test_driver_load_failure_log_names_the_cause_class`)
 - **CFG-EXEC-10.** A `configure` call's `method_kwargs` is validated as 8.3 says; a
   refusal ends the run `FAILED` with the validator's message and answers 422 with the
   same text, which holds no value from the configuration (CFG-SCHEMA-4), in the row,
@@ -954,11 +959,11 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   never cuts the refusal short and execution's text equals inventory's for the same
   refusal. Other actions are not validated. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_manual_execute_validates_configure_kwargs`, `test_internal_execute_validates_configure_kwargs`, `test_manual_execute_skips_validation_for_non_configure_actions`); `services/execution/tests/test_config_refusal_text.py` (`test_refused_configure_never_carries_a_config_value`, `test_a_refusal_text_that_holds_a_credential_line_is_masked_before_it_is_stored`, `test_a_device_name_with_a_credential_keyword_keeps_the_whole_refusal`); `services/inventory/tests/test_device_configs.py` (`test_refusal_for_a_device_name_with_a_credential_keyword_is_the_shared_text`)
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_manual_execute_validates_configure_kwargs`, `test_internal_execute_validates_configure_kwargs`, `test_manual_execute_skips_validation_for_non_configure_actions`); `services/execution/tests/test_config_refusal_text.py` (`test_refused_configure_never_carries_a_config_value`, `test_a_refusal_text_that_holds_a_credential_line_is_masked_before_it_is_stored`, `test_a_device_name_with_a_credential_keyword_keeps_the_whole_refusal`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_refusal_names_the_device_on_both_validation_paths`); `services/inventory/tests/test_device_configs.py` (`test_refusal_for_a_device_name_with_a_credential_keyword_is_the_shared_text`)
 - **CFG-EXEC-11.** A driver that raised is recorded as `driver raised <ClassName>`, its
   message logged only; a failure the driver returned keeps the driver's own `error`, or
   `driver reported failure` when it gave none. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `driver_result_failed`); `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`) \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `driver_result_failed`); `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `driver_raised_text`) \
   Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_raised_exception_stores_class_name_only`, `test_run_driver_action_raised_exception_logs_full_text_with_run_id`, `test_run_driver_action_returned_failure_keeps_driver_message`, `test_run_driver_action_driver_result_failure_without_error_message`)
 - **CFG-EXEC-12.** A failure to store the command transcript is logged and does not
   change the run's outcome. \
@@ -1027,7 +1032,7 @@ reservation can list the runs tagged with it.
   `This run does not record whether it was a dry run, so it cannot be retried; start a new run instead`
   before any device read or driver call. \
   Enforced in: `services/execution/app/routers/executions.py` (`retry_run`); `services/execution/app/services/execution_service.py` (`create_execution_run`, `run_driver_action`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_retry_failed_dry_run_stays_a_dry_run`, `test_retry_failed_real_run_stays_real`, `test_retry_refuses_run_without_dry_run_record`, `test_execute_records_dry_run_on_the_run`)
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_retry_failed_dry_run_stays_a_dry_run`, `test_retry_failed_real_run_stays_real`, `test_retry_refuses_run_without_dry_run_record`, `test_execute_records_dry_run_on_the_run`); `services/execution/tests/test_execution_service_edges.py` (`test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`)
 - **CFG-RUN-7.** A retry of a run whose `method_kwargs_redacted` is true reads the
   configuration back from the run's `config_version_id` through inventory
   `GET /devices/{device_id}/config-versions/{version_id}` (the run's device) with the
@@ -1080,7 +1085,7 @@ which drivers import; `GET /runs/{id}/commands`.
 - **CFG-TX-3.** Stored rows skip any entry without a `command`, are numbered from 1 in
   the order recorded, and keep `exit_status` (`ok` when empty) cut to 20 characters. \
   Enforced in: `services/execution/app/services/execution_service.py` (`insert_command_log`) \
-  Pinned by: `services/execution/tests/test_command_log.py` (`test_insert_command_log_inserts_rows_in_order`, `test_insert_command_log_skips_rows_missing_command`, `test_insert_command_log_empty_rows_is_noop`); `services/execution/tests/test_execution_service_edges.py` (`test_insert_command_log_all_rows_without_command_returns_zero`)
+  Pinned by: `services/execution/tests/test_command_log.py` (`test_insert_command_log_inserts_rows_in_order`, `test_insert_command_log_skips_rows_missing_command`, `test_insert_command_log_empty_rows_is_noop`); `services/execution/tests/test_execution_service_edges.py` (`test_insert_command_log_all_rows_without_command_returns_zero`, `test_manual_run_stores_the_transcript_rows_with_their_exit_status`)
 - **CFG-TX-4.** A run's rows are deleted with the run. \
   Enforced in: `services/execution/app/models/execution_command.py` (`ExecutionCommand`) \
   Pinned by: `services/execution/tests/test_command_log.py` (`test_command_rows_cascade_on_run_delete`)
@@ -1404,9 +1409,10 @@ the child entry point `services/execution/app/services/_runner.py`;
   `driver killed by signal <N> (likely a resource limit)`; a positive exit whose last
   non-empty stderr line is the runner's JSON fails with `driver raised <ClassName>`;
   any other exit fails with `driver process exited with status <N>`, the raw output
-  kept only for the log. \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_success_with_non_json_stdout_wraps_raw_output`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_raise_behind_stderr_noise_is_still_sanitized`, `test_parser_reads_only_the_last_line`, `test_unstructured_failure_never_stores_raw_stderr_as_error`)
+  kept only for the log (`run_driver_action` writes one line with the run id and the
+  stderr when a failure carries stderr and no exception class). \
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`); `services/execution/app/services/execution_service.py` (`_drive_run`) \
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_success_with_non_json_stdout_wraps_raw_output`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_raise_behind_stderr_noise_is_still_sanitized`, `test_parser_reads_only_the_last_line`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_child_failure_stderr_is_logged_only_without_a_structured_line`)
 - **CFG-SBX-8.** A package's `requirements.txt` is installed into `_deps` (60 seconds,
   no resource limits, errors only logged) only when `ALLOW_DRIVER_PIP_INSTALL` is true
   and `_deps` does not exist yet, by `python -I -B -m pip install -r <requirements.txt>
@@ -1464,22 +1470,29 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
 - **CFG-VAL-4.** The structural section is checked by parsing, never importing, through
   the load path's own check (CFG-LOAD-4): `driver.py` exists, parses, and holds a plain
   top-level `class Driver` that provides every required Hypervisor method under that
-  rule's terms, inherited methods included. A parse failure reports
-  `driver.py failed to parse: <parser message>`. Every `.py` file in the package is
+  rule's terms, inherited methods included. A syntax error reports
+  `driver.py failed to parse: <parser message>`; any other failure to read or parse it
+  reports the exception's class name in place of the message, the text going to the
+  log message, and the policy section reports any `.py` file that fails as
+  `<file>: failed to parse: ` followed by the same text. Every `.py` file in the package is
   read once, as bytes (a PEP 263 coding cookie is honored), and parsed once through
   the load path's own reader (`parse_python_file`), and the structural and policy
   sections both judge driver.py from that one parse, so they cannot disagree about
   whether it parses (issue #1179). \
   Enforced in: `services/execution/app/services/package_validator.py` (`_parse_python_files`, `_structural_errors`); `services/execution/app/services/driver_structure.py` (`driver_structure_errors`, `parse_python_file`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_driver_py_fails_structural`, `test_missing_required_method_fails_structural`, `test_unparseable_driver_py_fails_structural`, `test_missing_driver_class_fails_structural`, `test_driver_not_bound_by_a_top_level_class_fails_structural`, `test_methods_inherited_from_a_base_in_driver_py_pass_structural`, `test_a_coding_cookie_is_honored_by_both_sections`, `test_a_non_utf8_byte_without_a_cookie_fails_both_sections`, `test_driver_py_is_parsed_once_per_validation`)
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_driver_py_fails_structural`, `test_missing_required_method_fails_structural`, `test_unparseable_driver_py_fails_structural`, `test_missing_driver_class_fails_structural`, `test_driver_not_bound_by_a_top_level_class_fails_structural`, `test_methods_inherited_from_a_base_in_driver_py_pass_structural`, `test_a_coding_cookie_is_honored_by_both_sections`, `test_a_non_utf8_byte_without_a_cookie_fails_both_sections`, `test_driver_py_is_parsed_once_per_validation`, `test_a_python_file_that_cannot_be_read_is_reported_by_class_name`)
 - **CFG-VAL-5.** The policy section requires `driver_metadata.json` to exist, parse to
   an object, and declare `supports_dry_run` true; forbids `_deps/` and
   `requirements.txt`; allows only absolute imports of the standard library, of modules
   shipped in the package, and of `driver_transcript`; and refuses a credential-like name
   (`password`, `passwd`, `secret`, `token`, `api_key`, `apikey`) assigned a non-empty
-  string literal. \
+  string literal. A `driver_metadata.json` the JSON parser refuses reports
+  `driver_metadata.json failed to parse: <parser message>`; one that cannot be read, is
+  not UTF-8, or nests deeper than the parser allows reports
+  `driver_metadata.json failed to parse: <ClassName>`, the text going to the log
+  message, and the request answers the failing report (CFG-VAL-9). \
   Enforced in: `services/execution/app/services/package_validator.py` (`_policy_errors`, `_credential_literal_errors`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_metadata_fails_policy`, `test_supports_dry_run_false_fails_policy`, `test_non_stdlib_import_fails_policy`, `test_package_local_import_is_allowed`, `test_deps_dir_and_requirements_fail_policy`, `test_inline_credential_literal_fails_policy`, `test_non_literal_or_empty_credentials_are_allowed`)
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_metadata_fails_policy`, `test_supports_dry_run_false_fails_policy`, `test_non_stdlib_import_fails_policy`, `test_package_local_import_is_allowed`, `test_deps_dir_and_requirements_fail_policy`, `test_inline_credential_literal_fails_policy`, `test_non_literal_or_empty_credentials_are_allowed`, `test_metadata_the_json_parser_refuses_reports_the_parser_message`, `test_metadata_that_cannot_be_read_is_reported_by_class_name`)
 - **CFG-VAL-6.** Nothing runs unless both sections pass. Then the published schema is
   read (optional, never decisive) and the dry-run lifecycle runs in the sandbox with
   `dry_run` true and `VALIDATE_DRY_RUN_TIMEOUT_SECONDS` per step: `login`,
@@ -1488,7 +1501,7 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   made-up context whose endpoint is under `.invalid` and whose password is a password
   key. \
   Enforced in: `services/execution/app/services/package_validator.py` (`validate_package`, `_run_dry_run_lifecycle`, `_DRY_RUN_STEPS`, `_synthetic_context`, `_extract_schema_section`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_structural_failure_never_executes_the_package`, `test_good_package_is_valid_across_all_sections`, `test_dry_run_threads_instance_ref_from_create_to_destroy`, `test_schema_is_optional_and_does_not_gate_validity`, `test_keyed_destroy_step_runs_with_request_id_in_context`, `test_import_time_failure_surfaces_in_sandbox_not_in_process`, `test_repo_mock_hypervisor_package_validates`)
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_structural_failure_never_executes_the_package`, `test_good_package_is_valid_across_all_sections`, `test_dry_run_threads_instance_ref_from_create_to_destroy`, `test_schema_is_optional_and_does_not_gate_validity`, `test_keyed_destroy_step_runs_with_request_id_in_context`, `test_import_time_failure_surfaces_in_sandbox_not_in_process`, `test_repo_mock_hypervisor_package_validates`, `test_every_lifecycle_step_runs_as_a_dry_run_with_the_step_timeout_and_password_keys`)
 - **CFG-VAL-7.** The package is `valid` exactly when every lifecycle step passed; the
   instance steps and the session steps are judged by the consumer's own rules
   (`dynamic-resources.md`, DYN-RESULT-3), and `status` passes when the call completed
@@ -1505,7 +1518,7 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   `dry_run.methods` carrying its action, verdict, output, error, duration, and
   transcript. \
   Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
 
 **Out of scope.** Uploading a validated draft, which goes through inventory's ordinary
 driver upload (`inventory.md`); validating any connection type other than Hypervisor.

@@ -18,6 +18,8 @@ export interface DeviceGroup {
   description: string | null;
   created_by: string | null;
   created_at: string;
+  updated_at: string;
+  modified_by: string | null;
   device_count: number;
   user_group_count: number;
 }

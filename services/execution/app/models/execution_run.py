@@ -24,8 +24,10 @@ class ExecutionRun(Base):
             "reservation_id",
             text("created_at DESC"),
         ),
-        # Idempotency guard lookup: "has a SUCCESS run for this source message
-        # already applied this (device, action, ports)?" keyed on dedupe_key.
+        # The lookup of `action_already_succeeded` ("has a SUCCESS run for this
+        # source message already applied this (device, action, ports)?"), keyed on
+        # dedupe_key. No product code calls that function, so no query uses this
+        # index today.
         Index(
             "ix_execution_runs_dedupe_device_action",
             "dedupe_key",
@@ -50,10 +52,11 @@ class ExecutionRun(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     port_a: Mapped[str | None] = mapped_column(String(255), nullable=True)
     port_b: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    # NATS "<stream>:<sequence>" of the source reservation event. Stable across
-    # redeliveries, so a SUCCESS run keyed on it lets a NAK retry skip the driver
-    # actions it already applied (issue #133). Null for non-event runs (e.g. the
-    # health scheduler) and when JetStream metadata is unavailable.
+    # NATS "<stream>:<sequence>" of the source reservation event, stable across
+    # redeliveries. Written on the login, create_instance, and logout runs of a
+    # dynamic-instance create (`_provision_one_instance`); null for every other run
+    # and when JetStream metadata is unavailable. It was added for a redelivery guard
+    # keyed on it (`action_already_succeeded`, issue #133) that no product code calls.
     dedupe_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

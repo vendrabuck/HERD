@@ -525,12 +525,17 @@ async def fire_poll(
         device_data = await fetch_device(device_id)
         template_data = await _fetch_template_cached(device_data["template_id"], started)
     except Exception as exc:
+        # The class name in `extra`, the exception text in the message only
+        # (docs/specs/CONVENTIONS.md, "Log extras").
         logger.warning(
-            "health_poll_failed",
+            "health_poll_failed: fetch for device %s failed (%s): %s",
+            device_id,
+            type(exc).__name__,
+            exc,
             extra={
                 "action": "health_poll_failed",
                 "device_id": str(device_id),
-                "error": f"fetch failed: {exc}",
+                "error_class": type(exc).__name__,
             },
         )
         last_status = "UNREACHABLE"

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import type { PaginatedResponse } from "@/types/pagination.types";
-import type { Topology } from "@/types/topology.types";
+import type { TopologyDetail } from "@/types/topology.types";
 import apiClient from "./client";
 
 export interface TopologyTemplate {
@@ -54,8 +54,8 @@ async function deleteTemplate(id: string): Promise<void> {
 async function instantiateTemplate(
   id: string,
   body: { name: string; role_assignments: Record<string, string> },
-): Promise<Topology> {
-  const resp = await apiClient.post<Topology>(`/cabling/templates/${id}/instantiate`, body);
+): Promise<TopologyDetail> {
+  const resp = await apiClient.post<TopologyDetail>(`/cabling/templates/${id}/instantiate`, body);
   return resp.data;
 }
 
