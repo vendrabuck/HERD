@@ -1,0 +1,24 @@
+exempt (seeded_skip_ok):
+  tests/e2e/test_ai_feature_gate.py::test_use_ai_button_toggles_with_key_change: Skipped: Requires live AI config toggle and container restart, outside e2e scope
+  tests/e2e/test_config_playwright.py::test_config_save_and_restart_gated: Skipped: Save and Restart bounces the whole stack; opt in with HERD_E2E_RESTART=1
+  tests/e2e/test_ldap_login.py::test_ldap_user_can_login: Skipped: stack not configured for LDAP (AUTH_METHOD != 'ldap'). See the local LDAP setup notes for how to point the stack at the local OpenLDAP container.
+  tests/e2e/test_ldap_login.py::test_ldap_login_jit_provisions_user: Skipped: stack not configured for LDAP (AUTH_METHOD != 'ldap'). See the local LDAP setup notes for how to point the stack at the local OpenLDAP container.
+  tests/e2e/test_oidc_login_playwright.py::test_sign_in_with_dex_lands_signed_in_and_logout_returns_to_the_button: Skipped: HERD_E2E_OIDC not set; the stack is not configured for OIDC auth.
+  tests/e2e/test_oidc_login_playwright.py::test_a_cancelled_sign_in_shows_the_cancelled_message: Skipped: HERD_E2E_OIDC not set; the stack is not configured for OIDC auth.
+  tests/e2e/test_oidc_login_playwright.py::test_a_refused_provider_user_sees_the_failed_message: Skipped: HERD_E2E_OIDC not set; the stack is not configured for OIDC auth.
+
+=========================== short test summary info ============================
+FAILED tests/e2e/test_purpose_classify_playwright.py::test_classify_now_matches_the_real_backend_answer
+============= 1 failed, 365 passed, 7 skipped in 648.00s (0:10:47) =============
+make[2]: *** [Makefile:752: _test-e2e-run] Error 1
+make[2]: Leaving directory '/work/herd'
+make[1]: *** [Makefile:757: test-e2e-seeded] Error 2
+make[1]: Leaving directory '/work/herd'
+make[1]: Entering directory '/work/herd'
+
+=== Tearing down ephemeral gate stack ===
+make test-e2e-stop COMPOSE_PROJECT_NAME=herd-gate
+make[2]: Entering directory '/work/herd'
+docker compose --profile e2e rm -fsv selenium
+ Container herd-gate-selenium-1 Stopping 
+make: *** [Makefile:392: everything] Error 2

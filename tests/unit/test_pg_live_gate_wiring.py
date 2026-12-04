@@ -91,8 +91,8 @@ MAKEFILE_PATH = REPO_ROOT / "Makefile"
 SERVICES_DIR = REPO_ROOT / "services"
 
 GATE_TARGET = "_gate-pg-live-tests"
-# The gates that must call the phase; master-clean and everything-noload reach it
-# through these two.
+# The gates that must call the phase; master-clean, everything-noload, and
+# everything-withsummary reach it through these two.
 GATES = ("master", "everything")
 
 # A simple `$(NAME)` or `${NAME}` make variable; kept as one shell word.

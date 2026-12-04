@@ -210,6 +210,7 @@ make format          # ruff format + ruff check --fix
 make master          # Full validation: uv.lock check + format + lint + unit + frontend + build + live LDAP + ephemeral stack + contract + integration + e2e + LDAP-mode stack tests + the twenty-six Postgres-live suites (no coverage)
 make master-clean    # Same as master, but removes this checkout's dev and gate images first and rebuilds both with no cache
 make everything      # Same surface as master plus: format-check (no mutate), backend + frontend coverage, the CI checks master skips (vitest under America/Los_Angeles, package-lock sync, image versus uv.lock), the NOS lab dialect tests, seed, a seeded e2e pass, headless locust load; on success the seeded gate stack is left running (make gate-down to stop)
+make everything-withsummary # make everything, then a summary at the end of its output: each phase with its status, wall time, and test counts, the locust figures, and the total time; fails exactly when the gate fails
 make check-image-lock # Check the built ai-orchestrator image installs exactly what uv.lock pins
 make check-herd-common-closure # Import every herd_common module with only herd-common's declared dependencies
 make change-scope BASE=<ref> # Print docs-only or full for the commits from <ref> to HEAD: committed changes plus a clean working tree (CI's docs-only fast-path rule)

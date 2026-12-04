@@ -1,0 +1,2258 @@
+"""Unit and functional tests for scripts/gate_summary.py, the `make everything` summary.
+
+The script lives under scripts/, not inside a package, so it is loaded by path (and
+registered in sys.modules first, which its dataclasses need).
+
+Unit tests run the parser and the summary over recorded gate output: green.txt is cut
+from a real green `make everything` log (every phase header, every pytest and vitest
+summary line, the seeded e2e exempt block, both locust runs with a periodic table
+before each shutdown), and seeded_e2e_failure_tail.txt from a real red one (a seeded
+e2e failure, make's error lines, the trapped teardown). The other cases (a truncated
+log, a no-load run, a failure in gate-clean or in a sub-step) are built from those
+recorded lines. Times are fed as numbers; no test reads the clock or asserts a
+wall-clock bound.
+
+Where the producer of a format can be called, the input comes from it, not from a
+copy, so a format change fails here instead of the summary quietly reading `not
+found`: the seeded e2e blocks from tests/e2e/conftest.py, pytest's summary line from
+an inner pytest run (and a failing test's captured output from an inner run whose
+test runs a pytest session of its own, or prints the gate's headers or a make
+error line), and locust's tables from locust's own formatters (in a subprocess, so
+gevent's monkey patching never touches this process).
+
+Functional tests run the real CLI as a subprocess over a fake gate (passthrough
+bytes, exit status, signal forwarding, environment and stdin, a summary that
+raises, a gate that leaves its output pipe open), and run the Makefile's real
+`everything-withsummary` recipe with real make over a fake `everything` target.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from tests.e2e.conftest import format_exempt_block, format_sessionfinish_report, format_skip_block
+from tests.unit.test_pg_live_gate_wiring import recipe_lines
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPT_PATH = _REPO_ROOT / "scripts" / "gate_summary.py"
+_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "gate_summary"
+_MAKEFILE = _REPO_ROOT / "Makefile"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("gate_summary", _SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+gs = _load()
+
+PATTERNS = [gs.title_pattern(h.title) for h in gs.GATE_HEADERS]
+GREEN = (_FIXTURES / "green.txt").read_text().splitlines()
+FAILURE_TAIL = (_FIXTURES / "seeded_e2e_failure_tail.txt").read_text().splitlines()
+
+SEEDED = "E2E tests (seeded, no skips allowed)"
+OIDC_MODE = "OIDC-mode stack tests (gate auth switched to OIDC)"
+TAKE_OFF_MOCK = "Taking the stack off the AI mock (the stack left up uses .env's provider)"
+OIDC_LOAD_LINE = (
+    "OIDC sign-in load (locust 2.47.0, 5 users, 30 s): 1310 requests, 0 failures (0.00%), "
+    "44.59 req/s; median 7 ms, p95 73 ms, p99 80 ms, max 125 ms"
+)
+LOAD_LINE = (
+    "Load (locust 2.47.0, 20 users, 60 s): 798 requests, 0 failures (0.00%), 13.32 req/s; "
+    "median 14 ms, p95 220 ms, p99 340 ms, max 577 ms"
+)
+WALL_START = datetime(2026, 12, 1, 22, 12, 0, tzinfo=timezone.utc)
+WALL_END = datetime(2026, 12, 1, 23, 40, 5, tzinfo=timezone.utc)
+
+
+def header(title: str) -> str:
+    return f"=== {title} ==="
+
+
+def upto(lines: list[str], line: str, *, inclusive: bool = True) -> list[str]:
+    """The lines before `line` (and `line` itself when inclusive)."""
+    index = lines.index(line)
+    return lines[: index + 1] if inclusive else lines[:index]
+
+
+def parse(lines: list[str], times: dict[str, float] | None = None):
+    """Feed lines; a line named in `times` arrives at that time, every other line at
+    the time of the last named line before it (0.0 before the first)."""
+    parser = gs.GateParser(started_at=0.0 if times is not None else None)
+    now = 0.0
+    for line in lines:
+        if times is not None and line in times:
+            now = times[line]
+        parser.feed(line + "\n", now if times is not None else None)
+    return parser
+
+
+def summary(lines, outcome=None, times=None) -> str:
+    return gs.render(parse(lines, times), outcome or gs.Outcome())
+
+
+_ROW = re.compile(
+    r"^(?P<status>ok|FAILED|INTERRUPTED|skipped|not run|incomplete)"
+    r"(?:\s+(?P<time>not recorded|\d+:\d\d:\d\d))?(?:\s+(?P<rest>.*))?$"
+)
+
+
+def _rows(text: str) -> dict[str, tuple[str, str, str]]:
+    """Phase title to (status, time, the rest of the row with spaces collapsed)."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("Phase "))
+    status_column = lines[start].index("Status")
+    rows: dict[str, tuple[str, str, str]] = {}
+    for line in lines[start + 1 :]:
+        if not line:
+            break
+        match = _ROW.match(line[status_column:])
+        assert match, line
+        rest = " ".join((match["rest"] or "").split())
+        rows[line[:status_column].rstrip()] = (match["status"], match["time"] or "", rest)
+    return rows
+
+
+def table(text: str) -> dict[str, tuple[str, str, str]]:
+    return _rows(text)
+
+
+def row_status(text: str) -> dict[str, str]:
+    return {title: cells[0] for title, cells in _rows(text).items()}
+
+
+def counts_and_notes(text: str, title: str) -> str:
+    """A row's time cell, then its counts and notes, spaces collapsed."""
+    _, time_cell, rest = _rows(text)[title]
+    return " ".join(part for part in (time_cell, rest) if part)
+
+
+# --- The green run ------------------------------------------------------------------
+
+GREEN_COUNTS = {
+    "Backend tests with coverage (13 services)": "23645 0 0 342 16 pytest sessions",
+    "Live LDAP auth tests": "69 0 0 0",
+    "Live OIDC auth tests": "11 0 0 0",
+    "NOS lab dialect tests (real SR Linux and FRR, no stack)": "28 0 0 0",
+    "Frontend tests with coverage": "4011 0 0 0",
+    "Frontend tests in a non-UTC time zone": "4011 0 0 0",
+    "Contract tests": "12 0 0 0",
+    "Integration tests": "347 0 0 21 3 deselected",
+    "E2E tests": "319 0 0 64",
+    "LDAP-mode stack tests (gate auth switched to LDAP)": "7 0 0 0",
+    OIDC_MODE: "14 0 0 0 2 pytest sessions",
+    "Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres)": (
+        "260 0 0 0 26 pytest sessions"
+    ),
+    SEEDED: "376 0 0 7 7 exempt (seeded_skip_ok)",
+}
+
+
+def test_a_green_run_lists_every_phase_ok_with_the_counts_the_log_holds():
+    # The expected figures are the hand count of the recorded green run (grep of its
+    # 52 pytest summary lines and 2 vitest Tests lines), stated in issue #1664.
+    text = summary(GREEN)
+    statuses = row_status(text)
+    # The rows are the recorded run's phases, listed here rather than read back from
+    # the table under test.
+    assert list(statuses) == [
+        "gate-clean (before the first phase)",
+        "Checking uv.lock is in sync (fails instead of rewriting it)",
+        "Installing Python dependencies",
+        "Installing frontend dependencies",
+        "Checking Python formatting (fail on dirty)",
+        "Linting Python",
+        "Checking herd-common's declared dependencies import on their own",
+        "Linting frontend",
+        "Backend tests with coverage (13 services)",
+        "Live LDAP auth tests",
+        "Live OIDC auth tests",
+        "NOS lab dialect tests (real SR Linux and FRR, no stack)",
+        "Frontend tests with coverage",
+        "Frontend tests in a non-UTC time zone",
+        "Building frontend",
+        "Checking package-lock.json is in sync",
+        "Building Docker images",
+        "Checking the ai-orchestrator image matches uv.lock",
+        "Starting ephemeral stack for integration + e2e + load",
+        "Contract tests",
+        "Integration tests",
+        "E2E tests",
+        "LDAP-mode stack tests (gate auth switched to LDAP)",
+        OIDC_MODE,
+        "Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres)",
+        "Seeding gate stack",
+        SEEDED,
+        "Load / stress tests",
+        TAKE_OFF_MOCK,
+    ]
+    assert set(statuses.values()) == {"ok"}
+    for title, cells in GREEN_COUNTS.items():
+        assert counts_and_notes(text, title) == f"not recorded {cells}", title
+    for title in statuses:
+        if title not in GREEN_COUNTS:
+            assert counts_and_notes(text, title) == "not recorded", title
+    lines = text.splitlines()
+    assert lines[1] == (
+        "=== Gate summary: everything passed (summarized from a log; times and exit "
+        "status not recorded) ==="
+    )
+    assert OIDC_LOAD_LINE in lines
+    assert LOAD_LINE in lines
+    assert (
+        "Test executions: 33110 passed, 0 failed, 0 errors, 434 skipped across 52 pytest "
+        "sessions and 2 vitest runs"
+    ) in lines
+    assert lines[-1] == "Start, end, and total time: not recorded (summarized from a log)"
+
+
+def test_a_phase_runs_from_its_header_to_the_next_and_the_last_to_the_closing_banner():
+    headers = [line for line in GREEN if gs._HEADER.match(line)]
+    phase_headers = [
+        line
+        for line in headers
+        if any(p.fullmatch(gs._HEADER.match(line).group(1)) for p in PATTERNS)
+    ]
+    # Phase k's header arrives at 100 * (k + 1) plus k squared, so every phase has its
+    # own length: phase k lasts 100 + 2k + 1 seconds, gate-clean lasts 100.
+    times = {line: 100.0 * (k + 1) + k * k for k, line in enumerate(phase_headers)}
+    banner = phase_headers[-1]
+    outcome = gs.Outcome(
+        exit_status=0,
+        started_at=0.0,
+        ended_at=times[banner] + 7.0,
+        wall_start=WALL_START,
+        wall_end=WALL_END,
+    )
+    text = summary(GREEN, outcome, times)
+    rows = table(text)
+    titles = list(rows)
+    assert rows[gs.GATE_CLEAN_TITLE][1] == "0:01:40"
+    for k, title in enumerate(titles[1:]):
+        # The k-th phase lasts 100 + 2k + 1 seconds; the last one ends at the banner,
+        # not at the process exit 7 seconds later.
+        assert rows[title][1] == gs._hms(100 + 2 * k + 1), title
+    total = gs._hms(times[banner] + 7.0)
+    assert text.splitlines()[1] == f"=== Gate summary: everything passed in {total} (exit 0) ==="
+    assert text.splitlines()[-1] == (
+        f"Started 2026-12-01 22:12:00 UTC, ended 2026-12-01 23:40:05 UTC, total {total}"
+    )
+
+
+# --- A failed run -----------------------------------------------------------------
+
+
+def _failed_seeded_run() -> list[str]:
+    return upto(GREEN, header(SEEDED)) + FAILURE_TAIL
+
+
+def test_a_failed_phase_is_named_first_with_its_make_target_and_first_failures():
+    times = {header(SEEDED): 3000.0}
+    outcome = gs.Outcome(exit_status=2, started_at=0.0, ended_at=3650.0)
+    text = summary(_failed_seeded_run(), outcome, times)
+    lines = text.splitlines()
+    assert lines[1] == (
+        '=== Gate summary: everything FAILED in "E2E tests (seeded, no skips allowed)" '
+        "after 1:00:50 (exit 2) ==="
+    )
+    assert lines[2] == (
+        "Failing target: _test-e2e-run (Makefile:752, Error 1), called from "
+        "test-e2e-seeded (Makefile:757, Error 2)"
+    )
+    assert lines[3:5] == [
+        "First failures:",
+        "  FAILED tests/e2e/test_purpose_classify_playwright.py::"
+        "test_classify_now_matches_the_real_backend_answer",
+    ]
+    statuses = row_status(text)
+    assert statuses[SEEDED] == "FAILED"
+    assert statuses["Load / stress tests"] == "not run"
+    assert statuses[TAKE_OFF_MOCK] == "not run"
+    before = list(statuses)[: list(statuses).index(SEEDED)]
+    assert {statuses[t] for t in before} == {"ok"}
+    assert counts_and_notes(text, SEEDED) == "0:10:50 365 1 0 7 7 exempt (seeded_skip_ok)"
+    assert "Load: not run" in lines
+    assert OIDC_LOAD_LINE in lines
+    # The trapped teardown's header is a sub-step: never a row, never the failed phase.
+    assert "Tearing down" not in text
+
+
+def test_a_log_of_a_failed_plain_run_reads_as_failed_from_make_s_own_error_line():
+    text = summary(_failed_seeded_run())
+    assert text.splitlines()[1] == (
+        '=== Gate summary: everything FAILED in "E2E tests (seeded, no skips allowed)" '
+        "(summarized from a log; times and exit status not recorded) ==="
+    )
+    assert row_status(text)[SEEDED] == "FAILED"
+
+
+def test_a_log_cut_before_the_gate_s_error_line_reads_incomplete_not_failed():
+    # Without the top-level `make: ***` line the sub-make errors alone do not prove the
+    # gate failed (a recipe may tolerate them), so a truncated log reads INCOMPLETE.
+    lines = _failed_seeded_run()[:-1]
+    text = summary(lines)
+    assert text.splitlines()[1].startswith(
+        '=== Gate summary: everything INCOMPLETE: the log ends during "E2E tests (seeded'
+    )
+    assert row_status(text)[SEEDED] == "incomplete"
+
+
+def test_failures_beyond_ten_are_counted_not_listed():
+    lines = upto(GREEN, header("Contract tests"))
+    lines += ["=" * 20 + " short test summary info " + "=" * 20]
+    lines += [f"FAILED tests/contract/test_x.py::test_{n} - AssertionError: no" for n in range(12)]
+    lines += ["=" * 10 + " 12 failed in 1.00s " + "=" * 10]
+    text = summary(lines, gs.Outcome(exit_status=2, started_at=0.0, ended_at=1.0), {})
+    shown = [line for line in text.splitlines() if line.startswith("  FAILED ")]
+    assert shown == [f"  FAILED tests/contract/test_x.py::test_{n}" for n in range(10)]
+    assert "  ... and 2 more" in text.splitlines()
+
+
+def test_a_failure_in_gate_clean_before_any_header_names_gate_clean():
+    lines = GREEN[:8] + ["make: *** [Makefile:1731: clean] Error 1"]
+    for outcome in (gs.Outcome(exit_status=2, started_at=0.0, ended_at=4.0), gs.Outcome()):
+        text = summary(lines, outcome, {} if outcome.exit_status is not None else None)
+        assert text.splitlines()[1].startswith(
+            '=== Gate summary: everything FAILED in "gate-clean (before the first phase)"'
+        )
+        assert text.splitlines()[2] == "Failing target: clean (Makefile:1731, Error 1)"
+        statuses = row_status(text)
+        assert statuses[gs.GATE_CLEAN_TITLE] == "FAILED"
+        assert set(list(statuses.values())[1:]) == {"not run"}
+
+
+def test_a_failure_in_a_sub_step_names_the_phase_not_the_sub_step():
+    lines = upto(GREEN, header("OIDC integration tests against the gate stack"))
+    lines += [
+        "=" * 27 + " short test summary info " + "=" * 28,
+        "FAILED tests/integration/test_oidc_auth.py::test_x - assert 401 == 200",
+        "=" * 20 + " 1 failed, 10 passed in 6.21s " + "=" * 20,
+        "",
+        header("Restoring gate auth to local mode"),
+        "make[1]: *** [Makefile:1600: _gate-oidc-stack-tests] Error 1",
+        "",
+        header("Tearing down ephemeral gate stack"),
+        "make: *** [Makefile:392: everything] Error 2",
+    ]
+    text = summary(lines, gs.Outcome(exit_status=2, started_at=0.0, ended_at=9.0), {})
+    assert text.splitlines()[1].startswith(f'=== Gate summary: everything FAILED in "{OIDC_MODE}"')
+    assert text.splitlines()[2] == "Failing target: _gate-oidc-stack-tests (Makefile:1600, Error 1)"
+    assert counts_and_notes(text, OIDC_MODE) == "0:00:09 10 1 0 0"
+    assert "OIDC sign-in load: load figures not found" in text.splitlines()
+
+
+# --- Missing or truncated results -------------------------------------------------
+
+
+def test_a_pytest_phase_cut_before_its_summary_line_reads_not_found_never_zero():
+    lines = upto(GREEN, header("E2E tests")) + ["=" * 30 + " test session starts " + "=" * 29]
+    interrupted = gs.Outcome(exit_status=143, signal=15, started_at=0.0, ended_at=5.0)
+    text = summary(lines, interrupted, {})
+    assert text.splitlines()[1] == (
+        '=== Gate summary: everything INTERRUPTED (signal 15, SIGTERM) during "E2E tests" after '
+        "0:00:05 (exit 143) ==="
+    )
+    assert row_status(text)["E2E tests"] == "INTERRUPTED"
+    assert counts_and_notes(text, "E2E tests") == (
+        "0:00:05 not found counts not found; 1 pytest session(s) with no result line"
+    )
+    assert "(no counts for 1 phase(s) that run tests)" in text
+    logged = summary(lines)
+    assert row_status(logged)["E2E tests"] == "incomplete"
+    assert "not found counts not found" in counts_and_notes(logged, "E2E tests")
+
+
+def test_a_multi_session_phase_cut_mid_session_says_one_session_has_no_result():
+    backend = header("Backend tests with coverage (13 services)")
+    start = GREEN.index(backend)
+    lines = GREEN[: start + 7] + ["=" * 30 + " test session starts " + "=" * 29]
+    text = summary(lines)
+    assert counts_and_notes(text, "Backend tests with coverage (13 services)") == (
+        "not recorded 3080 0 0 0 3 pytest sessions; 1 pytest session(s) with no result line"
+    )
+
+
+def test_a_green_test_phase_with_no_results_is_flagged_not_failed():
+    # The contract phase prints no pytest line at all (a phase killed before its
+    # result, or a result format the parser does not know).
+    contract = GREEN.index(header("Contract tests"))
+    integration = GREEN.index(header("Integration tests"))
+    lines = GREEN[: contract + 1] + [""] + GREEN[integration:]
+    text = summary(lines, gs.Outcome(exit_status=0, started_at=0.0, ended_at=1.0), {})
+    assert row_status(text)["Contract tests"] == "ok"
+    assert counts_and_notes(text, "Contract tests") == "0:00:00 not found no test results found"
+    assert text.splitlines()[1].startswith("=== Gate summary: everything passed")
+
+
+def test_a_locust_run_with_only_periodic_tables_reads_load_figures_not_found():
+    shutdown = next(line for line in GREEN if "Shutting down (exit code 0)" in line)
+    lines = upto(GREEN, shutdown, inclusive=False)
+    text = summary(lines, gs.Outcome(exit_status=143, signal=15, started_at=0.0, ended_at=2.0), {})
+    assert "OIDC sign-in load: load figures not found (locust 2.47.0)" in text.splitlines()
+
+
+def test_a_final_table_the_parser_does_not_recognise_reads_load_figures_not_found():
+    final = [i for i, line in enumerate(GREEN) if line.strip().startswith("Aggregated")][-2]
+    lines = list(GREEN)
+    lines[final] = lines[final].replace("|", "!")
+    text = summary(lines)
+    assert "Load: load figures not found (locust 2.47.0)" in text.splitlines()
+    assert OIDC_LOAD_LINE in text.splitlines()
+
+
+def test_a_missing_percentile_table_keeps_the_request_figures():
+    title = next(
+        i for i, line in enumerate(GREEN) if line == "Response time percentiles (approximated)"
+    )
+    lines = GREEN[:title] + GREEN[title + 7 :]
+    assert "Response time percentiles (approximated)" in lines  # only the load run's remains
+    text = summary(lines)
+    assert (
+        "OIDC sign-in load (locust 2.47.0, 5 users, 30 s): 1310 requests, 0 failures (0.00%), "
+        "44.59 req/s; percentiles not found, max 125 ms"
+    ) in text.splitlines()
+
+
+# --- EVERYTHING_LOAD=0 --------------------------------------------------------------
+
+
+def _no_load_run() -> list[str]:
+    oidc_load = GREEN.index(header("OIDC sign-in load (locust OidcLoginUser, 30 s)"))
+    oidc_e2e = GREEN.index(header("OIDC browser e2e against the gate stack"))
+    load = GREEN.index(header("Load / stress tests"))
+    take_off = GREEN.index(header(TAKE_OFF_MOCK))
+    return (
+        GREEN[:oidc_load]
+        + [header("Skipping the OIDC sign-in load (OIDC_STACK_LOAD=0)"), ""]
+        + GREEN[oidc_e2e:load]
+        + [header("Skipping load tests (EVERYTHING_LOAD=0)"), ""]
+        + GREEN[take_off:]
+    )
+
+
+def test_a_no_load_run_shows_both_load_runs_skipped():
+    times = {header("Skipping load tests (EVERYTHING_LOAD=0)"): 10.0, header(TAKE_OFF_MOCK): 13.0}
+    text = summary(_no_load_run(), gs.Outcome(exit_status=0, started_at=0.0, ended_at=20.0), times)
+    statuses = row_status(text)
+    assert statuses["Load / stress tests"] == "skipped"
+    assert table(text)["Load / stress tests"][1] == "0:00:03"
+    assert set(statuses.values()) == {"ok", "skipped"}
+    assert "Load: skipped" in text.splitlines()
+    assert "OIDC sign-in load: skipped" in text.splitlines()
+    assert text.splitlines()[1].startswith("=== Gate summary: everything passed in ")
+
+
+# --- Line readers -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("line", "counts"),
+    [
+        ("=== 1 error in 0.10s ===", {"errors": 1}),
+        ("== 2 errors in 0.10s ===", {"errors": 2}),
+        (
+            "= 1 failed, 2 passed, 1 xfailed, 1 xpassed in 1.00s =",
+            {"failed": 1, "passed": 2, "xfailed": 1, "xpassed": 1},
+        ),
+        ("==== 3 passed, 1 warning in 2.00s ====", {"passed": 3, "warnings": 1}),
+        ("==== 3 passed, 2 warnings in 2.00s ====", {"passed": 3, "warnings": 2}),
+        ("==== 2 passed, 1 subtests passed in 2.00s ====", {"passed": 2, "subtests passed": 1}),
+        ("=== no tests ran in 0.01s ===", {}),
+        (
+            "=== 1 failed, 365 passed, 7 skipped, 3 deselected in 648.00s (0:10:47) ===",
+            {"failed": 1, "passed": 365, "skipped": 7, "deselected": 3},
+        ),
+    ],
+)
+def test_pytest_summary_lines_are_read_kind_by_kind(line, counts):
+    assert gs.parse_pytest_summary(line) == counts
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "=== 5 passed in 0.10s",
+        "5 passed in 0.10s ===",
+        "=== Contract tests ===",
+        "=== short test summary info ===",
+        "added 1234 packages, and audited 1235 packages in 12s",
+        "=== 5 passed, lots skipped in 1.00s ===",
+    ],
+)
+def test_lines_that_are_not_a_pytest_summary_are_not_read_as_one(line):
+    assert gs.parse_pytest_summary(line) is None
+
+
+@pytest.mark.parametrize(
+    ("line", "counts"),
+    [
+        ("      Tests  4011 passed (4011)", {"passed": 4011}),
+        (
+            "      Tests  2 failed | 4005 passed | 1 expected fail | 3 skipped | 1 todo (4012)",
+            {"failed": 2, "passed": 4005, "expected fail": 1, "skipped": 3, "todo": 1},
+        ),
+        (" Test Files  219 passed (219)", None),
+        ("Tests 4011 passed (4011)", None),
+    ],
+)
+def test_vitest_tests_lines_are_read_kind_by_kind(line, counts):
+    assert gs.parse_vitest_tests_line(line) == counts
+
+
+def test_a_vitest_phase_shows_failed_and_skipped_and_notes_the_rest():
+    frontend = header("Frontend tests with coverage")
+    lines = upto(GREEN, frontend) + [
+        "      Tests  2 failed | 4005 passed | 1 expected fail | 3 skipped | 1 todo (4012)",
+        "make[1]: *** [Makefile:900: coverage-frontend] Error 1",
+        "make: *** [Makefile:392: everything] Error 2",
+    ]
+    text = summary(lines)
+    assert counts_and_notes(text, "Frontend tests with coverage") == (
+        "not recorded 4005 2 0 3 1 expected fail; 1 todo"
+    )
+    assert row_status(text)["Frontend tests with coverage"] == "FAILED"
+
+
+def test_every_table_title_opens_its_row_and_out_of_order_or_unknown_headers_open_nothing():
+    parser = gs.GateParser()
+    opened = []
+    for entry in gs.GATE_HEADERS:
+        title = entry.title.replace("$(words $(SERVICES))", "13").replace(
+            "$(GATEWAY_URL)", "https://localhost"
+        )
+        before = parser.current
+        parser.feed(header(title) + "\n")
+        opened.append((entry.title, parser.current != before or entry.end or entry.skips))
+        # A header already passed (other than the first phase's, which starts a new
+        # run), a pytest separator, and an unknown header are sub-steps.
+        strays = ["short test summary info", "Restoring gate auth to local mode"]
+        if parser.current > 2:
+            strays.append("Installing Python dependencies")
+        for stray in strays:
+            current = parser.current
+            parser.feed(header(stray) + "\n")
+            assert parser.current == current, stray
+    assert all(flag for _, flag in opened), opened
+    assert parser.end_seen
+
+
+def test_a_pytest_summary_line_with_three_equals_signs_is_counted_not_taken_for_a_header():
+    lines = upto(GREEN, header("Contract tests")) + ["=== 12 passed, 1 deselected in 0.75s ==="]
+    text = summary(lines)
+    assert counts_and_notes(text, "Contract tests") == "not recorded 12 0 0 0 1 deselected"
+
+
+def test_title_patterns_take_any_text_for_a_make_expression_and_nothing_else():
+    pattern = gs.title_pattern("Backend tests with coverage ($(words $(SERVICES)) services)")
+    assert pattern.fullmatch("Backend tests with coverage (13 services)")
+    assert pattern.fullmatch("Backend tests with coverage (14 services)")
+    assert not pattern.fullmatch("Backend tests with coverage ( services)")
+    assert not pattern.fullmatch("Backend tests without coverage (13 services)")
+    assert gs.title_pattern("costs ${X} at $(Y)").fullmatch("costs anything at all")
+
+
+# --- Producers --------------------------------------------------------------------
+
+
+def test_the_seeded_e2e_blocks_are_counted_as_conftest_prints_them():
+    exempt = [(f"tests/e2e/test_e{n}.py::test_x", "Skipped: env gate") for n in range(2)]
+    skips = [(f"tests/e2e/test_s{n}.py::test_y", "Skipped: no device") for n in range(3)]
+    cases = [
+        (
+            format_sessionfinish_report(skips, exempt),
+            "2 exempt (seeded_skip_ok); 3 non-exempt skip(s)",
+        ),
+        (format_exempt_block(exempt), "2 exempt (seeded_skip_ok)"),
+        (format_skip_block(skips), "3 non-exempt skip(s)"),
+    ]
+    for block, notes in cases:
+        lines = (
+            upto(GREEN, header(SEEDED))
+            + block.splitlines()
+            + ["", "=" * 18 + " 376 passed, 5 skipped in 1.00s " + "=" * 18]
+        )
+        text = summary(lines)
+        assert counts_and_notes(text, SEEDED) == f"not recorded 376 0 0 5 {notes}", block
+
+
+_INNER_TESTS = """
+import pytest
+
+
+@pytest.fixture
+def broken():
+    raise RuntimeError("fixture error")
+
+
+def test_passes():
+    pass
+
+
+def test_fails():
+    assert False
+
+
+def test_skips():
+    pytest.skip("no")
+
+
+@pytest.mark.xfail(strict=False)
+def test_xfails():
+    assert False
+
+
+@pytest.mark.xfail(strict=False)
+def test_xpasses():
+    pass
+
+
+{errors}
+"""
+
+
+def _inner_pytest(tmp_path: Path, source: str, *options: str) -> list[str]:
+    """The output lines of a real pytest run over one generated test module."""
+    (tmp_path / "test_inner.py").write_text(source)
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            "-W",
+            'ignore:The configuration option "asyncio_default_fixture_loop_scope" is unset'
+            ":pytest.PytestDeprecationWarning",
+            *options,
+            str(tmp_path),
+        ],
+        cwd=tmp_path,
+        env={k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert run.returncode == 1, run.stdout
+    return run.stdout.splitlines()
+
+
+# The default output, a `-q` run (no `test session starts`, no `=` around the result
+# line), and a coloured one (ANSI codes around every part of the result line).
+PYTEST_FORMS = [(), ("-q",), ("--color=yes",)]
+
+
+@pytest.mark.parametrize("options", PYTEST_FORMS)
+@pytest.mark.parametrize("errors", [1, 2])
+def test_a_real_pytest_run_s_summary_line_and_short_summary_are_read(tmp_path, errors, options):
+    error_tests = "\n\n".join(f"def test_error_{n}(broken):\n    pass" for n in range(errors))
+    output = _inner_pytest(tmp_path, _INNER_TESTS.format(errors=error_tests), *options)
+    if options == ("--color=yes",):
+        assert any("\x1b[" in line and " in " in line for line in output[-1:]), output[-1]
+    lines = upto(GREEN, header("Contract tests")) + output
+    parser = parse(lines)
+    row = parser.row
+    assert row.pytest_sessions == 1
+    assert row.sessions_without_result == 0
+    assert row.pytest_counts == {
+        "failed": 1,
+        "passed": 1,
+        "skipped": 1,
+        "xfailed": 1,
+        "xpassed": 1,
+        "errors": errors,
+    }
+    assert row.failures == [
+        "FAILED test_inner.py::test_fails",
+        *(f"ERROR test_inner.py::test_error_{n}" for n in range(errors)),
+    ]
+
+
+_PRINTS_RESULT_LINES = """
+def test_passes():
+    pass
+
+
+def test_fails_after_printing_result_lines():
+    print("=" * 20 + " 40 passed in 1.00s " + "=" * 20)
+    print("40 passed in 1.00s")
+    print("      Tests  5 passed (5)")
+    assert False
+"""
+
+
+@pytest.mark.parametrize("options", PYTEST_FORMS)
+def test_result_lines_a_failing_test_printed_are_not_counted(tmp_path, options):
+    # pytest shows a failing test's captured output in its FAILURES section, before
+    # the session's own result line; neither the pytest lines nor the vitest line
+    # printed there is a result, and a vitest line never counts in a pytest phase.
+    output = _inner_pytest(tmp_path, _PRINTS_RESULT_LINES, *options)
+    assert any("40 passed in 1.00s" in line for line in output)
+    text = summary([header("Contract tests"), *output])
+    assert counts_and_notes(text, "Contract tests") == "not recorded 1 1 0 0"
+    assert (
+        "Test executions: 1 passed, 1 failed, 0 errors, 0 skipped across 1 pytest sessions "
+        "and 0 vitest runs"
+    ) in text.splitlines()
+
+
+# An outer test module whose failing test runs an inner pytest session without
+# capturing it, so the outer pytest shows the whole inner session (its header, its
+# report, its result line) as the failing test's captured output. `run_inner` writes
+# the inner module into a directory made at run time, after the outer collection;
+# `cut=True` kills the inner session once it has started, before its result line.
+_RUN_INNER = """
+import pathlib, subprocess, sys, time
+
+
+def run_inner(name, source, *options, cut=False):
+    here = pathlib.Path(__file__).parent / ("nested_" + name)
+    here.mkdir()
+    (here / "test_inner.py").write_text(source)
+    args = [sys.executable, "-u", "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:randomly"]
+    args += [*options, str(here)]
+    if not cut:
+        subprocess.run(args, check=False, timeout=120)
+        return
+    inner = subprocess.Popen(args)
+    end = time.monotonic() + 120
+    while not (here / "started").exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    inner.kill()
+    inner.wait()
+"""
+_INNER_PASSES = "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n"
+_INNER_FAILS = "def test_a():\n    pass\n\n\ndef test_b():\n    assert False\n"
+_INNER_CUT = (
+    "import pathlib, time\n\n\ndef test_a():\n"
+    "    (pathlib.Path(__file__).parent / 'started').touch()\n    time.sleep(300)\n"
+)
+_OUTER_ERRORS = """
+
+import pytest
+
+
+@pytest.fixture
+def broken():
+    raise RuntimeError("fixture error")
+
+
+def test_errors(broken):
+    pass
+"""
+
+
+def _outer(call: str, extra: str = "") -> str:
+    """The outer module: `test_meta` runs `call`, then fails; `test_ok` passes."""
+    return (
+        _RUN_INNER
+        + f"\n\ndef test_meta():\n    {call}\n    assert False\n\n\ndef test_ok():\n    pass\n"
+        + extra
+    )
+
+
+_MIDDLE = (
+    _RUN_INNER + f"\n\ndef test_mid():\n    run_inner('i', {_INNER_FAILS!r})\n    assert False\n"
+)
+_CONTRACT_FAILED = [
+    "make[2]: *** [Makefile:740: test-contract] Error 1",
+    "make[1]: *** [Makefile:425: everything] Error 2",
+]
+_OUTER_FAILED = "FAILED test_inner.py::test_meta"
+
+
+@pytest.mark.parametrize(
+    ("source", "counts", "failures"),
+    [
+        pytest.param(
+            _outer(f"run_inner('p', {_INNER_PASSES!r})"), "1 1 0 0", [_OUTER_FAILED], id="passes"
+        ),
+        pytest.param(
+            _outer(f"run_inner('f', {_INNER_FAILS!r})"), "1 1 0 0", [_OUTER_FAILED], id="fails"
+        ),
+        pytest.param(
+            _outer(f"run_inner('m', {_MIDDLE!r})"), "1 1 0 0", [_OUTER_FAILED], id="nested-twice"
+        ),
+        # A `-q` session prints no `test session starts`: a passing one is only a
+        # result line, and a failing one is known by its FAILURES header, which pytest
+        # never prints twice in one session.
+        pytest.param(
+            _outer(f"run_inner('qp', {_INNER_PASSES!r}, '-q')"),
+            "1 1 0 0",
+            [_OUTER_FAILED],
+            id="q-passes",
+        ),
+        pytest.param(
+            _outer(f"run_inner('qf', {_INNER_FAILS!r}, '-q')"),
+            "1 1 0 0",
+            [_OUTER_FAILED],
+            id="q-fails",
+        ),
+        # The outer ERRORS section comes first; FAILURES after it is in pytest's order,
+        # the inner run's FAILURES after that is not.
+        pytest.param(
+            _outer(f"run_inner('qe', {_INNER_FAILS!r}, '-q')", _OUTER_ERRORS),
+            "1 1 1 0",
+            [_OUTER_FAILED, "ERROR test_inner.py::test_errors"],
+            id="q-fails-after-errors",
+        ),
+        # A nested session with no result line of its own takes the outer one's: the
+        # outer session then reads as having none, never as a wrong count.
+        pytest.param(
+            _outer(f"run_inner('c', {_INNER_CUT!r}, cut=True)"),
+            "not found counts not found; 1 pytest session(s) with no result line",
+            [],
+            id="cut-off",
+        ),
+    ],
+)
+def test_a_pytest_session_in_a_failing_test_s_captured_output_is_not_read(
+    tmp_path, source, counts, failures
+):
+    # The inner session's header, report, FAILED lines, and result line are output of
+    # the outer test, not results: only the outer session counts.
+    output = _inner_pytest(tmp_path, source)
+    # The outer session prints one header and one result line; the inner one adds at
+    # least one more of either, so the input really holds a nested session.
+    starts_and_results = [
+        line
+        for line in output
+        if "test session starts" in line or gs.parse_pytest_summary(line) is not None
+    ]
+    assert len(starts_and_results) >= 3, output
+    text = summary(upto(GREEN, header("Contract tests")) + output + _CONTRACT_FAILED)
+    assert counts_and_notes(text, "Contract tests") == f"not recorded {counts}"
+    shown = [line[2:] for line in text.splitlines() if line.startswith(("  FAILED", "  ERROR"))]
+    assert shown == failures
+    lines = text.splitlines()
+    assert lines[1].startswith('=== Gate summary: everything FAILED in "Contract tests"')
+    assert lines[2] == "Failing target: test-contract (Makefile:740, Error 1)"
+    statuses = row_status(text)
+    assert statuses["Integration tests"] == "not run"
+    for title, cells in GREEN_COUNTS.items():
+        if list(statuses).index(title) < list(statuses).index("Contract tests"):
+            assert counts_and_notes(text, title) == f"not recorded {cells}", title
+
+
+def _expanded(title: str) -> str:
+    return title.replace("$(words $(SERVICES))", "13").replace(
+        "$(GATEWAY_URL)", "https://localhost"
+    )
+
+
+def test_gate_headers_in_a_failing_test_s_captured_output_open_no_phase(tmp_path):
+    # A failing backend test prints every header of the gate, the closing banner and
+    # the first phase's header (which starts a new run) among them, raw at the start
+    # of a line. Spliced into the green run as one more backend session, it adds
+    # that session's counts to the backend row and changes no other row.
+    printed = [header(_expanded(h.title)) for h in gs.GATE_HEADERS]
+    printed.append(header("Tearing down ephemeral gate stack"))
+    source = _outer(f"print({chr(10).join(printed)!r})")
+    output = _inner_pytest(tmp_path, source)
+    assert all(line in output for line in printed)
+    backend = GREEN.index(header("Backend tests with coverage (13 services)"))
+    first_result = next(
+        i for i in range(backend, len(GREEN)) if gs.parse_pytest_summary(GREEN[i]) is not None
+    )
+    lines = GREEN[: first_result + 1] + output + GREEN[first_result + 1 :]
+    text = summary(lines)
+    assert "The log holds" not in text
+    assert set(row_status(text).values()) == {"ok"}
+    for title, cells in GREEN_COUNTS.items():
+        if title.startswith("Backend"):
+            cells = "23646 1 0 342 17 pytest sessions"
+        assert counts_and_notes(text, title) == f"not recorded {cells}", title
+    assert (
+        "Test executions: 33111 passed, 1 failed, 0 errors, 434 skipped across 53 pytest "
+        "sessions and 2 vitest runs"
+    ) in text.splitlines()
+
+
+def test_a_captured_section_with_no_closing_header_ends_at_make_s_error_line(tmp_path):
+    # With `-rN` pytest prints no short test summary, so nothing but its result line
+    # follows the FAILURES section; that line reads as captured output (the session
+    # then has no result line), and make's error line after it ends the section, so
+    # the failing target is named and a run appended to the log reads as usual.
+    output = _inner_pytest(tmp_path, _outer(f"run_inner('p', {_INNER_PASSES!r})"), "-rN")
+    assert not any("short test summary info" in line for line in output)
+    failed = upto(GREEN, header("Contract tests")) + output + _CONTRACT_FAILED
+    text = summary(failed)
+    assert counts_and_notes(text, "Contract tests") == (
+        "not recorded not found counts not found; 1 pytest session(s) with no result line"
+    )
+    assert text.splitlines()[2] == "Failing target: test-contract (Makefile:740, Error 1)"
+    appended = summary(failed + GREEN).splitlines()
+    assert appended[2].startswith("The log holds 2 runs of the gate")
+    assert appended[:2] + appended[3:] == summary(GREEN).splitlines()
+
+
+_QUIT_PRINTED = "make: *** [Makefile:12: slow] Quit (core dumped)"
+_CONTRACT = "Failing target: test-contract (Makefile:740, "
+
+
+@pytest.mark.parametrize(
+    ("printed", "cut", "gate", "head", "reason"),
+    [
+        # A red plain run: the session ends with its result line, then make's lines.
+        pytest.param(
+            _QUIT_PRINTED,
+            False,
+            [
+                "make[1]: *** [Makefile:740: test-contract] Error 1",
+                "make: *** [Makefile:425: everything] Error 2",
+            ],
+            'everything FAILED in "Contract tests"',
+            "Error 1",
+            id="red",
+        ),
+        # Killed while pytest printed its FAILURES section: no result line follows.
+        pytest.param(
+            _QUIT_PRINTED,
+            True,
+            [
+                "make[1]: *** [Makefile:740: test-contract] Terminated",
+                "make: *** [Makefile:425: everything] Error 143",
+            ],
+            'everything INTERRUPTED (signal 15, SIGTERM) during "Contract tests"',
+            "Terminated",
+            id="killed",
+        ),
+        # Under the wrapper the gate is make[1]: a printed make[1] line is at its level.
+        pytest.param(
+            _QUIT_PRINTED.replace("make:", "make[1]:"),
+            False,
+            _CONTRACT_FAILED,
+            'everything FAILED in "Contract tests"',
+            "Error 1",
+            id="red-under-the-wrapper",
+        ),
+    ],
+)
+def test_a_make_line_a_failing_test_prints_is_neither_the_verdict_nor_the_failing_step(
+    tmp_path, printed, cut, gate, head, reason
+):
+    # A make error line ends a captured section and is read, so one a test printed
+    # is read too. The verdict comes from the gate's own line, the last one, and a
+    # step is a line below the gate's level, so neither is the printed `slow`.
+    output = _inner_pytest(tmp_path, _outer(f"print({printed!r})"))
+    assert printed in output
+    if cut:
+        output = output[: output.index(printed) + 2]
+    lines = summary(upto(GREEN, header("Contract tests")) + output + gate).splitlines()
+    assert lines[1].startswith(f"=== Gate summary: {head} (summarized from a log"), lines[1]
+    assert lines[2] == f"{_CONTRACT}{reason})"
+    assert not any(line.startswith("Failed afterwards") or "slow" in line for line in lines)
+
+
+def test_a_pytest_result_line_outside_a_pytest_phase_is_not_counted():
+    # A lint step or the vitest phase printing a line shaped like pytest's result
+    # line adds no session and no count, to its own row or to the totals line.
+    stray = "========== 3 passed, 1 failed in 0.10s =========="
+    lines = list(GREEN)
+    for title in ("Frontend tests with coverage", "Linting Python"):
+        lines.insert(lines.index(header(title)) + 1, stray)
+    text = summary(lines)
+    assert counts_and_notes(text, "Frontend tests with coverage") == "not recorded 4011 0 0 0"
+    assert counts_and_notes(text, "Linting Python") == "not recorded"
+    assert (
+        "Test executions: 33110 passed, 0 failed, 0 errors, 434 skipped across 52 pytest "
+        "sessions and 2 vitest runs"
+    ) in text.splitlines()
+
+
+def test_a_q_session_inside_a_multi_session_phase_is_counted():
+    # One backend session turned into `-q` output: no `test session starts` line, a
+    # result line with no `=` separators. The phase still holds 16 sessions.
+    backend = header("Backend tests with coverage (13 services)")
+    starts = [
+        i
+        for i in range(GREEN.index(backend), GREEN.index(header("Live LDAP auth tests")))
+        if "test session starts" in GREEN[i]
+    ]
+    start = starts[1]
+    result = next(i for i in range(start + 1, len(GREEN)) if " in " in GREEN[i])
+    quiet = GREEN[result].strip("= ")
+    assert gs.parse_pytest_summary(quiet) == gs.parse_pytest_summary(GREEN[result]) != {}
+    lines = GREEN[:start] + GREEN[start + 1 : result] + [quiet] + GREEN[result + 1 :]
+    text = summary(lines)
+    assert counts_and_notes(text, "Backend tests with coverage (13 services)") == (
+        "not recorded 23645 0 0 342 16 pytest sessions"
+    )
+    assert (
+        "Test executions: 33110 passed, 0 failed, 0 errors, 434 skipped across 52 pytest "
+        "sessions and 2 vitest runs"
+    ) in text.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("line", "counts"),
+    [
+        ("5 passed in 0.10s", {"passed": 5}),
+        (
+            "1 failed, 365 passed, 7 skipped, 3 deselected in 648.00s (0:10:47)",
+            {"failed": 1, "passed": 365, "skipped": 7, "deselected": 3},
+        ),
+        ("2 errors, 1 warning in 0.20s", {"errors": 2, "warnings": 1}),
+        ("1 error, 3 warnings in 0.20s", {"errors": 1, "warnings": 3}),
+        ("1 xfailed, 1 xpassed, 1 rerun in 1.00s", {"xfailed": 1, "xpassed": 1, "rerun": 1}),
+        ("no tests ran in 0.01s", {}),
+    ],
+)
+def test_q_summary_lines_are_read_kind_by_kind(line, counts):
+    assert gs.parse_pytest_summary(line) == counts
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "added 3 packages in 12s",
+        "3 packages in 12s",
+        "added 1234 packages, and audited 1235 packages in 12s",
+        "5 passed, 2 packages in 1.00s",
+        "5 subtests passed in 0.10s",
+        "5 Passed in 0.10s",
+        "  5 passed in 0.10s",
+        "5 passed in 0.10s, then more",
+        "5 passed",
+        "Done: 5 passed in 0.10s",
+    ],
+)
+def test_lines_that_only_look_like_a_q_summary_are_refused(line):
+    assert gs.parse_pytest_summary(line) is None
+
+
+@pytest.mark.parametrize(
+    ("line", "refused"),
+    [
+        # The shape of a `-q` result line, refused only for a kind not in the list.
+        ("3 passed, 2 subtests passed in 0.40s", True),
+        ("5 subtests passed in 0.10s", True),
+        ("5 passed, 2 packages in 1.00s", True),
+        # Read, so not refused.
+        ("5 passed in 0.10s", False),
+        ("=== 3 passed, 2 subtests passed in 0.40s ===", False),
+        # Not the shape at all.
+        ("added 3 packages in 12s", False),
+        ("5 Passed in 0.10s", False),
+        ("  5 passed in 0.10s", False),
+        ("5 passed", False),
+        ("Done: 5 passed in 0.10s", False),
+        ("=== 5 passed, lots skipped in 1.00s ===", False),
+    ],
+)
+def test_a_q_shaped_line_refused_for_its_kind_is_told_apart(line, refused):
+    assert gs.quiet_line_refused(line) is refused
+
+
+UNREAD = "1 -q result line(s) not read (unknown kind)"
+
+
+def test_a_q_result_line_with_an_unknown_kind_is_noted_on_its_phase_not_dropped():
+    # One backend session (94 passed) turned into `-q` output that names a plugin's
+    # kind: the line is not read, and the phase says so instead of quietly showing
+    # 15 sessions.
+    backend = header("Backend tests with coverage (13 services)")
+    start = next(i for i in range(GREEN.index(backend), len(GREEN)) if "94 passed" in GREEN[i]) - 1
+    assert "test session starts" in GREEN[start]
+    quiet = "94 passed, 2 subtests passed in 10.80s"
+    lines = GREEN[:start] + [quiet] + GREEN[start + 2 :]
+    text = summary(lines)
+    assert counts_and_notes(text, "Backend tests with coverage (13 services)") == (
+        f"not recorded 23551 0 0 342 15 pytest sessions; {UNREAD}"
+    )
+    # The only result of a one-session phase: no counts, and the reason shown.
+    contract = GREEN.index(header("Contract tests"))
+    integration = GREEN.index(header("Integration tests"))
+    lines = GREEN[: contract + 1] + ["12 passed, 1 subtests passed in 0.75s"] + GREEN[integration:]
+    text = summary(lines)
+    assert counts_and_notes(text, "Contract tests") == (
+        f"not recorded not found no test results found; {UNREAD}"
+    )
+    # Outside a pytest phase the line is nothing to the summary.
+    frontend = GREEN.index(header("Frontend tests with coverage"))
+    lines = (
+        GREEN[: frontend + 1] + ["12 passed, 1 subtests passed in 0.75s"] + GREEN[frontend + 1 :]
+    )
+    assert counts_and_notes(summary(lines), "Frontend tests with coverage") == (
+        "not recorded 4011 0 0 0"
+    )
+
+
+def test_failed_lines_are_read_only_in_the_short_test_summary():
+    lines = [
+        header("Contract tests"),
+        "=" * 20 + " test session starts " + "=" * 20,
+        "FAILED tests/contract/test_printed.py::test_x - printed by a test, not pytest",
+        "=" * 20 + " short test summary info " + "=" * 20,
+        "FAILED tests/contract/test_y.py::test_y - assert 1 == 2",
+        "=" * 20 + " 1 failed, 4 passed in 1.00s " + "=" * 20,
+        "FAILED tests/contract/test_after.py::test_z - printed after the result line",
+        "make[1]: *** [Makefile:740: test-contract] Error 1",
+        "make: *** [Makefile:425: everything] Error 2",
+    ]
+    text = summary(lines)
+    lines_out = text.splitlines()
+    first = lines_out.index("First failures:")
+    assert lines_out[first + 1 : first + 3] == ["  FAILED tests/contract/test_y.py::test_y", ""]
+
+
+def test_seeded_skip_counts_are_summed_and_the_exempt_block_ends_at_a_line_not_indented():
+    lines = upto(GREEN, header(SEEDED)) + [
+        "exempt (seeded_skip_ok):",
+        "  tests/e2e/test_a.py::test_a: Skipped: env gate",
+        " one space: not an entry, and the block ends here",
+        "  tests/e2e/test_b.py::test_b: Skipped: after the block",
+        "HERD_E2E_REQUIRE_NO_SKIP=1: 2 test(s) skipped on a seeded stack:",
+        "HERD_E2E_REQUIRE_NO_SKIP=1: 3 test(s) skipped on a seeded stack:",
+        "=" * 18 + " 370 passed, 6 skipped in 1.00s " + "=" * 18,
+    ]
+    assert counts_and_notes(summary(lines), SEEDED) == (
+        "not recorded 370 0 0 6 1 exempt (seeded_skip_ok); 5 non-exempt skip(s)"
+    )
+
+
+def test_the_totals_line_counts_the_vitest_runs_the_rows_show():
+    one = upto(GREEN, header("Frontend tests in a non-UTC time zone"), inclusive=False)
+    text = summary(one)
+    assert text.splitlines()[-2].endswith("across 19 pytest sessions and 1 vitest runs")
+    # Two `Tests` lines in one vitest phase are two runs, noted on the row.
+    tests_line = next(line for line in one if line.strip().startswith("Tests "))
+    text = summary([*one, tests_line])
+    assert counts_and_notes(text, "Frontend tests with coverage") == (
+        "not recorded 8022 0 0 0 2 vitest runs"
+    )
+    assert text.splitlines()[-2].endswith("across 19 pytest sessions and 2 vitest runs")
+
+
+def test_the_user_count_is_the_first_ramp_target_locust_logs():
+    ramp = next(line for line in GREEN if "Ramping to 20 users" in line)
+    lines = list(GREEN)
+    lines.insert(lines.index(ramp) + 1, ramp.replace("Ramping to 20 users", "Ramping to 3 users"))
+    assert LOAD_LINE in summary(lines).splitlines()
+
+
+# --- Killed, broken, and appended logs ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reason", "signum", "name"),
+    [
+        ("Error 143", 15, "SIGTERM"),
+        ("Error 130", 2, "SIGINT"),
+        ("Error 137", 9, "SIGKILL"),
+        ("Error 129", 1, "SIGHUP"),
+        ("Error 131", 3, "SIGQUIT"),
+        ("Terminated", 15, "SIGTERM"),
+        ("Interrupt", 2, "SIGINT"),
+        ("Killed", 9, "SIGKILL"),
+        ("Hangup", 1, "SIGHUP"),
+        ("Quit", 3, "SIGQUIT"),
+        # Make adds the kernel's core-dumped flag; with a core pattern that pipes to a
+        # crash handler the flag is set even when no core file is written.
+        ("Quit (core dumped)", 3, "SIGQUIT"),
+    ],
+)
+def test_a_log_of_a_killed_gate_reads_interrupted_with_the_signal(reason, signum, name):
+    # A group signal to a plain `make everything`: the step dies, the trap tears the
+    # stack down, and the gate's own line reports the shell's 128 plus N.
+    lines = upto(GREEN, header("E2E tests")) + [
+        "make[1]: *** [Makefile:740: test-e2e] Terminated",
+        "Terminated",
+        "",
+        header("Tearing down ephemeral gate stack"),
+        f"make: *** [Makefile:425: everything] {reason}",
+    ]
+    text = summary(lines)
+    assert text.splitlines()[1] == (
+        f'=== Gate summary: everything INTERRUPTED (signal {signum}, {name}) during "E2E tests" '
+        "(summarized from a log; times and exit status not recorded) ==="
+    )
+    assert text.splitlines()[2] == "Failing target: test-e2e (Makefile:740, Terminated)"
+    assert row_status(text)["E2E tests"] == "INTERRUPTED"
+
+
+@pytest.mark.parametrize(
+    "reason", ["Error 2", "Error 1", "Error 128", "Error 144", "Aborted (core dumped)"]
+)
+def test_a_gate_line_with_any_other_error_reads_failed(reason):
+    lines = upto(GREEN, header("E2E tests")) + [f"make: *** [Makefile:425: everything] {reason}"]
+    assert (
+        summary(lines)
+        .splitlines()[1]
+        .startswith('=== Gate summary: everything FAILED in "E2E tests"')
+    )
+
+
+STACK_UP = "Starting ephemeral stack for integration + e2e + load"
+
+
+def test_a_failing_teardown_is_listed_after_the_failure_never_as_its_caller():
+    lines = upto(GREEN, header(STACK_UP)) + [
+        "make[2]: *** [Makefile:570: _master-stack-up] Error 1",
+        "",
+        header("Tearing down ephemeral gate stack"),
+        "make[2]: *** [Makefile:585: _master-stack-down] Error 1",
+        "make[1]: *** [Makefile:425: everything] Error 2",
+    ]
+    text = summary(lines, gs.Outcome(exit_status=2, started_at=0.0, ended_at=1.0), {})
+    assert text.splitlines()[1].startswith(f'=== Gate summary: everything FAILED in "{STACK_UP}"')
+    assert text.splitlines()[2:4] == [
+        "Failing target: _master-stack-up (Makefile:570, Error 1)",
+        "Failed afterwards: _master-stack-down (Makefile:585, Error 1)",
+    ]
+
+
+def test_a_step_failing_after_the_skipped_load_phase_is_named_not_the_load_phase():
+    no_load = _no_load_run()
+    lines = no_load[: no_load.index(header(TAKE_OFF_MOCK))] + [
+        "make[2]: *** [Makefile:770: test-e2e-stop] Error 1",
+        "",
+        header("Tearing down ephemeral gate stack"),
+        "make[1]: *** [Makefile:425: everything] Error 2",
+    ]
+    text = summary(lines, gs.Outcome(exit_status=2, started_at=0.0, ended_at=1.0), {})
+    assert text.splitlines()[1] == (
+        '=== Gate summary: everything FAILED in "test-e2e-stop" (after the skipped '
+        '"Load / stress tests") after 0:00:01 (exit 2) ==='
+    )
+    assert text.splitlines()[2] == "Failing target: test-e2e-stop (Makefile:770, Error 1)"
+    statuses = row_status(text)
+    assert statuses["Load / stress tests"] == "skipped"
+    assert statuses[TAKE_OFF_MOCK] == "not run"
+    assert "Load: skipped" in text.splitlines()
+
+
+def test_a_failing_recipe_line_of_the_gate_itself_is_named():
+    lines = upto(GREEN, header("Checking uv.lock is in sync (fails instead of rewriting it)")) + [
+        "error: The lockfile at `uv.lock` needs to be updated",
+        "make: *** [Makefile:374: everything] Error 1",
+    ]
+    text = summary(lines)
+    assert text.splitlines()[2] == "Failing target: everything (Makefile:374, Error 1)"
+
+
+def test_a_log_holding_two_runs_is_summarized_for_the_last_one():
+    second = upto(GREEN, header("E2E tests"))
+    lines = GREEN + ["", "rm -rf frontend/coverage"] + second
+    text = summary(lines)
+    assert text.splitlines()[1:3] == [
+        '=== Gate summary: everything INCOMPLETE: the log ends during "E2E tests" (summarized '
+        "from a log; times and exit status not recorded) ===",
+        "The log holds 2 runs of the gate, one appended after another; this summary is of "
+        "the last one.",
+    ]
+    assert counts_and_notes(text, "Backend tests with coverage (13 services)") == (
+        "not recorded 23645 0 0 342 16 pytest sessions"
+    )
+    statuses = row_status(text)
+    assert statuses["E2E tests"] == "incomplete"
+    assert statuses["Load / stress tests"] == "not run"
+    assert "Load: not run" in text.splitlines()
+
+
+_LOCUST_PRODUCER = """
+import json
+import locust
+from locust.stats import RequestStats, get_percentile_stats_summary, get_stats_summary
+
+stats = RequestStats()
+for n in range(40):
+    stats.log_request("GET", "/api/a", 10 + n, 0)
+periodic = get_stats_summary(stats, current=True)
+for n in range(60):
+    stats.log_request("POST", "/api/b", 100 + 7 * n, 0)
+for _ in range(3):
+    stats.log_error("POST", "/api/b", RuntimeError("refused"))
+    # 5049 ms: the request table prints it as is, the percentile table rounds it to
+    # 5000, so a summary that took its max from the percentiles would read 5000.
+    stats.log_request("POST", "/api/b", 5049, 0)
+total = stats.total
+print(json.dumps({
+    "version": locust.__version__,
+    "periodic": periodic,
+    "final": get_stats_summary(stats, current=False),
+    "percentiles": get_percentile_stats_summary(stats),
+    "expected": {
+        "reqs": str(total.num_requests),
+        "fails": str(total.num_failures),
+        "pct": "%.2f" % (total.fail_ratio * 100),
+        "rps": "%.2f" % total.total_rps,
+        "median": total.get_response_time_percentile(0.5),
+        "p95": total.get_response_time_percentile(0.95),
+        "p99": total.get_response_time_percentile(0.99),
+        "p100": total.get_response_time_percentile(1.0),
+        "max": "%d" % total.max_response_time,
+    },
+}))
+"""
+
+
+def test_locust_s_own_tables_are_read_after_the_shutdown_line_only():
+    run = subprocess.run(
+        [sys.executable, "-c", _LOCUST_PRODUCER],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    made = json.loads(run.stdout.strip().splitlines()[-1])
+    expected = made["expected"]
+    assert expected["fails"] == "3" and expected["reqs"] == "103"
+    assert (expected["max"], expected["p100"]) == ("5049", 5000)
+    log = "[2026-12-01 23:38:14,923] host/INFO/locust.main: "
+    lines = upto(GREEN, header("Load / stress tests"))
+    lines += [
+        f"{log}Starting Locust {made['version']}",
+        f"{log}Run time limit set to 60 seconds",
+        "[2026-12-01 23:38:14,924] host/INFO/locust.runners: "
+        "Ramping to 20 users at a rate of 5.00 per second",
+        *made["periodic"],
+        "",
+        f"{log}Shutting down (exit code 1)",
+        *made["final"],
+        "",
+        *made["percentiles"],
+        "",
+    ]
+    text = summary(lines)
+    assert (
+        f"Load (locust {made['version']}, 20 users, 60 s): {expected['reqs']} requests, "
+        f"{expected['fails']} failures ({expected['pct']}%), {expected['rps']} req/s; "
+        f"median {expected['median']} ms, p95 {expected['p95']} ms, p99 {expected['p99']} ms, "
+        f"max {expected['max']} ms (locust exit code 1)"
+    ) in text.splitlines()
+
+
+# --- Processes the functional tests start -------------------------------------------
+
+# A liveness bound for one awaited condition, never a speed bound: every wait below is
+# on a condition, and only a run that is stuck reaches it.
+DEADLINE = 90.0
+_MARKER = "GATE_SUMMARY_TEST_RUN"
+
+
+def wait_until(condition, what: str, deadline: float = DEADLINE) -> None:
+    end = time.monotonic() + deadline
+    while not condition():
+        if time.monotonic() > end:
+            raise AssertionError(f"gave up after {deadline:g} s waiting for {what}")
+        time.sleep(0.02)
+
+
+def _marked_processes(token: str) -> list[int]:
+    """The processes whose environment holds this test's marker."""
+    needle = f"{_MARKER}={token}".encode()
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/environ", "rb") as environ:
+                if needle in environ.read().split(b"\0"):
+                    found.append(int(entry))
+        except OSError:
+            continue
+    return found
+
+
+@dataclass
+class Started:
+    proc: subprocess.Popen
+    out: Path
+    err: Path
+
+    def output(self) -> bytes:
+        return self.out.read_bytes()
+
+    def text(self) -> str:
+        return self.output().decode("utf-8", errors="replace")
+
+    def wait_for(self, needle: str, what: str | None = None) -> None:
+        wait_until(
+            lambda: needle in self.text() or self.proc.poll() is not None,
+            what or repr(needle),
+        )
+        assert needle in self.text(), f"exited {self.proc.returncode} before {needle!r}"
+
+    def wait(self) -> int:
+        try:
+            return self.proc.wait(timeout=DEADLINE)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"still running after {DEADLINE:g} s") from None
+
+
+class Processes:
+    """Starts a test's processes with a marker in their environment, which every
+    process below them inherits (the runner hands the gate its environment unchanged
+    and make only adds to it), and at the end kills every process that holds the
+    marker, whether the test passed or failed: the gate runs in a session of its own,
+    so it is not reached through the runner."""
+
+    def __init__(self, tmp_path: Path):
+        self.token = uuid.uuid4().hex
+        self.env = {
+            k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")
+        }
+        self.env[_MARKER] = self.token
+        self.tmp_path = tmp_path
+        self.popens: list[subprocess.Popen] = []
+        self.files = []
+
+    def _file(self, name: str, mode: str):
+        handle = open(self.tmp_path / name, mode)
+        self.files.append(handle)
+        return handle
+
+    def start(self, args, **kwargs) -> Started:
+        n = len(self.popens)
+        out, err = self.tmp_path / f"out-{n}.bin", self.tmp_path / f"err-{n}.bin"
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+        kwargs.setdefault("stdout", self._file(out.name, "wb"))
+        kwargs.setdefault("stderr", self._file(err.name, "wb"))
+        kwargs.setdefault("start_new_session", True)
+        kwargs.setdefault("env", self.env)
+        proc = subprocess.Popen(args, **kwargs)
+        self.popens.append(proc)
+        return Started(proc, out, err)
+
+    def finish(self) -> None:
+        end = time.monotonic() + DEADLINE
+        while pids := _marked_processes(self.token):
+            assert time.monotonic() < end, f"processes left running: {pids}"
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.02)
+        for proc in self.popens:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=DEADLINE)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+        for handle in self.files:
+            handle.close()
+
+
+@pytest.fixture
+def processes(tmp_path):
+    started = Processes(tmp_path)
+    try:
+        yield started
+    finally:
+        started.finish()
+
+
+def _runner(*args: str) -> list[str]:
+    return [sys.executable, "-I", str(_SCRIPT_PATH), *args]
+
+
+# --- The CLI over a fake gate -----------------------------------------------------
+
+_FAKE_GATE = r"""
+import json, os, signal, subprocess, sys, time
+
+mode, status, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+out, err = sys.stdout.buffer, sys.stderr.buffer
+
+
+def wait_for_file(name):
+    # Bounded, so a test that never creates the file cannot leave this behind.
+    end = time.monotonic() + 300
+    while not os.path.exists(name) and time.monotonic() < end:
+        time.sleep(0.02)
+
+
+LATE = (
+    "import os, sys, time\n"
+    "gate = sys.argv[1]\n"
+    "end = time.monotonic() + 300\n"
+    "while os.path.exists('/proc/' + gate) and time.monotonic() < end:\n"
+    "    time.sleep(0.02)\n"
+    "time.sleep(2)\n"
+    "sys.stdout.buffer.write(b'written after the gate exited\\n')\n"
+    "sys.stdout.flush()\n"
+)
+
+
+if mode == "payload":
+    with open(path, "rb") as source:
+        data = source.read()
+    lines = data.splitlines(keepends=True)
+    for index, line in enumerate(lines[:-4]):
+        stream = out if index % 2 == 0 else err
+        stream.write(line)
+        stream.flush()
+    # The rest in one write: the pipe holds the tail of it when the gate exits.
+    out.write(b"".join(lines[-4:]))
+    out.flush()
+elif mode == "env":
+    with open(path, "w") as dump:
+        json.dump(dict(os.environ), dump)
+    out.write(b"stdin: " + sys.stdin.buffer.readline())
+    out.flush()
+elif mode == "partial":
+    out.write(b"=== Contract tests ===\npytest progress ..")
+    out.flush()
+    wait_for_file(path)
+    out.write(b".. done\n")
+    out.flush()
+elif mode == "paced":
+    out.write(b"first\n")
+    out.flush()
+    wait_for_file(path)
+    for n in range(2000):
+        out.write(b"after %d\n" % n)
+    out.flush()
+    open(path + ".done", "w").close()
+elif mode == "selfkill":
+    out.write(b"=== Contract tests ===\n")
+    out.flush()
+    os.kill(os.getpid(), signal.SIGTERM)
+elif mode == "late":
+    # A process the gate started writes after the gate has exited and been reaped.
+    out.write(b"gate output\n")
+    out.flush()
+    subprocess.Popen([sys.executable, "-I", "-c", LATE, str(os.getpid())])
+elif mode == "holder":
+    if path != "-":
+        with open(path, "w") as pid_file:
+            pid_file.write(str(os.getpid()))
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+    out.write(b"gate done\n")
+    out.flush()
+sys.exit(status)
+"""
+
+
+@pytest.fixture
+def fake_gate(tmp_path) -> Path:
+    path = tmp_path / "fake_gate.py"
+    path.write_text(_FAKE_GATE)
+    return path
+
+
+def _gate(fake_gate: Path, mode: str, status: int, path) -> list[str]:
+    return ["--", sys.executable, "-I", str(fake_gate), mode, str(status), str(path)]
+
+
+# Recorded output with the bytes a byte-exact passthrough must keep: a line that is not
+# UTF-8, a CRLF line, a line with an escape sequence, and a last line with no newline;
+# before them, several megabytes of short lines, so the passthrough is judged on
+# volume. The last four lines go out in one write just before the gate exits; that
+# alone does not show the runner waits for output after the exit (its reader usually
+# wins that race), so the next test writes after the gate is gone.
+_BULK = b"".join(b"bulk line %07d\n" % n for n in range(250_000))
+_PAYLOAD = (
+    (_FIXTURES / "green.txt").read_bytes()
+    + _BULK
+    + b"not utf-8: \xff\xfe\n"
+    + b"crlf line\r\n"
+    + b"\x1b[31mred\x1b[0m\n"
+    + b"no newline at the end"
+)
+
+
+@pytest.mark.parametrize("status", [0, 2])
+def test_the_gate_s_bytes_pass_through_unchanged_then_the_summary_and_its_status(
+    tmp_path, processes, fake_gate, status
+):
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(_PAYLOAD)
+    run = processes.start(_runner("run", *_gate(fake_gate, "payload", status, payload)))
+    assert run.wait() == status
+    output = run.output()
+    assert output[: len(_PAYLOAD)] == _PAYLOAD
+    tail = output[len(_PAYLOAD) :].decode()
+    verdict = "passed in " if status == 0 else f'FAILED in "{TAKE_OFF_MOCK}" after '
+    assert tail.startswith(f"\n=== Gate summary: everything {verdict}"), tail[:300]
+    assert tail.splitlines()[1].endswith(f"(exit {status}) ===")
+    assert LOAD_LINE in tail.splitlines()
+    assert re.search(r"^Started \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC, ended ", tail, re.M)
+    assert run.err.read_bytes() == b""
+
+
+def test_output_written_after_the_gate_exited_passes_through_before_the_summary(
+    processes, fake_gate
+):
+    # The writer waits until the runner has reaped the gate, then two seconds more: a
+    # runner that printed its summary at the gate's exit, without waiting for the
+    # output pipe to close, would print it first and drop the late line.
+    run = processes.start(_runner("run", *_gate(fake_gate, "late", 0, "-")))
+    assert run.wait() == 0
+    text = run.text()
+    assert text.startswith("gate output\nwritten after the gate exited\n\n=== Gate summary: "), text
+    assert "still open" not in text
+
+
+def test_a_partial_line_passes_through_before_its_newline_arrives(tmp_path, processes, fake_gate):
+    go = tmp_path / "go"
+    run = processes.start(_runner("run", *_gate(fake_gate, "partial", 0, go)))
+    # The gate holds its line open until `go` exists; the partial line must already
+    # be in the runner's output, the way `tail -f` on the log shows pytest's dots.
+    run.wait_for("pytest progress ..", "the partial line before its newline")
+    assert run.proc.poll() is None
+    go.touch()
+    assert run.wait() == 0
+    assert run.output().startswith(b"=== Contract tests ===\npytest progress .... done\n\n")
+
+
+def test_the_gate_gets_the_runner_s_environment_and_stdin_unchanged(tmp_path, processes, fake_gate):
+    dump = tmp_path / "env.json"
+    stdin = tmp_path / "stdin.txt"
+    stdin.write_bytes(b"from stdin\n")
+    env = {**processes.env, "GATE_SUMMARY_TEST_EXTRA": "kept as is", "PYTHONDONTWRITEBYTECODE": "1"}
+    with open(stdin, "rb") as source:
+        run = processes.start(
+            _runner("run", *_gate(fake_gate, "env", 0, dump)), stdin=source, env=env
+        )
+        assert run.wait() == 0
+    assert run.output().startswith(b"stdin: from stdin\n")
+    assert json.loads(dump.read_text()) == env
+
+
+def test_a_gate_that_dies_by_a_signal_reads_interrupted_with_128_plus_n(processes, fake_gate):
+    run = processes.start(_runner("run", *_gate(fake_gate, "selfkill", 0, "-")))
+    assert run.wait() == 143
+    assert (
+        run.text()
+        .splitlines()[2]
+        .startswith(
+            '=== Gate summary: everything INTERRUPTED (signal 15, SIGTERM) during "Contract tests" '
+        )
+    )
+
+
+# --- The exit status is the gate's, whatever happens to the runner's output -----------
+
+
+@pytest.mark.parametrize("status", [0, 2])
+def test_a_stdout_closed_while_the_gate_runs_changes_no_status(
+    tmp_path, processes, fake_gate, status
+):
+    go = tmp_path / "go"
+    run = processes.start(
+        _runner("run", *_gate(fake_gate, "paced", status, go)), stdout=subprocess.PIPE
+    )
+    seen = bytearray()
+
+    def read_first_line():
+        while b"first\n" not in seen:
+            chunk = os.read(run.proc.stdout.fileno(), 4096)
+            if not chunk:
+                return
+            seen.extend(chunk)
+
+    reader = threading.Thread(target=read_first_line, daemon=True)
+    reader.start()
+    reader.join(DEADLINE)
+    assert not reader.is_alive() and b"first\n" in seen, bytes(seen)
+    # As `| head -1` does: the reader goes away, then the gate writes on.
+    run.proc.stdout.close()
+    go.touch()
+    assert run.wait() == status
+    assert (tmp_path / "go.done").exists()  # the gate ran to its end
+    assert run.err.read_bytes() == b""
+
+
+@pytest.mark.parametrize("status", [0, 2])
+@pytest.mark.parametrize("how", ["full disk", "closed before the start"])
+def test_a_stdout_that_cannot_be_written_changes_no_status(
+    tmp_path, processes, fake_gate, status, how
+):
+    go = tmp_path / "go"
+    go.touch()
+    command = _runner("run", *_gate(fake_gate, "paced", status, go))
+    if how == "full disk":
+        with open("/dev/full", "wb") as full:
+            run = processes.start(command, stdout=full)
+            assert run.wait() == status
+    else:
+        run = processes.start(["sh", "-c", 'exec "$@" >&-', "sh", *command])
+        assert run.wait() == status
+    assert (tmp_path / "go.done").exists()
+    assert run.err.read_bytes() == b""
+
+
+_BREAKER = r"""
+import importlib.util, sys
+
+spec = importlib.util.spec_from_file_location("gate_summary", sys.argv[1])
+gs = importlib.util.module_from_spec(spec)
+sys.modules["gate_summary"] = gs
+spec.loader.exec_module(gs)
+
+
+def boom(*args, **kwargs):
+    raise RuntimeError("forced")
+
+
+if sys.argv[2] == "render":
+    gs.render = boom
+else:
+    gs.GateParser.feed = boom
+sys.exit(gs.main(sys.argv[3:]))
+"""
+
+
+def _breaker(broken: str, *args: str) -> list[str]:
+    return [sys.executable, "-I", "-c", _BREAKER, str(_SCRIPT_PATH), broken, *args]
+
+
+def _notice(status: int) -> bytes:
+    return (
+        f"\n=== Gate summary could not be built (RuntimeError); the gate's exit status "
+        f"{status} stands ===\n"
+    ).encode()
+
+
+_SMALL_PAYLOAD = (_FIXTURES / "green.txt").read_bytes() + b"no newline at the end"
+
+
+@pytest.mark.parametrize("broken", ["render", "parser"])
+@pytest.mark.parametrize("status", [0, 2])
+def test_a_summary_that_raises_never_changes_the_gate_s_status_or_its_output(
+    tmp_path, processes, fake_gate, broken, status
+):
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(_SMALL_PAYLOAD)
+    run = processes.start(_breaker(broken, "run", *_gate(fake_gate, "payload", status, payload)))
+    assert run.wait() == status
+    assert run.output() == _SMALL_PAYLOAD + _notice(status)
+    assert b"RuntimeError: forced" in run.err.read_bytes()
+
+
+@pytest.mark.parametrize("status", [0, 2])
+@pytest.mark.parametrize("how", ["closed before the start", "closed by its reader"])
+def test_a_stderr_that_cannot_be_written_changes_no_status(
+    tmp_path, processes, fake_gate, status, how
+):
+    # The forced summary error writes its traceback to stderr, which fails.
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(_SMALL_PAYLOAD)
+    command = _breaker("render", "run", *_gate(fake_gate, "payload", status, payload))
+    if how == "closed before the start":
+        run = processes.start(["sh", "-c", 'exec "$@" 2>&-', "sh", *command])
+    else:
+        run = processes.start(command, stderr=subprocess.PIPE)
+        run.proc.stderr.close()
+    assert run.wait() == status
+    assert run.output() == _SMALL_PAYLOAD + _notice(status)
+
+
+def test_a_gate_that_leaves_its_output_open_does_not_hold_the_summary(processes, fake_gate):
+    run = processes.start(
+        _runner("run", "--drain-seconds", "1", *_gate(fake_gate, "holder", 0, "-"))
+    )
+    assert run.wait() == 0
+    text = run.text()
+    assert text.startswith("gate done\n")
+    assert (
+        "(gate output still open 1 s after the gate exited; the summary does not wait for it)"
+        in text
+    )
+    assert "=== Gate summary: everything passed in " in text
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+    except OSError:
+        return False
+
+
+def test_a_signal_after_the_gate_was_reaped_is_not_sent_on(tmp_path, processes, fake_gate):
+    # Once the gate is reaped its pid, and with it the process group id, may name
+    # another process. Here a process the gate started still holds the output pipe,
+    # so the runner waits out its drain; a SIGTERM to the runner then must not reach
+    # that process through the gate's old group id.
+    pid_file = tmp_path / "gate.pid"
+    run = processes.start(
+        _runner("run", "--drain-seconds", "10", *_gate(fake_gate, "holder", 0, pid_file))
+    )
+    run.wait_for("gate done")
+    gate_pid = int(pid_file.read_text())
+    wait_until(lambda: not os.path.exists(f"/proc/{gate_pid}"), "the runner to reap the gate")
+    run.proc.send_signal(signal.SIGTERM)
+    assert run.wait() == 0
+    assert "=== Gate summary: everything passed in " in run.text()
+    assert [pid for pid in _marked_processes(processes.token) if _alive(pid)], (
+        "the process the gate left behind was signalled"
+    )
+
+
+def test_start_and_end_are_printed_in_utc_whatever_the_local_zone(processes, fake_gate, tmp_path):
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(b"x\n")
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    # A zone 5:45 from UTC: a local time printed under the UTC label is far outside.
+    env = {**processes.env, "TZ": "Asia/Kathmandu"}
+    run = processes.start(_runner("run", *_gate(fake_gate, "payload", 0, payload)), env=env)
+    assert run.wait() == 0
+    after = datetime.now(timezone.utc)
+    printed = re.search(
+        r"^Started (\S+ \S+) UTC, ended (\S+ \S+) UTC, total ", run.text(), re.M
+    ).groups()
+    start, end = (
+        datetime.strptime(p, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc) for p in printed
+    )
+    assert before <= start <= end <= after
+
+
+@pytest.mark.parametrize(
+    ("args", "status", "message"),
+    [
+        ([], 2, "usage: gate_summary.py run"),
+        (["run"], 2, "usage: gate_summary.py run"),
+        (["run", "--"], 2, "usage: gate_summary.py run"),
+        (["run", "--drain-seconds", "soon", "--", "true"], 2, "usage: gate_summary.py run"),
+        (["summarize"], 2, "usage: gate_summary.py run"),
+        (
+            ["summarize", "/nonexistent/gate.txt"],
+            1,
+            "gate_summary: cannot read /nonexistent/gate.txt",
+        ),
+        (["run", "--", "/nonexistent/gate"], 127, "gate_summary: could not start"),
+    ],
+)
+def test_the_cli_refuses_bad_arguments_and_a_gate_it_cannot_start(args, status, message):
+    run = subprocess.run(_runner(*args), capture_output=True, text=True, timeout=60, check=False)
+    assert run.returncode == status
+    assert message in run.stderr
+    assert run.stdout == ""
+
+
+def test_summarize_prints_the_summary_of_a_log_file():
+    run = subprocess.run(
+        _runner("summarize", str(_FIXTURES / "green.txt")),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert run.returncode == 0
+    assert run.stdout == summary(GREEN)
+
+
+def test_summarize_reads_a_log_holding_bytes_that_are_not_utf_8(tmp_path):
+    log = tmp_path / "gate.txt"
+    data = (_FIXTURES / "green.txt").read_bytes()
+    banner = b"=== Building frontend ===\n"
+    log.write_bytes(data.replace(banner, banner + b"vite: \xff\xfe garbled \xc3\n"))
+    run = subprocess.run(
+        _runner("summarize", str(log)), capture_output=True, text=True, timeout=60, check=False
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout == summary(GREEN)
+
+
+# --- Under real make: the recipe, signals, and a terminal ------------------------------
+
+_needs_make = pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+
+
+def _wrapper_rule() -> str:
+    """The Makefile's own `everything-withsummary` rule line and recipe, verbatim."""
+    text = _MAKEFILE.read_text()
+    rule = next(line for line in text.splitlines() if line.startswith("everything-withsummary:"))
+    recipe = recipe_lines(text, "everything-withsummary")
+    return rule + "\n" + "".join(f"\t{line}\n" for line in recipe)
+
+
+# The gate's shape: phase headers echoed by separate recipe lines and inside one stack
+# line whose trap (EXIT INT TERM, as the real one) runs a teardown sub-make, with
+# `$(MAKE)` phases chained by `&&`. `ttyuser` changes the terminal's modes when stdin
+# is a terminal, as locust's headless run does; `slow` stands for a long phase.
+_FAKE_EVERYTHING = """
+SUBMAKE := $(MAKE)
+GATEWAY_URL := https://localhost
+SLOW ?= 0
+TEARDOWN ?= 0
+INNER_STATUS ?= 0
+EVERYTHING_LOAD ?= 1
+
+{wrapper}
+everything:
+\t@echo ran > ran.marker
+\t@echo ""
+\t@echo "=== Checking uv.lock is in sync (fails instead of rewriting it) ==="
+\t@echo ""
+\t@echo "=== Starting ephemeral stack for integration + e2e + load ==="
+\t@ok=0; trap 'if [ "$$ok" != 1 ]; then $(MAKE) _down; fi' EXIT INT TERM; \\
+\t\techo "" && echo "=== Contract tests ===" && \\
+\t\t$(MAKE) ttyuser && \\
+\t\t$(MAKE) slow && \\
+\t\t$(MAKE) inner && \\
+\t\techo "" && echo "=== Integration tests ===" && \\
+\t\tif [ "$(EVERYTHING_LOAD)" != "0" ]; then \\
+\t\t\techo "" && echo "=== Load / stress tests ==="; \\
+\t\telse \\
+\t\t\techo "" && echo "=== Skipping load tests (EVERYTHING_LOAD=0) ==="; \\
+\t\tfi && \\
+\t\tok=1
+\t@echo ""
+\t@echo "=== everything complete: gate stack left running and seeded at $(GATEWAY_URL) ==="
+
+ttyuser:
+\t@$(PY) -I -c "$$TTYUSER"
+
+slow:
+\t@echo "slow start"; sleep $(SLOW); echo "slow end"
+
+inner:
+\t@echo "========== 3 passed in 0.10s =========="
+\t@exit $(INNER_STATUS)
+
+_down:
+\t@echo ""
+\t@echo "=== Tearing down ephemeral gate stack ==="
+\t@echo "teardown start"; sleep $(TEARDOWN); echo "teardown done"
+"""
+
+# Exactly what locust's key poller does to a terminal stdin (tty.setcbreak, then the
+# old modes back); from a background process group of the terminal's own session,
+# the kernel stops the whole group with SIGTTOU.
+_TTYUSER = (
+    "import sys, termios, tty\n"
+    "if sys.stdin.isatty():\n"
+    "    old = termios.tcgetattr(0)\n"
+    "    tty.setcbreak(0, termios.TCSANOW)\n"
+    "    termios.tcsetattr(0, termios.TCSANOW, old)\n"
+    "    print('tty modes set and restored', flush=True)\n"
+)
+
+
+@pytest.fixture
+def make_dir(tmp_path, processes) -> Path:
+    directory = tmp_path / "gate"
+    (directory / "scripts").mkdir(parents=True)
+    shutil.copy2(_SCRIPT_PATH, directory / "scripts" / "gate_summary.py")
+    (directory / "Makefile").write_text(_FAKE_EVERYTHING.format(wrapper=_wrapper_rule()))
+    processes.env["TTYUSER"] = _TTYUSER
+    return directory
+
+
+def _make(make_dir: Path, *args: str) -> list[str]:
+    return ["make", "--no-print-directory", "-C", str(make_dir), *args, f"PY={sys.executable}"]
+
+
+def _outer_make_failed(text: str, status: int) -> bool:
+    """Whether the outer make reported the wrapper's recipe failing with `status`."""
+    pattern = rf"^make: \*\*\* \[Makefile:\d+: everything-withsummary\] Error {status}$"
+    return re.search(pattern, text, re.M) is not None
+
+
+def _summary_of(text: str) -> str:
+    return text[text.index("=== Gate summary") :]
+
+
+@_needs_make
+def test_the_real_recipe_fails_exactly_when_the_gate_does_and_names_the_failing_target(
+    processes, make_dir
+):
+    red = processes.start(
+        _make(make_dir, "everything-withsummary", "INNER_STATUS=1"),
+        stderr=subprocess.STDOUT,
+    )
+    assert red.wait() == 2
+    text = red.text()
+    assert "=== Tearing down ephemeral gate stack ===" in text
+    lines = _summary_of(text).splitlines()
+    assert lines[0].startswith('=== Gate summary: everything FAILED in "Contract tests" after ')
+    assert lines[0].endswith("(exit 2) ===")
+    assert re.fullmatch(r"Failing target: inner \(Makefile:\d+, Error 1\)", lines[1])
+    assert _outer_make_failed(text, 2)
+    green = processes.start(_make(make_dir, "everything-withsummary"))
+    assert green.wait() == 0, green.text()
+    assert "=== Gate summary: everything passed in " in green.text()
+    assert "Load: load figures not found" in green.text()
+
+
+@_needs_make
+def test_command_line_variables_reach_the_gate_so_load_0_reads_skipped(processes, make_dir):
+    run = processes.start(_make(make_dir, "everything-withsummary", "EVERYTHING_LOAD=0"))
+    assert run.wait() == 0, run.text()
+    assert "=== Skipping load tests (EVERYTHING_LOAD=0) ===" in run.text()
+    summary_text = _summary_of(run.text())
+    assert row_status(summary_text)["Load / stress tests"] == "skipped"
+    assert "Load: skipped" in summary_text.splitlines()
+
+
+@_needs_make
+def test_a_dry_run_of_the_real_recipe_prints_the_command_and_starts_nothing(make_dir):
+    env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+    run = subprocess.run(
+        ["make", "--no-print-directory", "-C", str(make_dir), "-n", "everything-withsummary"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout == "python3 -I scripts/gate_summary.py run -- make everything\n"
+    assert not (make_dir / "ran.marker").exists()
+
+
+def _assert_stopped_at_once_with_its_teardown(text: str, head: str) -> None:
+    # The long phase was cut short, the `&&` chain went no further, and the trap's
+    # teardown ran to its end (twice: the TERM or INT trap, then the EXIT trap).
+    assert "slow start" in text and "slow end" not in text
+    assert "=== Integration tests ===" not in text
+    assert text.count("teardown start") == text.count("teardown done") == 2, text
+    assert text.count("teardown start\nteardown done\n") == 2, text
+    lines = _summary_of(text).splitlines()
+    assert lines[0].startswith(f"=== Gate summary: everything INTERRUPTED ({head}) during "), lines[
+        0
+    ]
+    rows = row_status("\n".join(lines))
+    assert rows["Contract tests"] == "INTERRUPTED"
+    assert rows["Integration tests"] == "not run"
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    ("signum", "status", "head"),
+    [
+        (signal.SIGTERM, 143, "signal 15, SIGTERM"),
+        (signal.SIGINT, 130, "signal 2, SIGINT"),
+        (signal.SIGHUP, 143, "signal 1, SIGHUP, sent to the gate as SIGTERM"),
+    ],
+)
+def test_a_signal_to_the_runner_alone_stops_the_whole_gate_at_once(
+    processes, make_dir, signum, status, head
+):
+    # Make passes no SIGINT on, and a recipe shell waits for its running sub-make
+    # before its trap: only a signal to the gate's whole process group stops a long
+    # phase at once. The stack line traps INT and TERM, not HUP, so a hangup is sent
+    # on as SIGTERM.
+    run = processes.start(_runner("run", "--", *_make(make_dir, "everything", "SLOW=300")))
+    run.wait_for("slow start")
+    run.proc.send_signal(signum)
+    assert run.wait() == status
+    _assert_stopped_at_once_with_its_teardown(run.text(), head)
+
+
+def _no_core_files() -> None:
+    """Runs in a started process before it execs: neither it nor anything it starts
+    writes a core file when SIGQUIT kills it (the core size limit is inherited)."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+
+
+@_needs_make
+def test_sigquit_to_the_runner_alone_ends_the_gate_as_a_group_sigquit_ends_a_plain_one(
+    processes, make_dir, tmp_path
+):
+    # Ctrl-\ signals the terminal's foreground group, which holds the runner and the
+    # outer make, never the gate in its own session. The runner sends SIGQUIT on
+    # unchanged, so the gate ends as a plain gate does when the whole group gets it:
+    # make stops, and the stack line, which traps EXIT, INT, and TERM, dies with no
+    # teardown. Before the runner handled it, SIGQUIT killed the runner alone and the
+    # gate ran on.
+    plain = processes.start(
+        _make(make_dir, "everything", "SLOW=300", "TEARDOWN=0"),
+        stderr=subprocess.STDOUT,
+        preexec_fn=_no_core_files,
+    )
+    plain.wait_for("slow start")
+    os.killpg(plain.proc.pid, signal.SIGQUIT)
+    plain_status = plain.wait()
+    assert plain_status > 0
+    plain_text = plain.text()
+    assert "slow end" not in plain_text and "teardown start" not in plain_text
+    # Its log reads INTERRUPTED from make's own line, whatever make says of a core.
+    assert (
+        summary(plain_text.splitlines())
+        .splitlines()[1]
+        .startswith("=== Gate summary: everything INTERRUPTED (signal 3, SIGQUIT) during ")
+    )
+
+    run = processes.start(
+        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=0")),
+        preexec_fn=_no_core_files,
+    )
+    run.wait_for("slow start")
+    run.proc.send_signal(signal.SIGQUIT)
+    assert run.wait() == plain_status
+    text = run.text()
+    assert "slow start" in text and "slow end" not in text
+    assert "=== Integration tests ===" not in text and "teardown start" not in text
+    lines = _summary_of(text).splitlines()
+    assert lines[0].startswith(
+        '=== Gate summary: everything INTERRUPTED (signal 3, SIGQUIT) during "Contract tests" '
+    ), lines[0]
+    assert lines[0].endswith(f"(exit {plain_status}) ===")
+    assert row_status("\n".join(lines))["Contract tests"] == "INTERRUPTED"
+    assert not [p for p in tmp_path.rglob("core*") if p.is_file()]
+
+
+@_needs_make
+def test_the_documented_group_stop_of_a_detached_run_stops_the_gate_once_with_its_teardown(
+    processes, make_dir
+):
+    # `kill -TERM -- -<pid>` on the outer make's group: the runner gets SIGTERM from
+    # the kill and again from the outer make, which passes SIGTERM to its children.
+    run = processes.start(
+        _make(make_dir, "everything-withsummary", "SLOW=300"), stderr=subprocess.STDOUT
+    )
+    run.wait_for("slow start")
+    os.killpg(run.proc.pid, signal.SIGTERM)
+    assert run.wait() == -signal.SIGTERM
+    text = run.text()
+    _assert_stopped_at_once_with_its_teardown(text, "signal 15, SIGTERM")
+    assert _outer_make_failed(text, 143)
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    "signals",
+    [
+        # The gate's line reads `Quit`; the outer make's reads the runner's status.
+        (signal.SIGQUIT,),
+        # The gate's line reads `Error 130`; the outer make's reads `Error 143`.
+        (signal.SIGINT, signal.SIGTERM),
+    ],
+    ids=["SIGQUIT", "SIGINT-then-SIGTERM"],
+)
+def test_a_wrapper_log_is_summarized_from_the_gate_s_line_not_the_outer_make_s(
+    processes, make_dir, tmp_path, signals
+):
+    # The outer make prints its own line after the summary, with the runner's exit
+    # status: summarizing the whole log reads the signal the run's own summary names.
+    first = signals[0]
+    teardown = "TEARDOWN=0" if first == signal.SIGQUIT else "TEARDOWN=3"
+    run = processes.start(
+        _make(make_dir, "everything-withsummary", "SLOW=300", teardown),
+        stderr=subprocess.STDOUT,
+        preexec_fn=_no_core_files,
+    )
+    run.wait_for("slow start")
+    os.killpg(run.proc.pid, first)
+    if len(signals) > 1:
+        run.wait_for("teardown start")
+        os.killpg(run.proc.pid, signals[1])
+    run.wait()
+    text = run.text()
+    expected = f"=== Gate summary: everything INTERRUPTED (signal {first}, {first.name}) during "
+    assert _summary_of(text).startswith(expected), text
+    # The outer make's line names another signal or none, so reading it would differ.
+    outer = re.findall(r"^make: \*\*\* \[Makefile:\d+: everything-withsummary\] (.+)$", text, re.M)
+    assert len(outer) == 1, text
+    assert gs._SIGNAL_STATUSES.get(outer[0], gs._SIGNAL_REASONS.get(outer[0])) != first, text
+    assert summary(text.splitlines()).splitlines()[1].startswith(expected)
+    assert not [p for p in tmp_path.rglob("core*") if p.is_file()]
+
+
+@_needs_make
+def test_a_repeated_signal_is_not_sent_on_so_it_cannot_cut_the_teardown_short(processes, make_dir):
+    run = processes.start(
+        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=3"))
+    )
+    run.wait_for("slow start")
+    run.proc.send_signal(signal.SIGTERM)
+    run.wait_for("teardown start")
+    run.proc.send_signal(signal.SIGTERM)
+    assert run.wait() == 143
+    _assert_stopped_at_once_with_its_teardown(run.text(), "signal 15, SIGTERM")
+
+
+# Makes the pty its controlling terminal in a new session, then runs the command: the
+# command is then the terminal's foreground job, as `make` typed at a shell prompt is.
+_FOREGROUND = (
+    "import fcntl, os, sys, termios\n"
+    "os.setsid()\n"
+    "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
+
+
+@_needs_make
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the pty test reads /proc")
+def test_ctrl_c_in_a_terminal_stops_a_foreground_run_and_the_gate_may_use_the_terminal(
+    processes, make_dir
+):
+    master, slave = os.openpty()
+    received = bytearray()
+
+    def read_terminal():
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:  # EIO once every process holding the terminal has exited
+                return
+            if not chunk:
+                return
+            received.extend(chunk)
+
+    reader = threading.Thread(target=read_terminal, daemon=True)
+    try:
+        run = processes.start(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                _FOREGROUND,
+                *_make(make_dir, "everything-withsummary", "SLOW=300"),
+            ],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=False,
+        )
+        os.close(slave)
+        slave = None
+        reader.start()
+
+        def text() -> str:
+            return bytes(received).decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+        # The gate ran `ttyuser` (it changed the terminal's modes and was not stopped
+        # for it), then reached the long phase.
+        wait_until(lambda: "slow start" in text() or run.proc.poll() is not None, "slow start")
+        assert "tty modes set and restored" in text() and "slow start" in text(), text()
+        os.write(master, b"\x03")  # Ctrl-C: the terminal signals its foreground group
+        assert run.wait() == -signal.SIGINT
+        reader.join(DEADLINE)
+        assert not reader.is_alive()
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
+    output = text()
+    _assert_stopped_at_once_with_its_teardown(output, "signal 2, SIGINT")
+    assert _outer_make_failed(output, 130)
+
+
+def test_the_fake_everything_used_above_prints_only_table_headers():
+    # The fake gate must speak the real table, or the tests above prove nothing.
+    titles = re.findall(r'"=== (.+?) ==="', _FAKE_EVERYTHING)
+    for title in titles:
+        expanded = title.replace("$(GATEWAY_URL)", "https://localhost")
+        assert any(p.fullmatch(expanded) for p in PATTERNS) or title.startswith("Tearing down"), (
+            title
+        )
