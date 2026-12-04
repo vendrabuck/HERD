@@ -427,7 +427,15 @@ def execute_driver_method(
         returned to an API caller.
 
     Raises:
-        Nothing; errors are captured in the return dict.
+        DryRunRefused for a dry run the driver does not support. A failure of the
+        driver child (an exception in the driver, a non-zero exit, a signal, the
+        timeout) is captured in the return dict. An exception raised in this
+        process is not: for example an OSError from the temporary files or the
+        spawn, a UnicodeDecodeError from decoding the child's output or transcript,
+        a RecursionError from parsing a deeply nested one, or a TypeError from a
+        context that is not JSON. Callers that store a run record such a raise by
+        its class name only (`execution_service._fail_run_unexpected`,
+        `nats_consumer._run_driver_with_retry`, `nats_consumer._run_recipe_step`).
     """
     if timeout is None:
         if action == "status":

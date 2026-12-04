@@ -100,9 +100,10 @@ def raised_text(call_number: int) -> str:
 
 
 # The error of a run whose sandbox call raised, written out: the wiring retry's
-# (`_run_driver_with_retry`, WIRE-DRIVER-5) and the manual and health path's
+# (`_run_driver_with_retry`, WIRE-DRIVER-5) and a recipe step's (`_run_recipe_step`,
+# DYN-CREATE-14), then the manual and health path's
 # (`execution_service._fail_run_unexpected`, CFG-RUNSTATE-5).
-WIRING_RAISED_ERROR = "driver raised SandboxCallRaised"
+DRIVER_RAISED_ERROR = "driver raised SandboxCallRaised"
 RUN_RAISED_ERROR = "execution failed: SandboxCallRaised"
 
 
@@ -215,13 +216,13 @@ def assert_run_matches_call(
     *,
     duration: bool = False,
     drops_empty_output: bool = False,
-    raised_error: str = WIRING_RAISED_ERROR,
+    raised_error: str = DRIVER_RAISED_ERROR,
 ):
     """The row's outcome is the call's: SUCCESS with the JSON of its output and no
     error (no output at all when the output is empty and the path drops an empty
     output), FAILED with its error and no output, or, for a call that raised, FAILED
-    with `raised_error`, the class name of what was raised (the wiring retry's
-    `driver raised SandboxCallRaised` unless the path says otherwise)."""
+    with `raised_error`, the class name of what was raised
+    (`driver raised SandboxCallRaised` unless the path says otherwise)."""
     if call.raised is not None:
         expected = ("FAILED", None, raised_error)
     elif call.result["success"]:
@@ -243,7 +244,7 @@ def assert_runs_audit_calls(
     audited: set[str] | None = None,
     duration: bool = False,
     drops_empty_output: frozenset[str] = frozenset(),
-    raised_error: str = WIRING_RAISED_ERROR,
+    raised_error: str = DRIVER_RAISED_ERROR,
 ) -> dict[uuid.UUID, list[SandboxCall]]:
     """Every row audits the calls in its window, and every call of an `audited` action
     (all actions when None) is audited by exactly one row. `drops_empty_output` names

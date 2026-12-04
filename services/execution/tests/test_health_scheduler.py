@@ -348,7 +348,9 @@ async def test_fire_poll_logout_failure_does_not_mask_outcome(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fire_poll_fetch_device_failure_marks_unreachable(monkeypatch):
+async def test_fire_poll_fetch_device_failure_marks_unreachable(monkeypatch, caplog):
+    """A failed device read marks the device UNREACHABLE; its log line carries the
+    error's class in `extra` and the error's text in the message only."""
     device_id = uuid.uuid4()
     now = datetime.now(timezone.utc)
     await _existing_row(device_id, now)
@@ -358,7 +360,15 @@ async def test_fire_poll_fetch_device_failure_marks_unreachable(monkeypatch):
 
     monkeypatch.setattr(health_scheduler, "fetch_device", _boom)
 
-    await fire_poll(TestSessionLocal, device_id, 60)
+    with caplog.at_level("WARNING"):
+        await fire_poll(TestSessionLocal, device_id, 60)
+
+    (record,) = [r for r in caplog.records if r.getMessage().startswith("health_poll_failed: ")]
+    assert (record.action, record.error_class) == ("health_poll_failed", "RuntimeError")
+    assert not hasattr(record, "error"), "the error text stays out of extra"
+    assert record.getMessage() == (
+        f"health_poll_failed: fetch for device {device_id} failed (RuntimeError): inventory down"
+    )
 
     async with TestSessionLocal() as db:
         row = await db.get(DeviceHealthStatus, device_id)

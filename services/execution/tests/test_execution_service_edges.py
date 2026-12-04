@@ -585,11 +585,13 @@ async def test_configure_registry_fallback_when_no_published_schema(db, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_configure_unsafe_published_schema_falls_back_to_registry(db, monkeypatch):
+async def test_configure_unsafe_published_schema_falls_back_to_registry(db, monkeypatch, caplog):
     """A hostile/malformed published schema must never break or bypass
     validation: a non-local $ref raises PublishedSchemaError, the caller falls
     back to the registry. Registry-valid kwargs then pass; registry-invalid
-    kwargs are rejected (the published schema cannot smuggle `commands` through)."""
+    kwargs are rejected (the published schema cannot smuggle `commands` through).
+    The fallback's log line carries the error's class in `extra` and its text, which
+    quotes the schema, in the message only."""
     hostile_schema = {
         "type": "object",
         "properties": {"x": {"$ref": "http://169.254.169.254/latest/meta-data/"}},
@@ -602,15 +604,22 @@ async def test_configure_unsafe_published_schema_falls_back_to_registry(db, monk
     monkeypatch.setattr(ex_service, "execute_driver_method", MagicMock(side_effect=_ok_method))
 
     # Fell back to registry, which accepts hostname.
-    ok = await run_driver_action(
-        db,
-        _device_data(),
-        _template_data(),
-        "configure",
-        USER_ID,
-        method_kwargs={"hostname": "mgmt"},
-    )
+    with caplog.at_level("WARNING"):
+        ok = await run_driver_action(
+            db,
+            _device_data(),
+            _template_data(),
+            "configure",
+            USER_ID,
+            method_kwargs={"hostname": "mgmt"},
+        )
     assert ok.status == "SUCCESS"
+    (record,) = [
+        r for r in caplog.records if r.getMessage().startswith("Driver-published schema unusable")
+    ]
+    assert record.error_class == "PublishedSchemaError"
+    assert not hasattr(record, "error"), "the error text stays out of extra"
+    assert "169.254.169.254" in record.getMessage()
 
     # Fell back to registry, which rejects commands: the hostile schema did not
     # widen the vocabulary.

@@ -27,10 +27,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._driver_audit import (
+    DRIVER_RAISED_ERROR,
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
-    WIRING_RAISED_ERROR,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
@@ -862,11 +862,11 @@ L1_DROPS_EMPTY_OUTPUT = frozenset({"logout"})
 # login prefix when the login raised.
 L1_ROWS_AFTER_RAISE = {
     "login": {
-        ("0/0/3", "0/0/4", "RELEASED", f"driver login failed: {WIRING_RAISED_ERROR}"),
-        ("0/0/1", "0/0/2", "ACTIVE", f"driver login failed: {WIRING_RAISED_ERROR}"),
+        ("0/0/3", "0/0/4", "RELEASED", f"driver login failed: {DRIVER_RAISED_ERROR}"),
+        ("0/0/1", "0/0/2", "ACTIVE", f"driver login failed: {DRIVER_RAISED_ERROR}"),
     },
-    "disconnect_ports": {("0/0/3", "0/0/4", "RELEASED", WIRING_RAISED_ERROR)},
-    "connect_ports": {("0/0/1", "0/0/2", "ACTIVE", WIRING_RAISED_ERROR)},
+    "disconnect_ports": {("0/0/3", "0/0/4", "RELEASED", DRIVER_RAISED_ERROR)},
+    "connect_ports": {("0/0/1", "0/0/2", "ACTIVE", DRIVER_RAISED_ERROR)},
     "logout": set(),
 }
 

@@ -988,9 +988,16 @@ async def _run_recipe_step(
     #1027). Whether a step counts as done is still the caller's decision
     (``recipe_session_succeeded`` for login, ``recipe_reported_success`` for
     the instance methods).
+
+    A sandbox call that raises ends the run FAILED with `driver raised <ClassName>`
+    (`driver_sandbox.driver_raised_text`) and its start and end times, the message
+    going to the log only, and the exception is then raised to the caller as before,
+    so the event's NAK, dead-letter, and provision-result handling are unchanged. If
+    that write itself fails, it is logged and the original exception is raised.
     """
     from datetime import datetime, timezone
 
+    from app.services.driver_sandbox import driver_raised_text
     from app.services.execution_service import create_execution_run, update_execution_run
 
     run = await create_execution_run(
@@ -1006,14 +1013,44 @@ async def _run_recipe_step(
         dedupe_key=dedupe_key,
     )
     started = datetime.now(timezone.utc)
-    result = await _run_sandbox(
-        driver_path,
-        action,
-        context,
-        method_kwargs=method_kwargs,
-        password_keys=password_keys,
-        timeout=settings.recipe_timeout_seconds,
-    )
+    try:
+        result = await _run_sandbox(
+            driver_path,
+            action,
+            context,
+            method_kwargs=method_kwargs,
+            password_keys=password_keys,
+            timeout=settings.recipe_timeout_seconds,
+        )
+    except Exception as exc:
+        # Class name only on the row (issue #840's rule); the text and the
+        # traceback go to this log record alone.
+        logger.warning(
+            "Recipe step %s raised %s on run %s: %s",
+            action,
+            type(exc).__name__,
+            run.id,
+            exc,
+            exc_info=exc,
+            extra={
+                "action": "recipe_step_raised",
+                "driver_action": action,
+                "run_id": str(run.id),
+                "error_class": type(exc).__name__,
+            },
+        )
+        try:
+            await update_execution_run(
+                db,
+                run,
+                "FAILED",
+                error=driver_raised_text(type(exc).__name__),
+                started_at=started,
+                completed_at=datetime.now(timezone.utc),
+            )
+        except Exception:
+            logger.exception("Could not record recipe run %s as FAILED", run.id)
+        raise
     result_failed, result_error = driver_result_failed(result)
     if result["success"]:
         status = "FAILED" if result_failed else "SUCCESS"

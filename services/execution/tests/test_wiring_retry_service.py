@@ -38,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from tests._driver_audit import (
-    WIRING_RAISED_ERROR,
+    DRIVER_RAISED_ERROR,
     SandboxRecorder,
     assert_text_stored_nowhere,
     no_retry_backoff,
@@ -532,12 +532,12 @@ async def test_retry_records_a_raised_driver_call_by_class_name(channel, intende
 
     assert recorder.of(action), "the reattempt drove the row's action"
     (row,) = await _rows()
-    assert (row.status, row.intended, row.last_error) == ("FAILED", intended, WIRING_RAISED_ERROR)
+    assert (row.status, row.intended, row.last_error) == ("FAILED", intended, DRIVER_RAISED_ERROR)
     action_runs = [r for r in await read_runs(TestSessionLocal) if r.action == action]
-    assert [(r.status, r.error) for r in action_runs] == [("FAILED", WIRING_RAISED_ERROR)]
+    assert [(r.status, r.error) for r in action_runs] == [("FAILED", DRIVER_RAISED_ERROR)]
     if channel == "manual":
         (outcome,) = answer["results"]
-        assert (outcome["outcome"], outcome["last_error"]) == ("still_failed", WIRING_RAISED_ERROR)
+        assert (outcome["outcome"], outcome["last_error"]) == ("still_failed", DRIVER_RAISED_ERROR)
     await assert_text_stored_nowhere(TestSessionLocal, answer)
 
 

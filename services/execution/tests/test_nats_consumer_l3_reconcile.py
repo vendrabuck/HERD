@@ -43,10 +43,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._driver_audit import (
+    DRIVER_RAISED_ERROR,
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
-    WIRING_RAISED_ERROR,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
@@ -2613,7 +2613,7 @@ async def test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call(
         async with TestSessionLocal() as s:
             rows = (await s.execute(select(RouteAssignment))).scalars().all()
         assert [(r.status, r.last_error) for r in rows] == [
-            ("FAILED", f"{login}{WIRING_RAISED_ERROR}")
+            ("FAILED", f"{login}{DRIVER_RAISED_ERROR}")
         ]
     await assert_text_stored_nowhere(TestSessionLocal)
 

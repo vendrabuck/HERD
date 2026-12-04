@@ -671,8 +671,10 @@ async def _drive_run(
                 # malformed config_schema(); fall back to the registry, matching
                 # the inventory write path's posture.
                 logger.warning(
-                    "Driver-published schema unusable; falling back to registry",
-                    extra={"driver_id": str(driver_id), "error": str(exc)},
+                    "Driver-published schema unusable (%s); falling back to registry: %s",
+                    type(exc).__name__,
+                    exc,
+                    extra={"driver_id": str(driver_id), "error_class": type(exc).__name__},
                 )
                 validate_device_config(
                     connection_type or None,

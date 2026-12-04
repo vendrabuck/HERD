@@ -35,10 +35,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._driver_audit import (
+    DRIVER_RAISED_ERROR,
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
-    WIRING_RAISED_ERROR,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
@@ -1824,7 +1824,7 @@ async def test_vlan_definition_op_writes_one_run_matching_its_sandbox_call(op, f
         inside = [c for c in recorder.calls if started <= c.at <= completed]
         assert inside and {c.action for c in inside} == {"login"}
         login_error = (
-            WIRING_RAISED_ERROR if inside[-1].raised is not None else inside[-1].result["error"]
+            DRIVER_RAISED_ERROR if inside[-1].raised is not None else inside[-1].result["error"]
         )
         assert (run.status, run.output, run.error) == (
             "FAILED",
@@ -1848,6 +1848,6 @@ async def test_vlan_definition_op_writes_one_run_matching_its_sandbox_call(op, f
             rows = (await s.execute(select(L2PortAssignment))).scalars().all()
         login = "driver login failed: " if failing_step == "login" else ""
         assert [(r.port, r.status, r.last_error) for r in rows] == [
-            ("0/0/1", "FAILED", f"create_vlan failed: {login}{WIRING_RAISED_ERROR}")
+            ("0/0/1", "FAILED", f"create_vlan failed: {login}{DRIVER_RAISED_ERROR}")
         ]
     await assert_text_stored_nowhere(TestSessionLocal)

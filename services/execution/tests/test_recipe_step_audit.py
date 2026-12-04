@@ -20,6 +20,7 @@ from app.services.nats_consumer import _run_recipe_step
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._driver_audit import (
+    DRIVER_RAISED_ERROR,
     SECRET_VALUE,
     SandboxCallRaised,
     SandboxRecorder,
@@ -29,6 +30,7 @@ from tests._driver_audit import (
     read_runs,
     redacted,
     run_input_params,
+    utc,
 )
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
@@ -134,31 +136,57 @@ async def test_recipe_step_writes_one_run_matching_its_sandbox_call(monkeypatch,
     )
 
 
-async def test_a_recipe_step_whose_sandbox_call_raises_stores_none_of_its_message():
-    """A recipe step whose sandbox call raises lets the exception reach its caller
-    (the create and teardown paths, whose event handling owns it); the run written
-    before the call stores no error and no output, and the exception's message is in
-    no row."""
+async def _raising_step(db, recorder):
+    with patch("app.services.driver_sandbox.execute_driver_method", side_effect=recorder):
+        with pytest.raises(SandboxCallRaised):
+            await _run_recipe_step(
+                db,
+                HYPERVISOR_ID,
+                DRIVER_ID,
+                "sha256-recipe",
+                "create_instance",
+                USER_ID,
+                redacted(RECIPE_CONTEXT),
+                RES_ID,
+                "/tmp/recipe-driver",
+                RECIPE_CONTEXT,
+                {"HERD_password"},
+            )
+
+
+async def test_a_recipe_step_whose_sandbox_call_raises_is_recorded_by_class_name():
+    """A recipe step whose sandbox call raises ends its run FAILED with
+    `driver raised SandboxCallRaised`, no output, no duration, and its start and end
+    times around the call, and the exception still reaches the step's caller (the
+    create and teardown paths, whose event handling owns it). The exception's message
+    is in no row."""
     recorder = SandboxRecorder(raises=("create_instance",))
 
-    with patch("app.services.driver_sandbox.execute_driver_method", side_effect=recorder):
-        async with TestSessionLocal() as db:
-            with pytest.raises(SandboxCallRaised):
-                await _run_recipe_step(
-                    db,
-                    HYPERVISOR_ID,
-                    DRIVER_ID,
-                    "sha256-recipe",
-                    "create_instance",
-                    USER_ID,
-                    redacted(RECIPE_CONTEXT),
-                    RES_ID,
-                    "/tmp/recipe-driver",
-                    RECIPE_CONTEXT,
-                    {"HERD_password"},
-                )
+    async with TestSessionLocal() as db:
+        await _raising_step(db, recorder)
+
+    (call,) = recorder.calls
+    runs = await read_runs(TestSessionLocal)
+    assert [r.action for r in runs] == ["create_instance"]
+    assert_runs_audit_calls(runs, recorder, duration=True)
+    (run,) = runs
+    assert (run.status, run.error, run.output) == ("FAILED", DRIVER_RAISED_ERROR, None)
+    assert utc(run.started_at) <= call.at <= utc(run.completed_at)
+    await assert_text_stored_nowhere(TestSessionLocal)
+
+
+async def test_a_recipe_step_raise_reaches_the_caller_when_its_failed_write_fails(monkeypatch):
+    """When the FAILED write for a raised recipe step itself fails, the step's caller
+    still gets the sandbox's exception, not the write's."""
+    from app.services import execution_service
+
+    async def _write_fails(*args, **kwargs):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(execution_service, "update_execution_run", _write_fails)
+    recorder = SandboxRecorder(raises=("create_instance",))
+
+    async with TestSessionLocal() as db:
+        await _raising_step(db, recorder)
 
     assert [c.action for c in recorder.calls] == ["create_instance"]
-    runs = await read_runs(TestSessionLocal)
-    assert [(r.action, r.error, r.output) for r in runs] == [("create_instance", None, None)]
-    await assert_text_stored_nowhere(TestSessionLocal)
