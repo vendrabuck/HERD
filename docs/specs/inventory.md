@@ -1057,7 +1057,12 @@ download, delete); routes under `/drivers`. The package format is in
 - **INV-DRV-7.** `supports_dry_run` and `supports_vrf` are read from a top-level
   `driver_metadata.json` in the archive and are false unless the file declares them;
   an unreadable archive, a missing or malformed file, or a non-object value reads as
-  false. The read is bounded (issue #1180): a `driver_metadata.json` larger than
+  false. In a `.tar.gz` the entry read is the last one of that name, the one
+  execution's extraction leaves on disk, and only a regular file is read: a last entry
+  of that name that is not a regular file (a directory or a link) reads as no metadata;
+  at load execution reads the extracted file, so it reads a link's target, and the two
+  can disagree. The read is bounded
+  (issue #1180): a `driver_metadata.json` larger than
   `MAX_DRIVER_METADATA_BYTES` (1 MiB), by its declared size (zip `file_size`, tar
   `size`) or by what a capped read of at most that many bytes plus one returns, is
   refused with 422 `driver_metadata.json is larger than 1048576 bytes; nothing was
@@ -1065,11 +1070,36 @@ download, delete); routes under `/drivers`. The package format is in
   so a pax extended header or GNU long name over `MAX_TAR_READ_BYTES` (1 MiB) is
   refused at its header block, before it is read into memory (issue #1279), with 422 `Driver package has a tar header
   record over 1048576 bytes (a pax extended header or GNU long name); nothing was
-  stored` (the execution-side rule is CFG-LOAD-3). Both refusals happen before the file
-  is stored, on create and on file replace, so a refused replace leaves the stored file
-  and the row unchanged. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`_parse_driver_metadata`, `_read_metadata_bytes`, `MAX_DRIVER_METADATA_BYTES`, `create_driver`, `replace_driver_file`) \
-  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_persists_the_declared_capability_flags`, `test_parse_supports_dry_run_malformed_json_returns_false`, `test_parse_supports_dry_run_corrupt_zip_returns_false`, `test_parse_supports_dry_run_non_dict_metadata_returns_false`, `test_the_two_capability_flags_are_read_independently`); `services/inventory/tests/test_driver_metadata_bounds.py` (`test_metadata_bound_is_the_documented_constant_and_fits_the_tar_read_bound`, `test_oversized_metadata_is_refused_and_nothing_is_stored`, `test_metadata_exactly_at_the_bound_still_uploads`, `test_oversized_metadata_on_file_replace_leaves_the_stored_file`, `test_a_large_declared_size_is_refused_before_it_is_decompressed`, `test_an_entry_holding_more_than_it_declares_is_refused_by_the_read_cap`, `test_a_real_zip_understating_its_entry_decompresses_only_up_to_the_read_cap`, `test_a_tar_header_record_over_the_read_bound_is_refused_at_upload`, `test_a_tar_header_record_over_the_read_bound_is_never_read_into_memory`, `test_a_pax_header_under_the_read_bound_still_uploads`, `test_malformed_metadata_still_uploads_with_flags_closed`)
+  stored` (the execution-side rule is CFG-LOAD-3). Since issue #1649 the tar is walked
+  through `herd_common.bounded_tar.BoundedTarWalk` with `DRIVER_PACKAGE_CEILINGS`, the
+  ceilings execution's extraction walks with, fixed constants with no setting; the
+  walk holds one member at a time (the read opens only regular files, so tarfile never
+  reads ahead here) and reads to the end of the archive, so the ceilings apply before
+  and after the metadata entry. A package past one is refused with a fixed 422: more
+  than 10,000 entries
+  (`Driver package has more than 10000 entries; nothing was stored`); more than
+  104,857,600 bytes of decompressed stream, header blocks, extended headers, member
+  data, and padding all counted, and a backward seek counted as every byte from the
+  start of the stream to its target
+  (`Driver package has more than 104857600 bytes uncompressed, headers and padding included; nothing was stored`);
+  more than 1,048,576 bytes of pax extended headers and GNU long names in front of one
+  member
+  (`Driver package has more than 1048576 bytes of pax extended headers and GNU long names in front of one member; nothing was stored`);
+  more than 4,096 bytes of pax global headers in the archive
+  (`Driver package has more than 4096 bytes of pax global headers; nothing was stored`);
+  a member read while the pax global headers hold a `size` record, at that member's
+  header block
+  (`Driver package has a pax global header that sets a member size, which is not supported; nothing was stored`);
+  or a sparse member of any GNU format
+  (`Driver package has a sparse member, which is not supported; nothing was stored`).
+  Both header ceilings count each header's declared size rounded up to the 512-byte
+  block; a single extended header over `MAX_TAR_READ_BYTES` keeps the refusal above.
+  Each refusal comes at the header, read, or seek that passes its ceiling, before the
+  stream moves past it. All of these refusals happen before the file is stored, on
+  create and on file replace, so a refused replace leaves the stored file and the row
+  unchanged. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`_parse_driver_metadata`, `_read_tar_metadata`, `_read_tar_member`, `_read_metadata_bytes`, `tar_ceiling_detail`, `MAX_DRIVER_METADATA_BYTES`, `create_driver`, `replace_driver_file`); `services/common/herd_common/bounded_tar.py` (`BoundedTarWalk`, `DRIVER_PACKAGE_CEILINGS`, `TarCeilings`, `TarCeilingError`, `ceiling_text`) \
+  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_persists_the_declared_capability_flags`, `test_parse_supports_dry_run_malformed_json_returns_false`, `test_parse_supports_dry_run_corrupt_zip_returns_false`, `test_parse_supports_dry_run_non_dict_metadata_returns_false`, `test_the_two_capability_flags_are_read_independently`); `services/inventory/tests/test_driver_archive_ceilings.py` (`test_a_package_past_a_ceiling_is_refused_on_upload_and_nothing_is_stored`, `test_a_package_past_a_ceiling_on_file_replace_leaves_the_stored_file`, `test_a_refused_package_is_read_no_further_than_its_ceiling`, `test_a_global_size_record_is_refused_at_upload`, `test_the_stream_ceiling_stops_the_read_at_100_mib`, `test_a_member_declaring_a_terabyte_is_refused_before_the_read_passes_over_it`, `test_a_package_at_every_ceiling_uploads_with_its_flags`, `test_one_entry_past_the_ceiling_is_refused_even_after_the_metadata`, `test_the_read_holds_one_member_at_a_time`, `test_the_last_entry_of_the_name_is_the_one_read`, `test_a_last_entry_over_the_bound_is_refused_after_a_small_one`, `test_a_link_named_driver_metadata_reads_as_no_metadata`, `test_a_link_named_driver_metadata_is_passed_over_by_a_later_file`, `test_a_truncated_package_uploads_with_its_flags_closed`, `test_a_package_gzipped_twice_uploads_with_its_flags_closed`); `services/common/tests/test_bounded_tar_walk.py` (`test_the_driver_package_ceilings_are_the_documented_values`, `test_each_ceiling_has_a_fixed_text_naming_it_and_its_value`, `test_a_global_size_record_is_refused`, `test_a_backward_seek_is_charged_as_a_rewind`, `test_the_walk_holds_one_member_at_a_time`); `tests/integration/test_driver_archive_ceilings.py` (`test_packages_past_a_ceiling_are_refused_and_inventory_stays_up`); `services/inventory/tests/test_driver_metadata_bounds.py` (`test_metadata_bound_is_the_documented_constant_and_fits_the_tar_read_bound`, `test_oversized_metadata_is_refused_and_nothing_is_stored`, `test_metadata_exactly_at_the_bound_still_uploads`, `test_oversized_metadata_on_file_replace_leaves_the_stored_file`, `test_a_large_declared_size_is_refused_before_it_is_decompressed`, `test_an_entry_holding_more_than_it_declares_is_refused_by_the_read_cap`, `test_a_real_zip_understating_its_entry_decompresses_only_up_to_the_read_cap`, `test_a_tar_header_record_over_the_read_bound_is_refused_at_upload`, `test_a_tar_header_record_over_the_read_bound_is_never_read_into_memory`, `test_a_pax_header_under_the_read_bound_still_uploads`, `test_malformed_metadata_still_uploads_with_flags_closed`)
 - **INV-DRV-8.** A package name is unique; a duplicate answers 409
   `Driver with name '<name>' already exists`. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`) \
@@ -1236,10 +1266,11 @@ under `/hypervisors`.
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_secrets_transport_error_503`, `test_create_hypervisor_secrets_5xx_503`, `test_create_hypervisor_with_an_unreadable_secret_is_422_not_503`)
 - **INV-HYP-5.** An update changes only the fields it names (an omitted field is kept,
   and an explicit null clears the description or the device group; a null on a NOT NULL
-  field is INV-COL-5) and does not consult the secrets service when `secret_id` is
-  absent or unchanged. \
-  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`) \
-  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_without_secret_change_skips_validation`, `test_update_hypervisor_can_clear_description`)
+  field is INV-COL-5) and does not consult the secrets service when `secret_id`,
+  `endpoint`, and `hypervisor_type` are each absent or equal to the stored value (a
+  field sent with its stored value is not a change). \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`, `CREDENTIAL_DESTINATION_FIELDS`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_without_secret_change_skips_validation`, `test_update_hypervisor_can_clear_description`, `test_an_update_sending_every_field_as_stored_asks_the_secrets_service_nothing`)
 - **INV-HYP-16.** A hypervisor has no creator field. Create records the caller's id as
   `modified_by`, so a new hypervisor names its creator there, where a new device,
   template, driver package, or device group leaves `modified_by` null (INV-DEV-5,
@@ -1247,10 +1278,33 @@ under `/hypervisors`.
   `modified_by`, and an update that changes a stored value advances `updated_at`. \
   Enforced in: `services/inventory/app/routers/hypervisors.py` (`create_new_hypervisor`, `update_hypervisor_by_id`); `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `update_hypervisor`); `services/inventory/app/models/hypervisor.py` (`Hypervisor`) \
   Pinned by: `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`)
-- **INV-HYP-6.** An update that changes `secret_id` validates the new one as INV-HYP-3
-  and INV-HYP-4. \
-  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`) \
-  Pinned by: none
+- **INV-HYP-6.** An update that changes `secret_id`, or a field that decides where the
+  credential is sent (`endpoint` or `hypervisor_type`), validates the resulting secret
+  (the new one, or the stored one when `secret_id` does not change) as INV-HYP-3,
+  INV-HYP-4, and INV-HYP-17, with one request to the secrets service; a refusal changes
+  nothing. So a hypervisor whose stored secret was deleted, or became unreadable or
+  managed, keeps its endpoint and type until another secret is chosen in the same
+  update. Issue #1650. \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`, `CREDENTIAL_DESTINATION_FIELDS`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_changed_secret_revalidates`, `test_update_pointing_a_hypervisor_at_a_managed_secret_is_422_and_changes_nothing`, `test_update_to_a_new_secret_fails_closed_on_an_answer_without_managed_by`, `test_moving_a_hypervisor_validates_its_unmanaged_secret_and_passes`, `test_moving_a_hypervisor_and_choosing_another_secret_validates_the_new_one`, `test_moving_a_hypervisor_that_points_at_a_managed_secret_is_422_and_changes_nothing`, `test_moving_a_hypervisor_fails_closed_on_an_answer_without_managed_by`)
+- **INV-HYP-17.** A secret a service manages on a subscription's behalf (a webhook
+  signing key, OPS-SECRET-20 in `operations-and-observability.md`) is never a hypervisor
+  credential. On the secrets service's 200, only its `managed_by` is read: any value but
+  null, a manager the secrets service does not list included, answers 422 `Secret is
+  managed by a service and cannot be used as a hypervisor credential` and nothing is
+  stored or changed; an answer that is not a JSON object holding `managed_by` cannot say
+  whether the secret is managed and fails closed with 503 `secrets service returned an
+  unreadable answer while validating secret`, logged with a fixed reason code only. These
+  answers apply to a registration and to every update that validates the secret
+  (INV-HYP-6). A hypervisor pointed at a secret before the secret was marked managed
+  keeps it while its credential goes where it went: an update that changes none of
+  `secret_id`, `endpoint`, and `hypervisor_type` asks nothing (INV-HYP-5), and execution
+  keeps reading the credential through the internal reveal; an update that changes the
+  endpoint or the type without choosing another secret is refused with the 422 above and
+  changes nothing. The hypervisors page says so on the edit form of such a hypervisor and
+  shows the 422 as it shows every refused save. Issue #1650. \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`validate_secret_exists`, `update_hypervisor`, `SECRET_MANAGED_DETAIL`, `SECRETS_ANSWER_UNREADABLE_DETAIL`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_with_a_managed_secret_is_422_and_stores_nothing`, `test_update_pointing_a_hypervisor_at_a_managed_secret_is_422_and_changes_nothing`, `test_a_hypervisor_already_pointing_at_a_managed_secret_can_still_be_edited`, `test_create_hypervisor_fails_closed_on_an_answer_without_managed_by`, `test_update_to_a_new_secret_fails_closed_on_an_answer_without_managed_by`, `test_moving_a_hypervisor_that_points_at_a_managed_secret_is_422_and_changes_nothing`, `test_moving_a_hypervisor_fails_closed_on_an_answer_without_managed_by`); `frontend/src/test/pages/HypervisorsPage.test.tsx` (`the note on a managed secret says the endpoint and the type cannot change with it`, `moving a hypervisor that keeps a managed secret toasts inventory's 422`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
 - **INV-HYP-7.** A hypervisor any template references cannot be deleted (409
   `Cannot delete hypervisor: templates still reference it`). \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`) \
@@ -1927,6 +1981,7 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10 |
 | 422 | `driver_metadata.json is larger than 1048576 bytes; nothing was stored`, `Driver package has a tar header record over 1048576 bytes (a pax extended header or GNU long name); nothing was stored` | driver upload or file replace whose metadata entry or tar header record is over 1 MiB | INV-DRV-7 |
 | 422 | `Secret does not exist` | hypervisor with an unknown secret | INV-HYP-3, INV-HYP-6 |
+| 422 | `Secret is managed by a service and cannot be used as a hypervisor credential` | hypervisor with a secret a service manages, or an update that changes the endpoint or the type of a hypervisor whose stored secret a service manages | INV-HYP-17, INV-HYP-6 |
 | 422 | `Invalid JSON: ...`, `JSON import must be a list of records or an object with an 'items' list`, `'items' must be a list` | unparseable JSON import | INV-BULK-4 |
 | 422 | `Invalid JSON: the document is nested too deeply or holds a number too long to read` | a JSON import nested past the parser's depth bound or holding an integer longer than 4,300 digits | INV-BULK-4 |
 | 422 | `Import file must be UTF-8 encoded; re-save it as UTF-8 and retry` | an import file that is not valid UTF-8 | INV-BULK-20 |
@@ -1941,6 +1996,7 @@ other error carries `detail` as a string or as the object shown.
 | 503 | `Could not verify device is not in use` | the delete guard could not ask reservations or cabling | INV-DEL-5 |
 | 503 | `Could not verify port is not cabled` | the port delete or rename guard could not ask cabling | INV-PORT-8, INV-PORT-10 |
 | 503 | `secrets service unreachable while validating secret` or `secrets service returned <status> while validating secret` | hypervisor secret check failed | INV-HYP-4, INV-HYP-6 |
+| 503 | `secrets service returned an unreadable answer while validating secret` | the secrets service answered 200 without a readable `managed_by` | INV-HYP-17, INV-HYP-6 |
 | 503 | `fault injection: simulated inventory status-update failure` | the test seam fired | INV-STATUS-6 |
 
 A rejected import row is not an HTTP error: it is a `reject` entry with a `reason` in a
@@ -1955,7 +2011,7 @@ A rejected import row is not an HTTP error: it is a `reject` entry with a `reaso
 | inventory to reservations | reservations | `GET /internal/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: reservations booking the device | fail closed: 503, a non-JSON 200 included (INV-DEL-5, INV-DEL-6) |
 | inventory to cabling | cabling | `GET /internal/forks/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: fork wiring and connections naming the device | fail closed: 503 (INV-DEL-5) |
 | inventory to cabling | cabling | `GET /connections/internal/by-port?device_id&port_name` (`X-Internal-Token`, 5 s) | port delete and rename guard: connections naming the port | fail closed: 503 (INV-PORT-8) |
-| inventory to secrets | secrets | `GET /internal/secrets/{id}/value` (`X-Internal-Token`, 10 s); only the status code is read | hypervisor secret exists | fail closed: 404 is 422, anything else 503 (INV-HYP-3, INV-HYP-4) |
+| inventory to secrets | secrets | `GET /internal/secrets/{id}/value` (`X-Internal-Token`, 10 s); only the status code and, on a 200, `managed_by` are read | hypervisor secret exists and no service manages it | fail closed: 404 and 409 are 422, a managed secret is 422, a 200 without a readable `managed_by` and anything else 503 (INV-HYP-3, INV-HYP-4, INV-HYP-17) |
 | inventory to storage | local disk or MinIO | put, get, remove object, on the storage threads (INV-DRV-22), each MinIO request bounded by INV-DRV-23 | driver archives | upload or download failure, a MinIO timeout included, is unhandled (500); a delete failure is ignored (INV-DRV-12, INV-DRV-13) |
 | inventory to execution, acl, reservations | | config schema, apply, and fire-time checks | device configuration | specified in `device-configuration.md` |
 
@@ -1978,8 +2034,8 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28) |
-| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_template_description_clear.py` | Run by the advisory CI `integration` job and the gates |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28) |
+| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`) | Read and export load only; no write load on inventory |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
 
@@ -2049,8 +2105,6 @@ exist); #1025 tracks the corrections.
   duplicate name.
 - INV-DRV-17: a user-role download and the download content type.
 - INV-DRV-18: capability flags and uploader on a file replacement.
-- INV-HYP-6: a changed secret is re-validated (the test of that name does not assert
-  the call).
 - INV-HYP-11: blank hypervisor fields.
 - INV-BULK-3: export content (clear passwords).
 - INV-DEL-8: the guard and the delete are not atomic.

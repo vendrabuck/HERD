@@ -153,6 +153,18 @@ reservations whose fork prune keeps failing no longer hold every batch (RES-FORK
 are taken first. Like any column add, the reservations service's reads of the table
 fail on the missing column from the recreate onto the new image until the migration
 runs, so run it right after (the upgrade order above).
+`make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
+to `integration` on every existing secret whose name starts with `webhook-signing-key-`
+(exactly and case sensitively). Recreate the secrets service onto the new image and run
+the migration before recreating integration and inventory: until it runs, every secrets
+route that reads a secret row fails on the missing column. A new integration or
+inventory against the old secrets image answers 503 for webhook registration and delete,
+and for a hypervisor registration or an update that changes its secret, endpoint, or
+type; deliveries keep working. Between the secrets recreate and the migration, deliveries
+fail and are redelivered. Between the secrets upgrade and their own, the old integration
+answers 503 for webhook registration and 409 for webhook delete, and the old inventory
+does not read `managed_by`, so register no hypervisor until inventory is upgraded. The
+downgrade drops the column, and with it the record of which rows were managed.
 
 `make migrate-cabling` (part of a plain `make migrate`) includes a one-time data
 scrub (revision 0013, hardening): every stored canvas across `topologies`,

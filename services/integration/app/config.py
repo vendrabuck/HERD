@@ -14,8 +14,8 @@ class Settings(HerdBaseSettings):
     cors_origins: str = ""
     reservations_service_url: str = "http://reservations:8000"
     # Webhook signing keys live in the secrets service (issue #1106, ADR 0003):
-    # create and delete forward the admin's token; the delivery path reads a key
-    # through the internal route with INTERNAL_API_TOKEN.
+    # create, read, and delete all use the internal routes with INTERNAL_API_TOKEN,
+    # and the keys are secrets this service manages (issue #1650).
     secrets_service_url: str = "http://secrets:8000"
     internal_api_token: str = ""
 

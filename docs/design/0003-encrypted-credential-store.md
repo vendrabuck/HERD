@@ -197,7 +197,8 @@ decision 2026-11-28). The integration service keeps each outbound webhook's HMAC
 signing key here instead of in its own schema, where it used to be stored as given.
 
 - A registration stores the key through `POST /secrets` with the registering admin's own
-  token (no internal write route was added), named `webhook-signing-key-<subscription
+  token (no internal write route was added; issue #1650 replaced this registration and
+  delete path with internal routes, see the next section), named `webhook-signing-key-<subscription
   id>` with the data `{"hmac_key": <key>}`; the subscription row keeps only the secret's
   id. A delete removes it through `DELETE /secrets/{id}` with the deleting admin's token
   before it deletes the row.
@@ -209,3 +210,33 @@ signing key here instead of in its own schema, where it used to be stored as giv
   and pauses the subscriptions for re-registration with new keys.
 
 The rules are INTEG-HOOK-24 to INTEG-HOOK-28 in `docs/specs/integration.md`.
+
+## As built (2026-12-04): service-managed secrets
+
+The decision stands; this records how the store tells a credential an admin created
+from a secret a service keeps on a subscription's behalf (issue #1650). It is the
+narrower shape of the claims registry the issue #456 writeup named for a second
+referencing service: the row records its manager instead of every reference.
+
+- A secret has a nullable `managed_by`, one of a fixed list of service names (today
+  `integration`). Migration 0003 marks every existing `webhook-signing-key-` row.
+- The admin reveal, update, and delete refuse a managed secret with 409 and change
+  nothing, for an admin and a `manage` holder alike; the list and the metadata read show it with its
+  `managed_by`, so an admin can see it exists. Rotation re-encrypts it like any other.
+- A service creates and removes the secrets it manages through two internal-token
+  routes, `POST /internal/secrets` and `DELETE /internal/secrets/{id}?managed_by=`; the
+  integration service no longer forwards an admin's token. The delete refuses a row
+  its caller does not manage and keeps the hypervisor reference check, for a
+  hypervisor pointed at a signing key before the key was marked managed. The shared
+  token admits every service, so the manager name prevents mistakes; it is not an
+  identity. The create accepts only its manager's shape (for `integration` the
+  `webhook-signing-key-` name prefix, type `token`, and the one data key `hmac_key`),
+  and the admin create refuses a name with a manager's prefix. Every internal route
+  checks the token before the request body is read.
+- The internal reveals answer `managed_by`, and inventory refuses a managed secret as a
+  hypervisor credential at registration and on an update that changes `secret_id`,
+  `endpoint`, or `hypervisor_type`.
+
+The rules are OPS-SECRET-20 to OPS-SECRET-24 in
+`docs/specs/operations-and-observability.md`, INV-HYP-17 in `docs/specs/inventory.md`,
+and INTEG-HOOK-24 and INTEG-HOOK-25 in `docs/specs/integration.md`.

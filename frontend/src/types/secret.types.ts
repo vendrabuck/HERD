@@ -8,6 +8,10 @@ export interface SecretSummary {
   name: string;
   type: string;
   description: string | null;
+  // The service that manages the secret on a subscription's behalf (issue #1650),
+  // or null for a credential an admin created. A managed secret is never offered
+  // as a hypervisor credential.
+  managed_by: string | null;
   key_version: number;
   created_by: string | null;
   updated_by: string | null;

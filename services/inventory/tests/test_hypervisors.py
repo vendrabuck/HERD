@@ -9,7 +9,12 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
-from app.services.hypervisor_service import create_hypervisor, update_hypervisor
+from app.services.hypervisor_service import (
+    SECRET_MANAGED_DETAIL,
+    SECRETS_ANSWER_UNREADABLE_DETAIL,
+    create_hypervisor,
+    update_hypervisor,
+)
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import IntegrityError
@@ -65,9 +70,14 @@ async def user_client():
     app.dependency_overrides.clear()
 
 
+# The internal reveal's answer for a secret no service manages; only `managed_by`
+# is read (issue #1650).
+_UNMANAGED = {"id": str(uuid.uuid4()), "name": "pve-root", "data": {}, "managed_by": None}
+
+
 def _secret_ok():
-    """Patch the secret-existence call to report the secret exists (200)."""
-    return patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200)))
+    """Patch the secret-existence call to report an unmanaged secret exists (200)."""
+    return patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, json=_UNMANAGED)))
 
 
 def _hypervisor_payload(**overrides) -> dict:
@@ -155,7 +165,9 @@ async def test_update_hypervisor_can_clear_description(client):
     with _secret_ok():
         create = await client.post("/hypervisors", json=_hypervisor_payload())
     hid = create.json()["id"]
-    kept = await client.put(f"/hypervisors/{hid}", json={"endpoint": "https://pve2:8006"})
+    # A changed endpoint validates the secret again (INV-HYP-6), so it is answered.
+    with _secret_ok():
+        kept = await client.put(f"/hypervisors/{hid}", json={"endpoint": "https://pve2:8006"})
     assert kept.status_code == 200
     assert kept.json()["description"] == "Primary lab hypervisor"
     cleared = await client.put(f"/hypervisors/{hid}", json={"description": None})
@@ -265,7 +277,7 @@ async def test_update_hypervisor_refusal_without_a_name_reads_no_row_and_logs_th
             existing = await create_hypervisor(db, HypervisorCreate(**_hypervisor_payload()))
         with patch.object(db, "commit", side_effect=_refusal(_PgOrig("23503"))):
             with pytest.raises(HTTPException) as exc:
-                await update_hypervisor(db, existing.id, HypervisorUpdate(endpoint="https://o"))
+                await update_hypervisor(db, existing.id, HypervisorUpdate(description="o"))
     assert exc.value.status_code == 409
     assert exc.value.detail == "Hypervisor violates a database constraint"
     assert [
@@ -356,6 +368,214 @@ async def test_create_hypervisor_secrets_5xx_503(client):
         resp = await client.post("/hypervisors", json=_hypervisor_payload())
     assert resp.status_code == 503
     assert resp.json()["detail"] == "secrets service returned 500 while validating secret"
+
+
+# --- Issue #1650: a secret a service manages is never a hypervisor credential ---
+
+
+def _secret_answer(body=None, raw=None):
+    if raw is not None:
+        return patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, content=raw)))
+    return patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, json=body)))
+
+
+# Every non-null manager refuses, the ones the secrets service does not list too.
+_MANAGERS = ["integration", "another-service", ""]
+
+# A 200 that cannot say whether the secret is managed: fail closed.
+_UNREADABLE_ANSWERS = [
+    (None, b""),
+    (None, b"<html>proxy</html>"),
+    ([_UNMANAGED], None),
+    ({"id": "x", "name": "pve-root", "data": {}}, None),
+    ("managed_by", None),
+]
+_UNREADABLE_IDS = ["empty", "not-json", "list", "no-managed-by", "string"]
+
+
+async def _create_with_unmanaged_secret(client) -> dict:
+    with _secret_ok():
+        create = await client.post("/hypervisors", json=_hypervisor_payload())
+    assert create.status_code == 201
+    return create.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_by", _MANAGERS)
+async def test_create_hypervisor_with_a_managed_secret_is_422_and_stores_nothing(
+    client, managed_by
+):
+    with _secret_answer({**_UNMANAGED, "managed_by": managed_by}):
+        resp = await client.post("/hypervisors", json=_hypervisor_payload())
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == SECRET_MANAGED_DETAIL
+    assert (await client.get("/hypervisors")).json()["total"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_by", _MANAGERS)
+async def test_update_pointing_a_hypervisor_at_a_managed_secret_is_422_and_changes_nothing(
+    client, managed_by
+):
+    created = await _create_with_unmanaged_secret(client)
+    with _secret_answer({**_UNMANAGED, "managed_by": managed_by}):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}",
+            json={"secret_id": str(uuid.uuid4()), "description": "changed"},
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == SECRET_MANAGED_DETAIL
+    assert (await client.get(f"/hypervisors/{created['id']}")).json() == created
+
+
+@pytest.mark.asyncio
+async def test_a_hypervisor_already_pointing_at_a_managed_secret_can_still_be_edited(client):
+    """A reference made before the secret was marked managed is kept: an update
+    that changes neither `secret_id` nor a field that decides where it is sent asks
+    the secrets service nothing (INV-HYP-5), so the hypervisor's other fields stay
+    editable and it keeps working."""
+    created = await _create_with_unmanaged_secret(client)
+    managed = AsyncMock(return_value=httpx.Response(200, json={**_UNMANAGED, "managed_by": "x"}))
+    with patch(_SECRET_GET, new=managed):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}",
+            json={"secret_id": created["secret_id"], "description": "changed"},
+        )
+    assert resp.status_code == 200
+    assert resp.json()["description"] == "changed"
+    assert managed.await_count == 0
+
+
+# The fields that decide where the credential is sent, each with a changed value.
+_DESTINATION_CHANGES = [
+    {"endpoint": "https://elsewhere.example:8006"},
+    {"hypervisor_type": "vsphere"},
+]
+_DESTINATION_IDS = ["endpoint", "hypervisor_type"]
+
+
+async def _row_as_stored(client, hypervisor_id: str) -> dict:
+    return (await client.get(f"/hypervisors/{hypervisor_id}")).json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", _DESTINATION_CHANGES, ids=_DESTINATION_IDS)
+@pytest.mark.parametrize("managed_by", _MANAGERS)
+async def test_moving_a_hypervisor_that_points_at_a_managed_secret_is_422_and_changes_nothing(
+    client, change, managed_by
+):
+    """A reference made before the secret was marked managed is kept only while the
+    credential goes where it went: changing the endpoint or the type validates the
+    stored secret again, and a managed one is refused."""
+    created = await _create_with_unmanaged_secret(client)
+    managed = AsyncMock(
+        return_value=httpx.Response(200, json={**_UNMANAGED, "managed_by": managed_by})
+    )
+    with patch(_SECRET_GET, new=managed):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}", json={**change, "description": "moved"}
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == SECRET_MANAGED_DETAIL
+    assert await _row_as_stored(client, created["id"]) == created
+    [call] = managed.await_args_list
+    assert call.args[0].endswith(f"/internal/secrets/{created['secret_id']}/value")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", _DESTINATION_CHANGES, ids=_DESTINATION_IDS)
+async def test_moving_a_hypervisor_validates_its_unmanaged_secret_and_passes(client, change):
+    created = await _create_with_unmanaged_secret(client)
+    unmanaged = AsyncMock(return_value=httpx.Response(200, json=_UNMANAGED))
+    with patch(_SECRET_GET, new=unmanaged):
+        resp = await client.put(f"/hypervisors/{created['id']}", json=change)
+    assert resp.status_code == 200
+    [(field, value)] = change.items()
+    assert resp.json()[field] == value
+    [call] = unmanaged.await_args_list
+    assert call.args[0].endswith(f"/internal/secrets/{created['secret_id']}/value")
+
+
+@pytest.mark.asyncio
+async def test_moving_a_hypervisor_and_choosing_another_secret_validates_the_new_one(client):
+    created = await _create_with_unmanaged_secret(client)
+    new_secret = str(uuid.uuid4())
+    unmanaged = AsyncMock(return_value=httpx.Response(200, json=_UNMANAGED))
+    with patch(_SECRET_GET, new=unmanaged):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}",
+            json={"endpoint": "https://elsewhere.example:8006", "secret_id": new_secret},
+        )
+    assert resp.status_code == 200
+    [call] = unmanaged.await_args_list
+    assert call.args[0].endswith(f"/internal/secrets/{new_secret}/value")
+
+
+@pytest.mark.asyncio
+async def test_an_update_sending_every_field_as_stored_asks_the_secrets_service_nothing(client):
+    """The edit form sends every field; an endpoint, type, and secret equal to the
+    stored ones are not a change, so a hypervisor pointing at a managed secret can
+    still have its description edited."""
+    created = await _create_with_unmanaged_secret(client)
+    never = AsyncMock(side_effect=AssertionError("should not validate"))
+    with patch(_SECRET_GET, new=never):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}",
+            json={
+                "name": created["name"],
+                "endpoint": created["endpoint"],
+                "hypervisor_type": created["hypervisor_type"],
+                "secret_id": created["secret_id"],
+                "enabled": created["enabled"],
+                "description": "edited",
+            },
+        )
+    assert resp.status_code == 200
+    assert resp.json()["description"] == "edited"
+    assert never.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", _DESTINATION_CHANGES, ids=_DESTINATION_IDS)
+@pytest.mark.parametrize(("body", "raw"), _UNREADABLE_ANSWERS, ids=_UNREADABLE_IDS)
+async def test_moving_a_hypervisor_fails_closed_on_an_answer_without_managed_by(
+    client, change, body, raw
+):
+    created = await _create_with_unmanaged_secret(client)
+    with _secret_answer(body, raw):
+        resp = await client.put(f"/hypervisors/{created['id']}", json=change)
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == SECRETS_ANSWER_UNREADABLE_DETAIL
+    assert await _row_as_stored(client, created["id"]) == created
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "raw"), _UNREADABLE_ANSWERS, ids=_UNREADABLE_IDS)
+async def test_create_hypervisor_fails_closed_on_an_answer_without_managed_by(
+    client, caplog, body, raw
+):
+    caplog.set_level(logging.ERROR, logger="app.services.hypervisor_service")
+    with _secret_answer(body, raw):
+        resp = await client.post("/hypervisors", json=_hypervisor_payload())
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == SECRETS_ANSWER_UNREADABLE_DETAIL
+    assert (await client.get("/hypervisors")).json()["total"] == 0
+    assert "proxy" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "raw"), _UNREADABLE_ANSWERS, ids=_UNREADABLE_IDS)
+async def test_update_to_a_new_secret_fails_closed_on_an_answer_without_managed_by(
+    client, body, raw
+):
+    created = await _create_with_unmanaged_secret(client)
+    with _secret_answer(body, raw):
+        resp = await client.put(
+            f"/hypervisors/{created['id']}", json={"secret_id": str(uuid.uuid4())}
+        )
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == SECRETS_ANSWER_UNREADABLE_DETAIL
+    assert (await client.get(f"/hypervisors/{created['id']}")).json() == created
 
 
 # --- Delete-block when a template references the hypervisor ---

@@ -452,7 +452,11 @@ The secrets service (`/api/secrets`) gates on the `secret` resource type:
 A caller with no grant gets 404 (existence is not confirmed); a `view` caller
 requesting plaintext gets 403. `GET /api/secrets/internal/secrets/{id}/value`
 is service-to-service only (`X-Internal-Token`; 403 on a missing or wrong
-token).
+token), as are the internal create and delete a service uses for the secrets it
+manages. A secret a service manages (a webhook signing key, `managed_by` set) is
+listed and read as metadata like any other, but its reveal, update, and delete
+answer 409 to an admin and a `manage` holder alike; a caller without `manage` gets the
+404 or 403 above.
 
 ### Delete a grant
 
@@ -982,7 +986,11 @@ Content-Type: application/json
 
 Returns HTTP 201. Hypervisor names must be unique (409 on duplicate). `secret_id` must
 reference an existing secret in the secrets service (422 if it does not; 503 if the
-secrets service is unreachable); the credential itself is never accepted inline.
+secrets service is unreachable). A secret a service manages, such as a webhook signing
+key, is refused with 422 `Secret is managed by a service and cannot be used as a
+hypervisor credential`, and an answer that does not say whether the secret is managed
+is 503 (INV-HYP-17 in `docs/specs/inventory.md`). The credential itself is never
+accepted inline.
 `hypervisor_type` is a free string in v1 (e.g. `proxmox`, `vsphere`, `libvirt`).
 
 `device_group_id` (optional, default null) decides who may see and book the dynamic
@@ -1009,8 +1017,10 @@ Content-Type: application/json
 { "endpoint": "https://proxmox2.lab.internal:8006" }
 ```
 
-Any combination of fields can be updated; omitted fields are unchanged. `secret_id` is
-re-validated against the secrets service only when the update actually changes it.
+Any combination of fields can be updated; omitted fields are unchanged. The resulting
+secret is validated again against the secrets service, as on create, only when the update
+actually changes `secret_id`, `endpoint`, or `hypervisor_type` (INV-HYP-5, INV-HYP-6); a
+field sent with its stored value is not a change.
 `"device_group_id": null` clears the device group (admins only from then on).
 
 ### Delete a hypervisor

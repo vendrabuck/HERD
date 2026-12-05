@@ -478,7 +478,7 @@ once) are fixed too, and its 400, 500, and 503 refusals are listed in
 
 ### Driver upload fails with `422`
 
-File type or size issue. Allowed: `.zip` or `.tar.gz`, max 10 MB. Check filename and size. A package under that cap is still refused when its `driver_metadata.json` is over 1 MiB (`driver_metadata.json is larger than 1048576 bytes; nothing was stored`) or a `.tar.gz` holds a pax extended header or GNU long name over 1 MiB (`Driver package has a tar header record over 1048576 bytes ...`); nothing is stored. See [DRIVERS.md](DRIVERS.md).
+File type or size issue. Allowed: `.zip` or `.tar.gz`, max 10 MB. Check filename and size. A package under that cap is still refused when its `driver_metadata.json` is over 1 MiB (`driver_metadata.json is larger than 1048576 bytes; nothing was stored`) or a `.tar.gz` holds a pax extended header or GNU long name over 1 MiB (`Driver package has a tar header record over 1048576 bytes ...`), or is past one of the tar ceilings (`Driver package has more than 10000 entries; ...`, `... more than 104857600 bytes uncompressed, headers and padding included; ...`, `... more than 1048576 bytes of pax extended headers and GNU long names in front of one member; ...`, `... more than 4096 bytes of pax global headers; ...`, `Driver package has a pax global header that sets a member size, which is not supported; ...`, or `Driver package has a sparse member, which is not supported; ...`, the last for an archive made with GNU tar `-S`); nothing is stored. See [DRIVERS.md](DRIVERS.md).
 
 ### Driver upload fails with `409`
 
@@ -588,8 +588,8 @@ wiring, so no driver call ran. The reason tells the two cases apart (issue #1002
   `ACTIVE`. Each failed load counts one attempt, so a lasting outage stops the auto
   retries at `WIRING_RETRY_MAX_ATTEMPTS`; a manual retry still works after that.
 - `recorded hop unresolvable: driver load failed: DriverPackageError`: the package is
-  broken (a corrupt archive, an archive past the extraction ceilings of 10,000 entries
-  or 100 MiB uncompressed, a missing or unparseable `driver.py`, a missing required
+  broken (a corrupt archive, an archive past the extraction ceilings of 10,000 entries,
+  100 MiB uncompressed, or the tar header ceilings in [DRIVERS.md](DRIVERS.md), a missing or unparseable `driver.py`, a missing required
   method). The load parses `driver.py` and never imports it, so a `driver.py` whose
   imports fail fails the driver call instead (`driver raised <ClassName>`). It is reported not retryable. Fix and re-upload the driver, then re-save the
   fork wiring. The execution log line `Wiring driver load failed for switch ...` carries
@@ -1024,6 +1024,77 @@ advisory lock, so this is rare; the refused one changed nothing, so run it again
 Expected gating, not an outage: no grant on the secret returns 404, a `view`
 grant returns metadata but 403 on `/value` (plaintext needs `manage`). See the
 secrets matrix in [ROLES.md](ROLES.md).
+
+### Reveal, update, or delete answers 409 `This secret is managed by the integration service; ...`
+
+The secret is a webhook signing key, which the integration service manages
+(`managed_by` is `integration` in `GET /api/secrets/secrets`). No admin route reveals,
+replaces, or deletes it. Deleting the webhook (`DELETE /api/v1/webhooks/{id}`) removes
+its key; to replace a key, delete the webhook and register it again.
+
+### Log action `webhook_signing_key_orphaned`
+
+A webhook registration stored its signing key, and then its subscription row could not
+be written, or whether it was written could not be read. The key was kept. The log line
+names the subscription id, the key's secret id and name, and the internal route that
+removes it, and points here. The admin delete refuses the key with the managed 409
+above; only the internal delete removes it.
+
+1. As an admin, check the subscription: `GET /api/v1/webhooks/<subscription id>`. If it
+   exists, keep the key: removing it fails every delivery to that subscription.
+2. If the answer is 404, remove the key on the HERD host, inside the secrets container:
+   the command below calls the service's internal delete,
+   `DELETE /internal/secrets/<secret id>?managed_by=integration`, on the container's own
+   port 8000, with the internal token the service itself reads (its settings, so a
+   token saved on the config page counts as well as `INTERNAL_API_TOKEN`). Run it from
+   the directory that holds the stack's `docker-compose.yml`, with the secret id from
+   the log line in place of the placeholder:
+
+   ```bash
+   KEY_ID='<secret id from the log line>'
+   docker compose exec -T secrets python - "$KEY_ID" <<'EOF'
+   import sys
+
+   import httpx
+   from app.config import settings
+
+   answer = httpx.delete(
+       f"http://localhost:8000/internal/secrets/{sys.argv[1]}",
+       params={"managed_by": "integration"},
+       headers={"X-Internal-Token": settings.internal_api_token},
+   )
+   print(answer.status_code, answer.text)
+   EOF
+   ```
+
+   It prints the status and the body. `204` removed the key: confirm that the secret
+   named in the log line is gone from `GET /api/secrets/secrets` (as an admin).
+   `404 {"detail":"Secret not found"}` means it was already gone. A 409 names its
+   reason: `This secret is not managed by the calling service` is a key not marked as
+   managed by integration, which the admin delete removes
+   (`DELETE /api/secrets/secrets/<secret id>`); `secret_in_use` names the hypervisors
+   that use the key, which keep it until they are pointed at another secret. A 503
+   means inventory could not be asked whether a hypervisor uses the key; run it again.
+
+A line from a release before the key was managed names only the secret; find its id by
+name in `GET /api/secrets/secrets`, which lists managed secrets with their names and
+`managed_by`.
+
+### A webhook delete answers 503 `Secrets service unavailable`
+
+The signing key could not be removed, so the subscription was kept (log action
+`webhook_signing_key_delete_failed`, with a fixed reason). Besides an unreachable
+secrets service or inventory (the secrets delete asks inventory whether a hypervisor
+uses the key), two reasons are upgrade states:
+
+- `HTTP 404, not the secrets not-found answer`: the secrets service runs a release
+  without the internal delete. Upgrade it (and run `make migrate-secrets`), then delete
+  again.
+- `HTTP 409, not managed here`: the key's secret is not marked as managed by
+  integration (a row changed by hand, or created by an admin while an older release
+  ran after a downgrade). Delete that secret with the admin delete
+  (`DELETE /api/secrets/secrets/<secret id>`), then delete the webhook again; the
+  secrets service then answers `Secret not found`, which counts as removed.
 
 ## Migrations and database volumes
 

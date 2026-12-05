@@ -51,7 +51,9 @@ one per area; all ten areas are written.
   automated provisioning, and online key rotation that binds every secrets replica
   without a restart. Deleting a secret is
   refused with 409 while any hypervisor still references it (fail-closed when
-  inventory is unreachable, no force flag). See
+  inventory is unreachable, no force flag). A secret a service manages (a webhook
+  signing key) is listed with its `managed_by`, but its reveal, update, and delete
+  answer 409, an admin included (issue #1650). See
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **Device group visibility** (Shipped): non-admin users only see devices in their
   assigned groups, plus the instance devices of their own `PENDING_PROVISION` or
@@ -308,7 +310,7 @@ one per area; all ten areas are written.
   rather than referencing a pre-existing device row. Admins register hypervisors
   from an admin Hypervisors page (list, register, edit, delete) with an endpoint, a
   free-string hypervisor type, and a secrets-service credential reference validated
-  at registration, plus the device group whose user groups may see and book the
+  at registration (a secret a service manages is refused, issue #1650), plus the device group whose user groups may see and book the
   hypervisor's templates (none means admins only, issue #1053) and an Enabled flag
   that, while off, refuses new bookings of its templates and creates no new instances
   on it (issue #1033), and pair a dynamic template with both a hypervisor and a recipe
@@ -532,7 +534,9 @@ one per area; all ten areas are written.
   without losing its ledger; a paused subscription receives no event handled after
   the pause, and a resume replays nothing (issue #1078). Each subscription's
   signing key is kept encrypted in the secrets service, never in the integration
-  schema (issue #1106). See
+  schema (issue #1106), as a secret the integration service manages: no admin route
+  reveals, replaces, or deletes it, and it is never offered as a hypervisor
+  credential (issue #1650). See
   [docs/EXTERNAL_API.md](docs/EXTERNAL_API.md) and
   [docs/api/v1-openapi.json](docs/api/v1-openapi.json). (Issue #33.)
 
