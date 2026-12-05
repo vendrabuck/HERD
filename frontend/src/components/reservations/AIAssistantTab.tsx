@@ -28,6 +28,14 @@ function sessionStorageKey(reservationId: string): string {
   return `herd.assistant.conversationId.${reservationId}`;
 }
 
+function storedConversationId(reservationId: string): string | null {
+  try {
+    return sessionStorage.getItem(sessionStorageKey(reservationId));
+  } catch {
+    return null;
+  }
+}
+
 function makeLocalId(): string {
   // Local-only id for React keys on chat bubbles; not the backend message id.
   return `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -42,13 +50,13 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
   const [isStreaming, setIsStreaming] = useState(false);
   const [statusText, setStatusText] = useState<string>("");
   const [streamingText, setStreamingText] = useState<string>("");
-  const [conversationId, setConversationId] = useState<string | null>(() => {
-    try {
-      return sessionStorage.getItem(sessionStorageKey(reservationId));
-    } catch {
-      return null;
-    }
-  });
+  const [conversationId, setConversationId] = useState<string | null>(() =>
+    storedConversationId(reservationId),
+  );
+  // One turn at a time: the input is disabled while a turn streams, and this
+  // ref refuses a second submit (an Enter that reaches the handler anyway)
+  // before React has re-rendered.
+  const turnInFlight = useRef(false);
   const threadRef = useRef<HTMLDivElement>(null);
 
   // Auto-scroll the thread to the bottom as messages and streamed text grow.
@@ -80,8 +88,7 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
     setConversationId(null);
     setInput("");
     persistConversationId(null);
-    setPendingApply?.(null);
-  }, [persistConversationId, setPendingApply]);
+  }, [persistConversationId]);
 
   const pushErrorBubble = useCallback((errorText: string) => {
     toast.error(errorText);
@@ -92,11 +99,17 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
   }, []);
 
   const handleSubmit = async () => {
+    if (turnInFlight.current) return;
     const trimmed = input.trim();
     if (!trimmed) {
       toast.error("Enter a question first");
       return;
     }
+    turnInFlight.current = true;
+    // The id this tab holds, else the one stored for the reservation: a turn
+    // that was still streaming when the dialog closed stores its id when it
+    // ends, after a reopened tab read storage.
+    const sendConversationId = conversationId ?? storedConversationId(reservationId);
     const userMsg: ChatMessage = {
       id: makeLocalId(),
       role: "user",
@@ -130,7 +143,7 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
       } else if (ev.type === "done") {
         const result = ev.result;
         const newConvId = result.conversation_id ?? null;
-        if (newConvId && newConvId !== conversationId) {
+        if (newConvId) {
           setConversationId(newConvId);
           persistConversationId(newConvId);
         }
@@ -158,7 +171,7 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
     };
 
     try {
-      await streamReservationAssistant(reservationId, trimmed, conversationId, onEvent);
+      await streamReservationAssistant(reservationId, trimmed, sendConversationId, onEvent);
     } catch (err) {
       // Pre-stream failure (the request never opened a stream): map the HTTP
       // status to a sentence for the error bubble and the toast.
@@ -185,6 +198,7 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
       }
       pushErrorBubble(errorText);
     } finally {
+      turnInFlight.current = false;
       setIsStreaming(false);
       setStatusText("");
       setStreamingText("");

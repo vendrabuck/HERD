@@ -410,13 +410,24 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
           <ReservationStatusTab reservation={reservation} onUpdated={onClose} />
         )}
 
-        {/* AI Assistant tab */}
-        {activeTab === "assistant" && (
-          <AIAssistantTab
-            reservationId={reservation.id}
-            setAnswer={setAssistantAnswer}
-            setPendingApply={setPendingApply}
-          />
+        {/* AI Assistant tab. Unlike the other tabs it stays MOUNTED while the
+            dialog is open and is only hidden when another tab is active, so the
+            thread, a turn still streaming, and the conversation id survive a
+            tab switch (#1338). `hidden` is display:none: nothing inside is
+            focusable or in the accessibility tree. Mounting it sends nothing;
+            the first request is the user's first question. Closing the dialog
+            unmounts it: a reopened dialog shows an empty thread on the kept
+            conversation id. Keyed on the reservation, so another reservation
+            never shows this one's thread. */}
+        {aiStatus?.enabled && (
+          <div hidden={activeTab !== "assistant"} data-testid="assistant-panel">
+            <AIAssistantTab
+              key={reservation.id}
+              reservationId={reservation.id}
+              setAnswer={setAssistantAnswer}
+              setPendingApply={setPendingApply}
+            />
+          </div>
         )}
       </Modal>
 

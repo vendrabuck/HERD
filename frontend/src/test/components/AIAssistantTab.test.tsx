@@ -10,6 +10,7 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { useAuthStore } from "@/stores/authStore";
 import { AIAssistantTab } from "@/components/reservations/AIAssistantTab";
 
 function renderWithProviders(node: ReactNode) {
@@ -642,5 +643,114 @@ describe("AIAssistantTab (streaming chat)", () => {
       { question: "two", conversation_id: "conv-1" },
       { question: "three" },
     ]);
+  });
+
+  it("refreshes an expired session once and shows the answer", async () => {
+    localStorage.clear();
+    useAuthStore.getState().setTokens("old-access", "valid-refresh");
+    let refreshes = 0;
+    const seen: string[] = [];
+    server.use(
+      http.post(STREAM_URL, ({ request }) => {
+        const auth = request.headers.get("Authorization") ?? "";
+        seen.push(auth);
+        if (auth === "Bearer old-access") {
+          return HttpResponse.json({ detail: "Could not validate credentials" }, { status: 401 });
+        }
+        return sseStream([doneFrame({ answer: "answered after refresh" })]);
+      }),
+      http.post("/api/auth/refresh", () => {
+        refreshes += 1;
+        return HttpResponse.json({ access_token: "new-access", refresh_token: "new-refresh" });
+      }),
+    );
+    renderWithProviders(<ChatHarness />);
+    ask("still signed in?");
+    expect(await screen.findByText("answered after refresh")).toBeInTheDocument();
+    expect(refreshes).toBe(1);
+    expect(seen).toEqual(["Bearer old-access", "Bearer new-access"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  /** Serve one turn that stays open until the returned release is called. */
+  function holdTurn(bodies: Record<string, unknown>[]) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const encoder = new TextEncoder();
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        const turn = bodies.length;
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(encoder.encode(`event: token\ndata: {"text": "part"}\n\n`));
+            await released;
+            const frame = doneFrame({ answer: `turn ${turn}`, conversation_id: "conv-held" });
+            controller.enqueue(
+              encoder.encode(`event: done\ndata: ${JSON.stringify(frame.data)}\n\n`),
+            );
+            controller.close();
+          },
+        });
+        return new HttpResponse(body, { headers: { "Content-Type": "text/event-stream" } });
+      }),
+    );
+    return release;
+  }
+
+  it("disables the input and Start new conversation while a turn streams", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdTurn(bodies);
+    // A kept conversation, so only the streaming turn can disable the reset.
+    sessionStorage.setItem("herd.assistant.conversationId.res-1", "conv-0");
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByTestId("assistant-reset")).toBeEnabled();
+    ask("first");
+    await waitFor(() => expect(screen.getByTestId("assistant-streaming")).toBeInTheDocument());
+    expect(screen.getByTestId("assistant-input")).toBeDisabled();
+    expect(screen.getByTestId("assistant-reset")).toBeDisabled();
+    expect(screen.getByTestId("assistant-send")).toBeDisabled();
+    release();
+    await waitFor(() => expect(screen.getByTestId("assistant-input")).toBeEnabled());
+    expect(screen.getByTestId("assistant-reset")).toBeEnabled();
+  });
+
+  it("refuses a second turn while one streams, even from an Enter that reaches the handler", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdTurn(bodies);
+    renderWithProviders(<ChatHarness />);
+    ask("first");
+    await waitFor(() => expect(screen.getByTestId("assistant-streaming")).toBeInTheDocument());
+    // React still delivers change and key events to a disabled textarea when
+    // they are dispatched directly; the handler itself must refuse the turn.
+    const input = screen.getByTestId("assistant-input");
+    fireEvent.change(input, { target: { value: "second" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(bodies).toEqual([{ question: "first" }]);
+    release();
+    expect(await screen.findByText("turn 1")).toBeInTheDocument();
+    expect(screen.getAllByTestId("bubble-user")).toHaveLength(1);
+  });
+
+  it("continues a conversation whose id was stored after this tab mounted", async () => {
+    // A turn still streaming when the dialog closed stores its id when it ends;
+    // the reopened tab mounted before that and must still continue it.
+    const bodies: Record<string, unknown>[] = [];
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        return sseStream([doneFrame({ answer: "continued", conversation_id: "conv-late" })]);
+      }),
+    );
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+    sessionStorage.setItem("herd.assistant.conversationId.res-1", "conv-late");
+    ask("and now?");
+    expect(await screen.findByText("continued")).toBeInTheDocument();
+    expect(bodies).toEqual([{ question: "and now?", conversation_id: "conv-late" }]);
+    expect(screen.getByText("conv-lat")).toBeInTheDocument();
   });
 });

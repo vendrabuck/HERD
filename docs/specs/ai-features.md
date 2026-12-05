@@ -1782,16 +1782,24 @@ plain sentences.
   disabled for an empty or whitespace-only question, the question is cut at 4000
   characters, Enter sends and Shift+Enter inserts a newline, and an answer that called
   tools shows a collapsible panel naming each call with its argument summary, duration,
-  and error, and the iteration count; an answer that called none shows no panel. \
-  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `MAX_QUESTION_LENGTH`, `ChatBubble`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `keeps Send disabled for an empty or whitespace-only question`, `enforces the 4000-character question cap`, `sends with Enter and leaves Shift+Enter to the text box`, `renders the tool-calls panel with name, args, duration, error, and iterations badge`, `shows no tool-calls panel when the answer called no tools`)
+  and error, and the iteration count; an answer that called none shows no panel. One turn
+  runs at a time: while a turn streams the input, Send, and Start new conversation are
+  disabled, and the submit handler refuses a second turn. \
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `MAX_QUESTION_LENGTH`, `ChatBubble`, `turnInFlight`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `keeps Send disabled for an empty or whitespace-only question`, `enforces the 4000-character question cap`, `sends with Enter and leaves Shift+Enter to the text box`, `renders the tool-calls panel with name, args, duration, error, and iterations badge`, `shows no tool-calls panel when the answer called no tools`, `disables the input and Start new conversation while a turn streams`, `refuses a second turn while one streams, even from an Enter that reaches the handler`)
 - **AI-UI-10.** The chat streams, discards interim tokens on an `interim` status, keeps
-  the conversation id in sessionStorage per reservation and resends it (also after the
-  tab remounts, though the rendered thread does not survive the remount), sends none on
-  the first turn and after Start new conversation, and resets the thread and forgets the
-  id on a 404 that mentions the conversation. \
-  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `sessionStorageKey`, `resetConversation`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`, `keeps the conversation id per reservation across a remount and resends it`, `sends no conversation_id on the first turn or on the turn after Start new conversation`, `starts a fresh conversation after a 404 that names the conversation`); `tests/e2e/test_ai_chat_multi_turn.py` (`test_chat_tab_renders_thread_and_input`); `tests/e2e/test_tier2_playwright.py` (`test_assistant_stream_token_by_token`)
+  the conversation id in sessionStorage per reservation and resends it, sends none on the
+  first turn and after Start new conversation, and resets the thread and forgets the id
+  on a 404 that mentions the conversation. The tab stays mounted while the reservation
+  dialog is open (one instance per reservation) and is hidden (`hidden`, so nothing in
+  it is focusable or in the accessibility tree) when another tab is active, so the thread, a turn still streaming,
+  and the conversation id survive a tab switch; mounting it sends no request. Closing the
+  dialog unmounts it: a reopened dialog shows an empty thread with the kept conversation
+  id under the input, and its next turn resends that id. The id is read at send time,
+  so one a turn stored after the tab mounted (a turn still streaming when the dialog
+  closed) is resent too. \
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `sessionStorageKey`, `storedConversationId`, `resetConversation`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`assistant-panel`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`, `keeps the conversation id per reservation across a remount and resends it`, `sends no conversation_id on the first turn or on the turn after Start new conversation`, `starts a fresh conversation after a 404 that names the conversation`, `continues a conversation whose id was stored after this tab mounted`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a turn that finished while another tab was active and continues its conversation`, `keeps the thread across a tab switch after an answer`, `hides the mounted assistant from keyboard and assistive technology until its tab is shown`, `never shows one reservation's thread on another`); `tests/e2e/test_ai_chat_multi_turn.py` (`test_chat_tab_renders_thread_and_input`); `tests/e2e/test_tier2_playwright.py` (`test_assistant_stream_token_by_token`)
 - **AI-UI-11.** A `pending_apply` in an answer, also on an incomplete turn, opens the
   review modal; its Confirm stays disabled until the dry-run job succeeds, and Cancel
   cancels the dry-run job. \
@@ -1843,9 +1851,15 @@ plain sentences.
   the conversation, the AI-UI-10 reset with `Conversation expired; starting a new one`),
   429 and 422 and 502 the server's detail (else `Daily AI limit reached`, `Question was
   rejected`, `Assistant failed`), 504 `Assistant timed out; try again`, and any other
-  status, a 413 included, `Failed to ask the assistant`. \
-  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `starts a fresh conversation after a 404 that names the conversation`)
+  status, a 413 included, `Failed to ask the assistant`. A 401 is first handled as
+  apiClient handles one: the client's single-flight session refresh (`freshAccessToken`,
+  shared with every other request of the tab) and ONE retry of the turn with the new
+  token. A second 401 fails the turn with no further refresh, and a failed refresh fails
+  it as well, ending the session the way it ends for every other call (a refused
+  refresh signs the session out; any other refresh failure keeps the tokens); either
+  way the turn shows `Failed to ask the assistant`. \
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`, `streamReservationAssistant`); `frontend/src/api/client.ts` (`freshAccessToken`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `starts a fresh conversation after a 404 that names the conversation`, `refreshes an expired session once and shows the answer`); `frontend/src/test/api/aiStream.test.ts` (`refreshes once on a 401 and retries the stream with the new token`, `shares one refresh between two streams that both got a 401`, `signs the session out and fails the turn with the 401 when the refresh is refused`, `keeps the tokens and fails the turn when the refresh errors without a refusal`, `retries at most once: a second 401 fails the turn with no second refresh`, `does not refresh on any other refusal`)
 
 **Out of scope.** The Purpose Review page and the Classify now button are reservations
 callers (`reservations.md`, RES-PURPOSE-9 to RES-PURPOSE-15).
@@ -2175,10 +2189,11 @@ AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18.)
   default and refused at the route or dispatch boundary when off (AI-WRITE-1, AI-RECIPE-1,
   AI-PURPOSE-1, AI-DOCS-9): issue #113's discipline, recorded in the comments in
   `services/ai-orchestrator/app/config.py`.
-- The multi-turn chat is the only assistant UI, for every operator, and the rendered
-  thread does not survive a remount of the tab, only the conversation id does (AI-UI-9,
-  AI-UI-10): the owner decision on issue #1338, which deleted the single-shot form and
-  its build flag rather than keep the form under an honest name.
+- The multi-turn chat is the only assistant UI, for every operator, and a reopened
+  reservation dialog shows an empty thread on the kept conversation id: there is no
+  route that returns a conversation's history (AI-UI-9, AI-UI-10). The owner decision
+  on issue #1338, which deleted the single-shot form and its build flag rather than keep
+  the form under an honest name.
 
 Where the AI guides, docstrings, or UI text disagree with the code, the rules above
 describe the code; issue #1041 corrected every disagreement found when this document was

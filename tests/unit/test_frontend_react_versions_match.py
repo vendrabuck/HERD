@@ -20,13 +20,24 @@ No npm, no network: this only reads `frontend/package.json` and
   `/node_modules/react-dom`, under another package) carries react's resolved version
   (react-dom's when react is missing), since a second copy at another version is a
   second React;
-- the resolved version satisfies the declared range.
+- the resolved version satisfies the declared range;
+- no entry installed at a `react` or `react-dom` path is another package under that
+  name: an npm alias (`"react": "npm:preact-compat@..."`) records the real package in
+  the entry's `name`, and the guard refuses any entry whose `name` differs from the
+  path's package.
+
+A Dependabot MAJOR of react arrives as two separate pull requests, one per package
+(the npm group in `.github/dependabot.yml` covers only minor and patch updates): each
+moves one range and one resolved version, so each fails this guard by design. The
+major is taken as one combined pull request that moves both, by hand or by
+recreating one of Dependabot's branches with the other package added.
 
 Limits. Only a caret range on a plain `MAJOR.MINOR.PATCH` (`^19.3.1`) is understood;
 any other range spelling, and a pre-release version, are refused conservatively rather
 than judged. The lockfile is read as it is committed: whether `npm ci` would accept
-it is left to npm (CI's frontend job runs `npm ci` and fails on lockfile drift), and
-a package aliased under another name (`"my-react": "npm:react@..."`) is not seen.
+it is left to npm (CI's frontend job runs `npm ci` and fails on lockfile drift). The
+other alias direction, react installed under another name (`"my-react":
+"npm:react@..."`), is not seen: its entry sits at `node_modules/my-react`.
 The detector tests at the end feed the same scan a clean pair and each way the pair
 can split.
 """
@@ -109,6 +120,12 @@ def react_pair_problems(package: dict, lock: dict) -> list[str]:
         resolved[name] = version
     if len(resolved) == len(PAIR) and len(set(resolved.values())) > 1:
         problems.append(f"the lockfile resolves the pair to different versions: {resolved}")
+
+    for name in PAIR:
+        for key, entry in _copies(lock, name).items():
+            real = entry.get("name") if isinstance(entry, dict) else None
+            if real is not None and real != name:
+                problems.append(f"{key} installs {real!r} under the name {name}: an alias")
 
     if resolved:
         expected = resolved.get("react", next(iter(resolved.values())))
@@ -228,6 +245,14 @@ def _nested(name: str, version: str):
     return edit
 
 
+def _alias(path: str, real: str):
+    def edit(package: dict, lock: dict) -> None:
+        entry = lock["packages"].setdefault(f"node_modules/{path}", {"version": "19.3.1"})
+        entry["name"] = real
+
+    return edit
+
+
 def _both(factory, value: str):
     def edit(package: dict, lock: dict) -> None:
         for name in PAIR:
@@ -289,6 +314,14 @@ SPLIT_PAIRS = {
     "a range spelling the guard does not judge": (
         _both(_set_range, "~19.3.1"),
         "judges only a caret range",
+    ),
+    "react aliased to another package": (
+        _alias("react", "preact-compat"),
+        "installs 'preact-compat' under the name react",
+    ),
+    "a nested react-dom aliased to another package": (
+        _alias("some-lib/node_modules/react-dom", "@preact/compat"),
+        "installs '@preact/compat' under the name react-dom",
     ),
     "a pre-release version": (
         _both(_set_version, "19.4.0-canary.1"),
