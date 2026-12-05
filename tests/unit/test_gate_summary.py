@@ -23,7 +23,19 @@ gevent's monkey patching never touches this process).
 Functional tests run the real CLI as a subprocess over a fake gate (passthrough
 bytes, exit status, signal forwarding, environment and stdin, a summary that
 raises, a gate that leaves its output pipe open), and run the Makefile's real
-`everything-withsummary` recipe with real make over a fake `everything` target.
+`everything-withsummary` recipe with real make over a fake `everything` target whose
+stack line starts with the `everything` recipe's own traps, read from the Makefile.
+
+After a signal, GNU make can stop with `wait: No child processes` lines and status 2
+instead of dying by the signal (see `_lost_its_child`). Which endings run on every
+run: the long phase's sub-make ending so, through a stand-in for it (`LOST_CHILD=1`),
+and a gate whose own make ends so, through the same stand-in run as the gate itself
+under the runner (with the runner's exit status and both readings of its output
+pinned). Which do not: real make ending so, at the gate's level or at the outer
+make's under `make everything-withsummary`, happens only when the timing falls that
+way; the signal tests accept and pin either ending there, but no test here can force
+it. Only a preload that holds make's fatal signals blocked during `wait()` (kept
+outside the repository) forces real make to end so, the outer make included.
 """
 
 from __future__ import annotations
@@ -1232,7 +1244,7 @@ def test_the_lost_child_note_is_make_s_line_and_says_what_it_means():
     assert gs.MAKE_LOST_CHILD_NOTE == (
         "Note: make printed `*** wait: No child processes.  Stop.`, which GNU make prints "
         "when a signal reaches it while it waits for a child, so the gate was probably "
-        "interrupted; its `Error` line names no signal."
+        "interrupted; no line of the gate's own make names a signal."
     )
 
 
@@ -1287,6 +1299,100 @@ def test_a_failed_log_without_make_s_lost_child_line_gets_no_note(lines):
     assert text[1] == _FAILED_E2E_FROM_A_LOG
     assert text[2] == "Failing target: everything (Makefile:425, Error 2)"
     assert text[3] == ""
+    assert gs.MAKE_LOST_CHILD_NOTE not in text
+
+
+def _note_block(lines: list[str]) -> list[str]:
+    """The summary's lines after its head, up to the blank line before the table: the
+    failing target, the first failures, and the note, when there are any."""
+    return lines[2 : lines.index("", 2)]
+
+
+def _gate_lost_child_log(gate_make: str, lost: str = _LOST) -> list[str]:
+    # A group signal reached the gate's own make while it waited for the stack line's
+    # shell, the wait found the shell already reaped, and make stopped with status 2
+    # after its three lines, printing no line for the gate.
+    return upto(GREEN, header("E2E tests")) + [
+        "make[2]: *** [Makefile:740: test-e2e] Terminated",
+        "Terminated",
+        "",
+        header("Tearing down ephemeral gate stack"),
+        f"{gate_make}: {lost}",
+        f"{gate_make}: *** Waiting for unfinished jobs....",
+        f"{gate_make}: {lost}",
+    ]
+
+
+_E2E_CUT_FROM_A_LOG = (
+    '=== Gate summary: everything INCOMPLETE: the log ends during "E2E tests" '
+    "(summarized from a log; times and exit status not recorded) ==="
+)
+_WRAPPER_ERROR_2 = "make: *** [Makefile:502: everything-withsummary] Error 2"
+
+
+def test_a_log_ending_in_the_gate_s_own_lost_child_lines_reads_incomplete_with_the_note():
+    # The gate's make printed no line for the gate, so the log reads as cut short; the
+    # note says why the gate probably ended.
+    text = summary(_gate_lost_child_log("make")).splitlines()
+    assert text[1] == _E2E_CUT_FROM_A_LOG
+    assert text[2:4] == [gs.MAKE_LOST_CHILD_NOTE, ""]
+    assert row_status("\n".join(text))["E2E tests"] == "incomplete"
+
+
+def test_a_wrapper_log_whose_only_gate_level_line_is_the_wrapper_s_reads_failed_with_the_note():
+    # Under the wrapper the gate's make is make[1]; the runner exits with its 2, and the
+    # outer make's line, the only gate-level line, reads `Error 2`.
+    text = summary([*_gate_lost_child_log("make[1]"), "", _WRAPPER_ERROR_2]).splitlines()
+    assert text[1] == _FAILED_E2E_FROM_A_LOG
+    assert _note_block(text) == [
+        "Failing target: test-e2e (Makefile:740, Terminated)",
+        gs.MAKE_LOST_CHILD_NOTE,
+    ]
+    assert row_status("\n".join(text))["E2E tests"] == "FAILED"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # Cut short, with no lost-child line: a gate still running, or killed by SIGKILL.
+        upto(GREEN, header("E2E tests")),
+        [*upto(GREEN, header("E2E tests")), "make[2]: *** [Makefile:740: test-e2e] Terminated"],
+        # Not make's exact text.
+        _gate_lost_child_log("make", _LOST.replace(".  ", ". ")),
+        _gate_lost_child_log("make", "*** wait: Interrupted system call.  Stop."),
+    ],
+    ids=["cut", "cut after a step's line", "one space", "other wait error"],
+)
+def test_a_log_cut_short_without_make_s_lost_child_line_reads_incomplete_with_no_note(lines):
+    text = summary(lines).splitlines()
+    assert text[1] == _E2E_CUT_FROM_A_LOG
+    assert text[2] == ""
+    assert gs.MAKE_LOST_CHILD_NOTE not in text
+
+
+def test_a_wrapper_log_without_make_s_lost_child_line_reads_failed_with_no_note():
+    lines = [*upto(GREEN, header("E2E tests")), "", _WRAPPER_ERROR_2]
+    text = summary(lines).splitlines()
+    assert text[1] == _FAILED_E2E_FROM_A_LOG
+    assert gs.MAKE_LOST_CHILD_NOTE not in text
+
+
+_PRINTED_LOST = f"make[3]: {_LOST}"
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["failed", "cut in its captured output"])
+def test_make_s_lost_child_line_in_a_failing_test_s_captured_output_adds_no_note(tmp_path, cut):
+    # pytest shows a failing test's output in its FAILURES section, and nothing there
+    # is read: the line a test printed is not make's own, in a log that then failed
+    # with `Error <n>` or that ends inside that section.
+    output = _inner_pytest(tmp_path, _outer(f"print({_PRINTED_LOST!r})"))
+    assert _PRINTED_LOST in output
+    gate = _CONTRACT_FAILED
+    if cut:
+        output, gate = output[: output.index(_PRINTED_LOST) + 1], []
+    text = summary(upto(GREEN, header("Contract tests")) + output + gate).splitlines()
+    reading = "INCOMPLETE: the log ends during" if cut else "FAILED in"
+    assert text[1].startswith(f'=== Gate summary: everything {reading} "Contract tests" '), text
     assert gs.MAKE_LOST_CHILD_NOTE not in text
 
 
@@ -2091,8 +2197,22 @@ inner:
 _down:
 \t@echo ""
 \t@echo "=== Tearing down ephemeral gate stack ==="
-\t@echo "teardown start"; sleep $(TEARDOWN); echo "teardown done"
+\t@echo "teardown start"; $(if $(HOLD),$(PY) -I -c "$$HOLDER" $(HOLD),sleep $(TEARDOWN)); \\
+\t\techo "teardown done"
 """
+
+# With HOLD=<path>, each teardown of the stand-in waits for that file to exist (at most
+# 300 s) instead of sleeping: a test can signal a teardown while it is certainly
+# running and let the last one end when it chooses. Like `sleep`, it dies by a SIGINT
+# or SIGTERM it does not ignore (Python's own SIGINT handler would exit 1 instead).
+_HOLDER = (
+    "import os, signal, sys, time\n"
+    "if signal.getsignal(signal.SIGINT) is signal.default_int_handler:\n"
+    "    signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+    "end = time.monotonic() + 300\n"
+    "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
+    "    time.sleep(0.02)\n"
+)
 
 # Exactly what locust's key poller does to a terminal stdin (tty.setcbreak, then the
 # old modes back); from a background process group of the terminal's own session,
@@ -2140,6 +2260,7 @@ def make_dir(tmp_path, processes) -> Path:
     )
     processes.env["TTYUSER"] = _TTYUSER
     processes.env["LOSTCHILD"] = _LOSTCHILD
+    processes.env["HOLDER"] = _HOLDER
     return directory
 
 
@@ -2205,17 +2326,24 @@ def test_a_dry_run_of_the_real_recipe_prints_the_command_and_starts_nothing(make
     assert not (make_dir / "ran.marker").exists()
 
 
-def _running(token: str, *argv: str) -> bool:
-    """Whether a process of this test runs exactly `argv` (it has exec'd it)."""
+def _running_pids(token: str, *argv: str) -> list[int]:
+    """The processes of this test that run exactly `argv` (they have exec'd it; a
+    zombie, whose command line reads empty, is not one)."""
     wanted = b"".join(arg.encode() + b"\0" for arg in argv)
+    found = []
     for pid in _marked_processes(token):
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as cmdline:
                 if cmdline.read() == wanted:
-                    return True
+                    found.append(pid)
         except OSError:
             continue
-    return False
+    return found
+
+
+def _running(token: str, *argv: str) -> bool:
+    """Whether a process of this test runs exactly `argv` (it has exec'd it)."""
+    return bool(_running_pids(token, *argv))
 
 
 def _wait_for_the_slow_phase(processes: Processes, wait_for_output) -> None:
@@ -2311,8 +2439,8 @@ def _assert_stopped_at_once_with_its_teardown(
         reason = _REASONS[sent]
         assert re.fullmatch(rf"Failing target: slow \(Makefile:\d+, {reason}\)", lines[1])
     if gate_lost:
-        # The gate's make printed no line of its own, so nothing in a plain log says
-        # how the gate ended: it reads as cut short, with no note.
+        # The gate's make printed no line of its own, so no line of the gate's says how
+        # it ended: a plain log reads as cut short, with the note.
         assert _GATE_LINE.findall(text) == [], text
         if slow_lost:
             assert lines[1] == "", lines
@@ -2320,7 +2448,7 @@ def _assert_stopped_at_once_with_its_teardown(
             f'=== Gate summary: everything INCOMPLETE: the log ends during "Contract tests" '
             f"{_FROM_A_LOG}"
         )
-        assert gs.MAKE_LOST_CHILD_NOTE not in plain
+        assert plain[2:4] == [gs.MAKE_LOST_CHILD_NOTE, ""], plain
     elif slow_lost:
         assert _GATE_LINE.findall(text) == ["Error 2"], text
         assert re.fullmatch(r"Failing target: everything \(Makefile:\d+, Error 2\)", lines[1])
@@ -2419,14 +2547,14 @@ def test_a_late_second_sigterm_from_the_gate_s_make_runs_no_third_teardown(
 
 
 @_needs_make
-def test_a_term_seen_from_the_command_line_does_not_switch_the_term_trap_s_teardown_off(
+def test_a_teardown_from_the_command_line_does_not_switch_the_term_trap_s_teardown_off(
     processes, make_dir
 ):
     # Make puts a command-line variable in its recipes' environment, so without the
-    # stack line's own `term_seen=0` the TERM trap would read this one and skip its
-    # teardown, leaving only the EXIT trap's.
+    # stack line's own `teardown=0` the TERM trap would read this one (2: a teardown
+    # has already returned) and start none, leaving only the EXIT trap's.
     run = processes.start(
-        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "term_seen=1"))
+        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "teardown=2"))
     )
     _wait_for_the_slow_phase(processes, run.wait_for)
     run.proc.send_signal(signal.SIGTERM)
@@ -2434,6 +2562,229 @@ def test_a_term_seen_from_the_command_line_does_not_switch_the_term_trap_s_teard
     assert seen == _assert_stopped_at_once_with_its_teardown(
         run.text(), "signal 15, SIGTERM", signal.SIGTERM, 143
     )
+
+
+def _teardowns(text: str) -> list[str]:
+    """The stand-in's teardown lines in order: `start` when one began, `done` when one
+    ran to its end (a teardown cut short prints no `done`)."""
+    return re.findall(r"^teardown (start|done)$", text, re.M)
+
+
+class _HeldTeardowns:
+    """A plain stand-in gate (no runner: a signal to its process group reaches every
+    process of it, as `kill -TERM -- -<pid>` on a detached run does) whose teardowns
+    each wait for a file (HOLD), so a test signals each one while it certainly runs
+    and lets the last one end only once it has sent its last signal."""
+
+    def __init__(self, processes: Processes, make_dir: Path, *args: str, **start):
+        self.processes = processes
+        self.release = processes.tmp_path / "release-the-teardown"
+        self.holder = (sys.executable, "-I", "-c", _HOLDER, str(self.release))
+        self.seen: set[int] = set()
+        self.run = processes.start(
+            _make(make_dir, "everything", f"HOLD={self.release}", *args),
+            stderr=subprocess.STDOUT,
+            **start,
+        )
+
+    def signal(self, signum: int) -> None:
+        os.killpg(self.run.proc.pid, signum)
+
+    def wait_for_teardown(self, number: int) -> None:
+        """Waits until the `number`-th teardown has started and its holder runs (a
+        holder this test has not seen before: the one a signal just killed may not be
+        gone yet), and checks that no other teardown started."""
+
+        def new_holders() -> list[int]:
+            pids = _running_pids(self.processes.token, *self.holder)
+            return [pid for pid in pids if pid not in self.seen]
+
+        wait_until(
+            lambda: (
+                (_teardowns(self.run.text()).count("start") >= number and new_holders())
+                or self.run.proc.poll() is not None
+            ),
+            f"teardown {number} to start and wait",
+        )
+        found = _teardowns(self.run.text())
+        assert found.count("start") == number, (found, self.run.text())
+        self.seen.update(new_holders())
+
+    def finish(self) -> tuple[int, str]:
+        """Lets every teardown end, then waits for the gate's make, and for every
+        process of the gate, to exit: (the make's status as Popen reports it; the
+        output)."""
+        self.release.touch()
+        status = self.run.wait()
+        wait_until(lambda: not _marked_processes(self.processes.token), "the gate to end")
+        return status, self.run.text()
+
+
+def _assert_gate_make_ended(
+    text: str, status: int, signals: tuple[int, ...], long_phase_cut: bool = True
+) -> None:
+    """The plain gate's make died by one of the signals it got, after its line naming
+    the stack line's status, or, when it lost its child, exited 2 with make's three
+    lines and no line of its own. That status is the long phase's: 128 plus the first
+    signal, or 2 when its sub-make lost its child; or, for a gate that failed by
+    itself, the failing phase's 2."""
+    if _lost_its_child(text, 0):
+        assert status == 2 and _GATE_LINE.findall(text) == [], text
+        return
+    assert -status in signals, text
+    shell_status = 2
+    if long_phase_cut and not _slow_make_lost_its_child(text, 1):
+        shell_status = 128 + signals[0]
+    assert _GATE_LINE.findall(text) == [f"Error {shell_status}"], text
+
+
+@_needs_make
+def test_a_sigterm_that_cuts_each_teardown_short_starts_it_again_until_one_runs_to_its_end(
+    processes, make_dir
+):
+    # Three group SIGTERMs, one during the long phase and one as each teardown starts,
+    # then no more. A SIGTERM kills the running teardown with the rest of the group; the
+    # TERM trap reads the status it returned on entry and starts it again, so the last
+    # teardown started runs to its end, and then the EXIT trap's does. (A TERM trap that
+    # tore down at most once left the stack up here: 2 starts, 0 done.)
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300")
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    gate.signal(signal.SIGTERM)
+    for number in (1, 2):
+        gate.wait_for_teardown(number)
+        gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(3)
+    status, text = gate.finish()
+    assert _teardowns(text) == ["start", "start", "start", "done", "start", "done"], text
+    assert "slow end" not in text and "=== Integration tests ===" not in text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,))
+
+
+@_needs_make
+def test_a_sigterm_that_cuts_the_exit_trap_s_teardown_short_starts_it_again(processes, make_dir):
+    # A gate that fails by itself tears the stack down from its EXIT trap; two group
+    # SIGTERMs, one as each teardown starts, each kill it, and the TERM trap, which
+    # the shell still runs inside its EXIT trap, starts it again: the last runs to its
+    # end. (A TERM trap that tore down at most once left the stack up: 2 starts, 0
+    # done.)
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=0", "INNER_STATUS=1")
+    for number in (1, 2):
+        gate.wait_for_teardown(number)
+        gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(3)
+    status, text = gate.finish()
+    assert _teardowns(text) == ["start", "start", "start", "done"], text
+    assert "========== 3 passed" in text and "=== Integration tests ===" not in text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,), long_phase_cut=False)
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    "signals",
+    [(signal.SIGTERM, signal.SIGINT), (signal.SIGINT, signal.SIGTERM)],
+    ids=["SIGTERM-then-SIGINT", "SIGINT-then-SIGTERM"],
+)
+def test_one_signal_cutting_short_the_teardown_the_other_started_starts_it_again(
+    processes, make_dir, signals
+):
+    # The INT and TERM trap is one: the second signal kills the teardown the first one
+    # started, the trap starts it again and it runs to its end, then the EXIT trap's.
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300")
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    gate.signal(signals[0])
+    gate.wait_for_teardown(1)
+    gate.signal(signals[1])
+    gate.wait_for_teardown(2)
+    status, text = gate.finish()
+    assert _teardowns(text) == ["start", "start", "done", "start", "done"], text
+    _assert_gate_make_ended(text, status, signals)
+
+
+def _stack_shell(gate_make: int, token: str) -> int:
+    """The stack line's shell: the child of the gate's make that runs `/bin/sh -c`."""
+    (shell,) = [
+        pid
+        for pid in _marked_processes(token)
+        if _parent(pid) == gate_make
+        and Path(f"/proc/{pid}/cmdline").read_bytes().startswith(b"/bin/sh\0-c\0")
+    ]
+    return shell
+
+
+@_needs_make
+def test_a_sigterm_to_the_shell_alone_landing_with_a_sigint_that_cut_the_teardown_short_starts_none(
+    processes, make_dir
+):
+    # The shell runs a trap for each signal pending when a teardown returns, SIGINT's
+    # first. Here the group SIGINT has cut short the teardown the first SIGTERM
+    # started, and a SIGTERM to the shell alone (make's copy of the first one, landing
+    # late) is pending with it: run for the SIGINT, the trap starts the teardown again
+    # and it runs to its end; run for the SIGTERM, it finds a teardown returned
+    # (`teardown=2`) and starts none, though `$?` there is still the cut teardown's
+    # status. Holding the shell stopped while both arrive makes them land together
+    # every run.
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300")
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    shell = _stack_shell(gate.run.proc.pid, processes.token)
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(1)
+    os.kill(shell, signal.SIGSTOP)
+    try:
+        gate.signal(signal.SIGINT)
+        os.kill(shell, signal.SIGTERM)
+        # The teardown's processes die by the SIGINT while the shell is stopped.
+        wait_until(lambda: not _running(processes.token, *gate.holder), "the holder to die")
+    finally:
+        os.kill(shell, signal.SIGCONT)
+    gate.wait_for_teardown(2)
+    status, text = gate.finish()
+    assert _teardowns(text) == ["start", "start", "done", "start", "done"], text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM, signal.SIGINT))
+
+
+@_needs_make
+def test_a_gate_started_with_sigint_and_sigquit_ignored_keeps_them_ignored_and_stops_on_sigterm(
+    processes, make_dir
+):
+    # A shell without job control (a script, `bash -c`) starts a command run with `&`
+    # with SIGINT and SIGQUIT ignored, as the documented detached start of a gate does
+    # from such a shell. The other tests start every process with the four signals at
+    # their defaults; this one ignores the two on purpose, after those defaults.
+    def ignore_int_and_quit() -> None:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300", preexec_fn=ignore_int_and_quit)
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    make = gate.run.proc.pid
+    shell = _stack_shell(make, processes.token)
+
+    def masks(pid: int) -> dict[str, int]:
+        fields = dict(
+            line.split(":\t", 1)
+            for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+            if ":\t" in line
+        )
+        return {name: int(fields[name], 16) for name in ("SigIgn", "SigCgt")}
+
+    def bit(signum: int) -> int:
+        return 1 << (signum - 1)
+
+    # GNU make keeps a signal ignored that it started with ignored, and the shell
+    # cannot trap one ignored on entry: neither catches SIGINT or SIGQUIT, so neither
+    # signal stops them or runs a teardown. The shell traps SIGTERM.
+    for pid in (make, shell):
+        found = masks(pid)
+        for signum in (signal.SIGINT, signal.SIGQUIT):
+            assert found["SigIgn"] & bit(signum), (pid, found)
+            assert not found["SigCgt"] & bit(signum), (pid, found)
+    assert masks(shell)["SigCgt"] & bit(signal.SIGTERM)
+    # A group SIGTERM still stops it, and the stack is torn down twice.
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(1)
+    status, text = gate.finish()
+    assert _teardowns(text) == ["start", "done", "start", "done"], text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,))
 
 
 @_needs_make
@@ -2457,6 +2808,40 @@ def test_a_sub_make_that_loses_its_child_reads_interrupted_from_the_runner_faile
     assert seen == _assert_stopped_at_once_with_its_teardown(text, head, sent, status)
 
 
+@pytest.mark.parametrize(("signum", "status", "head"), _RUNNER_SIGNALS)
+def test_a_gate_whose_own_make_loses_its_child_exits_2_from_the_runner_and_reads_interrupted(
+    processes, signum, status, head
+):
+    # The lost-child stand-in run as the gate itself, at make level 0: the gate the
+    # runner started stops with make's three lines and status 2 on every run, which
+    # real make does only when the timing falls that way. The runner exits with that
+    # 2, not with 128 plus the signal it sent on (`status`, what it exits with when the
+    # gate's make dies by the signal), and still reads INTERRUPTED; the same output
+    # read as a plain log ends with no line of the gate's: INCOMPLETE, with the note.
+    gate = "print('=== Contract tests ===', flush=True)\n" + _LOSTCHILD
+    run = processes.start(_runner("run", "--", sys.executable, "-I", "-c", gate, "300"))
+    _wait_for_the_slow_phase(processes, run.wait_for)
+    run.proc.send_signal(signum)
+    assert run.wait() == 2 != status
+    text = run.text()
+    gate_text = text[: text.index("\n=== Gate summary")]
+    assert gate_text == "=== Contract tests ===\nslow start\n" + _lost_ending("make"), text
+    lines = _summary_of(text).splitlines()
+    assert re.fullmatch(
+        rf'=== Gate summary: everything INTERRUPTED \({re.escape(head)}\) during "Contract '
+        r'tests" after \d+:\d\d:\d\d \(exit 2\) ===',
+        lines[0],
+    ), lines[0]
+    assert lines[1] == ""
+    assert row_status("\n".join(lines))["Contract tests"] == "INTERRUPTED"
+    plain = summary(gate_text.splitlines()).splitlines()
+    assert plain[1] == (
+        f'=== Gate summary: everything INCOMPLETE: the log ends during "Contract tests" '
+        f"{_FROM_A_LOG}"
+    )
+    assert plain[2:4] == [gs.MAKE_LOST_CHILD_NOTE, ""]
+
+
 def _no_core_files() -> None:
     """Runs in a started process before it execs: neither it nor anything it starts
     writes a core file when SIGQUIT kills it (the core size limit is inherited)."""
@@ -2468,13 +2853,18 @@ def _no_core_files() -> None:
 _QUIT_STATUS = 1
 
 
-def _quit_reading(text: str) -> tuple[int, str]:
+def _quit_reading(text: str) -> tuple[int, str, bool]:
     """(the gate's exit status; the head of its log read as a plain log, up to the
-    phase) after a SIGQUIT, by which of make's endings the gate's own make (level 0)
-    took."""
+    phase; whether that reading carries the lost-child note) after a SIGQUIT, by which
+    of make's endings the gate's own make (level 0) took."""
     if _lost_its_child(text, 0):
-        return 2, '=== Gate summary: everything INCOMPLETE: the log ends during "Contract tests" '
-    return _QUIT_STATUS, "=== Gate summary: everything INTERRUPTED (signal 3, SIGQUIT) during "
+        head = '=== Gate summary: everything INCOMPLETE: the log ends during "Contract tests" '
+        return 2, head, True
+    return (
+        _QUIT_STATUS,
+        "=== Gate summary: everything INTERRUPTED (signal 3, SIGQUIT) during ",
+        False,
+    )
 
 
 @_needs_make
@@ -2496,12 +2886,15 @@ def test_sigquit_to_the_runner_alone_ends_the_gate_as_a_group_sigquit_ends_a_pla
     os.killpg(plain.proc.pid, signal.SIGQUIT)
     plain_status = plain.wait()
     plain_text = plain.text()
-    expected_status, expected_head = _quit_reading(plain_text)
+    expected_status, expected_head, noted = _quit_reading(plain_text)
     assert plain_status == expected_status, plain_text
     assert "slow end" not in plain_text and "teardown start" not in plain_text
     # Its log reads INTERRUPTED from make's own line, whatever make says of a core
-    # (when make lost its child it printed no such line, and the log reads as cut).
-    assert summary(plain_text.splitlines()).splitlines()[1].startswith(expected_head)
+    # (when make lost its child it printed no such line, and the log reads as cut, with
+    # the note).
+    plain_summary = summary(plain_text.splitlines()).splitlines()
+    assert plain_summary[1].startswith(expected_head)
+    assert (gs.MAKE_LOST_CHILD_NOTE in plain_summary) == noted, plain_summary
 
     run = processes.start(
         _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=0")),
@@ -2575,9 +2968,9 @@ def test_a_wrapper_log_is_summarized_from_the_gate_s_line_not_the_outer_make_s(
     expected = f"=== Gate summary: everything INTERRUPTED (signal {first}, {first.name}) during "
     assert _summary_of(text).startswith(expected), text
     if len(signals) > 1:
-        # The SIGTERM cut the SIGINT trap's teardown short, and the TERM and EXIT
-        # traps ran it again to its end, once each: the second SIGTERM, from the
-        # gate's make, runs the TERM trap no second time.
+        # The SIGTERM cut short the teardown the trap started for the SIGINT, and the
+        # trap, run for the SIGTERM, and then the EXIT trap ran it again to its end,
+        # once each: the second SIGTERM, from the gate's make, starts no teardown.
         assert text.count("teardown start") == 3 and text.count("teardown done") == 2, text
         assert text.count("teardown start\nteardown done\n") == 2, text
     # Which of make's endings (see _lost_its_child) the outer make, the gate's own make,
@@ -2596,12 +2989,15 @@ def test_a_wrapper_log_is_summarized_from_the_gate_s_line_not_the_outer_make_s(
     # The gate's own line decides, by which ending the run took: the long phase's make
     # losing its child leaves `Error 2` there after a SIGINT, and the gate's make losing
     # its child leaves no line of its own, so only the outer make's line, if any, is
-    # read: FAILED from it, or with none a log cut short.
+    # read: FAILED from it, or with none a log cut short, each with the note.
     plain = summary(text.splitlines()).splitlines()
     if gate_lost:
+        # Neither reading names a signal, and both carry the note, last before the
+        # table.
         reading = "INCOMPLETE: the log ends during" if outer_lost else "FAILED in"
         assert plain[1].startswith(f'=== Gate summary: everything {reading} "Contract tests" ')
-        assert gs.MAKE_LOST_CHILD_NOTE not in plain
+        assert _note_block(plain)[-1] == gs.MAKE_LOST_CHILD_NOTE, plain
+        assert plain.count(gs.MAKE_LOST_CHILD_NOTE) == 1, plain
     elif first == signal.SIGINT and _slow_make_lost_its_child(text, 2):
         assert plain[1].startswith('=== Gate summary: everything FAILED in "Contract tests" ')
         assert plain[3] == gs.MAKE_LOST_CHILD_NOTE
