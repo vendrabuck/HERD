@@ -13,9 +13,11 @@ from app.models.reservation import ReservationStatus, TopologyType
 def _naive_as_utc(dt: datetime) -> datetime:
     """Treat a naive datetime as UTC; leave an aware one as-is.
 
-    SQLite (test backend) drops tzinfo and Postgres preserves it, so request
-    datetimes arrive either naive or aware. Normalizing before comparing to
-    datetime.now(timezone.utc) keeps the comparison correct on both backends.
+    SQLite (test backend) drops tzinfo and Postgres preserves it, so a stored
+    datetime reads back either naive or aware. check_max_duration normalizes its
+    arguments with this so a caller that passes a stored value compares correctly on
+    both backends; request datetimes never need it, since the schemas convert them
+    to aware UTC instants (request_utc_instant).
     """
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
@@ -25,6 +27,24 @@ def _naive_as_utc(dt: datetime) -> datetime:
 # The instants a datetime can name once converted to UTC; an offset near either end
 # names one outside it (0001-01-01T00:00:00+05:00 is before year 1 in UTC).
 UTC_RANGE_TEXT = "0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z"
+
+
+def request_utc_instant(value: datetime, field: str) -> datetime:
+    """A request body's datetime as the aware UTC instant it names, or a field error.
+
+    The one conversion for body datetimes (create's start_time and end_time, PATCH's
+    end_time): an offset is converted, a naive value is taken as UTC (never the
+    host's zone), so nothing after the schema sees a naive value. A value with no UTC
+    equivalent raises a value_error located at `field`, worded as the list filters'
+    422, never an OverflowError that would surface as a 500.
+    """
+    try:
+        return to_utc_instant(value)
+    except OverflowError:
+        raise PydanticCustomError(
+            "value_error",
+            f"{field} must fall between {UTC_RANGE_TEXT} once converted to UTC",
+        ) from None
 
 
 def check_max_duration(start: datetime, end: datetime) -> None:
@@ -105,6 +125,18 @@ class ReservationCreate(BaseModel):
         # require_device_or_dynamic below. This validator only dedupes.
         return _dedupe_preserve_order(v)
 
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def as_utc_instant(cls, v: datetime, info: Any) -> datetime:
+        """Convert each time to the UTC instant it names, once, at the boundary.
+
+        Declared before end_after_start, so that check, validate_window, the create
+        path's "starts now" decision, the conflict check, the stored row, and the
+        events all see the instant whatever offset the client wrote, or none
+        (RES-CREATE-20).
+        """
+        return request_utc_instant(v, info.field_name)
+
     @field_validator("end_time")
     @classmethod
     def end_after_start(cls, v: datetime, info: Any) -> datetime:
@@ -136,10 +168,11 @@ class ReservationCreate(BaseModel):
         RESERVATION_MAX_START_AHEAD_SECONDS is rejected (issue #1556): exactly
         the bound passes, one microsecond more fails, and 0 disables it. Both
         checks read the one `now` below. The duration cap guards against
-        runaway or typo'd windows; 0 disables it.
+        runaway or typo'd windows; 0 disables it. Both times are already aware
+        UTC instants (as_utc_instant).
         """
         now = datetime.now(timezone.utc)
-        start = _naive_as_utc(self.start_time)
+        start = self.start_time
 
         grace = settings.reservation_start_grace_seconds
         if (now - start).total_seconds() > grace:
@@ -175,13 +208,7 @@ class ReservationUpdate(BaseModel):
         """
         if v is None:
             return None
-        try:
-            return to_utc_instant(v)
-        except OverflowError:
-            raise PydanticCustomError(
-                "value_error",
-                f"end_time must fall between {UTC_RANGE_TEXT} once converted to UTC",
-            ) from None
+        return request_utc_instant(v, "end_time")
 
     @field_validator("device_ids")
     @classmethod

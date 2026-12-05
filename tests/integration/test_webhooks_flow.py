@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import nats
 import pytest
-from _nats_helpers import fetch_reservation_event
+from _nats_helpers import _nats_host_port, fetch_reservation_event
 from conftest import _psql
 
 pytestmark = pytest.mark.asyncio
@@ -60,17 +60,21 @@ _NATS_MSG_ID_HEADER = "Nats-Msg-Id"
 _EVENT_ID_FIELD = "event_id"
 
 
+NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
+
+
 def _nats_reachable() -> bool:
-    """The stack maps NATS 4222 to the host; use it as a 'stack is up' probe."""
+    """The stack publishes NATS to the host (NATS_URL_HOST); use it as a 'stack
+    is up' probe."""
     try:
-        with socket.create_connection(("127.0.0.1", 4222), timeout=2.0):
+        with socket.create_connection(_nats_host_port(NATS_URL_HOST), timeout=2.0):
             return True
     except OSError:
         return False
 
 
 if not _nats_reachable():
-    pytest.skip("NATS not reachable on localhost:4222; stack not up", allow_module_level=True)
+    pytest.skip(f"NATS not reachable at {NATS_URL_HOST}; stack not up", allow_module_level=True)
 
 
 def _reservation_body(device_id: str, purpose_category: str | None = None) -> dict:

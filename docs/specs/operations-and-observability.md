@@ -2043,13 +2043,15 @@ page's Frontend card; the name links to the author's LinkedIn profile in a new t
 ### 8.16 Compose and image guards
 
 **What it does.** Static tests keep the deployment files honest: every setting can be set
-from `.env`, nothing but the gateway listens beyond the host, the gateway serves a
+from `.env`, nothing but the gateway listens beyond the host, every published host port
+is a setting so a second stack can run beside the first, the gateway serves a
 certificate the checkout generated, and the images run the locked dependency set. The
 frontend build fails when its bundle breaks its budget, and the frontend's nginx never
 lets a browser reuse a cached `index.html` without asking.
 
-**Surfaces.** `docker-compose.yml`, `docker-compose.override.yml`, the service
-Dockerfiles, `frontend/nginx.conf`, the Makefile's `certs` target with `scripts/make_certs.sh` and
+**Surfaces.** `docker-compose.yml`, `docker-compose.override.yml`,
+`docker-compose.stack.yml` with `scripts/extra_stack.sh` and the Makefile's `stack-up`
+and `stack-down`, `scripts/check_gateway_ports_free.sh`, the service Dockerfiles, `frontend/nginx.conf`, the Makefile's `certs` target with `scripts/make_certs.sh` and
 `infra/traefik/dynamic.yml`, and the unit tests under `tests/unit/` named below; the CI
 backend job (`.github/workflows/ci.yml`); `frontend/vite.config.ts` and
 `frontend/tooling/bundleBudget.ts`, which every `npm run build` runs (the CI frontend
@@ -2203,6 +2205,71 @@ job, the gates' "Building frontend" step, and the frontend image build).
   still exits non-zero. \
   Enforced in: `frontend/tooling/bundleBudget.ts` (`bundleBudgetProblems`, `bundleBudgetPlugin`, `initialChunks`, `initialImportChains`, `ENTRY_PAGES`, `LAZY_COMPONENT_DIRS`, `EAGER_COMPONENT_DIRS`, `LAZY_MODULES`) \
   Pinned by: `frontend/src/test/tooling/bundleBudget.test.ts` (`initialChunks`, `bundleBudgetProblems: lazy modules stay out of the initial load`, `src/components/ directories`, `bundleBudgetProblems: sizes`, `bundleBudgetPlugin`); `frontend/src/test/routes.test.tsx` (`the pages outside AppLayout are imported directly and are exactly the budget's ENTRY_PAGES`)
+
+- **OPS-GUARD-12.** Every host port a compose file publishes is a variable whose
+  default is the port the entry published before: Traefik's `HERD_GATEWAY_HTTP_PORT`
+  (80) and `HERD_GATEWAY_HTTPS_PORT` (443) on `HERD_GATEWAY_BIND`, and on `127.0.0.1`
+  `HERD_GATEWAY_DASHBOARD_PORT` (8080), `POSTGRES_PORT` (5433), `HERD_NATS_PORT` (4222),
+  `HERD_NATS_MONITOR_PORT` (8222), `HERD_SELENIUM_PORT` (4444), and
+  `HERD_SELENIUM_VNC_PORT` (7900), beside the labs' own; each variable moves one entry.
+  With none set, every compose-file combination the Makefile uses renders the
+  configuration the literal ports rendered; with all set, only the published ports
+  change. The Makefile reads the HTTPS, NATS, Selenium, and Postgres ports as it reads
+  the bind (environment first, else the last `.env` line that sets the name, in every
+  shape compose's reader accepts: leading white space, `export `, `=` or `:` with white
+  space around it, quotes, a trailing ` #` comment; empty means the default), and drops
+  a port's leading zeros as compose does (`0443` is 443):
+  the gateway URL, and so `HERD_BASE_URL` and `E2E_HOST_BASE_URL`, carries
+  `:<HTTPS port>` when that port is not 443, it exports `NATS_URL_HOST` and
+  `SELENIUM_HUB` from their ports, and the Postgres-live phase's DSN uses
+  `POSTGRES_HOST_PORT`. The gateway ports guard asks Docker about exactly this stack's
+  HTTP and HTTPS host ports, so a stack on other ports starts beside the holder of 80
+  and 443 and a second stack on the same ports is refused; a value that is not a port
+  number from 1 to 65535 is a usage error. \
+  Enforced in: `docker-compose.yml` (`HERD_GATEWAY_HTTPS_PORT`, `HERD_NATS_PORT`); `docker-compose.override.yml` (`HERD_SELENIUM_PORT`); `Makefile` (`env_or_dotenv`, `dotenv_value`, `env_port`, `GATEWAY_URL`, `POSTGRES_HOST_PORT`, `NATS_URL_HOST`, `SELENIUM_HUB`); `scripts/check_gateway_ports_free.sh` (`https_port`) \
+  Pinned by: `tests/unit/test_extra_stack.py` (`test_make_reads_a_dotenv_port_as_compose_publishes_it`); `tests/unit/test_compose_ports.py` (`test_every_published_host_port_is_its_variable_with_the_old_port_as_default`, `test_each_port_variable_moves_one_entry_only`, `test_defaults_render_exactly_the_configuration_of_the_literal_ports`, `test_setting_every_port_variable_moves_only_the_published_ports`, `test_traefik_http_and_https_publish_on_the_gateway_bind_knob`); `tests/unit/test_gateway_ports_guard.py` (`test_the_ports_asked_about_are_this_stacks_gateway_ports`, `test_a_stack_on_other_ports_starts_beside_the_holder_of_80_and_443`, `test_a_second_stack_on_the_same_ports_is_refused_with_its_url`, `test_a_port_that_is_not_a_port_number_is_a_usage_error`, `test_both_guards_pass_this_stacks_gateway_ports`, `test_up_on_other_ports_starts_beside_a_gate_on_80_and_443_through_real_make`, `test_a_holder_of_this_stacks_ports_is_refused_through_real_make`, `test_gateway_url_carries_a_non_default_https_port`, `test_host_side_clients_follow_their_port_variables`, `test_the_postgres_live_phase_takes_its_port_from_postgres_host_port`)
+- **OPS-GUARD-13.** An isolated extra stack is the test stack's three compose files plus
+  `docker-compose.stack.yml`, which labels every service, volume, and network, and every
+  image a service builds, `herd.extra-stack=true`, and replaces the gateway's port list
+  (`ports: !override`) with its HTTPS and dashboard entries, so an extra stack
+  publishes no plain-HTTP port (Traefik's HTTP entry point redirects to port 443,
+  another stack); it changes nothing else. Given `STACK` (a compose project name) and
+  `STACK_PORT_BASE` (10000, 20000, 30000, 40000, or 50000), the Makefile sets every
+  port variable to the base plus its default (every default is under 10000, so stacks
+  on different bases share no port) and exports them with `COMPOSE_PROJECT_NAME`,
+  `COMPOSE_FILE`, the harness URLs (`SEED_BASE_URL` and `E2E_BASE_URL` included), and
+  `CORS_ORIGINS`, over any value from the environment, the command line, or an
+  `--eval`; the e2e artifact and load stats directories default to ones named after
+  the stack. A malformed name or base stops make before Docker is asked, and so does
+  any goal not in `STACK_TARGETS` (no goal is judged as help, and one refused goal
+  refuses a goal list): the targets whose every docker and compose call, through their
+  prerequisites, sub-makes, and test code, acts on the stack's own project. Make also
+  stops before any recipe, with or without `STACK`, when `MAKECMDGOALS` has an origin
+  other than make's own (`default` for goals given, `undefined` for none), since every
+  goal check reads it; under `STACK` it refuses `--eval`; and when `STACK` or
+  `STACK_PORT_BASE` is given in any form (command line, environment, `MAKEFLAGS`,
+  `--eval`), even empty, while `STACK` is blank, it stops rather than falling back to
+  the default stack (an `export STACK=` in a shell profile stops plain make too). So a
+  command line that gives `STACK` or `STACK_PORT_BASE` either acts only on that stack's
+  own marked project or stops before any recipe. Then
+  `scripts/extra_stack.sh owned` refuses the project unless each of its containers
+  (running or stopped), each volume and network labelled with it or named
+  `<project>_...`, and each image labelled with it carries the label, or it has none.
+  The list, the ownership check, and the internal variables are `override`, so the
+  command line cannot widen or skip them, nor can an `--eval`, which runs before the
+  Makefile is read. `make stack-up` runs the gateway ports guard,
+  `make certs`, and one `up --build --wait`; `make stack-down` runs one `--profile e2e
+  down -v --remove-orphans`, removes through `scripts/extra_stack.sh rmi` only the
+  images that carry both the project's label and the marker label, and fails unless
+  `scripts/extra_stack.sh gone` finds no container, volume, network, or image of the
+  project left; both name `-p <STACK>` and the four files on the compose call. The OIDC
+  test lab registers the callback on each base's HTTPS port beside 443. The test that
+  runs every target under `STACK` judges each recorded docker call by compose's global
+  options in every form (`-p X`, `-pX`, `-p=X`, `--project-name X`,
+  `--project-name=X`, and the same for `-f`); a state-changing call with
+  `--env-file` or `--project-directory`, or with an option it does not know, fails. \
+  Enforced in: `docker-compose.stack.yml` (`herd.extra-stack`, `x-extra-stack-built-service`); `Makefile` (`MAKECMDGOALS`, `STACK_TARGETS`, `STACK_REFUSED`, `STACK_PORT_BASES`, `STACK_PORTS`, `STACK_COMPOSE`, `STACK_OWNER_CHECK`, `SEED_BASE_URL`); `scripts/extra_stack.sh` (`LABEL`, `marked_images`); `infra/oidc-test/dex.yaml` (`redirectURIs`) \
+  Pinned by: `tests/unit/test_compose_ports.py` (`test_the_extra_stack_marker_replaces_the_gateway_ports_without_plain_http`); `tests/unit/test_extra_stack.py` (`test_every_target_under_stack_is_refused_or_acts_only_on_the_stack`, `test_the_stray_call_judge_reads_project_files_and_subcommand`, `test_no_goal_and_every_goal_of_a_list_are_judged`, `test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check`, `test_a_blank_stack_given_in_any_form_stops_make`, `test_a_goal_list_not_from_make_stops_make`, `test_an_eval_cannot_widen_the_stack_mode`, `test_an_eval_under_stack_is_refused_before_docker_is_asked`, `test_each_stack_keeps_its_e2e_artifacts_and_load_stats_apart`, `test_rmi_removes_only_the_images_with_both_labels`, `test_stack_down_never_removes_the_images_of_a_project_it_did_not_start`, `test_stack_down_fails_when_an_image_of_the_stack_is_left`, `test_the_oidc_lab_registers_each_extra_stack_bases_callback`, `test_the_nats_probe_reads_the_port_from_the_url`, `test_no_stack_suite_probes_a_loopback_port_at_a_literal_number`, `test_the_literal_probe_scan_flags_both_kinds`, `test_the_marker_adds_only_the_label_and_each_services_logging`, `test_the_marker_names_every_service_volume_and_network_of_the_stack`, `test_the_marked_stack_runs_exactly_what_the_test_stack_runs`, `test_owned_accepts_only_a_fully_marked_or_empty_project`, `test_docker_that_cannot_answer_is_a_distinct_failure`, `test_gone_lists_every_leftover_and_fails`, `test_gone_is_silent_when_nothing_is_left`, `test_a_malformed_call_is_a_usage_error_that_asks_docker_nothing`, `test_a_compose_project_name_is_accepted`, `test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack`, `test_the_environment_and_the_command_line_cannot_redirect_a_stack`, `test_without_stack_nothing_is_exported_for_a_stack`, `test_a_malformed_stack_is_refused_before_docker_is_asked`, `test_the_stack_targets_need_a_stack`, `test_a_project_stack_up_did_not_start_is_never_acted_on`, `test_docker_that_cannot_answer_refuses_a_stack`, `test_stack_up_starts_the_marked_stack_beside_a_gate_on_80_and_443`, `test_stack_up_is_refused_while_another_stack_holds_its_ports`, `test_stack_down_removes_exactly_the_project_and_proves_it`, `test_stack_down_fails_when_something_of_the_stack_is_left`, `test_every_compose_call_of_the_stack_targets_names_the_project_and_files`, `test_the_base_moves_every_port_the_stacks_files_publish`, `test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).

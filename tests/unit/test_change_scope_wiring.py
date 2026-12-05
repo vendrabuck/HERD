@@ -121,6 +121,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.unit.test_compose_ports import _load_compose_text
 from tests.unit.test_dockerignore import _builds, _tracked_files, copy_sources
 from tests.unit.test_image_pins import REPO_ROOT, compose_files
 from tests.unit.test_pg_live_gate_wiring import MAKEFILE_PATH, recipe_commands
@@ -385,23 +386,32 @@ def image_documents(tracked: list[str]) -> list[str]:
     return sorted(found)
 
 
+def compose_mount_sources(text: str) -> list[str]:
+    """The relative host source (`./...`, `../...`) of every volume a compose file's
+    services declare, short or long form. Compose's merge tags (`ports: !override`
+    in docker-compose.stack.yml, a `volumes: !override [...]` list) read as their
+    plain values; plain safe_load raises on them."""
+    sources = []
+    for spec in (_load_compose_text(text).get("services") or {}).values():
+        for volume in (spec or {}).get("volumes") or []:
+            source = volume.get("source") if isinstance(volume, dict) else volume.split(":")[0]
+            if isinstance(source, str) and source.startswith("."):
+                sources.append(source)
+    return sources
+
+
 def mounted_documents(tracked: list[str]) -> list[str]:
     documents = _documents(tracked)
     found = set()
     for compose in compose_files():
-        data = yaml.safe_load(compose.read_text()) or {}
-        for spec in (data.get("services") or {}).values():
-            for volume in (spec or {}).get("volumes") or []:
-                source = volume.get("source") if isinstance(volume, dict) else volume.split(":")[0]
-                if not isinstance(source, str) or not source.startswith("."):
-                    continue
-                resolved = (compose.parent / source).resolve()
-                try:
-                    rel = str(resolved.relative_to(REPO_ROOT))
-                except ValueError:
-                    continue
-                rel = "" if rel == "." else rel
-                found.update(d for d in documents if not rel or d == rel or d.startswith(rel + "/"))
+        for source in compose_mount_sources(compose.read_text()):
+            resolved = (compose.parent / source).resolve()
+            try:
+                rel = str(resolved.relative_to(REPO_ROOT))
+            except ValueError:
+                continue
+            rel = "" if rel == "." else rel
+            found.update(d for d in documents if not rel or d == rel or d.startswith(rel + "/"))
     return sorted(found)
 
 
@@ -637,6 +647,19 @@ def test_no_document_is_copied_into_an_image():
 
 def test_no_document_is_mounted_into_a_service():
     assert mounted_documents(_tracked_files()) == []
+
+
+def test_a_merge_tagged_volume_list_is_still_read():
+    """A `volumes: !override` (or `!reset`) list in an overlay mounts what it lists;
+    the scan reads it, short and long form, beside an untagged list."""
+    text = (
+        "services:\n"
+        "  a:\n    volumes: !override\n      - ./docs:/docs:ro\n"
+        "  b:\n    volumes: !reset\n      - {type: bind, source: ./README.md, target: /r}\n"
+        "  c:\n    volumes:\n      - ../x:/x\n      - named:/data\n"
+        "  d: !override\n    volumes: [./process:/p]\n"
+    )
+    assert compose_mount_sources(text) == ["./docs", "./README.md", "../x", "./process"]
 
 
 def test_no_skipped_code_names_a_document():
