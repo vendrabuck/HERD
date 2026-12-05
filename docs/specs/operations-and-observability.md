@@ -2110,6 +2110,29 @@ job, the gates' "Building frontend" step, and the frontend image build).
   Enforced in: `Makefile` (`certs`, `_master-stack-up`); `scripts/make_certs.sh` (`CERT_SANS`, `CERT_FORCE`, `HERD_CERT_BIND`); `infra/traefik/dynamic.yml` (`defaultCertificate`); `.github/workflows/ci.yml` (`make certs`); `.github/workflows/nightly.yml` (`make certs`) \
   Pinned by: `tests/unit/test_make_certs_wiring.py` (`test_stack_start_targets_depend_on_certs_after_their_ports_guard`, `test_start_targets_reach_make_certs_through_real_make`, `test_present_key_and_certificate_run_no_openssl_and_change_nothing`, `test_missing_certificate_is_issued_for_the_existing_key`, `test_fresh_checkout_gets_a_ten_year_certificate_naming_the_bind_address`, `test_every_interface_bind_names_only_localhost`, `test_cert_sans_entries_are_added_once_each`, `test_malformed_cert_sans_entry_is_refused_and_writes_nothing`, `test_cert_force_regenerates_both_and_says_so`, `test_dynamic_config_serves_the_pair_to_sni_and_no_sni_clients`, `test_no_certificate_or_key_is_tracked`, `test_every_workflow_stack_start_follows_a_make_certs_step`, `test_no_other_workflow_starts_the_stack`)
 
+- **OPS-GUARD-11.** `make init` creates or completes the checkout's `.env` (issue #1310)
+  and runs only when typed: no rule lists `init` as a prerequisite and no recipe or
+  workflow runs it or its script. Run with no `.env`, it writes `.env.example`'s bytes as
+  a new file of mode 0600, never over a file or link that appears meanwhile. It judges a
+  value the way Docker Compose reads the line (`KEY=value` or `KEY: value`, an
+  `export ` prefix, a leading byte order mark ignored, an unquoted value from its first
+  character after the separator's white space to the first ` #`, a quoted value to its
+  closing quote, the last line of a key counting): a value is unset when compose reads it
+  as empty or as a placeholder (trimmed, starting with `<` and ending with `>`). It fills
+  POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, AUTH_SECRET_KEY, and INTERNAL_API_TOKEN
+  when unset or missing, SECRETS_KEK when it is a placeholder or the run created the
+  file, and the superadmin seed only in place of a placeholder; a value that is only a
+  reference to another variable, or a key with no separator, is left alone with a note
+  naming the key. Every other byte stays, a complete file is not written, and an
+  existing file keeps all its permission bits. Generated values come from the `secrets`
+  module in `[A-Za-z0-9_-]` (the KEK adds its `=` pad). Standard output names each key it
+  set and prints no generated secret except a superadmin password it generated, once;
+  errors name paths and reasons, never file data. It notes an unset KEK or an incomplete
+  superadmin seed it left alone, warns when git does not ignore the file it wrote, and
+  removes its temporary file on an error or a SIGINT, SIGTERM, or SIGHUP. \
+  Enforced in: `scripts/init_env.py` (`ENTRIES`, `NOT_FILLED`, `find_slots`, `plan`, `run`); `Makefile` (`init`) \
+  Pinned by: `tests/unit/test_make_init.py` (`test_make_init_fills_exactly_the_shapes_compose_reads_as_unset`, `test_compose_reads_every_shape_as_the_table_says`, `test_a_second_run_changes_nothing_and_prints_no_value`, `test_a_created_file_differs_from_the_template_only_in_the_values_it_filled`, `test_an_absent_file_is_created_from_the_template_with_mode_0600_under_any_umask`, `test_an_existing_file_keeps_its_mode`, `test_the_first_run_names_each_key_and_prints_only_the_superadmin_password_once`, `test_a_blank_kek_in_an_existing_file_is_left_alone_with_a_note`, `test_a_blank_superadmin_seed_in_an_existing_file_is_left_alone`, `test_a_file_that_appears_while_it_runs_is_never_replaced`, `test_without_hard_links_a_file_or_link_that_appears_is_never_written`, `test_a_failed_write_leaves_no_temporary_file`, `test_a_signal_during_the_write_leaves_no_temporary_file`, `test_a_failed_replace_prints_no_file_data`, `test_a_written_file_git_would_stage_gets_a_warning`, `test_every_generated_value_is_fresh_and_needs_no_quoting`, `test_the_required_set_is_the_one_compose_and_the_config_service_require`, `test_nothing_runs_init_implicitly`, `test_make_init_creates_the_checkout_s_env_and_calls_no_docker`); `services/auth/tests/test_make_init_settings.py` (`test_auth_settings_load_from_the_generated_file`, `test_the_generated_superadmin_seed_passes_the_rules_the_seed_applies`); `services/secrets/tests/test_make_init_settings.py` (`test_the_secrets_service_boots_its_key_material_from_the_generated_file`)
+
 - **OPS-GUARD-6.** In `docker-compose.yml` and `docker-compose.override.yml` together,
   the services whose mounts reach the Docker socket are exactly the restarter and
   Traefik. A host path reaches it when, normalized, it is `/var/run/docker.sock`,
@@ -2758,6 +2781,10 @@ run against a stack; so were the large canvas save and the 1 MiB fork canvas sav
 OPS-GUARD-9 and OPS-GUARD-10 were added for issue #1340 with their unit tests and a
 production build run; the nginx file was not loaded by nginx (`nginx -t`) and no
 browser suite was run against the split bundle.
+OPS-GUARD-11 was added for issue #1310 with its unit and functional tests run (every
+line shape checked against real `docker compose config`, no daemon); the review ran
+`make init` then a stack start in an isolated compose project, which no automated suite
+does.
 
 OPS-NATS-16 (issue #1350) was written with its unit tests and the two services' real
 client tests run (a closed port, then a listener on it); the live test

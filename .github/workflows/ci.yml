@@ -85,11 +85,11 @@ jobs:
       # way it fails `make lint` locally.
       - name: Lint
         if: steps.scope.outputs.mode != 'docs-only'
-        run: uv run ruff check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+        run: uv run ruff check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py scripts/init_env.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
       - name: Format check
         if: steps.scope.outputs.mode != 'docs-only'
-        run: uv run ruff format --check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+        run: uv run ruff format --check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py scripts/init_env.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
       # herd-common's declared closure (issue #1415): every herd_common module
       # imports in an environment of only what services/common/pyproject.toml
