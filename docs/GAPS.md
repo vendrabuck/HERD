@@ -142,12 +142,11 @@ what a test would still need to cover:
   suite `ApplyJobsPanel.test.tsx` since #1098). The view and diff modals' loading
   states are the untested remainder; the browser journey stays with the E2E section
   below.
-- [MEDIUM] AI assistant tabs: `frontend/src/components/reservations/AIAssistantTab.tsx`
-  (77.8%, has a suite) and `frontend/src/components/reservations/AIAssistantTabLegacy.tsx`
-  (68.4%, no suite of its own, the default render path since
-  `VITE_AI_CHAT_ENABLED` defaults false, exercised only indirectly through
-  `AIAssistantTab.test.tsx`). Streaming-error and multi-turn branches are the
-  untested remainder.
+- [MEDIUM] AI assistant tab: `frontend/src/components/reservations/AIAssistantTab.tsx`
+  (77.8% before issue #1338, has a suite). Issue #1338 made it the only assistant UI
+  and deleted the single-shot form; its suite gained the
+  pre-stream status map, the expired-conversation reset, and the per-reservation
+  conversation id across a remount. The coverage figure was not re-measured.
 - [LOW] Topology editor and canvas dialogs: `frontend/src/components/topology-editor/AIDialog.tsx`
   (52.6%, has a suite), `frontend/src/components/topology-editor/VersionDiffDialog.tsx`
   (63.6%, has a suite), `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx`

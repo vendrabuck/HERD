@@ -33,7 +33,7 @@ import { AIApplyConfirmModal } from "./AIApplyConfirmModal";
 import { AIAssistantTab } from "./AIAssistantTab";
 import { EditDevicesModal } from "./EditDevicesModal";
 import { PurposeCategoryTag } from "./PurposeCategoryTag";
-import type { PendingApply, ToolCall } from "@/types/ai.types";
+import type { PendingApply } from "@/types/ai.types";
 import type { DynamicRequestResponse, Reservation } from "@/types/reservation.types";
 
 const STATUS_COLORS: Record<string, string> = {
@@ -85,11 +85,8 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const [activeTab, setActiveTab] = useState<Tab>("details");
   const [editDevicesOpen, setEditDevicesOpen] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
-  const [assistantQuestion, setAssistantQuestion] = useState("");
   const [assistantAnswer, setAssistantAnswer] = useState("");
   const [pendingApply, setPendingApply] = useState<PendingApply | null>(null);
-  const [assistantToolCalls, setAssistantToolCalls] = useState<ToolCall[]>([]);
-  const [assistantToolIterations, setAssistantToolIterations] = useState(0);
   const cancel = useCancelReservation();
   const release = useReleaseReservation();
   const { data: aiStatus } = useAIStatus();
@@ -417,15 +414,8 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         {activeTab === "assistant" && (
           <AIAssistantTab
             reservationId={reservation.id}
-            question={assistantQuestion}
-            setQuestion={setAssistantQuestion}
-            answer={assistantAnswer}
             setAnswer={setAssistantAnswer}
             setPendingApply={setPendingApply}
-            toolCalls={assistantToolCalls}
-            setToolCalls={setAssistantToolCalls}
-            toolIterations={assistantToolIterations}
-            setToolIterations={setAssistantToolIterations}
           />
         )}
       </Modal>

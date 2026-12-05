@@ -61,22 +61,6 @@ export function useAICommit() {
   });
 }
 
-async function askReservationAssistant(
-  reservationId: string,
-  question: string,
-  conversationId?: string | null,
-): Promise<AssistantResponse> {
-  const body: { question: string; conversation_id?: string } = { question };
-  if (conversationId) {
-    body.conversation_id = conversationId;
-  }
-  const resp = await apiClient.post<AssistantResponse>(
-    `/ai/reservations/${reservationId}/assistant`,
-    body,
-  );
-  return resp.data;
-}
-
 // SSE events emitted by POST /ai/reservations/{id}/assistant/stream. Mirrors the
 // backend's status/token/done/error frames (see docs/AI_ASSISTANT.md).
 export interface AssistantStatusEvent {
@@ -109,9 +93,10 @@ export type AssistantStreamEvent =
  * Uses fetch + a ReadableStream reader (axios buffers, so it cannot stream).
  * Reuses the same access token and /api base as apiClient; it does NOT get
  * apiClient's silent 401-refresh interceptor, so a token that expires mid-call
- * surfaces as an error and the caller can fall back to the buffered endpoint. A
- * pre-stream non-2xx (503/404/422/429) is thrown so the caller maps it like the
- * buffered path. Pass an AbortSignal to cancel an in-flight stream.
+ * surfaces as an AssistantStreamError with status 401. A pre-stream non-2xx
+ * (503/404/422/429) is thrown as an AssistantStreamError carrying the status and
+ * the normalized detail, for the caller to map. Pass an AbortSignal to cancel an
+ * in-flight stream.
  */
 async function streamReservationAssistant(
   reservationId: string,
@@ -137,7 +122,7 @@ async function streamReservationAssistant(
 
   if (!resp.ok || !resp.body) {
     // Setup failure before the stream opened (auth/config/quota/validation).
-    // Surface a shaped error the caller maps like the buffered path's axios error.
+    // Surface a shaped error (status and detail) for the caller to map.
     let detail: string | undefined;
     try {
       // The same normalizer as the axios paths (issue #1314): a 422 list
@@ -207,20 +192,6 @@ function parseSseFrame(frame: string): AssistantStreamEvent | null {
 }
 
 export { streamReservationAssistant };
-
-export function useReservationAssistant() {
-  return useMutation({
-    mutationFn: ({
-      reservationId,
-      question,
-      conversationId,
-    }: {
-      reservationId: string;
-      question: string;
-      conversationId?: string | null;
-    }) => askReservationAssistant(reservationId, question, conversationId),
-  });
-}
 
 async function suggestTemplateIdentity(
   req: SuggestIdentityRequest,

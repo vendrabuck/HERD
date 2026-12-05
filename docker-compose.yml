@@ -967,7 +967,6 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        VITE_AI_CHAT_ENABLED: ${VITE_AI_CHAT_ENABLED:-false}
         VITE_HERD_BUILD: ${HERD_BUILD:-dev}
         VITE_HERD_BUILD_DATE: ${HERD_BUILD_DATE:-}
     labels:

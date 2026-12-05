@@ -1,8 +1,9 @@
-// Branch 3: multi-turn chat UI for the reservation assistant. Replaces the
-// pre-Branch-3 single-shot form (which is preserved as AIAssistantTabLegacy
-// behind VITE_AI_CHAT_ENABLED for rollback). The tab owns the conversation
-// state internally; the parent modal only consumes setPendingApply so the
-// AIApplyConfirmModal can mount when the model schedules a dry-run.
+// The reservation assistant: a multi-turn chat that streams each answer over
+// SSE. It is the only assistant UI (issue #1338 removed the single-shot form and
+// its build flag). The tab owns the conversation state internally; the parent
+// modal only receives the latest answer and any pending_apply, so the
+// AIApplyConfirmModal can mount with the plan text when the model schedules a
+// dry-run.
 import { useCallback, useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
@@ -10,25 +11,17 @@ import {
   streamReservationAssistant,
   type AssistantStreamEvent,
 } from "@/api/ai";
-import { AI_CHAT_ENABLED } from "@/config/featureFlags";
-import type { ChatMessage, PendingApply, ToolCall } from "@/types/ai.types";
+import type { ChatMessage, PendingApply } from "@/types/ai.types";
 import { detailText } from "@/lib/errors";
-import { AIAssistantTabLegacy } from "./AIAssistantTabLegacy";
 
 const MAX_QUESTION_LENGTH = 4000;
 
 interface Props {
   reservationId: string;
   setPendingApply?: (p: PendingApply | null) => void;
-  // Carried for the legacy fallback only; the chat UI owns its own state.
-  question?: string;
-  setQuestion?: (q: string) => void;
-  answer?: string;
+  // The latest answer's text, which the parent shows as the plan in the
+  // apply confirmation modal.
   setAnswer?: (a: string) => void;
-  toolCalls?: ToolCall[];
-  setToolCalls?: (calls: ToolCall[]) => void;
-  toolIterations?: number;
-  setToolIterations?: (n: number) => void;
 }
 
 function sessionStorageKey(reservationId: string): string {
@@ -40,13 +33,7 @@ function makeLocalId(): string {
   return `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function ChatAssistant({
-  reservationId,
-  setPendingApply,
-  setAnswer,
-  setToolCalls,
-  setToolIterations,
-}: Props) {
+export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   // The assistant answer streams in: isStreaming gates the input, statusText
@@ -158,11 +145,9 @@ function ChatAssistant({
             pendingApply: result.pending_apply ?? null,
           },
         ]);
-        // Bridge the lifted state the parent modal reads for AIApplyConfirmModal
-        // and the legacy tool-call panel; the chat owns its own message list.
+        // Bridge the answer and pending_apply the parent modal reads for
+        // AIApplyConfirmModal; the chat owns its own message list.
         setAnswer?.(result.answer);
-        setToolCalls?.(result.tool_calls);
-        setToolIterations?.(result.tool_iterations);
         setPendingApply?.(result.pending_apply ?? null);
       } else if (ev.type === "error") {
         // A failure after the stream opened (timeout or LLM failure).
@@ -175,8 +160,8 @@ function ChatAssistant({
     try {
       await streamReservationAssistant(reservationId, trimmed, conversationId, onEvent);
     } catch (err) {
-      // Pre-stream failure (the request never opened a stream): map the status
-      // the same way the buffered path does.
+      // Pre-stream failure (the request never opened a stream): map the HTTP
+      // status to a sentence for the error bubble and the toast.
       let errorText = "Failed to ask the assistant";
       if (err instanceof AssistantStreamError) {
         const { status, detail } = err;
@@ -365,32 +350,3 @@ function ChatBubble({ message }: { message: ChatMessage }) {
     </div>
   );
 }
-
-export function AIAssistantTab(props: Props) {
-  // Branch 3: chat UI behind a feature flag so production can roll forward
-  // with a one-line flag flip and roll back to the legacy single-shot in
-  // the same way. The flag is build-time (VITE_AI_CHAT_ENABLED, a frontend
-  // image build argument), so flipping it needs a frontend image rebuild; a
-  // container restart does not change it.
-  if (!AI_CHAT_ENABLED) {
-    return (
-      <AIAssistantTabLegacy
-        reservationId={props.reservationId}
-        question={props.question ?? ""}
-        setQuestion={props.setQuestion ?? (() => undefined)}
-        answer={props.answer ?? ""}
-        setAnswer={props.setAnswer ?? (() => undefined)}
-        setPendingApply={props.setPendingApply}
-        toolCalls={props.toolCalls ?? []}
-        setToolCalls={props.setToolCalls ?? (() => undefined)}
-        toolIterations={props.toolIterations ?? 0}
-        setToolIterations={props.setToolIterations ?? (() => undefined)}
-      />
-    );
-  }
-  return <ChatAssistant {...props} />;
-}
-
-// Re-export so tests can target the chat path directly without going through
-// the feature-flag fork.
-export { ChatAssistant as AIAssistantChat };

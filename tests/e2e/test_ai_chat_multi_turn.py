@@ -1,39 +1,34 @@
-"""E2E test for Branch 3: multi-turn chat UI on the reservation detail modal.
+"""E2E test of the reservation assistant: the multi-turn chat on the reservation
+detail modal, the only assistant UI since issue #1338.
 
-Verifies the chat tab renders, accepts a typed question, and that the
-backend round-trip surfaces an assistant bubble. Skipped when AI is not
-configured (the assistant tab does not render in that case) AND when the
-chat UI feature flag is off (the legacy single-shot UI renders instead).
+Opens the AI Assistant tab of the fixture's own reservation, asks two questions,
+and asserts the chat contract: a user and an assistant bubble per turn, the
+conversation pill once the first answer lands, the same conversation carried into
+the second turn, and Start new conversation clearing the thread and the pill.
 
-The test asserts on UI elements, not model wording: model output is
-non-deterministic but the chat-bubble + conversation_id contract is stable.
+What the answer says depends on the stack. The gate, CI, and nightly stacks run the
+AI mock (issue #1408), which answers a question with no `herd-ai-mock:` directive
+with its DEFAULT_ANSWER and no tool call (infra/ai-mock/ai_mock.py), so there each
+assistant bubble is asserted to hold exactly that text. On a stack with a real
+model only the chat contract is asserted, not the wording. The test skips only on a
+stack with no AI provider, where the modal shows no AI Assistant tab.
 """
-
-import os
-import time
 
 import pytest
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from tests.integration._ai_helpers import ai_provider_configured
+from tests.integration._ai_helpers import ai_mock_active, ai_mock_module, ai_provider_configured
 
 WAIT = 30
+# A real model can take a while to answer; the AI mock streams its answer in a
+# couple of seconds.
+ANSWER_WAIT = 120
 
-
-def _chat_ui_enabled() -> bool:
-    """Match the frontend's VITE_AI_CHAT_ENABLED gate. The flag is build-time
-    so this check reads the runtime env that the build was given via compose.
-    """
-    return os.environ.get("VITE_AI_CHAT_ENABLED", "").lower() == "true"
-
-
-def _ai_provider_configured() -> bool:
-    """The gate of tests/integration/_ai_helpers.py: anthropic needs a key OR a
-    base URL (a local Anthropic-compatible endpoint needs only the base URL);
-    openai_compat needs a base URL; the AI mock stack (issue #1408) has one."""
-    return ai_provider_configured()
+USER_BUBBLE = (By.CSS_SELECTOR, '[data-testid="bubble-user"]')
+ASSISTANT_BUBBLE = (By.CSS_SELECTOR, '[data-testid="bubble-assistant"]')
+CONVERSATION_PILL = (By.XPATH, "//dialog[@open]//*[contains(text(), 'Conversation:')]")
 
 
 def _open_reservations(driver, base_url):
@@ -48,62 +43,73 @@ def _open_reservations(driver, base_url):
     )
 
 
-def _click_reservation_row(driver):
-    driver.find_element(By.CSS_SELECTOR, "tbody tr").click()
+def _ask(driver, question: str, answers_before: int) -> None:
+    """Type a question once the input is enabled, send it, and wait for its answer:
+    one more assistant bubble than before, and the input enabled again (the turn's
+    stream has closed)."""
+    wait = WebDriverWait(driver, WAIT)
+    input_el = wait.until(
+        EC.element_to_be_clickable((By.CSS_SELECTOR, '[data-testid="assistant-input"]'))
+    )
+    input_el.send_keys(question)
+    wait.until(
+        EC.element_to_be_clickable((By.CSS_SELECTOR, '[data-testid="assistant-send"]'))
+    ).click()
+    WebDriverWait(driver, ANSWER_WAIT).until(
+        lambda d: len(d.find_elements(*ASSISTANT_BUBBLE)) == answers_before + 1
+    )
+    wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, '[data-testid="assistant-input"]')))
 
 
 @pytest.mark.seeded_skip_ok(
-    "the chat UI is built only with VITE_AI_CHAT_ENABLED, which the CI and nightly "
-    "frontends leave off; an environmental gate no seed can satisfy"
+    "skips only on a stack with no AI provider; the gate, CI, and nightly stacks run "
+    "the AI mock (issue #1408)"
 )
 def test_chat_tab_renders_thread_and_input(admin_browser, base_url, transient_reservation):
-    """Open the AI Assistant tab, type a question, send it, and assert a
-    user bubble + assistant bubble appear. Asserts only on the chat
-    contract (not on model wording).
-    """
-    if not _ai_provider_configured():
+    """Two turns in one conversation, then Start new conversation clears it."""
+    if not ai_provider_configured():
         pytest.skip("AI provider not configured; assistant tab is hidden")
-    if not _chat_ui_enabled():
-        pytest.skip("VITE_AI_CHAT_ENABLED is off on this build; legacy UI renders instead")
 
     _open_reservations(admin_browser, base_url)
     admin_browser.refresh()
     wait = WebDriverWait(admin_browser, WAIT)
-    wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "tbody tr")))
 
-    _click_reservation_row(admin_browser)
+    # The fixture's own row, by its short id cell: the assistant answers only the
+    # reservation's owner, and the first row of the table may belong to anyone.
+    short_id = transient_reservation["id"][:8]
     wait.until(
-        EC.visibility_of_element_located((By.XPATH, "//button[normalize-space()='AI Assistant']"))
+        EC.element_to_be_clickable((By.XPATH, f"//tbody/tr/td[normalize-space()='{short_id}']"))
+    ).click()
+    wait.until(
+        EC.element_to_be_clickable(
+            (By.XPATH, "//dialog[@open]//button[normalize-space()='AI Assistant']")
+        )
     ).click()
 
-    # The chat thread + input render.
-    input_el = wait.until(
-        EC.visibility_of_element_located((By.CSS_SELECTOR, '[data-testid="assistant-input"]'))
-    )
+    # The chat thread and input render, with no conversation yet.
     wait.until(
         EC.visibility_of_element_located((By.CSS_SELECTOR, '[data-testid="assistant-thread"]'))
     )
+    assert not admin_browser.find_elements(*CONVERSATION_PILL)
 
-    input_el.send_keys("What devices are in this reservation?")
-    admin_browser.find_element(By.CSS_SELECTOR, '[data-testid="assistant-send"]').click()
+    _ask(admin_browser, "What devices are in this reservation?", answers_before=0)
+    assert len(admin_browser.find_elements(*USER_BUBBLE)) == 1
+    # The pill renders only after a done frame that carried a conversation id; an
+    # error bubble (also an assistant bubble) never sets it.
+    pill = wait.until(EC.visibility_of_element_located(CONVERSATION_PILL))
+    first_pill_text = pill.text
 
-    # User bubble appears immediately, assistant bubble after the round-trip.
-    wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, '[data-testid="bubble-user"]')))
-    # Assistant bubble can take a while against a real model; cap separately.
-    long_wait = WebDriverWait(admin_browser, 120)
-    long_wait.until(
-        EC.visibility_of_element_located((By.CSS_SELECTOR, '[data-testid="bubble-assistant"]'))
-    )
+    _ask(admin_browser, "And how are they connected?", answers_before=1)
+    assert len(admin_browser.find_elements(*USER_BUBBLE)) == 2
+    # The second turn continued the same conversation.
+    assert admin_browser.find_element(*CONVERSATION_PILL).text == first_pill_text
 
-    # The conversation id pill rendered, confirming the round-trip captured it.
-    wait.until(
-        EC.visibility_of_element_located((By.XPATH, "//*[contains(text(), 'Conversation:')]"))
-    )
+    if ai_mock_active():
+        expected = ai_mock_module().DEFAULT_ANSWER
+        answers = [b.text.strip() for b in admin_browser.find_elements(*ASSISTANT_BUBBLE)]
+        assert answers == [expected, expected], answers
 
-    # Reset button is clickable now that there's a conversation.
-    reset = admin_browser.find_element(By.CSS_SELECTOR, '[data-testid="assistant-reset"]')
-    reset.click()
-    time.sleep(0.3)
-    # The Conversation: pill is gone after reset.
-    pills = admin_browser.find_elements(By.XPATH, "//*[contains(text(), 'Conversation:')]")
-    assert not pills, "reset should clear the conversation pill"
+    admin_browser.find_element(By.CSS_SELECTOR, '[data-testid="assistant-reset"]').click()
+    wait.until(EC.invisibility_of_element_located(CONVERSATION_PILL))
+    assert not admin_browser.find_elements(*USER_BUBBLE)
+    assert not admin_browser.find_elements(*ASSISTANT_BUBBLE)
