@@ -9,9 +9,10 @@ test_connections_playwright.py: after sorting the table by start time
 descending in the UI, the first RENDERED row must match the first item a
 direct API call with the identical query params returns.
 
-Two reservations are created on the same available device, a year or more
-out and clearly ordered in start_time, so the sort has something to prove
-that does not depend on the stack's other rows. Other far-future rows (a
+Two reservations are created on the same available device, 300 and 310 days
+out (inside the default 365-day start bound, issue #1556) and clearly ordered
+in start_time, so the sort has something to prove that does not depend on the
+stack's other rows. Other far-future rows (a
 cancelled row stays in the list, and any other test or user may have booked
 later than these) can sort ahead of the pair, so the test never assumes its
 own reservation is first: it asserts that the first rendered row is the first
@@ -50,10 +51,11 @@ def pw_two_future_reservations(pw_page):
     (first AVAILABLE, exclusive, dut_only device): only device availability
     matters here, not ports or cabling, so no fresh-device creation is
     needed the way test_connections_bulk_playwright.py's bulk_fixture_devices
-    does for port-level isolation. Both reservations sit more than a year
-    out and clearly ordered against each other. Other rows may still sort
-    ahead of the pair on a reused stack, so the test asserts only their
-    relative order and the first-row match, never that either is first.
+    does for port-level isolation. Both reservations sit 300 and 310 days
+    out, inside the 365-day start bound, and clearly ordered against each
+    other. Other rows may still sort ahead of the pair on a reused stack, so
+    the test asserts only their relative order and the first-row match, never
+    that either is first.
     """
     pw_login(pw_page)
 
@@ -69,7 +71,7 @@ def pw_two_future_reservations(pw_page):
         pytest.skip("no available exclusive device to reserve")
     device_id = available[0]["id"]
 
-    base = datetime.now(timezone.utc) + timedelta(days=400)
+    base = datetime.now(timezone.utc) + timedelta(days=300)
     created = []
     try:
         run = uuid.uuid4().hex[:8]

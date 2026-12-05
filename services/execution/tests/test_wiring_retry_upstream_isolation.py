@@ -148,9 +148,13 @@ def _upstream(layer: str, failing: set[uuid.UUID], exc_type=TransientUpstreamErr
 
     with ExitStack() as stack:
         for p in (
-            patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
             patch(
                 "app.services.nats_consumer._fetch_template",
+                new=AsyncMock(return_value=TEMPLATE_DATA),
+            ),
+            patch(
+                "app.services.wiring.upstream._fetch_template",
                 new=AsyncMock(return_value=TEMPLATE_DATA),
             ),
             patch(
@@ -773,9 +777,13 @@ def _blip(once: set[uuid.UUID]):
 
     with ExitStack() as stack:
         for p in (
-            patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
             patch(
                 "app.services.nats_consumer._fetch_template",
+                new=AsyncMock(return_value=TEMPLATE_DATA),
+            ),
+            patch(
+                "app.services.wiring.upstream._fetch_template",
                 new=AsyncMock(return_value=TEMPLATE_DATA),
             ),
             patch(

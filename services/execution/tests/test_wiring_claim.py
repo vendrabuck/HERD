@@ -820,7 +820,7 @@ async def test_a_pass_whose_switch_load_fails_reports_a_held_row_in_progress(lay
 
     reattempt = {"l1": _reattempt_rows, "l2": _reattempt_l2_rows, "l3": _reattempt_l3_rows}
     with (
-        patch("app.services.nats_consumer._fetch_device", AsyncMock(return_value=None)),
+        patch("app.services.wiring.upstream._fetch_device", AsyncMock(return_value=None)),
         patch("app.services.nats_consumer._fetch_template", AsyncMock(return_value=None)),
         patch("app.services.driver_sandbox.execute_driver_method") as driver,
     ):
@@ -874,7 +874,7 @@ def _retry_pass_patches(**extra):
             "app.services.nats_consumer._fetch_fork_intended_wires",
             AsyncMock(return_value=[]),
         ),
-        patch("app.services.nats_consumer._fetch_device", AsyncMock(return_value=None)),
+        patch("app.services.wiring.upstream._fetch_device", AsyncMock(return_value=None)),
         patch("app.services.nats_consumer._fetch_template", AsyncMock(return_value=None)),
         patch("app.services.nats_consumer._derive_l3_adjacency", AsyncMock(return_value={})),
         patch("app.services.nats_consumer._wired_ports_by_device", lambda wires: {}),
@@ -1034,7 +1034,7 @@ async def test_the_l3_unapplied_pin_release_skips_a_row_another_pass_holds(held)
                 "app.services.nats_consumer._derive_l3_adjacency": AsyncMock(
                     return_value={str(SWITCH_ID): set()}
                 ),
-                "app.services.nats_consumer._fetch_latest_config": AsyncMock(
+                "app.services.wiring.upstream._fetch_latest_config": AsyncMock(
                     return_value={"config": {"routes": []}}
                 ),
             }
@@ -1162,7 +1162,7 @@ async def _drive_l3(row_id, claims, *, provision, routes, failing=()):
     item = {"device_id": str(SWITCH_ID), "routes": routes}
     with ExitStack() as stack:
         stack.enter_context(
-            patch("app.services.nats_consumer._fetch_device", AsyncMock(return_value=L3_SWITCH))
+            patch("app.services.wiring.upstream._fetch_device", AsyncMock(return_value=L3_SWITCH))
         )
         stack.enter_context(
             patch(
@@ -1699,7 +1699,7 @@ async def _drive_l3_worst_case(
         _virtual_clock_patches(clock, stack)
         stack.enter_context(
             patch(
-                "app.services.nats_consumer._fetch_device",
+                "app.services.wiring.upstream._fetch_device",
                 AsyncMock(side_effect=lambda *a, **k: _after(DEVICE_READ_S, L3_SWITCH)),
             )
         )
