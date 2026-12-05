@@ -38,6 +38,7 @@ The sites:
   (`traceback_for`, RES-UPSTREAM-3).
 """
 
+import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -323,7 +324,7 @@ def test_an_unworded_runtime_error_is_logged_by_its_innermost_frame(caplog):
 
 def _status_error(status: int = 500) -> httpx.HTTPStatusError:
     """A real error status raised by raise_for_status, from a URL with userinfo."""
-    request = httpx.Request("POST", f"{INV}/devices/{DEVICE}/status")
+    request = httpx.Request("POST", f"{INV}/devices/status/batch")
     response = _error_status(status)
     response.request = request
     try:
@@ -465,13 +466,15 @@ async def test_a_create_whose_inventory_flip_fails_answers_fixed_wording(network
     network.post(f"{INV}/devices/batch").mock(
         return_value=httpx.Response(200, json={"items": [_device()]})
     )
-    flip = network.post(f"{INV}/devices/{DEVICE}/status").mock(return_value=_error_status(500))
+    flip = network.post(f"{INV}/devices/status/batch").mock(return_value=_error_status(500))
     caplog.set_level(logging.DEBUG)
     async with _client() as ac:
         resp = await ac.post("/", json=_booking())
     assert resp.status_code == 503
     assert resp.json() == {"detail": INVENTORY_RESERVE_FAILED}
-    assert flip.call_count == 3
+    # Three RESERVED attempts, then the one release of the whole batch (RES-HOLD-11).
+    sent = [json.loads(call.request.content)["status"] for call in flip.calls]
+    assert sent == ["RESERVED"] * 3 + ["AVAILABLE"]
     async with Session() as s:
         (row,) = (await s.execute(select(Reservation))).scalars().all()
         subjects = [e.subject for e in (await s.execute(select(OutboxEvent))).scalars()]
@@ -712,7 +715,7 @@ async def test_a_release_whose_device_read_and_status_update_fail_logs_no_error_
     RuntimeError's traceback holds only HERD's text."""
     rid = await _insert(ReservationStatus.FAILED)
     network.get(f"{INV}/devices/{DEVICE}/internal").mock(return_value=_error_status(500))
-    flip = network.post(f"{INV}/devices/{DEVICE}/status").mock(return_value=_error_status(502))
+    flip = network.post(f"{INV}/devices/status/batch").mock(return_value=_error_status(502))
     caplog.set_level(logging.DEBUG)
     await _release_exclusive_devices_best_effort(rid, [DEVICE], "release_wording_test")
     assert flip.call_count == 3
@@ -729,7 +732,7 @@ async def test_a_release_whose_device_read_and_status_update_fail_logs_no_error_
 @pytest.mark.asyncio
 async def test_a_failed_hold_of_added_devices_logs_no_error_status_text(network, caplog):
     rid = await _insert(ReservationStatus.ACTIVE)
-    network.post(f"{INV}/devices/{DEVICE}/status").mock(return_value=_error_status(500))
+    network.post(f"{INV}/devices/status/batch").mock(return_value=_error_status(500))
     caplog.set_level(logging.DEBUG)
     async with Session() as s:
         await _hold_added_devices_after_edit(s, rid, [DEVICE], OWNER)
@@ -747,7 +750,7 @@ async def test_an_auto_expire_whose_device_read_fails_logs_no_error_status_text(
         ReservationStatus.ACTIVE, start=NOW - timedelta(hours=3), end=NOW - timedelta(hours=1)
     )
     network.get(f"{INV}/devices/{DEVICE}/internal").mock(return_value=_error_status(503))
-    flip = network.post(f"{INV}/devices/{DEVICE}/status").mock(return_value=httpx.Response(200))
+    flip = network.post(f"{INV}/devices/status/batch").mock(return_value=httpx.Response(200))
     network.route().mock(return_value=httpx.Response(204))
     caplog.set_level(logging.DEBUG)
     await _run_expiration_cycle()
@@ -877,7 +880,7 @@ async def test_a_failed_provision_result_logs_only_a_class_name(network, caplog,
     network.get(f"{INV}/devices/{DEVICE}/internal").mock(
         return_value=httpx.Response(200, json=_device())
     )
-    network.post(f"{INV}/devices/{DEVICE}/status").mock(return_value=httpx.Response(200))
+    network.post(f"{INV}/devices/status/batch").mock(return_value=httpx.Response(200))
     network.post(f"{CAB}/internal/forks/{rid}/archive").mock(return_value=httpx.Response(204))
     caplog.set_level(logging.DEBUG)
     async with _client() as ac:
