@@ -2,25 +2,53 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.services.managed import ManagedBy
+from app.services.managed import (
+    RESERVED_NAME_REFUSAL,
+    ManagedBy,
+    is_reserved_name,
+    shape_refusal,
+)
 
 SecretType = Literal["api_key", "ssh_key", "password", "token", "generic"]
 
 
-class SecretCreate(BaseModel):
+class _SecretFields(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     type: SecretType = "generic"
     description: str | None = Field(default=None, max_length=1024)
     data: dict[str, str] = Field(min_length=1)
 
 
-class InternalSecretCreate(SecretCreate):
+class SecretCreate(_SecretFields):
+    """The admin create. A name that starts with a prefix a managing service owns
+    (`RESERVED_NAME_PREFIXES`, issue #1650) is refused, so such a name is only ever
+    a managed secret's."""
+
+    @field_validator("name")
+    @classmethod
+    def _refuse_a_reserved_name(cls, name: str) -> str:
+        if is_reserved_name(name):
+            raise ValueError(RESERVED_NAME_REFUSAL)
+        return name
+
+
+class InternalSecretCreate(_SecretFields):
     """`POST /internal/secrets` (issue #1650): a secret a service manages. The
-    manager is one of the fixed names in `ManagedBy`, never free text."""
+    manager is one of the fixed names in `ManagedBy`, never free text, and the
+    secret must have that manager's shape (`MANAGED_SECRET_SHAPES`: the name
+    prefix, the type, and the exact data keys); a mismatch is a 422 whose message
+    is fixed text."""
 
     managed_by: ManagedBy
+
+    @model_validator(mode="after")
+    def _has_the_managers_shape(self) -> "InternalSecretCreate":
+        refusal = shape_refusal(self.managed_by, self.name, self.type, set(self.data))
+        if refusal is not None:
+            raise ValueError(refusal)
+        return self
 
 
 class SecretUpdate(BaseModel):

@@ -8,15 +8,18 @@ metadata read show it with its `managed_by`.
 The space is enumerated, not sampled:
 
 - `ROUTE_DECISIONS` classifies EVERY route the app serves, and
-  `test_every_route_of_the_app_is_classified` fails on a route it does not name, so
-  a future route that touches a secret is either refused for managed rows (and then
-  walked by the refusal tests below) or allowed by a decision written here;
+  `test_every_route_of_the_app_is_classified` walks the app's routes themselves (a
+  route left out of the OpenAPI document included) and fails on a route it does not
+  name, so a future route that touches a secret is either refused for managed rows
+  (and then walked by the refusal tests below) or allowed by a decision written here;
 - every refused route is called by every caller that may call it (admin,
   superadmin, and for the reveal a holder of a `manage` grant), on a row managed by
   each known service and on one whose manager is unknown, and the row is read back
   byte for byte;
 - the same routes on an unmanaged row still succeed, so the refusal is keyed on
-  `managed_by` and nothing else.
+  `managed_by` and nothing else;
+- the internal create accepts only its manager's shape (`MANAGED_SECRET_SHAPES`),
+  and the admin create refuses every name a manager's prefix starts.
 
 In-memory SQLite and the ASGI client, as test_api.py; the ACL and the inventory
 reference check are faked per test.
@@ -34,17 +37,25 @@ from app.main import app
 from app.models import Secret
 from app.services.keyring import bootstrap_keyring
 from app.services.managed import (
+    MANAGED_DATA_REFUSAL,
+    MANAGED_NAME_REFUSAL,
     MANAGED_SECRET_DETAILS,
     MANAGED_SECRET_FALLBACK_DETAIL,
+    MANAGED_SECRET_SHAPES,
+    MANAGED_TYPE_REFUSAL,
     MANAGING_SERVICES,
     NOT_MANAGED_BY_CALLER_DETAIL,
+    RESERVED_NAME_PREFIXES,
+    RESERVED_NAME_REFUSAL,
     managed_secret_detail,
 )
-from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.routing import APIRoute, iter_route_contexts
+from herd_common.validation_errors import body_too_large_error
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+from starlette.routing import Route
 
 SECRET_KEY = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 TOKEN = {"X-Internal-Token": "test-token"}
@@ -192,25 +203,81 @@ async def _call(client, route: tuple[str, str], secret_id: str, headers: dict):
 # --- the route table ------------------------------------------------------------
 
 
+def _docs_paths(application: FastAPI) -> set[str]:
+    return {
+        application.openapi_url,
+        application.docs_url,
+        application.swagger_ui_oauth2_redirect_url,
+        application.redoc_url,
+    }
+
+
+def _served_and_unclassifiable(application: FastAPI) -> tuple[set[tuple[str, str]], list[str]]:
+    """Every (method, path) the app serves, read from its routes themselves through
+    FastAPI's `iter_route_contexts` (which descends into every included router),
+    and the routes that cannot be classified at all: anything but an `APIRoute`
+    (a mount, a plain route) that is not one of the framework's own docs routes,
+    and an `APIRoute` left out of the OpenAPI document."""
+    served: set[tuple[str, str]] = set()
+    unclassifiable: list[str] = []
+    for route in iter_route_contexts(application.routes):
+        original = route.original_route
+        if type(original) is Route and route.path in _docs_paths(application):
+            continue
+        if not isinstance(original, APIRoute):
+            unclassifiable.append(f"{type(original).__name__} {route.path}")
+            continue
+        if not route.include_in_schema:
+            unclassifiable.append(f"hidden {sorted(route.methods)} {route.path}")
+        served |= {(method, route.path) for method in route.methods}
+    return served, unclassifiable
+
+
 def test_every_route_of_the_app_is_classified():
-    """Read from the app's OpenAPI document, the surface the contract snapshot
-    records (FastAPI keeps an included router's routes off `app.routes`). A route
-    declared with `include_in_schema=False` is not in that document, so the three
-    routers the app includes are checked to hold none; a hidden route on a fourth
-    router would not be seen."""
-    served = {
+    """Walks the routes the app serves, not only its OpenAPI document, so a route
+    declared with `include_in_schema=False`, on the app or on any router it
+    includes, fails here as well as an unnamed one."""
+    served, unclassifiable = _served_and_unclassifiable(app)
+    assert unclassifiable == []
+    assert served == set(ROUTE_DECISIONS)
+    # The contract snapshot's surface agrees.
+    documented = {
         (method.upper(), path)
         for path, methods in app.openapi()["paths"].items()
         for method in methods
     }
-    assert served == set(ROUTE_DECISIONS)
-    included = [
-        *routers.secrets.router.routes,
-        *routers.secrets.keys_router.routes,
-        *routers.internal.router.routes,
-    ]
-    assert len(included) == 11
-    assert all(isinstance(r, APIRoute) and r.include_in_schema for r in included)
+    assert documented == set(ROUTE_DECISIONS)
+
+
+@pytest.mark.parametrize(
+    "hidden_on", ["app", "included-router"], ids=["on-the-app", "on-an-included-router"]
+)
+def test_the_route_walk_sees_a_route_left_out_of_the_schema(hidden_on):
+    """The walk itself, on a copy of the app's shape: a hidden route, on the app or
+    on a fourth router, is reported."""
+    probe = FastAPI()
+    probe.include_router(routers.secrets.router)
+    if hidden_on == "app":
+
+        @probe.get("/x/{secret_id}", include_in_schema=False)
+        async def _hidden(secret_id: str):
+            return {}
+
+    else:
+        extra = APIRouter(prefix="/admin-extra/secrets")
+
+        @extra.delete("/{secret_id}", include_in_schema=False)
+        async def _hidden(secret_id: str):
+            return {}
+
+        probe.include_router(extra)
+    served, unclassifiable = _served_and_unclassifiable(probe)
+    assert len(unclassifiable) == 1
+    assert unclassifiable[0].startswith("hidden")
+    assert ("GET", "/x/{secret_id}") in served or (
+        "DELETE",
+        "/admin-extra/secrets/{secret_id}",
+    ) in served
 
 
 def test_every_admin_route_that_takes_a_secret_id_and_is_not_a_read_is_refused():
@@ -227,6 +294,8 @@ def test_every_admin_route_that_takes_a_secret_id_and_is_not_a_read_is_refused()
 def test_the_manager_list_and_the_details_agree():
     assert MANAGING_SERVICES == ("integration",)
     assert set(MANAGED_SECRET_DETAILS) == set(MANAGING_SERVICES)
+    assert set(MANAGED_SECRET_SHAPES) == set(MANAGING_SERVICES)
+    assert RESERVED_NAME_PREFIXES == ("webhook-signing-key-",)
     assert managed_secret_detail("integration") == INTEGRATION_DETAIL
     assert managed_secret_detail("not-a-service") == MANAGED_SECRET_FALLBACK_DETAIL
 
@@ -436,20 +505,218 @@ async def test_internal_create_without_a_manager_is_422(client):
 async def test_internal_create_on_a_taken_name_is_409_and_neither_overwrites_nor_adopts(
     client, existing
 ):
+    """The unmanaged row with a reserved name stands for one left by hand or from
+    before migration 0003 ran; the admin create can no longer make one."""
     name = "webhook-signing-key-taken"
+    created = await _create_managed(client, name=name)
     if existing == "unmanaged":
-        created = await _create_unmanaged(client, name=name)
-    else:
-        created = await _create_managed(client, name=name)
+        await _set_manager(client, created["id"], None)
     before = await _row(client, created["id"])
     resp = await client.post(
         "/internal/secrets",
-        json={"name": name, "data": {"hmac_key": "other"}, "managed_by": "integration"},
+        json={
+            "name": name,
+            "type": "token",
+            "data": {"hmac_key": "other"},
+            "managed_by": "integration",
+        },
         headers=TOKEN,
     )
     assert resp.status_code == 409
     assert resp.json() == {"detail": "A secret with this name already exists"}
     assert await _row(client, created["id"]) == before
+
+
+# The integration service's shape: a name with the prefix, type `token`, and data
+# with exactly the key `hmac_key`.
+_SHAPE = {"type": "token", "data": {"hmac_key": "k"}, "managed_by": "integration"}
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["webhook-signing-key-00000000-0000-4000-8000-000000000001", "webhook-signing-key-"],
+    ids=["prefix-and-id", "prefix-alone"],
+)
+async def test_internal_create_accepts_a_name_that_starts_with_the_managers_prefix(client, name):
+    resp = await client.post("/internal/secrets", json={**_SHAPE, "name": name}, headers=TOKEN)
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["name"] == name
+
+
+async def _assert_refused_unstored(client, resp, msg: str | None, *echo: str) -> None:
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    for item in detail:
+        assert set(item) == {"type", "loc", "msg"}
+    if msg is not None:
+        assert detail == [{"type": "value_error", "loc": ["body"], "msg": f"Value error, {msg}"}]
+    for text in echo:
+        assert text not in resp.text
+    assert (await client.get("/secrets", headers=_token())).json() == []
+
+
+@pytest.mark.parametrize(
+    ("name", "msg"),
+    [
+        ("signing-key-canary-1", MANAGED_NAME_REFUSAL),
+        ("lab-webhook-signing-key-canary-2", MANAGED_NAME_REFUSAL),
+        ("Webhook-signing-key-canary-3", MANAGED_NAME_REFUSAL),
+        ("WEBHOOK-SIGNING-KEY-canary-4", MANAGED_NAME_REFUSAL),
+        ("webhook_signing_key_canary-5", MANAGED_NAME_REFUSAL),
+        ("webhook-signing-key", MANAGED_NAME_REFUSAL),
+        ("", None),
+    ],
+    ids=[
+        "no-prefix",
+        "prefix-in-the-middle",
+        "case",
+        "upper-case",
+        "underscores",
+        "short",
+        "empty",
+    ],
+)
+async def test_internal_create_refuses_a_name_without_the_managers_prefix(client, name, msg):
+    resp = await client.post("/internal/secrets", json={**_SHAPE, "name": name}, headers=TOKEN)
+    await _assert_refused_unstored(client, resp, msg, *([name] if name else []))
+
+
+@pytest.mark.parametrize("secret_type", ["api_key", "ssh_key", "password", "generic", None])
+async def test_internal_create_refuses_any_type_but_the_managers(client, secret_type):
+    body = {**_SHAPE, "name": "webhook-signing-key-t"}
+    if secret_type is None:
+        del body["type"]  # the default, `generic`
+    else:
+        body["type"] = secret_type
+    resp = await client.post("/internal/secrets", json=body, headers=TOKEN)
+    await _assert_refused_unstored(client, resp, MANAGED_TYPE_REFUSAL)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"hmac_key": "k", "extra-canary": "v"},
+        {"other-canary": "k"},
+        {"HMAC_KEY": "k"},
+    ],
+    ids=["extra-key", "other-key", "key-case"],
+)
+async def test_internal_create_refuses_data_without_exactly_the_managers_keys(client, data):
+    resp = await client.post(
+        "/internal/secrets",
+        json={**_SHAPE, "name": "webhook-signing-key-d", "data": data},
+        headers=TOKEN,
+    )
+    await _assert_refused_unstored(client, resp, MANAGED_DATA_REFUSAL, "canary", "HMAC_KEY")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["webhook-signing-key-00000000-0000-4000-8000-000000000001", "webhook-signing-key-"],
+    ids=["prefix-and-id", "prefix-alone"],
+)
+async def test_the_admin_create_refuses_a_name_reserved_for_managed_secrets(client, name):
+    resp = await client.post(
+        "/secrets",
+        json={"name": name, "type": "token", "data": {"hmac_key": "k"}},
+        headers=_token(),
+    )
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == {
+        "detail": [
+            {
+                "type": "value_error",
+                "loc": ["body", "name"],
+                "msg": f"Value error, {RESERVED_NAME_REFUSAL}",
+            }
+        ]
+    }
+    assert (await client.get("/secrets", headers=_token())).json() == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Webhook-signing-key-x", "lab-webhook-signing-key-x", "webhook-signing-key", "webhook_x"],
+)
+async def test_the_admin_create_accepts_a_name_that_only_resembles_the_prefix(client, name):
+    resp = await client.post("/secrets", json={"name": name, "data": CREDENTIAL}, headers=_token())
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["managed_by"] is None
+
+
+# --- the token comes before the body -------------------------------------------
+
+_NOT_JSON = b"{not json canary-1650"
+
+
+class _Pulled:
+    """A request body sent in pieces, counting the bytes the app pulled."""
+
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+        self.pulled = 0
+
+    async def __aiter__(self):
+        for start in range(0, len(self.body), 1024):
+            piece = self.body[start : start + 1024]
+            self.pulled += len(piece)
+            yield piece
+
+
+@pytest.mark.parametrize(
+    "headers", [h for h, _ in TOKEN_FAILURES], ids=[i for _, i in TOKEN_FAILURES]
+)
+@pytest.mark.parametrize(
+    "body",
+    [_NOT_JSON, b'["\\ud800"]', b" " * (settings.max_request_body_bytes + 1)],
+    ids=["not-json", "lone-surrogate", "over-the-limit"],
+)
+async def test_internal_create_without_the_token_is_403_and_reads_nothing_of_the_body(
+    client, headers, body
+):
+    """For any body: the token is checked before FastAPI reads the body, so neither
+    the JSON decode, the lone-surrogate check, nor the body limit answers first."""
+    stream = _Pulled(body)
+    resp = await client.post(
+        "/internal/secrets",
+        content=stream,
+        headers={"content-type": "application/json", **headers},
+    )
+    assert resp.status_code == 403
+    assert resp.json() == {"detail": "Invalid internal token"}
+    assert stream.pulled == 0
+
+
+async def test_internal_create_with_the_token_reads_the_body_and_answers_its_errors(client):
+    """With the token, the body is read and judged as on every route: a body that
+    is not JSON is the shared 422 with no echo, one over the limit is the 413."""
+    not_json = await client.post(
+        "/internal/secrets",
+        content=_NOT_JSON,
+        headers={"content-type": "application/json", **TOKEN},
+    )
+    assert not_json.status_code == 422
+    assert [item["type"] for item in not_json.json()["detail"]] == ["json_invalid"]
+    assert all(set(item) == {"type", "loc", "msg"} for item in not_json.json()["detail"])
+    assert b"canary" not in not_json.content
+    over = await client.post(
+        "/internal/secrets",
+        content=b" " * (settings.max_request_body_bytes + 1),
+        headers={"content-type": "application/json", **TOKEN},
+    )
+    assert over.status_code == 413
+    assert over.json() == {"detail": [body_too_large_error(settings.max_request_body_bytes)]}
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/internal/secrets/not-a-uuid?managed_by=nobody", f"/internal/secrets/{uuid.uuid4()}"],
+    ids=["bad-path-and-query", "no-query"],
+)
+async def test_internal_delete_without_the_token_is_403_whatever_the_path_and_query(client, path):
+    resp = await client.delete(path, headers={"X-Internal-Token": "wrong"})
+    assert resp.status_code == 403
+    assert resp.json() == {"detail": "Invalid internal token"}
 
 
 # --- the internal delete ----------------------------------------------------------

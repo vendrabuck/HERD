@@ -1566,13 +1566,20 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   list (today only `integration`, the webhook signing keys of `integration.md`). The list
   and the metadata read return it with the other metadata, so an admin sees a managed
   secret exists. The admin create and update have no such field: a `managed_by` in their
-  body is ignored and the secret stays unmanaged. Migration 0003 adds the nullable column
+  body is ignored and the secret stays unmanaged. The admin create refuses a name that
+  starts with a prefix a managing service owns (today `webhook-signing-key-`, exactly and
+  case sensitively) with the shared 422, one `value_error` item at `["body", "name"]`
+  with the message `Value error, name starts with a prefix reserved for service-managed
+  secrets`, and stores nothing, so a name with that prefix is only ever a managed
+  secret's (OPS-SECRET-22). Migration 0003 adds the nullable column
   and sets `integration` on every existing row whose name starts with
   `webhook-signing-key-`, compared as the first 20 characters, exactly and case
   sensitively (not with `LIKE`), so a name that holds the prefix further in, in another
-  case, or with `_` for `-` stays null; its downgrade drops the column. Issue #1650. \
-  Enforced in: `services/secrets/app/models/secret.py` (`Secret`); `services/secrets/app/schemas/secret.py` (`SecretResponse`); `services/secrets/app/services/managed.py` (`ManagedBy`, `MANAGING_SERVICES`); `services/secrets/migrations/versions/0003_secret_managed_by.py` (`upgrade`, `downgrade`) \
-  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_the_list_and_the_metadata_read_show_a_managed_secret_as_managed`, `test_an_admin_cannot_mark_a_secret_managed`, `test_the_manager_list_and_the_details_agree`); `services/secrets/tests/test_managed_by_migration.py` (`test_upgrade_marks_exactly_the_rows_whose_name_starts_with_the_prefix`, `test_downgrade_drops_the_column_and_keeps_every_row`, `test_the_prefix_is_the_one_the_integration_service_names_its_keys_with`)
+  case, or with `_` for `-` stays null; its downgrade drops the column. A row an admin
+  creates with such a name while a release without the refusal runs (after a downgrade)
+  is marked by the next upgrade. Issue #1650. \
+  Enforced in: `services/secrets/app/models/secret.py` (`Secret`); `services/secrets/app/schemas/secret.py` (`SecretResponse`, `SecretCreate`); `services/secrets/app/services/managed.py` (`ManagedBy`, `MANAGING_SERVICES`, `RESERVED_NAME_PREFIXES`, `RESERVED_NAME_REFUSAL`, `is_reserved_name`); `services/secrets/migrations/versions/0003_secret_managed_by.py` (`upgrade`, `downgrade`) \
+  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_the_list_and_the_metadata_read_show_a_managed_secret_as_managed`, `test_an_admin_cannot_mark_a_secret_managed`, `test_the_manager_list_and_the_details_agree`, `test_the_admin_create_refuses_a_name_reserved_for_managed_secrets`, `test_the_admin_create_accepts_a_name_that_only_resembles_the_prefix`); `services/secrets/tests/test_managed_by_migration.py` (`test_upgrade_marks_exactly_the_rows_whose_name_starts_with_the_prefix`, `test_downgrade_drops_the_column_and_keeps_every_row`, `test_the_prefix_is_the_one_the_integration_service_names_its_keys_with`)
 - **OPS-SECRET-21.** `GET /secrets/{secret_id}/value`, `PUT /secrets/{secret_id}`, and
   `DELETE /secrets/{secret_id}` refuse a secret whose `managed_by` is set with 409 and a
   fixed detail chosen by its manager, `This secret is managed by the integration
@@ -1585,19 +1592,29 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   allowed by decision: the list and the metadata read show the row (OPS-SECRET-20), the
   admin create cannot make one, rotation re-encrypts it with every other secret
   (OPS-SECRET-17) and its manager still reads it, and the internal routes are
-  OPS-SECRET-22 to OPS-SECRET-24. A test walks every route of the app and fails on one
-  that is not classified. Issue #1650. \
+  OPS-SECRET-22 to OPS-SECRET-24. A test walks every route the app serves, read from
+  its routes (every included router's too) and not only from its OpenAPI document, and
+  fails on one that is not classified, on a route left out of the document, and on
+  anything but a FastAPI route other than the framework's own docs routes. Issue #1650. \
   Enforced in: `services/secrets/app/services/managed.py` (`refuse_if_managed`, `managed_secret_detail`, `MANAGED_SECRET_DETAILS`, `MANAGED_SECRET_FALLBACK_DETAIL`); `services/secrets/app/routers/secrets.py` (`reveal_secret`, `update_secret`, `delete_secret`) \
-  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_every_route_of_the_app_is_classified`, `test_every_admin_route_that_takes_a_secret_id_and_is_not_a_read_is_refused`, `test_an_admin_route_refuses_a_managed_secret_and_changes_nothing`, `test_a_manage_grant_holder_is_refused_the_reveal_of_a_managed_secret`, `test_a_caller_without_manage_learns_no_more_about_a_managed_secret`, `test_the_same_routes_still_work_on_an_unmanaged_secret`, `test_rotation_reencrypts_a_managed_secret_and_its_manager_still_reads_it`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
+  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_every_route_of_the_app_is_classified`, `test_the_route_walk_sees_a_route_left_out_of_the_schema`, `test_every_admin_route_that_takes_a_secret_id_and_is_not_a_read_is_refused`, `test_an_admin_route_refuses_a_managed_secret_and_changes_nothing`, `test_a_manage_grant_holder_is_refused_the_reveal_of_a_managed_secret`, `test_a_caller_without_manage_learns_no_more_about_a_managed_secret`, `test_the_same_routes_still_work_on_an_unmanaged_secret`, `test_rotation_reencrypts_a_managed_secret_and_its_manager_still_reads_it`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
 - **OPS-SECRET-22.** `POST /internal/secrets` creates a secret a service manages: the
   fields of OPS-SECRET-1 plus a required `managed_by` from the fixed list; any other
   value, or none, is the shared 422, which names the field and never echoes the value.
-  `created_by` and `updated_by` are null (no acting user), and the answer is 201 with
+  The secret must have its manager's shape, one row per manager: for `integration` a
+  name that starts with `webhook-signing-key-` (exactly and case sensitively; the prefix
+  alone is accepted), the type `token`, and `data` with exactly the one key `hmac_key`.
+  A mismatch is the shared 422, one `value_error` item at `["body"]` whose message is
+  fixed text naming the first part that differs (`Value error, name does not start with
+  the prefix of the managing service's secrets`, `Value error, type is not the type of
+  the managing service's secrets`, or `Value error, data does not hold exactly the keys
+  of the managing service's secrets`), never the submitted value, and nothing is
+  stored. `created_by` and `updated_by` are null (no acting user), and the answer is 201 with
   the metadata. A taken name is 409 `A secret with this name already exists`, and the
   existing row, managed or not, keeps its data and its manager: nothing is overwritten
   or adopted. Issue #1650. \
-  Enforced in: `services/secrets/app/routers/internal.py` (`internal_create_managed`); `services/secrets/app/schemas/secret.py` (`InternalSecretCreate`) \
-  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_stores_a_managed_secret`, `test_internal_create_accepts_only_a_listed_manager_and_never_echoes_it`, `test_internal_create_without_a_manager_is_422`, `test_internal_create_on_a_taken_name_is_409_and_neither_overwrites_nor_adopts`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_create_managed_direct_records_the_manager`, `test_internal_create_managed_direct_taken_name_is_409`)
+  Enforced in: `services/secrets/app/routers/internal.py` (`internal_create_managed`); `services/secrets/app/schemas/secret.py` (`InternalSecretCreate`); `services/secrets/app/services/managed.py` (`MANAGED_SECRET_SHAPES`, `shape_refusal`) \
+  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_stores_a_managed_secret`, `test_internal_create_accepts_only_a_listed_manager_and_never_echoes_it`, `test_internal_create_without_a_manager_is_422`, `test_internal_create_on_a_taken_name_is_409_and_neither_overwrites_nor_adopts`, `test_internal_create_accepts_a_name_that_starts_with_the_managers_prefix`, `test_internal_create_refuses_a_name_without_the_managers_prefix`, `test_internal_create_refuses_any_type_but_the_managers`, `test_internal_create_refuses_data_without_exactly_the_managers_keys`); `services/secrets/tests/test_managed_by_migration.py` (`test_the_prefix_is_the_one_the_integration_service_names_its_keys_with`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_create_managed_direct_records_the_manager`, `test_internal_create_managed_direct_taken_name_is_409`)
 - **OPS-SECRET-23.** `DELETE /internal/secrets/{secret_id}?managed_by=<name>` removes a
   secret for the service that manages it: a missing or unlisted `managed_by` is the
   shared 422; an unknown id is 404 `Secret not found`; a secret that is unmanaged, or
@@ -1610,15 +1627,19 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   another's secret by mistake; it does not identify the caller. Issue #1650. \
   Enforced in: `services/secrets/app/routers/internal.py` (`internal_delete_managed`); `services/secrets/app/services/managed.py` (`NOT_MANAGED_BY_CALLER_DETAIL`); `services/secrets/app/services/inventory_guard.py` (`secret_in_use_http`) \
   Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_delete_removes_a_secret_its_caller_manages`, `test_internal_delete_refuses_a_secret_its_caller_does_not_manage`, `test_internal_delete_takes_only_a_listed_manager`, `test_internal_delete_of_an_unknown_id_is_404`, `test_internal_delete_keeps_a_secret_a_hypervisor_references`, `test_internal_delete_fails_closed_when_the_reference_check_cannot_answer`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_delete_managed_direct`)
-- **OPS-SECRET-24.** On both internal writes the token is checked by a dependency before
-  the body or the query is read, so a missing, empty, or wrong token is 403 `Invalid
-  internal token` (OPS-SECRET-10), never a 422, and nothing is created, removed, or
-  looked up. Both internal reveals answer `managed_by` with `{id, name, data}` and keep
-  answering a managed secret: that is how its manager reads it, and how execution reads
-  the credential of a hypervisor pointed at it before it was marked managed. No value of
-  a managed secret reaches a log line. Issue #1650. \
-  Enforced in: `services/secrets/app/routers/internal.py` (`require_internal_token`, `_reveal`); `services/secrets/app/schemas/secret.py` (`InternalSecretValueResponse`) \
-  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_without_the_token_is_403_before_the_body_is_read`, `test_internal_delete_without_the_token_is_403_before_any_lookup`, `test_internal_create_stores_a_managed_secret`, `test_internal_reveals_answer_null_for_an_unmanaged_secret`, `test_no_log_record_of_a_managed_cycle_holds_the_value`); `services/secrets/tests/test_internal_router_direct.py` (`test_require_internal_token_dependency_refuses_a_wrong_token`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`)
+- **OPS-SECRET-24.** Every internal route checks the token before FastAPI reads the
+  request body or validates the path, the query, or the body (the router's route
+  class), so a missing, empty, or wrong token is 403 `Invalid internal token`
+  (OPS-SECRET-10) for any request, a body that is not JSON, holds a lone surrogate, or
+  runs past the body limit included: never a 422 or a 413, nothing of the body is read,
+  and nothing is created, removed, or looked up. With the token, the body is judged as
+  on every route (a body that is not JSON is the shared 422 `json_invalid`, one over the
+  limit the 413 of OPS-VALID-9). Both internal reveals answer `managed_by` with `{id,
+  name, data}` and keep answering a managed secret: that is how its manager reads it,
+  and how execution reads the credential of a hypervisor pointed at it before it was
+  marked managed. No value of a managed secret reaches a log line. Issue #1650. \
+  Enforced in: `services/secrets/app/routers/internal.py` (`InternalTokenFirstRoute`, `require_internal_token`, `_reveal`); `services/secrets/app/schemas/secret.py` (`InternalSecretValueResponse`) \
+  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_without_the_token_is_403_before_the_body_is_read`, `test_internal_create_without_the_token_is_403_and_reads_nothing_of_the_body`, `test_internal_create_with_the_token_reads_the_body_and_answers_its_errors`, `test_internal_delete_without_the_token_is_403_whatever_the_path_and_query`, `test_internal_delete_without_the_token_is_403_before_any_lookup`, `test_internal_create_stores_a_managed_secret`, `test_internal_reveals_answer_null_for_an_unmanaged_secret`, `test_no_log_record_of_a_managed_cycle_holds_the_value`); `services/secrets/tests/test_internal_router_direct.py` (`test_require_internal_token_dependency_refuses_a_wrong_token`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`)
 
 **Out of scope.** Granting `view` and `manage` (`identity-and-access.md`); hypervisor
 registration and its secret check (`inventory.md`); how execution uses a hypervisor
@@ -2395,6 +2416,8 @@ IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 | 503 | `Failed to fetch device: <reason>`, `Failed to fetch template: <reason>` (HERD-authored reason: an upstream status, `unreachable (<ClassName>)`, a malformed body, or a class name) | a device check when inventory cannot answer, or answers a body that is not a JSON object | OPS-HEALTH-7 |
 | 409 | `{"error": "device_has_no_driver", "message"}` | a device check on a device with no driver | OPS-HEALTH-7 |
 | 422 | validation list | a secret body outside the schema, an empty `data`, a lone surrogate in a `data` key or value | OPS-SECRET-1, OPS-SECRET-11 |
+| 422 | validation list, `Value error, name starts with a prefix reserved for service-managed secrets` | an admin create whose name starts with a managing service's prefix | OPS-SECRET-20 |
+| 422 | validation list, one fixed `value_error` message | an internal create whose name, type, or `data` keys are not its manager's | OPS-SECRET-22 |
 | 409 | `A secret with this name already exists` | a taken secret name | OPS-SECRET-2 |
 | 404 | `Secret not found` | an unknown secret id or name, or a non-admin with no grant | OPS-SECRET-6, OPS-SECRET-8, OPS-SECRET-9, OPS-SECRET-12 |
 | 403 | `manage permission required` | reveal by a holder of `view` only | OPS-SECRET-8 |

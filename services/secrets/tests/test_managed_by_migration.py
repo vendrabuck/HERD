@@ -9,12 +9,17 @@ name in `main` that must be left alone. The rows enumerate the ways a name can b
 near the prefix without starting with it: the prefix further in, a changed case, an
 underscore or a missing character where a `LIKE` pattern would match a wildcard, and
 the prefix without its last character. Only the names that start with the exact
-prefix are marked. The Postgres run of the same file is the migration parity suite
+prefix are marked. The case decoys catch a `LIKE` form of the match only here, since
+SQLite's `LIKE` ignores ASCII case; on Postgres a `LIKE` of this prefix, which holds no
+wildcard character, marks the same rows as the `substr` comparison, so no decoy can
+tell them apart there, and the `substr` form is the one that is right on both. The
+Postgres run of the same file is the migration parity suite
 (`services/common/tests/test_migration_model_parity_live_pg.py`).
 """
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 from pathlib import Path
 
@@ -22,9 +27,18 @@ import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from app.services.managed import MANAGED_SECRET_SHAPES
 
 _MIGRATION_PATH = (
     Path(__file__).resolve().parent.parent / "migrations" / "versions" / "0003_secret_managed_by.py"
+)
+_INTEGRATION_SIGNING_KEYS = (
+    Path(__file__).resolve().parents[3]
+    / "services"
+    / "integration"
+    / "app"
+    / "services"
+    / "signing_keys.py"
 )
 
 # (name, marked by the upgrade)
@@ -97,12 +111,33 @@ def _table(engine: sa.Engine, prefix: str) -> tuple[list[str], list[tuple]]:
         return list(result.keys()), [tuple(row) for row in result]
 
 
-def test_the_prefix_is_the_one_the_integration_service_names_its_keys_with():
-    """The migration freezes the prefix (it never imports application code); this
-    pins it to the name every stored key carries, `webhook-signing-key-<id>`."""
-    source = _MIGRATION_PATH.read_text()
-    assert 'WEBHOOK_KEY_PREFIX = "webhook-signing-key-"' in source
-    assert 'WEBHOOK_KEY_MANAGER = "integration"' in source
+def _module_constant(path: Path, name: str):
+    """The literal a module-level `name = <literal>` assigns in `path`, read without
+    importing the module (another service's code is not importable here)."""
+    for node in ast.parse(path.read_text()).body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == name
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{path.name} assigns no module-level {name}")
+
+
+def test_the_prefix_is_the_one_the_integration_service_names_its_keys_with(monkeypatch):
+    """Three definitions, one per place that may not import another's code: the
+    migration's frozen prefix, the secrets service's shape for its `integration`
+    manager, and the integration service's own name prefix, manager name, and data
+    field (read from its source). All three agree."""
+    migration = _load(monkeypatch, None)
+    shape = MANAGED_SECRET_SHAPES["integration"]
+    integration_prefix = _module_constant(_INTEGRATION_SIGNING_KEYS, "SIGNING_KEY_NAME_PREFIX")
+    assert integration_prefix == "webhook-signing-key-"
+    assert migration.WEBHOOK_KEY_PREFIX == shape.name_prefix == integration_prefix
+    assert migration.WEBHOOK_KEY_MANAGER == "integration"
+    assert _module_constant(_INTEGRATION_SIGNING_KEYS, "MANAGED_BY") == "integration"
+    assert shape.data_keys == {_module_constant(_INTEGRATION_SIGNING_KEYS, "SIGNING_KEY_FIELD")}
 
 
 @pytest.mark.parametrize("schema", [None, "secrets"], ids=["no-schema", "schema"])

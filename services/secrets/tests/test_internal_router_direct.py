@@ -169,9 +169,17 @@ async def test_internal_create_managed_direct_records_the_manager(db_session, ke
     assert row.managed_by == "integration"
 
 
+def _signing_key(name: str) -> InternalSecretCreate:
+    return InternalSecretCreate(
+        name=name, type="token", data={"hmac_key": "k"}, managed_by="integration"
+    )
+
+
 async def test_internal_create_managed_direct_taken_name_is_409(db_session, keyring):
-    await _create_secret(db_session, keyring, "taken")
-    body = InternalSecretCreate(name="taken", data={"k": "v"}, managed_by="integration")
+    await internal_create_managed(
+        _signing_key("webhook-signing-key-taken"), _request(keyring), db_session
+    )
+    body = _signing_key("webhook-signing-key-taken")
     with pytest.raises(HTTPException) as exc:
         await internal_create_managed(body, _request(keyring), db_session)
     assert exc.value.status_code == 409
@@ -182,8 +190,9 @@ async def test_internal_delete_managed_direct(db_session, keyring, monkeypatch):
         return []
 
     monkeypatch.setattr(routers.internal, "find_hypervisors_referencing_secret", _none)
-    body = InternalSecretCreate(name="m", data={"k": "v"}, managed_by="integration")
-    created = await internal_create_managed(body, _request(keyring), db_session)
+    created = await internal_create_managed(
+        _signing_key("webhook-signing-key-m"), _request(keyring), db_session
+    )
     unmanaged = await _create_secret(db_session, keyring, "u")
 
     with pytest.raises(HTTPException) as exc:
