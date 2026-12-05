@@ -491,7 +491,8 @@ def test_each_broken_suite_source_is_reported():
 def test_a_dropped_or_early_gate_call_is_reported():
     real = MAKEFILE_PATH.read_text()
     oidc_header = (
-        '\t\techo "" && echo "=== OIDC-mode stack tests (gate auth switched to OIDC) ===" && \\\n'
+        '\t\t[ "$$sig" = 0 ] && echo "" && '
+        'echo "=== OIDC-mode stack tests (gate auth switched to OIDC) ===" && \\\n'
     )
     dropped = _edit(real, oidc_header + _MASTER_CALL, "")
     assert any(p.startswith("master does not call") for p in gate_problems(dropped))
