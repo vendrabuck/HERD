@@ -27,7 +27,10 @@ These tests pin, without a stack:
   the calls `self._auth_*` and `<x>.client.<method>` / `client.request` only, a path
   built in a variable counts as variable, a `params=` value that is a name is taken
   as computed, and a call that forwards `**kwargs` (the `_auth_*` wrappers) is left
-  to its callers.
+  to its callers;
+- that every budgeted row of the table is a row some request of the locustfile
+  produces, so a renamed budgeted request fails here and not only at the next nightly
+  (how the scan reads a row, and its limits, are in the comment above those tests).
 
 What these tests do NOT prove: that a real load run on a real stack stays inside the
 budgets. That is the nightly's and the gate's load step (NOT RUN here, no stack).
@@ -173,15 +176,15 @@ def test_the_verdict_table_lists_every_row_with_its_numbers():
     ("values", "expected"),
     [
         ([6, 6, 7, 6, 4], pb.FLOOR_MS),
-        ([99, 99, 99, 99, 99], pb.FLOOR_MS),
-        ([100, 100, 100, 100, 100], 150),
-        ([101, 1, 1, 500, 900], 152),
+        ([166, 166, 166, 166, 166], pb.FLOOR_MS),
+        ([167, 167, 167, 167, 167], 251),
+        ([201, 1, 1, 500, 900], 302),
         ([640, 630, 620, 530, 520], 930),
     ],
-    ids=["tiny", "just-under-the-floor", "at-the-floor", "rounded-up", "login"],
+    ids=["tiny", "just-under-the-floor", "just-over-the-floor", "rounded-up", "login"],
 )
 def test_a_budget_is_the_margin_times_the_median_but_never_below_the_floor(values, expected):
-    assert (pb.MARGIN, pb.FLOOR_MS) == (1.5, 150)
+    assert (pb.MARGIN, pb.FLOOR_MS) == (1.5, 250)
     assert pb.budget_ms(values) == expected
 
 
@@ -212,7 +215,7 @@ def test_derive_budgets_rows_with_enough_requests_in_every_run_and_lists_the_res
     }
     assert table["too_few_requests"] == {few: {"requests": [50, 50, 50, 20, 50]}}
     assert [run["id"] for run in table["runs"]] == list(runs)
-    assert (table["margin"], table["floor_ms"], table["min_requests"]) == (1.5, 150, 21)
+    assert (table["margin"], table["floor_ms"], table["min_requests"]) == (1.5, 250, 21)
     assert json.loads(pb.dump_table(table)) == table
 
 
@@ -628,9 +631,9 @@ def test_the_listener_fails_a_row_over_its_budget_by_name(listener_results):
     assert slow["same_p95"] is True
     assert (
         "ERROR",
-        "p95 over budget: GET /api/inventory/devices: p95 2000 ms, budget 150 ms (30 requests)",
+        "p95 over budget: GET /api/inventory/devices: p95 2000 ms, budget 250 ms (30 requests)",
     ) in [tuple(m) for m in slow["messages"]]
-    assert "OVER               30    2000     150  GET /api/inventory/devices" in slow["report"]
+    assert "OVER               30    2000     250  GET /api/inventory/devices" in slow["report"]
 
 
 def test_the_listener_fails_a_budgeted_row_that_recorded_nothing(listener_results):
@@ -690,15 +693,25 @@ def _scratch_checkout(tmp_path: Path, uv_status: int) -> tuple[Path, dict, Path]
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
 @pytest.mark.parametrize("uv_status", [0, 1, 3])
-@pytest.mark.parametrize("results_dir", [None, "/srv/load-results"])
+@pytest.mark.parametrize(
+    ("results_dir", "tmpdir", "expected_dir"),
+    [
+        (None, "/scratch-tmp", "/scratch-tmp/herd-load-results"),
+        (None, None, "/tmp/herd-load-results"),
+        (None, "", "/tmp/herd-load-results"),
+        ("/srv/load-results", "/scratch-tmp", "/srv/load-results"),
+    ],
+    ids=["tmpdir", "tmpdir-unset", "tmpdir-empty", "results-dir"],
+)
 def test_make_test_load_passes_the_budgets_and_a_csv_prefix_and_keeps_locust_s_status(
-    tmp_path, uv_status, results_dir
+    tmp_path, uv_status, results_dir, tmpdir, expected_dir
 ):
     root, env, calls = _scratch_checkout(tmp_path, uv_status)
-    env["TMPDIR"] = "/scratch-tmp"
+    assert "TMPDIR" not in env
+    if tmpdir is not None:
+        env["TMPDIR"] = tmpdir
     if results_dir:
         env["HERD_LOAD_RESULTS_DIR"] = results_dir
-    expected_dir = results_dir or "/scratch-tmp/herd-load-results"
     result = subprocess.run(
         ["make", "-s", "-C", str(root), "test-load"],
         env=env,
@@ -829,3 +842,189 @@ def test_every_request_with_a_variable_path_or_computed_params_names_its_stats_r
 )
 def test_the_name_scan_flags_exactly_the_unstable_calls(snippet, flagged):
     assert bool(_unstable_requests(snippet)) is flagged
+
+
+# --- Every budgeted row is one the locustfile produces ------------------------------
+#
+# Load runs in no per-PR CI job, so a budgeted request renamed in the locustfile would
+# pass every unit test and fail only the next nightly or gate ("recorded no
+# requests"). This scan reads the stats rows the locustfile can produce and fails when
+# a budgeted row is not among them. A request's row is `METHOD name`, where:
+#
+# - the method is the requester's (`_auth_get` is GET, `client.post` is POST), or, for
+#   `client.request(method, ...)`, its first argument when that is a constant, and any
+#   method when it is not;
+# - the name is its `name=` keyword when that is a string constant or a module-level
+#   string constant (`NAME = "..."` at the top of the file); else, with no `name=`, its
+#   path (a constant or a module-level constant) plus, for a `params=` dict whose keys
+#   and values are all constants, `?` and the query requests builds from it;
+# - a `<x>.request_meta["name"] = <constant>` assignment (how `_login_limited` records
+#   a 429 under LOGIN_LIMITED_NAME) produces that name under any method.
+#
+# Limits: a request whose name or path is computed (an f-string, a parameter, a local
+# variable, a call) produces no row the scan can read, so a budgeted row produced only
+# that way fails the scan even though the run would record it; give such a request a
+# constant `name=`. The scan does not know whether the code that sends a request runs
+# (a task that returns early, a class left out of the run): it proves the row can be
+# produced, not that the run produces it. Only the budgeted rows are checked; a renamed
+# `too_few_requests` row passes as a row with no budget.
+
+_METHOD_OF = {
+    "_auth_get": "GET",
+    "_auth_post": "POST",
+    "_auth_put": "PUT",
+    "_auth_delete": "DELETE",
+    "_auth_patch": "PATCH",
+}
+
+
+def _module_strings(tree: ast.Module) -> dict[str, str]:
+    strings = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            strings[node.targets[0].id] = node.value.value
+    return strings
+
+
+def _string(node: ast.AST | None, strings: dict[str, str]) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return strings.get(node.id)
+    return None
+
+
+def _produced_rows(source: str) -> set[tuple[str | None, str]]:
+    """(method, name) for every stats row the source can produce; method None is any."""
+    from urllib.parse import urlencode
+
+    tree = ast.parse(source)
+    strings = _module_strings(tree)
+    rows: set[tuple[str | None, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Attribute)
+                    and target.value.attr == "request_meta"
+                    and _string(target.slice, {}) == "name"
+                ):
+                    name = _string(node.value, strings)
+                    if name is not None:
+                        rows.add((None, name))
+            continue
+        if not (isinstance(node, ast.Call) and _is_request(node)):
+            continue
+        attr = node.func.attr
+        args = list(node.args)
+        if attr == "request":
+            method = _string(args.pop(0), {}) if args else None
+            method = method.upper() if method else None
+        else:
+            method = _METHOD_OF.get(attr, attr.upper())
+        keywords = {k.arg: k.value for k in node.keywords}
+        if "name" in keywords:
+            name = _string(keywords["name"], strings)
+        else:
+            name = _string(args[0] if args else keywords.get("url"), strings)
+            params = keywords.get("params")
+            if name is not None and params is not None:
+                if isinstance(params, ast.Dict) and all(
+                    isinstance(k, ast.Constant) and isinstance(v, ast.Constant)
+                    for k, v in zip(params.keys, params.values, strict=True)
+                ):
+                    query = urlencode(
+                        [
+                            (k.value, v.value)
+                            for k, v in zip(params.keys, params.values, strict=True)
+                        ]
+                    )
+                    name = f"{name}?{query}"
+                else:
+                    name = None
+        if name is not None:
+            rows.add((method, name))
+    return rows
+
+
+def _budgeted_rows_not_produced(source: str, keys) -> list[str]:
+    rows = _produced_rows(source)
+    missing = []
+    for key in keys:
+        method, name = key.split(" ", 1)
+        if (method, name) not in rows and (None, name) not in rows:
+            missing.append(key)
+    return missing
+
+
+def _not_produced_message(missing: list[str]) -> str:
+    return (
+        f"budgeted p95 row(s) {missing} of tests/load/p95_budgets.json are produced by no "
+        "request in tests/load/locustfile.py, so the next load run would fail them as "
+        "'recorded no requests': rename the request back, or derive the table again "
+        '(docs/LOAD_TESTING.md, "Deriving the table again")'
+    )
+
+
+def test_every_budgeted_row_is_produced_by_a_request_of_the_locustfile():
+    keys = json.loads(TABLE_PATH.read_text())["budgets"]
+    missing = _budgeted_rows_not_produced(LOCUSTFILE.read_text(), keys)
+    assert missing == [], _not_produced_message(missing)
+
+
+def test_renaming_a_budgeted_request_in_the_real_locustfile_is_caught():
+    source = LOCUSTFILE.read_text()
+    old = 'self._auth_get("/api/reservations/")'
+    assert source.count(old) == 1
+    renamed = source.replace(
+        old, 'self._auth_get("/api/reservations/", name="/api/reservations/ [list]")'
+    )
+    keys = json.loads(TABLE_PATH.read_text())["budgets"]
+    assert _budgeted_rows_not_produced(renamed, keys) == ["GET /api/reservations/"]
+    assert "rename the request back, or derive the table again" in _not_produced_message(
+        ["GET /api/reservations/"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("snippet", "key", "produced"),
+    [
+        ('self._auth_get("/api/x")', "GET /api/x", True),
+        ('self._auth_post("/api/x")', "GET /api/x", False),
+        ('self._auth_get("/api/x", name="/api/x [list]")', "GET /api/x", False),
+        ('self._auth_get("/api/x", name="/api/x [list]")', "GET /api/x [list]", True),
+        ('N = "/api/x [n]"\nself._auth_get(p, name=N)', "GET /api/x [n]", True),
+        (
+            'def f():\n    N = "/api/x [n]"\n    get(N)\nself._auth_get(p, name=N)',
+            "GET /api/x [n]",
+            False,
+        ),
+        ('P = "/api/x"\nself._auth_get(P)', "GET /api/x", True),
+        ('self._auth_get(f"/api/x/{i}")', "GET /api/x/{i}", False),
+        ('self._auth_get("/api/x", params={"limit": 50})', "GET /api/x?limit=50", True),
+        ('self._auth_get("/api/x", params={"limit": 50})', "GET /api/x", False),
+        (
+            'self._auth_post("/api/i", params={"format": "json", "dry_run": "true"})',
+            "POST /api/i?format=json&dry_run=true",
+            True,
+        ),
+        ('self._auth_get("/api/x", params=q)', "GET /api/x", False),
+        ('self.client.post("/api/auth/login", json={})', "POST /api/auth/login", True),
+        ('client.request("PUT", "/api/x")', "PUT /api/x", True),
+        ('client.request(method, "/api/x", name="/api/x")', "PUT /api/x", True),
+        ('client.request(method, "/api/x", name=n)', "PUT /api/x", False),
+        ('L = "/api/l [429]"\nresp.request_meta["name"] = L', "POST /api/l [429]", True),
+        ('resp.request_meta["name"] = "/api/l [429]"', "GET /api/l [429]", True),
+        ('resp.request_meta["other"] = "/api/l [429]"', "GET /api/l [429]", False),
+        ("self.client.get(path, headers=h, **kwargs)", "GET /api/x", False),
+    ],
+)
+def test_the_produced_row_scan_reads_exactly_the_rows_a_request_names(snippet, key, produced):
+    assert (_budgeted_rows_not_produced(snippet, [key]) == []) is produced

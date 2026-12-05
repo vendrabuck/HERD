@@ -24,12 +24,16 @@ The rule, for each stats row (`METHOD name`) present in all five runs:
   budget = max(ceil(MARGIN x the median of its five p95 values), FLOOR_MS);
 - a row with fewer requests in any run is listed under `too_few_requests` and not
   budgeted. Locust's p95 of n <= 20 requests is the slowest request, so the p95 of a
-  smaller row is one request's time, not a percentile;
+  smaller row is one request's time, not a percentile; from 21 to 40 requests it is
+  the second slowest, so the minimum is a floor on what the number means, not a
+  promise that it is a stable percentile;
 - a row missing from any of the five runs is not in the table at all.
 
-MARGIN is the owner's decision (2026-11-28). FLOOR_MS and MIN_REQUESTS come from the
-data the first table was derived from; docs/LOAD_TESTING.md, "p95 latency budgets",
-gives the numbers.
+MARGIN is the owner's decision (2026-11-28). MIN_REQUESTS comes from the five runs the
+first table was derived from, and FLOOR_MS from 40 green nightlies judged against it
+(150 ms left two rows within 7 percent of failing; at 250 ms the slowest single
+request of every row at the floor stays at or under it); docs/LOAD_TESTING.md, "p95
+latency budgets", gives the numbers.
 
 How a run is judged (`evaluate`), from the stats locust keeps for the whole run:
 
@@ -62,7 +66,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MARGIN = 1.5
-FLOOR_MS = 150
+FLOOR_MS = 250
 MIN_REQUESTS = 21
 RUNS = 5
 PERCENT = 0.95
@@ -211,7 +215,10 @@ def derive(runs: Mapping[str, Mapping[str, Row]], sources: Mapping[str, str], de
         "derived_on": derived_on,
         "rule": (
             f"budget = max(ceil({MARGIN} x median of the {RUNS} p95 values), {FLOOR_MS} ms) "
-            f"for a row with at least {MIN_REQUESTS} requests in every run"
+            f"for a row with at least {MIN_REQUESTS} requests in every run; a run fails "
+            "when a budgeted row's p95 is over its budget, whatever its request count in "
+            "that run, or when it recorded no requests; a row under too_few_requests or not in "
+            "the table at all passes"
         ),
         "margin": MARGIN,
         "floor_ms": FLOOR_MS,
@@ -389,7 +396,11 @@ def main(
         action="append",
         default=[],
         metavar="RUN_ID=PATH",
-        help="read this run's stats from a saved log or stats CSV instead of fetching it",
+        help=(
+            "read this run's stats from a saved log or stats CSV instead of fetching it; "
+            "nothing then checks that the run was a successful Nightly run (a saved log's "
+            "last locust run must still have exited 0; a CSV is not checked at all)"
+        ),
     )
     parser.add_argument("--out", type=Path, default=BUDGET_FILE, help="where to write the table")
     parser.add_argument("--date", help="the derivation date (default: today, UTC)")

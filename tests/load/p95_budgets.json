@@ -1,9 +1,9 @@
 {
   "issue": 1305,
   "derived_on": "2026-12-05",
-  "rule": "budget = max(ceil(1.5 x median of the 5 p95 values), 150 ms) for a row with at least 21 requests in every run",
+  "rule": "budget = max(ceil(1.5 x median of the 5 p95 values), 250 ms) for a row with at least 21 requests in every run; a run fails when a budgeted row's p95 is over its budget, whatever its request count in that run, or when it recorded no requests; a row under too_few_requests or not in the table at all passes",
   "margin": 1.5,
-  "floor_ms": 150,
+  "floor_ms": 250,
   "min_requests": 21,
   "runs": [
     {"id": "47543791190", "source": "run log"},
@@ -13,13 +13,13 @@
     {"id": "47401653627", "source": "run log"}
   ],
   "budgets": {
-    "GET /api/cabling/topologies?limit=50": {"requests": [30, 26, 36, 38, 23], "p95_ms": [62, 56, 78, 94, 31], "median_ms": 62, "budget_ms": 150},
-    "GET /api/inventory/devices": {"requests": [83, 88, 91, 104, 111], "p95_ms": [35, 54, 100, 51, 23], "median_ms": 51, "budget_ms": 150},
-    "GET /api/notifications/notifications/unread-count": {"requests": [26, 24, 31, 29, 33], "p95_ms": [12, 12, 16, 12, 9], "median_ms": 12, "budget_ms": 150},
-    "GET /api/reservations/": {"requests": [37, 50, 37, 42, 37], "p95_ms": [42, 34, 53, 17, 21], "median_ms": 34, "budget_ms": 150},
-    "POST /api/acl/check/batch": {"requests": [35, 41, 35, 34, 31], "p95_ms": [55, 45, 64, 31, 25], "median_ms": 45, "budget_ms": 150},
+    "GET /api/cabling/topologies?limit=50": {"requests": [30, 26, 36, 38, 23], "p95_ms": [62, 56, 78, 94, 31], "median_ms": 62, "budget_ms": 250},
+    "GET /api/inventory/devices": {"requests": [83, 88, 91, 104, 111], "p95_ms": [35, 54, 100, 51, 23], "median_ms": 51, "budget_ms": 250},
+    "GET /api/notifications/notifications/unread-count": {"requests": [26, 24, 31, 29, 33], "p95_ms": [12, 12, 16, 12, 9], "median_ms": 12, "budget_ms": 250},
+    "GET /api/reservations/": {"requests": [37, 50, 37, 42, 37], "p95_ms": [42, 34, 53, 17, 21], "median_ms": 34, "budget_ms": 250},
+    "POST /api/acl/check/batch": {"requests": [35, 41, 35, 34, 31], "p95_ms": [55, 45, 64, 31, 25], "median_ms": 45, "budget_ms": 250},
     "POST /api/auth/login": {"requests": [109, 108, 109, 103, 102], "p95_ms": [640, 630, 620, 530, 520], "median_ms": 620, "budget_ms": 930},
-    "POST /api/auth/login [429 attempt limit]": {"requests": [62, 62, 61, 66, 68], "p95_ms": [7, 6, 7, 6, 4], "median_ms": 6, "budget_ms": 150}
+    "POST /api/auth/login [429 attempt limit]": {"requests": [62, 62, 61, 66, 68], "p95_ms": [7, 6, 7, 6, 4], "median_ms": 6, "budget_ms": 250}
   },
   "too_few_requests": {
     "DELETE /api/cabling/connections/[id]": {"requests": [22, 13, 11, 13, 19]},

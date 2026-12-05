@@ -238,9 +238,30 @@ five users, so it shows the chain holds under concurrency and the flow table is
 pruned, not a throughput figure.
 Since issue #1305 `make test-load` also fails on a p95 over budget, but only for the
 seven rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
-budgets"): every other row runs too rarely in the one-minute run to have a p95 worth
-judging (fewer than 21 requests), and the six rows at the 150 ms floor are judged
-only against it, so a 50 percent slowdown of them passes.
+budgets", which has the numbers for each row from 40 green nightlies). The six rows
+at the 250 ms floor are judged only against it: an added delay fails every one of
+those runs only once it is over about 220 to 250 ms (a 2 s delay always does), and a
+slowdown only once it is large (a threefold slowdown of the device list failed 1 of
+the 40 runs, a fourfold one 5); the login, at 930 ms, needs an added 490 ms, or a
+slowdown of 1.7 times to fail half the runs.
+Busy rows with no budget, judged by nothing but request errors:
+
+- `GET /api/inventory/devices/[id]` (37 to 65 requests a run, among the most
+  requested) and `GET /api/reservations/calendar` (20 to 42 over its per-window
+  rows): #1305 gave them a fixed name, so
+  the five runs the table came from have no row under that name.
+- `GET /api/inventory/templates` (15 to 48 requests a run; under 21 in one of the
+  five runs) and `POST /api/reservations/ [create]` (8 to 28; 21 or more in only 3 of
+  40 runs): too few requests.
+- `POST /api/reservations/ [create several]` (issue #1351): added after the five runs.
+
+They can be budgeted once five green nightlies carry the `nightly-load-stats`
+artifact with the fixed names: remove the old runs' files under
+`tests/unit/fixtures/load_p95/`, then run
+`uv run python tests/load/p95_budgets.py <five run ids> --save-dir tests/unit/fixtures/load_p95`
+(docs/LOAD_TESTING.md, "Deriving the table again"). A row still enters only if it has
+21 requests in each of the five runs, so the two create rows may stay out at the
+one-minute run length.
 Missing coverage:
 
 - [MEDIUM] Topology write endpoints (update other than `LargeCanvasSaver`'s repeated
