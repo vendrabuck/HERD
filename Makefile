@@ -362,7 +362,33 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 #     freshly-validated stack at the gateway URL, `make gateway-url`); `make gate-down` stops
 #     it, and the next gate run's gate-clean purges it anyway, so every gate
 #     is still born fresh. On failure the stack is torn down as before.
-# Everything stops on first failure; failure teardown is trapped.
+# Everything stops on first failure; failure teardown is trapped. The stack line's
+# EXIT trap tears the gate stack down whenever the line ends without `ok=1`. Its INT
+# and TERM trap (one trap for both) tears it down when one of those signals reaches
+# the shell, so a SIGINT or a SIGTERM sent to the gate's process group during the line
+# tears down twice, once from that trap and once from the EXIT trap. A gate started with
+# SIGINT ignored (the detached start from a shell without job control,
+# docs/specs/DEVELOPMENT.md) has no INT trap, since a shell cannot trap a signal ignored
+# on entry: there a SIGINT tears nothing down and stops neither make nor the shell,
+# and a SIGTERM still tears down twice.
+# `teardown` is 1 from just before a teardown starts until it returns, then 2; the line
+# sets it to 0 first, so a `teardown` in the environment, where a command-line
+# `teardown=2` would put it, cannot change it. The INT and TERM trap starts a teardown
+# only when none has started (0), or when the one that just returned exited non-zero
+# (1, and `$?` on entry to the trap is not 0). _master-stack-down's commands are
+# `-`-prefixed, so it exits non-zero only when a signal cuts it short or one of its two
+# `echo` lines fails. So after any sequence of SIGINTs and SIGTERMs that stops, the last
+# teardown started runs to its end (a signal that kills a running teardown, the EXIT
+# trap's included, starts it again). One signal that reaches the shell alone once a
+# teardown has started starts no teardown of its own unless the teardown it lands on
+# failed by itself; two signals the shell handles together after a teardown has ended
+# can start one more teardown, since dash restores the earlier exit status between the
+# two traps. The rule for one signal matters because a SIGTERM to the gate's process
+# group reaches the shell twice, from the signal and from make, which sends a SIGTERM
+# it gets on to its running recipe line (a SIGINT it sends on to none): when make's
+# copy landed after the shell had begun its trap, a trap that tore down on every
+# delivery tore the stack down a third time. The tests in
+# tests/unit/test_gate_summary.py run these traps.
 
 # Set EVERYTHING_LOAD=0 (or use everything-noload) to skip the locust load
 # test. The seed still runs (the stack left behind should be usable either
@@ -423,7 +449,8 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-image-lock
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e + load ==="
-	@ok=0; trap 'if [ "$$ok" != 1 ]; then $(MAKE) _master-stack-down; fi' EXIT INT TERM; \
+	@ok=0; teardown=0; trap 'if [ "$$ok" != 1 ]; then teardown=1; $(MAKE) _master-stack-down; teardown=2; fi' EXIT; \
+		trap 'st=$$?; if [ "$$ok" != 1 ] && { [ "$$teardown" = 0 ] || { [ "$$teardown" = 1 ] && [ "$$st" != 0 ]; }; }; then teardown=1; $(MAKE) _master-stack-down; teardown=2; fi' INT TERM; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		$(MAKE) _master-stack-up && \
 		$(MAKE) _master-wait-healthy && \
