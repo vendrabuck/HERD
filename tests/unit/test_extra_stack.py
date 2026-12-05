@@ -11,22 +11,33 @@ label docker-compose.stack.yml adds, or on one that has none yet. These tests pi
 without a stack and without a Docker daemon:
 
 - docker-compose.stack.yml (the marker) names every service, volume, and network
-  of the stack's files and adds only the label (and each service's own logging
-  block), so the stack it starts runs exactly what the gate stack runs;
-- scripts/extra_stack.sh's `owned` and `gone` checks, against a STUB `docker`;
+  of the stack's files and adds only the label (on every image a service builds
+  too), each service's own logging block, and a gateway port list without the
+  plain-HTTP entry, so the stack it starts runs exactly what the gate stack runs
+  but for that one port;
+- scripts/extra_stack.sh's `owned`, `gone`, and `rmi`, against a STUB `docker`
+  that answers as Docker does (`docker ps` lists stopped containers only with
+  `-a`; image label filters are ANDed);
 - the Makefile's STACK mode through real `make` in a scratch copy of the
   checkout with that stub on PATH and DOCKER_HOST pointed at a dead socket: the
   port table for every base, the exported project, files, and harness URLs
   beating the environment and the command line, the refusals (a malformed name or
-  base, a project the marker does not cover) before any compose call, and the
-  exact compose calls of stack-up and stack-down;
+  base, a goal not in STACK_TARGETS, a project the marker does not cover) before
+  any compose call, the exact calls of stack-up and stack-down, and, over EVERY
+  target the Makefile defines, that none makes a state-changing docker or compose
+  call outside the stack's project;
+- `.env` lines in every shape compose reads give the URL make derives the port
+  compose publishes (against real `docker compose config`);
 - the base-to-port mapping covers every port the stack's files publish (the
   table in tests/unit/test_compose_ports.py), and every default is under 10000,
-  which is what makes stacks on different bases disjoint.
+  which is what makes stacks on different bases disjoint; the OIDC test lab
+  registers each base's callback;
+- no stack suite probes a loopback port at a literal number.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -40,7 +51,7 @@ import pytest
 import yaml
 
 from tests.unit.test_compose_capacity import EXPECTED_LOGGING
-from tests.unit.test_compose_ports import PUBLISHED_PORTS
+from tests.unit.test_compose_ports import PUBLISHED_PORTS, _effective_entries, _load_compose_text
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAKEFILE = REPO_ROOT / "Makefile"
@@ -78,6 +89,8 @@ LEAKY_ENV = (
     "SELENIUM_HUB",
     "CORS_ORIGINS",
     "HERD_E2E_ARTIFACT_DIR",
+    "SEED_BASE_URL",
+    "E2E_BASE_URL",
     "MAKEFLAGS",
     "MFLAGS",
 )
@@ -94,9 +107,19 @@ HAS_COMPOSE = _compose_available()
 
 
 def _makefile_value(name: str) -> str:
-    lines = [x for x in MAKEFILE.read_text().splitlines() if x.startswith(f"{name} := ")]
-    assert len(lines) == 1, (name, lines)
-    return lines[0].split(" := ", 1)[1]
+    """The value of `NAME := ...` (or `override NAME := ...`), continuation lines
+    joined."""
+    lines = MAKEFILE.read_text().splitlines()
+    found = []
+    for i, line in enumerate(lines):
+        if line.removeprefix("override ").startswith(f"{name} := "):
+            value = line.removeprefix("override ").split(" := ", 1)[1]
+            while value.endswith("\\"):
+                i += 1
+                value = value[:-1].rstrip() + " " + lines[i].strip()
+            found.append(value)
+    assert len(found) == 1, (name, found)
+    return found[0]
 
 
 def _stack_files() -> list[str]:
@@ -144,13 +167,30 @@ def _render(files: list[str], tmp_path: Path) -> dict:
 
 
 def _marker() -> dict:
-    return yaml.safe_load(MARKER.read_text())
+    return _load_compose_text(MARKER.read_text())
+
+
+# The services of the stack's files that build an image (the rest run a pulled
+# image), checked against the rendered files below.
+BUILT_SERVICES = frozenset(
+    "config restarter auth inventory reservations integration secrets acl user-profile "
+    "notifications cabling execution ai-orchestrator frontend ai-mock".split()
+)
 
 
 def test_the_marker_adds_only_the_label_and_each_services_logging():
+    """Every service gets the label and its own logging block; a service that
+    builds an image also labels the image (`build: labels:`); the gateway also gets
+    its port list without the plain-HTTP entry (pinned in test_compose_ports.py)."""
     marker = _marker()
     for name, service in marker["services"].items():
-        assert service == {"logging": EXPECTED_LOGGING, "labels": {LABEL: "true"}}, name
+        expected = {"logging": EXPECTED_LOGGING, "labels": {LABEL: "true"}}
+        if name in BUILT_SERVICES:
+            expected["build"] = {"labels": {LABEL: "true"}}
+        if name == "traefik":
+            expected["ports"] = service.get("ports")
+            assert expected["ports"], "the marker no longer replaces the gateway's ports"
+        assert service == expected, name
     for section in ("volumes", "networks"):
         for name, spec in marker[section].items():
             assert spec == {"labels": {LABEL: "true"}}, (section, name)
@@ -158,6 +198,7 @@ def test_the_marker_adds_only_the_label_and_each_services_logging():
         "x-logging",
         "x-extra-stack-label",
         "x-extra-stack-service",
+        "x-extra-stack-built-service",
         "services",
         "volumes",
         "networks",
@@ -172,6 +213,7 @@ def test_the_marker_names_every_service_volume_and_network_of_the_stack(tmp_path
     without = _render(_stack_files()[:-1], tmp_path)
     marker = _marker()
     assert set(marker["services"]) == set(without["services"])
+    assert {n for n, s in without["services"].items() if "build" in s} == BUILT_SERVICES
     assert set(marker["volumes"]) == set(without.get("volumes", {}))
     assert set(marker["networks"]) == set(without.get("networks", {})) - {"default"}
 
@@ -179,14 +221,22 @@ def test_the_marker_names_every_service_volume_and_network_of_the_stack(tmp_path
 @pytest.mark.skipif(not HAS_COMPOSE, reason="docker compose is not installed")
 def test_the_marked_stack_runs_exactly_what_the_test_stack_runs(tmp_path):
     """Every service, volume, and network of the rendered extra stack carries the
-    label, and removing it (and the marker file's own `x-` anchors, which compose
-    keeps at the top level and nothing reads) leaves the configuration of the three
-    files without the marker, unchanged."""
+    label, as does every image a service builds, and removing it (and the marker
+    file's own `x-` anchors, which compose keeps at the top level and nothing
+    reads) leaves the configuration of the three files without the marker,
+    unchanged, but for the gateway's plain-HTTP port, which the marked stack does
+    not publish."""
     files = _stack_files()
     marked = _render(files, tmp_path)
     plain = _render(files[:-1], tmp_path)
-    for key in ("x-extra-stack-label", "x-extra-stack-service"):
+    for key in ("x-extra-stack-label", "x-extra-stack-service", "x-extra-stack-built-service"):
         marked.pop(key)
+    for name, service in marked["services"].items():
+        if "build" in service:
+            assert service["build"].pop("labels") == {LABEL: "true"}, name
+    plain_gateway = plain["services"]["traefik"]["ports"]
+    assert [p["target"] for p in plain_gateway] == [80, 443, 8080]
+    plain["services"]["traefik"]["ports"] = [p for p in plain_gateway if p["target"] != 80]
     for section in ("services", "volumes", "networks"):
         for name, spec in marked[section].items():
             if section == "networks" and name == "default":
@@ -205,29 +255,38 @@ def test_the_marked_stack_runs_exactly_what_the_test_stack_runs(tmp_path):
 def _stub_docker(
     tmp_path: Path,
     *,
-    containers: list[tuple[str, str, str]] = (),
+    containers: list[tuple] = (),
     volumes: list[tuple[str, str, str]] = (),
     networks: list[tuple[str, str, str]] = (),
+    images: list[tuple[str, str, str, str]] = (),
     publish: dict[str, list[tuple[str, str]]] | None = None,
     fail: str | None = None,
     down_clears: bool = True,
 ):
-    """A fake `docker`. containers are (project, name, label value), filtered by
-    the project label the caller asks about, as Docker filters; volumes and
-    networks are (name, project label, label value), all listed, as Docker lists
-    them. `docker ps --filter publish=<port>` answers from `publish` (port to
-    (project, name)). `docker compose config` prints `name: $COMPOSE_PROJECT_NAME`,
+    """A fake `docker` that answers as Docker does. containers are (project, name,
+    label value) or (project, name, label value, "exited"): `docker ps` lists the
+    running ones of the project the caller filters on, `docker ps -a` every one.
+    volumes and networks are (name, project label, label value), all listed, as
+    Docker lists them. images are (id, repository:tag, project label, label value):
+    `docker image ls` prints `<id>|<repository:tag>` for those matching EVERY label
+    filter (Docker ANDs them), and `docker image rm <ref>` removes the one named by
+    reference or id. `docker ps --filter publish=<port>` answers from `publish` (port
+    to (project, name)). `docker compose config` prints `name: $COMPOSE_PROJECT_NAME`,
     so a test sees the project make exported. A `compose ... down` empties the
-    three lists unless down_clears is false. `fail` names a subcommand (ps,
-    volume, network) that exits 1. Every call is recorded in calls.log."""
+    containers, volumes, and networks (never the images: `down` without `--rmi`
+    keeps them) unless down_clears is false. `fail` names a subcommand (ps, volume,
+    network, image) that exits 1. Every call is recorded in calls.log as its
+    arguments, and in env.log as `<COMPOSE_PROJECT_NAME>|<COMPOSE_FILE>|<arguments>`."""
     stub_dir = tmp_path / "stub"
     bin_dir = stub_dir / "bin"
     bin_dir.mkdir(parents=True)
-    (stub_dir / "containers").write_text("".join(f"{p}|{n}|{v}\n" for p, n, v in containers))
+    rows = [(*c, "running")[:4] for c in containers]
+    (stub_dir / "containers").write_text("".join(f"{p}|{n}|{v}|{s}\n" for p, n, v, s in rows))
     (stub_dir / "volumes").write_text("".join(f"{n}|{p}|{v}\n" for n, p, v in volumes))
     (stub_dir / "networks").write_text("".join(f"{n}|{p}|{v}\n" for n, p, v in networks))
-    for port, rows in (publish or {}).items():
-        (stub_dir / f"publish-{port}").write_text("".join(f"{p}|{n}|\n" for p, n in rows))
+    (stub_dir / "images").write_text("".join(f"{i}|{r}|{p}|{v}\n" for i, r, p, v in images))
+    for port, held in (publish or {}).items():
+        (stub_dir / f"publish-{port}").write_text("".join(f"{p}|{n}|\n" for p, n in held))
     clear = ': > "$d/containers"; : > "$d/volumes"; : > "$d/networks"' if down_clears else ":"
     stub = bin_dir / "docker"
     stub.write_text(
@@ -236,11 +295,14 @@ def _stub_docker(
             #!/bin/sh
             d="{stub_dir}"
             echo "$*" >> "$d/calls.log"
+            echo "$COMPOSE_PROJECT_NAME|$COMPOSE_FILE|$*" >> "$d/env.log"
             [ "$1" = "{fail or "none"}" ] && exit 1
             case "$1" in
                 ps)
+                    all=no
                     for arg in "$@"; do
                         case "$arg" in
+                            -a|--all) all=yes ;;
                             publish=*)
                                 f="$d/publish-${{arg#publish=}}"
                                 [ -f "$f" ] && cat "$f"
@@ -251,13 +313,38 @@ def _stub_docker(
                                 ;;
                         esac
                     done
-                    while IFS='|' read -r p n v; do
-                        [ "$p" = "$project" ] && echo "$n|$v"
+                    while IFS='|' read -r p n v s; do
+                        [ "$p" = "$project" ] || continue
+                        [ "$all" = yes ] || [ "$s" = running ] || continue
+                        echo "$n|$v"
                     done < "$d/containers"
                     exit 0
                     ;;
                 volume) cat "$d/volumes"; exit 0 ;;
                 network) cat "$d/networks"; exit 0 ;;
+                image)
+                    if [ "$2" = rm ]; then
+                        ref="$3"
+                        grep -v -e "^$ref|" -e "^[^|]*|$ref|" "$d/images" > "$d/images.new"
+                        mv "$d/images.new" "$d/images"
+                        exit 0
+                    fi
+                    want_project=""; want_label=""
+                    for arg in "$@"; do
+                        case "$arg" in
+                            label=com.docker.compose.project=*)
+                                want_project="${{arg#label=com.docker.compose.project=}}" ;;
+                            label=herd.extra-stack=*)
+                                want_label="${{arg#label=herd.extra-stack=}}" ;;
+                        esac
+                    done
+                    while IFS='|' read -r i r p v; do
+                        [ -n "$want_project" ] && [ "$p" != "$want_project" ] && continue
+                        [ -n "$want_label" ] && [ "$v" != "$want_label" ] && continue
+                        echo "$i|$r"
+                    done < "$d/images"
+                    exit 0
+                    ;;
                 compose)
                     case " $* " in
                         *" config "*) echo "name: $COMPOSE_PROJECT_NAME"; exit 0 ;;
@@ -275,6 +362,10 @@ def _stub_docker(
     env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
     env["DOCKER_HOST"] = DEAD_DOCKER_HOST
     return env, stub_dir / "calls.log"
+
+
+def _images_left(calls: Path) -> list[str]:
+    return (calls.parent / "images").read_text().splitlines()
 
 
 def _calls(calls: Path) -> list[str]:
@@ -305,6 +396,37 @@ MARKED = "true"
         ),
         ({"containers": [("herd-x", "herd-x-auth-1", "")]}, 1, "container herd-x-auth-1"),
         ({"containers": [("herd-x", "herd-x-auth-1", "false")]}, 1, "container herd-x-auth-1"),
+        # A stopped container is the project's too (`down` removes it).
+        (
+            {"containers": [("herd-x", "herd-x-auth-1", "", "exited")]},
+            1,
+            "container herd-x-auth-1",
+        ),
+        # A project with nothing left but the images it built: a gate's after
+        # `make gate-down`, say. Its images are not the extra stack's to remove.
+        (
+            {"images": [("sha256:aa", "herd-x-auth:latest", "herd-x", "")]},
+            1,
+            "image herd-x-auth:latest",
+        ),
+        (
+            {
+                "images": [
+                    ("sha256:aa", "herd-x-auth:latest", "herd-x", MARKED),
+                    ("sha256:bb", "<none>:<none>", "herd-x", ""),
+                ]
+            },
+            1,
+            "image sha256:bb",
+        ),
+        (
+            {
+                "containers": [("herd-x", "herd-x-auth-1", MARKED, "exited")],
+                "images": [("sha256:aa", "herd-x-auth:latest", "herd-x", MARKED)],
+            },
+            0,
+            None,
+        ),
         (
             {
                 "containers": [
@@ -330,6 +452,7 @@ MARKED = "true"
                     ("herd-xpostgres", "", ""),
                 ],
                 "networks": [("herd-x-net", "", ""), ("bridge", "", "")],
+                "images": [("sha256:cc", "herd-x2-auth:latest", "herd-x2", "")],
             },
             0,
             None,
@@ -348,7 +471,7 @@ def test_owned_accepts_only_a_fully_marked_or_empty_project(tmp_path, objects, r
         assert f"its {named} has no {LABEL}=true label" in result.stdout
 
 
-@pytest.mark.parametrize("failing", ["ps", "volume", "network"])
+@pytest.mark.parametrize("failing", ["ps", "volume", "network", "image"])
 @pytest.mark.parametrize("mode", ["owned", "gone"])
 def test_docker_that_cannot_answer_is_a_distinct_failure(tmp_path, failing, mode):
     env, _ = _stub_docker(tmp_path, fail=failing)
@@ -360,9 +483,14 @@ def test_docker_that_cannot_answer_is_a_distinct_failure(tmp_path, failing, mode
 def test_gone_lists_every_leftover_and_fails(tmp_path):
     env, _ = _stub_docker(
         tmp_path,
-        containers=[("herd-x", "herd-x-selenium-1", MARKED)],
+        containers=[("herd-x", "herd-x-selenium-1", MARKED, "exited")],
         volumes=[("herd-x_postgres-data", "herd-x", MARKED), ("other_v", "other", "")],
         networks=[("herd-x_herd-net", "herd-x", MARKED)],
+        images=[
+            ("sha256:aa", "herd-x-auth:latest", "herd-x", MARKED),
+            ("sha256:bb", "herd-x-config:latest", "herd-x", ""),
+            ("sha256:cc", "other-auth:latest", "other", MARKED),
+        ],
     )
     result = _owner(env, "gone", "herd-x")
     assert result.returncode == 1
@@ -370,6 +498,35 @@ def test_gone_lists_every_leftover_and_fails(tmp_path):
         "Left behind by compose project herd-x: container herd-x-selenium-1",
         "Left behind by compose project herd-x: volume herd-x_postgres-data",
         "Left behind by compose project herd-x: network herd-x_herd-net",
+        "Left behind by compose project herd-x: image herd-x-auth:latest",
+        "Left behind by compose project herd-x: image herd-x-config:latest",
+    ]
+
+
+def test_rmi_removes_only_the_images_with_both_labels(tmp_path):
+    """The stack's built images go; an image of the project without the marker
+    (one a gate or `make up` built under the same name), another project's marked
+    image, and a pulled image stay. A dangling marked image is removed by its id."""
+    env, calls = _stub_docker(
+        tmp_path,
+        images=[
+            ("sha256:aa", "herd-x-auth:latest", "herd-x", MARKED),
+            ("sha256:dd", "<none>:<none>", "herd-x", MARKED),
+            ("sha256:bb", "herd-x-config:latest", "herd-x", ""),
+            ("sha256:cc", "herd-x2-auth:latest", "herd-x2", MARKED),
+            ("sha256:ee", "postgres:16", "", ""),
+        ],
+    )
+    result = _owner(env, "rmi", "herd-x")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [c for c in _calls(calls) if c.startswith("image rm")] == [
+        "image rm herd-x-auth:latest",
+        "image rm sha256:dd",
+    ]
+    assert _images_left(calls) == [
+        "sha256:bb|herd-x-config:latest|herd-x|",
+        "sha256:cc|herd-x2-auth:latest|herd-x2|true",
+        "sha256:ee|postgres:16||",
     ]
 
 
@@ -386,6 +543,8 @@ def test_gone_is_silent_when_nothing_is_left(tmp_path):
         ("owned",),
         ("check", "herd-x"),
         ("owned", "herd-x", "extra"),
+        ("rmi",),
+        ("rmi", "a b"),
         ("owned", ""),
         ("owned", "Herd"),
         ("owned", "-x"),
@@ -451,21 +610,28 @@ PRINTED = (
     "SELENIUM_HUB",
     "CORS_ORIGINS",
     "HERD_E2E_ARTIFACT_DIR",
+    "SEED_BASE_URL",
+    "E2E_BASE_URL",
 )
 
 
 def _recipe_environment(root: Path, env, *args: str) -> dict[str, str]:
     """The environment a recipe of the checkout's Makefile sees, plus the make-level
-    GATEWAY_URL and POSTGRES_HOST_PORT, from a scratch target in a second makefile."""
+    GATEWAY_URL and POSTGRES_HOST_PORT, from a scratch target in a second makefile.
+    The scratch target runs as a prerequisite of `gateway-url` (a goal STACK
+    allows), so the goal list make judges is the Makefile's own."""
     (root / "print.mk").write_text(
-        "_test-print:\n"
+        "gateway-url: _test-print\n_test-print:\n"
         + "".join(f"\t@echo '{name}='\"$${name}\"\n" for name in PRINTED)
         + "\t@echo 'GATEWAY_URL=$(GATEWAY_URL)'\n"
         + "\t@echo 'POSTGRES_HOST_PORT=$(POSTGRES_HOST_PORT)'\n"
     )
-    result = _make(root, env, "-f", "Makefile", "-f", "print.mk", *args, "_test-print")
+    result = _make(root, env, "-f", "Makefile", "-f", "print.mk", *args, "gateway-url")
     assert result.returncode == 0, result.stdout + result.stderr
-    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+    printed = result.stdout.splitlines()
+    seen = dict(line.split("=", 1) for line in printed[:-1])
+    assert printed[-1] == seen["GATEWAY_URL"], printed
+    return seen
 
 
 def _stack_files_value() -> str:
@@ -504,6 +670,8 @@ def test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack(tmp_pat
         "SELENIUM_HUB": f"http://localhost:{base + 4444}/wd/hub",
         "CORS_ORIGINS": url,
         "HERD_E2E_ARTIFACT_DIR": f"{os.environ.get('TMPDIR') or '/tmp'}/herd-e2e-artifacts-herd-x",
+        "SEED_BASE_URL": f"{url}/api",
+        "E2E_BASE_URL": "https://traefik",
         "GATEWAY_URL": url,
         "POSTGRES_HOST_PORT": str(base + 5433),
     }
@@ -523,6 +691,9 @@ def test_the_environment_and_the_command_line_cannot_redirect_a_stack(tmp_path):
         NATS_URL_HOST="nats://elsewhere:4222",
         SELENIUM_HUB="http://elsewhere:4444/wd/hub",
         HERD_GATEWAY_HTTPS_PORT="443",
+        CORS_ORIGINS="https://elsewhere",
+        SEED_BASE_URL="https://elsewhere/api",
+        E2E_BASE_URL="https://elsewhere",
     )
     seen = _recipe_environment(
         root,
@@ -533,6 +704,9 @@ def test_the_environment_and_the_command_line_cannot_redirect_a_stack(tmp_path):
         "COMPOSE_FILE=docker-compose.yml",
         "HERD_GATEWAY_HTTPS_PORT=443",
         "POSTGRES_PORT=5433",
+        "CORS_ORIGINS=https://elsewhere",
+        "SEED_BASE_URL=https://elsewhere/api",
+        "E2E_BASE_URL=https://elsewhere",
     )
     assert seen["COMPOSE_PROJECT_NAME"] == "herd-x"
     assert seen["COMPOSE_FILE"] == _stack_files_value()
@@ -542,6 +716,9 @@ def test_the_environment_and_the_command_line_cannot_redirect_a_stack(tmp_path):
     assert seen["E2E_HOST_BASE_URL"] == "https://localhost:20443"
     assert seen["NATS_URL_HOST"] == "nats://localhost:24222"
     assert seen["SELENIUM_HUB"] == "http://localhost:24444/wd/hub"
+    assert seen["CORS_ORIGINS"] == "https://localhost:20443"
+    assert seen["SEED_BASE_URL"] == "https://localhost:20443/api"
+    assert seen["E2E_BASE_URL"] == "https://traefik"
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
@@ -551,6 +728,7 @@ def test_without_stack_nothing_is_exported_for_a_stack(tmp_path):
     seen = _recipe_environment(root, env)
     assert seen["COMPOSE_PROJECT_NAME"] == seen["COMPOSE_FILE"] == ""
     assert seen["CORS_ORIGINS"] == seen["HERD_E2E_ARTIFACT_DIR"] == ""
+    assert seen["SEED_BASE_URL"] == seen["E2E_BASE_URL"] == ""
     assert seen["HERD_GATEWAY_HTTPS_PORT"] == ""
     assert seen["GATEWAY_URL"] == "https://localhost"
     assert _calls(calls) == []
@@ -688,19 +866,50 @@ def test_stack_down_removes_exactly_the_project_and_proves_it(tmp_path):
         tmp_path,
         containers=[
             ("herd-x", "herd-x-traefik-1", MARKED),
-            ("herd-x", "herd-x-selenium-1", MARKED),
+            ("herd-x", "herd-x-selenium-1", MARKED, "exited"),
         ],
         volumes=[("herd-x_postgres-data", "herd-x", MARKED)],
         networks=[("herd-x_herd-net", "herd-x", MARKED)],
+        images=[
+            ("sha256:aa", "herd-x-auth:latest", "herd-x", MARKED),
+            ("sha256:cc", "herd-x2-auth:latest", "herd-x2", MARKED),
+            ("sha256:ee", "postgres:16", "", ""),
+        ],
     )
     result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", "stack-down")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert _compose_calls(calls) == [
-        f"{STACK_COMPOSE_CALL} --profile e2e down -v --remove-orphans --rmi local"
+    assert _compose_calls(calls) == [f"{STACK_COMPOSE_CALL} --profile e2e down -v --remove-orphans"]
+    assert [c for c in _calls(calls) if c.startswith("image rm")] == ["image rm herd-x-auth:latest"]
+    assert _images_left(calls) == [
+        "sha256:cc|herd-x2-auth:latest|herd-x2|true",
+        "sha256:ee|postgres:16||",
     ]
-    assert "extra stack herd-x removed: no container, volume, or network of it is left" in (
-        result.stdout
+    assert (
+        "extra stack herd-x removed: no container, volume, network, or image of it is left"
+        in result.stdout
     )
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_stack_down_never_removes_the_images_of_a_project_it_did_not_start(tmp_path):
+    """A project with no container, volume, or network left but with images it built
+    (the gate project after `make gate-down`) is refused before any call that
+    changes something: no `down`, no `image rm`."""
+    root = _checkout(tmp_path)
+    env, calls = _stub_docker(
+        tmp_path,
+        images=[
+            ("sha256:aa", "herd-public-gate-auth:latest", "herd-public-gate", ""),
+            ("sha256:bb", "herd-public-gate-config:latest", "herd-public-gate", ""),
+        ],
+    )
+    result = _make(root, env, "STACK=herd-public-gate", "STACK_PORT_BASE=10000", "stack-down")
+    assert result.returncode != 0
+    assert "its image herd-public-gate-auth:latest has no herd.extra-stack=true label" in (
+        result.stderr
+    )
+    assert not [c for c in _calls(calls) if c.startswith(("compose", "image rm"))]
+    assert len(_images_left(calls)) == 2
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
@@ -712,6 +921,23 @@ def test_stack_down_fails_when_something_of_the_stack_is_left(tmp_path):
     result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", "stack-down")
     assert result.returncode != 0
     assert "Left behind by compose project herd-x: volume herd-x_postgres-data" in result.stdout
+    assert "removed" not in result.stdout
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_stack_down_fails_when_an_image_of_the_stack_is_left(tmp_path):
+    """The docs promise the stack's images are removed: an image of the project
+    that `rmi` could not remove fails the target."""
+    root = _checkout(tmp_path)
+    env, calls = _stub_docker(
+        tmp_path, images=[("sha256:aa", "herd-x-auth:latest", "herd-x", MARKED)]
+    )
+    stub = calls.parent / "bin" / "docker"
+    removal = 'if [ "$2" = rm ]; then'
+    stub.write_text(stub.read_text().replace(removal, f"{removal} exit 0;"))
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", "stack-down")
+    assert result.returncode != 0
+    assert "Left behind by compose project herd-x: image herd-x-auth:latest" in result.stdout
     assert "removed" not in result.stdout
 
 
@@ -765,14 +991,18 @@ def _stack_port_map() -> dict[str, int]:
 
 
 def test_the_base_moves_every_port_the_stacks_files_publish():
-    """The mapping names each port variable of the four files exactly once, with
-    that variable's default; a port added to the stack's files without a STACK
-    mapping would keep its default on every extra stack and collide."""
-    files = set(_stack_files())
+    """The mapping names each port variable the four files publish exactly once,
+    with that variable's default; a port added to the stack's files without a STACK
+    mapping would keep its default on every extra stack and collide. The one
+    mapped variable the stack does not publish is the gateway's plain-HTTP port
+    (the marker drops that entry): base+80 stays reserved, and the gateway ports
+    guard still checks it, so `.env`'s value can never make stack-up ask about 80."""
+    effective = _effective_entries(_stack_files())
     published = {
-        var: default for (path, _, _), (_, var, default) in PUBLISHED_PORTS.items() if path in files
+        var: default for key, (_, var, default) in PUBLISHED_PORTS.items() if key in effective
     }
-    assert _stack_port_map() == published
+    assert "HERD_GATEWAY_HTTP_PORT" not in published
+    assert _stack_port_map() == {**published, "HERD_GATEWAY_HTTP_PORT": 80}
 
 
 def test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint():
@@ -787,3 +1017,413 @@ def test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint():
     assert max(bases) + max(defaults) <= 65535
     every = [b + d for b in (0, *bases) for d in defaults]
     assert len(every) == len(set(every))
+
+
+# -- STACK runs only the targets that act on the stack ------------------------
+
+# The targets STACK allows, each because every docker and compose call it makes
+# (its recipe, its prerequisites, its sub-makes, and the test code it runs) acts on
+# the stack's own project: stack-up and stack-down through STACK_COMPOSE; down,
+# logs, test-e2e (and _test-e2e-run, test-e2e-seeded's sub-make), test-e2e-stop,
+# migrate and migrate-<svc> through a bare `docker compose`, which takes the
+# exported COMPOSE_PROJECT_NAME and COMPOSE_FILE; gateway-url, the test suites,
+# and the seeds through the exported URLs (their test code's `docker compose` is
+# bare too). The test below proves it for each with a stub docker, and that every
+# other target is refused before Docker is asked anything.
+ALLOWED_UNDER_STACK = frozenset(
+    {
+        "stack-up",
+        "stack-down",
+        "gateway-url",
+        "down",
+        "logs",
+        "test-contract",
+        "test-integration",
+        "test-smoke",
+        "test-e2e",
+        "test-e2e-seeded",
+        "_test-e2e-run",
+        "test-e2e-stop",
+        "test-load",
+        "seed",
+        "seed-frr",
+        "seed-nos",
+        "migrate",
+        *(f"migrate-{svc}" for svc in _makefile_value("DB_SERVICES").split()),
+    }
+)
+REFUSAL = "does not work with"
+
+# Docker calls that only read.
+READ_ONLY_DOCKER = {"ps", "inspect", "version", "info", "images"}
+READ_ONLY_SUBCOMMAND = {("volume", "ls"), ("network", "ls"), ("image", "ls"), ("image", "inspect")}
+READ_ONLY_COMPOSE = {"config", "ps", "logs", "images", "version", "ls", "top", "port"}
+COMPOSE_VALUE_OPTIONS = {
+    "-p",
+    "--project-name",
+    "-f",
+    "--file",
+    "--profile",
+    "--env-file",
+    "--project-directory",
+    "--ansi",
+    "--progress",
+}
+
+
+def _stray_call(line: str, project: str) -> str | None:
+    """None when one recorded docker call (`<COMPOSE_PROJECT_NAME>|<COMPOSE_FILE>|
+    <arguments>`) only reads, or changes state only in `project` with the marker
+    file among its compose files; otherwise the reason it does not."""
+    env_project, env_files, args = line.split("|", 2)
+    words = args.split()
+    if not words:
+        return "an empty docker call"
+    if words[0] in READ_ONLY_DOCKER or tuple(words[:2]) in READ_ONLY_SUBCOMMAND:
+        return None
+    if words[0] != "compose":
+        return f"`docker {args}` is not scoped to any compose project"
+    named_project, files, subcommand, i = None, [], None, 1
+    while i < len(words):
+        word = words[i]
+        if word in COMPOSE_VALUE_OPTIONS:
+            if word in ("-p", "--project-name"):
+                named_project = words[i + 1]
+            elif word in ("-f", "--file"):
+                files.append(words[i + 1])
+            i += 2
+            continue
+        if not word.startswith("-"):
+            subcommand = word
+            break
+        i += 1
+    if subcommand in READ_ONLY_COMPOSE:
+        return None
+    acted_on = named_project or env_project
+    file_list = files or [f for f in env_files.split(":") if f]
+    if acted_on != project:
+        return f"`docker {args}` acts on project {acted_on or '(none)'}"
+    if "docker-compose.stack.yml" not in file_list:
+        return f"`docker {args}` reads {file_list}, without the extra-stack marker"
+    return None
+
+
+def _every_target(tmp_path: Path) -> list[str]:
+    """Every target the Makefile defines, from make's own database (generated
+    targets such as migrate-<svc> included), read without STACK."""
+    root = _checkout(tmp_path / "list")
+    env, _ = _stub_docker(tmp_path / "list")
+    result = subprocess.run(
+        ["make", "-pRrq", "-C", str(root), "-f", "Makefile", "__herd_no_such_goal__"],
+        env={**env, "HERD_BUILD": "test", "HERD_BUILD_DATE": ""},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    targets, in_files, skip_next = [], False, False
+    for line in result.stdout.splitlines():
+        if line.startswith("# Files"):
+            in_files = True
+            continue
+        if line.startswith(("# files hash-table stats", "# Finished Make data base")):
+            in_files = False
+        if not in_files or not line or line.startswith(("#", "\t")):
+            skip_next = skip_next or line == "# Not a target:"
+            continue
+        match = re.match(r"^([^:=\s]+):(?!=)", line)
+        if match and not skip_next and not match.group(1).startswith("."):
+            targets.append(match.group(1))
+        skip_next = False
+    assert len(targets) > 100 and {"help", "everything", "stack-up"} <= set(targets), targets
+    return sorted(set(targets))
+
+
+def _stub_tool(env: dict, calls: Path, name: str) -> None:
+    """A stub `name` on the stub docker's PATH that records its call and succeeds,
+    so a target's recipe runs to its end without running a suite or a seed."""
+    tool = calls.parent / "bin" / name
+    tool.write_text(f'#!/bin/sh\necho "{name} $*" >> "{calls.parent}/tools.log"\nexit 0\n')
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_every_target_under_stack_is_refused_or_acts_only_on_the_stack(tmp_path):
+    """Every target the Makefile defines, read from the Makefile itself (so a target
+    added later is covered without editing this test), run under STACK through
+    real make with a stub docker: it is refused at parse time, with no docker call
+    at all, or every state-changing docker or compose call it makes names the
+    stack's project and the marker file. The targets that run are exactly
+    ALLOWED_UNDER_STACK, so a new target is refused until someone lists it."""
+    targets = _every_target(tmp_path)
+    root = _checkout(tmp_path / "run", dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
+    (root / "tests" / "load").mkdir(parents=True)
+    ran, problems = set(), []
+    for target in targets:
+        work = tmp_path / "calls" / target
+        env, calls = _stub_docker(work)
+        for tool in ("uv", "npm", "curl"):
+            _stub_tool(env, calls, tool)
+        result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", target)
+        recorded = (calls.parent / "env.log").read_text().splitlines() if calls.exists() else []
+        if REFUSAL in result.stderr:
+            if recorded:
+                problems.append(f"{target}: refused only after docker calls {recorded}")
+            continue
+        ran.add(target)
+        problems.extend(
+            f"{target}: {reason}"
+            for reason in (_stray_call(line, "herd-x") for line in recorded)
+            if reason
+        )
+    assert problems == []
+    assert ran == ALLOWED_UNDER_STACK
+
+
+@pytest.mark.parametrize(
+    ("line", "stray"),
+    [
+        ("||ps -a --filter label=x", False),
+        ("||volume ls --format x", False),
+        ("||image ls --filter label=x", False),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --profile e2e down", False),
+        ("|a.yml|compose -p herd-x -f a.yml -f docker-compose.stack.yml up -d", False),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose config", False),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose -p herd-public-gate down -v", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose -f docker-compose.yml up -d", True),
+        ("herd-public-gate|a.yml:docker-compose.stack.yml|compose exec auth sh", True),
+        ("herd-x|docker-compose.yml|compose --profile e2e down", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|image prune -f", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|image rm herd-x-auth", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|run --rm alpine true", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|network connect n c", True),
+    ],
+)
+def test_the_stray_call_judge_reads_project_files_and_subcommand(line, stray):
+    """The enumeration test's judge, both directions: a scoped or read-only call
+    passes, a call on another project, without the marker, or outside compose fails."""
+    assert (_stray_call(line, "herd-x") is not None) is stray
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("goals", "named"),
+    [
+        ((), "help"),
+        (("stack-up", "gate-down"), "gate-down"),
+        (("gate-down", "stack-down"), "gate-down"),
+        (("test-contract", "master-clean", "nos-down"), "master-clean nos-down"),
+    ],
+)
+def test_no_goal_and_every_goal_of_a_list_are_judged(tmp_path, goals, named):
+    """`make` with no goal runs help, which STACK does not allow, and one refused goal
+    in a list refuses the whole run before Docker is asked anything."""
+    root = _checkout(tmp_path)
+    env, calls = _stub_docker(tmp_path)
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", *goals)
+    assert result.returncode != 0
+    assert f"STACK=herd-x {REFUSAL} {named} (" in result.stderr
+    assert "the targets that work with STACK: stack-up stack-down gateway-url" in result.stderr
+    assert _calls(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check(tmp_path):
+    root = _checkout(tmp_path)
+    env, calls = _stub_docker(tmp_path, **FOREIGN)
+    widened = _make(
+        root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", "STACK_TARGETS=gate-down", "gate-down"
+    )
+    assert widened.returncode != 0 and f"{REFUSAL} gate-down" in widened.stderr
+    skipped = _make(
+        root,
+        env,
+        "STACK=herd-public-gate",
+        "STACK_PORT_BASE=10000",
+        "STACK_OWNER_CHECK=",
+        "STACK_REFUSED=",
+        "stack-down",
+    )
+    assert skipped.returncode != 0
+    assert "Refusing to act on compose project herd-public-gate" in skipped.stderr
+    assert not [c for c in _calls(calls) if c.startswith("compose")]
+
+
+# -- `.env` read the way compose reads it ---------------------------------------
+
+
+@pytest.mark.skipif(not (HAS_MAKE and HAS_COMPOSE), reason="make or docker compose missing")
+@pytest.mark.parametrize(
+    "dotenv",
+    [
+        "HERD_GATEWAY_HTTPS_PORT=18443\n",
+        "  HERD_GATEWAY_HTTPS_PORT=18443\n",
+        "\tHERD_GATEWAY_HTTPS_PORT=18443\n",
+        "HERD_GATEWAY_HTTPS_PORT = 18443\n",
+        "HERD_GATEWAY_HTTPS_PORT: 18443\n",
+        "HERD_GATEWAY_HTTPS_PORT:18443\n",
+        "export HERD_GATEWAY_HTTPS_PORT=18443\n",
+        "export  HERD_GATEWAY_HTTPS_PORT = 18443\n",
+        'HERD_GATEWAY_HTTPS_PORT="18443"\n',
+        "HERD_GATEWAY_HTTPS_PORT='18443' # a comment\n",
+        "HERD_GATEWAY_HTTPS_PORT= 18443 \n",
+        "HERD_GATEWAY_HTTPS_PORT=18443\nHERD_GATEWAY_HTTPS_PORT=28443\n",
+        "HERD_GATEWAY_HTTPS_PORT=28443\n  HERD_GATEWAY_HTTPS_PORT: 18443\n",
+        "HERD_GATEWAY_HTTPS_PORT=08443\n",
+        "HERD_GATEWAY_HTTPS_PORT=0443\n",
+        "HERD_GATEWAY_HTTPS_PORT=\n",
+        "HERD_GATEWAY_HTTPS_PORTS=18443\n",
+        "# HERD_GATEWAY_HTTPS_PORT=18443\n",
+        "HERD_GATEWAY_BIND: 192.0.2.10\nHERD_GATEWAY_HTTPS_PORT : 18443\n",
+    ],
+)
+def test_make_reads_a_dotenv_port_as_compose_publishes_it(tmp_path, dotenv):
+    """For each `.env` shape compose reads, the URL `make gateway-url` derives has
+    the host and port that real `docker compose config` publishes the gateway's
+    HTTPS entry on; a port compose reads with leading zeros (08443 is 8443, 0443 is
+    443) is written without them, and 443 is written as no port at all."""
+    root = _checkout(tmp_path, dotenv=dotenv)
+    env, _ = _stub_docker(tmp_path)
+    made = _make(root, env, "gateway-url")
+    assert made.returncode == 0, made.stderr
+    result = subprocess.run(
+        [
+            REAL_DOCKER,
+            "compose",
+            "--env-file",
+            str(root / ".env"),
+            "-p",
+            "herd-dotenv-test",
+            "-f",
+            str(REPO_ROOT / "docker-compose.yml"),
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=REPO_ROOT,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "DOCKER_HOST": DEAD_DOCKER_HOST,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    (https,) = [
+        p for p in json.loads(result.stdout)["services"]["traefik"]["ports"] if p["target"] == 443
+    ]
+    host = "localhost" if https["host_ip"] == "0.0.0.0" else https["host_ip"]
+    port = int(https["published"])
+    assert made.stdout.strip() == f"https://{host}" + ("" if port == 443 else f":{port}")
+
+
+# -- the OIDC test lab --------------------------------------------------------
+
+
+def test_the_oidc_lab_registers_each_extra_stack_bases_callback():
+    """dex.yaml registers the callback at https://localhost and, in its templated
+    block for HERD_GATEWAY_BIND, at that address, each on the default HTTPS port
+    and on base+443 for every STACK_PORT_BASE, so OIDC sign-in works on an extra
+    stack whose gateway URL carries its port. Read unrendered: the template
+    actions are comments, the templated entries literal strings."""
+    dex = REPO_ROOT / "infra" / "oidc-test" / "dex.yaml"
+    (client,) = yaml.safe_load(dex.read_text())["staticClients"]
+    ports = ["", *(f":{int(b) + 443}" for b in _makefile_value("STACK_PORT_BASES").split())]
+    path = "/api/auth/oidc/callback"
+    assert client["redirectURIs"] == [
+        *(f"https://localhost{port}{path}" for port in ports),
+        *(f"https://{{{{ $bind }}}}{port}{path}" for port in ports),
+    ]
+    text = dex.read_text()
+    block = text[text.index("# {{- if and (regexp.Match") : text.index("# {{- end }}")]
+    for port in ports:
+        assert f'"https://{{{{ $bind }}}}{port}{path}"' in block
+
+
+# -- host-side probes read their port from the URL variable ---------------------
+
+
+def test_the_nats_probe_reads_the_port_from_the_url():
+    from tests.integration._nats_helpers import _nats_host_port
+
+    assert _nats_host_port("nats://localhost:24222") == ("localhost", 24222)
+    assert _nats_host_port("nats://192.0.2.10:4222") == ("192.0.2.10", 4222)
+    assert _nats_host_port("nats://broker") == ("broker", 4222)
+
+
+# A literal loopback URL that is a fallback after the environment variables that
+# name the stack (never the value under make, which exports them).
+LITERAL_URL_EXEMPT = {("seedtools/client.py", "https://localhost/api")}
+_LOOPBACK_URL = re.compile(r"^(nats|https?)://(localhost|127\.0\.0\.1)(:\d+)?(/|$)")
+
+
+def _literal_loopback_probes(path: Path) -> list[str]:
+    return _literal_loopback_probes_text(path.read_text(), path)
+
+
+def _literal_loopback_probes_text(text: str, path: Path) -> list[str]:
+    tree = ast.parse(text)
+    allowed = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            if name in ("getenv", "get") and len(node.args) >= 2:
+                allowed.add(id(node.args[1]))
+        body = getattr(node, "body", None)
+        if (
+            isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and body
+            and isinstance(body[0], ast.Expr)
+        ):
+            allowed.add(id(body[0].value))
+    found = []
+    relative = path.relative_to(REPO_ROOT).as_posix()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and getattr(node.func, "attr", "") == "create_connection"
+            and node.args
+            and isinstance(node.args[0], ast.Tuple)
+            and len(node.args[0].elts) == 2
+            and isinstance(node.args[0].elts[1], ast.Constant)
+        ):
+            found.append(f"{relative}:{node.lineno} connects to a literal port")
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _LOOPBACK_URL.match(node.value)
+            and id(node) not in allowed
+            and (relative, node.value) not in LITERAL_URL_EXEMPT
+        ):
+            found.append(f"{relative}:{node.lineno} names {node.value}")
+    return found
+
+
+def test_no_stack_suite_probes_a_loopback_port_at_a_literal_number():
+    """docs/specs/TESTING.md: a host-side probe of a stack's port reads it from its
+    URL variable (NATS_URL_HOST, HERD_BASE_URL, ...), never a literal default:
+    another stack on the host may hold the default, and the probe would then ask
+    that stack (or skip silently when nothing holds it). A literal is allowed only
+    as the default of an environment read, or in a docstring."""
+    roots = ("tests/integration", "tests/e2e", "tests/contract", "tests/load", "tests/nos_lab")
+    files = [f for r in (*roots, "seedtools") for f in sorted((REPO_ROOT / r).rglob("*.py"))]
+    assert len(files) > 50
+    assert [hit for f in files for hit in _literal_loopback_probes(f)] == []
+
+
+@pytest.mark.parametrize(
+    ("source", "hits"),
+    [
+        ("import socket\nsocket.create_connection(('127.0.0.1', 4222))\n", 1),
+        ("import socket\nsocket.create_connection((HOST, PORT))\n", 0),
+        ("U = 'nats://localhost:4222'\n", 1),
+        ("U = 'https://localhost/api'\n", 1),
+        ("import os\nU = os.getenv('X', 'nats://localhost:4222')\n", 0),
+        ("'''Docstring: http://localhost:4444.'''\n", 0),
+        ("U = 'https://traefik'\n", 0),
+    ],
+)
+def test_the_literal_probe_scan_flags_both_kinds(source, hits):
+    found = _literal_loopback_probes_text(source, REPO_ROOT / "tests" / "unit" / "probe.py")
+    assert len(found) == hits, found

@@ -60,7 +60,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
+
+from tests.unit.test_compose_ports import _load_compose_text
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -204,7 +205,9 @@ def dockerfile_references(text: str) -> list[tuple[int, str]]:
 
 def compose_references(text: str) -> list[tuple[str, str]]:
     """(service, image) for every compose service that runs an image it does not build."""
-    data = yaml.safe_load(text) or {}
+    # Compose's merge tags (`ports: !override` in docker-compose.stack.yml) read as
+    # their plain values; plain safe_load raises on them.
+    data = _load_compose_text(text)
     found: list[tuple[str, str]] = []
     for service, spec in (data.get("services") or {}).items():
         if not isinstance(spec, dict) or "image" not in spec or "build" in spec:

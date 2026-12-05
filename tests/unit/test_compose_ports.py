@@ -92,11 +92,24 @@ class _ComposeLoader(yaml.SafeLoader):
     """
 
 
+class Replaced(list):
+    """A list a compose file wrote as `!override` or `!reset`: it replaces the list
+    the earlier files gave the same key instead of being merged with it."""
+
+
+class ReplacedMapping(dict):
+    """A mapping a compose file wrote as `!override` or `!reset` (a `!reset` of a
+    scalar, such as `!reset null`, reads as an empty one): it replaces the mapping the
+    earlier files gave the same key instead of being merged with it."""
+
+
 def _construct_merge_tag(loader: yaml.SafeLoader, node: yaml.Node):
     if isinstance(node, yaml.SequenceNode):
-        return loader.construct_sequence(node, deep=True)
+        return Replaced(loader.construct_sequence(node, deep=True))
     if isinstance(node, yaml.MappingNode):
-        return loader.construct_mapping(node, deep=True)
+        return ReplacedMapping(loader.construct_mapping(node, deep=True))
+    if node.tag == "!reset":
+        return ReplacedMapping()
     return loader.construct_scalar(node)
 
 
@@ -495,6 +508,19 @@ PUBLISHED_PORTS: dict[tuple[str, str, str], tuple[str, str, int]] = {
     ("docker-compose.yml", "postgres", "5432"): ("127.0.0.1", "POSTGRES_PORT", 5433),
     ("docker-compose.yml", "nats", "4222"): ("127.0.0.1", "HERD_NATS_PORT", 4222),
     ("docker-compose.yml", "nats", "8222"): ("127.0.0.1", "HERD_NATS_MONITOR_PORT", 8222),
+    # The extra-stack marker replaces the gateway's list (`ports: !override`) with its
+    # HTTPS and dashboard entries alone, written as in docker-compose.yml, so an
+    # extra stack publishes no plain-HTTP port.
+    ("docker-compose.stack.yml", "traefik", "443"): (
+        GATEWAY_BIND_HOST,
+        "HERD_GATEWAY_HTTPS_PORT",
+        443,
+    ),
+    ("docker-compose.stack.yml", "traefik", "8080"): (
+        "127.0.0.1",
+        "HERD_GATEWAY_DASHBOARD_PORT",
+        8080,
+    ),
     ("docker-compose.override.yml", "selenium", "4444"): (
         "127.0.0.1",
         "HERD_SELENIUM_PORT",
@@ -554,9 +580,46 @@ def test_every_published_host_port_is_its_variable_with_the_old_port_as_default(
 def test_each_port_variable_moves_one_entry_only():
     """A variable shared by two entries would make two services claim one host port
     on a second stack (or let one setting move a port nobody meant to move). The
-    test above holds the files to this table, so a duplicate here is one there."""
-    variables = [var for _, var, _ in PUBLISHED_PORTS.values()]
-    assert len(variables) == len(set(variables)), variables
+    test above holds the files to this table, so a duplicate here is one there. The
+    one repeat allowed is the same entry restated by a later file's `!override`
+    list (the extra-stack marker's gateway ports): same service, same container
+    port, same host address and default, so it is still one entry."""
+    entries: dict[str, set[tuple[str, str, str, int]]] = {}
+    for (_, service, container), (host, var, default) in PUBLISHED_PORTS.items():
+        entries.setdefault(var, set()).add((service, container, host, default))
+    assert {var: len(found) for var, found in entries.items() if len(found) != 1} == {}
+
+
+def _effective_entries(files: list[str]) -> set[tuple[str, str, str]]:
+    """The (file, service, container port) rows of PUBLISHED_PORTS a stack of these
+    files publishes, in compose's merge order: a later file's port list is added to
+    the earlier ones, unless it is written `!override`, which replaces them."""
+    effective: dict[str, set[tuple[str, str, str]]] = {}
+    for name in files:
+        for service, ports in _all_service_ports(REPO_ROOT / name).items():
+            rows = {(name, service, _host_binding(entry)[2]) for entry in ports}
+            if isinstance(ports, Replaced):
+                effective[service] = rows
+            else:
+                effective.setdefault(service, set()).update(rows)
+    return set().union(*effective.values()) if effective else set()
+
+
+def test_the_extra_stack_marker_replaces_the_gateway_ports_without_plain_http():
+    """The marker's traefik list is an `!override` holding exactly the base file's
+    HTTPS and dashboard entries (same text, so the same variables and host
+    addresses), so the stack it marks publishes every base entry but the HTTP one."""
+    marker = _all_service_ports(STACK_MARKER_COMPOSE)
+    assert set(marker) == {"traefik"}
+    assert isinstance(marker["traefik"], Replaced)
+    base = [e for e in _traefik_ports(BASE_COMPOSE) if _host_binding(e)[2] != "80"]
+    assert marker["traefik"] == base
+    stack = _makefile_value("TEST_STACK_COMPOSE_FILE").split(":")
+    with_marker = _effective_entries([*stack, "docker-compose.stack.yml"])
+    without = _effective_entries(stack)
+    assert {(s, c) for _, s, c in without} - {(s, c) for _, s, c in with_marker} == {
+        ("traefik", "80")
+    }
 
 
 @pytest.mark.parametrize(
@@ -577,7 +640,11 @@ def test_host_binding_reads_a_variable_host_port(entry, expected):
 
 
 def _makefile_value(name: str) -> str:
-    lines = [line for line in MAKEFILE.read_text().splitlines() if line.startswith(f"{name} := ")]
+    lines = [
+        line.removeprefix("override ")
+        for line in MAKEFILE.read_text().splitlines()
+        if line.removeprefix("override ").startswith(f"{name} := ")
+    ]
     assert len(lines) == 1, (name, lines)
     return lines[0].split(" := ", 1)[1]
 
@@ -701,10 +768,13 @@ def test_defaults_render_exactly_the_configuration_of_the_literal_ports(
     literal = _render(directory, _devariabled_copy(tmp_path, args), tmp_path, {})
     assert rendered == literal
     host_of = {GATEWAY_BIND_HOST: "0.0.0.0"}
+    effective = _effective_entries(files) if directory == REPO_ROOT else None
     expected = {
         (service, container, host_of.get(host, host), str(default))
         for (path, service, container), (host, _, default) in PUBLISHED_PORTS.items()
-        if path in files and service in rendered["services"]
+        if path in files
+        and service in rendered["services"]
+        and (effective is None or (path, service, container) in effective)
     }
     assert expected, label
     assert _published(rendered) == expected

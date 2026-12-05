@@ -1,24 +1,33 @@
 # The extra-stack marker: a fourth compose file, layered over docker-compose.yml,
 # docker-compose.override.yml, and docker-compose.ai-mock.yml only by an isolated
 # extra stack (`make stack-up STACK=<project> STACK_PORT_BASE=<base>`, see
-# docs/specs/DEVELOPMENT.md "A second stack"). It changes nothing a service does: it
-# adds the label `herd.extra-stack=true` to every container, volume, and network the
-# stack creates, and nothing else.
+# docs/specs/DEVELOPMENT.md "A second stack"). It changes two things and nothing a
+# service does:
+#   - the label `herd.extra-stack=true` on every container, volume, and network the
+#     stack creates and on every image it builds (`build: labels:`);
+#   - the gateway's port list, replaced (`!override`, Docker Compose 2.24.4 or
+#     later; the stack's files need 2.27.1 already) by its HTTPS and dashboard
+#     entries alone, so an extra stack publishes no plain-HTTP port. Traefik's HTTP
+#     entry point only redirects to `https://<host>/`, port 443, which on this host
+#     is another stack: a person who typed the extra stack's HTTP address would land
+#     on that stack's login page believing it was this one.
 #
-# Why: an extra stack is addressed by a compose project name the caller types. A
-# mistyped name could be another project's, for example the seeded gate stack, and
-# `make stack-down` runs `down -v`, which deletes a project's volumes. So the stack
-# targets act only on a project whose every container, volume, and network carries
-# this label (or a project that has none of them yet), which only a stack started
-# with this file can have; scripts/extra_stack.sh makes that check. A project that
+# Why the label: an extra stack is addressed by a compose project name the caller
+# types. A mistyped name could be another project's, for example the seeded gate
+# stack, and `make stack-down` runs `down -v`, which deletes a project's volumes,
+# and removes the project's built images. So the stack targets act only on a
+# project whose every container, volume, network, and built image carries this
+# label (or a project that has none of them yet), which only a stack started with
+# this file can have; scripts/extra_stack.sh makes that check, and `stack-down`
+# removes only images that carry both this label and the project's. A project that
 # `make up`, a gate, or a lab started has no such label and is refused.
 #
 # Every service carries the same logging block as in the file that defines it (the
 # tests/unit/test_compose_capacity.py rule for every compose file), so the merged
 # value is unchanged. Every service of the four files, the e2e-profile Selenium
-# included, and every named volume and network is listed;
-# tests/unit/test_extra_stack.py fails when one is missing, so a service added to
-# the stack files must be added here too.
+# included, and every named volume and network is listed, and every service that
+# builds an image has the build label; tests/unit/test_extra_stack.py fails when one
+# is missing, so a service added to the stack files must be added here too.
 x-logging: &default-logging
   driver: json-file
   options:
@@ -32,25 +41,38 @@ x-extra-stack-service: &extra-stack-service
   logging: *default-logging
   labels: *extra-stack-label
 
+x-extra-stack-built-service: &extra-stack-built-service
+  logging: *default-logging
+  labels: *extra-stack-label
+  build:
+    labels: *extra-stack-label
+
 services:
-  config: *extra-stack-service
-  restarter: *extra-stack-service
-  traefik: *extra-stack-service
+  config: *extra-stack-built-service
+  restarter: *extra-stack-built-service
+  traefik:
+    <<: *extra-stack-service
+    # docker-compose.yml's three entries less the plain-HTTP one (see the top of
+    # this file); written exactly as there, so the HTTPS and dashboard ports still
+    # follow their variables.
+    ports: !override
+      - "${HERD_GATEWAY_BIND:-0.0.0.0}:${HERD_GATEWAY_HTTPS_PORT:-443}:443"
+      - "127.0.0.1:${HERD_GATEWAY_DASHBOARD_PORT:-8080}:8080"
   postgres: *extra-stack-service
   nats: *extra-stack-service
-  auth: *extra-stack-service
-  inventory: *extra-stack-service
-  reservations: *extra-stack-service
-  integration: *extra-stack-service
-  secrets: *extra-stack-service
-  acl: *extra-stack-service
-  user-profile: *extra-stack-service
-  notifications: *extra-stack-service
-  cabling: *extra-stack-service
-  execution: *extra-stack-service
-  ai-orchestrator: *extra-stack-service
-  frontend: *extra-stack-service
-  ai-mock: *extra-stack-service
+  auth: *extra-stack-built-service
+  inventory: *extra-stack-built-service
+  reservations: *extra-stack-built-service
+  integration: *extra-stack-built-service
+  secrets: *extra-stack-built-service
+  acl: *extra-stack-built-service
+  user-profile: *extra-stack-built-service
+  notifications: *extra-stack-built-service
+  cabling: *extra-stack-built-service
+  execution: *extra-stack-built-service
+  ai-orchestrator: *extra-stack-built-service
+  frontend: *extra-stack-built-service
+  ai-mock: *extra-stack-built-service
   selenium: *extra-stack-service
 
 networks:

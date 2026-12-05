@@ -120,6 +120,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.unit.test_compose_ports import _load_compose_text
 from tests.unit.test_dockerignore import _builds, _tracked_files, copy_sources
 from tests.unit.test_image_pins import REPO_ROOT, compose_files
 from tests.unit.test_pg_live_gate_wiring import MAKEFILE_PATH, recipe_commands
@@ -376,7 +377,9 @@ def mounted_documents(tracked: list[str]) -> list[str]:
     documents = _documents(tracked)
     found = set()
     for compose in compose_files():
-        data = yaml.safe_load(compose.read_text()) or {}
+        # Compose's merge tags (`ports: !override` in docker-compose.stack.yml) read
+        # as their plain values; plain safe_load raises on them.
+        data = _load_compose_text(compose.read_text())
         for spec in (data.get("services") or {}).values():
             for volume in (spec or {}).get("volumes") or []:
                 source = volume.get("source") if isinstance(volume, dict) else volume.split(":")[0]

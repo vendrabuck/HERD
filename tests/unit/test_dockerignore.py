@@ -52,8 +52,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
 
+from tests.unit.test_compose_ports import _load_compose_text
 from tests.unit.test_image_pins import REPO_ROOT, _instructions, compose_files, dockerfiles
 
 
@@ -126,16 +126,24 @@ def is_excluded(path: str, rules: list[tuple[bool, re.Pattern[str]]]) -> bool:
 
 
 def _builds() -> list[tuple[Path, Path]]:
-    """(context directory, Dockerfile) for every compose build stanza."""
+    """(context directory, Dockerfile) for every compose build stanza that defines a
+    build; a stanza naming neither a context nor a Dockerfile only adds keys to a
+    build another file defines, and is skipped."""
     found: set[tuple[Path, Path]] = set()
     for compose in compose_files():
-        data = yaml.safe_load(compose.read_text()) or {}
+        # Compose's merge tags (`ports: !override` in docker-compose.stack.yml) read
+        # as their plain values; plain safe_load raises on them.
+        data = _load_compose_text(compose.read_text())
         for spec in (data.get("services") or {}).values():
             if not isinstance(spec, dict) or "build" not in spec:
                 continue
             build = spec["build"]
             if isinstance(build, str):
                 build = {"context": build}
+            if "context" not in build and "dockerfile" not in build:
+                # An overlay on a build another file defines (the extra-stack
+                # marker's `build: labels:`), not a build of its own.
+                continue
             context = (compose.parent / build.get("context", ".")).resolve()
             dockerfile = (context / build.get("dockerfile", "Dockerfile")).resolve()
             found.add((context, dockerfile))

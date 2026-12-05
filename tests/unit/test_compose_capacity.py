@@ -52,6 +52,7 @@ import re
 
 import yaml
 
+from tests.unit.test_compose_ports import _load_compose_text
 from tests.unit.test_image_pins import REPO_ROOT, compose_files
 
 EXPECTED_LOGGING = {"driver": "json-file", "options": {"max-size": "10m", "max-file": "5"}}
@@ -118,7 +119,9 @@ def test_every_compose_service_rotates_its_logs():
     base_services = set(yaml.safe_load(BASE.read_text())["services"])
     problems = []
     for path in compose_files():
-        services = yaml.safe_load(path.read_text()).get("services") or {}
+        # Compose's merge tags (`ports: !override` in docker-compose.stack.yml) read
+        # as their plain values; plain safe_load raises on them.
+        services = _load_compose_text(path.read_text()).get("services") or {}
         covered = base_services if path == OVERRIDE else set()
         problems += [
             f"{path.relative_to(REPO_ROOT)}: {p}" for p in logging_problems(services, covered)

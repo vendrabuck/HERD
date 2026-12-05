@@ -31,12 +31,11 @@ import asyncio
 import json
 import os
 import socket
-from urllib.parse import urlsplit
 
 import nats
 import pytest
 
-from ._nats_helpers import fetch_reservation_event
+from ._nats_helpers import _nats_host_port, fetch_reservation_event
 from .test_webhooks_flow import _poll_for_status, _register_webhook, _reservation_body
 
 pytestmark = pytest.mark.asyncio
@@ -49,14 +48,6 @@ PINNED_ACK_WAIT_SECONDS = 4
 # second POST can only come from a broker redelivery, never a sender retry.
 SINK_DELAY_MS = 6000
 SINK_TARGET = f"http://integration:8000/webhooks/echo?delay_ms={SINK_DELAY_MS}"
-
-
-def _nats_host_port(url: str) -> tuple[str, int]:
-    """The host and port NATS_URL_HOST names (default port 4222), so the probe
-    asks the broker the test then connects to, not a fixed 4222 that another
-    stack on this host may hold."""
-    parts = urlsplit(url)
-    return parts.hostname or "localhost", parts.port or 4222
 
 
 def _nats_reachable() -> bool:
