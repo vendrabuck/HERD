@@ -17,6 +17,7 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.vlan_assignment import VlanAssignment
 from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON
+from app.services.vlan_service import VLAN_MAX, _derive_vlan_id
 from app.services.wiring_retry_service import (
     WiringReservationFrozen,
     reattempt_reservation,
@@ -63,6 +64,16 @@ DRIVER_ID = str(uuid.uuid4())
 RES_ID = str(uuid.uuid4())
 OTHER_RES = str(uuid.uuid4())
 FABRIC = uuid.uuid4()
+
+# RES_ID is drawn fresh each session (uuid4 reads os.urandom, which the pytest-randomly
+# seed does not cover), and so are the numbers derived from it: the preferred number a
+# fresh allocation of RES_ID takes, and the number _seed_released_alloc gives its
+# released allocation. A number another reservation holds "in another number" is chosen
+# here to differ from both; a literal (777) met the released number whenever RES_ID's
+# preferred number was 776, about one session in 4093.
+PREFERRED_VLAN = _derive_vlan_id(RES_ID)
+RELEASED_VLAN = PREFERRED_VLAN + 1 if PREFERRED_VLAN < VLAN_MAX else PREFERRED_VLAN - 1
+OTHER_VLAN = next(n for n in (777, 778, 779) if n not in (PREFERRED_VLAN, RELEASED_VLAN))
 
 SWITCH_DATA = {
     "id": SW_L2,
@@ -702,25 +713,21 @@ async def test_a_retry_join_that_loses_its_allocation_writes_only_the_row_it_loa
 
 
 async def _seed_released_alloc() -> tuple[uuid.UUID, int]:
-    """A RELEASED allocation of RES_ID whose number differs from the one a fresh
-    allocation of RES_ID takes (its preferred number), so a drive of the released
-    number cannot pass for the fresh one."""
-    from app.services.vlan_service import _derive_vlan_id
-
-    preferred = _derive_vlan_id(RES_ID)
-    released_vlan = preferred + 1 if preferred < 4094 else preferred - 1
+    """A RELEASED allocation of RES_ID on RELEASED_VLAN, whose number differs from the
+    one a fresh allocation of RES_ID takes (its preferred number), so a drive of the
+    released number cannot pass for the fresh one."""
     async with TestSessionLocal() as s:
         va = VlanAssignment(
             reservation_id=uuid.UUID(RES_ID),
             fabric_id=FABRIC,
-            vlan_id=released_vlan,
+            vlan_id=RELEASED_VLAN,
             switch_device_ids=[SW_L2],
             defined_switch_ids=[],
             status="RELEASED",
         )
         s.add(va)
         await s.commit()
-        return va.id, released_vlan
+        return va.id, RELEASED_VLAN
 
 
 async def test_a_failed_join_on_a_released_allocation_is_re_resolved_before_its_drive():
@@ -1195,7 +1202,7 @@ async def test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_
             rival = VlanAssignment(
                 reservation_id=uuid.UUID(OTHER_RES),
                 fabric_id=uuid.uuid4(),
-                vlan_id=released_vlan if "same_number" in holder else 777,
+                vlan_id=released_vlan if "same_number" in holder else OTHER_VLAN,
                 switch_device_ids=[SW_L2],
                 defined_switch_ids=[SW_L2],
                 status="RELEASED" if holder.endswith("released_allocation") else "ACTIVE",
@@ -1256,7 +1263,7 @@ async def test_a_landed_add_pending_removal_with_no_resolvable_number_is_never_s
     rid = await _seed_l2_failed(
         "0/0/1", "RELEASED", uuid.uuid4(), attempts=1, err=JOIN_UNDO_PENDING_REMOVAL
     )
-    other = await _seed_alloc(reservation_id=OTHER_RES, vlan_id=777)
+    other = await _seed_alloc(reservation_id=OTHER_RES, vlan_id=OTHER_VLAN)
     await _seed_l2_active("0/0/1", other, reservation_id=OTHER_RES)
     loaded = await _l2_row(rid)
     async with TestSessionLocal() as s:
@@ -1286,7 +1293,7 @@ async def test_whether_a_row_owes_its_removal_is_read_from_the_ledger_not_the_lo
         attempts=1,
         err=JOIN_UNDO_PENDING_REMOVAL if ledger_owes_undo else plain,
     )
-    other = await _seed_alloc(reservation_id=OTHER_RES, vlan_id=777)
+    other = await _seed_alloc(reservation_id=OTHER_RES, vlan_id=OTHER_VLAN)
     await _seed_l2_active("0/0/1", other, reservation_id=OTHER_RES)
     loaded = await _l2_row(rid)
     loaded.last_error = plain if ledger_owes_undo else JOIN_UNDO_PENDING_REMOVAL
@@ -1858,7 +1865,7 @@ async def test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_stil
     rid = await _seed_l2_failed("0/0/1", "RELEASED", released, attempts=1, err=err)
     if reason == "frozen_join":
         await _seed_state(frozen=True)
-    other = await _seed_alloc(reservation_id=OTHER_RES, vlan_id=777)
+    other = await _seed_alloc(reservation_id=OTHER_RES, vlan_id=OTHER_VLAN)
     await _seed_l2_active("0/0/1", other, reservation_id=OTHER_RES)
     caplog.set_level(logging.WARNING, logger="app.services.l2_membership_service")
 
@@ -2236,7 +2243,7 @@ async def test_a_supersession_never_releases_a_row_moved_onto_another_allocation
         if moved != "failed_on_n2":
             row.status, row.intended, row.last_error = "ACTIVE", "ACTIVE", None
         await s.commit()
-    other = await _seed_alloc(reservation_id=OTHER_RES, vlan_id=777)
+    other = await _seed_alloc(reservation_id=OTHER_RES, vlan_id=OTHER_VLAN)
     await _seed_l2_active("0/0/1", other, reservation_id=OTHER_RES)
     async with TestSessionLocal() as s:
         assert await supersede_l2_release_if_reclaimed(s, loaded) is False
