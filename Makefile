@@ -277,7 +277,9 @@ master: gate-clean master-quick  ## Full gate: master-quick + live LDAP + live O
 	@echo "=== Starting ephemeral stack for integration + e2e ==="
 	@# Always tear the stack down, even if integration or e2e fails. The stack runs on
 	@# the AI mock (TEST_STACK_COMPOSE_FILE, issue #1408). A handled INT or TERM sets
-	@# sig, so no phase starts after it and the line fails (see the everything recipe).
+	@# sig, which the line checks before each phase and at its end: the line fails, and
+	@# no phase after the one the signal landed in starts, save one whose check had
+	@# already passed (see the comment above the everything recipe).
 	@sig=0; trap '$(MAKE) _master-stack-down' EXIT; \
 		trap 'sig=1; $(MAKE) _master-stack-down' INT TERM; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
@@ -392,19 +394,29 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # copy landed after the shell had begun its trap, a trap that tore down on every
 # delivery tore the stack down a third time.
 # The INT and TERM trap also sets `sig`, and the line checks `sig` before every phase
-# and before `ok=1`. The shell runs a trap only once the command it waits on has ended,
-# so a signal that reaches the shell alone (a SIGTERM to the gate's make alone does:
-# make sends it on) lets the running phase end. Without the check the `&&` chain then
-# went on with the next phase against the stack the trap had torn down and, after the
-# last phase, set `ok=1`, exited 0, and printed the closing banner over that stack. Now
-# no phase starts after a handled signal, `ok` stays 0, the EXIT trap tears down, and
-# the line exits 1. A signal handled once `ok=1` is set tears nothing down. The trap
-# sets the flag and does not `exit`, so the teardown rule above is unchanged. master,
-# _gate-ldap-tests, _gate-oidc-tests, nos-test-dialect, and nos-test-feature carry the
-# same check; _gate-ldap-stack-tests and _gate-oidc-stack-tests end in their `restore`
-# trap, which exits 1 when it ran for a signal after a step that passed. The tests in
-# tests/unit/test_gate_summary.py run these traps, and run all eight recipes verbatim
-# over stubbed steps.
+# and once more after `ok=1`. The shell runs a trap only once the command it waits on
+# has ended, so a signal that reaches the shell alone (a SIGTERM to the gate's make
+# alone does: make sends it on) lets the running phase end. Without the check the `&&`
+# chain then went on with the next phase against the stack the trap had torn down and,
+# after the last phase, set `ok=1`, exited 0, and printed the closing banner over that
+# stack. Now no phase starts after the one the signal landed in, `ok` ends at 0, the
+# EXIT trap tears down, and the line exits 1. dash and bash also run a pending trap
+# between the commands of an `&&` list, so a signal handled just after a check passed
+# lets the one step that check guards start (its header, when it has one, is echoed
+# between the two); the next check then fails the line, so the line fails either way
+# and no later phase starts. The last check comes after `ok=1`, not before it: a signal
+# handled between the two finds `ok=1` and tears nothing down, then the check sets `ok`
+# back to 0 and fails the line, and the EXIT trap tears down. So a run whose stack a
+# trap tore down never exits 0, and only a signal handled after that last check tears
+# nothing down: the line has passed and the stack stays up. The trap sets the flag and
+# does not `exit`, so the teardown rule above is unchanged. master, _gate-ldap-tests,
+# _gate-oidc-tests, nos-test-dialect, and nos-test-feature check `sig` the same way
+# (their traps tear down on every exit, so a signal handled after their last check
+# leaves what a passing run leaves); _gate-ldap-stack-tests and _gate-oidc-stack-tests
+# end in their `restore` trap, which exits 1 when it ran for a signal after a step that
+# passed. The tests in tests/unit/test_gate_summary.py run these traps, and run the
+# eight recipes (the everything and master stack lines from their traps on) over
+# stubbed steps, signalling each step in turn.
 
 # Set EVERYTHING_LOAD=0 (or use everything-noload) to skip the locust load
 # test. The seed still runs (the stack left behind should be usable either
@@ -495,7 +507,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 		[ "$$sig" = 0 ] && $(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== Taking the stack off the AI mock (the stack left up uses .env's provider) ===" && \
 		$(MAKE) _gate-ai-mock-off && \
-		[ "$$sig" = 0 ] && ok=1
+		ok=1 && if [ "$$sig" != 0 ]; then ok=0; false; fi
 	@echo ""
 	@echo "=== everything complete: gate stack left running and seeded at $(GATEWAY_URL) ==="
 	@echo "    It holds host ports 80 and 443, so 'make up' refuses to start the dev stack while it runs."
@@ -1037,17 +1049,18 @@ test-auth-ldap:  ## Run the live-LDAP auth tests (no skips; needs ldap-up)
 # it is not already running, run the hard-required tests, then tear down only
 # what this run started. The trap covers the failure path too, so a red test
 # run cannot strand a gate-started container. A SIGINT or SIGTERM the trap handled
-# fails the target (`sig`, as in the everything stack line).
+# fails the target (`sig`, as in the everything stack line). The traps are set
+# before the probe, so a signal during the bring-up tears the server down too.
 _gate-ldap-tests:
 	@started=0; sig=0; \
-	if ! docker ps --format '{{.Names}}' | grep -q '^ldap-test$$'; then \
-		$(MAKE) ldap-up; started=1; \
+	trap 'if [ "$$started" = 1 ]; then $(MAKE) ldap-down; fi' EXIT; \
+	trap 'sig=1; if [ "$$started" = 1 ]; then $(MAKE) ldap-down; fi' INT TERM; \
+	[ "$$sig" = 0 ] && if ! docker ps --format '{{.Names}}' | grep -q '^ldap-test$$'; then \
+		[ "$$sig" = 0 ] && started=1 && $(MAKE) ldap-up; \
 	else \
 		echo "LDAP test server already running; leaving it up afterward."; \
 	fi; \
-	trap 'if [ "$$started" = 1 ]; then $(MAKE) ldap-down; fi' EXIT; \
-	trap 'sig=1; if [ "$$started" = 1 ]; then $(MAKE) ldap-down; fi' INT TERM; \
-	$(MAKE) test-auth-ldap && [ "$$sig" = 0 ]
+	[ "$$sig" = 0 ] && $(MAKE) test-auth-ldap && [ "$$sig" = 0 ]
 
 # -- OIDC test provider (infra/oidc-test) -------------------------------------
 #
@@ -1096,19 +1109,19 @@ test-auth-oidc:  ## Run the live OIDC auth tests against Dex (no skips; needs oi
 # Gate phase used by master and everything, the _gate-ldap-tests shape: boot
 # the provider if (and only if) it is not already running, run the
 # hard-required tests, then tear down only what this run started; the trap
-# covers the failure path too. It reuses any running container named
-# oidc-test as it finds it, so a provider started from another checkout or
-# from an older dex.yaml must be stopped first (`make oidc-down`).
+# covers the failure path and a signal during the bring-up too. It reuses any
+# running container named oidc-test as it finds it, so a provider started from
+# another checkout or from an older dex.yaml must be stopped first (`make oidc-down`).
 _gate-oidc-tests:
 	@started=0; sig=0; \
-	if ! docker ps --format '{{.Names}}' | grep -q '^oidc-test$$'; then \
-		$(MAKE) oidc-up; started=1; \
+	trap 'if [ "$$started" = 1 ]; then $(MAKE) oidc-down; fi' EXIT; \
+	trap 'sig=1; if [ "$$started" = 1 ]; then $(MAKE) oidc-down; fi' INT TERM; \
+	[ "$$sig" = 0 ] && if ! docker ps --format '{{.Names}}' | grep -q '^oidc-test$$'; then \
+		[ "$$sig" = 0 ] && started=1 && $(MAKE) oidc-up; \
 	else \
 		echo "OIDC test provider already running; leaving it up afterward."; \
 	fi; \
-	trap 'if [ "$$started" = 1 ]; then $(MAKE) oidc-down; fi' EXIT; \
-	trap 'sig=1; if [ "$$started" = 1 ]; then $(MAKE) oidc-down; fi' INT TERM; \
-	$(MAKE) test-auth-oidc && [ "$$sig" = 0 ]
+	[ "$$sig" = 0 ] && $(MAKE) test-auth-oidc && [ "$$sig" = 0 ]
 
 # Checked-in emulated-gear test lab (infra/nos-test, docs/NOS_LAB.md): phase 0
 # of the emulated-gear test tier (ADR 0010). License-free, needs no external
@@ -1258,20 +1271,22 @@ SUBMAKE := $(MAKE)
 # into a failure instead of the suites' normal skip, so a CI job asking for
 # them can never silently no-op), then tear down only what this run started.
 # The trap covers the failure path, so a red run cannot strand a
-# target-started lab. Same shape as _gate-ldap-tests above, `sig` included.
+# target-started lab. Same shape as _gate-ldap-tests above, `sig` and the traps
+# armed before the probe included.
 nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not already up)
 	@started=0; running=1; sig=0; \
+	trap 'if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' EXIT; \
+	trap 'sig=1; if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' INT TERM; \
 	for c in $(NOS_LAB_CONTAINERS); do \
+		[ "$$sig" = 0 ] || break; \
 		docker ps --format '{{.Names}}' | grep -qx "$$c" || running=0; \
 	done; \
 	if [ "$$running" = 1 ]; then \
 		echo "NOS test lab already running; leaving it up afterward."; \
 	else \
-		$(SUBMAKE) nos-up; started=1; \
+		[ "$$sig" = 0 ] && started=1 && $(SUBMAKE) nos-up; \
 	fi; \
-	trap 'if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' EXIT; \
-	trap 'sig=1; if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' INT TERM; \
-	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_DIALECT_TESTS) -v -p no:randomly && [ "$$sig" = 0 ]
+	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_DIALECT_TESTS) -v -p no:randomly && [ "$$sig" = 0 ]
 
 # The via-stack half. Unlike nos-test-dialect this one does NOT boot
 # anything by itself beyond the attachment: it needs a running HERD stack
@@ -1303,7 +1318,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 		exit 1; \
 	fi; \
 	sig=0; trap '$(SUBMAKE) nos-detach' EXIT; trap 'sig=1; $(SUBMAKE) nos-detach' INT TERM; \
-	$(SUBMAKE) nos-attach && \
+	[ "$$sig" = 0 ] && $(SUBMAKE) nos-attach && \
 	[ "$$sig" = 0 ] && $(SUBMAKE) seed-nos && \
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
