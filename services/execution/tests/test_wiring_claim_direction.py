@@ -429,13 +429,18 @@ async def _apply_one(layer: str, direction: str, row_id, claims, *, flip_to=None
         else:
             stack.enter_context(
                 patch(
-                    "app.services.nats_consumer._fetch_device",
+                    "app.services.wiring.upstream._fetch_device",
                     AsyncMock(return_value=_switch("l3")),
                 )
             )
             stack.enter_context(
                 patch(
                     "app.services.nats_consumer._fetch_template", AsyncMock(return_value=TEMPLATE)
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "app.services.wiring.upstream._fetch_template", AsyncMock(return_value=TEMPLATE)
                 )
             )
             stack.enter_context(
@@ -594,8 +599,9 @@ def _staged_park(layer: str, parker_rows: list, run_parker, stack: ExitStack):
 
     for target, value in (
         ("app.services.nats_consumer._fetch_fork_intended_wires", AsyncMock(side_effect=_intent)),
-        ("app.services.nats_consumer._fetch_device", AsyncMock(side_effect=_device)),
+        ("app.services.wiring.upstream._fetch_device", AsyncMock(side_effect=_device)),
         ("app.services.nats_consumer._fetch_template", AsyncMock(return_value=TEMPLATE)),
+        ("app.services.wiring.upstream._fetch_template", AsyncMock(return_value=TEMPLATE)),
         ("app.services.nats_consumer._derive_l3_adjacency", AsyncMock(side_effect=_adjacency)),
         ("app.services.nats_consumer._wired_ports_by_device", lambda wires: {}),
         ("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load)),
@@ -854,8 +860,9 @@ def _stage_pre_claim_failure(layer: str, site: str, before_write, stack: ExitSta
 
     for target, value in (
         ("app.services.nats_consumer._fetch_fork_intended_wires", AsyncMock(side_effect=_intent)),
-        ("app.services.nats_consumer._fetch_device", AsyncMock(side_effect=_device)),
+        ("app.services.wiring.upstream._fetch_device", AsyncMock(side_effect=_device)),
         ("app.services.nats_consumer._fetch_template", AsyncMock(side_effect=_template)),
+        ("app.services.wiring.upstream._fetch_template", AsyncMock(side_effect=_template)),
         (
             "app.services.nats_consumer._derive_l3_adjacency",
             AsyncMock(return_value={str(SWITCH_ID): set()}),
@@ -1411,8 +1418,9 @@ async def test_known_limit_a_teardown_deprovision_removes_only_the_routes_it_rea
 
     with ExitStack() as stack:
         for target, value in (
-            ("app.services.nats_consumer._fetch_device", AsyncMock(side_effect=_device)),
+            ("app.services.wiring.upstream._fetch_device", AsyncMock(side_effect=_device)),
             ("app.services.nats_consumer._fetch_template", AsyncMock(return_value=TEMPLATE)),
+            ("app.services.wiring.upstream._fetch_template", AsyncMock(return_value=TEMPLATE)),
             ("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load)),
         ):
             stack.enter_context(patch(target, value))

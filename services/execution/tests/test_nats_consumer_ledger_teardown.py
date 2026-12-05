@@ -118,9 +118,15 @@ def _recorder(fail=None):
 
 def _driver_patches(execute_fn):
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -415,7 +421,7 @@ async def test_teardown_upstream_error_naks_and_keeps_rows_active():
             stack.enter_context(p)
         stack.enter_context(
             patch(
-                "app.services.nats_consumer._fetch_device",
+                "app.services.wiring.upstream._fetch_device",
                 new=AsyncMock(side_effect=TransientUpstreamError("inventory 503")),
             )
         )
@@ -985,7 +991,7 @@ async def test_teardown_release_tail_upstream_failure_releases_every_other_alloc
         for p in _driver_patches(execute_fn):
             stack.enter_context(p)
         stack.enter_context(
-            patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device))
+            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device))
         )
         with caplog.at_level(logging.ERROR, logger="app.services.nats_consumer"):
             await _teardown_from_ledgers(RES_ID, _FetchContext(None), _db_session_factory())

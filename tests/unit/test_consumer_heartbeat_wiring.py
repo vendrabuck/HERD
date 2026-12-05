@@ -1,14 +1,22 @@
 """Issue #911: every durable pull consumer must run the shared in-progress
 heartbeat, so no in-flight message reaches ack_wait while its handler runs.
 
-Structural, deliberately coarse: any service module that reaches for
-`pull_subscribe` must also run its batches through `process_batch_with_heartbeat`
-from herd_common.jetstream (execution since issue #944; no module keeps an inline
+Structural, deliberately coarse. A service module is a consumer module when it
+reaches for `pull_subscribe` or calls the shared durable-consumer runtime,
+`herd_common.jetstream.run_durable_consumer` (issue #1350). One that reaches for
+`pull_subscribe` must run its batches through `process_batch_with_heartbeat` from
+herd_common.jetstream (execution since issue #944; no module keeps an inline
 heartbeat loop, whose hand-rolled cancel handling once swallowed a shutdown cancel)
 and (issue #944) take ack_wait from `settings.nats_ack_wait_seconds` and the
 heartbeat cadence from `herd_common.jetstream.heartbeat_interval` of that value,
-never a hardcoded value or its own fraction. A new consumer module that skips the
-heartbeat fails here. The behavioral proof lives in each service's own tests.
+never a hardcoded value or its own fraction. One that calls the runtime must hand
+it `ack_wait=settings.nats_ack_wait_seconds` and must not reach for
+`pull_subscribe` itself; the runtime runs the heartbeat, and a second scan reads
+`herd_common/jetstream.py` to hold it to the same rule: the heartbeat cadence and
+every durable's `ack_wait` there come from the runtime's one `ack_wait` parameter
+(see `runtime_wiring_problems`). A new consumer module that skips the heartbeat
+fails here. The behavioral proof lives in each service's own tests and in
+`services/common/tests/test_durable_consumer_runtime.py`.
 
 Every check is an AST scan of what the module DOES (issue #1158): the helper's
 name in a comment, a docstring, or an unused import is not a call, and two
@@ -63,16 +71,68 @@ def reaches_for_a_pull_consumer(source: str) -> bool:
     )
 
 
-CONSUMER_MODULES = sorted(
-    p
-    for p in (REPO / "services").glob("*/app/**/*.py")
-    if reaches_for_a_pull_consumer(p.read_text())
-)
+RUNTIME = "run_durable_consumer"
+
+
+def calls_the_shared_runtime(source: str) -> bool:
+    """Whether a module calls herd_common.jetstream's `run_durable_consumer`
+    (own name, import alias, or module attribute). A mention in a comment or a
+    string, an import that is never called, or a local function of the same name
+    is not a call."""
+    if RUNTIME not in source:
+        return False
+    module = _Module(source)
+    return any(
+        isinstance(node, ast.Call) and module.shared_helper(node.func) == RUNTIME
+        for node in ast.walk(module.tree)
+    )
+
+
+def _is_consumer_module(source: str) -> bool:
+    return reaches_for_a_pull_consumer(source) or calls_the_shared_runtime(source)
 
 
 def test_consumer_modules_are_discovered():
     names = {p.parts[-4] for p in CONSUMER_MODULES}
     assert {"execution", "integration", "notifications"} <= names
+
+
+def test_discovery_finds_a_module_that_only_calls_the_runtime():
+    assert calls_the_shared_runtime(
+        "from herd_common.jetstream import run_durable_consumer\n"
+        "async def start(app):\n    return await run_durable_consumer(app, ack_wait=1)\n"
+    )
+    assert calls_the_shared_runtime(
+        "from herd_common import jetstream\n"
+        "async def start(app):\n    return await jetstream.run_durable_consumer(app)\n"
+    )
+    assert not calls_the_shared_runtime("# run_durable_consumer(app) is THE runtime\nx = 1\n")
+    assert not calls_the_shared_runtime(
+        "from herd_common.jetstream import run_durable_consumer\nstart = run_durable_consumer\n"
+    )
+    assert not calls_the_shared_runtime(
+        "async def run_durable_consumer(app):\n    pass\n"
+        "async def start(app):\n    await run_durable_consumer(app)\n"
+    )
+
+
+def test_the_converted_consumers_run_on_the_shared_runtime():
+    """Issue #1350: integration and notifications keep no loop of their own."""
+    runtime_users = {
+        p.parts[-4] for p in CONSUMER_MODULES if calls_the_shared_runtime(p.read_text())
+    }
+    assert {"integration", "notifications"} <= runtime_users
+
+
+def test_a_runtime_user_keeps_no_pull_consumer_of_its_own():
+    """Issue #1350 acceptance: a module on the shared runtime has no
+    `pull_subscribe` (and so no fetch loop) of its own."""
+    both = [
+        str(p.relative_to(REPO))
+        for p in CONSUMER_MODULES
+        if calls_the_shared_runtime(p.read_text()) and reaches_for_a_pull_consumer(p.read_text())
+    ]
+    assert not both, f"module on the shared runtime that still binds a durable itself: {both}"
 
 
 def test_discovery_is_by_use_not_by_spelling():
@@ -333,7 +393,10 @@ class _Module:
         return False
 
 
-NO_SHARED_HEARTBEAT = "never calls herd_common.jetstream.process_batch_with_heartbeat"
+NO_SHARED_HEARTBEAT = (
+    "never calls herd_common.jetstream.process_batch_with_heartbeat or the shared "
+    "runtime run_durable_consumer"
+)
 NO_ACK_WAIT = (
     "sets no ack_wait anywhere, so nothing here gives the durable the configured "
     "ack_wait the heartbeat is derived from"
@@ -344,16 +407,18 @@ def heartbeat_wiring_problems(source: str) -> list[str]:
     """Why a pull-consumer module does not run the shared heartbeat at the shared
     cadence under the configured ack_wait; empty when it does.
 
-    - It must CALL herd_common.jetstream's `process_batch_with_heartbeat` (own
-      name, import alias, or module attribute); an import, a comment, or a local
-      function of the same name is not that call.
+    - It must CALL herd_common.jetstream's `process_batch_with_heartbeat` or the
+      shared runtime `run_durable_consumer`, which runs it (own name, import
+      alias, or module attribute); an import, a comment, or a local function of
+      the same name is not that call.
     - The interval of every such call (third positional argument or `interval=`)
       must be `heartbeat_interval(...)` of `settings.nats_ack_wait_seconds`,
       directly or through names their scope assigns exactly once (rebindings
       through `global` and `nonlocal` included). `X * 2`, `ACK_WAIT / 3`, a
       literal, a reassigned name, or a local `heartbeat_interval` all fail.
     - The module must set `ack_wait` at least once. Every `ConsumerConfig(...)`
-      must pass `ack_wait=`, and every `ack_wait` setting the scan reads (a call
+      and every `run_durable_consumer(...)` call must pass `ack_wait=`, and every
+      `ack_wait` setting the scan reads (a call
       keyword, a key of the call's last `**{...}` dict literal, or a plain,
       augmented, annotated, or chained assignment to an `.ack_wait` attribute) must
       be `settings.nats_ack_wait_seconds`, directly or through a name assigned once.
@@ -368,7 +433,12 @@ def heartbeat_wiring_problems(source: str) -> list[str]:
         if isinstance(node, ast.Call)
         and module.shared_helper(node.func) == "process_batch_with_heartbeat"
     ]
-    if not helper_calls:
+    runtime_calls = [
+        node
+        for node in ast.walk(module.tree)
+        if isinstance(node, ast.Call) and module.shared_helper(node.func) == RUNTIME
+    ]
+    if not helper_calls and not runtime_calls:
         problems.append(NO_SHARED_HEARTBEAT)
     for call in helper_calls:
         interval = call.args[2] if len(call.args) > 2 else None
@@ -396,7 +466,7 @@ def heartbeat_wiring_problems(source: str) -> list[str]:
             ) or (isinstance(node.func, ast.Attribute) and node.func.attr == "ConsumerConfig")
             if "ack_wait" in keywords:
                 ack_wait_values.append(keywords["ack_wait"])
-            elif is_config:
+            elif is_config or node in runtime_calls:
                 ack_wait_values.append(None)
         elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -632,6 +702,11 @@ def test_wiring_scan_flags_every_way_to_look_wired_without_being_wired(spelling:
     assert heartbeat_wiring_problems(source), spelling
 
 
+CONSUMER_MODULES = sorted(
+    p for p in (REPO / "services").glob("*/app/**/*.py") if _is_consumer_module(p.read_text())
+)
+
+
 def _real_tree_problems() -> list[tuple[str, str]]:
     assert CONSUMER_MODULES, "no pull-consumer module found"
     return [
@@ -659,4 +734,326 @@ def test_every_pull_consumer_module_takes_ack_wait_and_heartbeat_from_one_source
         for path, problem in _real_tree_problems()
         if problem != NO_SHARED_HEARTBEAT
     ]
+    assert not problems, "\n".join(problems)
+
+
+# --- modules on the shared runtime (issue #1350) ------------------------------------
+
+_RUNTIME_USER = (
+    "from app.config import settings\n"
+    "from herd_common.jetstream import run_durable_consumer\n"
+    "NATS_ACK_WAIT_SECONDS = settings.nats_ack_wait_seconds\n"
+    "async def start(app):\n"
+    "    return await run_durable_consumer(app, ack_wait=NATS_ACK_WAIT_SECONDS)\n"
+)
+_RUNTIME_ACK = "ack_wait=NATS_ACK_WAIT_SECONDS"
+
+RUNTIME_USER_FALSE_PASSES = {
+    "the runtime handed a literal ack_wait": _RUNTIME_USER.replace(_RUNTIME_ACK, "ack_wait=30"),
+    "the runtime handed a fraction of the setting": _RUNTIME_USER.replace(
+        _RUNTIME_ACK, _RUNTIME_ACK + " / 2"
+    ),
+    "the runtime handed another name": _RUNTIME_USER.replace(
+        _RUNTIME_ACK, "ack_wait=NATS_MAX_DELIVER"
+    ),
+    "the runtime handed no ack_wait": _RUNTIME_USER.replace(", " + _RUNTIME_ACK, ""),
+    "the ack_wait name rebound after the pinned line": _RUNTIME_USER.replace(
+        "async def start", "NATS_ACK_WAIT_SECONDS = 4\nasync def start"
+    ),
+    "the runtime named in a comment, never called": _RUNTIME_USER.replace(
+        "    return await run_durable_consumer(",
+        "    pass\n    # return await run_durable_consumer(",
+    ),
+    "a local function of the runtime's name": _RUNTIME_USER.replace(
+        "async def start",
+        "async def run_durable_consumer(app, *, ack_wait):\n    pass\nasync def start",
+    ),
+}
+
+
+def test_wiring_scan_accepts_the_shared_runtime_handed_the_setting():
+    assert heartbeat_wiring_problems(_RUNTIME_USER) == []
+
+
+@pytest.mark.parametrize("spelling", sorted(RUNTIME_USER_FALSE_PASSES))
+def test_wiring_scan_flags_a_runtime_user_that_is_not_wired(spelling: str):
+    source = RUNTIME_USER_FALSE_PASSES[spelling]
+    assert source != _RUNTIME_USER, "the case must change the module"
+    assert heartbeat_wiring_problems(source), spelling
+
+
+# --- the runtime itself (issue #1350) ----------------------------------------------
+
+JETSTREAM_PATH = REPO / "services" / "common" / "herd_common" / "jetstream.py"
+_RUNTIME_FUNCTIONS = ("run_durable_consumer", "process_durable_batch")
+
+
+def _keyword_ack_wait(func: ast.AsyncFunctionDef | ast.FunctionDef) -> ast.arg | None:
+    return next((a for a in func.args.kwonlyargs if a.arg == "ack_wait"), None)
+
+
+def _interval_of(call: ast.Call) -> ast.expr | None:
+    interval = call.args[2] if len(call.args) > 2 else None
+    for keyword in call.keywords:
+        if keyword.arg == "interval":
+            interval = keyword.value
+    return interval
+
+
+def _called_name(call: ast.Call) -> str | None:
+    return call.func.id if isinstance(call.func, ast.Name) else None
+
+
+def runtime_wiring_problems(source: str) -> list[str]:
+    """Why herd_common/jetstream.py's runtime does not derive the heartbeat
+    cadence and every durable's ack_wait from ONE value; empty when it does.
+
+    - `run_durable_consumer` and `process_durable_batch` are module-level
+      functions, each with a keyword-only `ack_wait` parameter.
+    - `heartbeat_interval` and `process_batch_with_heartbeat` are the module's
+      own top-level functions, each bound once.
+    - Inside either runtime function (nested functions included), every
+      `process_batch_with_heartbeat(...)` interval is `heartbeat_interval(ack_wait)`,
+      every `ConsumerConfig(...)` and `process_durable_batch(...)` call passes
+      `ack_wait=ack_wait`, and every plain, annotated, or chained assignment to an
+      `.ack_wait` attribute assigns `ack_wait` (an augmented one never passes),
+      where `ack_wait` is that function's parameter, bound nowhere else (no
+      reassignment, no `nonlocal` rebinding), or a name its scope assigns exactly
+      once from it, as the module scan follows names; at least one heartbeat call
+      in `process_durable_batch`, and at least one `ConsumerConfig` and one
+      `process_durable_batch` call in `run_durable_consumer`.
+    - No other function of the module calls `process_batch_with_heartbeat`.
+
+    Limits: the scan reads names, as the module scan above does; a value smuggled
+    through `setattr`, `**kwargs`, another module, or an `.ack_wait` set as a
+    tuple-unpack, `for`, or `with ... as` target is not seen.
+    """
+    module = _Module(source)
+    problems: list[str] = []
+    top = {
+        node.name: node
+        for node in module.tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for helper in ("heartbeat_interval", "process_batch_with_heartbeat"):
+        bindings = module._bindings(module.tree).get(helper, [])
+        if len(bindings) != 1 or bindings[0] is not top.get(helper):
+            problems.append(f"{helper} is not one module-level function of its own")
+
+    def is_param(expr: ast.expr | None, param: ast.arg, depth: int = 0) -> bool:
+        if not isinstance(expr, ast.Name):
+            return False
+        if expr.id == "ack_wait" and module._lookup("ack_wait", expr) == [param]:
+            return True
+        if depth < 4:
+            value = module._single_assigned_value(expr)
+            return value is not None and is_param(value, param, depth + 1)
+        return False
+
+    def is_own_helper(call: ast.Call, name: str) -> bool:
+        return _called_name(call) == name and module._lookup(name, call.func) == module._bindings(
+            module.tree
+        ).get(name)
+
+    owners: dict[ast.AST, str] = {}
+    for name in _RUNTIME_FUNCTIONS:
+        func = top.get(name)
+        if func is None:
+            problems.append(f"no module-level {name}")
+            continue
+        param = _keyword_ack_wait(func)
+        if param is None:
+            problems.append(f"{name} has no keyword-only ack_wait parameter")
+            continue
+        counts = {
+            "process_batch_with_heartbeat": 0,
+            "ConsumerConfig": 0,
+            "process_durable_batch": 0,
+        }
+        for node in ast.walk(func):
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(t, ast.Attribute) and t.attr == "ack_wait" for t in targets):
+                    value = None if isinstance(node, ast.AugAssign) else node.value
+                    if not is_param(value, param):
+                        shown = "augmented" if value is None else ast.unparse(value)
+                        problems.append(
+                            f"{name} line {node.lineno}: an .ack_wait attribute is set to "
+                            f"{shown}, not its own ack_wait parameter"
+                        )
+                continue
+            if not isinstance(node, ast.Call):
+                continue
+            owners[node] = name
+            called = _called_name(node)
+            if called == "process_batch_with_heartbeat":
+                counts[called] += 1
+                interval = _interval_of(node)
+                if not (
+                    isinstance(interval, ast.Call)
+                    and is_own_helper(interval, "heartbeat_interval")
+                    and len(interval.args) == 1
+                    and not interval.keywords
+                    and is_param(interval.args[0], param)
+                ):
+                    shown = "nothing" if interval is None else ast.unparse(interval)
+                    problems.append(
+                        f"{name} line {node.lineno}: the heartbeat interval is {shown}, "
+                        "not heartbeat_interval(ack_wait) of its own ack_wait parameter"
+                    )
+            elif called in ("ConsumerConfig", "process_durable_batch"):
+                counts[called] += 1
+                value = next((k.value for k in node.keywords if k.arg == "ack_wait"), None)
+                if not is_param(value, param):
+                    shown = "not passed" if value is None else ast.unparse(value)
+                    problems.append(
+                        f"{name} line {node.lineno}: {called} ack_wait is {shown}, "
+                        "not its own ack_wait parameter"
+                    )
+        wanted = (
+            ("process_batch_with_heartbeat",)
+            if name == "process_durable_batch"
+            else ("ConsumerConfig", "process_durable_batch")
+        )
+        for called in wanted:
+            if not counts[called]:
+                problems.append(f"{name} never calls {called}")
+    for node in ast.walk(module.tree):
+        if (
+            isinstance(node, ast.Call)
+            and _called_name(node) == "process_batch_with_heartbeat"
+            and node not in owners
+        ):
+            problems.append(
+                f"line {node.lineno}: process_batch_with_heartbeat called outside the runtime"
+            )
+    return problems
+
+
+_RUNTIME_GOOD = (
+    "from nats.js.api import ConsumerConfig\n"
+    "def heartbeat_interval(ack_wait):\n"
+    "    return ack_wait / 2\n"
+    "async def process_batch_with_heartbeat(msgs, one, interval):\n"
+    "    pass\n"
+    "async def process_durable_batch(msgs, js, sub, process, *, ack_wait):\n"
+    "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(ack_wait))\n"
+    "async def run_durable_consumer(app, *, ack_wait, max_deliver):\n"
+    "    async def _start():\n"
+    "        config = ConsumerConfig(max_deliver=max_deliver, ack_wait=ack_wait)\n"
+    "    async def _loop(msgs):\n"
+    "        await process_durable_batch(msgs, None, None, None, ack_wait=ack_wait)\n"
+)
+_HB = "heartbeat_interval(ack_wait))"
+_CFG = "ConsumerConfig(max_deliver=max_deliver, ack_wait=ack_wait)"
+_LOOP = "process_durable_batch(msgs, None, None, None, ack_wait=ack_wait)"
+
+RUNTIME_FALSE_PASSES = {
+    "the heartbeat at twice the derived cadence": _RUNTIME_GOOD.replace(
+        _HB, "heartbeat_interval(ack_wait) * 2)"
+    ),
+    "the heartbeat at a literal": _RUNTIME_GOOD.replace(_HB, "15)"),
+    "the heartbeat derived from a literal ack_wait": _RUNTIME_GOOD.replace(
+        _HB, "heartbeat_interval(30))"
+    ),
+    "the heartbeat derived from ack_wait itself, not halved": _RUNTIME_GOOD.replace(
+        _HB, "ack_wait)"
+    ),
+    "a local heartbeat_interval shadows the module's": _RUNTIME_GOOD.replace(
+        "    await process_batch_with_heartbeat(",
+        "    heartbeat_interval = lambda a: a\n    await process_batch_with_heartbeat(",
+    ),
+    "the batch's ack_wait reassigned": _RUNTIME_GOOD.replace(
+        "    await process_batch_with_heartbeat(",
+        "    ack_wait = ack_wait * 2\n    await process_batch_with_heartbeat(",
+    ),
+    "the durable's ack_wait a literal": _RUNTIME_GOOD.replace(
+        _CFG, _CFG.replace("=ack_wait", "=30")
+    ),
+    "the durable's ack_wait a fraction": _RUNTIME_GOOD.replace(
+        _CFG, _CFG.replace("=ack_wait)", "=ack_wait / 2)")
+    ),
+    "the durable left to the server's ack_wait": _RUNTIME_GOOD.replace(
+        _CFG, "ConsumerConfig(max_deliver=max_deliver)"
+    ),
+    "the loop hands the batch another value": _RUNTIME_GOOD.replace(
+        _LOOP, _LOOP.replace("=ack_wait", "=max_deliver")
+    ),
+    "the loop hands the batch no ack_wait": _RUNTIME_GOOD.replace(
+        _LOOP, "process_durable_batch(msgs, None, None, None)"
+    ),
+    "the runtime's ack_wait rebound through nonlocal": _RUNTIME_GOOD.replace(
+        "    async def _loop(msgs):\n",
+        "    def _tune():\n        nonlocal ack_wait\n        ack_wait = 1\n"
+        "    async def _loop(msgs):\n",
+    ),
+    "the loop runs its own heartbeat batch": _RUNTIME_GOOD.replace(
+        "        await process_durable_batch(msgs, None, None, None, ack_wait=ack_wait)\n",
+        "        await process_durable_batch(msgs, None, None, None, ack_wait=ack_wait)\n"
+        "        await process_batch_with_heartbeat(msgs, None, 5)\n",
+    ),
+    "the runtime builds no ConsumerConfig": _RUNTIME_GOOD.replace(_CFG, "build_config()"),
+    "the batch's ack_wait is positional, not keyword-only": _RUNTIME_GOOD.replace(
+        "process, *, ack_wait):", "process, ack_wait):"
+    ),
+    "another function calls the heartbeat batch": _RUNTIME_GOOD
+    + "async def side(msgs):\n    await process_batch_with_heartbeat(msgs, None, 1)\n",
+    "a second heartbeat_interval is defined": _RUNTIME_GOOD
+    + "def heartbeat_interval(ack_wait):\n    return ack_wait\n",
+    "the durable's ack_wait doubled by attribute afterwards": _RUNTIME_GOOD.replace(
+        "        config = " + _CFG + "\n",
+        "        config = " + _CFG + "\n        config.ack_wait = ack_wait * 2\n",
+    ),
+    "the durable's ack_wait augmented by attribute afterwards": _RUNTIME_GOOD.replace(
+        "        config = " + _CFG + "\n",
+        "        config = " + _CFG + "\n        config.ack_wait *= 2\n",
+    ),
+    "the durable's ack_wait set by annotated attribute to a literal": _RUNTIME_GOOD.replace(
+        "        config = " + _CFG + "\n",
+        "        config = " + _CFG + "\n        config.ack_wait: float = 30\n",
+    ),
+    "an alias of the parameter that is rebound": _RUNTIME_GOOD.replace(
+        "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(ack_wait))\n",
+        "    cadence = ack_wait\n    cadence = 30\n"
+        "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(cadence))\n",
+    ),
+    "an alias of something else": _RUNTIME_GOOD.replace(
+        _CFG, "ConsumerConfig(max_deliver=max_deliver, ack_wait=wait)"
+    ).replace("    async def _start():\n", "    wait = max_deliver\n    async def _start():\n"),
+}
+
+
+RUNTIME_SOUND_SHAPES = {
+    "the one shape the runtime uses": _RUNTIME_GOOD,
+    "the parameter bound once to an alias": _RUNTIME_GOOD.replace(
+        "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(ack_wait))\n",
+        "    cadence = ack_wait\n"
+        "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(cadence))\n",
+    )
+    .replace(_CFG, "ConsumerConfig(max_deliver=max_deliver, ack_wait=wait)")
+    .replace("    async def _start():\n", "    wait = ack_wait\n    async def _start():\n"),
+    "the durable's ack_wait set by attribute to the parameter": _RUNTIME_GOOD.replace(
+        "        config = " + _CFG + "\n",
+        "        config = " + _CFG + "\n        config.ack_wait = ack_wait\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(RUNTIME_SOUND_SHAPES))
+def test_runtime_scan_accepts_the_one_ack_wait_shape(shape: str):
+    assert runtime_wiring_problems(RUNTIME_SOUND_SHAPES[shape]) == []
+
+
+@pytest.mark.parametrize("spelling", sorted(RUNTIME_FALSE_PASSES))
+def test_runtime_scan_flags_every_way_to_split_the_heartbeat_from_ack_wait(spelling: str):
+    source = RUNTIME_FALSE_PASSES[spelling]
+    assert source != _RUNTIME_GOOD, "the case must change the module"
+    assert runtime_wiring_problems(source), spelling
+
+
+def test_the_shared_runtime_derives_the_heartbeat_and_ack_wait_from_one_value():
+    """Issue #1350: what the module scan above holds each pull-consumer module to,
+    the runtime holds itself to: the heartbeat cadence and every durable's
+    ack_wait come from its one `ack_wait` parameter."""
+    problems = runtime_wiring_problems(JETSTREAM_PATH.read_text())
     assert not problems, "\n".join(problems)

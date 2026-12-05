@@ -70,6 +70,10 @@ def mode_of(data: bytes) -> str:
         "docs/specs/README.md",
         "process/MANUAL_UPDATE_BRIEF_0.7.0.md",
         "9.md",
+        # A changelog fragment and the fragment directory's note.
+        "changelog.d/1308-release-notes.md",
+        "changelog.d/changelog-fragments.md",
+        "changelog.d/README.md",
     ],
 )
 def test_an_allowlisted_document_is_docs_only(path):
@@ -95,6 +99,16 @@ def test_an_allowlisted_document_is_docs_only(path):
         "docs/specs/sub/x.md",
         "docs/design/sub/x.md",
         "process/sub/x.md",
+        "changelog.d/sub/x.md",
+        # The fragment directory's near misses.
+        "changelog.d/x.txt",
+        "changelog.d/x.MD",
+        "Changelog.d/x.md",
+        "changelog.D/x.md",
+        "changelog/x.md",
+        "changelog.d.d/x.md",
+        "docs/changelog.d/x.md",
+        "changelog.d/.x.md",
         # A markdown file under code, tests, CI, or infrastructure.
         "services/x.md",
         "services/auth/README.md",
@@ -170,6 +184,22 @@ def test_a_document_and_one_code_file_is_full_naming_the_code_file():
         assert cs.classify_raw(data) == (
             FULL,
             '"services/auth/app/main.py" is not an allowlisted document',
+        )
+
+
+def test_a_changelog_fragment_beside_documents_is_docs_only_and_beside_code_full():
+    fragment = record("A", "changelog.d/1234-a-fix.md")
+    assert cs.classify_raw(fragment + record("M", "docs/specs/reservations.md")) == (
+        DOCS_ONLY,
+        "all 2 changed paths are allowlisted documents",
+    )
+    # The release step: CHANGELOG.md rewritten and the fragments deleted.
+    release = record("M", "CHANGELOG.md") + record("D", "changelog.d/1234-a-fix.md")
+    assert mode_of(release) == DOCS_ONLY
+    for code in ("services/auth/app/main.py", "scripts/changelog_fragments.py", "Makefile"):
+        assert cs.classify_raw(fragment + record("M", code)) == (
+            FULL,
+            f'"{code}" is not an allowlisted document',
         )
 
 
@@ -457,6 +487,19 @@ def test_cli_a_code_edit_is_full(repo):
     repo.write("services/a.py", "x = 2\n")
     repo.commit("mixed")
     assert repo.scope(base) == 'full: "services/a.py" is not an allowlisted document\n'
+
+
+def test_cli_a_fragment_beside_a_document_is_docs_only_and_beside_code_full(repo):
+    base = repo.git("rev-parse", "HEAD").strip()
+    repo.write("changelog.d/1234-a-fix.md", "- Fixed: a thing (#1234).\n")
+    repo.write("docs/GAPS.md", "changed\n")
+    repo.commit("fragment and doc")
+    assert repo.scope(base) == "docs-only: all 2 changed paths are allowlisted documents\n"
+    second = repo.git("rev-parse", "HEAD").strip()
+    repo.write("changelog.d/1235-b-fix.md", "- Fixed: another thing (#1235).\n")
+    repo.write("services/a.py", "x = 2\n")
+    repo.commit("fragment and code")
+    assert repo.scope(second) == 'full: "services/a.py" is not an allowlisted document\n'
 
 
 def test_cli_an_empty_diff_is_full(repo):

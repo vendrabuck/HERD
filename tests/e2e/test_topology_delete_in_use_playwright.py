@@ -6,12 +6,12 @@ Topologies page shows that refusal in plain words: on the row after a bulk
 Delete selected, and in the toast after a row's own Delete. Every assertion
 that matters is read back through the API after the UI action.
 
-Each test books a FUTURE reservation (well over a year out, a random window so
-parallel sessions do not collide) on the first AVAILABLE exclusive device, so
-nothing activates and no wiring is driven. Cleanup cancels the reservation
-first and only then deletes the topologies (the guard would refuse otherwise),
-and restores the page's saved search and sort preferences (the issue #951
-rule).
+Each test books a FUTURE reservation (335 to 356 days out, inside the default
+365-day start bound of issue #1556, on a random window so parallel sessions do
+not collide) on the first AVAILABLE exclusive device, so nothing activates and
+no wiring is driven. Cleanup cancels the reservation first and only then deletes
+the topologies (the guard would refuse otherwise), and restores the page's
+saved search and sort preferences (the issue #951 rule).
 
 Device-gated: on the unseeded first e2e pass there is no device and the
 fixture skips; the seeded pass must not.
@@ -53,7 +53,7 @@ def _book_future(page, device_id: str, topology_id: str) -> dict:
     last = None
     for _ in range(5):
         start = datetime.now(timezone.utc) + timedelta(
-            days=700 + random.randint(0, 300), minutes=random.randint(0, 1440)
+            days=335 + random.randint(0, 20), minutes=random.randint(0, 1440)
         )
         body = {
             "device_ids": [device_id],
