@@ -8,9 +8,10 @@ use (services/notifications/tests/test_nats_consumer.py: a fake subscription
 that returns its messages once and then times out, a fake JetStream that records
 add_consumer and pull_subscribe in order, and a fake connection); here the
 connect is replaced at `jetstream.connect_nats` and the real `ConsumerConfig` and
-`ensure_consumer` run. The retry's waits go through an injected sleep, so no test
-depends on the clock: a wait is either recorded and skipped, or blocked on an
-event the test controls.
+`ensure_consumer` run. The retry's waits, the pause after a fetch error, and the
+clock the reminder reads are injected, so no test depends on the wall clock: a
+wait is either recorded and skipped (advancing the test's clock by its length),
+or blocked on an event the test controls.
 """
 
 import asyncio
@@ -96,15 +97,21 @@ class _Subscription:
 
 
 class _JetStream:
-    def __init__(self, subs_by_subject=None, fail_add_consumer=None):
+    def __init__(self, subs_by_subject=None, fail_add_consumer=None, fail_stream_info=None):
         self._subs = dict(subs_by_subject or {})
         # durable to a list of exceptions its add_consumer raises, one per call.
         self._fail_add_consumer = {k: list(v) for k, v in (fail_add_consumer or {}).items()}
+        # An exception every stream_info call raises, if any.
+        self._fail_stream_info = fail_stream_info
         self.durable_calls: list[tuple[str, str]] = []
         self.configs: dict[str, object] = {}
         self.published: list[tuple[str, bytes]] = []
+        self.stream_checks: list[str] = []
 
     async def stream_info(self, name):
+        self.stream_checks.append(name)
+        if self._fail_stream_info is not None:
+            raise self._fail_stream_info
         return SimpleNamespace(name=name)
 
     async def add_consumer(self, stream, config):
@@ -137,17 +144,20 @@ class _Connection:
 class _Connector:
     """Stands in for `connect_nats`: raises each queued outcome that is an
     exception, in order, then returns the connection. `block` makes one call wait
-    on an event the test never sets (a connect still in flight)."""
+    on an event the test never sets (a connect still in flight). Records each
+    call's URL and keyword arguments."""
 
     def __init__(self, conn, failures=(), block_on_call: int | None = None):
         self.conn = conn
         self._failures = list(failures)
         self._block_on_call = block_on_call
         self.urls: list[str] = []
+        self.kwargs: list[dict] = []
         self.entered = asyncio.Event()
 
-    async def __call__(self, url):
+    async def __call__(self, url, **kwargs):
         self.urls.append(url)
+        self.kwargs.append(kwargs)
         if self._block_on_call == len(self.urls):
             self.entered.set()
             await asyncio.Event().wait()
@@ -156,19 +166,33 @@ class _Connector:
         return self.conn
 
 
-class _Sleeps:
-    """The injected retry sleep: records each wait and returns at once, or, at call
-    `block_at`, blocks on an event the test never sets. A call after that one
-    means the retry went on after the stop cancelled it, and raises, so that ends
-    the retry with an error the test sees instead of a hang."""
+class _Clock:
+    """The injected monotonic clock: only a `_Sleeps` wait moves it."""
 
-    def __init__(self, block_at: int | None = None):
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class _Sleeps:
+    """The injected retry sleep: records each wait, advances `clock` (if given) by
+    it, and returns at once, or, at call `block_at`, blocks on an event the test
+    never sets. A call after that one means the retry went on after the stop
+    cancelled it, and raises, so that ends the retry with an error the test sees
+    instead of a hang."""
+
+    def __init__(self, block_at: int | None = None, clock: _Clock | None = None):
         self.waits: list[float] = []
         self._block_at = block_at
+        self._clock = clock
         self.blocked = asyncio.Event()
 
     async def __call__(self, seconds):
         self.waits.append(seconds)
+        if self._clock is not None:
+            self._clock.now += seconds
         if self._block_at is not None and len(self.waits) > self._block_at:
             raise AssertionError("the retry waited again after it was cancelled")
         if self._block_at is not None and len(self.waits) == self._block_at:
@@ -202,18 +226,33 @@ async def _start(app, connector, monkeypatch, *, sleeps=None, process=None, **kw
         subscriptions=SUBSCRIPTIONS,
         max_deliver=MAX_DELIVER,
         ack_wait=kwargs.pop("ack_wait", 30),
-        fetch_timeout=0.01,
+        fetch_timeout=kwargs.pop("fetch_timeout", 0.01),
         process_message=process or _record,
         log=_LOG,
         started_line=_STARTED,
         retry_first_seconds=kwargs.pop("first", 1),
         retry_max_seconds=kwargs.pop("cap", 60),
+        retry_reminder_seconds=kwargs.pop("reminder", 300),
         retry_sleep=sleeps or _Sleeps(),
+        fetch_error_sleep=kwargs.pop("fetch_error_sleep", asyncio.sleep),
+        clock=kwargs.pop("clock", _Clock()),
     )
 
 
 def _app():
     return SimpleNamespace(state=SimpleNamespace())
+
+
+def _connect_line(error_class: str, reminder: str = "300") -> str:
+    return (
+        f"NATS connect failed ({error_class}); not running: first-consumer, second-consumer. "
+        "The start is retried in this process at intervals that start at 1s and double "
+        "up to 60s, until it succeeds or the service stops; a later attempt that fails the "
+        "same way is not logged again, but while the start keeps failing a reminder is "
+        f"logged at the first failed attempt {reminder}s or more after the first failure or "
+        "the last reminder; events published to their streams meanwhile wait there, kept "
+        "up to each stream's max age, and are processed once these consumers start"
+    )
 
 
 def _lines(caplog, level=None):
@@ -319,6 +358,35 @@ async def test_a_failed_dead_letter_publish_is_logged_and_the_message_still_acke
     assert outcome == "dlq"
     msg.ack.assert_awaited_once()
     assert "Failed to publish to NATS DLQ subject x.dlq.test" in _lines(caplog)
+
+
+@pytest.mark.parametrize("publish_fails", [False, True], ids=["published", "publish_failed"])
+@pytest.mark.parametrize("branch", ["poison", "exhausted"])
+async def test_dead_lettering_publishes_before_it_acks(branch, publish_fails, caplog):
+    """Both dead-letter paths publish the message to the dead-letter subject
+    first and ack it only after, so an ack can never leave a message that was not
+    yet copied (the order main had in both services). A publish that fails is
+    logged and the message is still acked, as on main (INTEG-CONSUME-9)."""
+    order: list[str] = []
+    msg = _Msg(b"not json" if branch == "poison" else _event(), num_delivered=MAX_DELIVER)
+    msg.ack.side_effect = lambda: order.append("ack")
+    js = AsyncMock()
+
+    async def _publish(subject, payload):
+        order.append(f"publish {subject}")
+        if publish_fails:
+            raise RuntimeError(_EXC_TEXT)
+
+    js.publish.side_effect = _publish
+
+    with caplog.at_level(logging.ERROR, logger=_LOG.name):
+        outcome, _ = await _settle(msg, AsyncMock(side_effect=RuntimeError("down")), js=js)
+
+    assert outcome == "dlq"
+    assert order == ["publish x.dlq.test", "ack"]
+    msg.nak.assert_not_awaited()
+    failed = "Failed to publish to NATS DLQ subject x.dlq.test"
+    assert (failed in _lines(caplog)) is publish_fails
 
 
 async def test_a_cancelled_handler_leaves_the_message_unsettled_for_redelivery():
@@ -463,6 +531,70 @@ async def test_every_fetch_asks_for_one_message(monkeypatch):
     assert set(sub.batch_calls) == {1}
 
 
+async def test_every_fetch_waits_the_fetch_timeout_it_is_handed(monkeypatch):
+    timeouts: list[float] = []
+
+    class _Recording(_Subscription):
+        async def fetch(self, batch, timeout=None):
+            timeouts.append(timeout)
+            return await super().fetch(batch, timeout)
+
+    sub = _Recording()
+    app = _app()
+    await _start(
+        app,
+        _Connector(_Connection(_JetStream(subs_by_subject={FIRST.subject: sub}))),
+        monkeypatch,
+        fetch_timeout=0.25,
+    )
+    try:
+        await _hang_guard(_until(lambda: len(timeouts) >= 3))
+    finally:
+        await stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG)
+
+    assert set(timeouts) == {0.25}
+
+
+async def test_a_fetch_error_pauses_the_fetch_timeout_before_the_next_fetch(monkeypatch):
+    """A fetch that keeps failing is not a hot loop: after each error the loop
+    waits `fetch_timeout` before it fetches again."""
+
+    class _Broken(_Subscription):
+        async def fetch(self, batch, timeout=None):
+            self.batch_calls.append(batch)
+            await asyncio.sleep(0)
+            raise RuntimeError("broker gone")
+
+    sub = _Broken()
+    pauses: list[float] = []
+    paused = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _pause(seconds):
+        pauses.append(seconds)
+        paused.set()
+        await release.wait()
+
+    app = _app()
+    await _start(
+        app,
+        _Connector(_Connection(_JetStream(subs_by_subject={FIRST.subject: sub}))),
+        monkeypatch,
+        fetch_timeout=0.25,
+        fetch_error_sleep=_pause,
+    )
+    try:
+        await _hang_guard(paused.wait())
+        for _ in range(20):
+            await asyncio.sleep(0)
+        # Held in the pause: no second fetch.
+        assert (len(sub.batch_calls), pauses) == (1, [0.25])
+        release.set()
+        await _hang_guard(_until(lambda: len(sub.batch_calls) >= 2))
+    finally:
+        await stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG)
+
+
 async def test_a_fetch_error_is_logged_and_the_loop_fetches_again(monkeypatch, caplog):
     class _Flaky(_Subscription):
         async def fetch(self, batch, timeout=None):
@@ -583,15 +715,7 @@ async def test_a_failed_connect_is_retried_with_backoff_until_it_connects(monkey
         assert app.state.nats is conn
         assert all(not getattr(app.state, s.task_attr).done() for s in SUBSCRIPTIONS)
         # One line for the three failures of one class, then the started line.
-        assert _lines(caplog) == [
-            "NATS connect failed (OSError); not running: first-consumer, second-consumer. "
-            "The start is retried in this process at intervals that start at 1s and double "
-            "up to 60s, until it succeeds or the service stops, and a later attempt that "
-            "fails the same way is not logged again; events published to their streams "
-            "meanwhile wait there, kept up to each stream's max age, and are processed once "
-            "these consumers start",
-            _STARTED,
-        ]
+        assert _lines(caplog) == [_connect_line("OSError"), _STARTED]
         assert all(r.exc_info is None for r in caplog.records)
         assert "tok3n-value" not in caplog.text
     finally:
@@ -653,9 +777,11 @@ async def test_a_failed_setup_retries_only_the_durables_not_running(monkeypatch,
             "(RuntimeError); not running: second-consumer; still running: first-consumer. "
             "The connection is kept, and the setup of each consumer not running is retried "
             "in this process at intervals that start at 1s and double up to 60s, until it "
-            "succeeds or the service stops, and a later attempt that fails the same way is "
-            "not logged again; events published to their streams meanwhile wait there, kept "
-            "up to each stream's max age, and are processed once these consumers start",
+            "succeeds or the service stops; a later attempt that fails the same way is not "
+            "logged again, but while the start keeps failing a reminder is logged at the "
+            "first failed attempt 300s or more after the first failure or the last reminder; "
+            "events published to their streams meanwhile wait there, kept up to each "
+            "stream's max age, and are processed once these consumers start",
             _STARTED,
         ]
         assert "tok3n-value" not in caplog.text
@@ -744,3 +870,161 @@ async def test_a_retry_that_crashes_is_logged_by_class_and_stop_still_closes(mon
     ]
     assert "tok3n-value" not in caplog.text
     assert conn.closed
+
+
+async def test_only_a_retried_connect_is_quieted(monkeypatch):
+    """The inline connect logs as the client always did; each retried connect
+    asks `connect_nats` not to log the client's traceback per failed try."""
+    connector = _Connector(_Connection(_JetStream()), failures=[OSError(), OSError()])
+    app = _app()
+
+    await _start(app, connector, monkeypatch)
+    await _hang_guard(getattr(app.state, jetstream.CONSUMER_START_RETRY_TASK_ATTR))
+    await stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG)
+
+    assert connector.kwargs == [{}, {"quiet_first_connect": True}, {"quiet_first_connect": True}]
+
+
+async def test_a_setup_failure_is_logged_once_per_durable(monkeypatch, caplog):
+    """The setup line's once-per-class key includes the durable: the same error
+    class on another durable is logged again."""
+    js = _JetStream(
+        fail_add_consumer={FIRST.durable: [RuntimeError()], SECOND.durable: [RuntimeError()]}
+    )
+    app = _app()
+
+    with caplog.at_level(logging.WARNING, logger=_LOG.name):
+        await _start(app, _Connector(_Connection(js)), monkeypatch)
+        await _hang_guard(getattr(app.state, jetstream.CONSUMER_START_RETRY_TASK_ATTR))
+    await stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG)
+
+    assert [line.split(";")[0] for line in _lines(caplog)] == [
+        "NATS consumer setup failed for durable first-consumer on stream S1 (RuntimeError)",
+        "NATS consumer setup failed for durable second-consumer on stream S2 (RuntimeError)",
+    ]
+
+
+async def test_a_stream_check_failure_is_logged_once_per_stream(monkeypatch, caplog):
+    """A stream check that fails on every attempt is logged once for each stream,
+    not once per attempt; the setup goes on after it."""
+    js = _JetStream(
+        fail_stream_info=RuntimeError(_EXC_TEXT),
+        fail_add_consumer={FIRST.durable: [RuntimeError(), RuntimeError()]},
+    )
+    app = _app()
+
+    with caplog.at_level(logging.WARNING, logger=_LOG.name):
+        await _start(app, _Connector(_Connection(js)), monkeypatch)
+        await _hang_guard(getattr(app.state, jetstream.CONSUMER_START_RETRY_TASK_ATTR))
+    await stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG)
+
+    # Three attempts checked S1, the last one S2 too.
+    assert js.stream_checks == ["S1", "S1", "S1", "S2"]
+    stream_lines = [line for line in _lines(caplog) if line.startswith("JetStream stream")]
+    assert stream_lines == [
+        "JetStream stream S1 could not be checked or created (RuntimeError); the consumer "
+        "setup on it goes ahead, and fails if the stream is missing",
+        "JetStream stream S2 could not be checked or created (RuntimeError); the consumer "
+        "setup on it goes ahead, and fails if the stream is missing",
+    ]
+    assert "tok3n-value" not in caplog.text
+
+
+def _reminder_line(seconds: int, error_class: str) -> str:
+    return (
+        f"NATS consumers still not running {seconds} seconds after the first failed start: "
+        f"first-consumer, second-consumer. The latest attempt failed ({error_class}); the "
+        "start is still retried in this process"
+    )
+
+
+async def test_a_reminder_is_logged_at_the_interval_until_the_start_succeeds(monkeypatch, caplog):
+    """While the retry keeps failing, the first failed attempt 300 s or more (by
+    the injected clock) after the first failure, then after the last reminder,
+    logs one reminder naming the durables not running, the seconds since the
+    first failure, and the latest error's class; none follows the start."""
+    clock = _Clock()
+    sleeps = _Sleeps(clock=clock)
+    # Retry k fails with failures[k]; the waits 1, 2, 4, ..., 32, then 60 put
+    # retry 10 at 303 s, retry 15 at 603 s, and retry 16 (which connects) at 663 s.
+    failures = [OSError(_EXC_TEXT) for _ in range(10)] + [TimeoutError() for _ in range(6)]
+    connector = _Connector(_Connection(_JetStream()), failures=failures)
+    app = _app()
+
+    with caplog.at_level(logging.INFO, logger=_LOG.name):
+        await _start(app, connector, monkeypatch, sleeps=sleeps, clock=clock)
+        await _hang_guard(getattr(app.state, jetstream.CONSUMER_START_RETRY_TASK_ATTR))
+    try:
+        assert len(connector.urls) == 17
+        assert _lines(caplog) == [
+            _connect_line("OSError"),
+            _connect_line("TimeoutError"),
+            _reminder_line(303, "TimeoutError"),
+            _reminder_line(603, "TimeoutError"),
+            _STARTED,
+        ]
+        assert [r.levelno for r in caplog.records if r.name == _LOG.name][:4] == [
+            logging.WARNING
+        ] * 4
+        assert all(r.exc_info is None for r in caplog.records)
+        assert "tok3n-value" not in caplog.text
+        assert "broker:4222" not in caplog.text
+    finally:
+        await stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG)
+
+
+async def test_a_reminder_names_only_the_durables_still_not_running(monkeypatch, caplog):
+    clock = _Clock()
+    js = _JetStream(fail_add_consumer={SECOND.durable: [RuntimeError()] * 3})
+    app = _app()
+
+    with caplog.at_level(logging.WARNING, logger=_LOG.name):
+        await _start(
+            app,
+            _Connector(_Connection(js)),
+            monkeypatch,
+            sleeps=_Sleeps(clock=clock),
+            clock=clock,
+            reminder=2,
+        )
+        await _hang_guard(getattr(app.state, jetstream.CONSUMER_START_RETRY_TASK_ATTR))
+    await stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG)
+
+    # Waits 1, 2: retry 1 at 1 s (no reminder), retry 2 at 3 s (reminder).
+    assert [line for line in _lines(caplog) if line.startswith("NATS consumers still")] == [
+        "NATS consumers still not running 3 seconds after the first failed start: "
+        "second-consumer. The latest attempt failed (RuntimeError); the start is still "
+        "retried in this process"
+    ]
+
+
+async def test_stop_ends_the_reminders(monkeypatch, caplog):
+    clock = _Clock()
+    sleeps = _Sleeps(block_at=4, clock=clock)
+    connector = _Connector(_Connection(_JetStream()), failures=[OSError()] * 10)
+    app = _app()
+
+    with caplog.at_level(logging.WARNING, logger=_LOG.name):
+        await _start(app, connector, monkeypatch, sleeps=sleeps, clock=clock, reminder=1)
+        retry = getattr(app.state, jetstream.CONSUMER_START_RETRY_TASK_ATTR)
+        await _hang_guard(sleeps.blocked.wait())
+        reminders = [line for line in _lines(caplog) if line.startswith("NATS consumers still")]
+        await _hang_guard(stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG))
+        clock.now += 3600
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    # Retries 1 to 3 failed before the fourth wait blocked; each was 1 s or more
+    # after the last reminder.
+    assert len(reminders) == 3
+    assert retry.cancelled()
+    assert [line for line in _lines(caplog) if line.startswith("NATS consumers still")] == (
+        reminders
+    )
+
+
+async def test_a_bad_reminder_interval_is_refused_before_any_connect(monkeypatch):
+    connector = _Connector(_Connection(_JetStream()))
+    with pytest.raises(ValueError, match="reminder needs a positive interval"):
+        await _start(_app(), connector, monkeypatch, reminder=0)
+    assert connector.urls == []

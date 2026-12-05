@@ -962,9 +962,11 @@ def _setup_failure_line(durable, stream, not_running, running):
         f"(RuntimeError); not running: {not_running}; still running: {running}. The "
         "connection is kept, and the setup of each consumer not running is retried in "
         "this process at intervals that start at 1s and double up to 60s, until it "
-        "succeeds or the service stops, and a later attempt that fails the same way is "
-        "not logged again; events published to their streams meanwhile wait there, "
-        "kept up to each stream's max age, and are processed once these consumers start"
+        "succeeds or the service stops; a later attempt that fails the same way is not "
+        "logged again, but while the start keeps failing a reminder is logged at the "
+        "first failed attempt 300s or more after the first failure or the last reminder; "
+        "events published to their streams meanwhile wait there, kept up to each "
+        "stream's max age, and are processed once these consumers start"
     )
 
 
@@ -1154,6 +1156,39 @@ async def test_started_consumer_loop_heartbeats_a_slow_handler(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_consumer_loop_passes_health_dlq_subject_for_health_subscription(monkeypatch):
+    """The health subscription's loop hands process_message
+    dlq_subject=HEALTH_DLQ_SUBJECT, not the reservations one, so a poison health
+    message routes to herd.health.dlq.notifications (the mirror of integration's
+    test of the same name)."""
+    health_msg = _FakeMsg(b"not-json", stream_seq=3, stream=nats_consumer.HEALTH_STREAM)
+    js = _FakeJetStream(
+        subs_by_subject={nats_consumer.HEALTH_SUBJECT_PATTERN: _FakeSubscription([health_msg])}
+    )
+    conn = _FakeNatsConn(js)
+
+    async def _connect(url, **kwargs):
+        return conn
+
+    _install_fake_nats(monkeypatch, _connect)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
+
+    app = _FakeApp()
+    await nats_consumer.start_nats_consumer(app)
+    try:
+        for _ in range(100):
+            if health_msg.ack.await_count:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await nats_consumer.stop_nats_consumer(app)
+
+    assert js.published == [(nats_consumer.HEALTH_DLQ_SUBJECT, b"not-json")]
+    health_msg.ack.assert_awaited_once()
+    health_msg.nak.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body", [b"null", b"5", b"[1]", b'"text"', b"true"])
 async def test_process_message_non_object_json_goes_to_dlq(body):
     """Issue #1074: valid JSON that is not an object is poison. Before the fix
@@ -1261,3 +1296,36 @@ def test_the_durables_keep_their_server_side_names_and_settings():
         ),
     )
     assert (nats_consumer.NATS_MAX_DELIVER, nats_consumer.NATS_FETCH_TIMEOUT_SECONDS) == (5, 5)
+
+
+@pytest.mark.asyncio
+async def test_start_hands_the_runtime_the_service_settings(monkeypatch):
+    """start_nats_consumer hands the shared runtime this service's URL, durables,
+    max_deliver, ack_wait, and fetch timeout, each read when it starts (the fetch
+    timeout and ack_wait set to distinctive values here to show they are the
+    module's constants, not literals)."""
+    handed: dict = {}
+
+    async def _runtime(app, **kwargs):
+        handed.update(kwargs)
+        return True
+
+    monkeypatch.setattr(nats_consumer, "run_durable_consumer", _runtime)
+    monkeypatch.setattr(nats_consumer, "NATS_FETCH_TIMEOUT_SECONDS", 0.37)
+    monkeypatch.setattr(nats_consumer, "NATS_ACK_WAIT_SECONDS", 11)
+
+    assert await nats_consumer.start_nats_consumer(SimpleNamespace(state=SimpleNamespace()))
+
+    assert (
+        handed["url"],
+        handed["subscriptions"],
+        handed["max_deliver"],
+        handed["ack_wait"],
+        handed["fetch_timeout"],
+    ) == (
+        nats_consumer.settings.nats_url,
+        nats_consumer.SUBSCRIPTIONS,
+        nats_consumer.NATS_MAX_DELIVER,
+        11,
+        0.37,
+    )

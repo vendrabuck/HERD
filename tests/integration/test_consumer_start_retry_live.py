@@ -14,7 +14,11 @@ containers' start times prove neither was restarted again.
 Assumes a running HERD stack (make up) with a host that can reach NATS
 (NATS_URL_HOST) and drive `docker compose` (bare, so COMPOSE_FILE and
 COMPOSE_PROJECT_NAME from the environment pick the stack); a precondition that
-does not hold skips. `nats_restart_guard` starts NATS again whatever happens.
+does not hold skips. `nats_restart_guard` starts NATS again whatever happens and,
+when the test got as far as restarting the consumer services, waits (bounded)
+until each of them has logged its consumers-started line since that restart, so
+a test file that runs after this one, also after a failure here, does not find
+those consumers still in the retry's backoff.
 """
 
 import asyncio
@@ -35,6 +39,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 ECHO_TARGET = "http://integration:8000/webhooks/echo"
 CONSUMER_SERVICES = ("notifications", "integration")
+# The tail both services' started lines share: notifications logs "NATS
+# consumers started (reservations + health)", integration "Integration webhook
+# NATS consumers started (reservations + health)".
+STARTED_LINE_TAIL = "consumers started (reservations + health)"
 # The runtime's retry waits double up to 60 s, and each retried connect is
 # itself bounded at about 10 s; the relay ticks every few seconds on top.
 RECOVERY_TIMEOUT_SECONDS = 150.0
@@ -114,15 +122,36 @@ async def _poll(fetch, *, timeout: float):
 
 @pytest.fixture
 async def nats_restart_guard():
-    """NATS is running and reachable after the test, whatever happened in it."""
+    """NATS is running and reachable after the test, whatever happened in it, and
+    so are the consumers of every service the test restarted.
+
+    The test stores the UTC time it took just before `docker compose restart` in
+    `guard["restarted_since"]`. When that is set, the teardown waits, up to
+    RECOVERY_TIMEOUT_SECONDS for each service, for the service to log its
+    consumers-started line since then; a service that does not is an error of
+    this test's teardown, which names it."""
+    guard: dict[str, str | None] = {"restarted_since": None}
     try:
-        yield
+        yield guard
     finally:
         await _compose("start", "nats")
-        await _wait_nats(True, timeout=60.0)
+        nats_up = await _wait_nats(True, timeout=60.0)
+        since = guard["restarted_since"]
+        if since is not None:
+            not_started = [
+                service
+                for service in CONSUMER_SERVICES
+                if not await _wait_for_log(
+                    service, since, STARTED_LINE_TAIL, timeout=RECOVERY_TIMEOUT_SECONDS
+                )
+            ]
+            assert nats_up and not not_started, (
+                f"after the test, nats reachable: {nats_up}; services whose consumers "
+                f"never started since the restart: {not_started}"
+            )
 
 
-@pytest.mark.timeout(420)
+@pytest.mark.timeout(600)
 async def test_consumers_started_while_nats_was_down_start_when_it_returns(
     admin_client: httpx.AsyncClient,
     user_client: httpx.AsyncClient,
@@ -153,6 +182,7 @@ async def test_consumers_started_while_nats_was_down_start_when_it_returns(
         assert await _wait_nats(False, timeout=30.0), "nats did not go down after stop"
 
         since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        nats_restart_guard["restarted_since"] = since
         restart = await _compose("restart", *CONSUMER_SERVICES, timeout=180.0)
         assert restart is not None and restart.returncode == 0, restart
         for service in CONSUMER_SERVICES:

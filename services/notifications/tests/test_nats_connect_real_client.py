@@ -47,10 +47,11 @@ def _connect_retry_line(error_class: str, first: str = "1", cap: str = "60") -> 
     return (
         f"NATS connect failed ({error_class}); not running: {_DURABLES}. The start is "
         f"retried in this process at intervals that start at {first}s and double up to "
-        f"{cap}s, until it succeeds or the service stops, and a later attempt that fails the "
-        "same way is not logged again; events published to their streams meanwhile "
-        "wait there, kept up to each stream's max age, and are processed once these "
-        "consumers start"
+        f"{cap}s, until it succeeds or the service stops; a later attempt that fails the "
+        "same way is not logged again, but while the start keeps failing a reminder is "
+        "logged at the first failed attempt 300s or more after the first failure or the "
+        "last reminder; events published to their streams meanwhile wait there, kept up "
+        "to each stream's max age, and are processed once these consumers start"
     )
 
 
@@ -214,7 +215,10 @@ async def test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restar
     the background retry; `/health` answers 200 meanwhile (OPS-LIVE-1); once a
     listener comes up on the broker's port, the retry connects and both consumers
     start, with one connect warning however many retries failed the same way, and
-    the shutdown stops them and closes the connection."""
+    the shutdown stops them and closes the connection. The client's own
+    `nats: encountered error` traceback is logged for the inline connect's failed
+    tries, as before, and for none of the retried connects' (issue #1350: one
+    per try would flood the log during a long outage)."""
     port = _unused_port()
     monkeypatch.setattr(jetstream, "NATS_INITIAL_CONNECT_ATTEMPTS", 1)
     monkeypatch.setattr(jetstream, "NATS_RECONNECT_TIME_WAIT_SECONDS", 0.01)
@@ -237,14 +241,29 @@ async def test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restar
         return _IdleSubscription()
 
     monkeypatch.setattr(nats.js.JetStreamContext, "pull_subscribe", _pull_subscribe)
+    real_connect = jetstream.connect_nats
+    failed_retries: list[dict] = []
+
+    async def _counted_connect(url, **kwargs):
+        try:
+            return await real_connect(url, **kwargs)
+        except Exception:
+            failed_retries.append(kwargs)
+            raise
+
+    monkeypatch.setattr(jetstream, "connect_nats", _counted_connect)
     app = SimpleNamespace(state=SimpleNamespace())
     broker = _FakeBroker(port)
+
+    def _client_errors() -> int:
+        return sum(r.name == jetstream.NATS_CLIENT_LOGGER for r in caplog.records)
 
     try:
         with caplog.at_level("INFO", logger=_LOGGER):
             async with main_module.lifespan(app):
                 retry = app.state.nats_consumer_retry_task
                 assert not hasattr(app.state, "nats")
+                inline_client_errors = _client_errors()
 
                 async with AsyncClient(
                     transport=ASGITransport(app=main_module.app), base_url="http://test"
@@ -253,6 +272,12 @@ async def test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restar
                 assert response.status_code == 200
                 assert response.json() == {"status": "ok", "service": _SERVICE}
                 assert not retry.done()
+                # The inline failure plus two failed retried connects.
+                await _wait_for(lambda: len(failed_retries) >= 3)
+                assert failed_retries[0] == {}
+                assert all(kwargs == {"quiet_first_connect": True} for kwargs in failed_retries[1:])
+                assert inline_client_errors >= 1
+                assert _client_errors() == inline_client_errors
 
                 await broker.start()
                 await _wait_for(retry.done)

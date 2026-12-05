@@ -251,9 +251,11 @@ def _setup_failure_line(durable, stream, not_running, running):
         f"(RuntimeError); not running: {not_running}; still running: {running}. The "
         "connection is kept, and the setup of each consumer not running is retried in "
         "this process at intervals that start at 1s and double up to 60s, until it "
-        "succeeds or the service stops, and a later attempt that fails the same way is "
-        "not logged again; events published to their streams meanwhile wait there, "
-        "kept up to each stream's max age, and are processed once these consumers start"
+        "succeeds or the service stops; a later attempt that fails the same way is not "
+        "logged again, but while the start keeps failing a reminder is logged at the "
+        "first failed attempt 300s or more after the first failure or the last reminder; "
+        "events published to their streams meanwhile wait there, kept up to each "
+        "stream's max age, and are processed once these consumers start"
     )
 
 
@@ -995,3 +997,35 @@ def test_the_durables_keep_their_server_side_names_and_settings():
         ),
     )
     assert (nats_consumer.NATS_MAX_DELIVER, nats_consumer.NATS_FETCH_TIMEOUT_SECONDS) == (5, 5)
+
+
+async def test_start_hands_the_runtime_the_service_settings(monkeypatch):
+    """start_nats_consumer hands the shared runtime this service's URL, durables,
+    max_deliver, ack_wait, and fetch timeout, each read when it starts (the fetch
+    timeout and ack_wait set to distinctive values here to show they are the
+    module's constants, not literals)."""
+    handed: dict = {}
+
+    async def _runtime(app, **kwargs):
+        handed.update(kwargs)
+        return True
+
+    monkeypatch.setattr(nats_consumer, "run_durable_consumer", _runtime)
+    monkeypatch.setattr(nats_consumer, "NATS_FETCH_TIMEOUT_SECONDS", 0.37)
+    monkeypatch.setattr(nats_consumer, "NATS_ACK_WAIT_SECONDS", 11)
+
+    assert await nats_consumer.start_nats_consumer(SimpleNamespace(state=SimpleNamespace()))
+
+    assert (
+        handed["url"],
+        handed["subscriptions"],
+        handed["max_deliver"],
+        handed["ack_wait"],
+        handed["fetch_timeout"],
+    ) == (
+        nats_consumer.settings.nats_url,
+        nats_consumer.SUBSCRIPTIONS,
+        nats_consumer.NATS_MAX_DELIVER,
+        11,
+        0.37,
+    )

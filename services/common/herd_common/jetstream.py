@@ -49,7 +49,8 @@ longer redelivers immediately (see each function's docstring).
 durable pull-consumer runtime: connect, ensure each durable, bind it, run one
 fetch loop per durable with the heartbeat batch, and retry a failed first
 connect or setup in the background with a capped backoff until it succeeds or
-the service stops. `process_durable_message` is its per-message step (poison
+the service stops, logging a reminder every few minutes while it keeps failing.
+`process_durable_message` is its per-message step (poison
 to the dead-letter subject, ack, NAK with the schedule's delay, dead-letter at
 `max_deliver`). Integration and notifications run on it; execution still
 carries its own copy of the loop and the startup warnings above that say
@@ -61,6 +62,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -119,12 +121,20 @@ def decode_event_object(data: bytes) -> dict | None:
 NATS_INITIAL_CONNECT_ATTEMPTS = 5
 NATS_RECONNECT_TIME_WAIT_SECONDS = 2
 
+# What nats-py logs for an asynchronous error when the caller passes no
+# `error_cb` (its `_default_error_callback`): this line at ERROR on this logger,
+# with the exception's traceback. During a first connect it is logged for every
+# failed try, about six times per `connect_nats` call against a refused port.
+NATS_CLIENT_LOGGER = "nats.aio.client"
+NATS_CLIENT_ERROR_LINE = "nats: encountered error"
+
 
 async def connect_nats(
     url: str,
     *,
     initial_attempts: int | None = None,
     reconnect_time_wait: float | None = None,
+    quiet_first_connect: bool = False,
 ):
     """Connect to NATS with a bounded first connect and unlimited reconnects.
 
@@ -137,6 +147,14 @@ async def connect_nats(
     eventually abandon. nats-py reads `options["max_reconnect_attempts"]` on
     every reconnect pass, so the change applies to every later reconnect.
 
+    `quiet_first_connect` (issue #1350, for the durable-consumer runtime's
+    background retry only) hands nats-py an `error_cb` that logs nothing while
+    this call is connecting, so a retried connect does not log the client's
+    `nats: encountered error` traceback for each failed try; once the
+    connection is established the callback logs exactly what the client's own
+    default does (`NATS_CLIENT_ERROR_LINE` at ERROR on `NATS_CLIENT_LOGGER`,
+    with the traceback). Left False, no `error_cb` is passed at all.
+
     Omitted arguments read the module constants at CALL time, so a test can
     shorten the bound by patching them.
     """
@@ -148,11 +166,23 @@ async def connect_nats(
         raise ValueError("initial_attempts must be at least 1 (nats-py reads 0 as unlimited)")
     import nats
 
+    callbacks: dict[str, Callable[[Exception], Awaitable[None]]] = {}
+    established = False
+    if quiet_first_connect:
+
+        async def _error_cb(exc: Exception) -> None:
+            if established:
+                logging.getLogger(NATS_CLIENT_LOGGER).error(NATS_CLIENT_ERROR_LINE, exc_info=exc)
+
+        callbacks["error_cb"] = _error_cb
+
     nc = await nats.connect(
         url,
         max_reconnect_attempts=initial_attempts,
         reconnect_time_wait=reconnect_time_wait,
+        **callbacks,
     )
+    established = True
     nc.options["max_reconnect_attempts"] = -1
     return nc
 
@@ -161,7 +191,7 @@ async def connect_nats(
 # start a durable keeps serving its API. The three lines below are execution's,
 # whose own start does not retry the connect or the setup in that process; the
 # durable-consumer runtime further down (issue #1350, integration and
-# notifications) retries both and logs its own two lines, which say so. The
+# notifications) retries both and logs its own lines, which say so. The
 # streams use limits retention, so a message
 # published meanwhile stays on its stream until the stream's max age
 # (NATS_STREAM_MAX_AGE_SECONDS) passes, and a durable, existing or created at
@@ -621,9 +651,14 @@ class DurableSubscription:
 # CONSUMER_START_RETRY_MAX_SECONDS, forever until it succeeds or the service
 # stops. Read at CALL time, so a test can shorten them by patching. Each retried
 # connect is itself `connect_nats`'s bounded attempt (about 10 seconds against a
-# refused port), which adds to the wait.
+# refused port), which adds to the wait. While the start keeps failing, the
+# first failed attempt at least CONSUMER_START_RETRY_REMINDER_SECONDS after the
+# first failure, or after the previous reminder, logs one reminder line, so the
+# log still says the consumers are down after the once-per-class lines have
+# rotated away.
 CONSUMER_START_RETRY_FIRST_SECONDS = 1
 CONSUMER_START_RETRY_MAX_SECONDS = 60
+CONSUMER_START_RETRY_REMINDER_SECONDS = 300
 CONSUMER_START_RETRY_TASK_ATTR = "nats_consumer_retry_task"
 CONSUMER_START_RETRY_TASK_NAME = "NATS consumer start retry"
 
@@ -651,20 +686,23 @@ def log_consumer_connect_retry(
     not_running: Sequence[str],
     first_delay: float,
     max_delay: float,
+    reminder: float,
 ) -> None:
     """The runtime's line for a failed connect: the durables `not_running`
     start once a background retry connects."""
     log.warning(
         "NATS connect failed (%s); not running: %s. The start is retried in this "
         "process at intervals that start at %gs and double up to %gs, until it "
-        "succeeds or the service stops, and a later attempt that fails the same way "
-        "is not logged again; events published to their streams meanwhile wait "
-        "there, kept up to each stream's max age, and are processed once these "
-        "consumers start",
+        "succeeds or the service stops; a later attempt that fails the same way is "
+        "not logged again, but while the start keeps failing a reminder is logged at "
+        "the first failed attempt %gs or more after the first failure or the last "
+        "reminder; events published to their streams meanwhile wait there, kept up "
+        "to each stream's max age, and are processed once these consumers start",
         type(exc).__name__,
         _durable_names(not_running),
         first_delay,
         max_delay,
+        reminder,
     )
 
 
@@ -678,6 +716,7 @@ def log_consumer_setup_retry(
     running: Sequence[str],
     first_delay: float,
     max_delay: float,
+    reminder: float,
 ) -> None:
     """The runtime's line for a setup of `durable` on `stream` that raised
     after a good connect; the setup of every durable `not_running` is retried."""
@@ -685,10 +724,12 @@ def log_consumer_setup_retry(
         "NATS consumer setup failed for durable %s on stream %s (%s); not running: "
         "%s; still running: %s. The connection is kept, and the setup of each "
         "consumer not running is retried in this process at intervals that start at "
-        "%gs and double up to %gs, until it succeeds or the service stops, and a "
-        "later attempt that fails the same way is not logged again; events "
-        "published to their streams meanwhile wait there, kept up to each stream's "
-        "max age, and are processed once these consumers start",
+        "%gs and double up to %gs, until it succeeds or the service stops; a later "
+        "attempt that fails the same way is not logged again, but while the start "
+        "keeps failing a reminder is logged at the first failed attempt %gs or more "
+        "after the first failure or the last reminder; events published to their "
+        "streams meanwhile wait there, kept up to each stream's max age, and are "
+        "processed once these consumers start",
         durable,
         stream,
         _error_label(exc),
@@ -696,6 +737,26 @@ def log_consumer_setup_retry(
         _durable_names(running),
         first_delay,
         max_delay,
+        reminder,
+    )
+
+
+def log_consumer_start_reminder(
+    log: logging.Logger,
+    exc: BaseException,
+    *,
+    not_running: Sequence[str],
+    elapsed_seconds: float,
+) -> None:
+    """The runtime's periodic line while its start retry keeps failing: the
+    durables `not_running`, the whole seconds since the first failed attempt,
+    and the class name of the latest attempt's error."""
+    log.warning(
+        "NATS consumers still not running %d seconds after the first failed start: "
+        "%s. The latest attempt failed (%s); the start is still retried in this process",
+        int(elapsed_seconds),
+        _durable_names(not_running),
+        type(exc).__name__,
     )
 
 
@@ -712,7 +773,10 @@ async def run_durable_consumer(
     started_line: str,
     retry_first_seconds: float | None = None,
     retry_max_seconds: float | None = None,
+    retry_reminder_seconds: float | None = None,
     retry_sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+    fetch_error_sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> bool:
     """Start the durable pull consumers `subscriptions` on one NATS connection.
 
@@ -727,37 +791,49 @@ async def run_durable_consumer(
 
     Each loop fetches ONE message per pull (issue #648) with `fetch_timeout`; an
     empty wait fetches again, and any other fetch error is logged and waits
-    `fetch_timeout` before the next fetch (an established connection reconnects
-    by itself). Each fetched batch runs through `process_batch_with_heartbeat`
-    at `heartbeat_interval(ack_wait)`, the same `ack_wait` the durable is
-    configured with, calling `process_message(msg, js, subscription)` per
-    message (`process_durable_batch`); whatever it raises is logged and the
-    loop goes on.
+    `fetch_timeout` (through `fetch_error_sleep`) before the next fetch, so a
+    fetch that keeps failing is not a hot loop of warnings (an established
+    connection reconnects by itself). Each fetched batch runs through
+    `process_batch_with_heartbeat` at `heartbeat_interval(ack_wait)`, the same
+    `ack_wait` the durable is configured with, calling
+    `process_message(msg, js, subscription)` per message
+    (`process_durable_batch`); whatever it raises is logged and the loop goes on.
 
     Returns True when every durable runs after the inline attempt; the
     `started_line` is logged at INFO. Otherwise it logs
     `log_consumer_connect_retry` or `log_consumer_setup_retry`, starts the
     background retry on `app.state.nats_consumer_retry_task`, and returns
-    False: the retry waits `consumer_start_retry_delays` between attempts,
-    starting over at the first delay after an attempt that connected or started
-    a durable, retries only the connect if there is no connection and only the
-    durables not running, and logs `started_line` once every durable runs. A
-    line is logged once per attempt class (the step, the durable, and the
-    error's label): a later attempt that fails the same way logs nothing. Every
-    line carries the exception's class name only (plus a JetStream API error's
-    integer `err_code` on the setup and stream-check lines), never its text or
-    the URL.
+    False: the retry waits `consumer_start_retry_delays` between attempts
+    (through `retry_sleep`), starting over at the first delay after an attempt
+    that connected or started a durable, retries only the connect if there is
+    no connection and only the durables not running, and logs `started_line`
+    once every durable runs. A retried connect passes
+    `quiet_first_connect=True` to `connect_nats`, so nats-py does not log its
+    traceback for each failed try of it; the inline connect does not. A failure
+    line is logged once per attempt class (the step, the durable or stream, and
+    the error's label): a later attempt that fails the same way logs no failure
+    line. While the retry keeps failing, the first failed attempt at least
+    `retry_reminder_seconds` (by `clock`) after the inline failure or the
+    previous reminder logs `log_consumer_start_reminder`. Every line carries the
+    exception's class name only (plus a JetStream API error's integer
+    `err_code` on the setup and stream-check lines), never its text or the URL.
 
-    Never raises an `Exception`; a `CancelledError` raised by the inline attempt
-    propagates and starts no retry. Call once per app, and pair with
-    `stop_durable_consumer`.
+    Raises ValueError, before any attempt, unless
+    0 < retry_first_seconds <= retry_max_seconds and retry_reminder_seconds > 0.
+    Otherwise no `Exception` raised by the connect or the setup escapes it; a
+    `CancelledError` raised by the inline attempt propagates and starts no
+    retry. Call once per app, and pair with `stop_durable_consumer`.
     """
     if retry_first_seconds is None:
         retry_first_seconds = CONSUMER_START_RETRY_FIRST_SECONDS
     if retry_max_seconds is None:
         retry_max_seconds = CONSUMER_START_RETRY_MAX_SECONDS
-    # Validates the pair now, before any attempt, rather than in the retry task.
+    if retry_reminder_seconds is None:
+        retry_reminder_seconds = CONSUMER_START_RETRY_REMINDER_SECONDS
+    # Validates the schedule now, before any attempt, rather than in the retry task.
     consumer_start_retry_delays(retry_first_seconds, retry_max_seconds)
+    if not retry_reminder_seconds > 0:
+        raise ValueError("the consumer start retry reminder needs a positive interval")
 
     # Resolved at call time, as each service's start used to, so a test that
     # installs stand-ins for these modules is honored.
@@ -799,7 +875,7 @@ async def run_durable_consumer(
                     subscription.subject,
                     exc_info=True,
                 )
-                await asyncio.sleep(fetch_timeout)
+                await fetch_error_sleep(fetch_timeout)
                 continue
             await process_durable_batch(msgs, js, subscription, process_message, ack_wait=ack_wait)
 
@@ -830,13 +906,19 @@ async def run_durable_consumer(
         )
         setattr(app.state, subscription.task_attr, task)
 
-    async def _attempt() -> tuple[tuple[DurableSubscription | None, BaseException] | None, bool]:
+    async def _attempt(
+        *, retried: bool
+    ) -> tuple[tuple[DurableSubscription | None, BaseException] | None, bool]:
         """One start attempt: (the failure or None, whether it made progress)."""
         nonlocal connection
         progressed = False
         if connection is None:
             try:
-                connected = await connect_nats(url)
+                # Only a retried connect is quieted: the inline one logs as the
+                # client always did.
+                connected = await (
+                    connect_nats(url, quiet_first_connect=True) if retried else connect_nats(url)
+                )
             except Exception as exc:
                 return (None, exc), progressed
             connection = connected
@@ -863,6 +945,7 @@ async def run_durable_consumer(
                     not_running=durables,
                     first_delay=retry_first_seconds,
                     max_delay=retry_max_seconds,
+                    reminder=retry_reminder_seconds,
                 )
             return
         if _first_time(("setup", subscription.durable, _error_label(exc))):
@@ -875,26 +958,38 @@ async def run_durable_consumer(
                 running=running,
                 first_delay=retry_first_seconds,
                 max_delay=retry_max_seconds,
+                reminder=retry_reminder_seconds,
             )
 
-    async def _retry() -> None:
+    async def _retry(first_failed_at: float) -> None:
         delays = consumer_start_retry_delays(retry_first_seconds, retry_max_seconds)
+        last_reminder_at = first_failed_at
         while True:
             await retry_sleep(next(delays))
-            failure, progressed = await _attempt()
+            failure, progressed = await _attempt(retried=True)
             if failure is None:
                 log.info(started_line)
                 return
             if progressed:
                 delays = consumer_start_retry_delays(retry_first_seconds, retry_max_seconds)
             _log_failure(failure)
+            now = clock()
+            if now - last_reminder_at >= retry_reminder_seconds:
+                log_consumer_start_reminder(
+                    log,
+                    failure[1],
+                    not_running=[d for d in durables if d not in running],
+                    elapsed_seconds=now - first_failed_at,
+                )
+                last_reminder_at = now
 
-    failure, _ = await _attempt()
+    failure, _ = await _attempt(retried=False)
     if failure is None:
         log.info(started_line)
         return True
+    first_failed_at = clock()
     _log_failure(failure)
-    retry = asyncio.create_task(_retry(), name=CONSUMER_START_RETRY_TASK_NAME)
+    retry = asyncio.create_task(_retry(first_failed_at), name=CONSUMER_START_RETRY_TASK_NAME)
     log_task_crash(retry, name=CONSUMER_START_RETRY_TASK_NAME, log=log)
     setattr(app.state, CONSUMER_START_RETRY_TASK_ATTR, retry)
     return False
@@ -946,11 +1041,13 @@ __all__ = [
     "JS_STREAM_NAME_IN_USE",
     "CONSUMER_START_RETRY_FIRST_SECONDS",
     "CONSUMER_START_RETRY_MAX_SECONDS",
+    "CONSUMER_START_RETRY_REMINDER_SECONDS",
     "CONSUMER_START_RETRY_TASK_ATTR",
     "DurableSubscription",
     "consumer_start_retry_delays",
     "log_consumer_connect_retry",
     "log_consumer_setup_retry",
+    "log_consumer_start_reminder",
     "process_durable_batch",
     "process_durable_message",
     "publish_to_dlq",

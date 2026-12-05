@@ -813,16 +813,20 @@ def runtime_wiring_problems(source: str) -> list[str]:
     - `heartbeat_interval` and `process_batch_with_heartbeat` are the module's
       own top-level functions, each bound once.
     - Inside either runtime function (nested functions included), every
-      `process_batch_with_heartbeat(...)` interval is `heartbeat_interval(ack_wait)`
-      and every `ConsumerConfig(...)` and `process_durable_batch(...)` call passes
-      `ack_wait=ack_wait`, where `ack_wait` is that function's parameter, bound
-      nowhere else (no reassignment, no `nonlocal` rebinding); at least one
-      heartbeat call in `process_durable_batch`, and at least one `ConsumerConfig`
-      and one `process_durable_batch` call in `run_durable_consumer`.
+      `process_batch_with_heartbeat(...)` interval is `heartbeat_interval(ack_wait)`,
+      every `ConsumerConfig(...)` and `process_durable_batch(...)` call passes
+      `ack_wait=ack_wait`, and every plain, annotated, or chained assignment to an
+      `.ack_wait` attribute assigns `ack_wait` (an augmented one never passes),
+      where `ack_wait` is that function's parameter, bound nowhere else (no
+      reassignment, no `nonlocal` rebinding), or a name its scope assigns exactly
+      once from it, as the module scan follows names; at least one heartbeat call
+      in `process_durable_batch`, and at least one `ConsumerConfig` and one
+      `process_durable_batch` call in `run_durable_consumer`.
     - No other function of the module calls `process_batch_with_heartbeat`.
 
     Limits: the scan reads names, as the module scan above does; a value smuggled
-    through `setattr`, `**kwargs`, or another module is not seen.
+    through `setattr`, `**kwargs`, another module, or an `.ack_wait` set as a
+    tuple-unpack, `for`, or `with ... as` target is not seen.
     """
     module = _Module(source)
     problems: list[str] = []
@@ -836,12 +840,15 @@ def runtime_wiring_problems(source: str) -> list[str]:
         if len(bindings) != 1 or bindings[0] is not top.get(helper):
             problems.append(f"{helper} is not one module-level function of its own")
 
-    def is_param(expr: ast.expr | None, param: ast.arg) -> bool:
-        return (
-            isinstance(expr, ast.Name)
-            and expr.id == "ack_wait"
-            and module._lookup("ack_wait", expr) == [param]
-        )
+    def is_param(expr: ast.expr | None, param: ast.arg, depth: int = 0) -> bool:
+        if not isinstance(expr, ast.Name):
+            return False
+        if expr.id == "ack_wait" and module._lookup("ack_wait", expr) == [param]:
+            return True
+        if depth < 4:
+            value = module._single_assigned_value(expr)
+            return value is not None and is_param(value, param, depth + 1)
+        return False
 
     def is_own_helper(call: ast.Call, name: str) -> bool:
         return _called_name(call) == name and module._lookup(name, call.func) == module._bindings(
@@ -864,6 +871,17 @@ def runtime_wiring_problems(source: str) -> list[str]:
             "process_durable_batch": 0,
         }
         for node in ast.walk(func):
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(t, ast.Attribute) and t.attr == "ack_wait" for t in targets):
+                    value = None if isinstance(node, ast.AugAssign) else node.value
+                    if not is_param(value, param):
+                        shown = "augmented" if value is None else ast.unparse(value)
+                        problems.append(
+                            f"{name} line {node.lineno}: an .ack_wait attribute is set to "
+                            f"{shown}, not its own ack_wait parameter"
+                        )
+                continue
             if not isinstance(node, ast.Call):
                 continue
             owners[node] = name
@@ -982,11 +1000,48 @@ RUNTIME_FALSE_PASSES = {
     + "async def side(msgs):\n    await process_batch_with_heartbeat(msgs, None, 1)\n",
     "a second heartbeat_interval is defined": _RUNTIME_GOOD
     + "def heartbeat_interval(ack_wait):\n    return ack_wait\n",
+    "the durable's ack_wait doubled by attribute afterwards": _RUNTIME_GOOD.replace(
+        "        config = " + _CFG + "\n",
+        "        config = " + _CFG + "\n        config.ack_wait = ack_wait * 2\n",
+    ),
+    "the durable's ack_wait augmented by attribute afterwards": _RUNTIME_GOOD.replace(
+        "        config = " + _CFG + "\n",
+        "        config = " + _CFG + "\n        config.ack_wait *= 2\n",
+    ),
+    "the durable's ack_wait set by annotated attribute to a literal": _RUNTIME_GOOD.replace(
+        "        config = " + _CFG + "\n",
+        "        config = " + _CFG + "\n        config.ack_wait: float = 30\n",
+    ),
+    "an alias of the parameter that is rebound": _RUNTIME_GOOD.replace(
+        "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(ack_wait))\n",
+        "    cadence = ack_wait\n    cadence = 30\n"
+        "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(cadence))\n",
+    ),
+    "an alias of something else": _RUNTIME_GOOD.replace(
+        _CFG, "ConsumerConfig(max_deliver=max_deliver, ack_wait=wait)"
+    ).replace("    async def _start():\n", "    wait = max_deliver\n    async def _start():\n"),
 }
 
 
-def test_runtime_scan_accepts_the_one_ack_wait_shape():
-    assert runtime_wiring_problems(_RUNTIME_GOOD) == []
+RUNTIME_SOUND_SHAPES = {
+    "the one shape the runtime uses": _RUNTIME_GOOD,
+    "the parameter bound once to an alias": _RUNTIME_GOOD.replace(
+        "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(ack_wait))\n",
+        "    cadence = ack_wait\n"
+        "    await process_batch_with_heartbeat(msgs, process, heartbeat_interval(cadence))\n",
+    )
+    .replace(_CFG, "ConsumerConfig(max_deliver=max_deliver, ack_wait=wait)")
+    .replace("    async def _start():\n", "    wait = ack_wait\n    async def _start():\n"),
+    "the durable's ack_wait set by attribute to the parameter": _RUNTIME_GOOD.replace(
+        "        config = " + _CFG + "\n",
+        "        config = " + _CFG + "\n        config.ack_wait = ack_wait\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(RUNTIME_SOUND_SHAPES))
+def test_runtime_scan_accepts_the_one_ack_wait_shape(shape: str):
+    assert runtime_wiring_problems(RUNTIME_SOUND_SHAPES[shape]) == []
 
 
 @pytest.mark.parametrize("spelling", sorted(RUNTIME_FALSE_PASSES))

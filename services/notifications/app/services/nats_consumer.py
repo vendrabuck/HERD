@@ -167,8 +167,8 @@ async def start_nats_consumer(app) -> bool:
     by the `event` field. Distinct durable consumer names + DLQs so a stuck
     health-event subscriber cannot block reservation events and vice versa.
 
-    Never raises an `Exception`: a failed connect, or a failed setup after a
-    good connect, is logged (INTEG-NCONSUME-3) and retried in the background
+    A failed connect, or a failed setup after a good connect, does not raise
+    out of here: it is logged (INTEG-NCONSUME-3) and retried in the background
     with a capped backoff, and the service keeps serving its API meanwhile.
     Returns True when both consumers are running and False when the start left
     any of them to the retry, so the schema gate's line after a deferred start

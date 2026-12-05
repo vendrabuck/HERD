@@ -215,8 +215,8 @@ async def start_nats_consumer(app) -> bool:
     SUBSCRIPTIONS names the two durables (see the module docstring); both
     dispatch to the same `handle_event`, each with its own dead-letter subject.
 
-    Never raises an `Exception`: a failed connect, or a failed setup after a
-    good connect, is logged (INTEG-CONSUME-3) and retried in the background with
+    A failed connect, or a failed setup after a good connect, does not raise
+    out of here: it is logged (INTEG-CONSUME-3) and retried in the background with
     a capped backoff, and the service keeps serving its API meanwhile. Returns
     True when both consumers are running and False when the start left any of
     them to the retry, so the schema gate's line after a deferred start says

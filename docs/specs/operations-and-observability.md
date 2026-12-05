@@ -1319,12 +1319,23 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   service stops, starting over at the first wait after an attempt that connected or
   started a durable. A retry connects only when there is no connection and sets up only
   the durables not running. Each failure line is logged once per attempt class (the
-  step, the durable or stream, and the error label), with the class name only; a crash
-  of the retry task is logged by class (`background_tasks.log_task_crash`). Shutdown
+  step, the durable or stream, and the error label), with the class name only. While the
+  retry keeps failing, the first failed attempt `CONSUMER_START_RETRY_REMINDER_SECONDS`
+  (300) or more after the first failure, or after the previous reminder, logs one
+  WARNING reminder naming the durables not running, the whole seconds since the first
+  failure, and the latest attempt's error class (class name only, never the URL or the
+  exception text), so the log still says the consumers are down after the once-per-class
+  lines have rotated out; no reminder follows the start or the shutdown. A retried
+  connect passes `connect_nats(..., quiet_first_connect=True)`, which hands the NATS
+  client an `error_cb` that logs nothing while that connect runs, so the client's own
+  `nats: encountered error` traceback is not logged for each failed try of a retry; the
+  first, inline connect, every other `connect_nats` caller, and an established
+  connection's errors log that line as the client's default callback does. A crash of
+  the retry task is logged by class (`background_tasks.log_task_crash`). Shutdown
   (`stop_durable_consumer`) cancels the retry first, also mid-wait or mid-connect, then
   each loop, then closes the connection, and returns without waiting for a handler. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`run_durable_consumer`, `stop_durable_consumer`, `consumer_start_retry_delays`, `CONSUMER_START_RETRY_FIRST_SECONDS`, `CONSUMER_START_RETRY_MAX_SECONDS`, `CONSUMER_START_RETRY_TASK_ATTR`) \
-  Pinned by: `services/common/tests/test_durable_consumer_runtime.py` (`test_the_retry_waits_double_from_the_first_delay_up_to_the_cap`, `test_a_retry_schedule_without_0_lt_first_le_cap_is_refused`, `test_a_bad_retry_schedule_is_refused_before_any_connect`, `test_a_failed_connect_is_retried_with_backoff_until_it_connects`, `test_the_retry_wait_never_exceeds_the_cap`, `test_a_different_failure_class_is_logged_again`, `test_a_failed_setup_retries_only_the_durables_not_running`, `test_an_attempt_that_makes_progress_restarts_the_backoff`, `test_stop_during_a_retry_wait_returns_and_nothing_connects_after`, `test_stop_during_a_retried_connect_returns_with_nothing_running`, `test_a_cancelled_inline_attempt_propagates_and_leaves_no_retry`, `test_a_retry_that_crashes_is_logged_by_class_and_stop_still_closes`); `services/integration/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `tests/integration/test_consumer_start_retry_live.py` (`test_consumers_started_while_nats_was_down_start_when_it_returns`)
+  Enforced in: `services/common/herd_common/jetstream.py` (`run_durable_consumer`, `stop_durable_consumer`, `consumer_start_retry_delays`, `log_consumer_start_reminder`, `connect_nats`, `CONSUMER_START_RETRY_FIRST_SECONDS`, `CONSUMER_START_RETRY_MAX_SECONDS`, `CONSUMER_START_RETRY_REMINDER_SECONDS`, `CONSUMER_START_RETRY_TASK_ATTR`) \
+  Pinned by: `services/common/tests/test_durable_consumer_runtime.py` (`test_the_retry_waits_double_from_the_first_delay_up_to_the_cap`, `test_a_retry_schedule_without_0_lt_first_le_cap_is_refused`, `test_a_bad_retry_schedule_is_refused_before_any_connect`, `test_a_failed_connect_is_retried_with_backoff_until_it_connects`, `test_the_retry_wait_never_exceeds_the_cap`, `test_a_different_failure_class_is_logged_again`, `test_a_failed_setup_retries_only_the_durables_not_running`, `test_an_attempt_that_makes_progress_restarts_the_backoff`, `test_stop_during_a_retry_wait_returns_and_nothing_connects_after`, `test_stop_during_a_retried_connect_returns_with_nothing_running`, `test_a_cancelled_inline_attempt_propagates_and_leaves_no_retry`, `test_a_retry_that_crashes_is_logged_by_class_and_stop_still_closes`, `test_a_setup_failure_is_logged_once_per_durable`, `test_a_stream_check_failure_is_logged_once_per_stream`, `test_only_a_retried_connect_is_quieted`, `test_a_reminder_is_logged_at_the_interval_until_the_start_succeeds`, `test_a_reminder_names_only_the_durables_still_not_running`, `test_stop_ends_the_reminders`, `test_a_bad_reminder_interval_is_refused_before_any_connect`); `services/common/tests/test_nats_connect.py` (`test_a_quiet_first_connect_logs_no_client_traceback_per_failed_try`, `test_a_quiet_first_connect_logs_the_established_connections_errors_as_the_client_does`, `test_the_quiet_callback_logs_what_the_clients_default_logs`); `services/integration/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `tests/integration/test_consumer_start_retry_live.py` (`test_consumers_started_while_nats_was_down_start_when_it_returns`)
 
 **Out of scope.** Each consumer's own subjects, `max_deliver`, dead-letter routing, and
 use of the schedule (`provisioning-and-wiring.md`, WIRE-CONSUME-1 to WIRE-CONSUME-15, and
@@ -2750,8 +2761,9 @@ browser suite was run against the split bundle.
 
 OPS-NATS-16 (issue #1350) was written with its unit tests and the two services' real
 client tests run (a closed port, then a listener on it); the live test
-`tests/integration/test_consumer_start_retry_live.py` was written, not run. Load and
-browser tests do not apply: the retry runs once per failed start, before any event.
+`tests/integration/test_consumer_start_retry_live.py` runs in CI's `integration` job
+against the CI stack, not on the host that wrote it. Load and browser tests do not
+apply: the retry runs once per failed start, before any event.
 
 OPS-SCHEMA-11 to OPS-SCHEMA-15 (issue #1349) were written with their unit, socket, and
 wiring tests run and their live-Postgres suite run against a throwaway PostgreSQL 16;

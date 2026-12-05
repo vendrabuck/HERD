@@ -127,6 +127,37 @@ async def test_process_message_acks_on_success():
     assert seen["raw_body"] == payload
 
 
+async def test_process_message_hands_the_handler_the_payload_event_id_as_dedupe_key():
+    """The outbox property (issue #21): a relay republish lands the same event
+    under a NEW stream sequence, and both deliveries hand the handler the payload
+    `event_id`, so the per-subscription delivery idempotency key is the same and
+    the redelivery is skipped; never the `<stream>:<sequence>` fallback."""
+    event_id = str(uuid.uuid4())
+    payload = _payload(event_id=event_id)
+    keys: list[str | None] = []
+
+    async def _handler(event_data, raw_body, session_factory, dedupe_key):
+        keys.append(dedupe_key)
+
+    for sequence in (7, 99):
+        msg = _FakeMsg(payload)
+        msg.metadata = type(
+            "M",
+            (),
+            {
+                "num_delivered": 1,
+                "stream": "HERD_RESERVATIONS",
+                "sequence": type("Seq", (), {"stream": sequence}),
+            },
+        )
+        outcome = await nats_consumer.process_message(
+            msg, AsyncMock(), _handler, session_factory=object()
+        )
+        assert outcome == "ack"
+
+    assert keys == [event_id, event_id]
+
+
 async def test_process_message_dlq_publish_failure_does_not_propagate():
     """If the DLQ publish itself fails, the consumer still acks so the pull
     loop keeps draining rather than redelivering the same poison message."""
