@@ -560,100 +560,6 @@ async def test_user_can_list_devices(user_client):
     assert resp.status_code == 200
 
 
-@pytest.mark.asyncio
-async def test_internal_status_update(client):
-    tid = await _create_template(client)
-    create_resp = await client.post("/devices", json=_device_payload(tid))
-    device_id = create_resp.json()["id"]
-    resp = await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "RESERVED"},
-        headers={"X-Internal-Token": "test-token"},
-    )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "RESERVED"
-
-
-@pytest.mark.asyncio
-async def test_internal_status_update_bad_token(client):
-    tid = await _create_template(client)
-    create_resp = await client.post("/devices", json=_device_payload(tid))
-    device_id = create_resp.json()["id"]
-    resp = await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "RESERVED"},
-        headers={"X-Internal-Token": "wrong-token"},
-    )
-    assert resp.status_code == 403
-
-
-# --- fault-injection seam (issue #214) ---
-
-
-@pytest.mark.asyncio
-async def test_fault_injection_fails_sentinel_device(client, monkeypatch):
-    """With HERD_FAULT_INJECTION on, a sentinel-named device's status update is
-    refused with 503 and the device status is left UNCHANGED (the fault raises
-    before set_device_status runs)."""
-    monkeypatch.setenv("HERD_FAULT_INJECTION", "1")
-    tid = await _create_template(client)
-    payload = {**_device_payload(tid), "name": "FW-__herd_fault_status__-01"}
-    create_resp = await client.post("/devices", json=payload)
-    device_id = create_resp.json()["id"]
-
-    resp = await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "RESERVED"},
-        headers={"X-Internal-Token": "test-token"},
-    )
-    assert resp.status_code == 503
-    assert resp.json()["detail"] == ("fault injection: simulated inventory status-update failure")
-
-    # The status update never ran: the device is still AVAILABLE.
-    get_resp = await client.get(
-        f"/devices/{device_id}/internal", headers={"X-Internal-Token": "test-token"}
-    )
-    assert get_resp.status_code == 200
-    assert get_resp.json()["status"] == "AVAILABLE"
-
-
-@pytest.mark.asyncio
-async def test_fault_injection_skips_normal_device(client, monkeypatch):
-    """With the env on but a normally-named device, the status update succeeds:
-    the sentinel name gate, not the env alone, selects the failing device."""
-    monkeypatch.setenv("HERD_FAULT_INJECTION", "1")
-    tid = await _create_template(client)
-    create_resp = await client.post("/devices", json=_device_payload(tid))
-    device_id = create_resp.json()["id"]
-
-    resp = await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "RESERVED"},
-        headers={"X-Internal-Token": "test-token"},
-    )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "RESERVED"
-
-
-@pytest.mark.asyncio
-async def test_fault_injection_inert_when_env_unset(client, monkeypatch):
-    """With HERD_FAULT_INJECTION unset (default), even a sentinel-named device
-    updates normally: the env gate, not just the name, must be tripped."""
-    monkeypatch.delenv("HERD_FAULT_INJECTION", raising=False)
-    tid = await _create_template(client)
-    payload = {**_device_payload(tid), "name": "FW-__herd_fault_status__-02"}
-    create_resp = await client.post("/devices", json=payload)
-    device_id = create_resp.json()["id"]
-
-    resp = await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "RESERVED"},
-        headers={"X-Internal-Token": "test-token"},
-    )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "RESERVED"
-
-
 # --- 404 tests ---
 
 
@@ -673,21 +579,6 @@ async def test_update_device_not_found(client):
 async def test_delete_device_not_found(client):
     resp = await client.delete(f"/devices/{uuid.uuid4()}")
     assert resp.status_code == 404
-
-
-# --- Internal status missing token ---
-
-
-@pytest.mark.asyncio
-async def test_internal_status_update_missing_token(client):
-    tid = await _create_template(client)
-    create_resp = await client.post("/devices", json=_device_payload(tid))
-    device_id = create_resp.json()["id"]
-    resp = await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "RESERVED"},
-    )
-    assert resp.status_code == 422
 
 
 # --- Filter by status ---
@@ -1279,55 +1170,6 @@ async def test_template_dropdown_default_valid(client):
 
 
 # --- Exclusive flag on device response ---
-
-
-@pytest.mark.asyncio
-async def test_internal_status_update_nonexistent_device(client):
-    """Valid token, bad device ID returns 404."""
-    fake_id = str(uuid.uuid4())
-    resp = await client.post(
-        f"/devices/{fake_id}/status",
-        json={"status": "RESERVED"},
-        headers={"X-Internal-Token": "test-token"},
-    )
-    assert resp.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_internal_status_update_to_available(client):
-    """Set status to AVAILABLE."""
-    tid = await _create_template(client)
-    create_resp = await client.post("/devices", json=_device_payload(tid))
-    device_id = create_resp.json()["id"]
-    # First set to RESERVED
-    await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "RESERVED"},
-        headers={"X-Internal-Token": "test-token"},
-    )
-    # Then back to AVAILABLE
-    resp = await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "AVAILABLE"},
-        headers={"X-Internal-Token": "test-token"},
-    )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "AVAILABLE"
-
-
-@pytest.mark.asyncio
-async def test_internal_status_update_to_maintenance(client):
-    """Set status to MAINTENANCE."""
-    tid = await _create_template(client)
-    create_resp = await client.post("/devices", json=_device_payload(tid))
-    device_id = create_resp.json()["id"]
-    resp = await client.post(
-        f"/devices/{device_id}/status",
-        json={"status": "MAINTENANCE"},
-        headers={"X-Internal-Token": "test-token"},
-    )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "MAINTENANCE"
 
 
 @pytest.mark.asyncio

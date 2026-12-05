@@ -80,7 +80,6 @@ order: every writer below may set any of the four statuses.
 | (none) | `RESERVED` | `POST /devices/internal` | internal token; dynamic template | nothing | INV-STATUS-3 |
 | any | any | `PUT /devices/{id}` with `status` | admin | nothing | INV-STATUS-4, INV-STATUS-7, INV-STATUS-9 |
 | any | any | `POST /devices/import` (update row) | admin | nothing | INV-STATUS-2, INV-STATUS-9 |
-| any | any | `POST /devices/{id}/status` | internal token | nothing | INV-STATUS-5, INV-STATUS-6 |
 | any | any, for every listed device or none | `POST /devices/status/batch` | internal token | nothing | INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 
 **Concurrency.** No status write is a compare-and-swap: every write overwrites the
@@ -105,23 +104,22 @@ in the same order (INV-STATUS-11).
   given. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`update_device`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_update_device`)
-- **INV-STATUS-5.** `POST /devices/{id}/status` (internal token) sets the status as given
-  and answers the full device; an unknown id answers 404. No HERD service calls it since
-  issue #1351: reservations writes every hold through the status batch (INV-STATUS-10). \
-  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_status_internal`); `services/inventory/app/services/inventory_service.py` (`set_device_status`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update`, `test_internal_status_update_to_available`, `test_internal_status_update_to_maintenance`, `test_internal_status_update_nonexistent_device`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
+- **INV-STATUS-5.** Withdrawn (issue #1351): the per-device internal status route
+  `POST /devices/{id}/status` was removed once reservations, its only caller, moved to
+  the status batch (INV-STATUS-10); the path now answers 404 `Not Found` and writes
+  nothing (`services/inventory/tests/test_device_status_batch.py`,
+  `test_the_per_device_status_route_is_gone`).
 - **INV-STATUS-6.** When `HERD_FAULT_INJECTION` is on (`1`, `true`, `yes`, or `on`) and
-  the device's name contains `__herd_fault_status__`, `POST /devices/{id}/status`
-  answers 503 and writes nothing, and so does a `POST /devices/status/batch` that lists
-  such a device, for every device in it, whatever the status. With the variable unset, or
-  for any other device, the routes behave normally. Only `docker-compose.override.yml`
-  sets the variable. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`_fault_injection_enabled`, `_FAULT_STATUS_SENTINEL`, `update_device_status_internal`, `update_device_statuses_batch_internal`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_fault_injection_fails_sentinel_device`, `test_fault_injection_skips_normal_device`, `test_fault_injection_inert_when_env_unset`); `services/inventory/tests/test_device_status_batch.py` (`test_the_fault_seam_refuses_a_batch_holding_a_sentinel_device_whole`, `test_the_fault_seam_needs_both_the_variable_and_the_name`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`)
+  a `POST /devices/status/batch` lists a device whose name contains
+  `__herd_fault_status__`, the batch answers 503 and writes nothing, for every device
+  in it, whatever the status. With the variable unset, or for a batch of other devices,
+  the route behaves normally. Only `docker-compose.override.yml` sets the variable. \
+  Enforced in: `services/inventory/app/routers/devices.py` (`_fault_injection_enabled`, `_FAULT_STATUS_SENTINEL`, `update_device_statuses_batch_internal`) \
+  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_the_fault_seam_refuses_a_batch_holding_a_sentinel_device_whole`, `test_the_fault_seam_needs_both_the_variable_and_the_name`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`)
 - **INV-STATUS-7.** Status writes are plain overwrites with no compare-and-swap, so an
   admin write and a reservations hold write racing for one device leave whichever
   committed last. \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`set_device_status`, `update_device`) \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`set_device_statuses`, `update_device`) \
   Pinned by: none
 - **INV-STATUS-8.** `POST /devices` and an import create row accept any of the four
   statuses, `RESERVED` included; the import uses `AVAILABLE` for an empty cell. \
@@ -148,8 +146,8 @@ in the same order (INV-STATUS-11).
   differs; a row already at the status is not written and keeps its `updated_at`. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`set_device_statuses`) \
   Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_one_select_and_one_update_whatever_the_batch_size`, `test_rows_already_at_the_status_are_not_written`); `services/inventory/tests/test_device_status_batch_live_pg.py` (`test_every_listed_row_takes_the_status_and_only_changed_rows_are_written`)
-- **INV-STATUS-12.** The batch takes the internal token exactly as the per-device route
-  does (INV-INT-1): a wrong or empty token, or none configured, answers 403
+- **INV-STATUS-12.** The batch takes the internal token as every internal route does
+  (INV-INT-1): a wrong or empty token, or none configured, answers 403
   `Invalid internal token`, a missing header 422, and either writes nothing; a user's
   bearer token alone does not reach it, through the gateway or not. \
   Enforced in: `services/inventory/app/routers/devices.py` (`update_device_statuses_batch_internal`); `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
@@ -234,7 +232,6 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
-| POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351 | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3 |
 | POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
@@ -1842,8 +1839,8 @@ user is acting.
 
 - **INV-INT-1.** Every internal route answers 403 `Invalid internal token` to a wrong
   token (and when the server has none configured) and 422 when the header is missing. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_status_internal`, `get_device_by_id_internal`); `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update_bad_token`, `test_internal_status_update_missing_token`, `test_internal_get_device_bad_token`); `services/common/tests/test_internal_auth.py` (`test_empty_configured_token_refuses_even_with_empty_header`, `test_none_configured_token_refuses_any_provided_value`); `services/inventory/tests/test_hypervisors.py` (`test_by_secret_internal_bad_token_403`); `services/inventory/tests/test_templates.py` (`test_internal_get_template_bad_token`); `services/inventory/tests/test_refusal_wording.py` (`test_the_internal_route_table_names_every_route_that_takes_the_token`, `test_a_wrong_internal_token_answers_403_invalid_internal_token`)
+  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_statuses_batch_internal`, `get_device_by_id_internal`); `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
+  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_without_the_internal_token_nothing_is_written`, `test_an_unconfigured_token_refuses_every_caller`); `services/inventory/tests/test_devices.py` (`test_internal_get_device_bad_token`); `services/common/tests/test_internal_auth.py` (`test_empty_configured_token_refuses_even_with_empty_header`, `test_none_configured_token_refuses_any_provided_value`); `services/inventory/tests/test_hypervisors.py` (`test_by_secret_internal_bad_token_403`); `services/inventory/tests/test_templates.py` (`test_internal_get_template_bad_token`); `services/inventory/tests/test_refusal_wording.py` (`test_the_internal_route_table_names_every_route_that_takes_the_token`, `test_a_wrong_internal_token_answers_403_invalid_internal_token`)
 - **INV-INT-2.** The internal device read answers the full device for any id, with no
   visibility filter; an unknown id answers 404. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_device_by_id_internal`) \
@@ -1981,7 +1978,7 @@ other error carries `detail` as a string or as the object shown.
 | 403 | `Admin or superadmin role required` | a non-admin on an admin route | INV-AUTH-2, INV-HYP-1 |
 | 403 | `Cannot query visible devices for another user` | a non-admin asks for another user's visible devices | INV-VIS-8 |
 | 403 | `Invalid internal token` | an internal route with a wrong token, or with none configured | INV-INT-1 |
-| 404 | `Device not found` | unknown device on read, update, delete, port create, internal read, status write; a hidden device for a non-admin | INV-DEV-8, INV-DEL-1, INV-PORT-2, INV-PORT-3, INV-INT-2, INV-STATUS-5, INV-VIS-6, INV-DYN-7 |
+| 404 | `Device not found` | unknown device on read, update, delete, port create, internal read; a hidden device for a non-admin | INV-DEV-8, INV-DEL-1, INV-PORT-2, INV-PORT-3, INV-INT-2, INV-VIS-6, INV-DYN-7 |
 | 404 | `Device <id> not found` | the by-device group lookup on an unknown or hidden device | INV-GRP-10, INV-GRP-13 |
 | 404 | `{"error": "devices_not_found", "device_ids"}` | a status batch naming an id no device has; nothing written | INV-STATUS-10 |
 | 404 | `Port not found` | unknown port, or a port on a hidden device | INV-PORT-2, INV-PORT-7, INV-PORT-8 |
@@ -2033,7 +2030,7 @@ other error carries `detail` as a string or as the object shown.
 | 503 | `Could not verify port is not cabled` | the port delete or rename guard could not ask cabling | INV-PORT-8, INV-PORT-10 |
 | 503 | `secrets service unreachable while validating secret` or `secrets service returned <status> while validating secret` | hypervisor secret check failed | INV-HYP-4, INV-HYP-6 |
 | 503 | `secrets service returned an unreadable answer while validating secret` | the secrets service answered 200 without a readable `managed_by` | INV-HYP-17, INV-HYP-6 |
-| 503 | `fault injection: simulated inventory status-update failure` | the test seam fired, on the per-device route or for a whole status batch | INV-STATUS-6 |
+| 503 | `fault injection: simulated inventory status-update failure` | the test seam fired for a whole status batch | INV-STATUS-6 |
 
 A rejected import row is not an HTTP error: it is a `reject` entry with a `reason` in a
 200 report (INV-BULK-7), and its reason is chosen as INV-BULK-28 says.

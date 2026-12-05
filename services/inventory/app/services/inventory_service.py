@@ -430,18 +430,6 @@ async def delete_dynamic_instance_device(db: AsyncSession, device_id: uuid.UUID)
     return "deleted"
 
 
-async def set_device_status(
-    db: AsyncSession, device_id: uuid.UUID, status: DeviceStatus
-) -> Device | None:
-    device = await get_device(db, device_id)
-    if not device:
-        return None
-    device.status = status
-    await db.commit()
-    await db.refresh(device)
-    return device
-
-
 async def set_device_statuses(
     db: AsyncSession, device_ids: list[uuid.UUID], status: DeviceStatus
 ) -> list[uuid.UUID]:

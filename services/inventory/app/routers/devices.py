@@ -35,7 +35,6 @@ from app.services.inventory_service import (
     get_device,
     get_devices_by_ids,
     list_devices,
-    set_device_status,
     set_device_statuses,
     update_device,
 )
@@ -60,10 +59,6 @@ def _fault_injection_enabled() -> bool:
         "yes",
         "on",
     }
-
-
-class DeviceStatusUpdate(BaseModel):
-    status: DeviceStatus
 
 
 class ResolveByNameRequest(BaseModel):
@@ -593,34 +588,6 @@ async def delete_dynamic_device_internal(
     )
 
 
-@router.post("/devices/{device_id}/status", response_model=DeviceResponse)
-async def update_device_status_internal(
-    device_id: uuid.UUID,
-    body: DeviceStatusUpdate,
-    db: AsyncSession = Depends(get_db),
-    x_internal_token: str = Header(...),
-):
-    """Update device status. Internal service-to-service endpoint, guarded by token."""
-    if not internal_token_matches(x_internal_token, settings.internal_api_token):
-        raise HTTPException(status_code=403, detail="Invalid internal token")
-    # Test-only fault-injection seam (issue #214). Double-gated: active only when
-    # HERD_FAULT_INJECTION is set (dev/test compose override; never in `make prod`)
-    # AND the target device's name carries the sentinel. Lets integration tests
-    # drive the provisioning FAILED + device-revert path by failing one device's
-    # status update on demand. Inert in production (env unset) and for normal devices.
-    if _fault_injection_enabled():
-        existing = await get_device(db, device_id)
-        if existing is not None and _FAULT_STATUS_SENTINEL in (existing.name or ""):
-            raise HTTPException(
-                status_code=503,
-                detail="fault injection: simulated inventory status-update failure",
-            )
-    device = await set_device_status(db, device_id, body.status)
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
-    return _device_to_response(device)
-
-
 @router.post("/devices/status/batch", response_model=DeviceStatusBatchResponse)
 async def update_device_statuses_batch_internal(
     body: DeviceStatusBatchRequest,
@@ -628,10 +595,11 @@ async def update_device_statuses_batch_internal(
     x_internal_token: str = Header(...),
 ):
     """Set many devices' status in one transaction, all or nothing (issue #1351).
-    Internal service-to-service endpoint, guarded by token like the per-device route.
+    Internal service-to-service endpoint, guarded by token (INV-INT-1).
 
-    Reservations writes every device hold with it, one call per transition. Ids are
-    deduplicated. If any listed id has no device, nothing is written and the answer
+    Reservations writes every device hold with it, one call per transition; it is
+    the only internal status route (issue #1351 removed the per-device one). Ids
+    are deduplicated. If any listed id has no device, nothing is written and the answer
     is 404 with `{"error": "devices_not_found", "device_ids": [...]}` naming every
     such id, so a caller releasing devices can drop them and send the rest. The same
     status sent again changes nothing, so a retry after an unknown outcome is safe.
@@ -639,9 +607,11 @@ async def update_device_statuses_batch_internal(
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
     ids = list(dict.fromkeys(body.device_ids))
-    # The per-device route's test-only fault seam (issue #214, INV-STATUS-6), for the
-    # batch as a whole: a batch holding a sentinel-named device is refused with 503
-    # and writes nothing. The name read runs only while HERD_FAULT_INJECTION is on.
+    # Test-only fault seam (issue #214, INV-STATUS-6). Double-gated: active only when
+    # HERD_FAULT_INJECTION is set (dev/test compose override; never in `make prod`)
+    # AND a listed device's name carries the sentinel; then the whole batch is
+    # refused with 503 and nothing is written. Lets integration tests drive the
+    # provisioning FAILED path. The name read runs only while the variable is on.
     if _fault_injection_enabled():
         names = (await db.execute(select(Device.name).where(Device.id.in_(ids)))).scalars()
         if any(_FAULT_STATUS_SENTINEL in (name or "") for name in names):
