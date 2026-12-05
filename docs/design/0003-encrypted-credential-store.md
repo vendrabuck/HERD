@@ -221,7 +221,7 @@ referencing service: the row records its manager instead of every reference.
 - A secret has a nullable `managed_by`, one of a fixed list of service names (today
   `integration`). Migration 0003 marks every existing `webhook-signing-key-` row.
 - The admin reveal, update, and delete refuse a managed secret with 409 and change
-  nothing, for every caller; the list and the metadata read show it with its
+  nothing, for an admin and a `manage` holder alike; the list and the metadata read show it with its
   `managed_by`, so an admin can see it exists. Rotation re-encrypts it like any other.
 - A service creates and removes the secrets it manages through two internal-token
   routes, `POST /internal/secrets` and `DELETE /internal/secrets/{id}?managed_by=`; the

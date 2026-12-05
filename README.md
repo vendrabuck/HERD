@@ -492,8 +492,8 @@ replica picks the new version up without a restart; `SECRETS_KEK_PREVIOUS` suppo
 rotation window where old and new keys are both present. Reveal
 (`GET /secrets/{id}/value`) requires a `manage` grant on the secret; a `view` grant sees
 metadata only. A secret a service manages, such as a webhook signing key, is listed with its
-`managed_by`, but its reveal, update, and delete answer 409 to every caller, and a hypervisor
-refuses it as a credential. Hypervisors (dynamic-resources, ADR 0004) reference a secret by id rather
+`managed_by`, but its reveal, update, and delete answer 409 to an admin and a `manage` holder alike,
+and inventory refuses it as a hypervisor credential. Hypervisors (dynamic-resources, ADR 0004) reference a secret by id rather
 than accepting credentials inline, and the execution service resolves the plaintext only
 at the point of use via secrets' internal, `X-Internal-Token`-gated endpoint.
 

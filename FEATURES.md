@@ -53,7 +53,7 @@ one per area; all ten areas are written.
   refused with 409 while any hypervisor still references it (fail-closed when
   inventory is unreachable, no force flag). A secret a service manages (a webhook
   signing key) is listed with its `managed_by`, but its reveal, update, and delete
-  answer 409 to every caller (issue #1650). See
+  answer 409, an admin included (issue #1650). See
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **Device group visibility** (Shipped): non-admin users only see devices in their
   assigned groups, plus the instance devices of their own `PENDING_PROVISION` or

@@ -455,7 +455,8 @@ is service-to-service only (`X-Internal-Token`; 403 on a missing or wrong
 token), as are the internal create and delete a service uses for the secrets it
 manages. A secret a service manages (a webhook signing key, `managed_by` set) is
 listed and read as metadata like any other, but its reveal, update, and delete
-answer 409 to every caller, an admin included.
+answer 409 to an admin and a `manage` holder alike; a caller without `manage` gets the
+404 or 403 above.
 
 ### Delete a grant
 
