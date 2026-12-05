@@ -431,6 +431,40 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     expect(posts).toHaveLength(1);
   });
 
+  it("stays open through repeated Escapes and a native close while the request is out, and shows its answer", async () => {
+    const release = holdCreate();
+    renderPage();
+    const dialog = (await openCreate()) as HTMLDialogElement;
+    fillForm(dialog, { name: "slow-bot", principal: "u-user" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    const creating = await within(dialog).findByRole("button", { name: "Creating..." });
+
+    for (let i = 0; i < 3; i += 1) fireEvent.keyDown(creating, { key: "Escape" });
+    expect(dialog.open).toBe(true);
+    // What Chrome does on a repeated Escape with no click between: it closes
+    // the dialog itself, with no cancelable `cancel` first. jsdom has no close
+    // watcher, so close() from outside stands in for it.
+    dialog.close();
+    await flushPending(10);
+    expect(dialog.open).toBe(true);
+    expect(screen.getByRole("dialog", { name: "Create API token" })).toBe(dialog);
+
+    await release();
+    const shown = await screen.findByRole("dialog", { name: "API token created" });
+    expect(shown).toBe(dialog);
+    expect(dialog.open).toBe(true);
+    expect(within(shown).getByRole("textbox", { name: "API token" })).toHaveValue(SECRET);
+    expect(posts).toHaveLength(1);
+    expect(toastError).not.toHaveBeenCalled();
+
+    // Done closes it, and Create Token opens an empty form again.
+    fireEvent.click(within(shown).getByRole("button", { name: "Done" }));
+    await flushPending(10);
+    expect(dialog.open).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Create Token" }));
+    expect(await screen.findByRole("dialog", { name: "Create API token" })).toBe(dialog);
+  });
+
   it("an answer that lands after the page unmounted is reported as created but not shown, never as a success", async () => {
     const release = holdCreate();
     const view = renderPage();
