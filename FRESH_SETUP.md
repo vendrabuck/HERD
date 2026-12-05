@@ -209,7 +209,7 @@ make restart
 
 On a fresh system, tables are auto-created by each service on startup; you do not need to run migrations.
 
-For upgrading an existing database after schema changes:
+On an existing system you do not need to run them either: since issue #1349 each database service upgrades its own schema to its release's Alembic head when it starts, before it serves (`DB_MIGRATE_ON_START`, default true), so an upgrade is `git pull` then `make prod` (see [docs/OPERATIONS.md](docs/OPERATIONS.md#upgrade-path)). The targets below run the same upgrade by hand, for a stack started with `DB_MIGRATE_ON_START=false`:
 
 ```bash
 make migrate            # runs alembic upgrade head in each of the eleven database services

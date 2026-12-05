@@ -31,6 +31,8 @@ async def lifespan(app: FastAPI):
         schema=settings.db_schema,
         script_location=Path(__file__).resolve().parents[1] / "migrations",
         log=logger,
+        service="reservations",
+        migrate=settings.db_migrate_on_start,
     )
 
     # Connect to NATS (non-fatal if unavailable)

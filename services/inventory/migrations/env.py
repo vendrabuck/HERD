@@ -5,12 +5,15 @@ from alembic import context
 from app.config import settings
 from app.database import Base
 from app.models import device  # noqa: F401
+from herd_common.schema_init import alembic_config_value
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.database_url)
+# Escaped (issue #1349): Alembic's Config is a ConfigParser, which refuses a bare
+# `%` (a percent-encoded character of the URL) and reads `%%` back as `%`.
+config.set_main_option("sqlalchemy.url", alembic_config_value(settings.database_url))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

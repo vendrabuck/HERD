@@ -28,6 +28,8 @@ async def lifespan(app: FastAPI):
         Base.metadata,
         schema=settings.db_schema,
         script_location=Path(__file__).resolve().parents[1] / "migrations",
+        service="secrets",
+        migrate=settings.db_migrate_on_start,
     )
     # Refuse to boot without valid, matching key material (ADR 0003, decision
     # point 3): bootstrap_keyring raises KekError and startup fails here, before

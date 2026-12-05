@@ -23,6 +23,8 @@ async def lifespan(app: FastAPI):
         Base.metadata,
         schema=settings.db_schema,
         script_location=Path(__file__).resolve().parents[1] / "migrations",
+        service="user-profile",
+        migrate=settings.db_migrate_on_start,
     )
     yield
 

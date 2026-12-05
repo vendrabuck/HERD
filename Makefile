@@ -160,7 +160,7 @@ help:  ## Show this help (the default target)
 	@echo "Per-service targets (one per name in SERVICES / DB_SERVICES):"
 	@echo "  test-<svc>      run one service's unit suite (integration: test-integration-service)"
 	@echo "  coverage-<svc>  run one service's suite under coverage (html)"
-	@echo "  migrate-<svc>   alembic upgrade head in one DB service"
+	@echo "  migrate-<svc>   alembic upgrade head in one DB service (services do it at start)"
 	@echo "  shell-<svc>     open a bash shell in one DB service container"
 	@echo "  SERVICES    = $(SERVICES)"
 	@echo "  DB_SERVICES = $(DB_SERVICES)"
@@ -246,7 +246,7 @@ master-quick:  ## Fast gate: lock check + format + lint + unit + frontend + buil
 	$(MAKE) check-herd-common-closure
 	@echo ""
 	@echo "=== Linting frontend ==="
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 	@echo ""
 	@echo "=== Backend tests ($(words $(SERVICES)) services) ==="
 	$(MAKE) test
@@ -416,7 +416,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-herd-common-closure
 	@echo ""
 	@echo "=== Linting frontend ==="
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 	@echo ""
 	@echo "=== Backend tests with coverage ($(words $(SERVICES)) services) ==="
 	$(MAKE) coverage
@@ -526,10 +526,11 @@ gate-down: _master-stack-down  ## Stop and purge the gate stack an `everything` 
 # the lock export its Dockerfile installs from. It reads the image this
 # checkout's `docker compose build` tagged (the name comes from `docker compose
 # config --images`, so it follows COMPOSE_PROJECT_NAME the way the build did;
-# the grep drops the dependency images config also lists) and runs it once as
-# a throwaway container with no stack, network, or volume. ci.yml builds the
-# image with a plain `docker build`; the Dockerfile and build context are the
-# same.
+# the grep drops the dependency images config also lists) and runs it twice as
+# a throwaway container with no stack, network, or volume: `pip list` for what
+# it installed, `pip inspect` for the marker environment the lock's markers are
+# evaluated against. ci.yml builds the image with a plain `docker build`; the
+# Dockerfile and build context are the same.
 check-image-lock:  ## Check the built ai-orchestrator image installs exactly what uv.lock pins (run make build first)
 	@img=$$(docker compose config --images ai-orchestrator 2>/dev/null | grep -e '-ai-orchestrator$$' | head -1); \
 		echo "Image: $${img:-none found, run make build first}"; \
@@ -539,8 +540,10 @@ check-image-lock:  ## Check the built ai-orchestrator image installs exactly wha
 			--no-emit-workspace --no-default-groups --no-header --no-annotate \
 			> "$$tmp/lock-export.txt" && \
 		docker run --rm "$$img" pip list --format=freeze > "$$tmp/image-installed.txt" && \
-		uv run python scripts/check_image_matches_lock.py \
+		docker run --rm "$$img" pip inspect > "$$tmp/image-inspect.json" && \
+		uv run --frozen python scripts/check_image_matches_lock.py \
 			"$$tmp/lock-export.txt" "$$tmp/image-installed.txt" \
+			--image-inspect "$$tmp/image-inspect.json" \
 			--allow herd-ai-orchestrator --allow herd-common --allow pip
 
 ## --- Seeding ---
@@ -732,8 +735,15 @@ restart:  ## Restart all running services
 # DB_SERVICES. Only `config` is DB-less, so it has no migrate target;
 # ai-orchestrator IS DB-backed (it owns the ai_orchestrator schema) and is
 # included in DB_SERVICES, so `make migrate-ai-orchestrator` works.
+#
+# Since issue #1349 every DB service runs the same upgrade itself when it starts,
+# before it answers /health (DB_MIGRATE_ON_START, default true), so once the
+# services have started these targets find each schema at its head and change
+# nothing. They are for a stack started with DB_MIGRATE_ON_START=false. They exec
+# into the RUNNING container, so they run that container's image's migrations, and
+# they take no startup lock.
 
-migrate:  ## Run alembic upgrade head in every DB service
+migrate:  ## Run alembic upgrade head in every DB service (services already do it at start)
 	@for svc in $(DB_SERVICES); do \
 		echo ">>> migrate $$svc"; \
 		docker compose exec $$svc alembic upgrade head || exit $$?; \
@@ -1285,7 +1295,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	$(SUBMAKE) seed-nos && \
 	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-seven today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-eight today,
 # in auth, common, cabling, execution, reservations, inventory, and secrets), each run
 # from its own service directory. They prove what the SQLite engine every unit
 # suite uses cannot: advisory locks, row locks and SKIP LOCKED, native enum and
@@ -1384,6 +1394,10 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # (herd_parity_<service>_<random>_chain and ..._fresh), runs init.sql, the chain,
 # and create_all_and_stamp in them, and drops both WITH (FORCE) after, so it needs
 # the CREATEDB privilege the compose Postgres user has.
+# The common suite added for issue #1349 (the schema upgrade at service start) also
+# writes nothing to the gate's database: each test creates a database of its own
+# (herd_upgrade_<random>), runs init.sql and a real or a test chain there, and drops
+# it WITH (FORCE) after, so it needs CREATEDB too.
 # tests/unit/test_pg_live_gate_wiring.py fails if a new *_live_pg.py file is
 # written and then wired into nothing.
 _gate-pg-live-tests:
@@ -1406,6 +1420,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_outbox_wake_live_pg.py -v -p no:randomly) && \
 	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_migration_model_parity_live_pg.py -v -p no:randomly) && \
+	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_schema_upgrade_on_start_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_restore_save_race_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
@@ -1783,7 +1799,7 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 
 lint:  ## Lint backend (services/ + root scripts) and frontend
 	uv run ruff check services/ $(ROOT_PY)
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 
 format:  ## Format and autofix backend Python (services/ + root scripts)
 	uv run ruff format services/ $(ROOT_PY)

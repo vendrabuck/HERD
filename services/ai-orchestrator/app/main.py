@@ -52,8 +52,8 @@ warn_if_anthropic_api_key_unused()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Create schema + tables if missing (dev convention; production uses
-    # Alembic migrations via `make migrate-ai-orchestrator`).
+    # Create the schema if missing, then the tables on a fresh schema, or upgrade a
+    # stamped one to this build's Alembic head (create_all_and_stamp, issue #1349).
     if settings.db_schema and settings.database_url.startswith("postgresql"):
         from sqlalchemy import text
 
@@ -65,6 +65,8 @@ async def lifespan(app: FastAPI):
         schema=settings.db_schema,
         script_location=Path(__file__).resolve().parents[1] / "migrations",
         log=logger,
+        service="ai-orchestrator",
+        migrate=settings.db_migrate_on_start,
     )
 
     # Builds the documentation-source registry once at startup so an

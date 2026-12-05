@@ -132,9 +132,10 @@ what a test would still need to cover:
 - [LOW] `frontend/src/App.tsx`: `src/test/App.test.tsx` (issue #942) now mounts it
   and pins the `Toaster` placement. `ErrorBoundary` and the per-route
   `RouteErrorBoundary` (issue #1344) have suites of their own, and `routes.test.tsx`
-  walks the route table without rendering it; the rendered router wiring is still
-  exercised only indirectly through page tests that render individual routed
-  components.
+  walks the route table without rendering it. `src/test/lazyRoutes.test.tsx` (issue
+  #1340) renders the real route table through a data router, with the pages it opens
+  replaced by stubs; the real pages under the real table are still exercised only
+  through the browser suites.
 - [LOW] Device-config panels: `frontend/src/components/device-config/DeviceConfigSection.tsx`
   (82.4% of lines since issue #1098, which added the Apply dialog and Restore refusal
   tests) and `frontend/src/components/device-config/ApplyJobsPanel.tsx` (100%, its own
