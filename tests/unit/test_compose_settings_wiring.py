@@ -86,6 +86,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.unit.test_compose_ports import Replaced, ReplacedMapping, _load_compose_text
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
@@ -843,8 +845,11 @@ def test_env_example_scan_needs_the_keys_own_whole_value_interpolation(lines: st
 # integration must not start before secrets answers. The base file must say so;
 # another compose file merges its `depends_on` over the base one entry by entry, so
 # it may leave `secrets` out, but an entry it does give replaces the base's and
-# must keep the healthy condition. A compose file yaml.safe_load cannot read (a
-# `!reset` or `!override` tag) fails the test rather than passing it.
+# must keep the healthy condition. A `!reset` or `!override` tag on the service or on
+# its `depends_on` REPLACES the base's entries rather than merging over them, so such
+# a block must hold the entry itself, as the base must (the files are read with
+# test_compose_ports.py's loader, which marks a tagged value; the extra-stack marker
+# uses `!override` on the gateway's ports, nothing here).
 
 COMPOSE_FILES = sorted(
     {*REPO_ROOT.glob("docker-compose*.yml"), *REPO_ROOT.glob("infra/*/docker-compose*.yml")}
@@ -866,19 +871,90 @@ def secrets_dependency_problem(integration: dict, *, base: bool) -> str | None:
     return None
 
 
+def compose_file_secrets_problem(text: str, *, base: bool) -> str | None:
+    """secrets_dependency_problem for one compose file's text, or None when the file
+    does not define integration; a tagged (`!override`, `!reset`) integration block
+    or depends_on is held to the base file's rule, since it replaces the base's,
+    whether or not the file defines secrets too."""
+    services = _load_compose_text(text).get("services") or {}
+    if "integration" not in services:
+        return None
+    integration = services["integration"]
+    if integration is None:
+        integration = {}
+    replaced = isinstance(integration, ReplacedMapping) or isinstance(
+        integration.get("depends_on"), (ReplacedMapping, Replaced)
+    )
+    return secrets_dependency_problem(integration, base=base or replaced)
+
+
 def test_integration_waits_for_secrets_to_be_healthy_in_every_compose_file():
     assert REPO_ROOT / "docker-compose.yml" in COMPOSE_FILES
     checked = []
     for path in COMPOSE_FILES:
-        services = (yaml.safe_load(path.read_text()) or {}).get("services") or {}
-        if "integration" not in services or "secrets" not in services:
-            continue
-        problem = secrets_dependency_problem(
-            services["integration"] or {}, base=path.name == "docker-compose.yml"
-        )
+        text = path.read_text()
+        problem = compose_file_secrets_problem(text, base=path.name == "docker-compose.yml")
         assert problem is None, f"{path.relative_to(REPO_ROOT)}: {problem}"
-        checked.append(path.name)
+        if "integration" in (_load_compose_text(text).get("services") or {}):
+            checked.append(path.name)
     assert "docker-compose.yml" in checked
+
+
+@pytest.mark.parametrize(
+    ("depends_on", "fails"),
+    [
+        ("!override\n        postgres: {condition: service_healthy}", True),
+        ("!reset {}", True),
+        ("!reset null", True),
+        ("!override\n        secrets: {condition: service_healthy}", False),
+        ("\n        postgres: {condition: service_healthy}", False),
+    ],
+    ids=["override-without-secrets", "reset-empty", "reset-null", "override-with", "merged"],
+)
+def test_a_tagged_depends_on_replaces_the_base_and_must_wait_itself(depends_on, fails):
+    """A merge-tagged depends_on in a file other than the base replaces the base's
+    entries, so it must hold the healthy secrets entry itself; an untagged one merges
+    and may leave it to the base."""
+    text = (
+        "services:\n  secrets: {}\n  integration:\n"
+        f"    ports: !override []\n    depends_on: {depends_on}\n"
+    )
+    assert (compose_file_secrets_problem(text, base=False) is not None) is fails
+
+
+@pytest.mark.parametrize(
+    ("integration", "fails"),
+    [
+        ("\n    depends_on: !reset {}", True),
+        ("\n    depends_on: !override\n      postgres: {condition: service_healthy}", True),
+        (" !reset null", True),
+        (" !override\n    image: x", True),
+        ("\n    depends_on: !override\n      secrets: {condition: service_healthy}", False),
+        ("\n    depends_on:\n      postgres: {condition: service_healthy}", False),
+        ("\n    depends_on: [secrets]", True),
+        ("\n    image: x", False),
+    ],
+    ids=[
+        "reset-depends-on",
+        "override-depends-on-without-secrets",
+        "reset-service",
+        "override-service-without-depends-on",
+        "override-depends-on-with-secrets",
+        "merged",
+        "merged-short-form",
+        "no-depends-on",
+    ],
+)
+def test_a_file_without_secrets_is_judged_too(integration, fails):
+    """An overlay that defines integration but not secrets (an overlay holding only
+    `integration: depends_on: !reset {}`) still replaces or merges over the base's
+    entries, so it is judged like any other file."""
+    text = f"services:\n  integration:{integration}\n"
+    assert (compose_file_secrets_problem(text, base=False) is not None) is fails
+
+
+def test_a_file_without_integration_is_not_judged():
+    assert compose_file_secrets_problem("services:\n  secrets: !reset {}\n", base=True) is None
 
 
 @pytest.mark.parametrize(

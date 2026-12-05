@@ -90,31 +90,172 @@ HERD_BUILD_DATE := $(shell TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:
 endif
 export HERD_BUILD_DATE
 
-# Gateway address (issue #1256). docker compose publishes Traefik's host ports 80
-# and 443 on ${HERD_GATEWAY_BIND:-0.0.0.0}, taking the value from the shell
-# environment first and the repo-root `.env` second, as compose interpolation
-# does. Make never reads `.env`, so the value is read here the same way: an
-# environment or command-line HERD_GATEWAY_BIND wins, otherwise the last
-# `HERD_GATEWAY_BIND=` line of `.env` (an `export ` prefix, quotes, and a
-# trailing ` #` comment are dropped; no `.env` means unset). GATEWAY_HOST is the
-# address the host-side harnesses reach the stack at: `localhost` when the
-# knob is empty or 0.0.0.0 (every interface, the default), otherwise the value
-# as written. HERD_BASE_URL (seedtools, the integration, contract, and NOS lab
-# via-stack suites, and test-load) and E2E_HOST_BASE_URL (Playwright and the
-# Selenium fixtures' host-side API calls) are exported with that host as their
-# default, so every stack-addressing sub-process follows the bind address; a
-# value already in the environment still wins (`?=`). `make gateway-url`
-# prints the derived URL.
-ifeq ($(origin HERD_GATEWAY_BIND), undefined)
-GATEWAY_BIND := $(shell [ -f .env ] && sed -n -E 's/^(export[[:space:]]+)?HERD_GATEWAY_BIND=//p' .env | tail -n 1 | sed -E 's/[[:space:]]+\#.*$$//' | tr -d "\"' \t\r")
-else
-GATEWAY_BIND := $(strip $(HERD_GATEWAY_BIND))
+# Values make reads the way docker compose interpolates them (issue #1256): an
+# environment or command-line value wins, otherwise the last line of the repo-root
+# `.env` that sets NAME, in every shape compose's own `.env` reader accepts: leading
+# white space, an `export ` prefix, `NAME=value` or `NAME: value` with white space
+# around the `=` or `:`, quotes, and a trailing ` #` comment (no `.env` means
+# unset). Make never reads `.env` itself. $(call env_or_dotenv,NAME) is the value,
+# empty when neither sets it. A port is a decimal number to compose, leading zeros
+# dropped (`0443` publishes 443, `08443` publishes 8443), so $(call env_port,NAME)
+# drops them too: the URL make derives names the port compose publishes.
+dotenv_value = $(shell [ -f .env ] && sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?$(1)[[:space:]]*[=:][[:space:]]*//p' .env | tail -n 1 | sed -E 's/[[:space:]]+\#.*$$//' | tr -d "\"' \t\r")
+env_or_dotenv = $(if $(filter undefined,$(origin $(1))),$(call dotenv_value,$(1)),$(strip $($(1))))
+strip_zeros = $(if $(and $(filter 0%,$(1)),$(filter-out 0,$(1))),$(call strip_zeros,$(patsubst 0%,%,$(1))),$(1))
+env_port = $(call strip_zeros,$(call env_or_dotenv,$(1)))
+
+# An isolated extra stack (docs/specs/DEVELOPMENT.md "A second stack"). STACK names
+# its compose project and STACK_PORT_BASE (10000, 20000, 30000, 40000, or 50000)
+# moves every host port the stack publishes up by that much: the gateway's HTTPS
+# port to STACK_PORT_BASE+443, the dashboard +8080, Postgres +5433, NATS +4222 and
+# +8222, Selenium +4444 and +7900. Every default port is under 10000, so stacks on
+# different bases never share a port, nor share one with a stack on the defaults.
+# (An extra stack publishes no plain-HTTP port, docker-compose.stack.yml drops it;
+# base+80 stays reserved for it, and the gateway ports guard still checks it.)
+#
+# Given STACK, only the targets in STACK_TARGETS run; make stops on any other goal
+# at parse time, before any recipe and before Docker is asked anything, and so on
+# `make` with no goal (help) and on any goal list naming one. A target is listed
+# only when every docker and compose call its recipe, its prerequisites, its
+# sub-makes, and the test code it runs make acts on the stack's own project: a bare
+# `docker compose`, which takes the exported COMPOSE_PROJECT_NAME (STACK) and
+# COMPOSE_FILE (the test stack's files plus docker-compose.stack.yml, the
+# extra-stack marker), or STACK_COMPOSE, which names both. A target with a project
+# of its own (`-p $(GATE_PROJECT)`, a lab's project), its own `-f` list (`make
+# prod`), or a call no project scopes (`docker image prune`, `docker run`) is not
+# listed, and a target added to this file later is refused until someone adds it.
+# tests/unit/test_extra_stack.py runs every target of this file under STACK with a
+# stub docker and fails on a state-changing call outside the stack's project, and
+# on a compose call whose global options it cannot read.
+# The port variables below are set from the base and exported, as are
+# COMPOSE_PROJECT_NAME and COMPOSE_FILE; a value from the environment, the command
+# line, or an --eval cannot redirect them, nor widen STACK_TARGETS or skip the
+# ownership check (every variable of this block is `override`, and an --eval runs
+# before this file, whose later `override` wins; STACK refuses --eval as well). Then
+# scripts/extra_stack.sh refuses a STACK whose containers, volumes, networks, or
+# built images lack the marker label: a project `make stack-up` did not start (the
+# dev stack, a gate stack, a lab) is never acted on. `make stack-up` and
+# `make stack-down` start and remove one.
+override STACK_COMPOSE_FILE := $(TEST_STACK_COMPOSE_FILE):docker-compose.stack.yml
+override STACK_PORT_BASES := 10000 20000 30000 40000 50000
+override STACK_NAME_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 - _
+override STACK_TARGETS := stack-up stack-down gateway-url down logs \
+	test-contract test-integration test-smoke test-e2e test-e2e-seeded _test-e2e-run test-e2e-stop test-load \
+	seed seed-frr seed-nos migrate $(addprefix migrate-,$(DB_SERVICES))
+override strip_chars = $(if $(2),$(call strip_chars,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
+# The goal checks below read MAKECMDGOALS, which make sets to the goals given (origin
+# `default`) or leaves unset when there are none (origin `undefined`). A value from
+# the command line, the environment, MAKEFLAGS, or --eval would hide the real goals
+# from every check, so make stops on one, with or without STACK.
+ifeq ($(filter default undefined,$(origin MAKECMDGOALS)),)
+$(error MAKECMDGOALS is make's own list of the goals given, not a setting (here its origin is $(origin MAKECMDGOALS)); remove it from the command line, the environment, and --eval)
 endif
+ifneq ($(filter stack-up stack-down,$(MAKECMDGOALS)),)
+ifeq ($(strip $(STACK)),)
+$(error stack-up and stack-down need STACK=<compose project> and STACK_PORT_BASE=<one of $(STACK_PORT_BASES)>)
+endif
+endif
+# STACK or STACK_PORT_BASE given in any form (on the command line, in the environment,
+# through MAKEFLAGS or --eval, even empty or blank) asks for the extra-stack mode, so
+# a blank STACK stops make rather than falling back to the default stack: `make
+# STACK=$S down` or `STACK=$S make down` with S unset would otherwise act on the
+# default project. Make cannot tell `export STACK=` in a shell profile from the
+# second form, so that stops plain `make up` too; unset STACK there.
+ifeq ($(strip $(STACK)),)
+ifneq ($(filter-out undefined,$(origin STACK) $(origin STACK_PORT_BASE)),)
+$(error STACK is empty or blank but STACK or STACK_PORT_BASE is given (on the command line, in the environment, in MAKEFLAGS, or by --eval): name the extra stack with STACK=<compose project> and STACK_PORT_BASE=<one of $(STACK_PORT_BASES)>, or unset both for the default stack)
+endif
+endif
+ifneq ($(strip $(STACK)),)
+# --eval runs makefile text before this file is read; it could add a prerequisite to
+# an allowed target, so STACK refuses it.
+ifneq ($(filter --eval=%,$(MAKEFLAGS)),)
+$(error STACK=$(STACK) does not work with --eval)
+endif
+ifneq ($(words $(STACK))$(call strip_chars,$(STACK),$(STACK_NAME_CHARS))$(filter -% _%,$(STACK)),1)
+$(error STACK must be a compose project name: lowercase letters, digits, - and _, starting with a letter or digit)
+endif
+ifneq ($(words $(STACK_PORT_BASE))$(filter $(STACK_PORT_BASES),$(STACK_PORT_BASE)),1$(STACK_PORT_BASE))
+$(error STACK_PORT_BASE must be one of $(STACK_PORT_BASES) when STACK is set)
+endif
+override STACK_REFUSED := $(filter-out $(STACK_TARGETS),$(or $(MAKECMDGOALS),help))
+ifneq ($(STACK_REFUSED),)
+$(error STACK=$(STACK) does not work with $(STACK_REFUSED) (it would act on a project other than the stack, or is not needed for one); the targets that work with STACK: $(STACK_TARGETS))
+endif
+override STACK_PORTS := $(foreach p,80 443 8080 5433 4222 8222 4444 7900,$(shell echo $$(($(STACK_PORT_BASE) + $(p)))))
+override HERD_GATEWAY_HTTP_PORT := $(word 1,$(STACK_PORTS))
+override HERD_GATEWAY_HTTPS_PORT := $(word 2,$(STACK_PORTS))
+override HERD_GATEWAY_DASHBOARD_PORT := $(word 3,$(STACK_PORTS))
+override POSTGRES_PORT := $(word 4,$(STACK_PORTS))
+override HERD_NATS_PORT := $(word 5,$(STACK_PORTS))
+override HERD_NATS_MONITOR_PORT := $(word 6,$(STACK_PORTS))
+override HERD_SELENIUM_PORT := $(word 7,$(STACK_PORTS))
+override HERD_SELENIUM_VNC_PORT := $(word 8,$(STACK_PORTS))
+override COMPOSE_PROJECT_NAME := $(STACK)
+override COMPOSE_FILE := $(STACK_COMPOSE_FILE)
+export HERD_GATEWAY_HTTP_PORT HERD_GATEWAY_HTTPS_PORT HERD_GATEWAY_DASHBOARD_PORT POSTGRES_PORT \
+	HERD_NATS_PORT HERD_NATS_MONITOR_PORT HERD_SELENIUM_PORT HERD_SELENIUM_VNC_PORT \
+	COMPOSE_PROJECT_NAME COMPOSE_FILE
+override STACK_OWNER_CHECK := $(shell sh scripts/extra_stack.sh owned '$(STACK)' 2>&1)
+ifneq ($(.SHELLSTATUS),0)
+$(error $(or $(STACK_OWNER_CHECK),scripts/extra_stack.sh could not check compose project $(STACK)))
+endif
+endif
+# Every compose call the stack targets make names the project and the files
+# explicitly, whatever the environment holds.
+override STACK_COMPOSE := docker compose -p $(STACK) $(foreach f,$(subst :, ,$(STACK_COMPOSE_FILE)),-f $(f))
+
+# Gateway address (issue #1256). docker compose publishes Traefik's HTTP and HTTPS
+# entry points on ${HERD_GATEWAY_BIND:-0.0.0.0}, host ports
+# ${HERD_GATEWAY_HTTP_PORT:-80} and ${HERD_GATEWAY_HTTPS_PORT:-443}, each value from
+# the shell environment first and the repo-root `.env` second, as compose
+# interpolation does; make reads them the same way (env_or_dotenv above), an empty
+# value meaning the default. GATEWAY_HOST is the address the host-side harnesses
+# reach the stack at: `localhost` when the bind is empty or 0.0.0.0 (every
+# interface, the default), otherwise the value as written. GATEWAY_URL is
+# https://<GATEWAY_HOST>, with `:<HTTPS port>` appended when that port is not 443.
+# HERD_BASE_URL (seedtools, the integration, contract, and NOS lab via-stack
+# suites, and test-load) and E2E_HOST_BASE_URL (Playwright and the Selenium
+# fixtures' host-side API calls) are exported with that URL as their default, so
+# every stack-addressing sub-process follows the bind address and the port; a
+# value already in the environment still wins (`?=`), except under STACK, where
+# the stack's own URL always wins. `make gateway-url` prints the derived URL.
+# The host-side clients of the loopback ports follow their variables the same way:
+# NATS_URL_HOST (the integration suite's broker connection) from HERD_NATS_PORT,
+# SELENIUM_HUB (the e2e suite's WebDriver endpoint) from HERD_SELENIUM_PORT, and
+# POSTGRES_HOST_PORT (the Postgres-live gate phase's DSN) from POSTGRES_PORT.
+GATEWAY_BIND := $(call env_or_dotenv,HERD_GATEWAY_BIND)
 GATEWAY_HOST := $(if $(filter-out 0.0.0.0,$(GATEWAY_BIND)),$(GATEWAY_BIND),localhost)
-GATEWAY_URL := https://$(GATEWAY_HOST)
+GATEWAY_HTTP_PORT := $(or $(call env_port,HERD_GATEWAY_HTTP_PORT),80)
+GATEWAY_HTTPS_PORT := $(or $(call env_port,HERD_GATEWAY_HTTPS_PORT),443)
+GATEWAY_URL := https://$(GATEWAY_HOST)$(if $(filter-out 443,$(GATEWAY_HTTPS_PORT)),:$(GATEWAY_HTTPS_PORT))
+POSTGRES_HOST_PORT := $(or $(call env_port,POSTGRES_PORT),5433)
+NATS_HOST_PORT := $(or $(call env_port,HERD_NATS_PORT),4222)
+SELENIUM_HOST_PORT := $(or $(call env_port,HERD_SELENIUM_PORT),4444)
 HERD_BASE_URL ?= $(GATEWAY_URL)/api
 E2E_HOST_BASE_URL ?= $(GATEWAY_URL)
-export HERD_BASE_URL E2E_HOST_BASE_URL
+NATS_URL_HOST ?= nats://localhost:$(NATS_HOST_PORT)
+SELENIUM_HUB ?= http://localhost:$(SELENIUM_HOST_PORT)/wd/hub
+ifneq ($(strip $(STACK)),)
+# The stack's own addresses win over any inherited value. SEED_BASE_URL is set
+# too because seedtools reads it before HERD_BASE_URL, so an exported one would
+# seed whatever stack it names; E2E_BASE_URL (the Selenium browser's address for
+# the gateway, inside the stack's network) is the stack's own Traefik, its
+# default. CORS_ORIGINS is the stack's own origin (its pages call the API on that
+# origin), and its e2e failure artifacts and load stats go to directories of its
+# own (unless set), so two stacks' runs never overwrite each other's.
+override HERD_BASE_URL := $(GATEWAY_URL)/api
+override SEED_BASE_URL := $(GATEWAY_URL)/api
+override E2E_HOST_BASE_URL := $(GATEWAY_URL)
+override E2E_BASE_URL := https://traefik
+override NATS_URL_HOST := nats://localhost:$(NATS_HOST_PORT)
+override SELENIUM_HUB := http://localhost:$(SELENIUM_HOST_PORT)/wd/hub
+override CORS_ORIGINS := $(GATEWAY_URL)
+HERD_E2E_ARTIFACT_DIR ?= $(or $(TMPDIR),/tmp)/herd-e2e-artifacts-$(STACK)
+HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results-$(STACK)
+export SEED_BASE_URL E2E_BASE_URL CORS_ORIGINS HERD_E2E_ARTIFACT_DIR HERD_LOAD_RESULTS_DIR
+endif
+export HERD_BASE_URL E2E_HOST_BASE_URL NATS_URL_HOST SELENIUM_HUB
 
 # Coverage package name per service. Most are app/; common ships herd_common/.
 cov_pkg = $(if $(filter common,$(1)),herd_common,app)
@@ -123,7 +264,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 .DEFAULT_GOAL := help
 
 .PHONY: help version gateway-url change-scope changelog changelog-release init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
-	up dev prod down build logs restart \
+	up dev prod down build logs restart stack-up stack-down \
 	migrate test coverage \
 	$(addprefix test-,$(SERVICES)) \
 	$(addprefix coverage-,$(SERVICES)) \
@@ -629,7 +770,7 @@ seed-nos:  ## Seed a running stack with the NOS test lab (real SR Linux + FRR la
 # -- Gate stack helpers (internal, used by master, everything, and gate-down) --
 
 _assert-gate-ports-free:
-	@HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" sh scripts/check_gateway_ports_free.sh "$(GATE_PROJECT)" "rerun the gate"
+	@HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$(GATE_PROJECT)" "rerun the gate"
 
 # GATE_NO_CACHE=1 (set by master-clean) builds the gate project's images with
 # --no-cache first; `up --build` then reuses those fresh layers.
@@ -728,9 +869,39 @@ dev: _assert-gateway-ports-free certs  ## Start the full stack in dev mode (buil
 prod: _assert-gateway-ports-free certs  ## Start the stack without dev overrides (no reload)
 	docker compose -f docker-compose.yml up --build -d
 
-# Refuses `make up`/`dev`/`prod` while ANOTHER compose project (typically the
-# seeded gate stack a successful `make everything` leaves serving
-# the gateway URL) already publishes host port 80 or 443. Starting anyway
+# An isolated extra stack beside the one on the default ports (STACK and
+# STACK_PORT_BASE above; docs/specs/DEVELOPMENT.md "A second stack"). stack-up
+# builds and starts the test stack's files plus docker-compose.stack.yml (the AI
+# mock answers every AI request, as on the gate stack) as compose project STACK on
+# its own ports, after the gateway ports guard, and returns once every service is
+# healthy (--wait), printing the URL it serves. The project is only ever one that
+# has nothing yet or that stack-up started (the ownership check above runs first).
+# stack-down removes exactly that project: its containers (the e2e Selenium
+# included, hence --profile e2e), its volumes (-v), its networks, and then, through
+# scripts/extra_stack.sh rmi, the images built for it: only images that carry both
+# the project's label and the marker label (pulled images are kept; compose's own
+# `--rmi local` is not used because it removes `<project>-<service>` images
+# whatever built them). It then fails unless scripts/extra_stack.sh finds nothing
+# of the project left. Both name the project and the files on every compose call.
+# The stack reads the checkout's `.env` as every stack does (make a fresh one with
+# `make init` for each extra stack); its ports, CORS_ORIGINS, and the harness URLs
+# come from STACK_PORT_BASE instead. The other targets in STACK_TARGETS given the
+# same STACK and STACK_PORT_BASE address the stack:
+# `make test-contract STACK=... STACK_PORT_BASE=...`.
+stack-up: _assert-gateway-ports-free certs  ## Start an isolated extra stack on its own ports (STACK=<project> STACK_PORT_BASE=<10000..50000>)
+	$(STACK_COMPOSE) up -d --build --wait --wait-timeout 600
+	@echo "=== extra stack $(STACK) is up at $(GATEWAY_URL) (remove it with: make stack-down STACK=$(STACK) STACK_PORT_BASE=$(STACK_PORT_BASE)) ==="
+
+stack-down:  ## Remove an extra stack: its containers, volumes, networks, and built images (STACK=<project> STACK_PORT_BASE=<base>)
+	$(STACK_COMPOSE) --profile e2e down -v --remove-orphans
+	@sh scripts/extra_stack.sh rmi '$(STACK)'
+	@sh scripts/extra_stack.sh gone '$(STACK)' && echo "=== extra stack $(STACK) removed: no container, volume, network, or image of it is left ==="
+
+# Refuses `make up`/`dev`/`prod`/`stack-up` while ANOTHER compose project
+# (typically the seeded gate stack a successful `make everything` leaves serving
+# the gateway URL) already publishes the host port this stack's gateway is about
+# to bind for HTTP or HTTPS (GATEWAY_HTTP_PORT and GATEWAY_HTTPS_PORT, 80 and 443
+# by default), so stacks on different ports run side by side. Starting anyway
 # never worked: the new Traefik cannot bind and stays Created, and the new
 # stack's postgres and nats can come up with no network attached, so every
 # service dies on a name-resolution error. Our own project is allowed, so
@@ -742,7 +913,7 @@ prod: _assert-gateway-ports-free certs  ## Start the stack without dev overrides
 # cannot answer (the name comes back empty) the guard fails closed (exit 2).
 _assert-gateway-ports-free:
 	@own=$$($(COMPOSE_OWN_PROJECT_CMD)); \
-		HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" sh scripts/check_gateway_ports_free.sh "$$own"
+		HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$$own"
 
 # Every compose `down` below carries --profile e2e: a profile-gated service that is
 # not enabled is neither an active service nor an orphan, so a plain `down` (even
@@ -907,7 +1078,8 @@ LOAD_HOST = $(patsubst %/api,%,$(patsubst %/,%,$(HERD_BASE_URL)))
 # load_stats_history.csv) and the p95 budget verdict, load_p95_budgets.txt; the
 # OIDC sign-in load in _gate-oidc-stack-tests writes the same CSV files with the
 # prefix `oidc`. Each run overwrites its own files. An absolute path; nightly.yml
-# points it into the workspace and uploads the directory on every run.
+# points it into the workspace and uploads the directory on every run. Under STACK
+# the default is herd-load-results-<STACK> instead (set above, before this line).
 HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results
 
 # test-load judges every row of tests/load/p95_budgets.json against the run's p95
@@ -1387,8 +1559,9 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # the gate's migrated schemas (the cabling and execution suites named below
 # are examples). This target needs only a DSN: it is built from .env's
 # POSTGRES_USER/PASSWORD/DB plus the gate
-# stack's published Postgres host port (POSTGRES_PORT, default 5433, the
-# same default docker-compose.yml's postgres service publishes on), NOT a
+# stack's published Postgres host port (POSTGRES_HOST_PORT: POSTGRES_PORT from the
+# environment or `.env` as compose reads it, default 5433, the same default
+# docker-compose.yml's postgres service publishes on), NOT a
 # COMPOSE_PROJECT_NAME lookup, since the host port is fixed regardless of
 # compose project and gate-clean already guarantees the dev stack is stopped
 # (so port 5433 unambiguously belongs to the gate's postgres) before either
@@ -1493,8 +1666,7 @@ _gate-pg-live-tests:
 	@pguser=$$(grep -E '^POSTGRES_USER=' .env 2>/dev/null | head -1 | cut -d= -f2-); \
 	pgpass=$$(grep -E '^POSTGRES_PASSWORD=' .env 2>/dev/null | head -1 | cut -d= -f2-); \
 	pgdb=$$(grep -E '^POSTGRES_DB=' .env 2>/dev/null | head -1 | cut -d= -f2-); \
-	pgport=$$(grep -E '^POSTGRES_PORT=' .env 2>/dev/null | head -1 | cut -d= -f2-); \
-	pgport=$${pgport:-5433}; \
+	pgport=$(POSTGRES_HOST_PORT); \
 	dsn="postgresql+asyncpg://$${pguser:-herd}:$${pgpass:-herd}@127.0.0.1:$${pgport}/$${pgdb:-herd}"; \
 	echo "Postgres-live suites against 127.0.0.1:$${pgport}/$${pgdb:-herd}"; \
 	(cd services/auth && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
