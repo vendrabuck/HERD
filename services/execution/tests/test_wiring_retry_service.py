@@ -49,6 +49,7 @@ from tests._driver_audit import (
     read_runs,
     record_extras,
 )
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -164,6 +165,9 @@ def _sandbox_recorder(fail_pairs=None):
 
 
 def _patches(execute_fn, fork_pairs=None):
+    """(patches, reader): the driver seams, and the stub reader for the switch, template,
+    and fork reads."""
+
     async def _device(device_id, client=None):
         if str(device_id) == SWITCH_ID:
             return SWITCH_DATA
@@ -171,18 +175,13 @@ def _patches(execute_fn, fork_pairs=None):
         return _dut_data(device_id)
 
     wires = _wires_for_pairs(DEFAULT_FORK_PAIRS if fork_pairs is None else fork_pairs)
+    reader = StubUpstreamReader(
+        devices=_device, templates=always(TEMPLATE_DATA), fork_intents=always(wires)
+    )
     return [
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=wires),
-        ),
-    ]
+    ], reader
 
 
 async def _seed_failed(
@@ -246,22 +245,22 @@ async def _rows(status=None):
 
 
 async def _run_reattempt(execute_fn, fork_pairs=None):
-    ps = _patches(execute_fn, fork_pairs)
+    ps, reader = _patches(execute_fn, fork_pairs)
     for p in ps:
         p.start()
     try:
-        return await reattempt_reservation(RES_ID, _db_session_factory())
+        return await reattempt_reservation(RES_ID, _db_session_factory(), reader=reader)
     finally:
         for p in reversed(ps):
             p.stop()
 
 
 async def _run_tick(execute_fn, fork_pairs=None):
-    ps = _patches(execute_fn, fork_pairs)
+    ps, reader = _patches(execute_fn, fork_pairs)
     for p in ps:
         p.start()
     try:
-        return await run_wiring_retry_tick(_db_session_factory())
+        return await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     finally:
         for p in reversed(ps):
             p.stop()
@@ -394,12 +393,12 @@ async def test_retry_frozen_reservation_refuses():
     await _seed_state(frozen=True)
     await _seed_failed("0/0/1", "0/0/2")
     execute_fn, calls = _sandbox_recorder()
-    ps = _patches(execute_fn)
+    ps, reader = _patches(execute_fn)
     for p in ps:
         p.start()
     try:
         with pytest.raises(WiringReservationFrozen):
-            await reattempt_reservation(RES_ID, _db_session_factory())
+            await reattempt_reservation(RES_ID, _db_session_factory(), reader=reader)
     finally:
         for p in reversed(ps):
             p.stop()
@@ -442,12 +441,12 @@ async def test_retry_frozen_reservation_only_build_rows_still_raises():
     await _seed_failed("0/0/1", "0/0/2", intended="ACTIVE")
     await _seed_failed("0/0/3", "0/0/4", intended="ACTIVE")
     execute_fn, calls = _sandbox_recorder()
-    ps = _patches(execute_fn)
+    ps, reader = _patches(execute_fn)
     for p in ps:
         p.start()
     try:
         with pytest.raises(WiringReservationFrozen):
-            await reattempt_reservation(RES_ID, _db_session_factory())
+            await reattempt_reservation(RES_ID, _db_session_factory(), reader=reader)
     finally:
         for p in reversed(ps):
             p.stop()
@@ -772,25 +771,19 @@ async def test_tick_build_racing_terminal_freeze_does_not_strand_active_row():
         return SWITCH_DATA if str(device_id) == SWITCH_ID else _dut_data(device_id)
 
     execute_fn, calls = _sandbox_recorder()
+    reader = StubUpstreamReader(
+        devices=_device_then_freeze,
+        templates=always(TEMPLATE_DATA),
+        fork_intents=always(_wires_for_pairs([("0/0/1", "0/0/2")])),
+    )
     ps = [
-        patch(
-            "app.services.wiring.upstream._fetch_device",
-            new=AsyncMock(side_effect=_device_then_freeze),
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=_wires_for_pairs([("0/0/1", "0/0/2")])),
-        ),
     ]
     for p in ps:
         p.start()
     try:
-        await run_wiring_retry_tick(_db_session_factory())
+        await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     finally:
         for p in reversed(ps):
             p.stop()
@@ -887,20 +880,13 @@ async def test_tick_fetch_failure_drives_nothing_for_that_reservation_only(monke
         return _wires_for_pairs([("0/0/3", "0/0/4")])
 
     execute_fn, calls = _sandbox_recorder()
-    ps = _patches(execute_fn)
-    # Override the default fork patch with the per-reservation split (last start wins).
-    # Two patchers of one attribute must stop in reverse order: stopped in start order,
-    # the second puts back the first one's mock and leaks it into later tests (#1568).
-    ps.append(
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(side_effect=fork_fetch),
-        )
-    )
+    ps, reader = _patches(execute_fn)
+    # The per-reservation split replaces the default fork table.
+    reader = reader.replace(fork_intents=fork_fetch)
     for p in ps:
         p.start()
     try:
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     finally:
         for p in reversed(ps):
             p.stop()
@@ -969,11 +955,11 @@ async def test_reattempt_rows_skips_id_deleted_before_refresh():
         await s.commit()
 
     execute_fn, calls = _sandbox_recorder()
-    ps = _patches(execute_fn)
+    ps, reader = _patches(execute_fn)
     for p in ps:
         p.start()
     try:
-        outcomes = await _reattempt_rows(rows, _db_session_factory())
+        outcomes = await _reattempt_rows(rows, _db_session_factory(), ctx=reader)
     finally:
         for p in reversed(ps):
             p.stop()

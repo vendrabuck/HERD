@@ -76,6 +76,7 @@ from tests._frozen_wiring_cases import (
     SWITCH,
     make_row,
 )
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -199,17 +200,17 @@ def _recorder():
     return execute_fn, calls
 
 
-def _patches(execute_fn, stack: ExitStack) -> None:
+def _patches(execute_fn, stack: ExitStack) -> StubUpstreamReader:
+    """Enter the driver and handler patches on `stack`; return the stub reader for the
+    switch and template reads."""
     for p in (
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=TEMPLATE)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch("app.services.nats_consumer.apply_reservation_event_tiers", new=AsyncMock()),
         patch("app.services.nats_consumer._execute_dynamic_teardown", new=AsyncMock()),
     ):
         stack.enter_context(p)
+    return StubUpstreamReader(devices=_device, templates=always(TEMPLATE))
 
 
 class _MonotonicClock:
@@ -233,9 +234,11 @@ async def _tick(execute_fn, reporter: FrozenUnsettledReporter | None = None) -> 
     """One tick; with no reporter given, a fresh one of its own, so no test reads or
     leaves state in the module's default instance unless it means to."""
     with ExitStack() as stack:
-        _patches(execute_fn, stack)
+        reader = _patches(execute_fn, stack)
         return await run_wiring_retry_tick(
-            _db_session_factory(), reporter=reporter if reporter is not None else _reporter()
+            _db_session_factory(),
+            reporter=reporter if reporter is not None else _reporter(),
+            reader=reader,
         )
 
 
@@ -791,8 +794,8 @@ async def test_the_tick_uses_the_module_reporter_when_given_none(caplog, monkeyp
     with caplog.at_level(logging.WARNING, logger="app.services.wiring_retry_service"):
         for _ in range(2):
             with ExitStack() as stack:
-                _patches(execute_fn, stack)
-                await run_wiring_retry_tick(_db_session_factory())
+                reader = _patches(execute_fn, stack)
+                await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert len(_warnings(caplog)) == 1
     assert default.last_signature is not None
@@ -881,10 +884,11 @@ async def _age_the_freeze(reservation, by: timedelta) -> None:
 
 async def _terminal_event(reservation, execute_fn) -> None:
     with ExitStack() as stack:
-        _patches(execute_fn, stack)
+        reader = _patches(execute_fn, stack)
         await handle_reservation_event(
             {"event": "reservation.cancelled", "reservation_id": str(reservation), "user_id": "u"},
             _db_session_factory(),
+            reader=reader,
         )
 
 

@@ -35,7 +35,6 @@ from app.services.nats_consumer import (
     _apply_l2_memberships,
     _apply_l3_adjacency,
     _apply_wiring_pairs,
-    _FetchContext,
     _teardown_from_ledgers,
     _wiring_load_failure,
 )
@@ -43,6 +42,8 @@ from app.services.wiring_retry_service import is_retryable_failure, run_wiring_r
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -165,25 +166,17 @@ def _l1_wires(pairs):
 
 
 def _patches(execute_fn, *, load=None, download_fails=False, fork_wires=None):
-    """Patch inventory and the sandbox. `download_fails` keeps the REAL load_driver and
-    makes only the package download raise (the transient case end to end); `load`
-    replaces load_driver outright (an AsyncMock), else load_driver returns a path."""
+    """(patches, reader): the sandbox and driver patches, and a stub reader for
+    inventory and the fork. `download_fails` keeps the REAL load_driver and makes only
+    the package download raise (the transient case end to end); `load` replaces
+    load_driver outright (an AsyncMock), else load_driver returns a path."""
+    reader = StubUpstreamReader(
+        devices=_device_fetch,
+        templates=always(TEMPLATE_DATA),
+        fork_intents=always(fork_wires or []),
+    )
     ps = [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=fork_wires or []),
-        ),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ]
     if download_fails:
@@ -200,12 +193,15 @@ def _patches(execute_fn, *, load=None, download_fails=False, fork_wires=None):
                 new=load or AsyncMock(return_value="/tmp/driver"),
             )
         )
-    return ps
+    return ps, reader
 
 
-def _enter(stack, ps):
+def _enter(stack, setup):
+    """Enter the patches of a `_patches` setup; return its reader."""
+    ps, reader = setup
     for p in ps:
         stack.enter_context(p)
+    return reader
 
 
 # --- the classifier ---------------------------------------------------------
@@ -267,13 +263,13 @@ async def _l1_rows():
 
 async def _apply_l1(execute_fn, **patch_kwargs):
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, **patch_kwargs))
+        reader = _enter(stack, _patches(execute_fn, **patch_kwargs))
         await _apply_wiring_pairs(
             RES_ID,
             {SW_L1: [("0/0/3", "0/0/4", None)]},
             {SW_L1: [("0/0/1", "0/0/2", None)]},
             [],
-            _FetchContext(None),
+            reader,
             _db_session_factory(),
         )
 
@@ -316,8 +312,8 @@ async def test_l1_transient_rows_converge_on_the_next_retry_tick():
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, fork_wires=_l1_wires([("0/0/1", "0/0/2")])))
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        reader = _enter(stack, _patches(execute_fn, fork_wires=_l1_wires([("0/0/1", "0/0/2")])))
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert stats["skipped_not_retryable"] == 0
     assert stats["reconnected"] == 1
@@ -335,8 +331,8 @@ async def test_l1_broken_package_rows_are_not_retried_by_the_tick():
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, fork_wires=_l1_wires([("0/0/1", "0/0/2")])))
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        reader = _enter(stack, _patches(execute_fn, fork_wires=_l1_wires([("0/0/1", "0/0/2")])))
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     # Issue #1190: the tick's selects leave a pinned-reason row out, so it is counted
     # as excluded and is never loaded, where before it was loaded and counted skipped.
     assert stats["excluded_not_retryable"] == 2
@@ -356,16 +352,16 @@ async def test_teardown_l1_removal_with_transient_download_failure_stays_retryab
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, download_fails=True))
-        await _teardown_from_ledgers(RES_ID, _FetchContext(None), _db_session_factory())
+        reader = _enter(stack, _patches(execute_fn, download_fails=True))
+        await _teardown_from_ledgers(RES_ID, reader, _db_session_factory())
     row = (await _l1_rows())[("0/0/3", "0/0/4")]
     assert (row.status, row.intended, row.last_error) == ("FAILED", "RELEASED", TRANSIENT_TEXT)
     assert calls == []
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn))
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        reader = _enter(stack, _patches(execute_fn))
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     assert stats["released"] == 1
     assert _driver_actions(calls) == ["disconnect_ports"]
     assert (await _l1_rows())[("0/0/3", "0/0/4")].status == "RELEASED"
@@ -417,12 +413,12 @@ async def _apply_l2(va_id, execute_fn, *, adds=True, **patch_kwargs):
         }
 
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, **patch_kwargs))
+        reader = _enter(stack, _patches(execute_fn, **patch_kwargs))
         await _apply_l2_memberships(
             RES_ID,
             [item("0/0/9")],
             [item("0/0/1")] if adds else [],
-            _FetchContext(None),
+            reader,
             _db_session_factory(),
         )
 
@@ -476,8 +472,8 @@ async def test_l2_transient_remove_converges_on_the_next_retry_tick():
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn))
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        reader = _enter(stack, _patches(execute_fn))
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     assert stats["released"] == 1
     assert "remove_from_vlan" in _driver_actions(calls)
     assert (await _l2_rows())["0/0/9"].status == "RELEASED"
@@ -508,12 +504,12 @@ async def _l3_rows():
 
 async def _apply_l3(execute_fn, **patch_kwargs):
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, **patch_kwargs))
+        reader = _enter(stack, _patches(execute_fn, **patch_kwargs))
         await _apply_l3_adjacency(
             RES_ID,
             [{"device_id": SW_L3_B, "routes": ROUTES}],
             [{"device_id": SW_L3, "routes": ROUTES}],
-            _FetchContext(None),
+            reader,
             _db_session_factory(),
         )
 
@@ -562,8 +558,8 @@ async def test_l3_transient_rows_converge_on_the_next_retry_tick():
     }
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, fork_wires=[l3_wire]))
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        reader = _enter(stack, _patches(execute_fn, fork_wires=[l3_wire]))
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     assert stats["reconnected"] == 1
     assert stats["released"] == 1
     assert sorted(_driver_actions(calls)) == ["configure_route", "remove_route"]

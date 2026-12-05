@@ -26,13 +26,14 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.nats_consumer import (
-    _FetchContext,
     _teardown_from_ledgers,
     handle_reservation_event,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -116,18 +117,16 @@ def _recorder(fail=None):
     return execute_fn, calls
 
 
+def _inventory(**tables):
+    """The stub reader for inventory's switch and template reads; `tables` adds or
+    replaces one."""
+    return StubUpstreamReader(
+        **{"devices": _device_fetch, "templates": always(TEMPLATE_DATA), **tables}
+    )
+
+
 def _driver_patches(execute_fn):
     return [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ]
@@ -228,7 +227,7 @@ async def _teardown(execute_fn):
     with ExitStack() as stack:
         for p in _driver_patches(execute_fn):
             stack.enter_context(p)
-        ctx = _FetchContext(None)
+        ctx = _inventory()
         await _teardown_from_ledgers(RES_ID, ctx, _db_session_factory())
 
 
@@ -245,7 +244,9 @@ async def _handle(event_type, execute_fn):
     with ExitStack() as stack:
         for p in _event_patches(execute_fn):
             stack.enter_context(p)
-        await handle_reservation_event(_make_event(event_type), _db_session_factory())
+        await handle_reservation_event(
+            _make_event(event_type), _db_session_factory(), reader=_inventory()
+        )
 
 
 # --- full three-layer teardown through the terminal handler ---
@@ -301,7 +302,7 @@ async def test_terminal_event_none_reservation_id_warns_and_skips(event_type, ca
         for p in _event_patches(execute_fn):
             stack.enter_context(p)
         with caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"):
-            await handle_reservation_event(event, _db_session_factory())
+            await handle_reservation_event(event, _db_session_factory(), reader=_inventory())
 
     assert calls == [], "the guard returns before any driver call"
     assert any(
@@ -419,13 +420,7 @@ async def test_teardown_upstream_error_naks_and_keeps_rows_active():
     with ExitStack() as stack:
         for p in _driver_patches(execute_fn):
             stack.enter_context(p)
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_device",
-                new=AsyncMock(side_effect=TransientUpstreamError("inventory 503")),
-            )
-        )
-        ctx = _FetchContext(None)
+        ctx = _inventory(devices=always(TransientUpstreamError("inventory 503")))
         with pytest.raises(TransientUpstreamError):
             await _teardown_from_ledgers(RES_ID, ctx, _db_session_factory())
 
@@ -488,7 +483,7 @@ async def test_failed_teardown_row_converges_on_manual_retry():
     with ExitStack() as stack:
         for p in _driver_patches(ok_fn):
             stack.enter_context(p)
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=_inventory())
 
     outcomes = {o["outcome"] for o in result["results"]}
     assert "released" in outcomes
@@ -540,7 +535,9 @@ async def test_freeze_lands_before_teardown_releases():
                 new=AsyncMock(side_effect=_spy_freeze),
             )
         )
-        await handle_reservation_event(_make_event("reservation.cancelled"), _db_session_factory())
+        await handle_reservation_event(
+            _make_event("reservation.cancelled"), _db_session_factory(), reader=_inventory()
+        )
 
     assert seen_status["at_freeze"] == ["ACTIVE"], "frozen must be set before any release"
     assert await _statuses(L1ConnectionAssignment) == ["RELEASED"], (
@@ -579,7 +576,9 @@ async def test_frozen_is_durable_before_first_teardown_driver_call():
                 new=AsyncMock(side_effect=_spy_freeze),
             )
         )
-        await handle_reservation_event(_make_event("reservation.completed"), _db_session_factory())
+        await handle_reservation_event(
+            _make_event("reservation.completed"), _db_session_factory(), reader=_inventory()
+        )
 
     assert "disconnect_ports" in order
     assert order[0] == "freeze", f"freeze must precede every driver call, got order {order}"
@@ -605,7 +604,7 @@ async def test_freeze_failure_raises_and_blocks_teardown():
         )
         with pytest.raises(RuntimeError):
             await handle_reservation_event(
-                _make_event("reservation.cancelled"), _db_session_factory()
+                _make_event("reservation.cancelled"), _db_session_factory(), reader=_inventory()
             )
 
     teardown_mock.assert_not_awaited()
@@ -990,11 +989,8 @@ async def test_teardown_release_tail_upstream_failure_releases_every_other_alloc
     with ExitStack() as stack:
         for p in _driver_patches(execute_fn):
             stack.enter_context(p)
-        stack.enter_context(
-            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device))
-        )
         with caplog.at_level(logging.ERROR, logger="app.services.nats_consumer"):
-            await _teardown_from_ledgers(RES_ID, _FetchContext(None), _db_session_factory())
+            await _teardown_from_ledgers(RES_ID, _inventory(devices=_device), _db_session_factory())
 
     async with TestSessionLocal() as s:
         rows = {r.id: r for r in (await s.execute(select(VlanAssignment))).scalars().all()}

@@ -23,6 +23,7 @@ import json
 import uuid
 import zipfile
 from contextlib import ExitStack
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -66,6 +67,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -201,25 +204,24 @@ def _recipe_execute(results_by_action):
     return calls, _execute
 
 
-def _create_patches(
-    execute_fn,
-    *,
-    template=TEMPLATE_DATA,
-    hypervisor=HYPERVISOR_DATA,
-    secret=SECRET_DATA,
-    device_return={"id": DEVICE_ID},
+def _upstream(
+    *, template=TEMPLATE_DATA, hypervisor=HYPERVISOR_DATA, secret=SECRET_DATA, client=None
 ):
-    """Patch the create/teardown flow's external seams (HTTP + sandbox)."""
+    """The stub reader for the create and teardown flows: the template, hypervisor, and
+    secret reads answer these for every id (an exception is raised), and `client` is
+    the event's client the flows send their writes on."""
+    return StubUpstreamReader(
+        templates=always(template),
+        hypervisors=always(hypervisor),
+        secrets=always(secret),
+        client=client,
+    )
+
+
+def _create_patches(execute_fn, *, device_return={"id": DEVICE_ID}):
+    """Patch the create/teardown flow's external seams other than its upstream reads
+    (HTTP writes + sandbox); the reads come from the reader the test passes."""
     return [
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
-        patch(
-            "app.services.nats_consumer._fetch_hypervisor",
-            new=AsyncMock(return_value=hypervisor),
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_secret_value",
-            new=AsyncMock(return_value=secret),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/recipe")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(
@@ -521,7 +523,9 @@ async def test_provision_happy_path_records_runs_ledger_device_and_callback():
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+        )
 
     # Recipe ran login -> create_instance -> logout, in order.
     assert [c[0] for c in calls] == ["login", "create_instance", "logout"]
@@ -585,7 +589,9 @@ async def test_redelivery_skips_active_row_and_still_reports_success():
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:2")
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:2", reader=_upstream()
+        )
 
     # No recipe method ran; the create was skipped entirely.
     assert calls == []
@@ -608,13 +614,16 @@ async def test_missing_template_is_permanent_dlq_with_failure_callback():
     msg.ack = AsyncMock()
     msg.nak = AsyncMock()
 
-    patches = _create_patches(execute, template=None)
+    patches = _create_patches(execute)
     patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg,
+            js,
+            partial(handle_reservation_event, reader=_upstream(template=None)),
+            _db_session_factory(),
         )
 
     assert result == "dlq"
@@ -629,12 +638,14 @@ async def test_missing_template_is_permanent_dlq_with_failure_callback():
 
 async def test_missing_template_raises_permanent_directly():
     calls, execute = _recipe_execute({})
-    patches = _create_patches(execute, template=None)
+    patches = _create_patches(execute)
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
         with pytest.raises(PermanentEventError):
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream(template=None)
+            )
 
 
 async def test_transient_5xx_naks():
@@ -647,17 +658,19 @@ async def test_transient_5xx_naks():
     msg.ack = AsyncMock()
     msg.nak = AsyncMock()
 
+    # A 5xx on the template fetch surfaces as TransientUpstreamError (the reader below).
     patches = _create_patches(execute)
-    # A 5xx on the template fetch surfaces as TransientUpstreamError.
-    patches[0] = patch(
-        "app.services.nats_consumer._fetch_template",
-        new=AsyncMock(side_effect=TransientUpstreamError("upstream 503")),
-    )
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg,
+            js,
+            partial(
+                handle_reservation_event,
+                reader=_upstream(template=TransientUpstreamError("upstream 503")),
+            ),
+            _db_session_factory(),
         )
 
     assert result == "nak"
@@ -683,7 +696,7 @@ _VALIDATION_MSG = "Driver validation failed: driver.py must define a class named
 def _broken_package_patches(execute, exc):
     """create-flow patches with load_driver raising `exc` (a package failure)."""
     patches = _create_patches(execute)
-    patches[3] = patch(
+    patches[0] = patch(
         "app.services.driver_loader.load_driver",
         new=AsyncMock(side_effect=exc),
     )
@@ -699,7 +712,9 @@ async def test_broken_package_raises_permanent_with_diagnosable_message():
         for p in patches:
             stack.enter_context(p)
         with pytest.raises(PermanentEventError) as excinfo:
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+            )
 
     message = str(excinfo.value)
     assert "recipe package cannot load" in message
@@ -730,7 +745,7 @@ async def test_broken_package_dlqs_on_first_delivery_with_failure_callback():
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
         )
 
     assert result == "dlq"
@@ -762,7 +777,9 @@ async def test_broken_package_leaves_row_creating_for_teardown():
         for p in patches:
             stack.enter_context(p)
         with pytest.raises(PermanentEventError):
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+            )
 
     rows = await _rows()
     assert len(rows) == 1
@@ -790,7 +807,7 @@ async def test_recipe_download_failure_still_naks():
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
         )
 
     assert result == "nak"
@@ -816,7 +833,7 @@ async def test_create_instance_driver_failure_naks_row_stays_creating():
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
         )
 
     assert result == "nak"
@@ -945,17 +962,6 @@ async def _seed_active(instance_ref="vm-100", device_id=DEVICE_ID):
 
 def _teardown_patches(execute, *, delete=None):
     patches = [
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_hypervisor",
-            new=AsyncMock(return_value=HYPERVISOR_DATA),
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_secret_value",
-            new=AsyncMock(return_value=SECRET_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/recipe")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute),
     ]
@@ -972,7 +978,9 @@ async def test_teardown_happy_path_destroys_and_marks_destroyed():
     with ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), client)
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=client)
+        )
 
     assert [c[0] for c in calls] == ["login", "destroy_instance", "logout"]
     # destroy_instance received the instance_ref via method_kwargs.
@@ -992,7 +1000,9 @@ async def test_teardown_driver_failure_leaves_active_and_acks():
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
         # Must NOT raise (ACK); the row stays ACTIVE as may-still-exist.
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), client)
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=client)
+        )
 
     delete.assert_not_awaited()
     rows = await _rows()
@@ -1008,7 +1018,9 @@ async def test_teardown_transient_delete_raises():
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
         with pytest.raises(TransientUpstreamError):
-            await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), client)
+            await _execute_dynamic_teardown(
+                RES_ID, USER_ID, _db_session_factory(), _upstream(client=client)
+            )
 
     rows = await _rows()
     assert rows[0].status == "ACTIVE"
@@ -1029,7 +1041,9 @@ async def test_teardown_creating_without_instance_ref_runs_keyed_destroy():
     with ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), client)
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=client)
+        )
 
     assert [c[0] for c in calls] == ["login", "destroy_instance", "logout"]
     destroy_call = next(c for c in calls if c[0] == "destroy_instance")
@@ -1054,7 +1068,9 @@ async def test_teardown_destroyed_row_is_noop():
     with ExitStack() as stack:
         for p in _teardown_patches(execute):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), client)
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=client)
+        )
     assert calls == []
 
 
@@ -1069,7 +1085,11 @@ async def test_teardown_updated_only_removed_devices():
             stack.enter_context(p)
         # Removed set does NOT include this instance's device: it is left alone.
         await _execute_dynamic_teardown(
-            RES_ID, USER_ID, _db_session_factory(), client, removed_device_ids=[str(uuid.uuid4())]
+            RES_ID,
+            USER_ID,
+            _db_session_factory(),
+            _upstream(client=client),
+            removed_device_ids=[str(uuid.uuid4())],
         )
     assert calls == []
     rows = await _rows()
@@ -1080,7 +1100,11 @@ async def test_teardown_updated_only_removed_devices():
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
         await _execute_dynamic_teardown(
-            RES_ID, USER_ID, _db_session_factory(), client, removed_device_ids=[DEVICE_ID]
+            RES_ID,
+            USER_ID,
+            _db_session_factory(),
+            _upstream(client=client),
+            removed_device_ids=[DEVICE_ID],
         )
     rows = await _rows()
     assert rows[0].status == "DESTROYED"
@@ -1474,7 +1498,9 @@ async def test_provision_over_every_ledger_state(
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+        )
 
     assert [c[0] for c in calls] == expected_calls
     rows = await _rows()
@@ -1499,7 +1525,7 @@ async def test_disabled_hypervisor_is_refused_and_the_row_stays_creating(seed, c
     calls, execute = _recipe_execute({"create_instance": CREATE_OK})
     callback = AsyncMock()
     create_device = AsyncMock(return_value={"id": DEVICE_ID})
-    patches = _create_patches(execute, hypervisor={**HYPERVISOR_DATA, "enabled": False})
+    patches = _create_patches(execute)
     patches.append(
         patch("app.services.nats_consumer._post_provision_result_best_effort", new=callback)
     )
@@ -1507,7 +1533,12 @@ async def test_disabled_hypervisor_is_refused_and_the_row_stays_creating(seed, c
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            _event(),
+            _db_session_factory(),
+            dedupe_key="s:1",
+            reader=_upstream(hypervisor={**HYPERVISOR_DATA, "enabled": False}),
+        )
 
     assert calls == []
     assert create_device.await_count == 0
@@ -1535,14 +1566,19 @@ async def test_disabled_hypervisor_does_not_undo_an_instance_already_active(capl
     await _seed_status("ACTIVE with device")
     calls, execute = _recipe_execute({})
     callback = AsyncMock()
-    patches = _create_patches(execute, hypervisor={**HYPERVISOR_DATA, "enabled": False})
+    patches = _create_patches(execute)
     patches.append(
         patch("app.services.nats_consumer._post_provision_result_best_effort", new=callback)
     )
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            _event(),
+            _db_session_factory(),
+            dedupe_key="s:1",
+            reader=_upstream(hypervisor={**HYPERVISOR_DATA, "enabled": False}),
+        )
     assert calls == []
     assert callback.await_count == 1
     assert _DISABLED not in _actions(caplog)
@@ -1580,7 +1616,9 @@ async def test_teardown_between_create_and_instance_ref_destroys_created_instanc
     real_set_ref = dynamic_instance_service_module.set_instance_ref
 
     async def _teardown_first(db, request_id, instance_ref):
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
         return await real_set_ref(db, request_id, instance_ref)
 
     patches = _create_patches(execute)
@@ -1594,7 +1632,9 @@ async def test_teardown_between_create_and_instance_ref_destroys_created_instanc
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+        )
 
     # Teardown's keyed destroy (no instance_ref yet, issue #937), then the
     # compensating destroy with the instance_ref create just returned.
@@ -1621,7 +1661,9 @@ async def test_teardown_between_instance_ref_and_active_flip_leaves_no_orphan(ca
 
     async def _create_device_then_teardown(client, *args, **kwargs):
         # Stands in for the window in which the other replica's teardown runs.
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
         return {"id": DEVICE_ID}
 
     patches = _create_patches(execute)
@@ -1636,7 +1678,9 @@ async def test_teardown_between_instance_ref_and_active_flip_leaves_no_orphan(ca
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+        )
 
     # One destroy from teardown, one compensating destroy; both with vm-100.
     destroys = [c[1] for c in calls if c[0] == "destroy_instance"]
@@ -1672,7 +1716,9 @@ async def test_failed_compensating_destroy_is_logged_not_raised(caplog):
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+        )
 
     assert _actions(caplog) == [
         "dynamic_instance_compensation_failed",
@@ -1722,7 +1768,9 @@ async def test_keyed_destroy_driver_failure_leaves_row_creating_and_logs(caplog)
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert [c[1] for c in calls if c[0] == "destroy_instance"] == [{"instance_ref": None}]
     delete.assert_not_awaited()
@@ -1753,7 +1801,9 @@ async def test_keyed_destroy_on_active_row_without_ref_destroys_and_deletes_devi
     with ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert [c[1] for c in calls if c[0] == "destroy_instance"] == [{"instance_ref": None}]
     delete.assert_awaited_once()
@@ -1764,14 +1814,15 @@ async def test_keyed_destroy_on_active_row_without_ref_destroys_and_deletes_devi
 @pytest.mark.parametrize(
     "seed_patch, reason",
     [
+        # (a patch, or None; the template the read answers)
+        ((None, None), "recipe_config_missing"),
         (
-            patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=None)),
-            "recipe_config_missing",
-        ),
-        (
-            patch(
-                "app.services.driver_loader.load_driver",
-                new=AsyncMock(side_effect=DriverPackageError("broken")),
+            (
+                patch(
+                    "app.services.driver_loader.load_driver",
+                    new=AsyncMock(side_effect=DriverPackageError("broken")),
+                ),
+                TEMPLATE_DATA,
             ),
             "recipe_load_failed",
         ),
@@ -1783,11 +1834,15 @@ async def test_keyed_destroy_that_cannot_run_leaves_row_creating(seed_patch, rea
     CREATING with the pinned action and the fixed reason word."""
     await _seed_creating()
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
+    seed_patch, template = seed_patch
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute):
             stack.enter_context(p)
-        stack.enter_context(seed_patch)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        if seed_patch is not None:
+            stack.enter_context(seed_patch)
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(template=template, client=AsyncMock())
+        )
 
     assert calls == []
     assert (await _rows())[0].status == "CREATING"
@@ -1802,7 +1857,9 @@ async def test_keyed_destroy_login_failure_leaves_row_creating(caplog):
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert [c[0] for c in calls] == ["login"]
     assert (await _rows())[0].status == "CREATING"
@@ -1818,7 +1875,9 @@ async def test_by_ref_destroy_failure_does_not_emit_the_keyed_action(caplog):
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute, delete=AsyncMock(return_value=True)):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert (await _rows())[0].status == "ACTIVE"
     assert _formatted(caplog, "dynamic_instance_keyed_destroy_failed") == []
@@ -1854,7 +1913,9 @@ async def test_create_success_without_instance_ref_is_a_failed_create(bad_ref, c
         for p in patches:
             stack.enter_context(p)
         with pytest.raises(PermanentEventError, match="no instance_ref"):
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+            )
 
     set_ref.assert_not_awaited()
     activate.assert_not_awaited()
@@ -1992,18 +2053,10 @@ def _stateful_template(state_file, mode):
     }
 
 
-def _stateful_patches(recipe_dir, template, *, delete=None):
-    """Every external seam except the sandbox, which runs the double for real."""
+def _stateful_patches(recipe_dir, *, delete=None):
+    """Every external seam except the sandbox, which runs the double for real, and the
+    upstream reads, which come from the reader the test passes."""
     return [
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
-        patch(
-            "app.services.nats_consumer._fetch_hypervisor",
-            new=AsyncMock(return_value=HYPERVISOR_DATA),
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_secret_value",
-            new=AsyncMock(return_value=SECRET_DATA),
-        ),
         patch(
             "app.services.driver_loader.load_driver", new=AsyncMock(return_value=str(recipe_dir))
         ),
@@ -2041,16 +2094,23 @@ async def test_create_side_effect_then_failure_is_destroyed_by_teardown(tmp_path
     template = _stateful_template(state_file, mode)
 
     with ExitStack() as stack:
-        for p in _stateful_patches(recipe_dir, template):
+        for p in _stateful_patches(recipe_dir):
             stack.enter_context(p)
         with pytest.raises(RuntimeError):
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(),
+                _db_session_factory(),
+                dedupe_key="s:1",
+                reader=_upstream(template=template),
+            )
         # The side effect is real: the hypervisor holds the instance.
         assert _hypervisor_vms(state_file) == {f"vm-{REQUEST_ID}": f"id-vm-{REQUEST_ID}"}
         row = (await _rows())[0]
         assert (row.status, row.instance_ref) == ("CREATING", None)
 
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(template=template, client=AsyncMock())
+        )
 
     assert _hypervisor_vms(state_file) == {}
     assert (await _rows())[0].status == "DESTROYED"
@@ -2068,9 +2128,11 @@ async def test_legacy_recipe_keyed_destroy_raises_row_stays_creating(tmp_path, c
     state_file.write_text(json.dumps({f"vm-{REQUEST_ID}": f"id-vm-{REQUEST_ID}"}))
 
     with caplog.at_level("INFO"), ExitStack() as stack:
-        for p in _stateful_patches(recipe_dir, template):
+        for p in _stateful_patches(recipe_dir):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(template=template, client=AsyncMock())
+        )
 
     assert _hypervisor_vms(state_file) == {f"vm-{REQUEST_ID}": f"id-vm-{REQUEST_ID}"}
     assert (await _rows())[0].status == "CREATING"
@@ -2094,15 +2156,25 @@ async def test_teardown_rerun_retries_a_failed_keyed_destroy(tmp_path):
     state_file.write_text(json.dumps({f"vm-{REQUEST_ID}": f"id-vm-{REQUEST_ID}"}))
 
     with ExitStack() as stack:
-        for p in _stateful_patches(recipe_dir, _stateful_template(state_file, "legacy")):
+        for p in _stateful_patches(recipe_dir):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID,
+            USER_ID,
+            _db_session_factory(),
+            _upstream(template=_stateful_template(state_file, "legacy"), client=AsyncMock()),
+        )
     assert (await _rows())[0].status == "CREATING"
 
     with ExitStack() as stack:
-        for p in _stateful_patches(recipe_dir, _stateful_template(state_file, "")):
+        for p in _stateful_patches(recipe_dir):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID,
+            USER_ID,
+            _db_session_factory(),
+            _upstream(template=_stateful_template(state_file, ""), client=AsyncMock()),
+        )
     assert _hypervisor_vms(state_file) == {}
     assert (await _rows())[0].status == "DESTROYED"
 
@@ -2134,7 +2206,7 @@ async def test_provision_redelivery_after_reservation_left_pending_provision_cre
         for p in _create_patches(execute):
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
         )
 
     assert result == "ack"
@@ -2162,7 +2234,10 @@ async def test_provision_requested_under_pending_provision_still_runs(reservatio
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, MagicMock(), handle_reservation_event, _db_session_factory()
+            msg,
+            MagicMock(),
+            partial(handle_reservation_event, reader=_upstream()),
+            _db_session_factory(),
         )
 
     assert result == "ack"
@@ -2195,7 +2270,7 @@ async def test_create_success_without_instance_ref_dead_letters_on_first_deliver
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
         )
 
     assert result == "dlq"
@@ -2232,7 +2307,7 @@ async def test_reservations_5xx_on_the_provision_gate_naks(reservation_status):
         for p in _create_patches(execute):
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
         )
 
     assert result == "nak"
@@ -2262,7 +2337,7 @@ async def test_reservations_outage_through_max_deliver_dead_letters_without_a_cr
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
         )
 
     assert result == "dlq"
@@ -2339,18 +2414,25 @@ async def test_teardown_loses_cas_to_a_landing_create_then_destroys_what_it_hold
         if not seen["landed"]:
             seen["landed"] = True
             # Replica A's create completes inside B's window.
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="a:1")
+            await _handle_provision_requested(
+                _event(),
+                _db_session_factory(),
+                dedupe_key="a:1",
+                reader=_upstream(template=template),
+            )
             assert _hypervisor_vms(state_file) == {f"vm-{REQUEST_ID}": f"id-vm-{REQUEST_ID}"}
             assert (await _rows())[0].status == "ACTIVE"
         return await real_mark(db, request_id, **snapshot)
 
     with ExitStack() as stack:
-        for p in _stateful_patches(recipe_dir, template, delete=delete):
+        for p in _stateful_patches(recipe_dir, delete=delete):
             stack.enter_context(p)
         stack.enter_context(
             patch.object(dynamic_instance_service_module, "mark_destroyed", new=_create_lands_first)
         )
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(template=template, client=AsyncMock())
+        )
 
     assert seen["landed"]
     assert _hypervisor_vms(state_file) == {}
@@ -2380,7 +2462,9 @@ async def test_teardown_that_keeps_losing_the_cas_leaves_the_row_live(caplog):
         stack.enter_context(
             patch.object(dynamic_instance_service_module, "mark_destroyed", new=always_loses)
         )
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert always_loses.await_count == nats_consumer.DYNAMIC_TEARDOWN_MAX_ATTEMPTS
     assert [c[0] for c in calls].count("destroy_instance") == 3
@@ -2408,18 +2492,25 @@ async def test_failed_create_after_teardown_retired_the_row_is_compensated(tmp_p
     async def _teardown_before_create(db, *args, **kwargs):
         if args[3] == "create_instance" and not seen["teardown"]:
             seen["teardown"] = True
-            await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+            await _execute_dynamic_teardown(
+                RES_ID,
+                USER_ID,
+                _db_session_factory(),
+                _upstream(template=template, client=AsyncMock()),
+            )
             assert (await _rows())[0].status == "DESTROYED"
             assert _hypervisor_vms(state_file) == {}
         return await real_step(db, *args, **kwargs)
 
     with caplog.at_level("INFO"), ExitStack() as stack:
-        for p in _stateful_patches(recipe_dir, template):
+        for p in _stateful_patches(recipe_dir):
             stack.enter_context(p)
         stack.enter_context(
             patch("app.services.nats_consumer._run_recipe_step", new=_teardown_before_create)
         )
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="a:1")
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="a:1", reader=_upstream(template=template)
+        )
 
     assert seen["teardown"]
     assert _hypervisor_vms(state_file) == {}
@@ -2462,7 +2553,9 @@ async def test_teardown_recipe_download_failure_naks_then_redelivery_destroys(
             stack.enter_context(p)
         stack.enter_context(patch("app.services.driver_loader.load_driver", new=load))
         with pytest.raises(TransientUpstreamError) as excinfo:
-            await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+            await _execute_dynamic_teardown(
+                RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+            )
 
         assert str(excinfo.value) == (
             f"recipe load failed for teardown of request {REQUEST_ID}: RuntimeError"
@@ -2472,7 +2565,9 @@ async def test_teardown_recipe_download_failure_naks_then_redelivery_destroys(
         assert _formatted(caplog, "dynamic_instance_keyed_destroy_failed") == []
 
         # The redelivery: the package downloads this time and the destroy runs.
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert [c[0] for c in calls] == ["login", "destroy_instance", "logout"]
     assert (await _rows())[0].status == "DESTROYED"
@@ -2493,7 +2588,9 @@ async def test_teardown_broken_package_still_acks_with_row_live(caplog):
                 new=AsyncMock(side_effect=DriverPackageError("broken")),
             )
         )
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert calls == []
     assert (await _rows())[0].status == "CREATING"
@@ -2526,15 +2623,22 @@ async def test_create_for_a_request_teardown_never_listed_creates_nothing(
             # commits and the other replica's teardown runs now.
             seen["torn_down"] = True
             reservation_status["status"] = "CANCELLED"
-            await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+            await _execute_dynamic_teardown(
+                RES_ID, USER_ID, _db_session_factory(), _cancel_reader(AsyncMock())
+            )
         return await real_fetch(template_id, client)
+
+    def _cancel_reader(client=None):
+        return StubUpstreamReader(
+            templates=_fetch_template_then_cancel,
+            hypervisors=always(HYPERVISOR_DATA),
+            secrets=always(SECRET_DATA),
+            client=client,
+        )
 
     create_dev = AsyncMock(return_value={"id": DEVICE_ID})
     callback = AsyncMock()
     patches = _create_patches(execute)
-    patches[0] = patch(
-        "app.services.nats_consumer._fetch_template", new=_fetch_template_then_cancel
-    )
     patches[-1] = patch("app.services.nats_consumer._create_dynamic_device", new=create_dev)
     patches.append(
         patch("app.services.nats_consumer._delete_dynamic_device", new=AsyncMock(return_value=True))
@@ -2551,7 +2655,9 @@ async def test_create_for_a_request_teardown_never_listed_creates_nothing(
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(event, _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            event, _db_session_factory(), dedupe_key="s:1", reader=_cancel_reader()
+        )
 
     assert seen["torn_down"]
     creates = [c[2]["HERD_request_id"] for c in calls if c[0] == "create_instance"]
@@ -2580,7 +2686,9 @@ async def test_create_recheck_5xx_naks_before_any_recipe_call(reservation_status
         for p in _create_patches(execute):
             stack.enter_context(p)
         with pytest.raises(TransientUpstreamError):
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+            )
 
     assert calls == []
     rows = await _rows()
@@ -2635,7 +2743,7 @@ async def test_create_recheck_token_refusal_naks_then_redelivery_creates(status,
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
         )
 
     assert client._codes == [], "the gate and the re-check both asked"
@@ -2664,7 +2772,10 @@ async def test_create_recheck_token_refusal_naks_then_redelivery_creates(status,
         for p in patches:
             stack.enter_context(p)
         result = await process_reservation_message(
-            redelivery, js, handle_reservation_event, _db_session_factory()
+            redelivery,
+            js,
+            partial(handle_reservation_event, reader=_upstream()),
+            _db_session_factory(),
         )
 
     assert result == "ack"
@@ -2700,7 +2811,9 @@ async def test_lost_active_flip_destroys_even_when_the_device_delete_fails(delet
     callback = AsyncMock()
 
     async def _create_device_then_teardown(client, *args, **kwargs):
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
         return {"id": DEVICE_ID}
 
     patches = _create_patches(execute)
@@ -2714,7 +2827,9 @@ async def test_lost_active_flip_destroys_even_when_the_device_delete_fails(delet
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+        )
 
     destroys = [c[1] for c in calls if c[0] == "destroy_instance"]
     assert destroys == [{"instance_ref": "vm-100"}, {"instance_ref": "vm-100"}]
@@ -2795,7 +2910,9 @@ async def test_create_login_payload_failure_is_a_failed_create():
         for p in _create_patches(execute):
             stack.enter_context(p)
         with pytest.raises(RuntimeError) as excinfo:
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+            )
 
     assert str(excinfo.value) == f"recipe login failed for request {REQUEST_ID}"
     # A RuntimeError that is not a PermanentEventError NAKs; a PermanentEventError
@@ -2814,7 +2931,9 @@ async def test_create_login_transport_failure_runs_nothing_else():
         for p in _create_patches(execute):
             stack.enter_context(p)
         with pytest.raises(RuntimeError):
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+            )
     assert [c[0] for c in calls] == ["login"]
 
 
@@ -2830,7 +2949,9 @@ async def test_teardown_login_payload_failure_leaves_row_live(seed, ledger_statu
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert [c[0] for c in calls] == ["login"]
     delete.assert_not_awaited()
@@ -2878,7 +2999,9 @@ async def test_device_delete_failure_after_destroy_logs_fixed_action(seed, caplo
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _execute_dynamic_teardown(
+            RES_ID, USER_ID, _db_session_factory(), _upstream(client=AsyncMock())
+        )
 
     assert [c[0] for c in calls] == ["login", "destroy_instance", "logout"]
     delete.assert_awaited_once()
@@ -2899,7 +3022,9 @@ async def test_recipe_run_status_follows_the_recipe_verdict():
         for p in _create_patches(execute):
             stack.enter_context(p)
         with pytest.raises(RuntimeError):
-            await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream()
+            )
 
     by_action = {r.action: r for r in await _runs()}
     assert by_action["login"].status == "SUCCESS"
@@ -2923,7 +3048,7 @@ async def test_full_recipe_cycle_never_stores_secret_plaintext():
     plaintexts = ["hunter2", "tok-8675309", "tmpl-pw-5150"]
     calls, execute = _recipe_execute({"create_instance": CREATE_OK, "destroy_instance": DESTROY_OK})
     with ExitStack() as stack:
-        for p in _create_patches(execute, template=template, secret=secret):
+        for p in _create_patches(execute):
             stack.enter_context(p)
         stack.enter_context(
             patch(
@@ -2934,8 +3059,18 @@ async def test_full_recipe_cycle_never_stores_secret_plaintext():
         stack.enter_context(
             patch("app.services.nats_consumer._post_provision_result_best_effort", new=AsyncMock())
         )
-        await _handle_provision_requested(_event(), _db_session_factory(), dedupe_key="s:1")
-        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), AsyncMock())
+        await _handle_provision_requested(
+            _event(),
+            _db_session_factory(),
+            dedupe_key="s:1",
+            reader=_upstream(template=template, secret=secret),
+        )
+        await _execute_dynamic_teardown(
+            RES_ID,
+            USER_ID,
+            _db_session_factory(),
+            _upstream(template=template, secret=secret, client=AsyncMock()),
+        )
 
     # The recipe itself did receive the secrets (through the context file).
     assert calls[0][2]["HERD_secret_password"] == "hunter2"
@@ -3014,9 +3149,9 @@ async def test_create_template_read_auth_error_naks_and_never_dead_letters(statu
     js.publish = AsyncMock()
     msg = _provision_msg(1)
     unexpected: list = []
-    # Every create seam except the three config reads, which run for real on the transport.
-    real_reads = {"_fetch_template", "_fetch_hypervisor", "_fetch_secret_value"}
-    patches = [p for p in _create_patches(execute) if p.attribute not in real_reads]
+    # Every create seam; no reader is passed, so the handler opens its own and the three
+    # config reads run for real on the transport.
+    patches = _create_patches(execute)
     patches.append(_inventory_transport({f"/templates/{TEMPLATE_ID}/internal": status}, unexpected))
     patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
     with caplog.at_level("INFO"), ExitStack() as stack:
@@ -3147,10 +3282,10 @@ async def test_create_config_read_auth_error_naks_then_redelivery_creates(resour
     msg = _provision_msg(1)
     unexpected: list = []
     denied = {_config_read_path(resource): status}
-    real_reads = {"_fetch_template", "_fetch_hypervisor", "_fetch_secret_value"}
 
     def run_patches():
-        patches = [p for p in _create_patches(execute) if p.attribute not in real_reads]
+        # No reader is passed: the handler opens its own, so the reads run for real.
+        patches = _create_patches(execute)
         patches.append(_inventory_transport(denied, unexpected))
         patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
         return patches
