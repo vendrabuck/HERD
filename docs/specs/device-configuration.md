@@ -1461,17 +1461,33 @@ the child entry point `services/execution/app/services/_runner.py`;
   `Driver(context)` (the `__config_schema__` sentinel reads the classmethod instead),
   calls the action with the keyword arguments, encodes the result as one JSON document
   and a newline, and only then writes it, whole, to the answer channel, so a value JSON
-  cannot encode is a failure and never half an answer. Any exception flushes Python's
-  streams, writes one JSON line `{exception_class, message}` to descriptor 2 on a line
-  of its own (an exception whose text cannot be read gets an empty message), and ends
-  the process at once with status 1, so no thread, `atexit` handler, or interpreter
-  shutdown of the driver's writes after it; text still in the C library's buffer then,
-  and text a thread would have written later, is lost. Not covered: text a thread or
-  another process writes to stderr in the instant between that line and the exit, or
-  after the exit and before the group kill, lands after the line, and the call then
-  fails as an unstructured exit (CFG-SBX-7). \
-  Enforced in: `services/execution/app/services/_runner.py` (`main`, `_claim_answer_channel`, `_encode_answer`, `_write_answer`, `_report_failure`, `_entry`) \
-  Pinned by: `services/execution/tests/test_runner.py` (`test_runner_main_login`, `test_runner_driver_init_exception`, `test_runner_main_guard_prints_error_and_exits_one`, `test_stray_output_never_reaches_the_answer`, `test_stray_output_then_a_raise_leaves_the_failure_line_last`, `test_an_atexit_handler_never_writes_after_the_failure_line`, `test_a_driver_that_rebinds_sys_stderr_cannot_divert_the_failure_line`, `test_an_exception_whose_text_raises_is_reported_with_an_empty_message`, `test_an_answer_json_cannot_encode_is_a_failure_and_never_half_an_answer`, `test_stray_stdout_and_stderr_text_keep_the_order_written`, `test_the_answer_descriptor_is_held_once_and_never_inherited`, `test_a_driver_that_prints_at_import_still_publishes_its_config_schema`, `test_write_answer_writes_every_byte_and_closes_the_descriptor`); `services/execution/tests/test_driver_sandbox.py` (`test_stray_output_never_replaces_the_sandbox_answer`, `test_stray_output_then_a_raise_still_reports_the_class_name`)
+  cannot encode is a failure and never half an answer. Every ending then leaves the same
+  way, never through interpreter shutdown, which joins the driver's non-daemon threads
+  (until the timeout) and can abort on a daemon thread that holds a stream's lock
+  (signal 6): the exit callbacks shutdown would run (`atexit` handlers, and through
+  them pending `weakref.finalize` callbacks, such as the removal of a module-level
+  `tempfile.TemporaryDirectory`) run once, one that raises is skipped; Python's streams
+  are flushed, one the driver closed or broke is skipped; and the process ends with
+  `os._exit`, never joining a thread. When the method returned, the answer is written
+  before the callbacks run, so no callback can lose it, and the status is 0. When it
+  raised any `BaseException` but `SystemExit` (`KeyboardInterrupt`,
+  `asyncio.CancelledError`, and `GeneratorExit` as well as every `Exception`), the
+  callbacks run first, then one JSON line `{exception_class, message}` goes to
+  descriptor 2 on a line of its own (an exception whose text cannot be read gets an
+  empty message), and the status is 1. When it raised `SystemExit`, there is no answer
+  and the status is 0 for no code, an integer code's low 8 bits, or 1 for any other
+  code, which is written to stderr. When the answer or
+  the line cannot be written (the driver closed the descriptor), the child still ends at
+  once, with status 1 and no line. Text still in the C library's stdio buffer, and text
+  a thread would write after the method ended, is lost on every path. Limits: an exit
+  callback is driver code, so one that never returns holds the child until the timeout,
+  and one that ends the process itself (`os._exit(3)`) sets the status, which the parent
+  judges before the answer (CFG-SBX-7). Not covered: text a thread or another process
+  writes to stderr in the instant between the failure line and the exit, or after the
+  exit and before the group kill, lands after the line, and the call then fails as an
+  unstructured exit (CFG-SBX-7). \
+  Enforced in: `services/execution/app/services/_runner.py` (`main`, `_claim_answer_channel`, `_encode_answer`, `_write_answer`, `_report_failure`, `_flush_streams`, `_wind_down`, `_exit_status`, `_entry`) \
+  Pinned by: `services/execution/tests/test_runner.py` (`test_runner_main_login`, `test_runner_driver_init_exception`, `test_runner_main_guard_prints_error_and_exits_one`, `test_stray_output_never_reaches_the_answer`, `test_stray_output_then_a_raise_leaves_the_failure_line_last`, `test_an_exit_callback_that_prints_comes_before_the_failure_line`, `test_an_exit_callback_runs_once_when_the_method_returns`, `test_an_exit_callback_cannot_lose_the_answer`, `test_wind_down_suppresses_whatever_the_exit_callbacks_raise_and_still_flushes`, `test_a_broken_stream_never_costs_the_answer`, `test_a_broken_stream_never_costs_the_failure_line`, `test_a_driver_that_rebinds_sys_stderr_cannot_divert_the_failure_line`, `test_an_exception_whose_text_raises_is_reported_with_an_empty_message`, `test_an_answer_json_cannot_encode_is_a_failure_and_never_half_an_answer`, `test_stray_stdout_and_stderr_text_keep_the_order_written`, `test_the_answer_descriptor_is_held_once_and_never_inherited`, `test_a_driver_that_prints_at_import_still_publishes_its_config_schema`, `test_write_answer_writes_every_byte_in_order_when_writes_are_short`); `services/execution/tests/test_driver_sandbox.py` (`test_stray_output_never_replaces_the_sandbox_answer`, `test_stray_output_then_a_raise_still_reports_the_class_name`, `test_a_thread_the_driver_leaves_never_decides_how_the_child_ends`, `test_a_module_level_temporary_directory_is_removed_on_every_ending`, `test_what_a_base_exception_out_of_the_method_records`, `test_closing_descriptor_2_then_raising_ends_at_once_without_a_failure_line`, `test_an_answer_descriptor_the_driver_closed_ends_at_once_with_status_1`, `test_an_exit_callback_that_raises_does_not_change_what_is_recorded`, `test_limit_an_exit_callback_that_ends_the_process_sets_the_status`, `test_limit_an_exit_callback_that_never_returns_holds_the_child_to_the_timeout`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_thread_the_driver_leaves_never_decides_the_runs_status`, `test_limit_an_exit_callback_that_ends_the_process_decides_the_runs_status`)
 - **CFG-SBX-7.** Exit 0 succeeds with stdout parsed as one JSON document, of any type,
   as the output, and the child's stderr kept apart on the `stderr` key, which no run
   stores or returns. The output is the value the driver method returned, whatever the
@@ -1480,7 +1496,8 @@ the child entry point `services/execution/app/services/_runner.py`;
   own answer. An exit 0 whose stdout is empty or only whitespace (a driver that called
   `sys.exit(0)` or `os._exit(0)` before the runner answered) fails with
   `driver process exited 0 without an answer`, and one whose stdout is not one JSON
-  document (something other than the runner wrote to the answer channel) fails with
+  document (something other than the runner wrote to the answer channel; whitespace
+  after the document is allowed) fails with
   `driver process exited 0 with an answer that is not JSON`; neither stores an output,
   the first 1,000 characters of an unparsable answer go to one log line's message only,
   and the child's stderr rides on the `stderr` key (issue #1701; before it, such an exit
@@ -1495,7 +1512,7 @@ the child entry point `services/execution/app/services/_runner.py`;
   report is the one reader that shows it, after the error, by the same decision as
   CFG-VAL-8). \
   Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`, `ANSWER_MISSING_ERROR`, `ANSWER_UNPARSABLE_ERROR`); `services/execution/app/services/execution_service.py` (`_drive_run`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`, `test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run`, `test_an_answer_that_is_not_one_json_document_is_a_failed_run`, `test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run`, `test_the_logged_answer_is_cut_at_a_thousand_characters`, `test_exit_zero_with_no_answer_is_a_failed_run`, `test_exit_zero_with_one_json_document_of_any_type_is_its_answer`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_raise_behind_stderr_noise_is_still_sanitized`, `test_parser_reads_only_the_last_line`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_child_failure_stderr_is_logged_only_without_a_structured_line`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_printing_driver_that_answers_failure_runs_failed`, `test_a_printing_status_that_answers_unreachable_degrades_the_device`, `test_a_printing_create_instance_is_judged_by_its_answer`, `test_a_printing_driver_still_publishes_its_config_schema`, `test_a_config_schema_that_exits_before_answering_publishes_no_schema`, `test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_error`, `test_an_answer_that_is_not_json_is_stored_failed_with_the_fixed_error`); `services/execution/tests/test_api_endpoints.py` (`test_execute_a_printing_driver_that_answers_failure_is_failed`, `test_device_check_returns_the_real_answer_of_a_printing_status`); `tests/integration/test_driver_answer_channel.py` (`test_a_driver_that_writes_to_stdout_keeps_its_answer`)
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`, `test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run`, `test_an_answer_that_is_not_one_json_document_is_a_failed_run`, `test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer`, `test_one_document_and_trailing_whitespace_is_still_one_document`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run`, `test_the_logged_answer_is_cut_at_a_thousand_characters`, `test_exit_zero_with_no_answer_is_a_failed_run`, `test_exit_zero_with_one_json_document_of_any_type_is_its_answer`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_raise_behind_stderr_noise_is_still_sanitized`, `test_parser_reads_only_the_last_line`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_child_failure_stderr_is_logged_only_without_a_structured_line`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_printing_driver_that_answers_failure_runs_failed`, `test_a_printing_status_that_answers_unreachable_degrades_the_device`, `test_a_printing_create_instance_is_judged_by_its_answer`, `test_a_printing_driver_still_publishes_its_config_schema`, `test_a_config_schema_that_exits_before_answering_publishes_no_schema`, `test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_error`, `test_an_answer_that_is_not_json_is_stored_failed_with_the_fixed_error`); `services/execution/tests/test_api_endpoints.py` (`test_execute_a_printing_driver_that_answers_failure_is_failed`, `test_device_check_returns_the_real_answer_of_a_printing_status`); `tests/integration/test_driver_answer_channel.py` (`test_a_driver_that_writes_to_stdout_keeps_its_answer`)
 - **CFG-SBX-8.** A package's `requirements.txt` is installed into `_deps` (60 seconds,
   no resource limits, errors only logged) only when `ALLOW_DRIVER_PIP_INSTALL` is true
   and `_deps` does not exist yet, by `python -I -B -m pip install -r <requirements.txt>

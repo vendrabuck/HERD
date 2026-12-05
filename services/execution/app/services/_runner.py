@@ -14,7 +14,10 @@ real stdout on a descriptor of its own and points descriptor 1, and
 `sys.stdout`, at stderr. Whatever the driver, a library it calls, a thread it
 starts, or a process it starts writes to stdout therefore lands on stderr, and
 the one JSON document on stdout is the value the method returned. A failure is
-reported on stderr, as the last line the child writes (`_report_failure`).
+reported on stderr, as the last line the runner writes (`_report_failure`).
+Every ending leaves the same way (`_entry`): the exit callbacks run once, the
+streams are flushed, and the process ends with `os._exit`, never through
+interpreter shutdown, so no driver thread decides how or when it ends.
 
 method_kwargs_json_file is the optional path of a JSON file holding the keyword
 arguments to pass to the driver method (e.g. {"port_a": "0/0/1", "port_b":
@@ -23,11 +26,21 @@ The arguments are read from a file, never taken from the command line, for the
 same reason the context is: argv is readable by every process in the container.
 """
 
+import atexit
 import contextlib
 import importlib.util
 import json
 import os
 import sys
+
+# The exit callbacks interpreter shutdown would run: `atexit` handlers, and
+# through them every `weakref.finalize` callback still pending (a module-level
+# `tempfile.TemporaryDirectory` removes its directory this way) and
+# `logging.shutdown`. The runner ends with `os._exit`, which runs none of them,
+# so `_wind_down` runs them itself. Bound here, at import, so an interpreter
+# without this function fails every call at start instead of skipping the
+# cleanup in silence.
+_run_exit_callbacks = atexit._run_exitfuncs
 
 # Make the runner's own directory importable, for `import _rlimits` below and
 # so loaded drivers can do `from driver_transcript import record_command`. The
@@ -196,7 +209,7 @@ def _write_answer(answer_fd: int, data: bytes) -> None:
 
 
 def _report_failure(exc: BaseException) -> None:
-    """Write the structured failure line as the last line on stderr (issue #840).
+    """Write the structured failure line to stderr (issue #840).
 
     Structured, not plain text: the parent (driver_sandbox.py) needs to tell
     "the driver call raised" apart from every other failure shape on stderr,
@@ -209,17 +222,13 @@ def _report_failure(exc: BaseException) -> None:
 
     The parent parses only the last non-empty line of stderr, and since issue
     #1701 stray driver output lands on stderr too, so the line must come after
-    it and on a line of its own. Every Python stream that can hold driver text
-    is flushed first; a stream the driver closed or broke is skipped. The line
-    starts with a newline, so text the driver left without one cannot share
-    its line, and it is written straight to descriptor 2, so a driver that
-    rebound `sys.stderr` cannot divert it. The caller ends the process right
-    after this (`os._exit`), so no thread, `atexit` handler, or interpreter
-    shutdown message of the driver's writes after it.
+    it and on a line of its own. `_entry` has already run the exit callbacks and
+    flushed Python's streams (`_wind_down`). The line starts with a newline, so
+    text the driver left without one cannot share its line, and it is written
+    straight to descriptor 2, so a driver that rebound `sys.stderr` cannot
+    divert it. A failure to write it (the driver closed descriptor 2) raises to
+    `_entry`, which still ends the process with status 1.
     """
-    for stream in (sys.__stdout__, sys.stdout, sys.__stderr__, sys.stderr):
-        with contextlib.suppress(Exception):
-            stream.flush()
     message = ""
     with contextlib.suppress(Exception):
         message = str(exc)
@@ -229,18 +238,94 @@ def _report_failure(exc: BaseException) -> None:
         view = view[os.write(2, view) :]
 
 
+def _flush_streams() -> None:
+    """Flush every Python stream that can hold driver text.
+
+    A stream the driver closed, or whose `flush` raises, is skipped, so it
+    cannot keep the next stream from being flushed or the runner from ending
+    the way `_entry` says.
+    """
+    for stream in (sys.__stdout__, sys.stdout, sys.__stderr__, sys.stderr):
+        with contextlib.suppress(BaseException):
+            stream.flush()
+
+
+def _wind_down() -> None:
+    """Do what interpreter shutdown would, short of joining threads.
+
+    Runs the exit callbacks once (`atexit` handlers and pending
+    `weakref.finalize` callbacks; one that raises is reported on stderr by the
+    interpreter and skipped, and whatever escapes is suppressed), then flushes
+    Python's streams, so text the callbacks print is on stderr before anything
+    the runner writes after this. Non-daemon threads are not joined.
+    """
+    with contextlib.suppress(BaseException):
+        _run_exit_callbacks()
+    _flush_streams()
+
+
+def _exit_status(exc: SystemExit) -> int:
+    """The exit status for `exc`, the code of `sys.exit`.
+
+    No code is 0, an integer code gives its low 8 bits (what the system keeps
+    of a status; interpreter shutdown gives the same for any code that fits a
+    C long), and any other code is written to stderr and gives 1.
+    """
+    code = exc.code
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return code & 0xFF
+    with contextlib.suppress(BaseException):
+        print(code, file=sys.stderr)
+    return 1
+
+
 def _entry() -> None:
-    """Run the runner as the sandbox child: claim the channel, run, answer or fail."""
+    """Run the runner as the sandbox child: claim the channel, run, then end.
+
+    One exit rule for every ending (issue #1701), so nothing the driver left
+    behind decides how or when the process ends:
+
+    - The method returned: the answer is written whole to the answer channel
+      and the descriptor closed, then `_wind_down` runs, then status 0. The
+      answer goes first so no exit callback can lose it (a callback that
+      closes descriptors, say); one that never returns still holds the process
+      until the sandbox timeout, and one that ends the process itself still
+      sets the status, which the parent judges before the answer.
+    - The driver raised (any exception, `BaseException` included, except
+      `SystemExit`): `_wind_down`, then the failure line, then status 1. The
+      callbacks run first so the line is the last thing the runner writes.
+    - The driver raised `SystemExit` (`sys.exit`): `_wind_down`, then the
+      status `_exit_status` gives for its code; no answer.
+
+    Every ending is `os._exit` in a `finally`, so nothing the runner hits on the
+    way (an answer descriptor the driver closed, a descriptor 2 it closed) can
+    lead back into interpreter shutdown; that ends the process with status 1.
+    Interpreter shutdown would join the driver's non-daemon threads (waiting up
+    to the sandbox timeout) and can abort on a daemon thread that holds a
+    stream's lock (signal 6). Text still in the C library's stdio buffer, and
+    text a thread would write after this point, is lost on every path.
+    """
     answer_fd = _claim_answer_channel()
+    status = 1
     try:
-        answer = _encode_answer(main())
-    except Exception as e:
-        _report_failure(e)
-        # Ends the process at once: an interpreter shutdown would wait for the
-        # driver's non-daemon threads and run its atexit handlers, any of which
-        # could write after the failure line (issue #1701).
-        os._exit(1)
-    _write_answer(answer_fd, answer)
+        try:
+            answer = _encode_answer(main())
+        except SystemExit as exc:
+            status = _exit_status(exc)
+            _wind_down()
+        except BaseException as exc:
+            _wind_down()
+            _report_failure(exc)
+        else:
+            try:
+                _write_answer(answer_fd, answer)
+                status = 0
+            finally:
+                _wind_down()
+    finally:
+        os._exit(status)
 
 
 if __name__ == "__main__":

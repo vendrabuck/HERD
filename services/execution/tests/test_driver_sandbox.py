@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -509,20 +510,23 @@ ANSWER = {
 
 
 @pytest.mark.parametrize("case", STRAY_CASES, ids=lambda c: c.name)
+@pytest.mark.usefixtures("private_temp_root")
 def test_stray_output_never_replaces_the_sandbox_answer(case):
     """The parsed output is the method's return value, whatever the driver, a
-    library, a thread, or a process it starts wrote; the stray text is on the
-    `stderr` key and nowhere in the output."""
+    library, a thread, or a process it starts wrote; the stray text is nowhere
+    in the output, and on the `stderr` key exactly when the case keeps it
+    (`StrayCase.kept`)."""
     driver_dir = _make_driver_dir(driver_source(case, {"login": ANSWER}))
     result = execute_driver_method(driver_dir, "login", {}, timeout=60)
     assert result["success"] is True, result
     assert result["error"] is None
     assert result["output"] == ANSWER
     assert case.marker not in json.dumps(result["output"])
-    assert case.marker in result["stderr"]
+    assert (case.marker in (result["stderr"] or "")) is case.kept
 
 
 @pytest.mark.parametrize("case", STRAY_CASES, ids=lambda c: c.name)
+@pytest.mark.usefixtures("private_temp_root")
 def test_stray_output_then_a_raise_still_reports_the_class_name(case):
     """A driver that writes stray text and then raises fails with
     `driver raised ValueError`: the stray text, now on stderr, never pushes the
@@ -543,6 +547,7 @@ _EXITS_EARLY = {
 
 
 @pytest.mark.parametrize("exit_code", list(_EXITS_EARLY.values()), ids=list(_EXITS_EARLY))
+@pytest.mark.usefixtures("private_temp_root")
 def test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run(exit_code):
     """Exit 0 with nothing on the answer channel is a failed run with the fixed
     ANSWER_MISSING_ERROR, no output, and the child's stderr on the `stderr` key
@@ -573,7 +578,19 @@ class Driver:
 _FOREIGN_ANSWERS = {
     # (what the driver writes to the answer channel itself, how its method ends)
     "garbage_then_the_runners_answer": ('b"FOREIGN-not-json"', "return {'ok': True}"),
+    "a_garbage_line_then_the_runners_answer": (
+        'b"FOREIGN-not-json\\n"',
+        "return {'ok': True}",
+    ),
     "a_document_then_the_runners_answer": ("b'{\"FOREIGN\": 1}'", "return {'ok': True}"),
+    "a_document_line_then_the_runners_answer": (
+        "b'{\"FOREIGN\": 1}\\n'",
+        "return {'ok': True}",
+    ),
+    "a_document_then_a_garbage_line_then_exit_0": (
+        "b'{\"ok\": true}\\nFOREIGN-not-json\\n'",
+        "os._exit(0)",
+    ),
     "garbage_then_exit_0": ('b"FOREIGN-not-json\\n"', "os._exit(0)"),
 }
 
@@ -581,6 +598,7 @@ _FOREIGN_ANSWERS = {
 @pytest.mark.parametrize(
     "written, ending", list(_FOREIGN_ANSWERS.values()), ids=list(_FOREIGN_ANSWERS)
 )
+@pytest.mark.usefixtures("private_temp_root")
 def test_an_answer_that_is_not_one_json_document_is_a_failed_run(written, ending, caplog):
     """Something other than the runner wrote to the answer channel, so stdout is
     not one JSON document: a failed run with the fixed ANSWER_UNPARSABLE_ERROR.
@@ -608,6 +626,7 @@ class Driver:
     assert "FOREIGN" in logged[0].getMessage()
 
 
+@pytest.mark.usefixtures("private_temp_root")
 def test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer():
     """The parent cannot tell who wrote one whole JSON document, and does not
     try: a driver that writes one to the answer channel itself and exits 0
@@ -628,6 +647,387 @@ class Driver:
     result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=20)
     assert result["success"] is True
     assert result["output"] == {"written": "by the driver"}
+
+
+@pytest.mark.usefixtures("private_temp_root")
+def test_one_document_and_trailing_whitespace_is_still_one_document():
+    """Whitespace after the one document is not a second one: a driver that
+    writes a document, a newline, and blank lines to the channel and exits 0
+    has stated that document."""
+    driver = (
+        FIND_ANSWER_FD
+        + """
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        os.write(_find_answer_fd(), b'{"written": "by the driver"}\\n  \\n\\t\\n')
+        os._exit(0)
+"""
+    )
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=20)
+    assert result["success"] is True
+    assert result["output"] == {"written": "by the driver"}
+
+
+# -- One exit rule for every ending of the child (issue #1701) --
+#
+# The runner ends every call with `os._exit` after running the exit callbacks and
+# flushing Python's streams (_runner._entry), never through interpreter shutdown,
+# which joins non-daemon threads and can abort on a daemon thread that holds a
+# stream's lock. Each driver here ends its method one way (ENDING) after leaving
+# something behind; the sandbox records what the method itself said.
+
+# How a method ends, and what the sandbox records for it (`duration_ms` and
+# `transcript` aside). ANSWER is the rich answer above.
+_METHOD_ENDINGS = {
+    "returns": (
+        "return ANSWER",
+        {"success": True, "output": ANSWER, "error": None},
+    ),
+    "raises": (
+        'raise ValueError("raised at the end")',
+        {
+            "success": False,
+            "output": None,
+            "error": "driver raised ValueError",
+            "exception_class": "ValueError",
+            "exception_message": "raised at the end",
+        },
+    ),
+    "calls_sys_exit_3": (
+        "sys.exit(3)",
+        {"success": False, "output": None, "error": "driver process exited with status 3"},
+    ),
+}
+
+_LEFT_BEHIND = {
+    # A daemon thread printing in a tight loop: interpreter shutdown aborted on
+    # the stream lock it holds (signal 6).
+    "daemon_thread_printing": (
+        "threading.Thread(\n"
+        "    target=lambda: [print('STRAY-daemon') for _ in iter(int, 1)], daemon=True\n"
+        ").start()\n"
+        "time.sleep(0.05)"
+    ),
+    # A non-daemon thread that would sleep for minutes: interpreter shutdown
+    # joined it until the sandbox timeout.
+    "non_daemon_thread_sleeping": "threading.Thread(target=time.sleep, args=(600,)).start()",
+}
+
+
+def _ending_driver(left_behind: str, ending: str) -> str:
+    body = textwrap.indent(f"{left_behind}\n{ending}", " " * 8)
+    return f"""
+import os, sys, threading, time
+
+ANSWER = {ANSWER!r}
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+{body}
+"""
+
+
+def _recorded(result: dict) -> dict:
+    """The result without its timing, transcript, and the stderr a test
+    checks apart."""
+    return {k: v for k, v in result.items() if k not in ("duration_ms", "transcript", "stderr")}
+
+
+@pytest.mark.usefixtures("private_temp_root")
+@pytest.mark.parametrize(
+    "left_behind, ending, expected",
+    [
+        pytest.param(_LEFT_BEHIND[t], *_METHOD_ENDINGS[e], id=f"{t}-{e}")
+        for t in _LEFT_BEHIND
+        for e in _METHOD_ENDINGS
+        # A daemon thread still writing when the runner writes its failure line
+        # can write after it: that is CFG-SBX-6's stated limit, not this rule.
+        if not (t == "daemon_thread_printing" and e == "raises")
+    ],
+)
+def test_a_thread_the_driver_leaves_never_decides_how_the_child_ends(left_behind, ending, expected):
+    """A thread the driver leaves running never changes what is recorded: the
+    child ends the way its method did, at once, with no signal and no
+    timeout."""
+    driver_dir = _make_driver_dir(_ending_driver(left_behind, ending))
+    result = execute_driver_method(driver_dir, "login", {}, timeout=30)
+    assert _recorded(result) == expected, result
+
+
+_TEMPDIR_DRIVER = """
+import asyncio, os, sys, tempfile
+
+# Made beside driver.py, so a directory left behind is visible to the test and
+# nowhere else.
+_SCRATCH = tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(__file__)))
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        ENDING
+"""
+
+
+@pytest.mark.usefixtures("private_temp_root")
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "return {'ok': True}",
+        "raise ValueError('raised')",
+        "raise KeyboardInterrupt()",
+        "raise asyncio.CancelledError()",
+        "sys.exit(0)",
+        "sys.exit(3)",
+    ],
+    ids=["returns", "raises", "keyboard_interrupt", "cancelled", "sys_exit_0", "sys_exit_3"],
+)
+def test_a_module_level_temporary_directory_is_removed_on_every_ending(ending):
+    """The exit callbacks run on every ending, so a `TemporaryDirectory` the driver
+    holds at module level (removed by its `weakref.finalize` callback) is gone
+    when the call returns, however the method ended."""
+    driver_dir = _make_driver_dir(_TEMPDIR_DRIVER.replace("ENDING", ending))
+    execute_driver_method(driver_dir, "login", {}, timeout=30)
+    assert sorted(os.listdir(driver_dir)) == ["driver.py"]
+
+
+_BASE_EXCEPTIONS = {
+    # (the method's ending, what is recorded)
+    "keyboard_interrupt": (
+        "raise KeyboardInterrupt()",
+        {
+            "success": False,
+            "output": None,
+            "error": "driver raised KeyboardInterrupt",
+            "exception_class": "KeyboardInterrupt",
+            "exception_message": "",
+        },
+    ),
+    "cancelled_error": (
+        "raise asyncio.CancelledError('cancelled')",
+        {
+            "success": False,
+            "output": None,
+            "error": "driver raised CancelledError",
+            "exception_class": "CancelledError",
+            "exception_message": "cancelled",
+        },
+    ),
+    "generator_exit": (
+        "raise GeneratorExit()",
+        {
+            "success": False,
+            "output": None,
+            "error": "driver raised GeneratorExit",
+            "exception_class": "GeneratorExit",
+            "exception_message": "",
+        },
+    ),
+    "sys_exit_none": (
+        "sys.exit()",
+        {"success": False, "output": None, "error": driver_sandbox.ANSWER_MISSING_ERROR},
+    ),
+    "sys_exit_0": (
+        "sys.exit(0)",
+        {"success": False, "output": None, "error": driver_sandbox.ANSWER_MISSING_ERROR},
+    ),
+    "sys_exit_3": (
+        "sys.exit(3)",
+        {"success": False, "output": None, "error": "driver process exited with status 3"},
+    ),
+    "sys_exit_259": (
+        "sys.exit(259)",
+        {"success": False, "output": None, "error": "driver process exited with status 3"},
+    ),
+    "sys_exit_2_to_the_40_plus_3": (
+        "sys.exit(2**40 + 3)",
+        {"success": False, "output": None, "error": "driver process exited with status 3"},
+    ),
+    "sys_exit_text": (
+        "sys.exit('STRAY-exit-text')",
+        {"success": False, "output": None, "error": "driver process exited with status 1"},
+    ),
+}
+
+
+@pytest.mark.usefixtures("private_temp_root")
+@pytest.mark.parametrize(
+    "ending, expected", list(_BASE_EXCEPTIONS.values()), ids=list(_BASE_EXCEPTIONS)
+)
+def test_what_a_base_exception_out_of_the_method_records(ending, expected):
+    """CFG-SBX-6's raise is any `BaseException` but `SystemExit`: each is reported
+    by its class name, as an `Exception` is. `SystemExit` ends the child with
+    no answer: no code or 0 is an exit 0 without an answer, an integer code
+    gives its low 8 bits as the status, and any other code is written to
+    stderr and gives status 1."""
+    driver = f"""
+import asyncio, sys
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        {ending}
+"""
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=30)
+    assert _recorded(result) == expected, result
+    if "STRAY-exit-text" in ending:
+        assert result["stderr"] == "STRAY-exit-text\n"
+
+
+@pytest.mark.usefixtures("private_temp_root")
+def test_closing_descriptor_2_then_raising_ends_at_once_without_a_failure_line():
+    """A driver that closes descriptor 2 and raises: the failure line cannot be
+    written, and the child still ends at once with status 1 (an unstructured
+    exit, CFG-SBX-7), never through interpreter shutdown. A non-daemon thread
+    that would run once the main thread is done never runs."""
+    driver = """
+import os, threading, time
+
+def _after_main():
+    while threading.main_thread().is_alive():
+        time.sleep(0.005)
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "thread-ran"), "w").close()
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        threading.Thread(target=_after_main).start()
+        os.close(2)
+        raise ValueError("raised with descriptor 2 closed")
+"""
+    driver_dir = _make_driver_dir(driver)
+    result = execute_driver_method(driver_dir, "login", {}, timeout=30)
+    result.pop("duration_ms")
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": "driver process exited with status 1",
+        "stderr": None,
+        "transcript": [],
+    }
+    assert sorted(os.listdir(driver_dir)) == ["driver.py"]
+
+
+@pytest.mark.usefixtures("private_temp_root")
+def test_an_answer_descriptor_the_driver_closed_ends_at_once_with_status_1():
+    """A driver that finds the answer channel and closes it, then returns: the
+    runner cannot write the answer, and the child still ends at once with
+    status 1, writing nothing (no failure line, no traceback): an unstructured
+    exit, CFG-SBX-7."""
+    driver = (
+        FIND_ANSWER_FD
+        + """
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        os.close(_find_answer_fd())
+        return {"success": True}
+"""
+    )
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=30)
+    result.pop("duration_ms")
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": "driver process exited with status 1",
+        "stderr": None,
+        "transcript": [],
+    }
+
+
+_CALLBACK_DRIVER = """
+import atexit, os, sys, tempfile, time
+
+ANSWER = ANSWER_VALUE
+
+# Its removal is an exit callback registered before the driver's own, so it runs
+# after it: it shows whether the callbacks after a failing one still run.
+_SCRATCH = tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(__file__)))
+
+def _callback():
+    CALLBACK
+
+atexit.register(_callback)
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        ENDING
+"""
+
+
+def _callback_driver(callback: str, ending: str) -> str:
+    return (
+        _CALLBACK_DRIVER.replace("ANSWER_VALUE", repr(ANSWER))
+        .replace("CALLBACK", callback)
+        .replace("ENDING", ending)
+    )
+
+
+@pytest.mark.usefixtures("private_temp_root")
+@pytest.mark.parametrize(
+    "callback",
+    [
+        "raise ValueError('callback failed')",
+        "sys.exit(4)",
+        "raise KeyboardInterrupt()",
+    ],
+    ids=["raises_value_error", "calls_sys_exit_4", "raises_keyboard_interrupt"],
+)
+@pytest.mark.parametrize("ending", ["returns", "raises"])
+def test_an_exit_callback_that_raises_does_not_change_what_is_recorded(callback, ending):
+    """An exit callback that raises (`SystemExit` and `KeyboardInterrupt`
+    included) is skipped: the method's own ending is recorded, and the
+    callbacks after it still run (the driver's `TemporaryDirectory` is
+    removed)."""
+    code, expected = _METHOD_ENDINGS[ending]
+    driver_dir = _make_driver_dir(_callback_driver(callback, code))
+    result = execute_driver_method(driver_dir, "login", {}, timeout=30)
+    assert _recorded(result) == expected, result
+    assert sorted(os.listdir(driver_dir)) == ["driver.py"]
+
+
+# The stated limits of the exit rule (CFG-SBX-6): the exit callbacks are driver
+# code, and one that ends the process itself, or never returns, still decides
+# how the child ends, whether the method returned or raised.
+
+
+@pytest.mark.usefixtures("private_temp_root")
+@pytest.mark.parametrize("ending", ["returns", "raises"])
+def test_limit_an_exit_callback_that_ends_the_process_sets_the_status(ending):
+    """`os._exit(3)` in an exit callback: the child exits 3, which the parent
+    judges before any answer, so the call fails as an unstructured exit."""
+    code, _ = _METHOD_ENDINGS[ending]
+    driver_dir = _make_driver_dir(_callback_driver("os._exit(3)", code))
+    result = execute_driver_method(driver_dir, "login", {}, timeout=30)
+    assert _recorded(result) == {
+        "success": False,
+        "output": None,
+        "error": "driver process exited with status 3",
+    }
+
+
+@pytest.mark.usefixtures("private_temp_root")
+@pytest.mark.parametrize("ending", ["returns", "raises"])
+def test_limit_an_exit_callback_that_never_returns_holds_the_child_to_the_timeout(ending):
+    """An exit callback that sleeps for minutes holds the child until the
+    sandbox timeout, which the call then reports."""
+    code, _ = _METHOD_ENDINGS[ending]
+    driver_dir = _make_driver_dir(_callback_driver("time.sleep(600)", code))
+    result = execute_driver_method(driver_dir, "login", {}, timeout=5)
+    assert _recorded(result) == {
+        "success": False,
+        "output": None,
+        "error": "Execution timed out after 5s",
+    }
 
 
 # -- context_to_env_vars unit tests --

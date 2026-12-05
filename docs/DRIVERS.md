@@ -401,10 +401,18 @@ its stderr before your driver loads, so a `print`, a logging handler bound to
 `sys.stdout`, a library that prints, a thread, or a process your driver starts all write
 to stderr, and the value your method returns reaches the service exactly (CFG-SBX-6,
 CFG-SBX-7). That stderr is never stored on a run, and the service logs it, at most, for a
-run that fails without your driver raising. Anything a user should see goes in your
-return value or through `record_command`. A driver that ends its own process with status
-0 (`sys.exit(0)`, `os._exit(0)`) before its method returns has no answer, and the run
-fails with `driver process exited 0 without an answer`.
+run that fails without your driver raising; the one place it is shown is a package
+validation report, after the error of a step that failed without raising (CFG-VAL-8).
+Anything a user should see goes in your return value or through `record_command`. A
+driver that ends its own process with status 0 (`sys.exit(0)`, `os._exit(0)`) before its
+method returns has no answer, and the run fails with
+`driver process exited 0 without an answer`.
+
+When your method returns or raises, the child runs your `atexit` handlers (and so your
+`weakref.finalize` and `TemporaryDirectory` cleanups) once and then ends at once: it
+does not wait for your threads, so text a thread writes after that, and text C code left
+in its own stdio buffer, is lost. A handler that never returns holds the run until its
+timeout, and one that ends the process itself decides the run's status (CFG-SBX-6).
 
 ---
 

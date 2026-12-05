@@ -14,14 +14,17 @@ table run each driver in a real child, through `_runner.py` directly
 `test_driver_answer_channel.py`), and compare the parsed answer with the value the
 method returned.
 
-Every case's marker is on the child's stderr when the method returned normally.
-`kept_on_a_raise` says whether it is certain to be there, ahead of the runner's failure
-line, when the method raised after writing it: the runner flushes Python's streams and
-then ends the process at once, so text still in the C library's own buffer and text a
-thread would write once the main thread is done are lost. `needs_group_kill` marks a
-case whose helper process never ends on its own, so it can run only under the sandbox,
-which kills the child's process group when the child exits; `_runner.py` started by
-`subprocess.run` would wait for it.
+`kept` says whether the case's marker is on the child's stderr when the child has
+ended, and it is the same whether the method returned or raised: the runner ends every
+call the same way (`_runner._entry`), running the exit callbacks and flushing Python's
+streams and then ending the process at once, without interpreter shutdown. So text
+still in the C library's own buffer (`c_stdio_printf`) and text a thread would write
+once the main thread is done (`thread_after_answer`) are lost on both paths; every
+other case's text is kept. `needs_group_kill` marks a case whose helper process never
+ends on its own, so it can run only under the sandbox, which kills the child's process
+group when the child exits; `_runner.py` started by `subprocess.run` would wait for it.
+Its helper writes a file beside driver.py to say it has started, so the case leaves
+nothing outside the driver's own directory.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ class StrayCase:
     module: str = ""
     init: str = ""
     method: str = ""
-    kept_on_a_raise: bool = True
+    kept: bool = True
     needs_group_kill: bool = False
 
     @property
@@ -69,7 +72,7 @@ STRAY_CASES: tuple[StrayCase, ...] = (
         "c_stdio_printf",
         where="method",
         code='import ctypes\nctypes.CDLL(None).printf(b"MARKER\\n")',
-        kept_on_a_raise=False,
+        kept=False,
     ),
     _case(
         "subprocess_inherits_stdout",
@@ -96,15 +99,18 @@ STRAY_CASES: tuple[StrayCase, ...] = (
             '    print("MARKER")\n'
             "threading.Thread(target=_late).start()"
         ),
-        kept_on_a_raise=False,
+        kept=False,
     ),
-    # A helper that writes once, tells the method so through a file, and keeps
-    # writing after the child answered, until the sandbox kills the group.
+    # A helper that writes once, tells the method so through a file beside
+    # driver.py, and keeps writing after the child answered, until the sandbox
+    # kills the group.
     _case(
         "helper_still_running",
         where="method",
         code=(
-            "_sync = os.path.join(tempfile.mkdtemp(), 'started')\n"
+            "_sync = os.path.join(\n"
+            "    os.path.dirname(os.path.abspath(__file__)), f'started-{os.getpid()}'\n"
+            ")\n"
             "subprocess.Popen([sys.executable, '-c', "
             '\'import sys, time\\nprint("MARKER", flush=True)\\n'
             'open(sys.argv[1], "w").close()\\nwhile True:\\n'
@@ -113,7 +119,6 @@ STRAY_CASES: tuple[StrayCase, ...] = (
             "while not os.path.exists(_sync) and time.monotonic() < _deadline:\n"
             "    time.sleep(0.005)"
         ),
-        kept_on_a_raise=False,
         needs_group_kill=True,
     ),
     _case("no_trailing_newline", where="method", code='sys.stdout.write("MARKER")'),

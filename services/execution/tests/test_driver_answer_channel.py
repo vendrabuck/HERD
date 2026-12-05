@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import tempfile
+import textwrap
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,8 +43,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from tests._driver_audit import assert_text_stored_nowhere
 from tests._stray_output_cases import FIND_ANSWER_FD, STRAY_CASES, driver_source
 
-# Real children; a defect that leaves a call waiting fails within this bound.
-pytestmark = pytest.mark.timeout(120)
+# Real children; a defect that leaves a call waiting fails within this bound. Every
+# test makes its temporary files in a root of its own, which must hold no leftovers
+# when it ends (conftest.py).
+pytestmark = [pytest.mark.timeout(120), pytest.mark.usefixtures("private_temp_root")]
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -109,6 +112,79 @@ async def test_a_printing_driver_that_answers_failure_runs_failed(monkeypatch, c
     assert (run.status, run.error) == ("FAILED", "device refused")
     assert json.loads(run.output) == REFUSED
     assert case.marker not in run.output
+
+
+# What a driver leaves behind when its method ends, which interpreter shutdown let
+# decide the child's ending before the runner ended every call the same way
+# (_runner._entry, issue #1701).
+_LEFT_BEHIND = {
+    # Aborted at shutdown on the stream lock it holds (signal 6).
+    "daemon_thread_printing": (
+        "threading.Thread(\n"
+        "    target=lambda: [print('STRAY-daemon') for _ in iter(int, 1)], daemon=True\n"
+        ").start()\n"
+        "time.sleep(0.05)"
+    ),
+    # Joined at shutdown until the sandbox timeout.
+    "non_daemon_thread_sleeping": "threading.Thread(target=time.sleep, args=(600,)).start()",
+}
+
+
+def _leaving_driver(left_behind: str, answer: dict) -> str:
+    body = textwrap.indent(f"{left_behind}\nreturn {answer!r}", " " * 8)
+    return f"""
+import threading, time
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+{body}
+"""
+
+
+@pytest.mark.parametrize("left_behind", list(_LEFT_BEHIND.values()), ids=list(_LEFT_BEHIND))
+@pytest.mark.parametrize(
+    "answer, recorded",
+    [
+        (REFUSED, ("FAILED", "device refused")),
+        ({"success": True, "detail": "ok"}, ("SUCCESS", None)),
+    ],
+    ids=["answers_failure", "answers_success"],
+)
+async def test_a_thread_the_driver_leaves_never_decides_the_runs_status(
+    monkeypatch, left_behind, answer, recorded
+):
+    """A thread the driver leaves running when its method returns does not decide
+    the run: the run is judged by the driver's own answer (`driver_result_failed`),
+    never failed by a signal or a timeout, and its output is that answer."""
+    run = await _run(monkeypatch, _leaving_driver(left_behind, answer), "login")
+    assert (run.status, run.error) == recorded
+    assert json.loads(run.output) == answer
+
+
+async def test_limit_an_exit_callback_that_ends_the_process_decides_the_runs_status(
+    monkeypatch,
+):
+    """The stated limit (CFG-SBX-6): an exit callback is driver code, and one that
+    ends the process with status 3 after the method answered success still
+    fails the run as an unstructured exit, with no output stored."""
+    driver = """
+import atexit, os
+atexit.register(lambda: os._exit(3))
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        return {"success": True}
+"""
+    run = await _run(monkeypatch, driver, "login")
+    assert (run.status, run.error, run.output) == (
+        "FAILED",
+        "driver process exited with status 3",
+        None,
+    )
 
 
 # --- the health poll (fire_poll) ---

@@ -535,6 +535,7 @@ def _real_sandbox_patches(driver_dir: str):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("private_temp_root")
 async def test_execute_a_printing_driver_that_answers_failure_is_failed(admin_client):
     """POST /execute, action login: the driver writes to stdout and returns
     {"success": false}; the run answers FAILED with the driver's own error and
@@ -554,6 +555,7 @@ async def test_execute_a_printing_driver_that_answers_failure_is_failed(admin_cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("private_temp_root")
 async def test_device_check_returns_the_real_answer_of_a_printing_status(internal_client):
     """POST /device-check: login, status, and logout all write to stdout; the
     check answers SUCCESS with the status method's own return value."""

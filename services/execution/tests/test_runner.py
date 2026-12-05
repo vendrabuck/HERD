@@ -12,6 +12,10 @@ from tests._stray_output_cases import RUNNER_CASES, driver_source
 
 RUNNER_PATH = str(Path(__file__).resolve().parent.parent / "app" / "services" / "_runner.py")
 
+# Every test here makes its temporary files in a root of its own, which must hold no
+# leftovers when it ends (conftest.py).
+pytestmark = pytest.mark.usefixtures("private_temp_root")
+
 
 def _make_driver_dir(driver_code: str) -> tempfile.TemporaryDirectory:
     """Create a temp dir with a driver.py file."""
@@ -359,13 +363,13 @@ def test_runner_main_guard_prints_error_and_exits_one():
 def test_stray_output_never_reaches_the_answer(case):
     """Whatever the driver, a library, a thread, or a process it starts writes,
     stdout holds exactly the encoded answer and nothing else, and the stray
-    text is on stderr."""
+    text is on stderr exactly when the case keeps it (`StrayCase.kept`)."""
     result = _run_driver(driver_source(case, {"login": ANSWER}), "login")
     assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout == json.dumps(ANSWER) + "\n"
     assert json.loads(result.stdout) == ANSWER
     assert case.marker not in result.stdout
-    assert case.marker in result.stderr
+    assert (case.marker in result.stderr) is case.kept
 
 
 @pytest.mark.parametrize("case", RUNNER_CASES, ids=lambda c: c.name)
@@ -375,19 +379,16 @@ def test_stray_output_then_a_raise_leaves_the_failure_line_last(case):
     This holds for a thread that would write once the main thread is done and
     for text left without a newline, because the failure line starts on a line
     of its own and the process ends right after it. Text still in a Python
-    stream's buffer is flushed ahead of the line, so the log keeps it."""
+    stream's buffer is flushed ahead of the line, so the log keeps it; the text
+    a case keeps is the same as when its method returns."""
     result = _run_driver(driver_source(case, {}, raises=("login",)), "login")
     assert result.returncode == 1
     assert result.stdout == ""
     assert _failure_line(result.stderr) == ("ValueError", "raised after stray output")
-    if case.kept_on_a_raise:
-        assert case.marker in result.stderr
+    assert (case.marker in result.stderr) is case.kept
 
 
-def test_an_atexit_handler_never_writes_after_the_failure_line():
-    """The process ends at once after the failure line, so a handler the driver
-    registered with atexit never runs and never pushes the line off the end."""
-    driver = """
+ATEXIT_PRINTING_DRIVER = """
 import atexit
 atexit.register(lambda: print("STRAY-atexit"))
 
@@ -395,12 +396,128 @@ class Driver:
     def __init__(self, context):
         pass
     def login(self):
+        return {"ok": True}
+    def logout(self):
         raise ValueError("raised after registering a handler")
 """
-    result = _run_driver(driver, "login")
+
+
+def test_an_exit_callback_that_prints_comes_before_the_failure_line():
+    """The runner runs the exit callbacks, then writes the failure line, then
+    ends: a handler the driver registered with atexit runs once, and its text
+    is on stderr ahead of the line, never after it."""
+    result = _run_driver(ATEXIT_PRINTING_DRIVER, "logout")
     assert result.returncode == 1
     assert _failure_line(result.stderr) == ("ValueError", "raised after registering a handler")
-    assert "STRAY-atexit" not in result.stderr
+    assert result.stderr.count("STRAY-atexit") == 1
+    assert result.stderr.index("STRAY-atexit") < result.stderr.index('{"exception_class"')
+
+
+def test_an_exit_callback_runs_once_when_the_method_returns():
+    """On the success path the exit callbacks run too, once: their text is on
+    stderr and the answer is untouched."""
+    result = _run_driver(ATEXIT_PRINTING_DRIVER, "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout == '{"ok": true}\n'
+    assert result.stderr == "STRAY-atexit\n"
+
+
+def test_an_exit_callback_cannot_lose_the_answer():
+    """The answer is written, whole, before the exit callbacks run: a callback
+    that closes every descriptor above stderr (the answer descriptor among them)
+    cannot take it away."""
+    driver = """
+import atexit, os
+atexit.register(lambda: os.closerange(3, 65536))
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        return {"ok": True}
+"""
+    result = _run_driver(driver, "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout == '{"ok": true}\n'
+
+
+def test_wind_down_suppresses_whatever_the_exit_callbacks_raise_and_still_flushes(monkeypatch):
+    """The interpreter's own runner of exit callbacks reports a callback that
+    raises and goes on; should anything still escape it, `_wind_down` suppresses
+    it (a `BaseException` included) and flushes the streams anyway, so the
+    runner goes on to its failure line and its exit."""
+    from app.services import _runner
+
+    flushed = []
+
+    class _Recorder:
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            flushed.append(True)
+
+    class _Escapes(BaseException):
+        pass
+
+    def _escapes():
+        raise _Escapes
+
+    monkeypatch.setattr(_runner, "_run_exit_callbacks", _escapes)
+    monkeypatch.setattr(sys, "stdout", _Recorder())
+    _runner._wind_down()
+    assert flushed == [True]
+
+
+# The ways a driver can close or break the Python streams the runner flushes on
+# its way out (issue #1701). A stream that is closed, or whose flush raises, is
+# skipped: the runner still answers, or still writes the failure line.
+_BROKEN_STREAMS = {
+    "closed_sys_stdout": "sys.stdout.close()",
+    "closed_sys_stderr": "sys.stderr.close()",
+    "sys_stdout_flush_raises": "sys.stdout = _FlushRaises()",
+}
+
+_BROKEN_STREAM_DRIVER = """
+import sys
+
+class _FlushRaises:
+    def write(self, text):
+        return len(text)
+    def flush(self):
+        raise OSError("flush refused")
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        print("STRAY-before-the-break")
+        BREAK
+        return {"ok": True, "items": [1, None]}
+    def logout(self):
+        print("STRAY-before-the-break")
+        BREAK
+        raise ValueError("raised with a broken stream")
+"""
+
+
+@pytest.mark.parametrize("breaks", list(_BROKEN_STREAMS.values()), ids=list(_BROKEN_STREAMS))
+def test_a_broken_stream_never_costs_the_answer(breaks):
+    """A method that closes or breaks a stream and returns: the answer arrives
+    whole and the child exits 0."""
+    result = _run_driver(_BROKEN_STREAM_DRIVER.replace("BREAK", breaks), "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert json.loads(result.stdout) == {"ok": True, "items": [1, None]}
+
+
+@pytest.mark.parametrize("breaks", list(_BROKEN_STREAMS.values()), ids=list(_BROKEN_STREAMS))
+def test_a_broken_stream_never_costs_the_failure_line(breaks):
+    """A method that closes or breaks a stream and raises: the parent still reads
+    the class name from the runner's line."""
+    result = _run_driver(_BROKEN_STREAM_DRIVER.replace("BREAK", breaks), "logout")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert _failure_line(result.stderr) == ("ValueError", "raised with a broken stream")
 
 
 def test_a_driver_that_rebinds_sys_stderr_cannot_divert_the_failure_line():
@@ -548,17 +665,27 @@ def test_a_driver_that_prints_at_import_still_publishes_its_config_schema():
     assert case.marker in result.stderr
 
 
-def test_write_answer_writes_every_byte_and_closes_the_descriptor():
-    """An answer far larger than a pipe's buffer arrives whole, and the
-    descriptor is closed afterwards, which ends the reader's read."""
+def test_write_answer_writes_every_byte_in_order_when_writes_are_short(monkeypatch):
+    """`os.write` may write fewer bytes than asked. With every write to the answer
+    descriptor cut to a few bytes, `_write_answer` still delivers every byte in
+    order, and closes the descriptor afterwards, which ends the reader's read."""
     import os
     import threading
 
-    from app.services._runner import _encode_answer, _write_answer
+    from app.services import _runner
 
-    answer = {"blob": "x" * 300_000}
-    data = _encode_answer(answer)
+    answer = {"blob": "".join(chr(0x41 + i % 26) for i in range(100_000)), "n": [1, None]}
+    data = _runner._encode_answer(answer)
     read_fd, write_fd = os.pipe()
+    real_write = os.write
+    calls = []
+
+    def _short_write(fd, view):
+        if fd != write_fd:
+            return real_write(fd, view)
+        calls.append(len(view))
+        return real_write(fd, view[:7])
+
     chunks: list[bytes] = []
 
     def _drain():
@@ -567,16 +694,22 @@ def test_write_answer_writes_every_byte_and_closes_the_descriptor():
 
     reader = threading.Thread(target=_drain, daemon=True)
     reader.start()
-    _write_answer(write_fd, data)
     try:
-        os.fstat(write_fd)
-    except OSError:
-        left_open = False
-    else:
-        left_open = True
-        os.close(write_fd)  # lets the reader end, so a failure does not hang
-    reader.join(timeout=30)
-    os.close(read_fd)
+        with monkeypatch.context() as patched:
+            patched.setattr(_runner.os, "write", _short_write)
+            _runner._write_answer(write_fd, data)
+    finally:
+        try:
+            os.fstat(write_fd)
+        except OSError:
+            left_open = False
+        else:
+            left_open = True
+            os.close(write_fd)  # lets the reader end, so a failure does not hang
+        reader.join(timeout=30)
+        os.close(read_fd)
     assert not left_open, "the answer descriptor was closed"
     assert not reader.is_alive()
+    assert len(calls) == -(-len(data) // 7)
+    assert b"".join(chunks) == data
     assert json.loads(b"".join(chunks)) == answer
