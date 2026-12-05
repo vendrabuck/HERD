@@ -134,11 +134,12 @@ and instructions for creating the superadmin account.
 **Option A: Configure via the web UI (recommended)**
 
 ```bash
-cp .env.example .env
+make init      # creates .env from .env.example and generates its secrets
 
-# Set these five values in .env before the first `make up`:
+# make init fills the five values the first `make up` needs:
 #   POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB
-#   AUTH_SECRET_KEY, INTERNAL_API_TOKEN  (generate each with: openssl rand -hex 32)
+#   AUTH_SECRET_KEY, INTERNAL_API_TOKEN
+# (or `cp .env.example .env` and set them by hand: openssl rand -hex 32).
 # docker-compose injects them into the containers at creation time. The config
 # UI shows these fields; a UI save outranks the env for the app services that
 # "Save and Restart" restarts, but postgres itself is never restarted by it,
@@ -157,12 +158,13 @@ make up        # dev mode: hot-reload + volume mounts
 **Option B: Configure via .env file**
 
 ```bash
-cp .env.example .env
+make init      # creates .env with generated secrets; prints the superadmin
+               # email and password once (sign in with them after `make up`)
 
-# Set the superadmin credentials in .env before first startup:
-#   SUPERADMIN_EMAIL, SUPERADMIN_USERNAME, SUPERADMIN_PASSWORD
-# Also set the compose-time values before first `make up`, as in Option A:
-#   POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, AUTH_SECRET_KEY, INTERNAL_API_TOKEN
+# make init sets the superadmin seed (SUPERADMIN_EMAIL, SUPERADMIN_USERNAME,
+# SUPERADMIN_PASSWORD), the compose-time values (POSTGRES_USER, POSTGRES_PASSWORD,
+# POSTGRES_DB, AUTH_SECRET_KEY, INTERNAL_API_TOKEN), and SECRETS_KEK. It never
+# changes a value that is set; see FRESH_SETUP.md, step 2.
 # AUTH_SECRET_KEY is required; services refuse to start while it is unset, blank, or still the .env.example placeholder
 # LOG_LEVEL controls logging verbosity (DEBUG, INFO, WARNING, ERROR, CRITICAL; default: INFO)
 

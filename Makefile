@@ -12,13 +12,13 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # format-checked locally and in CI. Today this is the seedtools seeding package
 # (issue #791), the CI image-vs-lock guard script (issue #593), the manual search
 # index generator (issue #1298), the CI change-scope classifier, the gate summary
-# script (issue #1664), all of tests/ (the e2e, integration, contract,
+# script (issue #1664), the `make init` script (issue #1310), all of tests/ (the e2e, integration, contract,
 # load, NOS lab, AI eval, and repo-root unit suites; issue #1557), the driver
 # packages under drivers/ (issue #1557), and the restarter with its tests
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py scripts/init_env.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -122,7 +122,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 # Self-documenting help is the default goal: a bare `make` prints the target list.
 .DEFAULT_GOAL := help
 
-.PHONY: help version gateway-url change-scope certs audit master master-quick master-clean everything everything-noload everything-withsummary \
+.PHONY: help version gateway-url change-scope init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
 	up dev prod down build logs restart \
 	migrate test coverage \
 	$(addprefix test-,$(SERVICES)) \
@@ -633,6 +633,21 @@ _gate-ai-mock-off:
 	$(GATE_COMPOSE) -f docker-compose.yml -f docker-compose.override.yml up -d --no-deps --remove-orphans --wait --wait-timeout 120 ai-orchestrator reservations
 
 ## --- Docker Compose ---
+
+# The first-run `.env` (issue #1310). scripts/init_env.py copies `.env.example` to
+# `.env` when `.env` is absent (mode 0600), then fills each value that is blank or a
+# `<...>` placeholder: the five docker-compose.yml interpolates with no default
+# (POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, AUTH_SECRET_KEY,
+# INTERNAL_API_TOKEN), SECRETS_KEK in a `.env` it creates, and the superadmin seed's
+# placeholders. It never changes a value that is set, writes nothing when nothing
+# is missing, and prints the names it set; the only value it prints is a superadmin
+# password it generated, once. The script's docstring has the rules. Nothing calls
+# this target: no other target depends on it and no recipe or workflow runs it, so
+# a `.env` changes only when someone types `make init`
+# (tests/unit/test_make_init.py pins that). `python3 -I` because a fresh clone may
+# have no synced venv yet; the script is standard library only.
+init:  ## Create .env from .env.example and generate its missing secrets (never overwrites a value)
+	@python3 -I scripts/init_env.py --env-file .env --example .env.example
 
 # The compose project name docker compose itself uses for this checkout: the
 # top-level `name:` of the rendered configuration (from -p, COMPOSE_PROJECT_NAME

@@ -20,10 +20,19 @@ cd HERD
 ## 2. Create the environment file
 
 ```bash
-cp .env.example .env
+make init
 ```
 
-Edit `.env` and fill in all values:
+`make init` (issue #1310) copies `.env.example` to `.env` (mode 0600) and fills every value a first start needs:
+
+- `POSTGRES_USER` and `POSTGRES_DB` become `herd`; `POSTGRES_PASSWORD`, `AUTH_SECRET_KEY`, and `INTERNAL_API_TOKEN` each get 32 random bytes as 64 hex digits; `SECRETS_KEK` gets 32 random bytes in base64;
+- the superadmin seed becomes `admin@localhost`, `admin`, and a random 24-character password.
+
+It prints the name of each value it set and only one value: the superadmin password, with the email to sign in with. That is the only time it is printed; afterwards it is in `.env` as `SUPERADMIN_PASSWORD`. It needs only `python3` (3.10 or newer), not `uv`.
+
+`make init` never changes a value that is set. Run on an existing `.env`, it fills the five values the stack cannot start without (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `AUTH_SECRET_KEY`, `INTERNAL_API_TOKEN`) when they are blank, missing, or still a `<...>` placeholder. The superadmin seed and `SECRETS_KEK` it fills there only when they still hold a `<...>` placeholder: a blank superadmin seed is how you say the superadmin already exists, and a dev stack with `SECRETS_KEK` blank runs on the override's dev-only key, under which its stored secrets were encrypted (a new key could not read them; `make init` prints a note, and you set the key before `make prod`, below). Everything else in the file stays byte for byte, and a complete file is not written at all. Nothing runs `make init` for you: `make up`, `make prod`, and the gates never call it.
+
+To fill the file by hand instead, `cp .env.example .env` and set these values:
 
 ```
 POSTGRES_USER=herd
