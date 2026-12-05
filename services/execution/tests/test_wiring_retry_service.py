@@ -172,7 +172,7 @@ def _patches(execute_fn, fork_pairs=None):
 
     wires = _wires_for_pairs(DEFAULT_FORK_PAIRS if fork_pairs is None else fork_pairs)
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
         ),
@@ -774,7 +774,7 @@ async def test_tick_build_racing_terminal_freeze_does_not_strand_active_row():
     execute_fn, calls = _sandbox_recorder()
     ps = [
         patch(
-            "app.services.nats_consumer._fetch_device",
+            "app.services.wiring.upstream._fetch_device",
             new=AsyncMock(side_effect=_device_then_freeze),
         ),
         patch(
