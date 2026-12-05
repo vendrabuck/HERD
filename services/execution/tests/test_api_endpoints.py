@@ -13,6 +13,7 @@ from app.models.execution_run import ExecutionRun
 from app.models.outbox import OutboxEvent
 from app.routers.executions import _require_internal_token, get_current_user_payload, require_admin
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -500,11 +501,16 @@ def _status_answer(output) -> dict:
 
 def _answers_by_action(answers: dict, called: list[str]):
     """execute_driver_method stub: each action answers from `answers`, login
-    and logout default to a clean session answer; records the actions run."""
+    and logout default to a clean session answer; records the actions run. An
+    exception instance as the answer is raised, the way a sandbox call raises
+    inside this process (an OSError from the spawn, for example)."""
 
     def _run(**kwargs):
         called.append(kwargs["action"])
-        return answers.get(kwargs["action"], SESSION_ANSWER)
+        answer = answers.get(kwargs["action"], SESSION_ANSWER)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
     return _run
 
@@ -693,6 +699,121 @@ async def test_device_check_login_failure_short_circuits_before_status(internal_
     }
 
 
+# Each status answer and the exact check answer it gets, whatever logout does.
+_STATUS_ANSWERS_AND_VERDICTS = [
+    pytest.param(
+        _status_answer({"reachable": True}),
+        ("SUCCESS", '{"reachable": true}', None),
+        id="status-reachable",
+    ),
+    pytest.param(
+        _status_answer({"reachable": False}),
+        ("FAILED", '{"reachable": false}', "device reported unreachable"),
+        id="status-unreachable",
+    ),
+    pytest.param(
+        _status_answer({"success": False, "reachable": False}),
+        ("FAILED", '{"success": false, "reachable": false}', "driver reported failure"),
+        id="status-run-failed",
+    ),
+    pytest.param(
+        RuntimeError("status call raised"),
+        ("FAILED", None, "execution failed: RuntimeError"),
+        id="status-run-raised",
+    ),
+]
+
+# How logout ends, and the logout run row it leaves.
+_LOGOUT_OUTCOMES = [
+    pytest.param(SESSION_ANSWER, ("SUCCESS", None), id="logout-success"),
+    pytest.param(
+        _status_answer({"success": False}),
+        ("FAILED", "driver reported failure"),
+        id="logout-driver-result-failed",
+    ),
+    pytest.param(MOCK_FAILURE_RESULT, ("FAILED", "Connection refused"), id="logout-sandbox-failed"),
+    pytest.param(
+        MOCK_TIMEOUT_RESULT, ("TIMEOUT", "Execution timed out after 30s"), id="logout-timeout"
+    ),
+    pytest.param(
+        RuntimeError("logout call raised"),
+        ("FAILED", "execution failed: RuntimeError"),
+        id="logout-raised-runtime-error",
+    ),
+    pytest.param(
+        OSError("spawn failed"),
+        ("FAILED", "execution failed: OSError"),
+        id="logout-raised-os-error",
+    ),
+    pytest.param(
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ("FAILED", "execution failed: UnicodeDecodeError"),
+        id="logout-raised-unicode-decode-error",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("logout_answer", "logout_row"), _LOGOUT_OUTCOMES)
+@pytest.mark.parametrize(("status_answer", "verdict"), _STATUS_ANSWERS_AND_VERDICTS)
+async def test_device_check_answer_does_not_depend_on_logout(
+    internal_client, status_answer, verdict, logout_answer, logout_row
+):
+    """OPS-HEALTH-9: the logout run's outcome is not reported, whatever it is.
+
+    A logout whose sandbox call raises inside this process is finished by
+    `_fail_run_unexpected`, which rolls the session back; before #1702's fix
+    round the check read the status run after that and answered 500. The
+    answer here is the same for every logout outcome, and the logout run is
+    still recorded as it ended.
+    """
+    called: list[str] = []
+    answers = {"status": status_answer, "logout": logout_answer}
+    with _sandbox_answering(answers, called):
+        resp = await internal_client.post(
+            "/device-check", json={"device_id": DEVICE_ID, "user_id": USER_ID}
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert called == ["login", "status", "logout"]
+    runs = await _runs_by_action()
+    expected_status, expected_output, expected_error = verdict
+    assert resp.json() == {
+        "run_id": str(runs["status"].id),
+        "device_id": DEVICE_ID,
+        "status": expected_status,
+        "output": expected_output,
+        "error": expected_error,
+    }
+    assert (runs["logout"].status, runs["logout"].error) == logout_row
+
+
+@pytest.mark.asyncio
+async def test_device_check_login_that_raises_short_circuits(internal_client):
+    """OPS-HEALTH-8 when the login sandbox call raises inside this process.
+
+    The login run is finished as `FAILED` with `execution failed: <ClassName>`,
+    and the check answers that run without running `status` or `logout`.
+    """
+    called: list[str] = []
+    with _sandbox_answering({"login": RuntimeError("login call raised")}, called):
+        resp = await internal_client.post(
+            "/device-check", json={"device_id": DEVICE_ID, "user_id": USER_ID}
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert called == ["login"]
+    runs = await _runs_by_action()
+    assert set(runs) == {"login"}
+    assert resp.json() == {
+        "run_id": str(runs["login"].id),
+        "device_id": DEVICE_ID,
+        "status": "FAILED",
+        "output": None,
+        "error": "execution failed: RuntimeError",
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status_output",
@@ -702,42 +823,43 @@ async def test_device_check_login_failure_short_circuits_before_status(internal_
 async def test_device_check_writes_no_health_row_and_stages_no_event(
     internal_client, status_output
 ):
-    """OPS-HEALTH-10: the check leaves the device's health row and the outbox alone.
+    """OPS-HEALTH-10: the check writes no health row and stages no event.
 
     A FAILED verdict from the check is not a poll: the badge, the failure
-    count, and the poll schedule are the poller's alone.
+    count, and the poll schedule are the poller's alone. Every column of the
+    model is compared, `created_at` and `updated_at` included (seeded with
+    explicit values), so even an UPDATE built through SQLAlchemy that rewrites
+    a column to its own value is seen through `updated_at`'s `onupdate`. A raw
+    SQL statement that changes no value leaves no trace in the row and is not
+    seen; the rule pins writes, not statements.
     """
     device_uuid = uuid.UUID(DEVICE_ID)
-    polled_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    seeded_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
     async with TestSessionLocal() as db:
         db.add(
             DeviceHealthStatus(
                 device_id=device_uuid,
-                last_polled_at=polled_at,
+                last_polled_at=seeded_at,
                 last_status="HEALTHY",
                 consecutive_failures=0,
-                next_poll_at=polled_at,
+                next_poll_at=seeded_at,
+                created_at=seeded_at,
+                updated_at=seeded_at,
             )
         )
         await db.commit()
 
-    async def _health_rows() -> list[tuple]:
+    columns = [attr.key for attr in sa_inspect(DeviceHealthStatus).column_attrs]
+
+    async def _health_rows() -> list[dict]:
         async with TestSessionLocal() as db:
             rows = (await db.execute(select(DeviceHealthStatus))).scalars().all()
-            return [
-                (
-                    r.device_id,
-                    r.last_polled_at,
-                    r.last_status,
-                    r.last_run_id,
-                    r.consecutive_failures,
-                    r.next_poll_at,
-                    r.poll_tier,
-                )
-                for r in rows
-            ]
+            return [{key: getattr(r, key) for key in columns} for r in rows]
 
     before = await _health_rows()
+    assert len(before) == 1
+    assert {"created_at", "updated_at", "last_status", "next_poll_at"} <= set(before[0])
+    assert before[0]["updated_at"].replace(tzinfo=timezone.utc) == seeded_at
     called: list[str] = []
     with _sandbox_answering({"status": _status_answer(status_output)}, called):
         resp = await internal_client.post(

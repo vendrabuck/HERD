@@ -402,7 +402,8 @@ async def device_check(
     (`status_output_says_unreachable`, the health poll's reading, issue #1702):
     then the answer is `FAILED` with the fixed `STATUS_UNREACHABLE_ERROR`, and
     the run row stays `SUCCESS`. `run_id` and `output` are the status run's
-    either way.
+    either way. The answer is fixed before `logout` runs, so the logout run's
+    outcome, an unexpected failure included, never changes it.
     """
     device_data = await fetch_device(body.device_id)
     template_data = await fetch_template(device_data["template_id"])
@@ -419,23 +420,31 @@ async def device_check(
 
     status_run = await run_driver_action(db, device_data, template_data, "status", body.user_id)
 
-    await run_driver_action(db, device_data, template_data, "logout", body.user_id)
-
+    # The answer is built from the status run BEFORE logout runs (issue #1702):
+    # a logout whose sandbox call raises is finished by `_fail_run_unexpected`,
+    # whose session rollback expires every loaded row, so reading `status_run`
+    # after it would lazy-load outside the async context and fail the request.
+    # Nothing logout does can change the answer.
     if status_run.status == "SUCCESS" and status_output_says_unreachable(status_run.output):
-        return DeviceCheckResponse(
+        answer = DeviceCheckResponse(
             run_id=status_run.id,
             device_id=body.device_id,
             status="FAILED",
             output=status_run.output,
             error=STATUS_UNREACHABLE_ERROR,
         )
-    return DeviceCheckResponse(
-        run_id=status_run.id,
-        device_id=body.device_id,
-        status=status_run.status,
-        output=status_run.output,
-        error=status_run.error,
-    )
+    else:
+        answer = DeviceCheckResponse(
+            run_id=status_run.id,
+            device_id=body.device_id,
+            status=status_run.status,
+            output=status_run.output,
+            error=status_run.error,
+        )
+
+    await run_driver_action(db, device_data, template_data, "logout", body.user_id)
+
+    return answer
 
 
 @router.post("/execute", response_model=ExecutionRunResponse, status_code=status.HTTP_201_CREATED)

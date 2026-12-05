@@ -9,9 +9,10 @@ same rows the predicate is.
 Each row is the text a `status` run stores as its output (`stored`), whether
 the predicate reads it as an unreachable device (`unreachable`), and the
 driver's `status` return value that makes `run_driver_action` store exactly
-that text (`answer`). A row whose text no driver answer can produce (the
-sandbox always stores `json.dumps` text or None) carries `answer=STORED_ONLY`
-and is judged by the predicate test alone.
+that text (`answer`). A row whose text no driver answer can produce
+(`run_driver_action` stores the `json.dumps` text of a non-empty answer, or None
+for an empty or falsy one, whatever the sandbox handed it) carries
+`answer=STORED_ONLY` and is judged by the predicate test alone.
 
 None of the answers carries a falsy `success` key, so every row's run ends
 `SUCCESS`; the case where the run itself failed is pinned separately.
@@ -113,6 +114,9 @@ CASES: tuple[StatusCase, ...] = (
     StatusCase("top-true", '{"reachable": true}', False, {"reachable": True}),
     StatusCase("top-one", '{"reachable": 1}', False, {"reachable": 1}),
     StatusCase("top-string-false", '{"reachable": "false"}', False, {"reachable": "false"}),
+    # NaN is truthy. The sandbox carries it (Python's json writes and reads
+    # `NaN`), and the run stores it as written, so it reads as reachable.
+    StatusCase("top-nan", '{"reachable": NaN}', False, {"reachable": float("nan")}),
     StatusCase(
         "nested-true",
         '{"success": true, "output": {"reachable": true}}',
@@ -177,7 +181,8 @@ CASES: tuple[StatusCase, ...] = (
     StatusCase("empty-dict-answer", None, False, {}),
     StatusCase("empty-list-answer", None, False, []),
     StatusCase("false-answer", None, False, False),
-    # Text no driver answer stores (the sandbox stores json.dumps text or None).
+    # Text a successful run never stores (`run_driver_action` stores the
+    # json.dumps text of a non-empty answer, or None).
     StatusCase("empty-text", "", False),
     StatusCase("empty-object-text", "{}", False),
     StatusCase("not-json", "not json {", False),

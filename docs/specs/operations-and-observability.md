@@ -1427,7 +1427,7 @@ check one device now, through the same login, status, and logout sequence a poll
   answers 200 with `status` `FAILED`, the login run's id, and the login run's `error`,
   and runs neither `status` nor `logout`. \
   Enforced in: `services/execution/app/routers/executions.py` (`device_check`) \
-  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_login_failure`, `test_device_check_login_failure_short_circuits_before_status`); `services/execution/tests/test_router_direct.py` (`test_device_check_login_failure_short_circuits`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_login_failure_short_circuits`)
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_login_failure`, `test_device_check_login_failure_short_circuits_before_status`, `test_device_check_login_that_raises_short_circuits`); `services/execution/tests/test_router_direct.py` (`test_device_check_login_failure_short_circuits`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_login_failure_short_circuits`)
 - **OPS-HEALTH-9.** After a successful login the check runs `status` and then `logout`
   and answers 200 with the status run's id and `output`, and a `status` and `error` that
   are the check's verdict on the device; the logout run's outcome is not reported. The
@@ -1438,12 +1438,15 @@ check one device now, through the same login, status, and logout sequence a poll
   driver's own text, while the run row stays `SUCCESS` with no error (#1702). A status
   run that ended `FAILED` or `TIMEOUT` answers its own status and error even when its
   output also says unreachable. A `POST /execute` or a retry of a `status` run reports
-  the run, not this verdict (CFG-RUNSTATE-4). \
+  the run, not this verdict (CFG-RUNSTATE-4). The answer is taken from the status run
+  before `logout` runs, so no logout outcome changes it: a logout run that ends
+  `FAILED` or `TIMEOUT`, or whose sandbox call raises inside the service (finished as
+  `execution failed: <ClassName>`), leaves the same 200 answer. \
   Enforced in: `services/execution/app/routers/executions.py` (`device_check`); `services/execution/app/services/execution_service.py` (`status_output_says_unreachable`, `STATUS_UNREACHABLE_ERROR`) \
-  Pinned by: `services/execution/tests/test_router_direct.py` (`test_device_check_status_success_path`, `test_device_check_unreachable_output_verdict`); `services/execution/tests/test_api_endpoints.py` (`test_device_check_success`, `test_device_check_verdict_follows_the_shared_predicate`, `test_device_check_status_run_that_failed_keeps_its_own_verdict`, `test_device_check_reads_reachability_on_the_status_run_only`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_success`); `tests/integration/test_device_check_internal_fetch.py` (`test_device_check_answers_failed_when_status_says_unreachable`)
+  Pinned by: `services/execution/tests/test_router_direct.py` (`test_device_check_status_success_path`, `test_device_check_unreachable_output_verdict`); `services/execution/tests/test_api_endpoints.py` (`test_device_check_success`, `test_device_check_verdict_follows_the_shared_predicate`, `test_device_check_status_run_that_failed_keeps_its_own_verdict`, `test_device_check_reads_reachability_on_the_status_run_only`, `test_device_check_answer_does_not_depend_on_logout`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_success`); `tests/integration/test_device_check_internal_fetch.py` (`test_device_check_answers_failed_when_status_says_unreachable`)
 - **OPS-HEALTH-10.** The check writes only execution run rows, one per action it ran,
-  with no reservation; it neither reads nor writes the device's health status row, so
-  the badge and the poll schedule do not change, and it stages no event; a `FAILED`
+  with no reservation; it writes nothing to the device's health status row, so the
+  badge and the poll schedule do not change, and it stages no event; a `FAILED`
   verdict from an unreachable answer (OPS-HEALTH-9) is not a failed poll. \
   Enforced in: `services/execution/app/routers/executions.py` (`device_check`) \
   Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_writes_no_health_row_and_stages_no_event`)
