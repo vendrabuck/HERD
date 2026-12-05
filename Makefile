@@ -364,7 +364,9 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 #     is still born fresh. On failure the stack is torn down as before.
 # Everything stops on first failure; failure teardown is trapped. On a SIGINT or a
 # SIGTERM the stack line tears down twice, once from that signal's trap and once from
-# its EXIT trap. The TERM trap tears down at most once (`term_seen`): a SIGTERM to
+# its EXIT trap. The TERM trap tears down at most once (`term_seen`, set to 0 as the
+# line starts, so a `term_seen` in the environment, where a command-line
+# `term_seen=1` would put it, cannot switch that teardown off): a SIGTERM to
 # the gate's process group reaches the stack line's shell twice, from the signal and
 # from make, which sends a SIGTERM it gets on to its running recipe line (a SIGINT it
 # sends on to none), and when make's copy landed after the shell had begun its trap,
@@ -430,7 +432,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-image-lock
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e + load ==="
-	@ok=0; trap 'if [ "$$ok" != 1 ]; then $(MAKE) _master-stack-down; fi' EXIT INT; \
+	@ok=0; term_seen=0; trap 'if [ "$$ok" != 1 ]; then $(MAKE) _master-stack-down; fi' EXIT INT; \
 		trap 'if [ "$$ok" != 1 ] && [ "$$term_seen" != 1 ]; then term_seen=1; $(MAKE) _master-stack-down; fi' TERM; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		$(MAKE) _master-stack-up && \
