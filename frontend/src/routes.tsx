@@ -7,33 +7,52 @@ import { LoginPage } from "@/pages/LoginPage";
 import { OidcCompletePage } from "@/pages/OidcCompletePage";
 import { RegisterPage } from "@/pages/RegisterPage";
 import { ConfigPage } from "@/pages/ConfigPage";
-import { InventoryPage } from "@/pages/InventoryPage";
-import { TopologyPage } from "@/pages/TopologyPage";
-import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
-import { ReservationsPage } from "@/pages/ReservationsPage";
-import { ReservationCalendarPage } from "@/pages/ReservationCalendarPage";
-import { ReportingPage } from "@/pages/ReportingPage";
-import { AddDevicePage } from "@/pages/admin/AddDevicePage";
-import { UsersPage } from "@/pages/admin/UsersPage";
-import { GroupsPage } from "@/pages/admin/GroupsPage";
-import { GroupDetailPage } from "@/pages/admin/GroupDetailPage";
-import { DeviceGroupsPage } from "@/pages/admin/DeviceGroupsPage";
-import { DeviceGroupDetailPage } from "@/pages/admin/DeviceGroupDetailPage";
-import { DriversPage } from "@/pages/admin/DriversPage";
-import { HypervisorsPage } from "@/pages/admin/HypervisorsPage";
-import { ConnectionsPage } from "@/pages/admin/ConnectionsPage";
-import { GrantsPage } from "@/pages/admin/GrantsPage";
-import { LdapSyncPage } from "@/pages/admin/LdapSyncPage";
-import { PurposeReviewPage } from "@/pages/admin/PurposeReviewPage";
-import { AboutPage } from "@/pages/admin/AboutPage";
-import { TemplatesPage } from "@/pages/TemplatesPage";
-import { TemplateEditorPage } from "@/pages/TemplateEditorPage";
-import { TopologyTemplatesPage } from "@/pages/TopologyTemplatesPage";
-import { DevicePage } from "@/pages/DevicePage";
-import { SettingsPage } from "@/pages/SettingsPage";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { AuthGuard, GuestGuard, AdminGuard } from "@/components/guards";
 import { SSO_COMPLETE_PATH } from "@/lib/sso";
+import { lazyPage } from "@/lib/lazyPage";
+
+// Issue #1340: every page under AppLayout is left out of the entry chunk and
+// fetched on the first visit to its route. AppLayout's Suspense shows the
+// loading state meanwhile (the header and navigation stay), and its route
+// boundary shows the reload state when the fetch fails. The pages outside the
+// layout (sign-in, registration, the SSO return, first-startup config) stay in
+// the entry chunk, so a signed-out visitor's first page needs no second fetch.
+// The editor chunk carries @xyflow/react. tooling/bundleBudget.ts fails the
+// build when one of these is back in what the entry loads.
+const InventoryPage = lazyPage("InventoryPage", () => import("@/pages/InventoryPage"));
+const DevicePage = lazyPage("DevicePage", () => import("@/pages/DevicePage"));
+const TemplatesPage = lazyPage("TemplatesPage", () => import("@/pages/TemplatesPage"));
+const TemplateEditorPage = lazyPage("TemplateEditorPage", () => import("@/pages/TemplateEditorPage"));
+const TopologyPage = lazyPage("TopologyPage", () => import("@/pages/TopologyPage"));
+const TopologyTemplatesPage = lazyPage(
+  "TopologyTemplatesPage",
+  () => import("@/pages/TopologyTemplatesPage"),
+);
+const TopologyEditorPage = lazyPage("TopologyEditorPage", () => import("@/pages/TopologyEditorPage"));
+const ReservationCalendarPage = lazyPage(
+  "ReservationCalendarPage",
+  () => import("@/pages/ReservationCalendarPage"),
+);
+const ReservationsPage = lazyPage("ReservationsPage", () => import("@/pages/ReservationsPage"));
+const SettingsPage = lazyPage("SettingsPage", () => import("@/pages/SettingsPage"));
+const ReportingPage = lazyPage("ReportingPage", () => import("@/pages/ReportingPage"));
+const AddDevicePage = lazyPage("AddDevicePage", () => import("@/pages/admin/AddDevicePage"));
+const UsersPage = lazyPage("UsersPage", () => import("@/pages/admin/UsersPage"));
+const GroupsPage = lazyPage("GroupsPage", () => import("@/pages/admin/GroupsPage"));
+const GroupDetailPage = lazyPage("GroupDetailPage", () => import("@/pages/admin/GroupDetailPage"));
+const DeviceGroupsPage = lazyPage("DeviceGroupsPage", () => import("@/pages/admin/DeviceGroupsPage"));
+const DeviceGroupDetailPage = lazyPage(
+  "DeviceGroupDetailPage",
+  () => import("@/pages/admin/DeviceGroupDetailPage"),
+);
+const DriversPage = lazyPage("DriversPage", () => import("@/pages/admin/DriversPage"));
+const HypervisorsPage = lazyPage("HypervisorsPage", () => import("@/pages/admin/HypervisorsPage"));
+const ConnectionsPage = lazyPage("ConnectionsPage", () => import("@/pages/admin/ConnectionsPage"));
+const GrantsPage = lazyPage("GrantsPage", () => import("@/pages/admin/GrantsPage"));
+const LdapSyncPage = lazyPage("LdapSyncPage", () => import("@/pages/admin/LdapSyncPage"));
+const PurposeReviewPage = lazyPage("PurposeReviewPage", () => import("@/pages/admin/PurposeReviewPage"));
+const AboutPage = lazyPage("AboutPage", () => import("@/pages/admin/AboutPage"));
 
 export const appRouteElements = (
   <>

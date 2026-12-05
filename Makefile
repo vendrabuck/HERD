@@ -246,7 +246,7 @@ master-quick:  ## Fast gate: lock check + format + lint + unit + frontend + buil
 	$(MAKE) check-herd-common-closure
 	@echo ""
 	@echo "=== Linting frontend ==="
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 	@echo ""
 	@echo "=== Backend tests ($(words $(SERVICES)) services) ==="
 	$(MAKE) test
@@ -416,7 +416,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-herd-common-closure
 	@echo ""
 	@echo "=== Linting frontend ==="
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 	@echo ""
 	@echo "=== Backend tests with coverage ($(words $(SERVICES)) services) ==="
 	$(MAKE) coverage
@@ -1786,7 +1786,7 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 
 lint:  ## Lint backend (services/ + root scripts) and frontend
 	uv run ruff check services/ $(ROOT_PY)
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 
 format:  ## Format and autofix backend Python (services/ + root scripts)
 	uv run ruff format services/ $(ROOT_PY)
