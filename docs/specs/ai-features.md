@@ -839,9 +839,12 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_requires_auth`, `test_commit_forwards_user_jwt_to_upstream`)
 - **AI-COMMIT-2.** The body needs `topology_name` (1 to 200 characters), `start_time`,
   `end_time` strictly after it, at least one device, and a `purpose` of at most 500
-  characters; otherwise 422. \
-  Enforced in: `services/ai-orchestrator/app/schemas/generate.py` (`CommitRequest`, `end_after_start`, `devices_not_empty`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_missing_devices`, `test_commit_rejects_end_before_start`); `tests/integration/test_ai_commit_route.py` (`test_commit_missing_topology_name_rejected`)
+  characters; otherwise 422. The two times are compared as the instants they name, a time
+  with no offset taken as UTC as RES-CREATE-20 in `reservations.md` takes it, so a naive
+  time paired with an aware one is judged, never a 500, and both are forwarded to
+  reservations as written. \
+  Enforced in: `services/ai-orchestrator/app/schemas/generate.py` (`CommitRequest`, `end_after_start`, `_aware`, `devices_not_empty`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_missing_devices`, `test_commit_rejects_end_before_start`, `test_commit_compares_the_instants_whatever_the_forms`, `test_commit_forwards_the_times_as_written_whatever_the_forms`); `tests/integration/test_ai_commit_route.py` (`test_commit_missing_topology_name_rejected`)
 - **AI-COMMIT-3.** Before any write, every device's `config` is validated against the
   `connection_type` the request supplies; a missing config passes, and a config with no or
   an unregistered connection type, an unknown key, or a bad value answers 422 with nothing
