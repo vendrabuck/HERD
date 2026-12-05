@@ -197,7 +197,8 @@ decision 2026-11-28). The integration service keeps each outbound webhook's HMAC
 signing key here instead of in its own schema, where it used to be stored as given.
 
 - A registration stores the key through `POST /secrets` with the registering admin's own
-  token (no internal write route was added), named `webhook-signing-key-<subscription
+  token (no internal write route was added; issue #1650 replaced this registration and
+  delete path with internal routes, see the next section), named `webhook-signing-key-<subscription
   id>` with the data `{"hmac_key": <key>}`; the subscription row keeps only the secret's
   id. A delete removes it through `DELETE /secrets/{id}` with the deleting admin's token
   before it deletes the row.
@@ -220,7 +221,7 @@ referencing service: the row records its manager instead of every reference.
 - A secret has a nullable `managed_by`, one of a fixed list of service names (today
   `integration`). Migration 0003 marks every existing `webhook-signing-key-` row.
 - The admin reveal, update, and delete refuse a managed secret with 409 and change
-  nothing, for every caller; the list and the metadata read show it with its
+  nothing, for an admin and a `manage` holder alike; the list and the metadata read show it with its
   `managed_by`, so an admin can see it exists. Rotation re-encrypts it like any other.
 - A service creates and removes the secrets it manages through two internal-token
   routes, `POST /internal/secrets` and `DELETE /internal/secrets/{id}?managed_by=`; the
