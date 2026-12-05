@@ -2,7 +2,7 @@ from typing import Annotated
 
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import NoDecode
 
 
@@ -58,6 +58,12 @@ class Settings(HerdBaseSettings):
     reservation_start_grace_seconds: int = 300
     # Maximum reservation duration (end_time - start_time). 0 disables the cap.
     reservation_max_duration_seconds: int = 30 * 24 * 3600
+    # How far ahead of now a new booking may start (issue #1556), default 365
+    # days. A start later than now plus this is rejected on create; exactly the
+    # bound passes. 0 disables the bound; a negative or non-integer value stops
+    # the service at startup. Any positive value is honored as written, so a
+    # bound shorter than the grace above leaves only near-immediate starts.
+    reservation_max_start_ahead_seconds: int = Field(default=365 * 24 * 3600, ge=0)
 
     # Maximum span (range_end - range_start) accepted by GET /calendar (issue
     # #315). The endpoint has no LIMIT and no pagination, so an unbounded,
