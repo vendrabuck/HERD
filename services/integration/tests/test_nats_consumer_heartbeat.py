@@ -1,9 +1,11 @@
 """Issue #911: integration's consumer loop heartbeats every in-flight message.
 
 The invariant: no in-flight JetStream message reaches ack_wait while its
-handler is still running. These tests drive `nats_consumer.process_batch`, the
-function every durable's consumer loop goes through, with a fake message that
-counts `in_progress` calls and a handler that blocks on an event.
+handler is still running. These tests drive the shared runtime's batch step
+(`herd_common.jetstream.process_durable_batch`, the function every durable's
+consumer loop goes through since issue #1350) with this service's
+`process_message`, a fake message that counts `in_progress` calls, and a
+handler that blocks on an event.
 """
 
 import asyncio
@@ -13,9 +15,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from app.services import nats_consumer
+from herd_common.jetstream import heartbeat_interval, process_durable_batch
 
 HEARTBEAT = 0.01
-PRODUCTION_HEARTBEAT = nats_consumer.NATS_HEARTBEAT_SECONDS
+# The runtime heartbeats at half of the ack_wait it is handed.
+ACK_WAIT = HEARTBEAT * 2
+PRODUCTION_HEARTBEAT = heartbeat_interval(nats_consumer.NATS_ACK_WAIT_SECONDS)
 
 
 class _FakeMsg:
@@ -35,9 +40,18 @@ class _FakeMsg:
             raise RuntimeError("broker hiccup")
 
 
-@pytest.fixture(autouse=True)
-def _fast_heartbeat(monkeypatch):
-    monkeypatch.setattr(nats_consumer, "NATS_HEARTBEAT_SECONDS", HEARTBEAT)
+async def _process_batch(msgs, js, session_factory, *, handler):
+    """One fetched batch, as the started loop runs it: the runtime's batch step
+    over this service's `process_message`, on the reservations subscription."""
+
+    async def _process(msg, js_, subscription):
+        await nats_consumer.process_message(
+            msg, js_, handler, session_factory, dlq_subject=subscription.dlq_subject
+        )
+
+    await process_durable_batch(
+        msgs, js, nats_consumer.SUBSCRIPTIONS[0], _process, ack_wait=ACK_WAIT
+    )
 
 
 async def _wait_for(predicate, timeout=2.0):
@@ -62,9 +76,7 @@ async def test_running_handler_is_heartbeated_then_stops_after_ack():
     msg = _FakeMsg()
     release = asyncio.Event()
     task = asyncio.create_task(
-        nats_consumer.process_batch(
-            [msg], AsyncMock(), object(), handler=_blocking_handler(release)
-        )
+        _process_batch([msg], AsyncMock(), object(), handler=_blocking_handler(release))
     )
     await _wait_for(lambda: msg.beats >= 3)
     msg.ack.assert_not_awaited()
@@ -85,7 +97,7 @@ async def test_handler_raising_naks_and_stops_the_heartbeat():
         await asyncio.sleep(HEARTBEAT * 5)
         raise RuntimeError("downstream unavailable")
 
-    await nats_consumer.process_batch([msg], AsyncMock(), object(), handler=handler)
+    await _process_batch([msg], AsyncMock(), object(), handler=handler)
 
     assert msg.beats >= 1
     msg.nak.assert_awaited_once()
@@ -102,7 +114,7 @@ async def test_handler_timeout_naks_and_stops_the_heartbeat():
     async def handler(event_data, raw_body, session_factory, dedupe_key):
         await asyncio.wait_for(asyncio.sleep(10), timeout=HEARTBEAT * 5)
 
-    await nats_consumer.process_batch([msg], AsyncMock(), object(), handler=handler)
+    await _process_batch([msg], AsyncMock(), object(), handler=handler)
 
     assert msg.beats >= 1
     msg.nak.assert_awaited_once()
@@ -118,9 +130,7 @@ async def test_cancelled_mid_message_leaks_no_heartbeat_task():
     started: list = []
     before = asyncio.all_tasks()
     task = asyncio.create_task(
-        nats_consumer.process_batch(
-            [msg], AsyncMock(), object(), handler=_blocking_handler(release, started)
-        )
+        _process_batch([msg], AsyncMock(), object(), handler=_blocking_handler(release, started))
     )
     await _wait_for(lambda: started and msg.beats >= 1)
 
@@ -140,9 +150,7 @@ async def test_message_queued_behind_a_slow_one_is_heartbeated_too():
     first, second = _FakeMsg(), _FakeMsg()
     release = asyncio.Event()
     task = asyncio.create_task(
-        nats_consumer.process_batch(
-            [first, second], AsyncMock(), object(), handler=_blocking_handler(release)
-        )
+        _process_batch([first, second], AsyncMock(), object(), handler=_blocking_handler(release))
     )
     await _wait_for(lambda: first.beats >= 2 and second.beats >= 2)
     release.set()
@@ -158,7 +166,7 @@ async def test_failing_in_progress_does_not_wedge_the_batch():
     async def handler(event_data, raw_body, session_factory, dedupe_key):
         await asyncio.sleep(HEARTBEAT * 5)
 
-    await nats_consumer.process_batch([msg], AsyncMock(), object(), handler=handler)
+    await _process_batch([msg], AsyncMock(), object(), handler=handler)
 
     assert msg.beats >= 1
     msg.ack.assert_awaited_once()

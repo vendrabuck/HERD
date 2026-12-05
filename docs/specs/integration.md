@@ -515,7 +515,7 @@ and then recorded as dead without holding up anyone else.
 - **INTEG-HOOK-18.** The ledger key is the payload's `event_id`, else the message's
   `<stream>:<sequence>`. \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/outbox.py` (`event_dedupe_key`) \
-  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_calls_deliver_one_with_expected_args`); `services/common/tests/test_outbox.py` (`test_dedupe_key_prefers_payload_event_id`, `test_dedupe_key_falls_back_to_stream_sequence`)
+  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_calls_deliver_one_with_expected_args`, `test_process_message_hands_the_handler_the_payload_event_id_as_dedupe_key`); `services/common/tests/test_outbox.py` (`test_dedupe_key_prefers_payload_event_id`, `test_dedupe_key_falls_back_to_stream_sequence`)
 - **INTEG-HOOK-19.** A failure to POST never fails the message: it ends in a `dead` row.
   An unexpected error while delivering to one subscription (a ledger write that raises)
   is logged, the other subscriptions are still delivered, and the message is acked, so
@@ -590,8 +590,11 @@ and then recorded as dead without holding up anyone else.
 each message to the delivery fan-out of section 8.4, so a slow receiver neither stalls
 the stream nor causes a duplicate.
 
-**Surfaces.** `start_nats_consumer`, `process_batch`, and `process_message` in
-`services/integration/app/services/nats_consumer.py`; startup in
+**Surfaces.** `start_nats_consumer`, `stop_nats_consumer`, `process_message`, and
+`SUBSCRIPTIONS` in `services/integration/app/services/nats_consumer.py`, on the shared
+durable-consumer runtime (`run_durable_consumer`, `stop_durable_consumer`,
+`process_durable_batch`, and `process_durable_message` in
+`services/common/herd_common/jetstream.py`, issue #1350); startup in
 `services/integration/app/main.py`.
 
 **Rules.**
@@ -602,39 +605,57 @@ the stream nor causes a duplicate.
   each with `max_deliver` 5, `ack_wait` `NATS_ACK_WAIT_SECONDS`, and no `backoff`, each
   created or updated on the server before it binds, and both dispatching to the same
   handler. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`, `NATS_DURABLE`, `HEALTH_DURABLE`, `NATS_MAX_DELIVER`, `NATS_ACK_WAIT_SECONDS`) \
-  Pinned by: `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_start_nats_consumer_wires_both_subscriptions`); `services/integration/tests/test_nats_consumer.py` (`test_health_consumer_config_pinned`); `tests/integration/test_nats_consumer_configs_live.py` (`test_consumers_have_real_ack_wait_and_no_backoff`)
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`, `SUBSCRIPTIONS`, `NATS_DURABLE`, `HEALTH_DURABLE`, `NATS_MAX_DELIVER`, `NATS_ACK_WAIT_SECONDS`); `services/common/herd_common/jetstream.py` (`run_durable_consumer`) \
+  Pinned by: `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_start_nats_consumer_wires_both_subscriptions`, `test_the_durables_keep_their_server_side_names_and_settings`); `services/integration/tests/test_nats_consumer.py` (`test_health_consumer_config_pinned`); `services/common/tests/test_durable_consumer_runtime.py` (`test_a_good_start_configures_binds_and_runs_every_durable`); `tests/integration/test_nats_consumer_configs_live.py` (`test_consumers_have_real_ack_wait_and_no_backoff`)
 - **INTEG-CONSUME-2.** Each loop fetches one message per pull with a 5 second wait; an
   empty wait fetches again, and any other fetch error is logged, waits 5 seconds, and
   fetches again. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`, `NATS_FETCH_TIMEOUT_SECONDS`) \
-  Pinned by: `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_consumer_loop_fetches_one_message_at_a_time_on_both_subscriptions`, `test_consumer_loop_continues_after_idle_timeout`, `test_consumer_loop_survives_fetch_exception_and_retries`)
-- **INTEG-CONSUME-3.** A failed start is logged and the service serves its API; nothing
-  retries the connect or the setup in that process. The durables read every message they
-  have not acked that the stream still holds, and the streams keep a message up to their
-  max age, so an event waits and is processed after a restart that comes while it is
-  still within the stream's max age (issue #1418). Each warning carries the exception
-  class name only (the setup and stream-check lines add a JetStream API error's integer
-  `err_code`, as `NotFoundError, err_code=10059`), never its text, a server description,
-  or the NATS URL. A cancellation raised by the connect or a setup step is not logged and
-  propagates. A failed connect (bounded, `operations-and-observability.md` OPS-NATS-1) starts
-  neither consumer and logs `NATS connect failed (<class>); not running:
-  integration-webhooks-consumer, integration-webhooks-health-consumer. Nothing retries
-  the connect, so these consumers start only when the service is restarted with the
-  broker reachable; events published to their streams meanwhile wait there, kept up to
-  each stream's max age, and are processed after that restart`. A connect that succeeds
-  keeps the connection; the reservations durable is set up first, then the health one,
-  and a setup that raises stops the start there and logs `NATS consumer setup failed for
-  durable <durable> on stream <stream> (<class>[, err_code=<n>]); not running: <durables>; still running:
-  <durables or none>. The connection is kept, but nothing retries the setup, so a
-  consumer that is not running starts only when the service is restarted; events
-  published to its stream meanwhile wait there, kept up to the stream's max age, and are
-  processed after that restart`, so a failed health setup leaves the reservations
-  consumer running. A failure to ensure a stream logs `JetStream stream <stream> could
-  not be checked or created (<class>[, err_code=<n>]); the consumer setup on it goes ahead, and fails if
-  the stream is missing`, and the setup goes on. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`); `services/common/herd_common/jetstream.py` (`connect_nats`, `log_consumer_connect_failure`, `log_consumer_setup_failure`, `log_consumer_stream_check_failure`) \
-  Pinned by: `services/integration/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`); `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_start_nats_consumer_connection_failure_is_swallowed`, `test_start_nats_consumer_stream_ensure_failure_still_starts_both_consumers`, `test_reservations_setup_failure_is_not_called_a_connect_failure`, `test_health_setup_failure_leaves_the_reservations_consumer_running`, `test_a_cancelled_start_propagates_the_cancellation`); `services/common/tests/test_consumer_startup_logs.py` (`test_connect_failure_wording`, `test_setup_failure_wording_names_the_durable_and_both_lists`, `test_stream_check_failure_wording`, `test_setup_and_stream_check_lines_add_only_an_integer_err_code`)
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`, `NATS_FETCH_TIMEOUT_SECONDS`); `services/common/herd_common/jetstream.py` (`run_durable_consumer`) \
+  Pinned by: `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_consumer_loop_fetches_one_message_at_a_time_on_both_subscriptions`, `test_consumer_loop_continues_after_idle_timeout`, `test_consumer_loop_survives_fetch_exception_and_retries`, `test_start_hands_the_runtime_the_service_settings`); `services/common/tests/test_durable_consumer_runtime.py` (`test_every_fetch_asks_for_one_message`, `test_every_fetch_waits_the_fetch_timeout_it_is_handed`, `test_a_fetch_error_pauses_the_fetch_timeout_before_the_next_fetch`, `test_a_fetch_error_is_logged_and_the_loop_fetches_again`)
+- **INTEG-CONSUME-3.** A failed start is logged and the service serves its API while the
+  start is retried in the background with no restart (issue #1350, the decision on
+  #1593): the shared runtime's retry waits 1 second, then twice as long each time up to
+  60 seconds, until the start succeeds or the service stops, and starts over at 1 second
+  after an attempt that connected or started a consumer. A failed connect (bounded,
+  `operations-and-observability.md` OPS-NATS-1) starts neither consumer and is retried as
+  a whole; after a good connect the connection is kept, the reservations durable is set
+  up first, then the health one, a setup that raises stops that attempt there, and the
+  retry sets up only the durables not running, so a failed health setup leaves the
+  reservations consumer running. The durables read every message they have not acked
+  that the stream still holds, so an event waits and is processed once its consumer
+  starts, while it is still within the stream's max age (issue #1418). A failed connect
+  logs `NATS connect failed (<class>); not running: integration-webhooks-consumer,
+  integration-webhooks-health-consumer. The start is retried in this process at
+  intervals that start at 1s and double up to 60s, until it succeeds or the service
+  stops; a later attempt that fails the same way is not logged again, but while the
+  start keeps failing a reminder is logged at the first failed attempt 300s or more
+  after the first failure or the last reminder; events published to their streams
+  meanwhile wait there, kept up to each stream's max age, and are processed once these
+  consumers start`. A failed setup logs `NATS consumer setup
+  failed for durable <durable> on stream <stream> (<class>[, err_code=<n>]); not running:
+  <durables>; still running: <durables or none>. The connection is kept, and the setup
+  of each consumer not running is retried in this process at intervals that start at 1s
+  and double up to 60s, until it succeeds or the service stops; a later attempt that
+  fails the same way is not logged again, but while the start keeps failing a reminder
+  is logged at the first failed attempt 300s or more after the first failure or the last
+  reminder; events published to their streams meanwhile wait there, kept up to each
+  stream's max age, and are processed once these consumers start`. A failure to ensure a
+  stream logs `JetStream stream <stream> could not be
+  checked or created (<class>[, err_code=<n>]); the consumer setup on it goes ahead, and
+  fails if the stream is missing`, and the setup goes on. Each of these lines is logged
+  once per attempt class (the step, the durable or stream, and the error label). The
+  reminder (OPS-NATS-16) reads `NATS consumers still not running <n> seconds after the
+  first failed start: <durables not running>. The latest attempt failed (<class>); the
+  start is still retried in this process`. Every line carries the exception class name
+  only (the setup and stream-check lines add a JetStream API error's integer
+  `err_code`), never its text, a server description, or the NATS URL; a retried
+  connect does not log the NATS client's own traceback for each failed try, the first
+  connect still does. When the retry starts every consumer it logs `Integration webhook NATS
+  consumers started (reservations + health)`, the line a start that succeeds at once
+  logs. A cancellation raised by the first attempt's connect or a setup step is not
+  logged, propagates, and starts no retry. \
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`); `services/common/herd_common/jetstream.py` (`run_durable_consumer`, `consumer_start_retry_delays`, `connect_nats`, `log_consumer_connect_retry`, `log_consumer_setup_retry`, `log_consumer_stream_check_failure`, `CONSUMER_START_RETRY_FIRST_SECONDS`, `CONSUMER_START_RETRY_MAX_SECONDS`) \
+  Pinned by: `services/integration/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`, `test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_start_nats_consumer_connection_failure_is_swallowed`, `test_start_nats_consumer_stream_ensure_failure_still_starts_both_consumers`, `test_reservations_setup_failure_is_not_called_a_connect_failure`, `test_health_setup_failure_leaves_the_reservations_consumer_running`, `test_a_cancelled_start_propagates_the_cancellation`); `services/common/tests/test_durable_consumer_runtime.py` (`test_the_retry_waits_double_from_the_first_delay_up_to_the_cap`, `test_a_failed_connect_is_retried_with_backoff_until_it_connects`, `test_the_retry_wait_never_exceeds_the_cap`, `test_a_different_failure_class_is_logged_again`, `test_a_failed_setup_retries_only_the_durables_not_running`, `test_an_attempt_that_makes_progress_restarts_the_backoff`, `test_a_cancelled_inline_attempt_propagates_and_leaves_no_retry`, `test_a_setup_failure_is_logged_once_per_durable`, `test_a_stream_check_failure_is_logged_once_per_stream`, `test_a_reminder_is_logged_at_the_interval_until_the_start_succeeds`, `test_only_a_retried_connect_is_quieted`); `services/common/tests/test_consumer_startup_logs.py` (`test_stream_check_failure_wording`, `test_setup_and_stream_check_lines_add_only_an_integer_err_code`); `tests/integration/test_consumer_start_retry_live.py` (`test_consumers_started_while_nats_was_down_start_when_it_returns`)
 - **INTEG-CONSUME-4.** On a migration-managed schema missing a model table, the consumers
   start only once the tables exist, so events wait on the stream. \
   Enforced in: `services/integration/app/main.py` (`lifespan`); `services/common/herd_common/consumer_schema_gate.py` (`start_consumer_when_schema_ready`) \
@@ -642,35 +663,38 @@ the stream nor causes a duplicate.
 - **INTEG-CONSUME-5.** While a fetched message is handled, it gets an in-progress signal
   every half of `ack_wait`, so a fan-out longer than `ack_wait` is not redelivered to a
   peer consumer while it runs. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_batch`, `NATS_HEARTBEAT_SECONDS`); `services/common/herd_common/jetstream.py` (`process_batch_with_heartbeat`) \
-  Pinned by: `services/integration/tests/test_nats_consumer_heartbeat.py` (`test_running_handler_is_heartbeated_then_stops_after_ack`, `test_heartbeat_interval_is_below_ack_wait`); `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_started_consumer_loop_heartbeats_a_slow_handler`); `tests/integration/test_webhook_slow_receiver_live.py` (`test_slow_receiver_gets_the_event_exactly_once`)
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`, `NATS_ACK_WAIT_SECONDS`); `services/common/herd_common/jetstream.py` (`process_durable_batch`, `process_batch_with_heartbeat`, `heartbeat_interval`) \
+  Pinned by: `services/integration/tests/test_nats_consumer_heartbeat.py` (`test_running_handler_is_heartbeated_then_stops_after_ack`, `test_heartbeat_interval_is_below_ack_wait`); `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_started_consumer_loop_heartbeats_a_slow_handler`); `services/common/tests/test_durable_consumer_runtime.py` (`test_the_batch_heartbeats_at_half_the_ack_wait_it_is_handed`); `tests/integration/test_webhook_slow_receiver_live.py` (`test_slow_receiver_gets_the_event_exactly_once`)
 - **INTEG-CONSUME-6.** A body that is valid JSON but not an object (`null`, a number, a
   string, a boolean, a list) is poison, handled as INTEG-CONSUME-7 handles a body that is
   not JSON: published to the subscription's dead-letter subject and acked, logged
   `nats_poison_message`, before any handler runs. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/jetstream.py` (`decode_event_object`) \
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/jetstream.py` (`process_durable_message`, `decode_event_object`) \
   Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_process_message_non_object_json_goes_to_dlq`); `services/common/tests/test_jetstream.py` (`test_decode_event_object_accepts_only_json_objects`); `tests/integration/test_dlq_and_idempotency.py` (`test_non_object_json_event_is_dead_lettered_by_each_consumer`)
 - **INTEG-CONSUME-7.** A body that is not JSON is published to the subscription's
   dead-letter subject (`herd.reservations.dlq.integration` or
   `herd.health.dlq.integration`) and acked, logged `nats_poison_message`. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`, `NATS_DLQ_SUBJECT`, `HEALTH_DLQ_SUBJECT`) \
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`, `NATS_DLQ_SUBJECT`, `HEALTH_DLQ_SUBJECT`); `services/common/herd_common/jetstream.py` (`process_durable_message`) \
   Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_process_message_poison_goes_to_dlq`, `test_process_message_poison_health_message_routes_to_health_dlq`); `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_consumer_loop_passes_health_dlq_subject_for_health_subscription`)
 - **INTEG-CONSUME-8.** A handler error before the fifth delivery naks with a delay from
   `NATS_NAK_BACKOFF_SECONDS`, logged `nats_message_nak`; at the fifth delivery the
   message is dead-lettered and acked, logged `nats_dlq_exhausted`. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`, `NATS_NAK_BACKOFF_SECONDS`) \
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`, `NATS_NAK_BACKOFF_SECONDS`); `services/common/herd_common/jetstream.py` (`process_durable_message`, `nak_delay`) \
   Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_process_message_nak_on_transient_error`, `test_process_message_nak_on_transient_error_first_delivery`, `test_process_message_dlq_on_max_deliver_exhausted`, `test_process_message_max_deliver_exhausted_health_routes_to_health_dlq`)
-- **INTEG-CONSUME-9.** A failed dead-letter publish is logged and the message is still
+- **INTEG-CONSUME-9.** A dead-lettered message is published to the dead-letter subject
+  before it is acked; a failed dead-letter publish is logged and the message is still
   acked. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`_publish_to_dlq`) \
-  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_process_message_dlq_publish_failure_does_not_propagate`, `test_process_message_dlq_publish_failure_on_exhaustion_still_acks`)
+  Enforced in: `services/common/herd_common/jetstream.py` (`publish_to_dlq`, `process_durable_message`) \
+  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_process_message_dlq_publish_failure_does_not_propagate`, `test_process_message_dlq_publish_failure_on_exhaustion_still_acks`); `services/common/tests/test_durable_consumer_runtime.py` (`test_dead_lettering_publishes_before_it_acks`)
 - **INTEG-CONSUME-10.** A handler that returns acks the message. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`) \
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/jetstream.py` (`process_durable_message`) \
   Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_process_message_acks_on_success`)
-- **INTEG-CONSUME-11.** Shutdown cancels both loops and closes the connection; a close
-  failure is logged. \
-  Enforced in: `services/integration/app/services/nats_consumer.py` (`stop_nats_consumer`) \
-  Pinned by: `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_stop_nats_consumer_cancels_both_tasks_and_closes_connection`, `test_stop_nats_consumer_close_failure_is_swallowed`)
+- **INTEG-CONSUME-11.** Shutdown cancels the start retry first, then both loops, and
+  closes the connection; a close failure is logged. A loop stopped mid-message leaves
+  that message unsettled, so the broker redelivers it after `ack_wait`, and the stop
+  does not wait for the handler. \
+  Enforced in: `services/integration/app/services/nats_consumer.py` (`stop_nats_consumer`); `services/common/herd_common/jetstream.py` (`stop_durable_consumer`) \
+  Pinned by: `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_stop_nats_consumer_cancels_both_tasks_and_closes_connection`, `test_stop_nats_consumer_close_failure_is_swallowed`); `services/integration/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`); `services/common/tests/test_durable_consumer_runtime.py` (`test_stop_with_no_message_in_flight_stops_every_loop_and_closes`, `test_stop_mid_message_neither_settles_it_nor_hangs`, `test_stop_during_a_retry_wait_returns_and_nothing_connects_after`, `test_stop_during_a_retried_connect_returns_with_nothing_running`)
 
 **Out of scope.** The shared helpers' own behavior (`operations-and-observability.md`).
 
@@ -723,9 +747,10 @@ registered by `services/integration/app/main.py`; `docker-compose.override.yml`.
 each event into notifications for the right people, exactly once per person even when an
 event is delivered twice.
 
-**Surfaces.** `start_nats_consumer`, `process_batch`, `process_message`, and
-`handle_event` in `services/notifications/app/services/nats_consumer.py`; startup in
-`services/notifications/app/main.py`.
+**Surfaces.** `start_nats_consumer`, `stop_nats_consumer`, `process_message`,
+`handle_event`, and `SUBSCRIPTIONS` in
+`services/notifications/app/services/nats_consumer.py`, on the shared durable-consumer
+runtime of section 8.5 (issue #1350); startup in `services/notifications/app/main.py`.
 
 **Rules.**
 
@@ -734,53 +759,57 @@ event is delivered twice.
   `notifications-health-consumer` on `HERD_HEALTH` filtered to `herd.health.*`, each with
   `max_deliver` 5, `ack_wait` `NATS_ACK_WAIT_SECONDS`, and no `backoff`, each created or
   updated before it binds, both dispatching to the same handler. \
-  Enforced in: `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`, `NATS_DURABLE`, `HEALTH_DURABLE`, `NATS_MAX_DELIVER`) \
-  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_start_nats_consumer_wires_both_subscriptions`); `tests/integration/test_nats_consumer_configs_live.py` (`test_consumers_have_real_ack_wait_and_no_backoff`)
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`, `SUBSCRIPTIONS`, `NATS_DURABLE`, `HEALTH_DURABLE`, `NATS_MAX_DELIVER`); `services/common/herd_common/jetstream.py` (`run_durable_consumer`) \
+  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_start_nats_consumer_wires_both_subscriptions`, `test_the_durables_keep_their_server_side_names_and_settings`); `tests/integration/test_nats_consumer_configs_live.py` (`test_consumers_have_real_ack_wait_and_no_backoff`)
 - **INTEG-NCONSUME-2.** Each loop fetches one message per pull with a 5 second wait, and
   an unexpected error in a loop is logged without stopping it. \
-  Enforced in: `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`, `NATS_FETCH_TIMEOUT_SECONDS`) \
-  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_start_nats_consumer_loop_fetches_one_message_at_a_time`, `test_start_nats_consumer_loop_swallows_unexpected_errors`)
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`, `NATS_FETCH_TIMEOUT_SECONDS`); `services/common/herd_common/jetstream.py` (`run_durable_consumer`, `process_batch_with_heartbeat`) \
+  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_start_nats_consumer_loop_fetches_one_message_at_a_time`, `test_start_nats_consumer_loop_swallows_unexpected_errors`, `test_start_hands_the_runtime_the_service_settings`); `services/common/tests/test_durable_consumer_runtime.py` (`test_every_fetch_waits_the_fetch_timeout_it_is_handed`, `test_a_fetch_error_pauses_the_fetch_timeout_before_the_next_fetch`)
 - **INTEG-NCONSUME-3.** A failed start is logged in the INTEG-CONSUME-3 wording (the
-  same `herd_common.jetstream` helpers) and the service serves its API; nothing retries
-  the connect or the setup in that process, and the events wait on their streams and are
-  processed after a restart that comes while they are still within the stream's max age
-  (issue #1418). A failed connect lists
-  `notifications-consumer, notifications-health-consumer` as not running. A connect that
-  succeeds keeps the connection; the reservations durable is set up first, then the
-  health one, and a setup that raises stops the start there and names that durable, its
-  stream, the durables not running, and the ones still running, so a failed health setup
-  leaves the reservations consumer running. A failure to ensure a stream is logged and
-  the setup goes on. Each warning carries the exception class name only (plus the
-  integer `err_code` of a JetStream API error on the setup and stream-check lines), and
-  a cancellation propagates unlogged. \
-  Enforced in: `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`); `services/common/herd_common/jetstream.py` (`connect_nats`, `log_consumer_connect_failure`, `log_consumer_setup_failure`, `log_consumer_stream_check_failure`) \
-  Pinned by: `services/notifications/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`); `services/notifications/tests/test_nats_consumer.py` (`test_start_nats_consumer_swallows_connect_failure`, `test_start_nats_consumer_tolerates_add_stream_failure`, `test_reservations_setup_failure_is_not_called_a_connect_failure`, `test_health_setup_failure_leaves_the_reservations_consumer_running`, `test_a_cancelled_start_propagates_the_cancellation`)
+  same shared runtime) and retried in the background the same way, with no restart,
+  while the service serves its API (issue #1350); the events wait on their streams and
+  are processed once their consumer starts, while they are still within the stream's
+  max age (issue #1418). A failed connect lists `notifications-consumer,
+  notifications-health-consumer` as not running. A connect that succeeds keeps the
+  connection; the reservations durable is set up first, then the health one, a setup
+  that raises stops that attempt there and names that durable, its stream, the durables
+  not running, and the ones still running, and the retry sets up only the durables not
+  running, so a failed health setup leaves the reservations consumer running. A failure
+  to ensure a stream is logged and the setup goes on. Each failure line is logged once
+  per attempt class, the reminder of OPS-NATS-16 follows while the start keeps failing,
+  and every line carries the exception class name only (plus the integer `err_code` of
+  a JetStream API error on the setup and stream-check lines); when the retry starts
+  every consumer it logs `NATS consumers started (reservations + health)`, and a
+  cancellation of the first attempt propagates unlogged and starts no retry. \
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`); `services/common/herd_common/jetstream.py` (`run_durable_consumer`, `connect_nats`, `log_consumer_connect_retry`, `log_consumer_setup_retry`, `log_consumer_stream_check_failure`) \
+  Pinned by: `services/notifications/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`, `test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_consumer.py` (`test_start_nats_consumer_swallows_connect_failure`, `test_start_nats_consumer_tolerates_add_stream_failure`, `test_reservations_setup_failure_is_not_called_a_connect_failure`, `test_health_setup_failure_leaves_the_reservations_consumer_running`, `test_a_cancelled_start_propagates_the_cancellation`); `tests/integration/test_consumer_start_retry_live.py` (`test_consumers_started_while_nats_was_down_start_when_it_returns`)
 - **INTEG-NCONSUME-4.** On a migration-managed schema missing a model table, the
   consumers start only once the tables exist. \
   Enforced in: `services/notifications/app/main.py` (`lifespan`); `services/common/herd_common/consumer_schema_gate.py` (`start_consumer_when_schema_ready`) \
   Pinned by: `services/common/tests/test_consumer_schema_gate.py` (`test_gated_defers_then_starts_when_table_appears`, `test_managed_schema_with_no_drift_starts_immediately`)
 - **INTEG-NCONSUME-5.** While a fetched message is handled, it gets an in-progress signal
   every half of `ack_wait`, so a slow outbound channel does not cause a redelivery. \
-  Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_batch`, `NATS_HEARTBEAT_SECONDS`); `services/common/herd_common/jetstream.py` (`process_batch_with_heartbeat`) \
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`, `NATS_ACK_WAIT_SECONDS`); `services/common/herd_common/jetstream.py` (`process_durable_batch`, `process_batch_with_heartbeat`, `heartbeat_interval`) \
   Pinned by: `services/notifications/tests/test_nats_consumer_heartbeat.py` (`test_running_handler_is_heartbeated_then_stops_after_ack`, `test_heartbeat_interval_is_below_ack_wait`); `services/notifications/tests/test_nats_consumer.py` (`test_started_consumer_loop_heartbeats_a_slow_handler`)
 - **INTEG-NCONSUME-6.** A body that is valid JSON but not an object is poison, handled as
   INTEG-NCONSUME-7 handles a body that is not JSON: dead-lettered and acked, logged
   `nats_poison_message`, before any handler runs. \
-  Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/jetstream.py` (`decode_event_object`) \
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/jetstream.py` (`process_durable_message`, `decode_event_object`) \
   Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_process_message_non_object_json_goes_to_dlq`); `tests/integration/test_dlq_and_idempotency.py` (`test_non_object_json_event_is_dead_lettered_by_each_consumer`)
 - **INTEG-NCONSUME-7.** A body that is not JSON is published to
   `herd.reservations.dlq.notifications` or `herd.health.dlq.notifications` and acked,
   logged `nats_poison_message`. \
-  Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`, `NATS_DLQ_SUBJECT`, `HEALTH_DLQ_SUBJECT`) \
-  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_process_message_poison_goes_to_dlq`, `test_process_message_poison_publishes_to_notifications_dlq_subject`)
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`, `NATS_DLQ_SUBJECT`, `HEALTH_DLQ_SUBJECT`); `services/common/herd_common/jetstream.py` (`process_durable_message`) \
+  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_process_message_poison_goes_to_dlq`, `test_process_message_poison_publishes_to_notifications_dlq_subject`, `test_consumer_loop_passes_health_dlq_subject_for_health_subscription`)
 - **INTEG-NCONSUME-8.** A handler error before the fifth delivery naks with a delay from
   `NATS_NAK_BACKOFF_SECONDS`; at the fifth the message is dead-lettered and acked. \
-  Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`, `NATS_NAK_BACKOFF_SECONDS`) \
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`, `NATS_NAK_BACKOFF_SECONDS`); `services/common/herd_common/jetstream.py` (`process_durable_message`, `nak_delay`) \
   Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_process_message_nak_on_transient_error`, `test_process_message_nak_on_transient_error_third_delivery`, `test_process_message_dlq_on_max_deliver_exhausted`, `test_process_message_max_deliver_publishes_to_notifications_dlq_subject`)
-- **INTEG-NCONSUME-9.** A failed dead-letter publish is logged and the message is still
+- **INTEG-NCONSUME-9.** A dead-lettered message is published to the dead-letter subject
+  before it is acked; a failed dead-letter publish is logged and the message is still
   acked; a handler that returns acks. \
-  Enforced in: `services/notifications/app/services/nats_consumer.py` (`_publish_to_dlq`, `process_message`) \
-  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_process_message_dlq_publish_failure_does_not_propagate`, `test_process_message_ack_on_success`)
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/jetstream.py` (`publish_to_dlq`, `process_durable_message`) \
+  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_process_message_dlq_publish_failure_does_not_propagate`, `test_process_message_ack_on_success`); `services/common/tests/test_durable_consumer_runtime.py` (`test_dead_lettering_publishes_before_it_acks`)
 - **INTEG-NCONSUME-10.** The dedupe key is the payload's `event_id`, else
   `<stream>:<sequence>`, else none. \
   Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/outbox.py` (`event_dedupe_key`) \
@@ -1227,16 +1256,19 @@ calls in notifications; the 20-item bell list and its 30 second unread poll.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhook_signing_keys.py`, `test_signing_key_migration.py`, `test_webhooks_router_direct.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in section 8.13 | In-memory SQLite, except `test_webhook_signing_keys.py`, which uses a file-backed SQLite database with a connection per session because its fan-out tests run two deliveries at once; upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
-| Functional (through the service API) | the httpx-against-the-app tests in `test_facade.py`, `test_webhooks.py`, `test_webhook_signing_keys.py`, and `services/notifications/tests/test_router.py`; `services/notifications/tests/test_functional_dispatch_path.py` | The facade's upstream is a stubbed transport; the secrets service is the in-memory `FakeSecretsService` of `services/integration/tests/conftest.py` |
-| Integration (running stack) | `tests/integration/test_v1_facade.py`, `test_webhooks_flow.py`, `test_webhook_slow_receiver_live.py`, `test_notifications_flow.py`, `test_notification_channels_flow.py`, `test_reservation_failed_notification.py`, `test_health_alerting_flow.py`, `test_nats_consumer_configs_live.py`; `tests/contract/test_openapi_schema.py` | The health tests publish the event straight to `HERD_HEALTH` with a fresh `event_id` rather than driving the poller. The slow-receiver test binds a peer consumer and flakes on a stack other sessions use |
+| Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhook_signing_keys.py`, `test_signing_key_migration.py`, `test_webhooks_router_direct.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `services/common/tests/test_durable_consumer_runtime.py` (the shared consumer runtime); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in section 8.13 | In-memory SQLite, except `test_webhook_signing_keys.py`, which uses a file-backed SQLite database with a connection per session because its fan-out tests run two deliveries at once; upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
+| Functional (through the service API) | the httpx-against-the-app tests in `test_facade.py`, `test_webhooks.py`, `test_webhook_signing_keys.py`, and `services/notifications/tests/test_router.py`; `services/notifications/tests/test_functional_dispatch_path.py`; each service's `test_nats_connect_real_client.py` (the real NATS client against a closed port, then a listener on it, with `/health` asked through the app while the start is retried) | The facade's upstream is a stubbed transport; the secrets service is the in-memory `FakeSecretsService` of `services/integration/tests/conftest.py` |
+| Integration (running stack) | `tests/integration/test_v1_facade.py`, `test_webhooks_flow.py`, `test_webhook_slow_receiver_live.py`, `test_notifications_flow.py`, `test_notification_channels_flow.py`, `test_reservation_failed_notification.py`, `test_health_alerting_flow.py`, `test_nats_consumer_configs_live.py`, `test_consumer_start_retry_live.py`; `tests/contract/test_openapi_schema.py` | The health tests publish the event straight to `HERD_HEALTH` with a fresh `event_id` rather than driving the poller. The slow-receiver test binds a peer consumer and flakes on a stack other sessions use |
 | Stress and load | `tests/load/locustfile.py` (`NotificationUser`: unread count, list, preference reads and writes) | Nothing loads the facade, webhook fan-out, or the consumers |
 | Browser end-to-end | `tests/e2e/test_notifications_bell.py`, `tests/e2e/test_settings_page.py` | `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`) clicks mark read; nothing clicks delete in a browser; the facade and webhooks have no interface |
 
 Not run for this document: nothing here was checked against a running stack. The unit,
 functional, integration, contract, load, and browser suites were read, not run; only
 `tests/unit/` was run. The facade's generated OpenAPI document was compared with
-`docs/api/v1-openapi.json` by building the app in-process.
+`docs/api/v1-openapi.json` by building the app in-process. The shared consumer runtime
+(issue #1350) was written with its unit tests, both services' suites, and the real-client
+tests run; `tests/integration/test_consumer_start_retry_live.py` runs in CI's
+`integration` job, not on the host that wrote it.
 
 ## 13. Known limits and gaps
 

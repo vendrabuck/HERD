@@ -32,10 +32,14 @@ def test_ack_wait_at_the_minimum_loads():
 
 
 def test_consumer_module_derives_both_values_from_settings():
+    """The module takes ack_wait from settings and keeps no heartbeat cadence of
+    its own: the shared runtime derives it as heartbeat_interval of the ack_wait
+    it is handed (issue #1350), pinned in services/common/tests."""
     from app.config import settings
     from app.services import nats_consumer
 
     assert nats_consumer.NATS_ACK_WAIT_SECONDS == settings.nats_ack_wait_seconds
-    assert nats_consumer.NATS_HEARTBEAT_SECONDS == heartbeat_interval(
+    assert not hasattr(nats_consumer, "NATS_HEARTBEAT_SECONDS")
+    assert heartbeat_interval(nats_consumer.NATS_ACK_WAIT_SECONDS) < (
         nats_consumer.NATS_ACK_WAIT_SECONDS
     )
