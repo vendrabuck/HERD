@@ -21,11 +21,6 @@ RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
 COPY . .
 
-# Vite bakes VITE_* vars at build time. Accept it as a build arg so the
-# compose .env value reaches `npm run build` (defaults to false if unset).
-ARG VITE_AI_CHAT_ENABLED=false
-ENV VITE_AI_CHAT_ENABLED=${VITE_AI_CHAT_ENABLED}
-
 # Build identifier (issue #846), computed on the host by the Makefile and
 # passed through docker-compose.yml as HERD_BUILD/HERD_BUILD_DATE (mapped to
 # these VITE_-prefixed names here since only VITE_-prefixed vars are baked

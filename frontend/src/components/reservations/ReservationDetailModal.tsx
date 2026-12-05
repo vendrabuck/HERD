@@ -33,7 +33,7 @@ import { AIApplyConfirmModal } from "./AIApplyConfirmModal";
 import { AIAssistantTab } from "./AIAssistantTab";
 import { EditDevicesModal } from "./EditDevicesModal";
 import { PurposeCategoryTag } from "./PurposeCategoryTag";
-import type { PendingApply, ToolCall } from "@/types/ai.types";
+import type { PendingApply } from "@/types/ai.types";
 import type { DynamicRequestResponse, Reservation } from "@/types/reservation.types";
 
 const STATUS_COLORS: Record<string, string> = {
@@ -57,6 +57,11 @@ function groupDynamicRequests(
     counts.set(r.template_id, (counts.get(r.template_id) ?? 0) + 1);
   }
   return Array.from(counts.entries()).map(([templateId, count]) => ({ templateId, count }));
+}
+
+interface AssistantOwned<T> {
+  reservationId: string;
+  value: T;
 }
 
 interface Props {
@@ -85,11 +90,20 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const [activeTab, setActiveTab] = useState<Tab>("details");
   const [editDevicesOpen, setEditDevicesOpen] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
-  const [assistantQuestion, setAssistantQuestion] = useState("");
-  const [assistantAnswer, setAssistantAnswer] = useState("");
-  const [pendingApply, setPendingApply] = useState<PendingApply | null>(null);
-  const [assistantToolCalls, setAssistantToolCalls] = useState<ToolCall[]>([]);
-  const [assistantToolIterations, setAssistantToolIterations] = useState(0);
+  // The assistant's latest answer and pending apply, each with the reservation
+  // it belongs to. The modal stays mounted while closed, and a turn can end
+  // after its dialog closed: both are dropped when the open reservation changes
+  // or the dialog closes, and are shown only while their own reservation is open.
+  const [assistantAnswer, setAssistantAnswer] = useState<AssistantOwned<string> | null>(null);
+  const [pendingApply, setPendingApply] = useState<AssistantOwned<PendingApply> | null>(null);
+  const [assistantOwnerId, setAssistantOwnerId] = useState<string | null>(
+    snapshot?.id ?? null,
+  );
+  if (assistantOwnerId !== (snapshot?.id ?? null)) {
+    setAssistantOwnerId(snapshot?.id ?? null);
+    setAssistantAnswer(null);
+    setPendingApply(null);
+  }
   const cancel = useCancelReservation();
   const release = useReleaseReservation();
   const { data: aiStatus } = useAIStatus();
@@ -413,20 +427,29 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
           <ReservationStatusTab reservation={reservation} onUpdated={onClose} />
         )}
 
-        {/* AI Assistant tab */}
-        {activeTab === "assistant" && (
-          <AIAssistantTab
-            reservationId={reservation.id}
-            question={assistantQuestion}
-            setQuestion={setAssistantQuestion}
-            answer={assistantAnswer}
-            setAnswer={setAssistantAnswer}
-            setPendingApply={setPendingApply}
-            toolCalls={assistantToolCalls}
-            setToolCalls={setAssistantToolCalls}
-            toolIterations={assistantToolIterations}
-            setToolIterations={setAssistantToolIterations}
-          />
+        {/* AI Assistant tab. Unlike the other tabs it stays MOUNTED while the
+            dialog is open and is only hidden when another tab is active, so the
+            thread, a turn still streaming, and the conversation id survive a
+            tab switch (#1338). `hidden` is display:none: nothing inside is
+            focusable or in the accessibility tree. Mounting it sends nothing;
+            the first request is the user's first question. Closing the dialog
+            unmounts it: a reopened dialog shows an empty thread on the kept
+            conversation id. Keyed on the reservation, so another reservation
+            never shows this one's thread. */}
+        {aiStatus?.enabled && (
+          <div hidden={activeTab !== "assistant"} data-testid="assistant-panel">
+            <AIAssistantTab
+              key={reservation.id}
+              reservationId={reservation.id}
+              active={activeTab === "assistant"}
+              setAnswer={(text) =>
+                setAssistantAnswer({ reservationId: reservation.id, value: text })
+              }
+              setPendingApply={(p) =>
+                setPendingApply(p && { reservationId: reservation.id, value: p })
+              }
+            />
+          </div>
         )}
       </Modal>
 
@@ -439,10 +462,12 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         />
       )}
 
-      {pendingApply && (
+      {pendingApply && pendingApply.reservationId === reservation.id && (
         <AIApplyConfirmModal
-          pendingApply={pendingApply}
-          planText={assistantAnswer}
+          pendingApply={pendingApply.value}
+          planText={
+            assistantAnswer?.reservationId === reservation.id ? assistantAnswer.value : ""
+          }
           onClose={() => setPendingApply(null)}
         />
       )}

@@ -178,7 +178,7 @@ The `herd_common` helper list (database, CORS, token settings, pagination, `call
 - Backend: Python 3.12, FastAPI, SQLAlchemy 2.x async (asyncpg), Alembic, Postgres 16.
 - Config service build facts: its tests pin the `services/config/app/version.py` fields to `herd_common.version.VersionResponse` and fail on any `herd_common` import under `app/` (static AST check, since no host-side runtime test can see the container crash). In a container `importlib.metadata` reports the version installed at IMAGE BUILD time, not the mounted pyproject.
 - Poll floor (issue #880): the execution scheduler claims due rows once per tick, so the effective poll period is never below `HEALTH_POLL_SCHEDULER_TICK_SECONDS`; inventory's `MIN_POLL_INTERVAL_SECONDS` (the write-time 422) must equal execution's DEFAULT tick, pinned by `tests/unit/test_poll_floor_parity.py`.
-- `AIAssistantTabLegacy` is the DEFAULT render path despite its name (`VITE_AI_CHAT_ENABLED` defaults false), so it is not dead code.
+- The frontend has no build-time feature flags since issue #1338 removed the assistant's; the only `VITE_*` build args are the build identifier's (`VITE_HERD_BUILD`, `VITE_HERD_BUILD_DATE`).
 
 ## Compose settings wiring
 
