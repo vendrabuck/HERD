@@ -151,13 +151,17 @@ describe("ReservationDetailModal", () => {
   it("hides the AI assistant tab when the AI status is disabled", () => {
     renderModal();
     expect(screen.queryByText("AI Assistant")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("assistant-tab")).not.toBeInTheDocument();
   });
 
   it("shows the AI assistant tab and renders it when AI is enabled", () => {
     aiStatusMock.mockReturnValue({ data: { enabled: true } });
     renderModal();
+    // Mounted from the start but hidden until its tab is chosen (#1338).
+    expect(screen.getByTestId("assistant-panel")).toHaveAttribute("hidden");
     const assistantTabButton = screen.getByRole("button", { name: "AI Assistant", hidden: true });
     fireEvent.click(assistantTabButton);
+    expect(screen.getByTestId("assistant-panel")).not.toHaveAttribute("hidden");
     expect(screen.getByTestId("assistant-tab")).toBeInTheDocument();
   });
 

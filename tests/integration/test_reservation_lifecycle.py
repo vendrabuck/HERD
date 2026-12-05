@@ -105,3 +105,43 @@ async def test_release_reservation_returns_device_to_available(admin_client, fre
     device_resp = await admin_client.get(f"/inventory/devices/{fresh_device['id']}")
     assert device_resp.status_code == 200
     assert device_resp.json()["status"] == "AVAILABLE"
+
+
+def _as_utc(text: str) -> datetime:
+    """The instant an ISO 8601 time names, a value with no offset taken as UTC."""
+    value = datetime.fromisoformat(text)
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+@pytest.mark.parametrize("path", ["/reservations/", "/v1/reservations"])
+async def test_a_start_now_with_no_offset_is_booked_as_utc(admin_client, fresh_device, path):
+    """A start and end written with no offset name UTC instants (RES-CREATE-20): the
+    create takes the start-now path, reserves the device, and stores the instants,
+    through the interactive create and the v1 facade alike. This create answered 500
+    before reservations converted its times at the schema."""
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+    end = start + timedelta(hours=1)
+    body = {
+        "device_ids": [fresh_device["id"]],
+        "purpose": "naive start integration",
+        "start_time": start.replace(tzinfo=None).isoformat(),
+        "end_time": end.replace(tzinfo=None).isoformat(),
+    }
+    resp = await admin_client.post(path, json=body)
+    assert resp.status_code == 201, resp.text
+    res_id = resp.json()["id"]
+
+    try:
+        assert resp.json()["status"] == "ACTIVE", resp.json()
+        got = await admin_client.get(f"/reservations/{res_id}")
+        assert got.status_code == 200, got.text
+        assert (_as_utc(got.json()["start_time"]), _as_utc(got.json()["end_time"])) == (
+            start,
+            end,
+        )
+        device_resp = await admin_client.get(f"/inventory/devices/{fresh_device['id']}")
+        assert device_resp.status_code == 200
+        assert device_resp.json()["status"] == "RESERVED"
+    finally:
+        cancel = await admin_client.delete(f"/reservations/{res_id}")
+        assert cancel.status_code == 204, cancel.text

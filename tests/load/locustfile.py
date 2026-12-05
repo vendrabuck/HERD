@@ -60,6 +60,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import gevent
+import p95_budgets
 import urllib3
 from locust import HttpUser, between, constant, events, task
 from locust.clients import HttpSession
@@ -201,6 +202,8 @@ class ReservationUser(HerdUser):
                 "range_start": (now - timedelta(hours=12)).isoformat(),
                 "range_end": (now + timedelta(hours=12)).isoformat(),
             },
+            # One stats row, not one per time window (issue #1305).
+            name="/api/reservations/calendar",
         )
 
     @task(1)
@@ -328,7 +331,9 @@ class InventoryBrowser(HerdUser):
     def get_device_detail(self):
         if self._device_ids:
             device_id = self._device_ids[0]
-            self._auth_get(f"/api/inventory/devices/{device_id}")
+            self._auth_get(
+                f"/api/inventory/devices/{device_id}", name="/api/inventory/devices/[id]"
+            )
 
     @task(2)
     def list_templates(self):
@@ -488,17 +493,26 @@ class RoutedTopologyValidator(HerdUser):
         if create.status_code != 201:
             return
         self._topology_id = create.json()["id"]
-        self._auth_put(f"/api/cabling/topologies/{self._topology_id}", json={"canvas_data": canvas})
+        self._auth_put(
+            f"/api/cabling/topologies/{self._topology_id}",
+            json={"canvas_data": canvas},
+            name="/api/cabling/topologies/[id] [routed canvas]",
+        )
 
     def on_stop(self):
         if self._topology_id:
-            self._auth_delete(f"/api/cabling/topologies/{self._topology_id}")
+            self._auth_delete(
+                f"/api/cabling/topologies/{self._topology_id}", name="/api/cabling/topologies/[id]"
+            )
 
     @task
     def validate_routed_topology(self):
         if not self._topology_id:
             return
-        self._auth_post(f"/api/cabling/topologies/{self._topology_id}/validate")
+        self._auth_post(
+            f"/api/cabling/topologies/{self._topology_id}/validate",
+            name="/api/cabling/topologies/[id]/validate",
+        )
 
 
 class NotificationUser(HerdUser):
@@ -1151,7 +1165,9 @@ class LargeCanvasSaver(HerdUser):
 
     def on_stop(self):
         if self._topology_id:
-            self._auth_delete(f"/api/cabling/topologies/{self._topology_id}")
+            self._auth_delete(
+                f"/api/cabling/topologies/{self._topology_id}", name="/api/cabling/topologies/[id]"
+            )
 
     @task
     def save_large_canvas(self):
@@ -1169,6 +1185,60 @@ class LargeCanvasSaver(HerdUser):
                 resp.success()
             else:
                 resp.failure(f"HTTP {resp.status_code}, expected 200 for a large canvas save")
+
+
+# --- p95 latency budgets (issue #1305) ------------------------------------------
+#
+# `make test-load` passes `--p95-budgets p95_budgets.json`; then, when locust quits,
+# every row of that table is judged against the p95 locust kept for the whole run
+# (tests/load/p95_budgets.py has the rules and derives the table). A row over its
+# budget, or a budgeted row that recorded no requests, logs an error naming it and
+# sets the exit code to 1; a row with no budget is logged and passes. The verdict,
+# every row with its requests, p95, and budget, is also written next to the `--csv`
+# files as `<prefix>_p95_budgets.txt` when the run has a `--csv` prefix. Without the
+# option (the OIDC sign-in run, `make test-load-ui`, a hand-run locust) nothing is
+# judged. Request failures fail the run as before, whatever the budgets say: this
+# listener only ever sets the exit code to 1, never to 0.
+P95_BUDGETS_OPTION = "--p95-budgets"
+
+
+@events.init_command_line_parser.add_listener
+def _p95_budgets_option(parser, **kwargs):
+    parser.add_argument(
+        P95_BUDGETS_OPTION,
+        default="",
+        include_in_web_ui=False,
+        help="Judge each row's p95 against this budget table when locust quits (issue #1305)",
+    )
+
+
+@events.quitting.add_listener
+def _p95_budgets_quitting(environment, **kwargs):
+    options = environment.parsed_options
+    path = getattr(options, "p95_budgets", "") if options is not None else ""
+    if not path:
+        return
+    try:
+        table = p95_budgets.load_table(Path(path))
+    except (OSError, ValueError) as exc:
+        logger.error("p95 budgets: cannot read the table %s: %s", path, exc)
+        environment.process_exit_code = 1
+        return
+    verdict = p95_budgets.evaluate(table, p95_budgets.observed(environment.stats.entries))
+    for line in verdict.failure_lines():
+        logger.error(line)
+    for line in verdict.note_lines():
+        logger.info(line)
+    logger.info(verdict.summary())
+    csv_prefix = getattr(options, "csv_prefix", None)
+    if csv_prefix:
+        report = Path(f"{csv_prefix}_p95_budgets.txt")
+        try:
+            report.write_text(verdict.table())
+        except OSError as exc:
+            logger.error("p95 budgets: cannot write %s: %s", report, exc)
+    if verdict.failed:
+        environment.process_exit_code = 1
 
 
 # --- Single sign-on (ADR 0016 phase 5b, D12 level 4) ---------------------------

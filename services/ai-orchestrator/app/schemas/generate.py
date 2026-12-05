@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -79,6 +79,15 @@ class CommitElement(BaseModel):
     attrs: dict[str, Any] = Field(default_factory=dict)
 
 
+def _aware(dt: datetime) -> datetime:
+    """`dt` with a missing tzinfo taken as UTC; an aware value is left as it is.
+
+    A comparison-only helper (CONVENTIONS: sites that only make a naive value aware
+    before a comparison): it never converts, so it cannot overflow.
+    """
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
 class CommitRequest(BaseModel):
     topology_name: str = Field(..., min_length=1, max_length=200)
     purpose: str | None = Field(default=None, max_length=500)
@@ -94,8 +103,15 @@ class CommitRequest(BaseModel):
     @field_validator("end_time")
     @classmethod
     def end_after_start(cls, v: datetime, info: Any) -> datetime:
+        """Compare the instants, a time with no offset taken as UTC.
+
+        Only the comparison makes the values aware: the times are forwarded to
+        reservations as written, and reservations converts them (RES-CREATE-20).
+        Comparing the raw values raised TypeError, a 500, for a naive time paired
+        with an aware one.
+        """
         start = info.data.get("start_time")
-        if start and v <= start:
+        if start and _aware(v) <= _aware(start):
             raise ValueError("end_time must be after start_time")
         return v
 

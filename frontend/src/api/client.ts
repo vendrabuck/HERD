@@ -219,9 +219,11 @@ let refreshInFlight: Promise<string> | null = null;
  * A usable access token for a request that got a 401 while carrying
  * `failedAccess`. Every 401 of this tab that arrives while a refresh is in
  * flight waits for that same refresh; each is then retried once with its
- * result, or rejected with its error.
+ * result, or rejected with its error. Exported for the one request that cannot
+ * go through apiClient, the assistant's server-sent stream (`fetch`, since axios
+ * buffers); it must not grow a second refresh path.
  */
-function freshAccessToken(failedAccess: string | null, original: unknown): Promise<string> {
+export function freshAccessToken(failedAccess: string | null, original: unknown): Promise<string> {
   if (!refreshInFlight) {
     refreshInFlight = underRefreshLock(() => refreshOnce(failedAccess, original)).finally(() => {
       refreshInFlight = null;

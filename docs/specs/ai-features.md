@@ -839,9 +839,12 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_requires_auth`, `test_commit_forwards_user_jwt_to_upstream`)
 - **AI-COMMIT-2.** The body needs `topology_name` (1 to 200 characters), `start_time`,
   `end_time` strictly after it, at least one device, and a `purpose` of at most 500
-  characters; otherwise 422. \
-  Enforced in: `services/ai-orchestrator/app/schemas/generate.py` (`CommitRequest`, `end_after_start`, `devices_not_empty`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_missing_devices`, `test_commit_rejects_end_before_start`); `tests/integration/test_ai_commit_route.py` (`test_commit_missing_topology_name_rejected`)
+  characters; otherwise 422. The two times are compared as the instants they name, a time
+  with no offset taken as UTC as RES-CREATE-20 in `reservations.md` takes it, so a naive
+  time paired with an aware one is judged, never a 500, and both are forwarded to
+  reservations as written. \
+  Enforced in: `services/ai-orchestrator/app/schemas/generate.py` (`CommitRequest`, `end_after_start`, `_aware`, `devices_not_empty`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_missing_devices`, `test_commit_rejects_end_before_start`, `test_commit_compares_the_instants_whatever_the_forms`, `test_commit_forwards_the_times_as_written_whatever_the_forms`); `tests/integration/test_ai_commit_route.py` (`test_commit_missing_topology_name_rejected`)
 - **AI-COMMIT-3.** Before any write, every device's `config` is validated against the
   `connection_type` the request supplies; a missing config passes, and a config with no or
   an unregistered connection type, an unknown key, or a bad value answers 422 with nothing
@@ -949,7 +952,7 @@ and schedule a dry run of it; the user reviews the captured commands and confirm
 anything real is applied.
 
 **Surfaces.** User interface `frontend/src/components/reservations/AIAssistantTab.tsx`
-(and the default `AIAssistantTabLegacy.tsx`, section 8.12); routes
+(the streaming chat, the only assistant UI, section 8.12); routes
 `POST /reservations/{id}/assistant` and `POST /reservations/{id}/assistant/stream`; tools
 in `services/ai-orchestrator/app/services/tools.py`; persistence in
 `services/ai-orchestrator/app/services/conversation_repo.py`; background work
@@ -1729,8 +1732,7 @@ usable, renders proposals as reviewable ghost nodes, and turns structured refusa
 plain sentences.
 
 **Surfaces.** `frontend/src/api/ai.ts`, `frontend/src/api/recipes.ts`,
-`frontend/src/lib/errors.ts`, `frontend/src/config/featureFlags.ts`, and the components
-named in each rule.
+`frontend/src/lib/errors.ts`, and the components named in each rule.
 
 **Rules.**
 
@@ -1777,20 +1779,48 @@ named in each rule.
   reports `enabled`. \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`) \
   Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`hides the AI assistant tab when the AI status is disabled`, `shows the AI assistant tab and renders it when AI is enabled`)
-- **AI-UI-9.** `AIAssistantTabLegacy` is the default render path: unless the build sets
-  `VITE_AI_CHAT_ENABLED=true`, the tab is a single-shot form on the buffered route. \
-  Enforced in: `frontend/src/config/featureFlags.ts` (`AI_CHAT_ENABLED`); `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`); `frontend/src/components/reservations/AIAssistantTabLegacy.tsx` (`AIAssistantTabLegacy`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`submits the question and renders the answer`, `toasts on 503 and clears the prior answer`, `enforces the 4000-character question cap`)
-- **AI-UI-10.** The chat path streams, discards interim tokens on an `interim` status,
-  keeps the conversation id in sessionStorage per reservation and resends it, and resets
-  the thread on a 404 that mentions the conversation. \
-  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`ChatAssistant`, `sessionStorageKey`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`)
+- **AI-UI-9.** The AI Assistant tab is the multi-turn chat, the only assistant UI in the
+  browser (issue #1338 deleted the single-shot form and its build flag); every turn goes
+  through the streaming route, and the buffered route has no browser caller. Send stays
+  disabled for an empty or whitespace-only question, the question is cut at 4000
+  characters, Enter sends and Shift+Enter inserts a newline, and an answer that called
+  tools shows a collapsible panel naming each call with its argument summary, duration,
+  and error, and the iteration count; an answer that called none shows no panel. One turn
+  at a time in a dialog: while a turn streams the input, Send, and Start new conversation
+  are disabled, and the submit handler refuses a second turn. A dialog reopened while the
+  previous one's turn still streams can ask on the same conversation. \
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `MAX_QUESTION_LENGTH`, `ChatBubble`, `turnInFlight`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `keeps Send disabled for an empty or whitespace-only question`, `enforces the 4000-character question cap`, `sends with Enter and leaves Shift+Enter to the text box`, `renders the tool-calls panel with name, args, duration, error, and iterations badge`, `shows no tool-calls panel when the answer called no tools`, `disables the input and Start new conversation while a turn streams`, `refuses a second turn while one streams, even from an Enter that reaches the handler`)
+- **AI-UI-10.** The chat streams, discards interim tokens on an `interim` status, keeps
+  the conversation id in sessionStorage per reservation and resends it, sends none on the
+  first turn and after Start new conversation, and resets the thread and forgets the id
+  on a 404 that mentions the conversation. The tab stays mounted while the reservation
+  dialog is open (one instance per reservation) and is hidden (`hidden`, so nothing in
+  it is focusable or in the accessibility tree) when another tab is active, so the thread, a turn still streaming,
+  and the conversation id survive a tab switch; mounting it sends no request. Closing the
+  dialog unmounts it: a reopened dialog shows an empty thread with the kept conversation
+  id under the input, and its next turn resends that id. Showing the tab again scrolls
+  the thread to the latest message. A turn stores the id it ends with only while
+  sessionStorage still holds the id it held when the turn was sent (compare and set), so a
+  turn still streaming when the dialog closed cannot bring back a conversation the
+  reopened tab reset, or replace one that tab started since; the tab that sent the turn,
+  while still open, takes the id either way. The next turn sends the tab's id, else the
+  stored one, read at send time, so an id such a turn stored after the reopened tab
+  mounted is resent too; the label under the input and Start new conversation use the
+  same choice, read at each render, so until the tab next renders (a keystroke, or
+  showing the tab) the label can still say a new conversation will start. \
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `sessionStorageKey`, `storedConversationId`, `resetConversation`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`assistant-panel`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`, `keeps the conversation id per reservation across a remount and resends it`, `sends no conversation_id on the first turn or on the turn after Start new conversation`, `starts a fresh conversation after a 404 that names the conversation`, `continues a conversation whose id was stored after this tab mounted`, `keeps a reset conversation reset when an earlier mount's turn ends after Start new conversation`, `keeps the conversation a reopened tab started when an earlier mount's turn ends later`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a turn that finished while another tab was active and continues its conversation`, `keeps the thread across a tab switch after an answer`, `hides the mounted assistant from keyboard and assistive technology until its tab is shown`, `never shows one reservation's thread on another`, `scrolls the thread to the latest message when the assistant tab is shown again`); `tests/e2e/test_ai_chat_multi_turn.py` (`test_chat_tab_renders_thread_and_input`); `tests/e2e/test_tier2_playwright.py` (`test_assistant_stream_token_by_token`)
 - **AI-UI-11.** A `pending_apply` in an answer, also on an incomplete turn, opens the
   review modal; its Confirm stays disabled until the dry-run job succeeds, and Cancel
-  cancels the dry-run job. \
+  cancels the dry-run job. The reservation dialog keeps the pending apply and the answer
+  with the id of the reservation whose turn produced them, drops both when the open
+  reservation changes or the dialog closes, and shows the review modal only while that
+  reservation's dialog is open: a turn that ends while the dialog is closed or shows
+  another reservation never opens its review modal, then or later; one that ends while
+  its own reservation's dialog is open, a reopened one included, opens it. \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`AIApplyConfirmModal`); `frontend/src/components/reservations/AIApplyConfirmModal.tsx` (`AIApplyConfirmModal`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`surfaces pending_apply up to the parent`, `still opens the confirmation modal from pending_apply on an incomplete turn (issue #871)`, `forwards pending_apply to the parent when the assistant scheduled a dry-run`); `frontend/src/test/components/AIApplyConfirmModal.test.tsx` (`disables Confirm until the dry-run succeeds`, `Confirm POSTs to the confirm endpoint and closes`, `Cancel button cancels the dry-run job and closes`, `shows the transcript with simulated badges once the dry-run succeeds`)
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`surfaces pending_apply up to the parent`, `still opens the confirmation modal from pending_apply on an incomplete turn (issue #871)`, `hands each answer and its pending_apply to the parent, null when the answer has none`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a dry run in the dialog of the reservation whose turn scheduled it`, `never shows a turn's dry run in another reservation's dialog, or after its own reopens`); `frontend/src/test/components/AIApplyConfirmModal.test.tsx` (`disables Confirm until the dry-run succeeds`, `Confirm POSTs to the confirm endpoint and closes`, `Cancel button cancels the dry-run job and closes`, `shows the transcript with simulated badges once the dry-run succeeds`)
 - **AI-UI-12.** The drivers page shows "Draft with AI" only when the status reports both
   `enabled` and `recipe_authoring`. \
   Enforced in: `frontend/src/pages/admin/DriversPage.tsx` (`DriversPage`) \
@@ -1821,10 +1851,9 @@ named in each rule.
   label saying it needs admin or a manage grant on each device (execution's rule). \
   Enforced in: `frontend/src/components/topology-editor/AICommitDialog.tsx` (`CommitForm`) \
   Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`defaults the window to one to five hours from now`, `offers Apply device configs only when a resolved device has a non-empty config`)
-- **AI-UI-18.** The legacy tab never sends a `conversation_id`, so each question starts a
-  new conversation on the server. \
-  Enforced in: `frontend/src/components/reservations/AIAssistantTabLegacy.tsx` (`AIAssistantTabLegacy`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTabLegacy.test.tsx` (`never sends a conversation_id, so each question starts a new conversation`)
+- **AI-UI-18.** Withdrawn (issue #1338): it described the single-shot tab, which never
+  sent a conversation id; that tab was deleted, and when the chat sends or omits the id
+  is AI-UI-10.
 - **AI-UI-19.** On a `topology_mixed_types` 422 the generate dialog shows the server's
   message and one `TYPE: template, template` line per type; `topologyMixedTypesDetail`
   narrows only a 422 whose detail has `error: topology_mixed_types`, a string `message`,
@@ -1832,6 +1861,21 @@ named in each rule.
   string lists `roles` and `templates` (issue #1406). \
   Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`topologyMixedTypesDetail`, `formatMixedTypesDetail`) \
   Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`names the templates per type on the mixed-types 422 (#1038)`); `frontend/src/test/lib/errors.test.ts` (`narrows the structured 422 body`, `returns null for the unconnectable 422 and a plain string`, `renders the message then one line per type`, `the AI narrowers check every entry they format (issue #1406)`)
+- **AI-UI-20.** A turn the assistant refuses before the stream opens shows one sentence in
+  an error bubble and the same sentence in a toast, and starts no conversation: 503 `AI
+  feature is not configured`, 404 `Reservation not found` (or, when the detail mentions
+  the conversation, the AI-UI-10 reset with `Conversation expired; starting a new one`),
+  429 and 422 and 502 the server's detail (else `Daily AI limit reached`, `Question was
+  rejected`, `Assistant failed`), 504 `Assistant timed out; try again`, and any other
+  status, a 413 included, `Failed to ask the assistant`. A 401 is first handled as
+  apiClient handles one: the client's single-flight session refresh (`freshAccessToken`,
+  shared with every other request of the tab) and ONE retry of the turn with the new
+  token. A second 401 fails the turn with no further refresh, and a failed refresh fails
+  it as well, ending the session the way it ends for every other call (a refused
+  refresh signs the session out; any other refresh failure keeps the tokens); either
+  way the turn shows `Failed to ask the assistant`. \
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`, `streamReservationAssistant`); `frontend/src/api/client.ts` (`freshAccessToken`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `starts a fresh conversation after a 404 that names the conversation`, `refreshes an expired session once and shows the answer`); `frontend/src/test/api/aiStream.test.ts` (`refreshes once on a 401 and retries the stream with the new token`, `shares one refresh between two streams that both got a 401`, `signs the session out and fails the turn with the 401 when the refresh is refused`, `keeps the tokens and fails the turn when the refresh errors without a refusal`, `retries at most once: a second 401 fails the turn with no second refresh`, `does not refresh on any other refusal`)
 
 **Out of scope.** The Purpose Review page and the Classify now button are reservations
 callers (`reservations.md`, RES-PURPOSE-9 to RES-PURPOSE-15).
@@ -2023,7 +2067,6 @@ has the full list.
 | `AI_PURPOSE_CLASSIFICATION_ENABLED` | `false` | Purpose routes |
 | `AI_PURPOSE_INCLUDE_TRANSCRIPTS` | `true` | Transcripts in the end pass |
 | `INTERNAL_API_TOKEN` | empty | Token for validate-package and the internal purpose route |
-| `VITE_AI_CHAT_ENABLED` (frontend build) | `false` | Chat UI instead of the legacy single-shot tab |
 
 Fixed in code, not configurable: the status probe cache (30 s); the inventory and seed HTTP
 timeouts (15 s); the seed gather deadline (30 s); the pathfind chunk (200) and timeout
@@ -2040,7 +2083,7 @@ the upload read chunk (64 KiB).
 | Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
 | Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_generate_uploads.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
 | Stress and load | None | No locust task calls an AI route or uploads an archive. The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
-| Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack the dialog tests run, the classify test asserts the mock's category exactly, and the chat and stream tests need a frontend built with `VITE_AI_CHAT_ENABLED` (off in CI and the nightly) |
+| Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
 | Measurement | `tests/ai_eval/` (`make ai-eval`) | Opt-in, in no gate (AI-EVAL-1) |
 
 The service's provider classes and AIClient are also driven against the mock module itself,
@@ -2162,9 +2205,11 @@ AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18.)
   default and refused at the route or dispatch boundary when off (AI-WRITE-1, AI-RECIPE-1,
   AI-PURPOSE-1, AI-DOCS-9): issue #113's discipline, recorded in the comments in
   `services/ai-orchestrator/app/config.py`.
-- The legacy single-shot assistant tab is the default render path (AI-UI-9): the
-  `VITE_AI_CHAT_ENABLED` row in [ENV_VARS.md](../ENV_VARS.md) and the comment in
-  `frontend/src/config/featureFlags.ts`.
+- The multi-turn chat is the only assistant UI, for every operator, and a reopened
+  reservation dialog shows an empty thread on the kept conversation id: there is no
+  route that returns a conversation's history (AI-UI-9, AI-UI-10). The owner decision
+  on issue #1338, which deleted the single-shot form and its build flag rather than keep
+  the form under an honest name.
 
 Where the AI guides, docstrings, or UI text disagree with the code, the rules above
 describe the code; issue #1041 corrected every disagreement found when this document was
