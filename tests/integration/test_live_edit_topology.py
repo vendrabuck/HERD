@@ -110,8 +110,8 @@ async def test_owner_can_edit_canvas_of_reserved_topology(admin_client, fresh_de
     that has their own live reservation.
 
     Build a connected, reachable topology (real cable between the two devices),
-    reserve it, then have the owner re-PUT the same canvas. The reservation lock
-    only blocks *other* users, so the owner's edit returns 200.
+    reserve it, then have the owner re-PUT the canvas with one node moved. The
+    reservation lock only blocks *other* users, so the owner's edit returns 200.
     """
     devices = await fresh_devices(2)
     a_id, b_id = devices[0]["id"], devices[1]["id"]
@@ -128,9 +128,11 @@ async def test_owner_can_edit_canvas_of_reserved_topology(admin_client, fresh_de
 
         # Owner re-edits the canvas while the reservation is live: allowed.
         edited = _canvas_with_edge(a_id, b_id)
-        # Edit a node-level field, not a device field: cabling reduces data.device
-        # to its allowlist before comparing, so a device-only tweak is a no-op.
-        edited["nodes"][0]["data"]["label"] = "owner-edited"
+        # Move a node: a change cabling's save projection keeps (TOPO-STRIP-4), so
+        # the lock is consulted and the carve-out is what lets it through. A
+        # device field or a device node's label is load-derived and dropped by
+        # the projection (issue #1658), so an edit there would never reach the lock.
+        edited["nodes"][0]["position"] = {"x": 40, "y": 0}
         resp = await _set_canvas(admin_client, topology_id, edited)
         assert resp.status_code == 200, (
             f"owner carve-out must allow the edit, got {resp.status_code}: {resp.text}"
@@ -171,8 +173,8 @@ async def test_non_owner_canvas_edit_of_reserved_topology_is_blocked_409(
         # The topology creator (intuser), who does NOT own the reservation, tries
         # to change the wiring: blocked by the reservation lock.
         edited = _canvas_with_edge(a_id, b_id)
-        # Node-level edit for the same reason as the owner test above.
-        edited["nodes"][1]["data"]["label"] = "creator-edited"
+        # A node move, for the same reason as the owner test above.
+        edited["nodes"][1]["position"] = {"x": 40, "y": 0}
         resp = await _set_canvas(user_client, topology_id, edited)
         assert resp.status_code == 409, (
             f"canvas edit by a non-reservation-owner must 409, got {resp.status_code}: {resp.text}"

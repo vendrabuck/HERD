@@ -170,10 +170,13 @@ for the initial creation.
 On first run:
 
 ```bash
-cp .env.example .env
-# Edit .env and set SUPERADMIN_EMAIL, SUPERADMIN_USERNAME, SUPERADMIN_PASSWORD
+make init   # creates .env; seeds admin@localhost and admin, prints the generated password once
 make up
 ```
+
+To choose the three values yourself, `cp .env.example .env` and set `SUPERADMIN_EMAIL`,
+`SUPERADMIN_USERNAME`, and `SUPERADMIN_PASSWORD` before `make up` (`make init` then
+fills the rest and leaves values you set alone).
 
 After the stack is running, log in as the superadmin through the normal login endpoint:
 
