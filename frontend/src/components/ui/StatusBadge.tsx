@@ -39,6 +39,12 @@ const STATUS_COLORS: Record<string, string> = {
   aborted: "bg-amber-100 text-amber-800",
   failed: "bg-red-100 text-red-800",
   running: "bg-gray-100 text-gray-600",
+
+  // API token state (issue #1330), derived on the client by apiTokenStatus in
+  // lib/apiTokens.ts, so the keys carry a prefix and the page passes a label.
+  TOKEN_ACTIVE: "bg-green-100 text-green-800",
+  TOKEN_EXPIRED: "bg-amber-100 text-amber-800",
+  TOKEN_REVOKED: "bg-gray-100 text-gray-600",
 };
 
 const FALLBACK = "bg-gray-100 text-gray-600";
