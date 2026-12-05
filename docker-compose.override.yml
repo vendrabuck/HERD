@@ -199,9 +199,11 @@ services:
     # from another machine, forward the port over ssh
     # (`ssh -L 7900:127.0.0.1:7900 <host>`, then open http://localhost:7900).
     # tests/unit/test_compose_ports.py pins every port this file publishes.
+    # The host ports are HERD_SELENIUM_PORT and HERD_SELENIUM_VNC_PORT, so an
+    # extra stack (`make stack-up`) runs its own Grid beside this one.
     ports:
-      - "127.0.0.1:4444:4444"
-      - "127.0.0.1:7900:7900"
+      - "127.0.0.1:${HERD_SELENIUM_PORT:-4444}:4444"
+      - "127.0.0.1:${HERD_SELENIUM_VNC_PORT:-7900}:7900"
     shm_size: 2g
     # The image's own Grid readiness probe; `make test-e2e` recreates this
     # service with --wait so pytest starts only once the Grid answers.

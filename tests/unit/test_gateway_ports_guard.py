@@ -29,7 +29,13 @@ These tests pin both fixes without a stack and without a Docker daemon:
   derives GATEWAY_HOST from the environment or `.env` the way compose does,
   `make gateway-url` prints it, and the guard's remedies, the `make logs` note,
   the `make everything` banner, the gate's health wait, and the load test's
-  host all name it, proven through real `make` with a scratch `.env`.
+  host all name it, proven through real `make` with a scratch `.env`;
+- the gateway's host ports are HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT
+  (default 80 and 443): the guard asks Docker about exactly the two ports THIS
+  stack is about to bind, so a stack on other ports beside a holder of 80 and 443
+  starts and a second stack on the same ports is refused; the Makefile reads both
+  from the environment or `.env` as it reads the bind, passes them to both guards,
+  and GATEWAY_URL (so every exported harness URL) carries a non-default HTTPS port.
 """
 
 import os
@@ -58,7 +64,27 @@ HAS_MAKE = shutil.which("make") is not None
 
 # Every variable that steers the derived gateway address. A shell (or a parent
 # `make test-root`, which exports the last two) must not leak them into a test.
-GATEWAY_ENV = ("HERD_GATEWAY_BIND", "HERD_GATEWAY_HOST", "HERD_BASE_URL", "E2E_HOST_BASE_URL")
+GATEWAY_ENV = (
+    "HERD_GATEWAY_BIND",
+    "HERD_GATEWAY_HOST",
+    "HERD_BASE_URL",
+    "E2E_HOST_BASE_URL",
+    "HERD_GATEWAY_HTTP_PORT",
+    "HERD_GATEWAY_HTTPS_PORT",
+    "HERD_GATEWAY_DASHBOARD_PORT",
+    "POSTGRES_PORT",
+    "HERD_NATS_PORT",
+    "HERD_NATS_MONITOR_PORT",
+    "HERD_SELENIUM_PORT",
+    "HERD_SELENIUM_VNC_PORT",
+    "NATS_URL_HOST",
+    "SELENIUM_HUB",
+    "STACK",
+    "STACK_PORT_BASE",
+    "COMPOSE_FILE",
+    "CORS_ORIGINS",
+    "HERD_E2E_ARTIFACT_DIR",
+)
 BOUND = "192.0.2.10"  # TEST-NET-1, never a real host
 
 
@@ -348,7 +374,71 @@ def test_empty_project_name_fails_closed(tmp_path):
 
 def test_script_header_states_the_two_port_scope():
     header = SCRIPT.read_text().split("set -u", 1)[0]
-    assert "Only host ports 80 and 443 are checked, by design" in header
+    assert "Only this stack's two gateway host ports are checked, by" in header
+    assert "HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT" in header
+
+
+def _asked_ports(tmp_path: Path) -> list[str]:
+    asked = (tmp_path / "stub" / "ps.log").read_text().splitlines()
+    return sorted(a.split("--filter publish=")[1].split()[0] for a in asked)
+
+
+@pytest.mark.parametrize(
+    ("variables", "asked"),
+    [
+        ({}, ["443", "80"]),
+        ({"HERD_GATEWAY_HTTP_PORT": "", "HERD_GATEWAY_HTTPS_PORT": ""}, ["443", "80"]),
+        (
+            {"HERD_GATEWAY_HTTP_PORT": "10080", "HERD_GATEWAY_HTTPS_PORT": "10443"},
+            ["10080", "10443"],
+        ),
+        ({"HERD_GATEWAY_HTTPS_PORT": "8443"}, ["80", "8443"]),
+        ({"HERD_GATEWAY_HTTP_PORT": "65535", "HERD_GATEWAY_HTTPS_PORT": "1"}, ["1", "65535"]),
+    ],
+)
+def test_the_ports_asked_about_are_this_stacks_gateway_ports(tmp_path, variables, asked):
+    env, _ = _stub_docker(tmp_path, {})
+    env.update(variables)
+    result = _run_script(env, "herd-public")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _asked_ports(tmp_path) == asked
+
+
+def test_a_stack_on_other_ports_starts_beside_the_holder_of_80_and_443(tmp_path):
+    rows = [("herd-public-gate", "herd-public-gate-traefik-1")]
+    env, _ = _stub_docker(tmp_path, {"80": rows, "443": rows})
+    env.update(HERD_GATEWAY_HTTP_PORT="10080", HERD_GATEWAY_HTTPS_PORT="10443")
+    result = _run_script(env, "herd-lanestack")
+    assert result.returncode == 0, result.stdout
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize("held", ["10080", "10443"])
+def test_a_second_stack_on_the_same_ports_is_refused_with_its_url(tmp_path, held):
+    env, _ = _stub_docker(tmp_path, {held: [("herd-one-gate", "t")]})
+    env.update(
+        HERD_GATEWAY_HTTP_PORT="10080",
+        HERD_GATEWAY_HTTPS_PORT="10443",
+        HERD_GATEWAY_HOST=BOUND,
+    )
+    result = _run_script(env, "herd-two")
+    assert result.returncode == 1
+    out = result.stdout
+    assert "another stack already publishes host port 10080 or 10443." in out
+    assert "Held by compose project herd-one-gate." in out
+    assert f"use it as is at https://{BOUND}:10443, or" in out
+    assert "port 80 " not in out and "443." not in out.replace("10443.", "")
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "080", "65536", "123456", "-1", "80 443", "8o", " 80"])
+@pytest.mark.parametrize("variable", ["HERD_GATEWAY_HTTP_PORT", "HERD_GATEWAY_HTTPS_PORT"])
+def test_a_port_that_is_not_a_port_number_is_a_usage_error(tmp_path, variable, bad):
+    env, _ = _stub_docker(tmp_path, {})
+    env[variable] = bad
+    result = _run_script(env, "herd-public")
+    assert result.returncode == 2
+    assert "Not a host port number" in result.stderr
+    assert not (tmp_path / "stub" / "ps.log").exists()
 
 
 # -- the Makefile wiring ------------------------------------------------------
@@ -882,3 +972,142 @@ def test_compose_renders_the_project_into_the_traefik_flags(tmp_path, project):
         == f"Label(`com.docker.compose.project`,`{project}`)"
     )
     assert _flag(command, "providers.docker.network") == f"{project}_herd-net"
+
+
+# -- the gateway's host ports (a second stack) ---------------------------------
+
+
+def test_both_guards_pass_this_stacks_gateway_ports():
+    for target in ("_assert-gateway-ports-free", "_assert-gate-ports-free"):
+        _, recipe = _rule(target)
+        text = "\n".join(recipe)
+        assert 'HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)"' in text, target
+        assert 'HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)"' in text, target
+
+
+PORTS_DOTENV = (
+    f"HERD_GATEWAY_BIND={BOUND}\nHERD_GATEWAY_HTTP_PORT=10080\nHERD_GATEWAY_HTTPS_PORT=10443\n"
+)
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_up_on_other_ports_starts_beside_a_gate_on_80_and_443_through_real_make(tmp_path):
+    root = _checkout(tmp_path, "herd-public", dotenv=PORTS_DOTENV)
+    rows = [("herd-public-gate", "t")]
+    env, calls = _stub_docker(tmp_path, {"80": rows, "443": rows}, compose_name="herd-public")
+    result = _make(root, "up", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _ran_up(calls)
+    assert _asked_ports(tmp_path) == ["10080", "10443"]
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize("target", ["up", "_master-stack-up"])
+def test_a_holder_of_this_stacks_ports_is_refused_through_real_make(tmp_path, target):
+    root = _checkout(tmp_path, "herd-public", dotenv=PORTS_DOTENV)
+    env, calls = _stub_docker(
+        tmp_path, {"10443": [("herd-other-gate", "t")]}, compose_name="herd-public"
+    )
+    result = _make(root, target, env)
+    assert result.returncode != 0
+    assert "another stack already publishes host port 10080 or 10443." in result.stdout
+    assert f"https://{BOUND}:10443" in result.stdout
+    assert not _ran_up(calls), _calls(calls)
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("dotenv", "environment", "expected"),
+    [
+        (None, {}, "https://localhost"),
+        ("HERD_GATEWAY_HTTPS_PORT=443\n", {}, "https://localhost"),
+        ("HERD_GATEWAY_HTTPS_PORT=\n", {}, "https://localhost"),
+        ("HERD_GATEWAY_HTTPS_PORT=8443\n", {}, "https://localhost:8443"),
+        ("HERD_GATEWAY_HTTP_PORT=8080\n", {}, "https://localhost"),
+        (PORTS_DOTENV, {}, f"https://{BOUND}:10443"),
+        (
+            f"HERD_GATEWAY_BIND={BOUND}\nexport HERD_GATEWAY_HTTPS_PORT='9443'  # x\n",
+            {},
+            f"https://{BOUND}:9443",
+        ),
+        (
+            "HERD_GATEWAY_HTTPS_PORT=8443\nHERD_GATEWAY_HTTPS_PORT=9443\n",
+            {},
+            "https://localhost:9443",
+        ),
+        (
+            "HERD_GATEWAY_HTTPS_PORT=8443\n",
+            {"HERD_GATEWAY_HTTPS_PORT": "7443"},
+            "https://localhost:7443",
+        ),
+        ("HERD_GATEWAY_HTTPS_PORT=8443\n", {"HERD_GATEWAY_HTTPS_PORT": ""}, "https://localhost"),
+        (
+            "HERD_GATEWAY_HTTPS_PORT=8443\n",
+            {"HERD_GATEWAY_HTTPS_PORT": "443", "HERD_GATEWAY_BIND": "0.0.0.0"},
+            "https://localhost",
+        ),
+    ],
+)
+def test_gateway_url_carries_a_non_default_https_port(tmp_path, dotenv, environment, expected):
+    """The URL derivation table: the HTTPS port is read like the bind (environment
+    first, else the last `.env` line; empty means 443) and appears in the URL only
+    when it is not 443. The HTTP port never does: every harness speaks HTTPS."""
+    root = _checkout(tmp_path, "herd-public", dotenv=dotenv)
+    env, calls = _stub_docker(tmp_path, {})
+    env.update(environment)
+    result = _make(root, "gateway-url", env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected + "\n"
+    assert _calls(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("dotenv", "environment", "expected"),
+    [
+        (
+            None,
+            {},
+            "https://localhost/api|https://localhost|nats://localhost:4222"
+            "|http://localhost:4444/wd/hub|5433",
+        ),
+        (
+            f"{PORTS_DOTENV}HERD_NATS_PORT=14222\nHERD_SELENIUM_PORT=14444\nPOSTGRES_PORT=15433\n",
+            {},
+            f"https://{BOUND}:10443/api|https://{BOUND}:10443|nats://localhost:14222"
+            "|http://localhost:14444/wd/hub|15433",
+        ),
+        (
+            "HERD_NATS_PORT=14222\nPOSTGRES_PORT=15433\n",
+            {"NATS_URL_HOST": "nats://elsewhere:1", "SELENIUM_HUB": "http://hub/wd/hub"},
+            "https://localhost/api|https://localhost|nats://elsewhere:1|http://hub/wd/hub|15433",
+        ),
+        ("POSTGRES_PORT=15433\n", {"POSTGRES_PORT": "25433"}, None),
+    ],
+)
+def test_host_side_clients_follow_their_port_variables(tmp_path, dotenv, environment, expected):
+    """HERD_BASE_URL and E2E_HOST_BASE_URL follow the HTTPS port; NATS_URL_HOST (the
+    integration suite's broker), SELENIUM_HUB (the e2e WebDriver), and the
+    Postgres-live phase's POSTGRES_HOST_PORT follow theirs; an exported client URL
+    still wins, and POSTGRES_PORT from the environment beats `.env` as in compose."""
+    root = _checkout(tmp_path, "herd-public", dotenv=dotenv)
+    env, _ = _stub_docker(tmp_path, {})
+    env.update(environment)
+    out = _print_make(
+        root,
+        env,
+        '@printf \'%s|%s|%s|%s|%s\\n\' "$$HERD_BASE_URL" "$$E2E_HOST_BASE_URL" '
+        '"$$NATS_URL_HOST" "$$SELENIUM_HUB" "$(POSTGRES_HOST_PORT)"',
+    )
+    if expected is None:
+        assert out.rsplit("|", 1)[1] == "25433\n"
+    else:
+        assert out == expected + "\n"
+
+
+def test_the_postgres_live_phase_takes_its_port_from_postgres_host_port():
+    _, recipe = _rule("_gate-pg-live-tests")
+    text = "\n".join(recipe)
+    assert "\tpgport=$(POSTGRES_HOST_PORT); \\" in recipe
+    assert "@127.0.0.1:$${pgport}/" in text
+    assert "POSTGRES_PORT=" not in text

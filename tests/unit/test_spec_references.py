@@ -128,6 +128,7 @@ ROOT_FILES = {
     "uv.lock",
     "docker-compose.yml",
     "docker-compose.override.yml",
+    "docker-compose.stack.yml",
     ".env.example",
 }
 

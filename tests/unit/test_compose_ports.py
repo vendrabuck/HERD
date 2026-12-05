@@ -19,10 +19,24 @@ Issue #1256 publishes Traefik's 80 and 443 on `${HERD_GATEWAY_BIND:-0.0.0.0}`,
 so an operator can serve the gateway on one host address only. Those two
 entries must carry exactly that host, and no other port entry in either file may
 use the knob (it would let one setting widen a loopback-only port).
+
+Every HOST port any compose file publishes is a variable (so a second stack can
+run beside the first on ports of its own, `make stack-up`): PUBLISHED_PORTS below
+names, for each (file, service, container port), its host address, its variable,
+and its default, the port the entry published before it had a variable. Checked
+three ways: the files' text holds exactly those entries, each host port written
+`${VAR:-default}` and no entry outside the table; `docker compose config` of every
+compose-file combination the Makefile uses, with no variable set, publishes exactly
+the defaults and renders the same configuration as a copy of the files in which
+each port variable is replaced by its default (the files as they were before the
+variables); and with every variable set, only the published ports change. The
+container ports and the host addresses never take a variable here (Postgres, NATS,
+the dashboard, and Selenium stay literally on 127.0.0.1).
 """
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -210,16 +224,16 @@ def test_base_compose_still_publishes_traefik_http_and_https():
 
 def test_traefik_http_and_https_publish_on_the_gateway_bind_knob():
     """Issue #1256: both gateway entries carry exactly ${HERD_GATEWAY_BIND:-0.0.0.0}
-    as their host address, publish the same host port as the container port, and
-    are the only Traefik entries for 80 and 443."""
+    as their host address, publish on the gateway port variables whose defaults
+    are the container ports, and are the only Traefik entries for 80 and 443."""
     gateway = sorted(
         binding
         for binding in map(_host_binding, _traefik_ports(BASE_COMPOSE))
         if binding[2] in {"80", "443"}
     )
     assert gateway == [
-        (GATEWAY_BIND_HOST, "443", "443"),
-        (GATEWAY_BIND_HOST, "80", "80"),
+        (GATEWAY_BIND_HOST, "${HERD_GATEWAY_HTTPS_PORT:-443}", "443"),
+        (GATEWAY_BIND_HOST, "${HERD_GATEWAY_HTTP_PORT:-80}", "80"),
     ]
 
 
@@ -452,3 +466,272 @@ def test_override_merge_tags_load_and_are_still_checked():
     )
     services = _service_ports_from_text(text)
     assert _wide_bindings(services, set()) == [("traefik", "0.0.0.0", "8080", "8080")]
+
+
+# -- every published host port is a variable (a second stack, `make stack-up`) --
+
+LDAP_COMPOSE = REPO_ROOT / "infra" / "ldap-test" / "docker-compose.yml"
+OIDC_COMPOSE = REPO_ROOT / "infra" / "oidc-test" / "docker-compose.yml"
+NOS_COMPOSE = REPO_ROOT / "infra" / "nos-test" / "docker-compose.yml"
+AI_MOCK_COMPOSE = REPO_ROOT / "docker-compose.ai-mock.yml"
+STACK_MARKER_COMPOSE = REPO_ROOT / "docker-compose.stack.yml"
+MAKEFILE = REPO_ROOT / "Makefile"
+
+# (file, service, container port) to (host address as written, port variable,
+# default host port). The default is the literal port the entry published before
+# it had a variable; a stack started with no variable set publishes exactly these.
+PUBLISHED_PORTS: dict[tuple[str, str, str], tuple[str, str, int]] = {
+    ("docker-compose.yml", "traefik", "80"): (GATEWAY_BIND_HOST, "HERD_GATEWAY_HTTP_PORT", 80),
+    ("docker-compose.yml", "traefik", "443"): (
+        GATEWAY_BIND_HOST,
+        "HERD_GATEWAY_HTTPS_PORT",
+        443,
+    ),
+    ("docker-compose.yml", "traefik", "8080"): (
+        "127.0.0.1",
+        "HERD_GATEWAY_DASHBOARD_PORT",
+        8080,
+    ),
+    ("docker-compose.yml", "postgres", "5432"): ("127.0.0.1", "POSTGRES_PORT", 5433),
+    ("docker-compose.yml", "nats", "4222"): ("127.0.0.1", "HERD_NATS_PORT", 4222),
+    ("docker-compose.yml", "nats", "8222"): ("127.0.0.1", "HERD_NATS_MONITOR_PORT", 8222),
+    ("docker-compose.override.yml", "selenium", "4444"): (
+        "127.0.0.1",
+        "HERD_SELENIUM_PORT",
+        4444,
+    ),
+    ("docker-compose.override.yml", "selenium", "7900"): (
+        "127.0.0.1",
+        "HERD_SELENIUM_VNC_PORT",
+        7900,
+    ),
+    ("infra/ldap-test/docker-compose.yml", "ldap", "389"): (None, "HERD_TEST_LDAP_PORT", 389),
+    ("infra/oidc-test/docker-compose.yml", "dex", "5556"): (
+        GATEWAY_BIND_HOST,
+        "HERD_TEST_OIDC_PORT",
+        5556,
+    ),
+    ("infra/nos-test/docker-compose.yml", "srl", "22"): (None, "HERD_TEST_SRL_PORT", 2223),
+    ("infra/nos-test/docker-compose.yml", "frr", "22"): (None, "HERD_TEST_FRR_PORT", 2224),
+}
+
+_PORT_VARIABLE = re.compile(r"\$\{([A-Z][A-Z0-9_]*):-([0-9]+)\}")
+
+
+def _compose_files_with_ports() -> list[Path]:
+    """Every compose file in the repository root and under infra/, by structure."""
+    return sorted(
+        {*REPO_ROOT.glob("docker-compose*.yml"), *REPO_ROOT.glob("infra/*/docker-compose*.yml")}
+    )
+
+
+def _written_ports() -> dict[tuple[str, str, str], tuple[str | None, str]]:
+    """(file, service, container port) to (host address, host port) as written."""
+    found = {}
+    for path in _compose_files_with_ports():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        for service_name, ports in _all_service_ports(path).items():
+            for entry in ports:
+                host_ip, host_port, container_port = _host_binding(entry)
+                key = (relative, service_name, container_port)
+                assert key not in found, f"{key} is published twice"
+                found[key] = (host_ip, host_port)
+    return found
+
+
+def test_every_published_host_port_is_its_variable_with_the_old_port_as_default():
+    """Every port entry of every compose file is in PUBLISHED_PORTS, written as
+    `<host>:${VAR:-default}:<container>` with exactly the table's host, variable, and
+    default; and every table entry is still published (no stale row)."""
+    written = _written_ports()
+    expected = {
+        key: (host, f"${{{var}:-{default}}}")
+        for key, (host, var, default) in PUBLISHED_PORTS.items()
+    }
+    assert written == expected
+
+
+def test_each_port_variable_moves_one_entry_only():
+    """A variable shared by two entries would make two services claim one host port
+    on a second stack (or let one setting move a port nobody meant to move). The
+    test above holds the files to this table, so a duplicate here is one there."""
+    variables = [var for _, var, _ in PUBLISHED_PORTS.values()]
+    assert len(variables) == len(set(variables)), variables
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        (
+            "127.0.0.1:${HERD_NATS_PORT:-4222}:4222",
+            ("127.0.0.1", "${HERD_NATS_PORT:-4222}", "4222"),
+        ),
+        (
+            "${HERD_GATEWAY_BIND:-0.0.0.0}:${HERD_GATEWAY_HTTPS_PORT:-443}:443",
+            ("${HERD_GATEWAY_BIND:-0.0.0.0}", "${HERD_GATEWAY_HTTPS_PORT:-443}", "443"),
+        ),
+    ],
+)
+def test_host_binding_reads_a_variable_host_port(entry, expected):
+    assert _host_binding(entry) == expected
+
+
+def _makefile_value(name: str) -> str:
+    lines = [line for line in MAKEFILE.read_text().splitlines() if line.startswith(f"{name} := ")]
+    assert len(lines) == 1, (name, lines)
+    return lines[0].split(" := ", 1)[1]
+
+
+def _render_combinations() -> list[tuple[str, Path, list[str], bool]]:
+    """(label, project directory, compose files relative to the repository root,
+    whether the e2e profile is on) for every compose-file combination the Makefile
+    runs: `make prod` (the base file alone), `make up` and the gate's AI-mock switch
+    back (base plus override), the deciding stacks (TEST_STACK_COMPOSE_FILE), the
+    extra stack (STACK_COMPOSE_FILE), the e2e-profile variants that add Selenium,
+    and the three labs."""
+    test_stack = _makefile_value("TEST_STACK_COMPOSE_FILE").split(":")
+    assert _makefile_value("STACK_COMPOSE_FILE") == (
+        "$(TEST_STACK_COMPOSE_FILE):docker-compose.stack.yml"
+    )
+    combos = []
+    for label, files in (
+        ("prod", ["docker-compose.yml"]),
+        ("dev", ["docker-compose.yml", "docker-compose.override.yml"]),
+        ("test", test_stack),
+        ("stack", [*test_stack, "docker-compose.stack.yml"]),
+    ):
+        combos.append((label, REPO_ROOT, files, False))
+        if label != "prod":
+            combos.append((f"{label}+e2e", REPO_ROOT, files, True))
+    for lab in (LDAP_COMPOSE, OIDC_COMPOSE, NOS_COMPOSE):
+        combos.append((lab.parent.name, lab.parent, [lab.relative_to(REPO_ROOT).as_posix()], False))
+    return combos
+
+
+COMBINATIONS = _render_combinations()
+
+
+def _args(files: list[str], e2e: bool) -> list[str]:
+    args = [arg for f in files for arg in ("-f", str(REPO_ROOT / f))]
+    return [*args, "--profile", "e2e"] if e2e else args
+
+
+def _render(directory: Path, args: list[str], tmp_path: Path, variables: dict[str, str]):
+    """`docker compose config --format json` with an empty env file and an
+    environment holding only PATH, HOME, a dead DOCKER_HOST, and `variables`, so
+    neither a checkout's `.env` nor the caller's shell can reach the rendering."""
+    env_file = tmp_path / "empty.env"
+    env_file.write_text("")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "DOCKER_HOST": DEAD_DOCKER_HOST,
+        **variables,
+    }
+    result = subprocess.run(
+        [
+            REAL_DOCKER,
+            "compose",
+            "--env-file",
+            str(env_file),
+            "--project-directory",
+            str(directory),
+            "-p",
+            "herd-ports-test",
+            *args,
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=directory,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _published(rendered: dict) -> set[tuple[str, str, str | None, str]]:
+    return {
+        (name, str(p["target"]), p.get("host_ip"), str(p["published"]))
+        for name, svc in rendered["services"].items()
+        for p in svc.get("ports", [])
+    }
+
+
+def _devariabled_copy(tmp_path: Path, args: list[str]) -> list[str]:
+    """The same `-f` arguments, pointing at copies of the files in which every
+    `${VAR:-N}` of a port variable is replaced by its literal default N."""
+    variables = {var for _, var, _ in PUBLISHED_PORTS.values()}
+    copies = []
+    i = 0
+    while i < len(args):
+        if args[i] != "-f":
+            copies.append(args[i])
+            i += 1
+            continue
+        source = Path(args[i + 1])
+        text = source.read_text()
+
+        def literal(match: re.Match) -> str:
+            return match.group(2) if match.group(1) in variables else match.group(0)
+
+        copy = tmp_path / "literal" / f"{len(copies)}-{source.name}"
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text(_PORT_VARIABLE.sub(literal, text))
+        copies.extend(["-f", str(copy)])
+        i += 2
+    return copies
+
+
+@pytest.mark.skipif(not HAS_COMPOSE, reason="docker compose is not installed")
+@pytest.mark.parametrize(
+    ("label", "directory", "files", "e2e"), COMBINATIONS, ids=[c[0] for c in COMBINATIONS]
+)
+def test_defaults_render_exactly_the_configuration_of_the_literal_ports(
+    tmp_path, label, directory, files, e2e
+):
+    """With no variable set, every combination renders the same configuration as
+    copies of its files with each port variable replaced by its default (the files
+    as they were before the variables), and publishes exactly the defaults."""
+    args = _args(files, e2e)
+    rendered = _render(directory, args, tmp_path, {})
+    literal = _render(directory, _devariabled_copy(tmp_path, args), tmp_path, {})
+    assert rendered == literal
+    host_of = {GATEWAY_BIND_HOST: "0.0.0.0"}
+    expected = {
+        (service, container, host_of.get(host, host), str(default))
+        for (path, service, container), (host, _, default) in PUBLISHED_PORTS.items()
+        if path in files and service in rendered["services"]
+    }
+    assert expected, label
+    assert _published(rendered) == expected
+
+
+@pytest.mark.skipif(not HAS_COMPOSE, reason="docker compose is not installed")
+@pytest.mark.parametrize(
+    ("label", "directory", "files", "e2e"), COMBINATIONS, ids=[c[0] for c in COMBINATIONS]
+)
+def test_setting_every_port_variable_moves_only_the_published_ports(
+    tmp_path, label, directory, files, e2e
+):
+    """Every variable set to a distinct port: each entry publishes its variable's
+    value, and the configuration with the ports removed is unchanged."""
+    moved = {var: str(20000 + i) for i, (_, var, _) in enumerate(PUBLISHED_PORTS.values())}
+    args = _args(files, e2e)
+    plain = _render(directory, args, tmp_path, {})
+    changed = _render(directory, args, tmp_path, moved)
+    by_entry = {
+        (service, container): moved[var]
+        for (_, service, container), (_, var, _) in PUBLISHED_PORTS.items()
+    }
+    published = _published(changed)
+    assert published, label
+    for service, container, _host, port in published:
+        assert port == by_entry[(service, container)], (service, container, port)
+    for config in (plain, changed):
+        for svc in config["services"].values():
+            svc.pop("ports", None)
+    assert plain == changed

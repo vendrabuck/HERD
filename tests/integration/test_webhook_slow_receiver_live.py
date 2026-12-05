@@ -31,6 +31,7 @@ import asyncio
 import json
 import os
 import socket
+from urllib.parse import urlsplit
 
 import nats
 import pytest
@@ -50,16 +51,24 @@ SINK_DELAY_MS = 6000
 SINK_TARGET = f"http://integration:8000/webhooks/echo?delay_ms={SINK_DELAY_MS}"
 
 
+def _nats_host_port(url: str) -> tuple[str, int]:
+    """The host and port NATS_URL_HOST names (default port 4222), so the probe
+    asks the broker the test then connects to, not a fixed 4222 that another
+    stack on this host may hold."""
+    parts = urlsplit(url)
+    return parts.hostname or "localhost", parts.port or 4222
+
+
 def _nats_reachable() -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", 4222), timeout=2.0):
+        with socket.create_connection(_nats_host_port(NATS_URL_HOST), timeout=2.0):
             return True
     except OSError:
         return False
 
 
 if not _nats_reachable():
-    pytest.skip("NATS not reachable on localhost:4222; stack not up", allow_module_level=True)
+    pytest.skip(f"NATS not reachable at {NATS_URL_HOST}; stack not up", allow_module_level=True)
 
 
 async def _server_side_ack_wait() -> float:
