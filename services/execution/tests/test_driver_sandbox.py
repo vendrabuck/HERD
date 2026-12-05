@@ -1920,7 +1920,7 @@ def test_stray_bytes_that_are_not_valid_text_never_fail_the_call():
     assert result["stderr"] == "out \ufffd\nerr \ufffd\nhelper \ufffd\n"
 
 
-def test_child_spawn_starts_a_new_session_without_preexec_fn(monkeypatch, _temp_root_in_tmp_path):
+def test_child_spawn_starts_a_new_session_without_preexec_fn(monkeypatch):
     """The child is started by Popen with start_new_session (the session is made
     in the child before exec, so before any kill) and no preexec_fn, which is not
     safe in the threads the sandbox runs on (#307). What Popen itself receives is
@@ -1943,10 +1943,7 @@ def test_child_spawn_starts_a_new_session_without_preexec_fn(monkeypatch, _temp_
     assert cmd[:6] == ["python", "-I", "-B", driver_sandbox._RUNNER_PATH, driver_dir, "login"]
     assert len(cmd) == 7  # plus the context file; no kwargs file
     assert os.path.basename(cmd[6]).startswith("herd_ctx_")
-    # The suite's temp-root fixture adds the one TMPDIR key (conftest.py); nothing
-    # else may reach the child.
-    assert set(kwargs["env"]) == {"PATH", "HERD_TRANSCRIPT_PATH", "HERD_SANDBOX_RLIMITS", "TMPDIR"}
-    assert kwargs["env"]["TMPDIR"] == str(_temp_root_in_tmp_path)
+    assert set(kwargs["env"]) == {"PATH", "HERD_TRANSCRIPT_PATH", "HERD_SANDBOX_RLIMITS"}
     assert kwargs["start_new_session"] is True
     assert kwargs.get("preexec_fn") is None
 

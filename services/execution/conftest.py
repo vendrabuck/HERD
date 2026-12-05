@@ -22,39 +22,47 @@ def _temp_root_in_tmp_path(tmp_path, monkeypatch):
     and never remove them; before this fixture a full run left one directory
     per call in the system's shared temp root (tens of thousands on a busy
     host). Redirecting the root makes that leak impossible to reintroduce in
-    this service, whatever a new test calls: pytest removes the test's
-    `tmp_path` with its own retention policy.
+    this service for anything the test process itself makes, whatever a new test
+    calls: the directories are kept under pytest's own retention policy for
+    `tmp_path` (the last three runs) instead of in the shared temp root.
 
-    The root is redirected in this process (`tempfile.tempdir`), for every child
-    the test starts with the inherited environment (`TMPDIR`), and for every
-    sandbox child (`TMPDIR` added to the environment `driver_sandbox._run_child`
-    is given; the child itself runs unchanged). Yields the root.
+    The root is redirected in this process only: `tempfile.tempdir`, and `TMPDIR`
+    for every child the test starts with the inherited environment. Sandbox
+    children are NOT touched: they run with the environment production builds
+    (no `TMPDIR`), so a test that checks that environment, or a child that
+    depends on a variable production never sets, still fails. A test whose
+    sandbox child makes temporary files asks for `private_temp_root`. Returns the
+    root.
     """
-    from app.services import driver_sandbox
-
     root = tmp_path / "temp-root"
     root.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(root))
     monkeypatch.setenv("TMPDIR", str(root))
+    return root
+
+
+@pytest.fixture
+def private_temp_root(_temp_root_in_tmp_path, monkeypatch):
+    """The test's temp root, for sandbox children too, checked for leftovers.
+
+    On top of `_temp_root_in_tmp_path`, adds `TMPDIR` to the environment
+    `driver_sandbox._run_child` is given, so a temporary file a sandbox child
+    makes lands in the root as well (the child itself runs unchanged). When the
+    test ends, nothing but the driver package directories the test made
+    (`herd_test_driver_*`) may be left in the root: a temporary file or directory
+    that a driver, a process it started, the runner, or the sandbox left behind
+    fails the test. A test that asserts the environment the sandbox spawns the
+    child with must not use it.
+    """
+    from app.services import driver_sandbox
+
+    root = _temp_root_in_tmp_path
     real_run_child = driver_sandbox._run_child
 
     def _run_child_with_private_tmpdir(cmd, *, env, **kwargs):
         return real_run_child(cmd, env={**env, "TMPDIR": str(root)}, **kwargs)
 
     monkeypatch.setattr(driver_sandbox, "_run_child", _run_child_with_private_tmpdir)
-    return root
-
-
-@pytest.fixture
-def private_temp_root(_temp_root_in_tmp_path):
-    """The test's temp root (see `_temp_root_in_tmp_path`), checked for leftovers.
-
-    When the test ends, nothing but the driver package directories the test made
-    (`herd_test_driver_*`) may be left in it: a temporary file or directory that a
-    driver, a process it started, the runner, or the sandbox left behind fails
-    the test.
-    """
-    root = _temp_root_in_tmp_path
     yield root
     leftovers = sorted(p.name for p in root.iterdir() if not p.name.startswith(DRIVER_DIR_PREFIX))
     assert leftovers == [], f"left in the temp root: {leftovers}"
