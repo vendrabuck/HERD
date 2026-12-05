@@ -399,6 +399,19 @@ describe("ApiTokensPage create form mirrors the server's role rules (IAM-APITOK-
     expect(roleSelect).toHaveValue("admin");
   });
 
+  it("sends the role the select shows after the principal changes, never a role the new principal cannot carry", async () => {
+    // A select whose value matches no option shows its first option, so the
+    // displayed value alone cannot prove the fallback: the request body does.
+    renderPage();
+    const dialog = await openCreate();
+    fillForm(dialog, { name: "fallback", principal: "u-super", role: "superadmin" });
+    fillForm(dialog, { principal: "u-user" });
+    expect(within(dialog).getByLabelText("Role")).toHaveValue("user");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await screen.findByRole("dialog", { name: "API token created" });
+    expect(posts).toEqual([{ name: "fallback", principal_id: "u-user", role: "user" }]);
+  });
+
   it("an inactive account can be the principal, as the server allows", async () => {
     renderPage();
     const dialog = await openCreate();
