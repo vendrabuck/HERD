@@ -1975,9 +1975,15 @@ job, the gates' "Building frontend" step, and the frontend image build).
   Enforced in: `docker-compose.yml` (`4222`) \
   Pinned by: `tests/unit/test_compose_ports.py` (`test_base_compose_publishes_every_port_loopback_only_except_traefik_http_https`)
 - **OPS-GUARD-4.** The CI backend job builds the ai-orchestrator image and fails when the
-  packages installed in it differ from the locked export. \
-  Enforced in: `scripts/check_image_matches_lock.py` (`main`) \
-  Pinned by: `tests/unit/test_check_image_matches_lock.py` (`test_main_matching_sets_pass`, `test_main_version_mismatch_fails_with_exact_message`, `test_main_missing_from_image_fails_with_exact_message`, `test_main_unexpected_in_image_fails_with_exact_message`)
+  packages installed in it differ from the locked export's pins for the image's
+  environment: each pin's marker is evaluated against the marker environment `pip
+  inspect` reports inside the image, and the image must hold, for every package with a
+  pin whose marker is true there (or with no marker), exactly that pin's version, and no
+  package without one beyond the allowed editable packages and pip. A marker that does
+  not parse or evaluate, two pins at different versions both true for the image, and an
+  environment missing a PEP 508 variable each fail the check. \
+  Enforced in: `scripts/check_image_matches_lock.py` (`main`, `load_image_environment`) \
+  Pinned by: `tests/unit/test_check_image_matches_lock.py` (`test_main_matching_sets_pass`, `test_main_version_mismatch_fails_with_exact_message`, `test_main_missing_from_image_fails_with_exact_message`, `test_main_unexpected_in_image_fails_with_exact_message`, `test_main_two_forks_pass_when_image_holds_its_own_fork`, `test_main_two_forks_fail_when_image_holds_another_version`, `test_main_three_forks_pass_only_on_the_image_fork`, `test_main_marker_true_for_image_package_absent_fails`, `test_main_marker_false_for_image_package_present_fails`, `test_main_evaluates_markers_against_the_image_not_the_host`, `test_main_overlapping_markers_at_two_versions_fail_as_ambiguous`, `test_main_unmarked_pin_beside_a_true_marked_pin_is_ambiguous`, `test_main_one_version_under_two_true_markers_is_one_pin`, `test_main_reads_every_marker_variable_from_the_image`, `test_main_environment_missing_or_non_string_variable_fails`, `test_main_invalid_marker_fails_closed_with_a_message`, `test_main_unreadable_image_environment_fails_before_comparing`, `test_main_real_forked_export_passes_on_a_312_linux_image`)
 - **OPS-GUARD-5.** The gateway serves a certificate the checkout generated, never
   Traefik's built-in one, to clients with and without SNI (issue #1239). No certificate
   or key is tracked; `make certs` writes `server.key` and a self-signed

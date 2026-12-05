@@ -13,8 +13,15 @@ What it pins, each check read from ci.yml rather than restated:
   a gate that synced first would repair the drift CI fails on and go green.
 - `everything` runs the image-versus-lock check after its `docker compose build`
   and before the gate stack starts: ci.yml's `uv export` command word for word
-  (up to its redirect), a `docker run --rm <image>` of ci.yml's `pip list`
-  command, and `scripts/check_image_matches_lock.py` with ci.yml's `--allow` set.
+  (up to its redirect); a `docker run --rm <image>` of EVERY command ci.yml's
+  step runs inside the image (`pip list --format=freeze` and `pip inspect`),
+  word for word up to the redirect, all naming the same image word; and
+  `scripts/check_image_matches_lock.py` with ci.yml's `--allow` set and an
+  `--image-inspect` naming the file the gate's run of ci.yml's inspect command
+  redirects its output to (ci.yml's own pairing is read the same way: the in-image
+  command whose redirect target is its script's `--image-inspect`). The export
+  runs first, every in-image run comes before the script, and the in-image runs
+  may come in any order.
 - `everything` runs ci.yml's package-lock sync pair (`npm install`, then
   `git diff --exit-code -- package-lock.json`) in `frontend/`, after its
   `npm run build`.
@@ -33,15 +40,20 @@ are refused), and no target on the path has a target-specific `SHELL`.
 
 Limits (the scanner's own Limits in test_pg_live_gate_wiring.py apply too):
 
-- The image the check runs is not judged: any word after `docker run --rm` is
-  accepted as the image, so a check against the wrong image passes.
+- The image the check runs is not judged beyond being one word shared by the
+  in-image runs: any word after `docker run --rm` is accepted as the image, so a
+  check against the wrong image passes.
+- A redirect is read only as `> file` or `>file`; `>>`, `tee`, and a file
+  descriptor prefix such as `1>` are not seen (refused). The files are compared
+  as words: two spellings of one path are refused, and the lock export and the
+  `pip list` file are not matched to the script's positional arguments.
 - The `TZ` value must be assigned on the vitest command itself; an `export TZ`
   earlier in the line, a target-specific `export TZ := ...`, or a `TZ` from the
   caller's environment is not seen (refused).
 - Commands are matched by their words, so a spelling that does the same thing
   differently (`npm run test` for `npm test`) is refused, and options are compared
   in ci.yml's order. The one exception is the lock script's runner: `python3`,
-  `python`, and `uv run python` are all accepted.
+  `python`, `uv run python`, and `uv run --frozen python` are all accepted.
 - Whether the uv.lock check precedes `uv sync` is judged only inside the gate's
   own recipe and the targets it calls; a `uv sync` in a prerequisite (gate-clean,
   for example) is not seen.
@@ -107,15 +119,42 @@ def ci_lock_check() -> tuple[str, ...]:
     return next(c.words for c in commands if c.words[:2] == ("uv", "lock"))
 
 
-def ci_image_check() -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]:
-    """(the uv export words, the command run inside the image, the --allow set)."""
+def _redirect_target(words: tuple[str, ...]) -> str | None:
+    """The file a command's stdout goes to, written `> file` or `>file`; else None."""
+    for index, word in enumerate(words):
+        if word == ">" and index + 1 < len(words):
+            return words[index + 1]
+        if word.startswith(">") and not word.startswith(">>") and len(word) > 1:
+            return word[1:]
+    return None
+
+
+def _option_value(words: tuple[str, ...], option: str) -> str | None:
+    return words[words.index(option) + 1] if option in words[:-1] else None
+
+
+def _in_image(words: tuple[str, ...]) -> tuple[str, ...] | None:
+    """What a `docker run --rm <image> ...` runs inside the image, up to its
+    redirect; None for any other command."""
+    if words[:2] != ("docker", "run") or "--rm" not in words[:-1]:
+        return None
+    return _until_redirect(words[words.index("--rm") + 2 :])
+
+
+def ci_image_check() -> tuple[
+    tuple[str, ...], tuple[tuple[str, ...], ...], tuple[str, ...], frozenset[str]
+]:
+    """(the uv export words, every command run inside the image in step order, the
+    one of them whose output the script reads as --image-inspect, the --allow set)."""
     # The lint steps name the script too; the check is the step that runs uv export.
     _, commands = _step_commands("backend", lambda c: c.words[:2] == ("uv", "export"))
     export = next(_until_redirect(c.words) for c in commands if c.words[:2] == ("uv", "export"))
-    run = next(c.words for c in commands if c.words[:2] == ("docker", "run"))
-    inside = _until_redirect(run[run.index("--rm") + 2 :])
+    runs = [c.words for c in commands if _in_image(c.words) is not None]
     script = next(c.words for c in commands if LOCK_SCRIPT in c.words)
-    return export, inside, _allowed(script)
+    inspect_file = _option_value(script, "--image-inspect")
+    inspect = next((_in_image(r) for r in runs if _redirect_target(r) == inspect_file), None)
+    assert inspect is not None, "ci.yml's script reads no --image-inspect file a docker run writes"
+    return export, tuple(_in_image(r) for r in runs), inspect, _allowed(script)
 
 
 def ci_package_lock_check() -> tuple[ShellCommand, ShellCommand]:
@@ -200,27 +239,31 @@ def lock_check_problems(text: str, target: str) -> list[str]:
     return []
 
 
+_SCRIPT_RUNNERS = (
+    ("python3",),
+    ("python",),
+    ("uv", "run", "python"),
+    ("uv", "run", "--frozen", "python"),
+)
+
+
 def image_check_problems(text: str) -> list[str]:
-    export, inside, allowed = ci_image_check()
+    export, inside, inspect, allowed = ci_image_check()
     commands = reachable_commands(text, "everything")
     build = _first(commands, lambda c: c.words[:3] == ("docker", "compose", "build"))
     stack = _first(commands, lambda c: _called_target(c) == "_master-stack-up")
 
-    def runs_image(c: ShellCommand) -> bool:
-        if c.words[:2] != ("docker", "run") or "--rm" not in c.words:
-            return False
-        rest = c.words[c.words.index("--rm") + 2 :]
-        return _until_redirect(rest) == inside
-
     def runs_script(c: ShellCommand) -> bool:
         runner = c.words[: c.words.index(LOCK_SCRIPT)] if LOCK_SCRIPT in c.words else None
-        return runner in (("python3",), ("python",), ("uv", "run", "python")) and (
-            _allowed(c.words) == allowed
-        )
+        return runner in _SCRIPT_RUNNERS and _allowed(c.words) == allowed
 
+    runs = {
+        command: _first(commands, lambda c, command=command: _in_image(c.words) == command)
+        for command in inside
+    }
     steps = {
         "uv export": _first(commands, lambda c: _until_redirect(c.words) == export),
-        "docker run": _first(commands, runs_image),
+        **{f"docker run --rm <image> {' '.join(cmd)}": i for cmd, i in runs.items()},
         LOCK_SCRIPT: _first(commands, runs_script),
     }
     problems = [
@@ -234,8 +277,19 @@ def image_check_problems(text: str) -> list[str]:
         problems.append("the image check runs before everything's `docker compose build`")
     if stack is not None and max(steps.values()) > stack:
         problems.append("the image check runs after the gate stack starts")
-    if not steps["uv export"] < steps["docker run"] < steps[LOCK_SCRIPT]:
-        problems.append("the image check's three commands are out of order")
+    if not all(steps["uv export"] < i < steps[LOCK_SCRIPT] for i in runs.values()):
+        problems.append("the image check's commands are out of order")
+    run_words = [commands[i].words for i in runs.values()]
+    if len({w[w.index("--rm") + 1] for w in run_words}) > 1:
+        problems.append("the image check's in-image commands do not run one image")
+    inspect_file = _redirect_target(commands[runs[inspect]].words)
+    if inspect_file is None or (
+        _option_value(commands[steps[LOCK_SCRIPT]].words, "--image-inspect") != inspect_file
+    ):
+        problems.append(
+            "the image check's script is not passed, as --image-inspect, the file "
+            f"`{' '.join(inspect)}` writes inside the image"
+        )
     return problems
 
 
@@ -288,9 +342,10 @@ def all_problems(text: str) -> list[str]:
 
 def test_ci_still_has_every_check_this_guard_mirrors():
     assert ci_lock_check() == ("uv", "lock", "--check")
-    export, inside, allowed = ci_image_check()
+    export, inside, inspect, allowed = ci_image_check()
     assert export[:4] == ("uv", "export", "--frozen", "--package")
-    assert inside == ("pip", "list", "--format=freeze")
+    assert inside == (("pip", "list", "--format=freeze"), ("pip", "inspect"))
+    assert inspect == ("pip", "inspect")
     assert allowed == {"herd-ai-orchestrator", "herd-common", "pip"}
     install, diff = ci_package_lock_check()
     assert (install.cwd, diff.words[-1]) == ("frontend", "package-lock.json")
@@ -341,7 +396,9 @@ _HELPERS = (
     "\t\t\t--no-emit-workspace --no-default-groups --no-header --no-annotate \\\n"
     '\t\t\t> "$$tmp/a.txt" && \\\n'
     '\t\tdocker run --rm "$$img" pip list --format=freeze > "$$tmp/b.txt" && \\\n'
-    f'\t\tuv run python {LOCK_SCRIPT} "$$tmp/a.txt" "$$tmp/b.txt" \\\n'
+    '\t\tdocker run --rm "$$img" pip inspect > "$$tmp/c.json" && \\\n'
+    f'\t\tuv run --frozen python {LOCK_SCRIPT} "$$tmp/a.txt" "$$tmp/b.txt" \\\n'
+    '\t\t\t--image-inspect "$$tmp/c.json" \\\n'
     "\t\t\t--allow herd-ai-orchestrator --allow herd-common --allow pip\n"
     "\n"
     "_master-stack-up:\n"
@@ -360,6 +417,27 @@ def _synthetic(everything: str = _LOCK + _SYNC + _REST, quick: str = _LOCK + _SY
 
 def test_scan_accepts_the_sound_synthetic_makefile():
     assert all_problems(_synthetic()) == []
+
+
+_LIST_RUN = '\t\tdocker run --rm "$$img" pip list --format=freeze > "$$tmp/b.txt" && \\\n'
+_INSPECT_RUN = '\t\tdocker run --rm "$$img" pip inspect > "$$tmp/c.json" && \\\n'
+
+HONEST_IMAGE_CHECKS = {
+    "inspect run before list run": _synthetic().replace(
+        _LIST_RUN + _INSPECT_RUN, _INSPECT_RUN + _LIST_RUN
+    ),
+    "inspect file renamed": _synthetic().replace("$$tmp/c.json", "$$tmp/marker-env.json"),
+    "inspect redirect written without a space": _synthetic().replace(
+        'pip inspect > "$$tmp/c.json"', 'pip inspect >"$$tmp/c.json"'
+    ),
+    "script run by python3": _synthetic().replace("uv run --frozen python ", "python3 "),
+    "script run by bare uv run": _synthetic().replace("uv run --frozen python ", "uv run python "),
+}
+
+
+@pytest.mark.parametrize("case", sorted(HONEST_IMAGE_CHECKS))
+def test_scan_accepts_an_honest_image_check_variant(case: str):
+    assert image_check_problems(HONEST_IMAGE_CHECKS[case]) == []
 
 
 def test_scan_accepts_the_tz_run_inline():
@@ -408,6 +486,29 @@ FALSE_PASSES = {
         + "\t$(MAKE) check-image-lock\n"
     ),
     "image check drops an --allow": _synthetic().replace(" --allow pip", ""),
+    "image check inspects the host": _synthetic().replace(
+        'docker run --rm "$$img" pip inspect', "python3 -m pip inspect"
+    ),
+    "image check drops the list run": _synthetic().replace(_LIST_RUN, ""),
+    "image check without --image-inspect": _synthetic().replace(
+        '\t\t\t--image-inspect "$$tmp/c.json" \\\n', ""
+    ),
+    "image check reads another file as --image-inspect": _synthetic().replace(
+        '--image-inspect "$$tmp/c.json"', '--image-inspect "$$tmp/b.txt"'
+    ),
+    "image check inspect run writes elsewhere": _synthetic().replace(
+        'pip inspect > "$$tmp/c.json"', 'pip inspect > "$$tmp/d.json"'
+    ),
+    "image check inspects another image": _synthetic().replace(
+        'docker run --rm "$$img" pip inspect', "docker run --rm python:3.15 pip inspect"
+    ),
+    "image check inspect run after the script": _synthetic()
+    .replace(_INSPECT_RUN, "")
+    .replace(
+        "--allow pip\n",
+        '--allow pip && \\\n\t\tdocker run --rm "$$img" pip inspect > "$$tmp/c.json"\n',
+        1,
+    ),
     "image check with a target-specific SHELL": _synthetic()
     + "check-image-lock: SHELL := /bin/true\n",
     "image check script status dropped": _synthetic().replace(
@@ -461,3 +562,21 @@ def test_scan_refuses_a_check_that_does_not_run(case: str):
     problems = all_problems(FALSE_PASSES[case])
     needles = next(v for k, v in _EXPECTED.items() if case.startswith(k)).split("|")
     assert any(needle in problem for problem in problems for needle in needles), (case, problems)
+
+
+# The in-image cases each name their own refusal, not just any image-check problem.
+_IMAGE_CASE_PROBLEM = {
+    "image check inspects the host": "does not run ci.yml's docker run --rm <image> pip inspect",
+    "image check drops the list run": "does not run ci.yml's docker run --rm <image> pip list",
+    "image check without --image-inspect": "is not passed, as --image-inspect",
+    "image check reads another file as --image-inspect": "is not passed, as --image-inspect",
+    "image check inspect run writes elsewhere": "is not passed, as --image-inspect",
+    "image check inspects another image": "do not run one image",
+    "image check inspect run after the script": "commands are out of order",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_IMAGE_CASE_PROBLEM))
+def test_scan_names_the_in_image_refusal(case: str):
+    problems = image_check_problems(FALSE_PASSES[case])
+    assert any(_IMAGE_CASE_PROBLEM[case] in problem for problem in problems), (case, problems)
