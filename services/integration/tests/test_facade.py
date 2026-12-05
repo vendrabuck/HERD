@@ -199,6 +199,57 @@ async def test_create_purpose_category_defaults_to_none(monkeypatch):
     assert resp.json()["purpose_category"] is None
 
 
+# One instant written the ways a v1 client can write it. "naive" carries no offset;
+# reservations takes it as UTC (RES-CREATE-20), so the facade must forward it as
+# written, neither dropped nor read in the host's zone.
+_FORMS = {
+    "-08:00": timezone(timedelta(hours=-8)),
+    "+00:00": timezone.utc,
+    "Z": timezone.utc,
+    "+05:30": timezone(timedelta(hours=5, minutes=30)),
+    "naive": None,
+}
+
+
+def _render(instant: datetime, form: str) -> str:
+    tz = _FORMS[form]
+    if tz is None:
+        return instant.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    text = instant.astimezone(tz).isoformat()
+    return text.replace("+00:00", "Z") if form == "Z" else text
+
+
+def _instant(text: str) -> datetime:
+    """The instant `text` names under reservations' rule: no offset means UTC."""
+    value = datetime.fromisoformat(text)
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+@pytest.mark.parametrize("form", list(_FORMS))
+async def test_create_forwards_the_instant_the_caller_wrote_in_every_form(monkeypatch, form):
+    """Each time reaches reservations naming the instant the caller wrote, a naive one
+    still naive, and the upstream's 201 is relayed with its times."""
+    start = datetime(2031, 1, 1, 10, 0, 0, 5, tzinfo=timezone.utc)
+    end = start + timedelta(hours=2)
+    internal = _sample_internal()
+    internal["start_time"] = start.isoformat()
+    internal["end_time"] = end.isoformat()
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(201, json=internal)
+
+    _install_handler(monkeypatch, handler)
+    body = _create_body(start_time=_render(start, form), end_time=_render(end, form))
+    async with _client() as c:
+        resp = await c.post("/reservations", json=body, headers=_auth(_token()))
+
+    assert resp.status_code == 201, resp.text
+    forwarded = [CAPTURED["json"]["start_time"], CAPTURED["json"]["end_time"]]
+    assert [_instant(t) for t in forwarded] == [start, end]
+    assert [datetime.fromisoformat(t).tzinfo is None for t in forwarded] == [form == "naive"] * 2
+    assert [_instant(resp.json()[k]) for k in ("start_time", "end_time")] == [start, end]
+
+
 def _create_body(**extra) -> dict:
     now = datetime.now(timezone.utc)
     return {
