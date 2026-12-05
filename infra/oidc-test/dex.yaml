@@ -65,12 +65,27 @@ staticClients:
     # lab's compose file passes HERD_GATEWAY_BIND into the container. The
     # template actions sit in YAML comments so the unrendered file still
     # parses; rendering leaves an empty `#` comment line in their place.
+    # Each address is registered on the default HTTPS port and on the HTTPS
+    # port of each of the five extra-stack bases (`make stack-up`, base plus
+    # 443: 10443 to 50443; docs/specs/DEVELOPMENT.md "A second stack"), whose
+    # gateway URL carries the port. The lab is one container on one fixed port,
+    # so it serves one stack at a time whichever port that stack uses.
     redirectURIs:
       - https://localhost/api/auth/oidc/callback
+      - https://localhost:10443/api/auth/oidc/callback
+      - https://localhost:20443/api/auth/oidc/callback
+      - https://localhost:30443/api/auth/oidc/callback
+      - https://localhost:40443/api/auth/oidc/callback
+      - https://localhost:50443/api/auth/oidc/callback
       # {{- $bind := getenv "HERD_GATEWAY_BIND" "" | strings.TrimSpace }}
       # {{- $host := `^(([0-9]{1,3}\.){3}[0-9]{1,3}|[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])$` }}
       # {{- if and (regexp.Match $host $bind) (ne $bind "0.0.0.0") (ne $bind "localhost") }}
       - "https://{{ $bind }}/api/auth/oidc/callback"
+      - "https://{{ $bind }}:10443/api/auth/oidc/callback"
+      - "https://{{ $bind }}:20443/api/auth/oidc/callback"
+      - "https://{{ $bind }}:30443/api/auth/oidc/callback"
+      - "https://{{ $bind }}:40443/api/auth/oidc/callback"
+      - "https://{{ $bind }}:50443/api/auth/oidc/callback"
       # {{- end }}
 
 enablePasswordDB: true
