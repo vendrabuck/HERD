@@ -354,6 +354,10 @@ def _patches(execute_fn, reservation_id: uuid.UUID):
             "app.services.nats_consumer._fetch_template",
             new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
+        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         # issue #1473: this process's tick must still select the hidden rows.

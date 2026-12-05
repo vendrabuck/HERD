@@ -160,6 +160,7 @@ def _patches(execute_fn, *, load=None, template=TEMPLATE_DATA, devices=None):
     return [
         patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
+        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(
             "app.services.nats_consumer._fetch_fork_intended_wires", new=AsyncMock(return_value=[])
