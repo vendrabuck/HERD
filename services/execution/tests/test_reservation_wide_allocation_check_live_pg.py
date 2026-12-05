@@ -202,7 +202,7 @@ class _Harness:
         stack = ExitStack()
         stack.enter_context(
             patch(
-                "app.services.nats_consumer._fetch_device",
+                "app.services.wiring.upstream._fetch_device",
                 new=AsyncMock(side_effect=self._fetch_device),
             )
         )
@@ -215,6 +215,12 @@ class _Harness:
         stack.enter_context(
             patch(
                 "app.services.nats_consumer._fetch_template",
+                new=AsyncMock(return_value={"id": "tmpl-live", "name": "T", "sections": []}),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "app.services.wiring.upstream._fetch_template",
                 new=AsyncMock(return_value={"id": "tmpl-live", "name": "T", "sections": []}),
             )
         )
