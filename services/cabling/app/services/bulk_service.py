@@ -69,7 +69,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.topology import Topology, TopologyVersion
 from app.schemas._types import NAME_MAX_LENGTH
 from app.schemas.bulk import BulkImportReport, RowResult
-from app.services.canvas_nodes import redact_invisible_device_nodes, strip_device_nodes
+from app.services.canvas_nodes import (
+    canvas_save_changed,
+    redact_invisible_device_nodes,
+    strip_device_nodes,
+)
 from app.services.canvas_shape import canvas_problem, stored_canvas_readable
 from app.services.device_resolver import resolve_device_names
 from app.services.reservation_guard import find_blocking_reservations
@@ -727,8 +731,16 @@ async def _import_topology_rows(
             # Update path. Only a canvas that actually differs rewires the
             # topology, so a byte-identical re-import is a no-op update (no new
             # version row, no lock check needed), and the reservation-lock guard
-            # only runs when the wiring would change.
-            canvas_changed = rewritten != (existing.canvas_data or {"nodes": [], "edges": []})
+            # only runs when the wiring would change. "Differs" is judged on the
+            # save projection, as the topology PUT judges it (issue #1658), but
+            # unlike the PUT an import that differs only in the fields the editor
+            # derives on load (a device's name and status, a line's path status,
+            # view state) writes nothing: a file's display fields are as old as
+            # its export, and storing them would put back older names and
+            # statuses with no version to restore from and no lock check.
+            canvas_changed = canvas_save_changed(
+                rewritten, existing.canvas_data or {"nodes": [], "edges": []}
+            )
             if canvas_changed and not is_admin:
                 # Reservation-scoped lock, mirroring PUT /topologies/{id}: a
                 # topology held by another user's active reservation must not be

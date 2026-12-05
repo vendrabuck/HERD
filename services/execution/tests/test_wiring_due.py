@@ -144,7 +144,7 @@ def _driver_patches(execute_fn):
 
     with ExitStack() as stack:
         for p in (
-            patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
             patch(
                 "app.services.nats_consumer._fetch_template",
                 new=AsyncMock(return_value=TEMPLATE_DATA),

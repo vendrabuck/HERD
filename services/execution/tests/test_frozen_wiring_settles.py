@@ -130,8 +130,9 @@ def _recorder(fail: set[str] | None = None, on_call=None):
 
 def _patches(execute_fn, stack: ExitStack) -> None:
     for p in (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE)),
+        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=TEMPLATE)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch("app.services.nats_consumer.apply_reservation_event_tiers", new=AsyncMock()),

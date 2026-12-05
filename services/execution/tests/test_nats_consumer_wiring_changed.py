@@ -212,7 +212,9 @@ def _sandbox_recorder(fail_pairs=None, fail_actions=None):
 
 def _patches(execute_fn, device_fetch, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA):
     ps = [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -1015,7 +1017,9 @@ async def test_driver_load_raise_parks_pairs_failed_without_nak(
     device_fetch = _device_lookup()
 
     ps = [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
         ),
@@ -1273,7 +1277,9 @@ async def test_fork_fetch_403_naks_heal_and_preserves_wiring():
             return False
 
     ps = [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
         ),

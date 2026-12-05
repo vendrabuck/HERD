@@ -178,12 +178,16 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
                 await _claim_provision_transition(db, reservation_id, ReservationStatus.PENDING)
                 await db.commit()
             # PENDING holds nothing (issue #897), so release ALL of the row's
-            # exclusive devices, holder-aware (issue #898): this call may have
-            # flipped only some, and a same-tick predecessor's release skipped the
-            # rest BECAUSE this row held them as PENDING_PROVISION. Whether or not
-            # the CAS won, these devices belong to nobody now. Best-effort: the
-            # retry-next-tick claim re-flips them, so a failed release self-heals
-            # unless the row is cancelled first.
+            # exclusive devices, holder-aware (issue #898), whatever the attempts
+            # answered: a same-tick predecessor's release skipped them BECAUSE this
+            # row held them as PENDING_PROVISION, so even a batch inventory refused
+            # with a 4xx leaves them RESERVED by that predecessor, and an attempt
+            # whose outcome is unknown may have reserved the whole batch (issue
+            # #1351). Unlike the create and PATCH paths (RES-HOLD-11), this release
+            # does not depend on whether this call's write may have applied. Whether
+            # or not the CAS won, these devices belong to nobody now. Best-effort:
+            # the retry-next-tick claim re-flips them, so a failed release
+            # self-heals unless the row is cancelled first.
             await _revert_flipped_devices_best_effort(reservation_id, exclusive_ids)
             logger.warning(
                 "Scheduled activation deferred for %s: inventory flip failed; retry next tick",

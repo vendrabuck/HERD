@@ -170,8 +170,11 @@ def _recorder(fail=None, fail_on_switch=None):
 
 def _patches(execute_fn, fork_wires, device_fetch=_device_fetch, template=TEMPLATE_DATA):
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
+        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(
@@ -220,7 +223,7 @@ async def test_scope_membership_only_switch():
     ctx = _FetchContext(None)
     wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1")]
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         scope = await _derive_l2_definition_scope(wires, ctx)
         memberships = await _derive_l2_memberships(wires, ctx)
@@ -233,7 +236,7 @@ async def test_scope_includes_trunk_transit_switches():
     the trunk exclusion is correct for membership and deliberately dropped for scope."""
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         scope = await _derive_l2_definition_scope(CHAIN_WIRES, ctx)
         memberships = await _derive_l2_memberships(CHAIN_WIRES, ctx)
@@ -247,7 +250,7 @@ async def test_scope_through_l1_hop_credits_only_l2_side():
     ctx = _FetchContext(None)
     wires = [_wire(DUT1, "eth0", SW_L1, "1/0/1"), _wire(SW_L1, "1/0/2", SW_L2, "0/0/1")]
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         scope = await _derive_l2_definition_scope(wires, ctx)
     assert scope == {SW_L2}
@@ -634,8 +637,9 @@ def _inventory_failing_for(failing: set[str], read: str):
         return TEMPLATE_DATA
 
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(side_effect=_template)),
+        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(side_effect=_template)),
     ]
 
 
@@ -837,7 +841,7 @@ async def test_release_does_not_catch_an_exception_other_than_transient_upstream
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
         stack.enter_context(
-            patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device))
+            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device))
         )
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
@@ -896,13 +900,19 @@ async def _release_pass(va_ids, inventory: _CountingInventory, ctx=None):
     with ExitStack() as stack:
         stack.enter_context(
             patch(
-                "app.services.nats_consumer._fetch_device",
+                "app.services.wiring.upstream._fetch_device",
                 new=AsyncMock(side_effect=inventory.device),
             )
         )
         stack.enter_context(
             patch(
                 "app.services.nats_consumer._fetch_template",
+                new=AsyncMock(side_effect=inventory.template),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "app.services.wiring.upstream._fetch_template",
                 new=AsyncMock(side_effect=inventory.template),
             )
         )

@@ -12,13 +12,13 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # format-checked locally and in CI. Today this is the seedtools seeding package
 # (issue #791), the CI image-vs-lock guard script (issue #593), the manual search
 # index generator (issue #1298), the CI change-scope classifier, the gate summary
-# script (issue #1664), all of tests/ (the e2e, integration, contract,
+# script (issue #1664), the `make init` script (issue #1310), all of tests/ (the e2e, integration, contract,
 # load, NOS lab, AI eval, and repo-root unit suites; issue #1557), the driver
 # packages under drivers/ (issue #1557), and the restarter with its tests
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py scripts/init_env.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -122,7 +122,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 # Self-documenting help is the default goal: a bare `make` prints the target list.
 .DEFAULT_GOAL := help
 
-.PHONY: help version gateway-url change-scope certs audit master master-quick master-clean everything everything-noload everything-withsummary \
+.PHONY: help version gateway-url change-scope init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
 	up dev prod down build logs restart \
 	migrate test coverage \
 	$(addprefix test-,$(SERVICES)) \
@@ -276,23 +276,28 @@ master: gate-clean master-quick  ## Full gate: master-quick + live LDAP + live O
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e ==="
 	@# Always tear the stack down, even if integration or e2e fails. The stack runs on
-	@# the AI mock (TEST_STACK_COMPOSE_FILE, issue #1408).
-	@trap '$(MAKE) _master-stack-down' EXIT INT TERM; \
+	@# the AI mock (TEST_STACK_COMPOSE_FILE, issue #1408). A handled INT or TERM sets
+	@# sig, which the line checks before each phase and at its end: the line fails, and
+	@# no phase after the one the signal landed in starts, save one whose check had
+	@# already passed (see the comment above the everything recipe).
+	@sig=0; trap '$(MAKE) _master-stack-down' EXIT; \
+		trap 'sig=1; $(MAKE) _master-stack-down' INT TERM; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
-		$(MAKE) _master-stack-up && \
-		$(MAKE) _master-wait-healthy && \
-		echo "" && echo "=== Contract tests ===" && \
+		[ "$$sig" = 0 ] && $(MAKE) _master-stack-up && \
+		[ "$$sig" = 0 ] && $(MAKE) _master-wait-healthy && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Contract tests ===" && \
 		$(MAKE) test-contract && \
-		echo "" && echo "=== Integration tests ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Integration tests ===" && \
 		$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== E2E tests ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== E2E tests ===" && \
 		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
 		$(MAKE) _gate-ldap-stack-tests COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== OIDC-mode stack tests (gate auth switched to OIDC) ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== OIDC-mode stack tests (gate auth switched to OIDC) ===" && \
 		$(MAKE) _gate-oidc-stack-tests COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres) ===" && \
-		$(MAKE) _gate-pg-live-tests
+		[ "$$sig" = 0 ] && echo "" && echo "=== Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres) ===" && \
+		$(MAKE) _gate-pg-live-tests && \
+		[ "$$sig" = 0 ]
 	@echo ""
 	@echo "=== master complete: gate stack torn down; dev stack stopped ('make up' restores it) ==="
 
@@ -387,8 +392,31 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # group reaches the shell twice, from the signal and from make, which sends a SIGTERM
 # it gets on to its running recipe line (a SIGINT it sends on to none): when make's
 # copy landed after the shell had begun its trap, a trap that tore down on every
-# delivery tore the stack down a third time. The tests in
-# tests/unit/test_gate_summary.py run these traps.
+# delivery tore the stack down a third time.
+# The INT and TERM trap also sets `sig`, and the line checks `sig` before every phase
+# and once more after `ok=1`. The shell runs a trap only once the command it waits on
+# has ended, so a signal that reaches the shell alone (a SIGTERM to the gate's make
+# alone does: make sends it on) lets the running phase end. Without the check the `&&`
+# chain then went on with the next phase against the stack the trap had torn down and,
+# after the last phase, set `ok=1`, exited 0, and printed the closing banner over that
+# stack. Now no phase starts after the one the signal landed in, `ok` ends at 0, the
+# EXIT trap tears down, and the line exits 1. dash and bash also run a pending trap
+# between the commands of an `&&` list, so a signal handled just after a check passed
+# lets the one step that check guards start (its header, when it has one, is echoed
+# between the two); the next check then fails the line, so the line fails either way
+# and no later phase starts. The last check comes after `ok=1`, not before it: a signal
+# handled between the two finds `ok=1` and tears nothing down, then the check sets `ok`
+# back to 0 and fails the line, and the EXIT trap tears down. So a run whose stack a
+# trap tore down never exits 0, and only a signal handled after that last check tears
+# nothing down: the line has passed and the stack stays up. The trap sets the flag and
+# does not `exit`, so the teardown rule above is unchanged. master, _gate-ldap-tests,
+# _gate-oidc-tests, nos-test-dialect, and nos-test-feature check `sig` the same way
+# (their traps tear down on every exit, so a signal handled after their last check
+# leaves what a passing run leaves); _gate-ldap-stack-tests and _gate-oidc-stack-tests
+# end in their `restore` trap, which exits 1 when it ran for a signal after a step that
+# passed. The tests in tests/unit/test_gate_summary.py run these traps, and run the
+# eight recipes (the everything and master stack lines from their traps on) over
+# stubbed steps, signalling each step in turn.
 
 # Set EVERYTHING_LOAD=0 (or use everything-noload) to skip the locust load
 # test. The seed still runs (the stack left behind should be usable either
@@ -449,37 +477,37 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-image-lock
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e + load ==="
-	@ok=0; teardown=0; trap 'if [ "$$ok" != 1 ]; then teardown=1; $(MAKE) _master-stack-down; teardown=2; fi' EXIT; \
-		trap 'st=$$?; if [ "$$ok" != 1 ] && { [ "$$teardown" = 0 ] || { [ "$$teardown" = 1 ] && [ "$$st" != 0 ]; }; }; then teardown=1; $(MAKE) _master-stack-down; teardown=2; fi' INT TERM; \
+	@ok=0; teardown=0; sig=0; trap 'if [ "$$ok" != 1 ]; then teardown=1; $(MAKE) _master-stack-down; teardown=2; fi' EXIT; \
+		trap 'st=$$?; sig=1; if [ "$$ok" != 1 ] && { [ "$$teardown" = 0 ] || { [ "$$teardown" = 1 ] && [ "$$st" != 0 ]; }; }; then teardown=1; $(MAKE) _master-stack-down; teardown=2; fi' INT TERM; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
-		$(MAKE) _master-stack-up && \
-		$(MAKE) _master-wait-healthy && \
-		echo "" && echo "=== Contract tests ===" && \
+		[ "$$sig" = 0 ] && $(MAKE) _master-stack-up && \
+		[ "$$sig" = 0 ] && $(MAKE) _master-wait-healthy && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Contract tests ===" && \
 		$(MAKE) test-contract && \
-		echo "" && echo "=== Integration tests ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Integration tests ===" && \
 		$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== E2E tests ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== E2E tests ===" && \
 		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
 		$(MAKE) _gate-ldap-stack-tests COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== OIDC-mode stack tests (gate auth switched to OIDC) ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== OIDC-mode stack tests (gate auth switched to OIDC) ===" && \
 		$(MAKE) _gate-oidc-stack-tests COMPOSE_PROJECT_NAME=$(GATE_PROJECT) OIDC_STACK_LOAD=$(EVERYTHING_LOAD) && \
-		echo "" && echo "=== Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres) ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres) ===" && \
 		$(MAKE) _gate-pg-live-tests && \
-		echo "" && echo "=== Seeding gate stack ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Seeding gate stack ===" && \
 		$(MAKE) _everything-seed && \
-		echo "" && echo "=== E2E tests (seeded, no skips allowed) ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== E2E tests (seeded, no skips allowed) ===" && \
 		$(MAKE) test-e2e-seeded COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		if [ "$(EVERYTHING_LOAD)" != "0" ]; then \
+		[ "$$sig" = 0 ] && if [ "$(EVERYTHING_LOAD)" != "0" ]; then \
 			echo "" && echo "=== Load / stress tests ===" && \
 			$(MAKE) test-load; \
 		else \
 			echo "" && echo "=== Skipping load tests (EVERYTHING_LOAD=0) ==="; \
 		fi && \
-		$(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		echo "" && echo "=== Taking the stack off the AI mock (the stack left up uses .env's provider) ===" && \
+		[ "$$sig" = 0 ] && $(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Taking the stack off the AI mock (the stack left up uses .env's provider) ===" && \
 		$(MAKE) _gate-ai-mock-off && \
-		ok=1
+		ok=1 && if [ "$$sig" != 0 ]; then ok=0; false; fi
 	@echo ""
 	@echo "=== everything complete: gate stack left running and seeded at $(GATEWAY_URL) ==="
 	@echo "    It holds host ports 80 and 443, so 'make up' refuses to start the dev stack while it runs."
@@ -633,6 +661,21 @@ _gate-ai-mock-off:
 	$(GATE_COMPOSE) -f docker-compose.yml -f docker-compose.override.yml up -d --no-deps --remove-orphans --wait --wait-timeout 120 ai-orchestrator reservations
 
 ## --- Docker Compose ---
+
+# The first-run `.env` (issue #1310). scripts/init_env.py copies `.env.example` to
+# `.env` when `.env` is absent (mode 0600), then fills each value that is blank or a
+# `<...>` placeholder: the five docker-compose.yml interpolates with no default
+# (POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, AUTH_SECRET_KEY,
+# INTERNAL_API_TOKEN), SECRETS_KEK in a `.env` it creates, and the superadmin seed's
+# placeholders. It never changes a value that is set, writes nothing when nothing
+# is missing, and prints the names it set; the only generated secret it prints is a
+# superadmin password it generated, once. The script's docstring has the rules. Nothing calls
+# this target: no other target depends on it and no recipe or workflow runs it, so
+# a `.env` changes only when someone types `make init`
+# (tests/unit/test_make_init.py pins that). `python3 -I` because a fresh clone may
+# have no synced venv yet; the script is standard library only.
+init:  ## Create .env from .env.example and generate its missing secrets (never overwrites a value)
+	@python3 -I scripts/init_env.py --env-file .env --example .env.example
 
 # The compose project name docker compose itself uses for this checkout: the
 # top-level `name:` of the rendered configuration (from -p, COMPOSE_PROJECT_NAME
@@ -1030,16 +1073,19 @@ test-auth-ldap:  ## Run the live-LDAP auth tests (no skips; needs ldap-up)
 # Gate phase used by master and everything: boot the server if (and only if)
 # it is not already running, run the hard-required tests, then tear down only
 # what this run started. The trap covers the failure path too, so a red test
-# run cannot strand a gate-started container.
+# run cannot strand a gate-started container. A SIGINT or SIGTERM the trap handled
+# fails the target (`sig`, as in the everything stack line). The traps are set
+# before the probe, so a signal during the bring-up tears the server down too.
 _gate-ldap-tests:
-	@started=0; \
-	if ! docker ps --format '{{.Names}}' | grep -q '^ldap-test$$'; then \
-		$(MAKE) ldap-up; started=1; \
+	@started=0; sig=0; \
+	trap 'if [ "$$started" = 1 ]; then $(MAKE) ldap-down; fi' EXIT; \
+	trap 'sig=1; if [ "$$started" = 1 ]; then $(MAKE) ldap-down; fi' INT TERM; \
+	[ "$$sig" = 0 ] && if ! docker ps --format '{{.Names}}' | grep -q '^ldap-test$$'; then \
+		[ "$$sig" = 0 ] && started=1 && $(MAKE) ldap-up; \
 	else \
 		echo "LDAP test server already running; leaving it up afterward."; \
 	fi; \
-	trap 'if [ "$$started" = 1 ]; then $(MAKE) ldap-down; fi' EXIT INT TERM; \
-	$(MAKE) test-auth-ldap
+	[ "$$sig" = 0 ] && $(MAKE) test-auth-ldap && [ "$$sig" = 0 ]
 
 # -- OIDC test provider (infra/oidc-test) -------------------------------------
 #
@@ -1088,18 +1134,19 @@ test-auth-oidc:  ## Run the live OIDC auth tests against Dex (no skips; needs oi
 # Gate phase used by master and everything, the _gate-ldap-tests shape: boot
 # the provider if (and only if) it is not already running, run the
 # hard-required tests, then tear down only what this run started; the trap
-# covers the failure path too. It reuses any running container named
-# oidc-test as it finds it, so a provider started from another checkout or
-# from an older dex.yaml must be stopped first (`make oidc-down`).
+# covers the failure path and a signal during the bring-up too. It reuses any
+# running container named oidc-test as it finds it, so a provider started from
+# another checkout or from an older dex.yaml must be stopped first (`make oidc-down`).
 _gate-oidc-tests:
-	@started=0; \
-	if ! docker ps --format '{{.Names}}' | grep -q '^oidc-test$$'; then \
-		$(MAKE) oidc-up; started=1; \
+	@started=0; sig=0; \
+	trap 'if [ "$$started" = 1 ]; then $(MAKE) oidc-down; fi' EXIT; \
+	trap 'sig=1; if [ "$$started" = 1 ]; then $(MAKE) oidc-down; fi' INT TERM; \
+	[ "$$sig" = 0 ] && if ! docker ps --format '{{.Names}}' | grep -q '^oidc-test$$'; then \
+		[ "$$sig" = 0 ] && started=1 && $(MAKE) oidc-up; \
 	else \
 		echo "OIDC test provider already running; leaving it up afterward."; \
 	fi; \
-	trap 'if [ "$$started" = 1 ]; then $(MAKE) oidc-down; fi' EXIT INT TERM; \
-	$(MAKE) test-auth-oidc
+	[ "$$sig" = 0 ] && $(MAKE) test-auth-oidc && [ "$$sig" = 0 ]
 
 # Checked-in emulated-gear test lab (infra/nos-test, docs/NOS_LAB.md): phase 0
 # of the emulated-gear test tier (ADR 0010). License-free, needs no external
@@ -1249,19 +1296,22 @@ SUBMAKE := $(MAKE)
 # into a failure instead of the suites' normal skip, so a CI job asking for
 # them can never silently no-op), then tear down only what this run started.
 # The trap covers the failure path, so a red run cannot strand a
-# target-started lab. Same shape as _gate-ldap-tests above.
+# target-started lab. Same shape as _gate-ldap-tests above, `sig` and the traps
+# armed before the probe included.
 nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not already up)
-	@started=0; running=1; \
+	@started=0; running=1; sig=0; \
+	trap 'if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' EXIT; \
+	trap 'sig=1; if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' INT TERM; \
 	for c in $(NOS_LAB_CONTAINERS); do \
+		[ "$$sig" = 0 ] || break; \
 		docker ps --format '{{.Names}}' | grep -qx "$$c" || running=0; \
 	done; \
 	if [ "$$running" = 1 ]; then \
 		echo "NOS test lab already running; leaving it up afterward."; \
 	else \
-		$(SUBMAKE) nos-up; started=1; \
+		[ "$$sig" = 0 ] && started=1 && $(SUBMAKE) nos-up; \
 	fi; \
-	trap 'if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' EXIT INT TERM; \
-	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_DIALECT_TESTS) -v -p no:randomly
+	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_DIALECT_TESTS) -v -p no:randomly && [ "$$sig" = 0 ]
 
 # The via-stack half. Unlike nos-test-dialect this one does NOT boot
 # anything by itself beyond the attachment: it needs a running HERD stack
@@ -1269,7 +1319,9 @@ nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not
 # (`make nos-up`), and fails fast with nos-attach's own wording when the
 # stack network is missing, rather than seeding into nothing. The detach
 # trap is armed BEFORE the attach so a failure anywhere, including inside
-# nos-attach's own loop, still leaves the lab off the stack's network.
+# nos-attach's own loop, still leaves the lab off the stack's network. A SIGINT or
+# SIGTERM the trap handled starts no later step and fails the target (`sig`), so the
+# seeding and the suites never run against a lab the trap has detached.
 # COMPOSE_PROJECT_NAME selects which stack: it flows through to
 # nos-attach/nos-detach, which is why nightly's full-stack job sets
 # COMPOSE_PROJECT_NAME=herd in its environment (issue #1313).
@@ -1290,12 +1342,13 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 		echo "Dev stack network $$net not found; run 'make up' first (or set COMPOSE_PROJECT_NAME)."; \
 		exit 1; \
 	fi; \
-	trap '$(SUBMAKE) nos-detach' EXIT INT TERM; \
-	$(SUBMAKE) nos-attach && \
-	$(SUBMAKE) seed-nos && \
-	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly
+	sig=0; trap '$(SUBMAKE) nos-detach' EXIT; trap 'sig=1; $(SUBMAKE) nos-detach' INT TERM; \
+	[ "$$sig" = 0 ] && $(SUBMAKE) nos-attach && \
+	[ "$$sig" = 0 ] && $(SUBMAKE) seed-nos && \
+	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
+	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-eight today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-nine today,
 # in auth, common, cabling, execution, reservations, inventory, and secrets), each run
 # from its own service directory. They prove what the SQLite engine every unit
 # suite uses cannot: advisory locks, row locks and SKIP LOCKED, native enum and
@@ -1384,6 +1437,14 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # health poll picks them up), creates and drops a trigger that fires only for its
 # own rows, asserts every row of those tables it does not own unchanged, and
 # deletes its own and its seeded rows in a finally each.
+# The inventory suite for the device status batch (issue #1351, INV-STATUS-10 and
+# INV-STATUS-11) needs the migrated inventory schema. It calls the real route with
+# the request session on that database, commits its own template and devices under a
+# random tag plus a seeded foreign template and two devices, creates and drops
+# triggers that fire on every UPDATE of inventory.devices and raise only for its own
+# rows, holds row locks of its own devices from a second session while a batch
+# waits, asserts every device it does not own unchanged, and deletes its own and its
+# seeded rows in a finally each.
 # The secrets suite added for issue #1703 (the internal read by name for a name
 # no create could store) needs the migrated secrets schema and writes nothing: it
 # sends only lookups by name, each carrying a random tag, and one select that
@@ -1462,6 +1523,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly) && \
+	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_device_status_batch_live_pg.py -v -p no:randomly) && \
 	(cd services/secrets && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_secret_names_live_pg.py -v -p no:randomly)
 
@@ -1476,7 +1539,8 @@ _gate-pg-live-tests:
 # settings for infra/ldap-test's fixtures (see infra/ldap-test/ldif). Shell
 # env beats the .env file in compose interpolation, so this override is
 # scoped to this one `docker compose up` call and never touches the repo's
-# .env. The restore step (trap, so a failing test still runs it) recreates
+# .env. The restore step (trap, so a failing test still runs it; run for a
+# SIGINT or SIGTERM after a step that passed, it exits 1, not 0) recreates
 # auth back to its default (local) env, waits for it to report healthy again,
 # disconnects the network, and tears down ldap-test only if this phase
 # started it, so master/everything end on a local-auth stack exactly as
@@ -1553,6 +1617,7 @@ _gate-ldap-stack-tests:
 	}; \
 	restore() { \
 		rc=$$?; \
+		if [ "$$rc" = 0 ] && [ "$$#" != 0 ]; then rc=1; fi; \
 		echo ""; \
 		echo "=== Restoring gate auth to local mode ==="; \
 		docker compose up -d --no-deps --force-recreate auth; \
@@ -1561,7 +1626,7 @@ _gate-ldap-stack-tests:
 		if [ "$$ldap_started" = 1 ]; then $(LDAP_COMPOSE) down -v; fi; \
 		exit $$rc; \
 	}; \
-	trap restore EXIT INT TERM; \
+	trap restore EXIT; trap 'restore signal' INT TERM; \
 	echo "" && echo "=== Recreating gate auth in LDAP mode ===" && \
 	AUTH_METHOD=ldap \
 		LDAP_SERVER_URL=ldap://ldap-test:389 \
@@ -1674,6 +1739,7 @@ _gate-oidc-stack-tests:
 	}; \
 	restore() { \
 		rc=$$?; \
+		if [ "$$rc" = 0 ] && [ "$$#" != 0 ]; then rc=1; fi; \
 		echo ""; \
 		echo "=== Restoring gate auth to local mode ==="; \
 		docker compose up -d --no-deps --force-recreate auth; \
@@ -1682,7 +1748,7 @@ _gate-oidc-stack-tests:
 		if [ "$$oidc_started" = 1 ]; then $(OIDC_COMPOSE) down -v --remove-orphans; fi; \
 		exit $$rc; \
 	}; \
-	trap restore EXIT INT TERM; \
+	trap restore EXIT; trap 'restore signal' INT TERM; \
 	echo "" && echo "=== Recreating gate auth in OIDC mode ===" && \
 	AUTH_METHOD=oidc \
 		OIDC_ISSUER=http://oidc-test:5556/dex \

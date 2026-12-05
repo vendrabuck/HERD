@@ -161,12 +161,12 @@ def _patches(execute_fn, fork_wires=None, l3_routes=None, driver_metadata=None, 
 
     stack = ExitStack()
     for p in [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
         ),
         patch(
-            "app.services.nats_consumer._fetch_latest_config",
+            "app.services.wiring.upstream._fetch_latest_config",
             new=AsyncMock(side_effect=config_side_effect),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
@@ -684,12 +684,12 @@ async def test_l3_build_retry_gate_transient_failure_isolated_per_row(monkeypatc
 
     execute_fn, calls = _recorder()
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
         ),
         patch(
-            "app.services.nats_consumer._fetch_latest_config",
+            "app.services.wiring.upstream._fetch_latest_config",
             new=AsyncMock(side_effect=_config_raising_for_sw_l3),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),

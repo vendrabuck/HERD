@@ -651,9 +651,9 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("bounded", (10000, "at most 250 device ids")),
     (
         "services/reservations/app/services/reservation_service.py",
-        "_update_device_statuses.update_one",
-        'post POST f"{settings.inventory_service_url}/devices/{device_id}/status"',
-    ): ("bounded", (100, "a status word")),
+        "_update_device_statuses",
+        'post POST f"{settings.inventory_service_url}/devices/status/batch"',
+    ): ("bounded", (10000, "a status word and a reservation's device ids, at most 250")),
 }
 FORWARD_KINDS = {"envelope", "marked", "capped", "bounded", "transport", "external"}
 
