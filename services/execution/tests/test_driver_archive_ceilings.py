@@ -25,6 +25,7 @@ import gzip
 import io
 import json
 import tarfile
+import tempfile
 import uuid
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -35,6 +36,7 @@ from app.database import Base
 from app.main import app
 from app.services import driver_loader
 from app.services.driver_loader import (
+    NEGATIVE_SIZE_REFUSAL,
     DriverPackageError,
     PackageLimitError,
     driver_load_failure_text,
@@ -475,6 +477,137 @@ def test_a_hard_link_to_a_missing_file_fails_as_the_plain_extraction_did(tmp_pat
     assert not isinstance(walked.value, PackageLimitError)
 
 
+def _symlink_over_a_directory(filler_members: int) -> bytes:
+    """driver.py, a directory ``d``, a symbolic link also named ``d`` (to ``e``),
+    `filler_members` members of 4 KiB, and a directory ``e``. The check pass passes over
+    it once. In the extraction pass tarfile cannot make the link, ``d`` being a
+    directory on disk, so it looks ``e`` up in the archive, reading the rest of it
+    ahead, extracts ``e`` in the link's place, and then seeks back to the data of the
+    members it read ahead."""
+    link = tarfile.TarInfo("d")
+    link.type = tarfile.SYMTYPE
+    link.linkname = "e"
+    return _tgz(
+        _header("d", 0, tarfile.DIRTYPE),
+        link.tobuf(format=tarfile.GNU_FORMAT),
+        *(_member(f"f{i}.bin", b"z" * 4096) for i in range(filler_members)),
+        _header("e", 0, tarfile.DIRTYPE),
+    )
+
+
+# Under this stream ceiling the check pass of _symlink_over_a_directory(20) passes (its
+# stream ends under 100 KiB), and the extraction pass, which reads the archive ahead and
+# then seeks back, is refused.
+_LOW_STREAM_CEILING = 128 * 1024
+_EXTRACTION_STOPPED = (
+    "Driver package has more than 131072 bytes uncompressed, headers and padding "
+    "included; extraction stopped"
+)
+
+
+def test_a_refusal_in_the_extraction_pass_does_not_say_nothing_was_extracted(
+    tmp_path, monkeypatch, stream_reached
+):
+    """The extraction pass reads the same bytes as the check pass unless tarfile reads
+    ahead during a link lookup and seeks back; then it can be refused at the stream
+    ceiling the check pass was under, after files were written. Its text ends
+    differently from a check-pass refusal and claims nothing about what is on disk;
+    extract_driver_package leaves the directory to its caller."""
+    package = _symlink_over_a_directory(20)
+    whole = tmp_path / "whole"
+    extract_driver_package(package, "pkg.tar.gz", whole)
+    assert sorted(p.name for p in whole.iterdir()) == sorted(
+        ["driver.py", "d", "e"] + [f"f{i}.bin" for i in range(20)]
+    )
+    check_pass, _ = stream_reached
+    assert check_pass < 100 * 1024 < _LOW_STREAM_CEILING
+    stream_reached.clear()
+    _monkeypatch_ceilings(monkeypatch, stream_bytes=_LOW_STREAM_CEILING)
+    dest = tmp_path / "driver"
+
+    with pytest.raises(PackageLimitError) as exc:
+        extract_driver_package(package, "pkg.tar.gz", dest)
+
+    assert str(exc.value) == _EXTRACTION_STOPPED
+    # Both passes ran, and the extraction pass wrote files before it was refused.
+    assert len(stream_reached) == 2
+    assert (dest / "driver.py").read_bytes() == VALID_L1_DRIVER
+
+
+def test_a_refusal_in_the_check_pass_keeps_its_text_under_the_same_ceiling(tmp_path, monkeypatch):
+    """The control: the same lowered ceiling, an archive the check pass is refused at."""
+    _monkeypatch_ceilings(monkeypatch, stream_bytes=_LOW_STREAM_CEILING)
+    dest = tmp_path / "driver"
+    with pytest.raises(PackageLimitError) as exc:
+        extract_driver_package(_symlink_over_a_directory(40), "pkg.tar.gz", dest)
+    assert str(exc.value) == (
+        "Driver package has more than 131072 bytes uncompressed, headers and padding "
+        "included; nothing was extracted"
+    )
+    assert not dest.exists()
+
+
+def _with_header_size(header: bytes, size_field: bytes) -> bytes:
+    """`header` with its 12-byte size field replaced and its checksum made right again."""
+    block = bytearray(header[:512])
+    block[124:136] = size_field
+    block[148:156] = b" " * 8
+    block[148:155] = b"%06o\0" % sum(block)
+    return bytes(block) + header[512:]
+
+
+def _symlink_header(name: str) -> bytes:
+    link = tarfile.TarInfo(name)
+    link.type = tarfile.SYMTYPE
+    link.linkname = "driver.py"
+    return link.tobuf(format=tarfile.GNU_FORMAT)
+
+
+def _pax_size(value: bytes) -> bytes:
+    return _record(tarfile.XHDTYPE, _pax_record(b"size", value), "././@PaxHeader")
+
+
+# A member that is not a regular file, with a negative size: tarfile does not use the
+# size to find the next header for these, so it hands the member over as it is.
+_NEGATIVE_SIZES = {
+    "directory-pax-size": _pax_size(b"-99999999999") + _header("lib", 0, tarfile.DIRTYPE),
+    "directory-header-size": _with_header_size(_header("lib", 0, tarfile.DIRTYPE), b"\xff" * 12),
+    "symbolic-link-pax-size": _pax_size(b"-1") + _symlink_header("lib/link"),
+}
+
+
+@pytest.mark.parametrize("member", _NEGATIVE_SIZES.values(), ids=_NEGATIVE_SIZES)
+def test_a_member_with_a_negative_size_is_refused_by_the_check_pass(tmp_path, member):
+    """The check pass sums declared sizes against MAX_EXTRACTED_BYTES and refuses a
+    member whose declared size is negative, of any type tarfile hands over with one."""
+    dest = tmp_path / "driver"
+    with pytest.raises(PackageLimitError) as exc:
+        extract_driver_package(_tgz(member, _member("lib/a.py", b"x")), "pkg.tar.gz", dest)
+    assert str(exc.value) == NEGATIVE_SIZE_REFUSAL
+    assert str(exc.value) == (
+        "Driver package has a member with a negative size, which is not supported; "
+        "nothing was extracted"
+    )
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        _pax_size(b"-1") + _header("lib/neg.py"),
+        _with_header_size(_header("lib/neg.py"), b"\xff" * 12),
+    ],
+    ids=["pax-size", "header-size"],
+)
+def test_a_regular_member_with_a_negative_size_ends_the_archive_in_tarfile(tmp_path, member):
+    """tarfile uses a regular member's size to find the next header and refuses a
+    negative one there, which it reads as the end of the archive: the member never
+    reaches the size sum, and nothing from it on is written."""
+    dest = tmp_path / "driver"
+    extract_driver_package(_tgz(member, _member("lib/after.py", b"x")), "pkg.tar.gz", dest)
+    assert sorted(p.name for p in dest.iterdir()) == ["driver.py"]
+
+
 # --- load_driver --------------------------------------------------------------------------
 
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
@@ -524,6 +657,25 @@ async def test_load_driver_records_a_refused_package_by_class_name_only(
     assert any(REFUSALS[ceiling] in record.getMessage() for record in caplog.records)
 
 
+async def test_load_driver_removes_the_directory_after_a_refusal_in_the_extraction_pass(
+    db, tmp_path, monkeypatch, caplog
+):
+    _monkeypatch_ceilings(monkeypatch, stream_bytes=_LOW_STREAM_CEILING)
+    driver_id = uuid.uuid4()
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(DriverPackageError) as exc:
+            await _load(db, _symlink_over_a_directory(20), cache_root, driver_id)
+
+    assert str(exc.value) == f"Failed to extract driver {driver_id}: PackageLimitError"
+    assert driver_load_failure_text(exc.value) == "driver load failed: PackageLimitError"
+    # The files the extraction pass wrote are gone with the directory.
+    assert list(cache_root.iterdir()) == []
+    assert any(_EXTRACTION_STOPPED in record.getMessage() for record in caplog.records)
+
+
 async def test_load_driver_loads_a_package_with_a_large_pax_header(db, tmp_path):
     """A pax header just under MAX_TAR_READ_BYTES in front of driver.py, and a 3 MiB data
     file: large, but under every ceiling, so the load succeeds as before."""
@@ -563,6 +715,34 @@ def test_the_validator_reports_a_refused_package_by_class_name_only(ceiling):
         "errors": ["Failed to extract package: PackageLimitError"],
     }
     assert REFUSALS[ceiling] not in json.dumps(report)
+
+
+def test_the_validator_removes_its_directory_after_a_refusal_in_the_extraction_pass(
+    tmp_path, monkeypatch
+):
+    _monkeypatch_ceilings(monkeypatch, stream_bytes=_LOW_STREAM_CEILING)
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+    made: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def recording_mkdtemp(*args, **kwargs):
+        made.append(Path(real_mkdtemp(*args, **kwargs)))
+        return str(made[-1])
+
+    monkeypatch.setattr(tempfile, "mkdtemp", recording_mkdtemp)
+
+    report = validate_package(_b64(_symlink_over_a_directory(20)), "package.tar.gz", "Hypervisor")
+
+    assert report["structural"] == {
+        "passed": False,
+        "errors": ["Failed to extract package: PackageLimitError"],
+    }
+    assert "extraction stopped" not in json.dumps(report)
+    # The validator extracted into a directory of its own here and removed it.
+    assert [path.parent for path in made] == [temp_root]
+    assert list(temp_root.iterdir()) == []
 
 
 @pytest.fixture
