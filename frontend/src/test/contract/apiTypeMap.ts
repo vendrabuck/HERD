@@ -332,6 +332,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "execution.ValidatePackageRequest",
       "inventory.Body_replace_driver_file_endpoint_drivers__driver_id__file_put",
       "inventory.DeviceStatusBatchRequest",
+      "inventory.DeviceStatusUpdate",
       "inventory.InternalDeviceBatchEntry",
       "inventory.InternalDeviceBatchRequest",
       "inventory.InternalDeviceCreate",

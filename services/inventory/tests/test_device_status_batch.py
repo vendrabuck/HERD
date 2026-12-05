@@ -303,15 +303,3 @@ async def test_the_fault_seam_needs_both_the_variable_and_the_name(client, monke
     resp = await client.post(URL, json=_body(listed), headers=HEADERS)
     assert resp.status_code == 200
     assert set((await _statuses()).values()) == {DeviceStatus.RESERVED}
-
-
-# --- the per-device status route is gone (INV-STATUS-5 withdrawn) -------------------------
-
-
-@pytest.mark.asyncio
-async def test_the_per_device_status_route_is_gone(client):
-    (a,) = await _devices("a")
-    resp = await client.post(f"/devices/{a}/status", json={"status": "RESERVED"}, headers=HEADERS)
-    assert resp.status_code == 404
-    assert resp.json() == {"detail": "Not Found"}
-    assert (await _statuses())[a] == DeviceStatus.AVAILABLE

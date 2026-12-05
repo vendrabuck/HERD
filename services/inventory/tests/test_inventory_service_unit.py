@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 from app.database import Base
-from app.models.device import TopologyType
+from app.models.device import DeviceStatus, TopologyType
 from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.schemas.device import DeviceCreate, DeviceUpdate
@@ -14,6 +14,7 @@ from app.services.inventory_service import (
     get_device,
     get_devices_by_ids,
     list_devices,
+    set_device_status,
     update_device,
     validate_field_data,
 )
@@ -794,3 +795,29 @@ async def test_delete_device_not_found():
     async with TestSessionLocal() as db:
         result = await delete_device(db, uuid.uuid4())
         assert result is False
+
+
+# --- set_device_status ---
+
+
+@pytest.mark.asyncio
+async def test_set_device_status_success():
+    async with TestSessionLocal() as db:
+        template = await _create_template(db)
+        data = DeviceCreate(
+            name="StatusDev",
+            template_id=template.id,
+            topology_type=TopologyType.PHYSICAL,
+            field_data={"model": "EX3300"},
+        )
+        device = await create_device(db, data)
+        updated = await set_device_status(db, device.id, DeviceStatus.RESERVED)
+        assert updated is not None
+        assert updated.status == DeviceStatus.RESERVED
+
+
+@pytest.mark.asyncio
+async def test_set_device_status_not_found():
+    async with TestSessionLocal() as db:
+        result = await set_device_status(db, uuid.uuid4(), DeviceStatus.AVAILABLE)
+        assert result is None

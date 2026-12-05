@@ -314,6 +314,13 @@ _UNKNOWN_ID_CASES = [
         _DEVICE,
     ),
     (
+        "device-status",
+        "POST",
+        "/devices/{unknown}/status",
+        {"headers": TOKEN, "json": {"status": "AVAILABLE"}},
+        _DEVICE,
+    ),
+    (
         "port-create",
         "POST",
         "/devices/{unknown}/ports",
@@ -564,6 +571,7 @@ _INTERNAL_ROUTES = [
     ("POST", "/internal/devices/batch", {"device_ids": ["{unknown}"]}),
     ("GET", "/devices/{device_id}/internal", None),
     ("DELETE", "/devices/{device_id}/internal", None),
+    ("POST", "/devices/{device_id}/status", {"status": "AVAILABLE"}),
     ("POST", "/devices/status/batch", {"device_ids": ["{unknown}"], "status": "AVAILABLE"}),
     ("GET", "/hypervisors/{hypervisor_id}/internal", None),
     ("GET", "/hypervisors/by-secret/{secret_id}/internal", None),

@@ -430,7 +430,7 @@ Test-only fault-injection seam (issue #214):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HERD_FAULT_INJECTION` | unset | Test-only. When truthy (`1`/`true`/`yes`/`on`), the internal `POST /devices/status/batch` endpoint returns 503 for a whole batch that lists a device whose name carries the `__herd_fault_status__` sentinel, writing none of it, letting integration tests drive the provisioning FAILED path. Double-gated (env set AND the sentinel name), so it is inert for normal devices. Set only in `docker-compose.override.yml` (dev/test), which `make prod` excludes, so production never enables it. |
+| `HERD_FAULT_INJECTION` | unset | Test-only. When truthy (`1`/`true`/`yes`/`on`), the internal `POST /devices/{id}/status` endpoint returns 503 for any device whose name carries the `__herd_fault_status__` sentinel, and `POST /devices/status/batch` returns 503 for a whole batch that lists such a device, writing none of it, letting integration tests drive the provisioning FAILED path. Double-gated (env set AND the sentinel name), so it is inert for normal devices. Set only in `docker-compose.override.yml` (dev/test), which `make prod` excludes, so production never enables it. |
 
 ## Notifications service
 

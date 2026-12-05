@@ -165,6 +165,10 @@
       "/devices/{device_id}/ports/bulk"
     ],
     [
+      "POST",
+      "/devices/{device_id}/status"
+    ],
+    [
       "GET",
       "/drivers"
     ],
@@ -741,6 +745,15 @@
       },
       "required": [
         "device_ids",
+        "status"
+      ],
+      "type": "object"
+    },
+    "DeviceStatusUpdate": {
+      "properties": {
+        "status": "#/components/schemas/DeviceStatus"
+      },
+      "required": [
         "status"
       ],
       "type": "object"

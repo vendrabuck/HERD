@@ -41,9 +41,10 @@ services:
     # tests/unit/test_schema_upgrade_wiring.py pins it.
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude /app/migrations
     # Dev/test-only fault-injection seam (issue #214). Enables the double-gated
-    # hook in update_device_statuses_batch_internal; harmless unless a device name also
-    # carries the __herd_fault_status__ sentinel. This override file is excluded
-    # by `make prod` (docker compose -f docker-compose.yml), so prod never sees it.
+    # hook in update_device_statuses_batch_internal and update_device_status_internal;
+    # harmless unless a device name also carries the __herd_fault_status__ sentinel.
+    # This override file is excluded by `make prod` (docker compose -f
+    # docker-compose.yml), so prod never sees it.
     environment:
       - HERD_FAULT_INJECTION=1
       # Dev/test-only fast apply scheduler (production default is 30s): lets the
