@@ -5,8 +5,10 @@ import { useCreateApiToken } from "@/api/apiTokens";
 import { Modal } from "@/components/ui/Modal";
 import { LoadError } from "@/components/ui/LoadError";
 import { OneTimeSecretPanel } from "@/components/admin/OneTimeSecretPanel";
-import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
-import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
+import {
+  OneTimeSecretLeaveGuard,
+  type OneTimeSecretStage,
+} from "@/components/admin/OneTimeSecretLeaveGuard";
 import { canMintForPrincipal, expiryChoice, mintableRoles } from "@/lib/apiTokens";
 import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
@@ -32,7 +34,7 @@ const FIELD_CLASS =
  * page (Back, a sign-out, a reload) still drops it, and the server may mint
  * the token anyway. So, while a request is in flight or a token is on screen,
  * the page asks before an in-app navigation leaves it and the browser asks
- * before a reload or a tab close (`useUnsavedChangesGuard`); and an answer
+ * before a reload or a tab close (`OneTimeSecretLeaveGuard`); and an answer
  * that lands after the flow unmounted is never reported as a success: the
  * admin gets an error saying the token was created but not shown, to revoke
  * it. A navigation the guard cannot hold (the signed-out redirect, a closed
@@ -49,7 +51,7 @@ export function CreateApiTokenDialog({
   callerRole: string | null | undefined;
 }) {
   const { create, isPending } = useCreateApiToken();
-  const [stage, setStage] = useState<CreateStage>("form");
+  const [stage, setStage] = useState<OneTimeSecretStage>("form");
 
   const close = () => {
     if (isPending) return;
@@ -75,31 +77,14 @@ export function CreateApiTokenDialog({
           />
         )}
       </Modal>
-      {open && <LeaveGuard stage={stage} />}
+      {open && (
+        <OneTimeSecretLeaveGuard
+          stage={stage}
+          creatingText={UNSAVED_API_TOKEN_CREATING_TEXT}
+          shownText={UNSAVED_API_TOKEN_SHOWN_TEXT}
+        />
+      )}
     </>
-  );
-}
-
-/**
- * What a navigation away would lose: nothing on the form, a token the server
- * may be minting while the request is out, or the token on screen.
- */
-type CreateStage = "form" | "creating" | "shown";
-
-/**
- * The leave question while something is at stake (see the dialog's
- * docstring). Mounted only while the dialog is open, so the page holds no
- * blocker otherwise.
- */
-function LeaveGuard({ stage }: { stage: CreateStage }) {
-  const guard = useUnsavedChangesGuard(stage !== "form");
-  return (
-    <UnsavedChangesDialog
-      blocker={guard.blocker}
-      description={
-        stage === "creating" ? UNSAVED_API_TOKEN_CREATING_TEXT : UNSAVED_API_TOKEN_SHOWN_TEXT
-      }
-    />
   );
 }
 
@@ -122,7 +107,7 @@ function CreateApiTokenFlow({
    * block as the state change it reports, so the two land in one render and
    * the leave guard never reads a render with a token on screen as clean.
    */
-  onStage: (stage: CreateStage) => void;
+  onStage: (stage: OneTimeSecretStage) => void;
   onClose: () => void;
 }) {
   const usersQuery = useAllUsers();

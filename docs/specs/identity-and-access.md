@@ -1032,8 +1032,11 @@ can revoke it.
 `POST /tokens/exchange` (`services/auth/app/routers/tokens.py`). User interface
 `frontend/src/pages/admin/ApiTokensPage.tsx` at `/admin/api-tokens` (Administration,
 API Tokens; issue #1330) with `frontend/src/components/admin/CreateApiTokenDialog.tsx`,
-`frontend/src/components/admin/OneTimeSecretPanel.tsx`, `frontend/src/api/apiTokens.ts`,
-and `frontend/src/lib/apiTokens.ts`; the exchange has no user interface.
+`frontend/src/components/admin/OneTimeSecretPanel.tsx`,
+`frontend/src/components/admin/OneTimeSecretLeaveGuard.tsx`, `frontend/src/api/apiTokens.ts`,
+`frontend/src/api/oneTimeSecret.ts`, and `frontend/src/lib/apiTokens.ts` (the panel, the
+leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 in
+`integration.md`); the exchange has no user interface.
 
 **Rules.**
 
@@ -1113,7 +1116,7 @@ and `frontend/src/lib/apiTokens.ts`; the exchange has no user interface.
   is not a TanStack mutation, so the token never enters the query or mutation cache,
   and the page puts it in no store, web storage, history state, cookie, URL, toast, or
   console line. \
-  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`, `LeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`) \
+  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`); `frontend/src/components/admin/OneTimeSecretLeaveGuard.tsx` (`OneTimeSecretLeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`) \
   Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`, `an answer that lands after the page unmounted is reported as created but not shown, never as a success`, `asks while the request is out and while the token is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as created but not shown`, `does not ask %s`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
 - **IAM-APITOK-14.** The create form offers exactly what the server accepts: as
   principals, every account (active or not) whose role is not above the viewer's
@@ -1971,8 +1974,8 @@ page and the `/login/sso` page are in section 8.19.
   one at `AuthGuard`, never fetches the page's chunk. \
   Enforced in: `frontend/src/components/guards.tsx` (`AdminGuard`) \
   Pinned by: `frontend/src/test/components/AdminGuard.test.tsx` (`redirects a non-admin user to /topology and renders nothing`, `renders children for an admin user`, `renders children for a superadmin user`, `renders nothing without crashing while unauthenticated`); `frontend/src/test/lazyRoutes.test.tsx` (`a lazy route in the real route table (issue #1340)`)
-- **IAM-UI-7.** Exactly sixteen paths sit behind `AdminGuard` (the fifteen `/admin/*`
-  pages and `/reporting`), all inside `AuthGuard`. \
+- **IAM-UI-7.** Exactly eighteen paths sit behind `AdminGuard` (the seventeen `/admin/*`
+  paths and `/reporting`), all inside `AuthGuard`. \
   Enforced in: `frontend/src/routes.tsx` (`appRouteElements`) \
   Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`, `every AdminGuard-guarded path also sits under AuthGuard`, `the only unguarded /admin-prefixed path is the bare /admin redirect`); `tests/e2e/test_admin_guard_redirect_playwright.py` (`test_non_admin_redirected_from_remaining_admin_guarded_paths`)
 - **IAM-UI-8.** `isAdminRole` is true only for the exact strings `admin` and

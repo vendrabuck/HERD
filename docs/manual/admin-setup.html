@@ -39,6 +39,7 @@
       <li><a href="#dynamic">6 · Hypervisors (optional)</a></li>
       <li><a href="#about">7 · Check versions</a></li>
       <li><a href="#api-tokens">API tokens for automation</a></li>
+      <li><a href="#webhooks">Webhooks for outside systems</a></li>
     </ul>
     <p class="eyebrow">Admin track</p>
     <ul>
@@ -94,6 +95,7 @@
           <tr><td>Upload drivers, create templates &amp; devices</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td></tr>
           <tr><td>Create groups &amp; assign permissions</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td></tr>
           <tr><td>Create and revoke API tokens</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td></tr>
+          <tr><td>Register, pause, and delete webhooks</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td></tr>
           <tr><td>Promote / demote a user's role</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td></tr>
         </tbody>
       </table>
@@ -342,6 +344,17 @@
       <li><b>Revoke</b> on a row asks first, then stops the token for good: it can no longer be exchanged for an access token, and the row reads Revoked. An access token it already obtained keeps working until it expires. Revoked rows stay in the list.</li>
     </ol>
     <p>The machine exchanges the token at <code>POST /api/auth/tokens/exchange</code> for a short-lived access token; the full flow, with curl examples, is in the repository's <code>docs/EXTERNAL_API.md</code>.</p>
+
+    <p class="sectitle" id="webhooks">Webhooks for outside systems</p>
+    <p>A <strong>webhook</strong> sends HERD events to another system as they happen: each event it lists arrives at its target URL as a signed POST. Open <b>Administration</b>, then <b>Webhooks</b>. The page is admin only and lists every webhook with the columns Target URL, Description, Events, Status, Created, and Actions. Status reads <b>Active</b> or <b>Paused</b>. The target URL is shown as text; the page never opens it.</p>
+    <ol class="legend">
+      <li><b>Register Webhook</b> opens a dialog titled <b>Register webhook</b>. <b>Target URL</b> starts with <code>http://</code> or <code>https://</code> and is at most 2048 characters; the server refuses a host that does not resolve to a public address unless its allowed hosts setting names it, and the dialog shows that refusal. Tick at least one of the seven <b>Events</b>. <b>Description (optional)</b> is at most 1024 characters; the page names the webhook by it, or by its URL when it is empty.</li>
+      <li>After <b>Register</b>, the dialog is retitled <b>Webhook registered</b> and shows the <b>signing key</b> once, with a <b>Copy signing key</b> button. Give it to the receiving system now: it checks the <code>X-HERD-Signature</code> header of every delivery with it, no page shows it again, and <b>Done</b> (or closing the dialog) discards it. A key you did not copy cannot be recovered: delete the webhook and register it again, which issues a new key. While the webhook is being registered or its key is on screen, HERD asks before you leave the page. If the page closes before the answer arrives, the webhook is registered but its key is never shown, and an error says so: delete that row and register it again.</li>
+      <li><b>Pause</b> on an active row asks first, then stops deliveries: events that happen while it is paused are never sent, not even after <b>Resume</b>. <b>Resume</b> starts deliveries again at once.</li>
+      <li><b>Deliveries</b> shows the newest 100 deliveries of that webhook, one row per event, with its status: <b>delivered</b>; <b>dead</b>, when every attempt failed (the row shows the last answer or error); or <b>failed</b>, when nothing was sent because the destination was not allowed or the signing key could not be read. <b>Refresh</b> reads them again. This is where to look when a receiver stops getting events.</li>
+      <li><b>Delete</b> asks first, then removes the webhook, its delivery history, and its signing key.</li>
+    </ol>
+    <p>A webhook's URL and events cannot be changed: delete it and register it again. The payloads, the signature check, and the curl equivalents are in the repository's <code>docs/EXTERNAL_API.md</code>.</p>
 
     <hr class="rule" />
     <p class="sectitle">That's the whole chain</p>

@@ -36,6 +36,7 @@ import { ConnectionsPage } from "@/pages/admin/ConnectionsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
 import { LdapSyncPage } from "@/pages/admin/LdapSyncPage";
 import { ApiTokensPage } from "@/pages/admin/ApiTokensPage";
+import { WebhooksPage } from "@/pages/admin/WebhooksPage";
 import { TemplatesPage } from "@/pages/TemplatesPage";
 import { TopologyTemplatesPage } from "@/pages/TopologyTemplatesPage";
 
@@ -296,6 +297,29 @@ const SPECS: PageSpec[] = [
     ],
     loadedText: "nightly-ci",
     others: () => [ok("/api/auth/users", page([]))],
+  },
+  {
+    // GET /v1/webhooks answers a plain list (INTEG-HOOK-6), judged by noEntries.
+    name: "WebhooksPage",
+    element: () => <WebhooksPage />,
+    endpoint: "/api/v1/webhooks",
+    what: "webhooks",
+    loadingText: "Loading webhooks...",
+    emptyText: "No webhooks yet",
+    emptyBody: [],
+    loadedBody: [
+      {
+        id: "wh1",
+        target_url: "https://receiver.example.com/hook",
+        event_types: ["reservation.created"],
+        is_active: true,
+        description: "billing-receiver",
+        created_by: null,
+        created_at: STAMP,
+      },
+    ],
+    loadedText: "billing-receiver",
+    others: () => [],
   },
   {
     name: "TemplatesPage",

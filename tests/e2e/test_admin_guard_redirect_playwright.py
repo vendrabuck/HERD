@@ -1,12 +1,12 @@
 """Playwright e2e: AdminGuard redirects a non-admin off every guarded route.
 
 Issue #575 item 2. `tests/e2e/test_register_and_roles.py` (Selenium) already
-covers the live redirect for 2 of the 17 AdminGuard-guarded paths
+covers the live redirect for 2 of the 18 AdminGuard-guarded paths
 (`/admin/users`, `/reporting`); `frontend/src/test/routes.test.tsx` pins the
-full 17-path set structurally (route-table membership, no render). This
-module covers the live redirect behavior for the remaining 15 paths in one
+full 18-path set structurally (route-table membership, no render). This
+module covers the live redirect behavior for the remaining 16 paths in one
 Playwright test, logging in once as a seeded non-admin and iterating them,
-since a fresh module-scoped Selenium browser per path would be 15x the
+since a fresh module-scoped Selenium browser per path would be 16x the
 browser-startup cost for the same assertion the existing pattern already
 makes once.
 
@@ -36,7 +36,7 @@ import pytest
 
 from .conftest import HOST_BASE_URL, pw_login
 
-# The 17 AdminGuard-guarded paths pinned in frontend/src/test/routes.test.tsx's
+# The 18 AdminGuard-guarded paths pinned in frontend/src/test/routes.test.tsx's
 # EXPECTED_ADMIN_GUARDED_PATHS, minus the 2 already covered live by the
 # Selenium test_register_and_roles.py (/admin/users, /reporting). The two
 # :id placeholders below stand in for /admin/groups/:id and
@@ -56,6 +56,7 @@ REMAINING_GUARDED_PATHS = [
     "/admin/ldap-sync",
     "/admin/purpose-review",
     "/admin/api-tokens",
+    "/admin/webhooks",
     "/admin/about",
 ]
 

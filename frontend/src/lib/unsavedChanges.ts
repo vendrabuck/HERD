@@ -18,6 +18,12 @@ export const UNSAVED_API_TOKEN_CREATING_TEXT =
 /** The API Tokens page while a new token is on screen (IAM-APITOK-13). */
 export const UNSAVED_API_TOKEN_SHOWN_TEXT =
   "This API token is shown only once. If you leave, you will not see it again.";
+/** The Webhooks page while a register request is out (INTEG-UI-8). */
+export const UNSAVED_WEBHOOK_REGISTERING_TEXT =
+  "A webhook is being registered. If you leave now, it is registered but its signing key is never shown, and you will have to delete it and register it again.";
+/** The Webhooks page while a new signing key is on screen (INTEG-UI-8). */
+export const UNSAVED_WEBHOOK_KEY_SHOWN_TEXT =
+  "This signing key is shown only once. If you leave, you will not see it again.";
 /** The confirm button: go where the user was going, dropping the edits. */
 export const LEAVE_LABEL = "Leave";
 /** The cancel button: stay on the page with every edit intact. */

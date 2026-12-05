@@ -20,6 +20,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { server } from "../mocks/server";
 import { flushPending } from "../flushPending";
 import { MemoryDataRouter } from "../dataRouter";
+import { placesHoldingSecret, startLeakWatch, stopLeakWatch, type LeakWatch } from "../secretLeaks";
 import { ApiTokensPage } from "@/pages/admin/ApiTokensPage";
 
 const SECRET = "Zq9-raw-api-token-value-shown-exactly-once-7Kp";
@@ -101,10 +102,7 @@ function signIn(role: string) {
   } as never);
 }
 
-const consoleMethods = ["log", "info", "warn", "error", "debug"] as const;
-let consoleSpies: ReturnType<typeof vi.spyOn>[] = [];
-// The global names present when the test began; a name added later is scanned.
-let globalsAtStart = new Set<string>();
+let leakWatch: LeakWatch;
 
 beforeEach(() => {
   toastSuccess.mockClear();
@@ -143,85 +141,23 @@ beforeEach(() => {
       HttpResponse.json({ items: USERS, total: USERS.length, skip: 0, limit: 500 }),
     ),
   );
-  consoleSpies = consoleMethods.map((m) => vi.spyOn(console, m));
-  globalsAtStart = new Set([...Object.getOwnPropertyNames(window), ...Object.getOwnPropertyNames(globalThis)]);
+  leakWatch = startLeakWatch();
 });
 
 afterEach(() => {
-  consoleSpies.forEach((s) => s.mockRestore());
+  stopLeakWatch(leakWatch);
 });
-
-// Every string reachable from a value, objects, arrays, Maps and Sets
-// included, without tripping on cycles or on a getter that throws.
-function stringsIn(value: unknown, seen = new Set<unknown>()): string[] {
-  if (typeof value === "string") return [value];
-  if (value === null || typeof value !== "object" || seen.has(value)) return [];
-  seen.add(value);
-  let parts: unknown[] = [];
-  try {
-    parts =
-      value instanceof Map
-        ? [...value.keys(), ...value.values()]
-        : value instanceof Set
-          ? [...value]
-          : Object.values(value as Record<string, unknown>);
-  } catch {
-    // A getter that throws holds nothing this scan can read.
-  }
-  return parts.flatMap((part) => stringsIn(part, seen));
-}
-
-// The values of global names added since the test began, on window and on
-// globalThis (in this environment they are not the same object).
-function newGlobals(): unknown[] {
-  const values: unknown[] = [];
-  for (const target of [window, globalThis] as unknown as Record<string, unknown>[]) {
-    for (const name of Object.getOwnPropertyNames(target)) {
-      if (globalsAtStart.has(name)) continue;
-      try {
-        values.push(name, target[name]);
-      } catch {
-        // An accessor that throws holds nothing this scan can read.
-      }
-    }
-  }
-  return values;
-}
-
-const storeModules = import.meta.glob<Record<string, unknown>>("/src/stores/*.ts", { eager: true });
 
 /**
  * Every place IAM-APITOK-13 forbids the raw token that a test can read, read
- * now. What it cannot see: a value held in a ref or a closure of a mounted
- * component, or in a module-scope variable that is not exported; those are
- * covered only by reading the code.
+ * now (the shared check in ../secretLeaks.ts says what it cannot see).
  */
-function placesHoldingSecret(): string[] {
-  const found: string[] = [];
-  const holds = (v: unknown) => stringsIn(v).some((s) => s.includes(SECRET));
-  if (holds(client.getQueryCache().getAll().map((q) => q.state))) found.push("query cache");
-  if (holds(client.getMutationCache().getAll().map((m) => m.state))) found.push("mutation cache");
-  for (const [file, mod] of Object.entries(storeModules)) {
-    for (const [name, exported] of Object.entries(mod)) {
-      const getState = (exported as { getState?: () => unknown })?.getState;
-      if (typeof getState === "function" && holds(getState())) found.push(`${file} ${name}`);
-    }
-  }
-  for (const storage of [window.localStorage, window.sessionStorage]) {
-    for (let i = 0; i < storage.length; i++) {
-      const key = storage.key(i) ?? "";
-      if (key.includes(SECRET) || (storage.getItem(key) ?? "").includes(SECRET)) found.push("storage");
-    }
-  }
-  if (window.location.href.includes(SECRET)) found.push("window location");
-  if (JSON.stringify(window.history.state ?? null).includes(SECRET)) found.push("history state");
-  if (document.cookie.includes(SECRET)) found.push("cookie");
-  if (holds(newGlobals())) found.push("new global");
-  if (screen.queryByTestId("location")?.textContent?.includes(SECRET)) found.push("router location");
-  if (holds([...toastSuccess.mock.calls, ...toastError.mock.calls])) found.push("toast");
-  if (holds(consoleSpies.map((s) => s.mock.calls))) found.push("console");
-  if (document.title.includes(SECRET)) found.push("document title");
-  return found;
+function placesHoldingToken(): string[] {
+  return placesHoldingSecret(SECRET, {
+    client,
+    toastCalls: [...toastSuccess.mock.calls, ...toastError.mock.calls],
+    watch: leakWatch,
+  });
 }
 
 async function openCreate() {
@@ -381,12 +317,12 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     expect(screen.getByRole("table").textContent).not.toContain(SECRET);
 
     // While it is on screen, the dialog is the only holder.
-    expect(placesHoldingSecret()).toEqual([]);
+    expect(placesHoldingToken()).toEqual([]);
 
     fireEvent.click(within(shown).getByRole("button", { name: "Done" }));
     expect(screen.queryByRole("dialog", { name: "API token created" })).not.toBeInTheDocument();
     expect(document.body.innerHTML).not.toContain(SECRET);
-    expect(placesHoldingSecret()).toEqual([]);
+    expect(placesHoldingToken()).toEqual([]);
 
     // Reopening starts an empty form; the token does not come back.
     const again = await openCreate();
@@ -406,7 +342,7 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     close(shown);
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(document.body.innerHTML).not.toContain(SECRET);
-    expect(placesHoldingSecret()).toEqual([]);
+    expect(placesHoldingToken()).toEqual([]);
   });
 
   it("does not close while the create request is in flight, so its answer is still shown", async () => {
@@ -450,7 +386,7 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     expect(posts).toHaveLength(1);
     // The list is marked for a refetch, so the row shows when the page is back.
     expect(client.getQueryState(["apiTokens"])?.isInvalidated).toBe(true);
-    expect(placesHoldingSecret()).toEqual([]);
+    expect(placesHoldingToken()).toEqual([]);
   });
 
   it("sends the expiry as the instant the local field names", async () => {
@@ -733,7 +669,7 @@ describe("ApiTokensPage asks before leaving while a token is at stake (IAM-APITO
     );
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(document.body.innerHTML).not.toContain(SECRET);
-    expect(placesHoldingSecret()).toEqual([]);
+    expect(placesHoldingToken()).toEqual([]);
   });
 
   // Each state in which nothing is at stake, set up on a rendered page.

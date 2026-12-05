@@ -162,6 +162,10 @@ export const API_TYPE_MAP: ApiTypeMap = {
     SecretSummary: ["secrets.SecretResponse"],
     // user-profile
     Preferences: ["user-profile.PreferencesResponse"],
+    // integration (/api/v1)
+    Webhook: ["v1.WebhookResponse"],
+    WebhookCreated: ["v1.WebhookCreated"],
+    WebhookDelivery: ["v1.WebhookDeliveryResponse"],
     // GET /version of 11 of the 12 services (the About page); the integration
     // facade's /api/v1/version has no schema in the v1 snapshot.
     ServiceVersion: VERSION_SCHEMAS,
@@ -227,6 +231,8 @@ export const API_TYPE_MAP: ApiTypeMap = {
     ReservationCreate: ["reservations.ReservationCreate"],
     ReservationUpdate: ["reservations.ReservationUpdate"],
     PreferencesPatch: ["user-profile.PreferencesPatchRequest"],
+    WebhookCreate: ["v1.WebhookCreate"],
+    WebhookUpdate: ["v1.WebhookUpdate"],
   },
 
   notApiShapes: {
@@ -345,15 +351,10 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "secrets.SecretUpdate",
       "user-profile.PreferencesReplaceRequest",
     ],
-    "The integration facade (/api/v1) for external clients; the UI calls only /api/v1/version, which the v1 snapshot does not record": [
+    "The integration facade's reservation routes (/api/v1/reservations) for external clients, which the UI does not call": [
       "v1.V1ReservationList",
       "v1.V1ReservationRequest",
       "v1.V1ReservationResponse",
-      "v1.WebhookCreate",
-      "v1.WebhookCreated",
-      "v1.WebhookDeliveryResponse",
-      "v1.WebhookResponse",
-      "v1.WebhookUpdate",
     ],
     "The response of a route the UI does not call (a service-to-service route, or a user route with no UI yet)": [
       "acl.BatchCheckResponse",
