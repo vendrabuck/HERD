@@ -1029,8 +1029,11 @@ machine trades it for a short-lived access token whenever it needs one, and an a
 can revoke it.
 
 **Surfaces.** Routes `POST /tokens`, `GET /tokens`, `DELETE /tokens/{id}`,
-`POST /tokens/exchange` (`services/auth/app/routers/tokens.py`). There is no user
-interface.
+`POST /tokens/exchange` (`services/auth/app/routers/tokens.py`). User interface
+`frontend/src/pages/admin/ApiTokensPage.tsx` at `/admin/api-tokens` (Administration,
+API Tokens; issue #1330) with `frontend/src/components/admin/CreateApiTokenDialog.tsx`,
+`frontend/src/components/admin/OneTimeSecretPanel.tsx`, `frontend/src/api/apiTokens.ts`,
+and `frontend/src/lib/apiTokens.ts`; the exchange has no user interface.
 
 **Rules.**
 
@@ -1083,6 +1086,37 @@ interface.
   pass a higher role gate or mint a token above that role. \
   Enforced in: `services/auth/app/dependencies/auth.py` (`get_effective_role`); `services/auth/app/routers/tokens.py` (`create_token`) \
   Pinned by: `services/auth/tests/test_effective_role_http.py` (`test_api_token_exchange_clamp_binds_end_to_end`)
+
+- **IAM-APITOK-12.** The API Tokens page sits in the AdminGuard route group, so only an
+  admin or superadmin reaches it (any other viewer is sent to `/topology`), and it has
+  no role check of its own. It lists every token the list route answers, in its order,
+  with the principal's username (the first 8 characters of its id when the account list
+  does not hold it), role, a status, expiry, last use, and creation date. The
+  status is Revoked when `is_active` is false, else Expired when `expires_at` is at or
+  before the moment the page renders, else Active. Every row that is not Revoked has a
+  Revoke action, which asks in a confirm dialog before it sends the delete. \
+  Enforced in: `frontend/src/routes.tsx` (`ApiTokensPage`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/apiTokens.ts` (`apiTokenStatus`); `frontend/src/pages/admin/ApiTokensPage.tsx` (`ApiTokensPage`) \
+  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/lib/apiTokens.test.ts` (`is expired exactly at now and before it, as the exchange judges (expires_at <= now)`, `is revoked whenever is_active is false, expired or not`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`renders one row per token with principal, role, and status, and Revoke only on rows not revoked`, `asks first, and Cancel sends nothing`, `Revoke revokes that token, toasts, and the row turns Revoked with no action`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
+- **IAM-APITOK-13.** The page shows the raw token from the create answer once, in the
+  create dialog, read-only, with a copy action and a note that it will not be shown
+  again. It is held only in the state of the dialog's inner flow, which unmounts when the
+  dialog closes (Done, the close button, or Escape), so closing drops it; the dialog
+  does not close while the create request is in flight. Create is not a TanStack
+  mutation, so the token never enters the query or mutation cache, and the page puts it
+  in no store, web storage, URL, toast, or console line. \
+  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`) \
+  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
+- **IAM-APITOK-14.** The create form offers exactly what the server accepts: as
+  principals, every account (active or not) whose role is not above the viewer's
+  (IAM-APITOK-2); as roles, those above neither the viewer's nor the chosen principal's
+  (IAM-APITOK-2, IAM-APITOK-3); nothing for an unknown role. Changing the principal
+  keeps the chosen role while the new principal allows it, else falls back to `user`.
+  An empty name or no principal is refused in a toast before any request, as is an
+  expiry the browser reports as half typed (it would otherwise read as no expiry); an
+  expiry is sent as the instant the local date and time name. A refusal from the server
+  (400, 403, 404, 422) is shown through `errorDetail` in a toast and the form stays. \
+  Enforced in: `frontend/src/lib/apiTokens.ts` (`canMintForPrincipal`, `mintableRoles`, `expiryChoice`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenFlow`) \
+  Pinned by: `frontend/src/test/lib/apiTokens.test.ts` (`offers a principal and role pair exactly when the server would accept it, over all 27 triples`, `fails closed on an unknown caller or principal role`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`an admin is offered no superadmin principal and no superadmin role`, `a superadmin is offered every account, and roles up to the principal's`, `the role waits for a principal, and falls back to user when the new principal cannot carry it`, `a half-typed expiry is refused, never sent as a token that never expires`, `sends the expiry as the instant the local field names`)
 
 **Out of scope.** The `/api/v1` facade's use of exchanged tokens is in `integration.md`.
 
@@ -1139,8 +1173,8 @@ demotes them back. Activation is in the State model (IAM-ACCT-1, IAM-ACCT-2).
   Enforced in: `services/auth/app/services/auth_service.py` (`authenticate_user`, `rotate_refresh_token`); `services/auth/app/services/api_token_service.py` (`exchange_api_token`); `services/auth/app/routers/admin.py` (`update_user_role`) \
   Pinned by: none
 
-**Out of scope.** The user interface has no activate or deactivate control and no API
-token page; those exist only through the API. Nothing deletes an account. Profile
+**Out of scope.** The user interface has no activate or deactivate control; that
+exists only through the API. API tokens have their own page (section 8.7). Nothing deletes an account. Profile
 editing from the same page is section 8.18.
 
 ### 8.9 User groups

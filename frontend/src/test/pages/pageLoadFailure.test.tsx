@@ -35,6 +35,7 @@ import { HypervisorsPage } from "@/pages/admin/HypervisorsPage";
 import { ConnectionsPage } from "@/pages/admin/ConnectionsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
 import { LdapSyncPage } from "@/pages/admin/LdapSyncPage";
+import { ApiTokensPage } from "@/pages/admin/ApiTokensPage";
 import { TemplatesPage } from "@/pages/TemplatesPage";
 import { TopologyTemplatesPage } from "@/pages/TopologyTemplatesPage";
 
@@ -271,6 +272,30 @@ const SPECS: PageSpec[] = [
       ok("/api/auth/admin/ldap-sync/mappings", page([])),
       ok("/api/auth/groups", page([])),
     ],
+  },
+  {
+    // GET /auth/tokens answers a plain list (IAM-APITOK-6), judged by noEntries.
+    name: "ApiTokensPage",
+    element: () => <ApiTokensPage />,
+    endpoint: "/api/auth/tokens",
+    what: "API tokens",
+    loadingText: "Loading API tokens...",
+    emptyText: "No API tokens yet",
+    emptyBody: [],
+    loadedBody: [
+      {
+        id: "tok1",
+        name: "nightly-ci",
+        principal_id: "u2",
+        role: "user",
+        is_active: true,
+        expires_at: null,
+        last_used_at: null,
+        created_at: STAMP,
+      },
+    ],
+    loadedText: "nightly-ci",
+    others: () => [ok("/api/auth/users", page([]))],
   },
   {
     name: "TemplatesPage",

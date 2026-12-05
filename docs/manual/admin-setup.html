@@ -38,6 +38,7 @@
       <li><a href="#perms">5 · Grant permissions</a></li>
       <li><a href="#dynamic">6 · Hypervisors (optional)</a></li>
       <li><a href="#about">7 · Check versions</a></li>
+      <li><a href="#api-tokens">API tokens for automation</a></li>
     </ul>
     <p class="eyebrow">Admin track</p>
     <ul>
@@ -92,6 +93,7 @@
           <tr><td>Register, log in, reserve own gear</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td></tr>
           <tr><td>Upload drivers, create templates &amp; devices</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td></tr>
           <tr><td>Create groups &amp; assign permissions</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td></tr>
+          <tr><td>Create and revoke API tokens</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td><td style="text-align:center">&check;</td></tr>
           <tr><td>Promote / demote a user's role</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center;color:var(--gray-300)">&mdash;</td><td style="text-align:center">&check;</td></tr>
         </tbody>
       </table>
@@ -331,6 +333,15 @@
     </ol>
 
     <p>After an upgrade, check this page before filing a bug. A "differs" row usually means that service was not rebuilt: <code>ai-orchestrator</code>, <code>notifications</code>, <code>acl</code>, and <code>user-profile</code> have no dev mount and need <code>docker compose up -d --build &lt;service&gt;</code>. <code>make version</code> on the host prints the build string a fresh build would carry. One limit: the build string names the commit an image was built from, not its bytes, so on a dirty working tree a match is weak evidence; on a clean tagged build it is strong.</p>
+
+    <p class="sectitle" id="api-tokens">API tokens for automation</p>
+    <p>A CI pipeline or a test harness signs in with an <strong>API token</strong> instead of a password. Open <b>Administration</b>, then <b>API Tokens</b>. The page is admin only and lists every token with the columns Name, Principal, Role, Status, Expires, Last Used, Created, and Actions. Status reads <b>Active</b>, <b>Expired</b> (its expiry has passed), or <b>Revoked</b>.</p>
+    <ol class="legend">
+      <li><b>Create Token</b> opens a dialog titled <b>Create API token</b>. <b>Name</b> is 1 to 100 characters. <b>Principal</b> is the account the token acts as; only accounts whose role is not above yours are listed, inactive ones included. <b>Role</b> lists only the roles above neither yours nor the principal's, so an admin can never mint a superadmin token. <b>Expires (optional)</b> is in your local time; leave it empty for a token that never expires.</li>
+      <li>After <b>Create</b>, the dialog is retitled <b>API token created</b> and shows the token once, with a <b>Copy API token</b> button. Copy it into your pipeline's secret store now: HERD keeps only a hash, no page shows it again, and <b>Done</b> (or closing the dialog) discards it. A token you did not copy cannot be recovered; revoke it and create another.</li>
+      <li><b>Revoke</b> on a row asks first, then stops the token for good: it can no longer be exchanged for an access token, and the row reads Revoked. An access token it already obtained keeps working until it expires. Revoked rows stay in the list.</li>
+    </ol>
+    <p>The machine exchanges the token at <code>POST /api/auth/tokens/exchange</code> for a short-lived access token; the full flow, with curl examples, is in the repository's <code>docs/EXTERNAL_API.md</code>.</p>
 
     <hr class="rule" />
     <p class="sectitle">That's the whole chain</p>

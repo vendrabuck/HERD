@@ -174,6 +174,7 @@ The places whose control names carry user text, each with the source that builds
 - Templates list (`frontend/src/pages/TemplatesPage.tsx`): the name link (line 219) and the icon, whose `alt` is the name (line 210).
 - Device groups and user groups lists: the name links (`frontend/src/pages/admin/DeviceGroupsPage.tsx` line 85, `frontend/src/pages/admin/GroupsPage.tsx` line 83).
 - Users list: the button `Edit profile of <username>` (`frontend/src/components/admin/UserManagementTable.tsx` line 103).
+- API tokens list: the button `Revoke API token <token name>` (`frontend/src/pages/admin/ApiTokensPage.tsx` line 137).
 - The topology editor's equipment palette: the button `Add to canvas: <device name>` (`addToCanvasLabel` in `frontend/src/lib/canvasAdd.ts`, used at `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` line 39).
 - Pickers that list devices by name: the button `Add <device name>` in the reservation device editor (`frontend/src/components/reservations/EditDevicesModal.tsx` line 221) and the buttons named by the device name in `frontend/src/components/devices/DeviceSearchResults.tsx` (line 70).
 - Reservation calendar: each block's button text is the owner's name or the first 8 characters of the user id, and its `title` is `<owner or user id prefix>: <purpose>` (`frontend/src/pages/ReservationCalendarPage.tsx` lines 282 and 289).
