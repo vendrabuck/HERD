@@ -186,7 +186,8 @@ Equivalent to:
 ```bash
 cd tests/load && uv run locust -f locustfile.py \
   --host https://localhost \
-  --headless -u 20 -r 5 --run-time 1m
+  --headless -u 20 -r 5 --run-time 1m \
+  --csv "$HERD_LOAD_RESULTS_DIR/load" --p95-budgets p95_budgets.json
 ```
 
 where the host is the Makefile's `LOAD_HOST`: `HERD_BASE_URL` with a trailing `/api` dropped (the locustfile's paths start with `/api`), and `HERD_BASE_URL` defaults to `https://<gateway host>/api`, the address `HERD_GATEWAY_BIND` gives (`make gateway-url`; `localhost` when unset).
@@ -194,6 +195,8 @@ where the host is the Makefile's `LOAD_HOST`: `HERD_BASE_URL` with a trailing `/
 - `-u 20`: total virtual users
 - `-r 5`: spawn rate (users per second)
 - `--run-time 1m`: test duration
+- `--csv`: where locust writes its stats files (see "Where the stats are kept")
+- `--p95-budgets`: the budget table the run is judged against (see "p95 latency budgets")
 
 ### Interactive web UI
 
@@ -234,6 +237,108 @@ Locust prints per-endpoint stats and a final percentile table. The columns that 
 
 An "Error report" at the bottom lists exception messages for any failed requests.
 
+## p95 latency budgets
+
+Since issue #1305 `make test-load` fails not only on a request error but also on a
+slow endpoint. When locust quits, the locustfile's `quitting` listener judges every
+row of `tests/load/p95_budgets.json` (a row is `METHOD name`, as locust's tables
+print it) against the p95 locust kept for the whole run, the same number its
+percentile table prints and its CSV holds:
+
+- a row whose p95 is above its budget fails the run with `p95 over budget: <row>:
+  p95 <N> ms, budget <B> ms (<n> requests)`; a p95 equal to the budget passes;
+- a budgeted row that recorded no requests fails the run with `p95 budget row
+  recorded no requests: <row>`, so a renamed or dropped task cannot pass unnoticed;
+- a row the table does not know (a new task, such as one another pull request adds,
+  or a renamed request) passes, and is logged as `p95 no budget: <row>: p95 <N> ms
+  over <n> requests`; it is judged once the table is derived again with it in;
+- a row the table lists under `too_few_requests` passes and is only counted.
+
+The listener logs one summary line, `p95 budgets: <n> budgeted, <n> within, <n> over,
+<n> without requests; <n> rows with no budget`, which the `make everything-withsummary`
+summary shows after the load figures, and writes every row with its requests, p95,
+and budget to `load_p95_budgets.txt` beside the CSV files. It only ever sets locust's
+exit code to 1, never to 0, so request errors fail the run exactly as before. Only a
+run given `--p95-budgets` is judged: the OIDC sign-in load, `make test-load-ui`, and a
+hand-run locust are not.
+
+### How the table was derived
+
+`tests/load/p95_budgets.py` derives it, never by hand, from five green nightly runs
+after the AI mock landed (#1637), as the owner decided on 2026-11-28: 47543791190,
+47494446751, 47463940732, 47411582689, and 47401653627 (2026-12-04 and 2026-12-05,
+all on main). Those runs predate the stats artifact, so the p95 values were read from
+the percentile table each run's log prints after its last `Shutting down (exit code
+0)` line. For a row present in all five runs:
+
+- budget = max(ceil(1.5 x the median of its five p95 values), 150 ms), when the row
+  has at least 21 requests in every run;
+- a row with fewer requests in any run is not budgeted (`too_few_requests`). Locust's
+  p95 of 20 requests or fewer is the slowest single request (its percentile walks
+  down from the top and stops at the first request), so for such a row the "p95" is
+  one request's time, not a percentile.
+
+| Row | p95 in the five runs (ms) | Median | Budget |
+|---|---|---|---|
+| `GET /api/cabling/topologies?limit=50` | 62, 56, 78, 94, 31 | 62 | 150 |
+| `GET /api/inventory/devices` | 35, 54, 100, 51, 23 | 51 | 150 |
+| `GET /api/notifications/notifications/unread-count` | 12, 12, 16, 12, 9 | 12 | 150 |
+| `GET /api/reservations/` | 42, 34, 53, 17, 21 | 34 | 150 |
+| `POST /api/acl/check/batch` | 55, 45, 64, 31, 25 | 45 | 150 |
+| `POST /api/auth/login` | 640, 630, 620, 530, 520 | 620 | 930 |
+| `POST /api/auth/login [429 attempt limit]` | 7, 6, 7, 6, 4 | 6 | 150 |
+
+Why the floor and the request minimum, from the data: 61 rows appear in all five
+runs. With 1.5 x the median alone, 43 of their 305 values would have failed the budget
+derived from them, every one of the five runs at least once, and so would every one of
+eight other green nightlies checked against that table (47551951765 and 46816115260 on
+main, 47389830287, 46749927881, 46739513380, 46739509137, 46724858270, and
+46612425926 on branches). A GitHub runner's p95 for a fast endpoint moves between
+about 10 and 140 ms from run to run, and a row of 15 requests (the bulk connection
+create) reached 1100 ms in one of those green runs. With the 150 ms floor and the
+21-request minimum, none of the five runs and none of the eight others fails; the
+closest was `GET /api/cabling/topologies?limit=50` at 140 ms against 150. The price:
+the six rows at the floor catch a slowdown past 150 ms (a 2 s delay, or a 3x slowdown
+of the device list), not a 50 percent one, and the 54 rows that run too rarely in one
+minute are not judged at all. A longer run would let more rows in; the owner kept the
+run at one minute.
+
+One table serves the nightly and the gate. The gate runs on a faster host: in the six
+`make everything` runs of 2026-12-01 to 2026-12-05 on the 32-core build host the
+login p95 was 340 ms against its 930 ms budget and every other budgeted row was at
+most 90 ms against 150 ms, so budgets from GitHub runners only ever pass more easily
+there. Nothing scales the budgets for a host busy with other work: a run that fails a
+budget names the row, its p95, and its budget, and a failure that does not repeat on
+a second `make test-load` was the host, not the code.
+
+### Deriving the table again
+
+After a change that moves latency on purpose, or once five green nightlies carry the
+`nightly-load-stats` artifact, derive the table from five green nightly runs:
+
+```bash
+uv run python tests/load/p95_budgets.py <run id> <run id> <run id> <run id> <run id> \
+  --save-dir tests/unit/fixtures/load_p95
+```
+
+It refuses a run that is not a successful `Nightly` run, reads each run's
+`load_stats.csv` from its artifact (or, for an older run, its log), writes
+`tests/load/p95_budgets.json` with the run ids and the date, and keeps what it read
+under `tests/unit/fixtures/load_p95/` (remove the old runs' files there):
+`tests/unit/test_load_p95_budgets.py` derives the table again from those files and
+fails when it differs from the checked-in one.
+
+## Where the stats are kept
+
+`make test-load` writes locust's `--csv` files with the prefix `load`
+(`load_stats.csv`, `load_failures.csv`, `load_exceptions.csv`, and
+`load_stats_history.csv`) and the budget verdict `load_p95_budgets.txt` to
+`HERD_LOAD_RESULTS_DIR`, whether the run passes or fails, and prints where; the OIDC
+sign-in load in the gates and the nightly writes the same CSV files with the prefix
+`oidc`. Each run overwrites its own files. The nightly points the directory into its
+workspace and uploads it as the `nightly-load-stats` artifact on every run, green or
+red, kept 30 days.
+
 ## What to watch for
 
 - **Auth endpoint throughput.** `/api/auth/login` runs bcrypt on auth's hashing threads (`AUTH_PASSWORD_HASH_THREADS`); it is CPU-bound and sets an upper bound on how fast you can ramp users. A 503 on login means every hashing thread was busy for 5 seconds.
@@ -250,6 +355,7 @@ An "Error report" at the bottom lists exception messages for any failed requests
 | `SEED_PASSWORD` | Admin password | `admin123!` |
 | `SEED_USER_EMAIL` | Regular user login for `ACLChecker` | `user1@herd.dev` |
 | `SEED_USER_PASSWORD` | Regular user password | `user1user1xx` |
+| `HERD_LOAD_RESULTS_DIR` | Where `make test-load` and the OIDC sign-in load leave their stats (an absolute path) | `$TMPDIR/herd-load-results` (`/tmp/herd-load-results` when `TMPDIR` is unset); the nightly sets `load-results` in its workspace |
 
 ## Extending the tests
 
@@ -260,6 +366,10 @@ To add a new scenario:
 3. Implement `on_start` to log in (call `self._login(...)`) and cache any ids you need.
 4. Add `@task(n)` methods; use the `_auth_*` helpers so the Bearer token and TLS bypass are applied.
 5. When parsing a list response, unwrap the paginated envelope: `resp.json()["items"]`.
+6. Give a request whose path carries an id, or whose query parameters change from
+   call to call, a fixed `name=` (`/api/inventory/devices/[id]`), so its stats row is
+   the same in every run; `tests/unit/test_load_p95_budgets.py` fails on one that has
+   none. A new row runs unbudgeted (`p95 no budget`) until the table is derived again.
 
 Run a short smoke before committing:
 

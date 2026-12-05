@@ -236,6 +236,11 @@ it creates one topology, saves the same large canvas to it, and deletes it).
 test provider, only in the OIDC-mode stack phase (`HERD_LOAD_OIDC=1`); a 30 s run of
 five users, so it shows the chain holds under concurrency and the flow table is
 pruned, not a throughput figure.
+Since issue #1305 `make test-load` also fails on a p95 over budget, but only for the
+seven rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
+budgets"): every other row runs too rarely in the one-minute run to have a p95 worth
+judging (fewer than 21 requests), and the six rows at the 150 ms floor are judged
+only against it, so a 50 percent slowdown of them passes.
 Missing coverage:
 
 - [MEDIUM] Topology write endpoints (update other than `LargeCanvasSaver`'s repeated
