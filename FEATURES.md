@@ -532,7 +532,9 @@ one per area; all ten areas are written.
   without losing its ledger; a paused subscription receives no event handled after
   the pause, and a resume replays nothing (issue #1078). Each subscription's
   signing key is kept encrypted in the secrets service, never in the integration
-  schema (issue #1106). See
+  schema (issue #1106), as a secret the integration service manages: no admin route
+  reveals, replaces, or deletes it, and it is never offered as a hypervisor
+  credential (issue #1650). See
   [docs/EXTERNAL_API.md](docs/EXTERNAL_API.md) and
   [docs/api/v1-openapi.json](docs/api/v1-openapi.json). (Issue #33.)
 

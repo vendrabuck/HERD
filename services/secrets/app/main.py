@@ -56,7 +56,9 @@ app.add_middleware(RequestLoggingMiddleware)
 # Every 422 is `{type, loc, msg}`: never the submitted `input` or `ctx`, and never
 # a 500 on a lone surrogate (herd_common.validation_errors).
 # Every request body is bounded at MAX_REQUEST_BODY_BYTES (a 413 before it is read
-# past the limit, before authentication; upload routes add their own bound).
+# past the limit, before authentication; upload routes add their own bound). The
+# internal routes are the exception to "before authentication": they check the
+# internal token before the body is read at all (app/routers/internal.py).
 install_validation_errors(app, max_body_bytes=settings.max_request_body_bytes)
 
 app.include_router(secrets_router)

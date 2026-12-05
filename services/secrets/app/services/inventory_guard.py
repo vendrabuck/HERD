@@ -25,7 +25,12 @@ both sides are rare admin actions and the UI renders the orphaned state.
 If a second service ever grows a reference to secrets, the fan-out here is
 the signal to migrate to a claims registry local to this service (the
 option C shape in the #456 decision writeup); the 409 contract stays the
-same either way.
+same either way. Issue #1650 met that condition for the integration service's
+webhook signing keys with a narrower shape: the row records the service that
+manages it (`managed_by`, app/services/managed.py), the admin routes refuse a
+managed row, and inventory refuses one as a hypervisor credential. The internal
+delete of a managed row still runs this check, for a hypervisor that was pointed
+at the key before the column existed.
 """
 
 import logging
@@ -86,3 +91,16 @@ async def find_hypervisors_referencing_secret(secret_id: uuid.UUID) -> list[dict
         )
         raise HTTPException(status_code=503, detail=UPSTREAM_ERROR_DETAIL)
     return body
+
+
+def secret_in_use_http(referencing: list[dict]) -> HTTPException:
+    """The 409 a delete answers while hypervisors reference the secret
+    (OPS-SECRET-13), naming them so the fix is actionable."""
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error": "secret_in_use",
+            "hypervisor_ids": [str(h.get("id")) for h in referencing],
+            "hypervisor_names": [str(h.get("name")) for h in referencing],
+        },
+    )

@@ -1025,6 +1025,77 @@ Expected gating, not an outage: no grant on the secret returns 404, a `view`
 grant returns metadata but 403 on `/value` (plaintext needs `manage`). See the
 secrets matrix in [ROLES.md](ROLES.md).
 
+### Reveal, update, or delete answers 409 `This secret is managed by the integration service; ...`
+
+The secret is a webhook signing key, which the integration service manages
+(`managed_by` is `integration` in `GET /api/secrets/secrets`). No admin route reveals,
+replaces, or deletes it. Deleting the webhook (`DELETE /api/v1/webhooks/{id}`) removes
+its key; to replace a key, delete the webhook and register it again.
+
+### Log action `webhook_signing_key_orphaned`
+
+A webhook registration stored its signing key, and then its subscription row could not
+be written, or whether it was written could not be read. The key was kept. The log line
+names the subscription id, the key's secret id and name, and the internal route that
+removes it, and points here. The admin delete refuses the key with the managed 409
+above; only the internal delete removes it.
+
+1. As an admin, check the subscription: `GET /api/v1/webhooks/<subscription id>`. If it
+   exists, keep the key: removing it fails every delivery to that subscription.
+2. If the answer is 404, remove the key on the HERD host, inside the secrets container:
+   the command below calls the service's internal delete,
+   `DELETE /internal/secrets/<secret id>?managed_by=integration`, on the container's own
+   port 8000, with the internal token the service itself reads (its settings, so a
+   token saved on the config page counts as well as `INTERNAL_API_TOKEN`). Run it from
+   the directory that holds the stack's `docker-compose.yml`, with the secret id from
+   the log line in place of the placeholder:
+
+   ```bash
+   KEY_ID='<secret id from the log line>'
+   docker compose exec -T secrets python - "$KEY_ID" <<'EOF'
+   import sys
+
+   import httpx
+   from app.config import settings
+
+   answer = httpx.delete(
+       f"http://localhost:8000/internal/secrets/{sys.argv[1]}",
+       params={"managed_by": "integration"},
+       headers={"X-Internal-Token": settings.internal_api_token},
+   )
+   print(answer.status_code, answer.text)
+   EOF
+   ```
+
+   It prints the status and the body. `204` removed the key: confirm that the secret
+   named in the log line is gone from `GET /api/secrets/secrets` (as an admin).
+   `404 {"detail":"Secret not found"}` means it was already gone. A 409 names its
+   reason: `This secret is not managed by the calling service` is a key not marked as
+   managed by integration, which the admin delete removes
+   (`DELETE /api/secrets/secrets/<secret id>`); `secret_in_use` names the hypervisors
+   that use the key, which keep it until they are pointed at another secret. A 503
+   means inventory could not be asked whether a hypervisor uses the key; run it again.
+
+A line from a release before the key was managed names only the secret; find its id by
+name in `GET /api/secrets/secrets`, which lists managed secrets with their names and
+`managed_by`.
+
+### A webhook delete answers 503 `Secrets service unavailable`
+
+The signing key could not be removed, so the subscription was kept (log action
+`webhook_signing_key_delete_failed`, with a fixed reason). Besides an unreachable
+secrets service or inventory (the secrets delete asks inventory whether a hypervisor
+uses the key), two reasons are upgrade states:
+
+- `HTTP 404, not the secrets not-found answer`: the secrets service runs a release
+  without the internal delete. Upgrade it (and run `make migrate-secrets`), then delete
+  again.
+- `HTTP 409, not managed here`: the key's secret is not marked as managed by
+  integration (a row changed by hand, or created by an admin while an older release
+  ran after a downgrade). Delete that secret with the admin delete
+  (`DELETE /api/secrets/secrets/<secret id>`), then delete the webhook again; the
+  secrets service then answers `Secret not found`, which counts as removed.
+
 ## Migrations and database volumes
 
 ### `make migrate` fails with "already exists", or a route 500s on a column that is in the code

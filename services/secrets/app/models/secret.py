@@ -45,6 +45,10 @@ class Secret(Base):
     # api_key | ssh_key | password | token | generic (validated at the schema layer).
     type: Mapped[str] = mapped_column(String(32), nullable=False, default="generic")
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    # The service that manages this secret on a subscription's behalf (issue #1650),
+    # or None for a credential an admin created. A managed row is changed or removed
+    # only through the internal-token routes; see app/services/managed.py.
+    managed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)

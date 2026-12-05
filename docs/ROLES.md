@@ -452,7 +452,10 @@ The secrets service (`/api/secrets`) gates on the `secret` resource type:
 A caller with no grant gets 404 (existence is not confirmed); a `view` caller
 requesting plaintext gets 403. `GET /api/secrets/internal/secrets/{id}/value`
 is service-to-service only (`X-Internal-Token`; 403 on a missing or wrong
-token).
+token), as are the internal create and delete a service uses for the secrets it
+manages. A secret a service manages (a webhook signing key, `managed_by` set) is
+listed and read as metadata like any other, but its reveal, update, and delete
+answer 409 to every caller, an admin included.
 
 ### Delete a grant
 

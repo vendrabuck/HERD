@@ -12,14 +12,19 @@ import uuid
 from unittest.mock import MagicMock
 
 import pytest
+from app import routers
 from app.config import settings
 from app.database import Base
 from app.models import Secret
 from app.routers.internal import (
     _check_internal_token,
+    internal_create_managed,
+    internal_delete_managed,
     internal_reveal_by_id,
     internal_reveal_by_name,
+    require_internal_token,
 )
+from app.schemas.secret import InternalSecretCreate
 from app.services.keyring import bootstrap_keyring
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -138,3 +143,65 @@ async def test_internal_reveal_by_name_direct_unknown_name_is_404(db_session, ke
         )
     assert exc.value.status_code == 404
     assert exc.value.detail == "Secret not found"
+
+
+# --- issue #1650: the managed-secret writes ---
+
+
+def test_require_internal_token_dependency_refuses_a_wrong_token():
+    require_internal_token(settings.internal_api_token)
+    with pytest.raises(HTTPException) as exc:
+        require_internal_token("wrong")
+    assert exc.value.status_code == 403
+
+
+async def test_internal_create_managed_direct_records_the_manager(db_session, keyring):
+    body = InternalSecretCreate(
+        name="webhook-signing-key-direct",
+        type="token",
+        data={"hmac_key": "k"},
+        managed_by="integration",
+    )
+    result = await internal_create_managed(body, _request(keyring), db_session)
+    assert result.managed_by == "integration"
+    assert result.created_by is None
+    row = await db_session.get(Secret, result.id)
+    assert row.managed_by == "integration"
+
+
+def _signing_key(name: str) -> InternalSecretCreate:
+    return InternalSecretCreate(
+        name=name, type="token", data={"hmac_key": "k"}, managed_by="integration"
+    )
+
+
+async def test_internal_create_managed_direct_taken_name_is_409(db_session, keyring):
+    await internal_create_managed(
+        _signing_key("webhook-signing-key-taken"), _request(keyring), db_session
+    )
+    body = _signing_key("webhook-signing-key-taken")
+    with pytest.raises(HTTPException) as exc:
+        await internal_create_managed(body, _request(keyring), db_session)
+    assert exc.value.status_code == 409
+
+
+async def test_internal_delete_managed_direct(db_session, keyring, monkeypatch):
+    async def _none(secret_id):
+        return []
+
+    monkeypatch.setattr(routers.internal, "find_hypervisors_referencing_secret", _none)
+    created = await internal_create_managed(
+        _signing_key("webhook-signing-key-m"), _request(keyring), db_session
+    )
+    unmanaged = await _create_secret(db_session, keyring, "u")
+
+    with pytest.raises(HTTPException) as exc:
+        await internal_delete_managed(unmanaged.id, "integration", db_session)
+    assert exc.value.status_code == 409
+    with pytest.raises(HTTPException) as exc:
+        await internal_delete_managed(uuid.uuid4(), "integration", db_session)
+    assert exc.value.status_code == 404
+
+    response = await internal_delete_managed(created.id, "integration", db_session)
+    assert response.status_code == 204
+    assert await db_session.get(Secret, created.id) is None
