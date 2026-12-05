@@ -18,15 +18,17 @@ still run after the gate's make had exited. The script:
   later (a second line says so), and exits 124 (the status coreutils `timeout` uses),
   so make reports `[Makefile:LINE: NAME] Error 124` and the phase fails with the suite
   named. Without `--seconds` there is no bound;
-- sends a SIGHUP, SIGINT, SIGQUIT, or SIGTERM it gets on to that process group, sends
-  SIGKILL to the group when COMMAND has not ended G seconds after the first such
-  signal, and once everything has ended (below), ends itself by the first signal it
-  got, as COMMAND would have without it. A signal ignored when the script starts stays
-  ignored, by it and by COMMAND, so it neither stops it nor is sent on. Because COMMAND
-  runs in a session of its own, a signal sent to the gate's process group (Ctrl-C in a
-  terminal, or the summary runner sending one on) reaches COMMAND only this way, once;
-  and because the recipes `exec` this script, the SIGTERM make sends on to its running
-  recipes reaches it too;
+- sends each SIGHUP, SIGINT, SIGQUIT, or SIGTERM it handles on to that process group
+  exactly once (one handled while it is still starting COMMAND is sent on as soon as
+  COMMAND has started), sends SIGKILL to the group when COMMAND has not ended G
+  seconds after the first such signal, and once everything has ended (below), ends
+  itself by the first signal it got, as COMMAND would have without it. Two different
+  signals handled at nearly the same moment can be sent on in the other order. A
+  signal ignored when the script starts stays ignored, by it and by COMMAND, so it
+  neither stops it nor is sent on. Because COMMAND runs in a session of its own, a
+  signal sent to the gate's process group (Ctrl-C in a terminal, or the summary runner
+  sending one on) reaches COMMAND only this way, once; and because the recipes `exec`
+  this script, the SIGTERM make sends on to its running recipes reaches it too;
 - once COMMAND has exited: on a normal end, sends SIGKILL to the group at once, while
   COMMAND is still an unreaped zombie (so the group's number cannot have been reused);
   after a signal or the bound, first waits, until G seconds after the first signal or
@@ -38,10 +40,18 @@ still run after the gate's make had exited. The script:
   as a shell reports it). A COMMAND that cannot start fails with 127 and a line naming
   it.
 
-A process that left the group (its own `setsid`) is not reached; the suites start such
-children only through the code they test, which ends them itself. Standard library only
-(Python 3.10 or newer), run with `python3 -I` the way scripts/gate_summary.py is, so it
-starts before and outside the project environment.
+A process that left the group (a `setsid` of its own, or a start with
+`start_new_session=True`) is sent nothing and is not waited for. The suites do start
+such children: the execution service's driver sandbox (`driver_sandbox.py`) and
+ai-orchestrator's capped child (`capped_child.py`) start each child in a session of
+its own, and the code under test ends it when the call ends. A suite that the bound or
+a signal ends in the middle of such a call may never run that code (pytest sets no
+SIGTERM handler, so a SIGTERM ends it at once, as a SIGKILL always does), and that
+child can then outlive the suite and this script, running until it ends by itself or
+by a resource limit it runs under.
+
+Standard library only (Python 3.10 or newer), run with `python3 -I` the way
+scripts/gate_summary.py is, so it starts before and outside the project environment.
 """
 
 from __future__ import annotations
@@ -103,12 +113,28 @@ def _exited(pid: int) -> bool:
 
 def run(args: argparse.Namespace) -> int:
     received: list[int] = []
+    # The signals handled and not yet sent on. Python runs a signal handler between two
+    # bytecodes of the main thread, so `_send_pending` can be interrupted by
+    # `on_signal`, which calls it again; each signal is taken off this list by one
+    # `list.pop` call, which a handler cannot interrupt, so whichever call takes it is
+    # the only one that sends it on.
+    pending: list[int] = []
     child: list[subprocess.Popen] = []
+
+    def _send_pending() -> None:
+        if not child:
+            return
+        while True:
+            try:
+                signum = pending.pop(0)
+            except IndexError:
+                return
+            _signal_group(child[0].pid, signum)
 
     def on_signal(signum: int, _frame) -> None:
         received.append(signum)
-        if child:
-            _signal_group(child[0].pid, signum)
+        pending.append(signum)
+        _send_pending()
 
     # Armed before the start, so a signal that arrives meanwhile is kept and sent on.
     for signum in FORWARDED:
@@ -121,8 +147,7 @@ def run(args: argparse.Namespace) -> int:
         return 127
     child.append(proc)
     pgid = proc.pid
-    for signum in list(received):
-        _signal_group(pgid, signum)
+    _send_pending()
 
     deadline = None if args.seconds is None else time.monotonic() + args.seconds
     timed_out = False

@@ -43,9 +43,12 @@ signalled start no bring-up and no teardown.
 The gate's parallel backend phase (`_gate-backend-coverage`) runs from the real
 Makefile in the repository, with a stub `uv` first on PATH standing in for every suite
 and the real scripts/run_bounded.py starting each: the same suites with the same
-arguments as `make coverage`, a failing suite named with every other suite's output
-whole, a hung suite stopped at its bound, and a SIGTERM or SIGINT, to make alone or to
-the group, leaving no process running once make has exited.
+arguments as `make coverage`, only the phase's suites started through the script, a
+failing suite named with every other suite's output whole, a hung suite stopped at its
+bound, a GATE_SUITE_SECONDS that is empty or not a whole number above 0 with no leading
+zero stopping the phase before any suite starts, a SUITE_SECONDS in the environment
+bounding no suite of `coverage-parallel`, `coverage`, or `test-root`, and a SIGTERM or
+SIGINT, to make alone or to the group, leaving no process running once make has exited.
 
 After a signal, GNU make can stop with `wait: No child processes` lines and status 2
 instead of dying by the signal (see `_lost_its_child`). Which endings run on every
@@ -3938,8 +3941,9 @@ def test_a_signal_before_the_probe_never_says_the_lab_is_up(processes, name, she
 # verbatim, as the recipe of a one-line outer Makefile run with `-C` the repository, so
 # the makes nest as in the gate (the gate's make, the phase target's, the parallel one).
 # No suite runs: `uv` is a stub first on PATH, so every recipe's `uv run pytest ...`
-# reaches the stub, which logs the suite (its directory under the repository) and its
-# arguments, prints a pytest-shaped session in three lines named after the suite, and
+# reaches the stub, which logs the suite (its directory under the repository), its
+# arguments, and its parent's command line (scripts/run_bounded.py when the bound
+# started it), prints a pytest-shaped session in three lines named after the suite, and
 # holds, fails, or exits as the test asks, and which ends half a second after a SIGTERM
 # or SIGINT (so a make that did not wait for its recipes would be seen to have left
 # them); `docker` is the `phase` stub, which logs any call. The real run_bounded.py
@@ -3973,6 +3977,8 @@ def log(line):
 
 
 log("start " + suite + " " + " ".join(sys.argv[1:]))
+with open(f"/proc/{os.getppid()}/cmdline", "rb") as f:
+    log("parent " + suite + " " + f.read().replace(b"\0", b" ").decode(errors="replace"))
 print("=" * 20 + " test session starts " + "=" * 20, flush=True)
 for n in range(3):
     print(f"{suite} line {n}", flush=True)
@@ -4017,6 +4023,7 @@ class _GatePhase:
         hold: str = "",
         fail: str = "",
         target: str | None = None,
+        env: dict[str, str] | None = None,
     ):
         self.processes = processes
         self.dir = processes.tmp_path / f"phase-{len(processes.popens)}"
@@ -4036,6 +4043,7 @@ class _GatePhase:
             SUITE_HOLD=hold,
             SUITE_FAIL=fail,
         )
+        environ.update(env or {})
         make = ["make", "-C", str(_REPO_ROOT)]
         make += [target] if target else ["-f", str(outer), "everything"]
         self.run = processes.start(
@@ -4052,6 +4060,14 @@ class _GatePhase:
 
     def suites(self, kind: str) -> list[str]:
         return [s.split(" ", 2)[1] for s in self.steps() if s.startswith(kind + " ")]
+
+    def bounded(self) -> list[str]:
+        """The suites whose `uv` scripts/run_bounded.py started, sorted."""
+        return sorted(
+            s.split(" ", 2)[1]
+            for s in self.steps()
+            if s.startswith("parent ") and "scripts/run_bounded.py" in s
+        )
 
     def commands(self) -> list[str]:
         """Each suite's directory and the arguments `uv` got, as one line, sorted."""
@@ -4095,7 +4111,10 @@ def _phase_summary(text: str, status_line: str | None = None) -> str:
 
 def test_the_gate_runs_its_backend_phase_through_the_parallel_target():
     assert _phase_line() == "$(MAKE) _gate-backend-coverage"
-    (line,) = recipe_lines(_MAKEFILE.read_text(), "_gate-backend-coverage")
+    # The first line checks GATE_SUITE_SECONDS (its behavior is pinned below by
+    # test_a_gate_bound_that_is_not_a_positive_whole_number_stops_the_phase_first).
+    check, line = recipe_lines(_MAKEFILE.read_text(), "_gate-backend-coverage")
+    assert check.startswith("@case '$(GATE_SUITE_SECONDS)' in "), check
     assert line.split() == [
         *"exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ --".split(),
         *"$(MAKE) -j$(GATE_JOBS) -Otarget coverage-parallel COV_HTML=0".split(),
@@ -4115,6 +4134,9 @@ def test_the_gate_phase_runs_every_suite_coverage_runs_with_the_same_command(pro
     assert set(serial.suites("start")) == _SUITES
     assert len(serial.commands()) == len(_SUITES)
     assert parallel.commands() == serial.commands()
+    # Only the phase starts its suites through the bound script.
+    assert serial.bounded() == [], serial.steps()
+    assert parallel.bounded() == sorted(_SUITES), parallel.steps()
     assert sorted(parallel.suites("end")) == sorted(_SUITES)
     _assert_each_suite_printed_whole(parallel.run.text(), _SUITES)
     expected = f"{3 * len(_SUITES)} 0 0 0 {len(_SUITES)} pytest sessions"
@@ -4164,6 +4186,58 @@ def test_a_hung_suite_fails_the_phase_by_name_at_its_bound(processes, shell):
     lines = _phase_summary(text).splitlines()
     assert lines[2].startswith("Failing target: coverage-execution (Makefile:"), lines
     assert "1 pytest session(s) with no result line" in counts_and_notes("\n".join(lines), _BACKEND)
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    ("value", "how"),
+    [
+        ("", "command line"),
+        ("", "environment"),
+        ("0", "command line"),
+        ("00", "command line"),
+        ("0600", "command line"),
+        ("-1", "command line"),
+        ("1.5", "command line"),
+        ("abc", "command line"),
+        ("1 2", "command line"),
+    ],
+)
+def test_a_gate_bound_that_is_not_a_positive_whole_number_stops_the_phase_first(
+    processes, value, how
+):
+    # An empty GATE_SUITE_SECONDS would give every suite no bound at all, and the others
+    # would fail in each suite's own script: the phase stops at its first line, naming
+    # the value, with no suite started and make failing on that line. A leading zero is
+    # refused too, so that `0` and `00` need no separate rule.
+    args = (f"GATE_SUITE_SECONDS={value}",) if how == "command line" else ()
+    env = {"GATE_SUITE_SECONDS": value} if how == "environment" else None
+    run = _GatePhase(processes, "/bin/sh", *args, env=env)
+    status, text = run.run.wait(), run.run.text()
+    assert status == 2, text
+    assert (
+        f"_gate-backend-coverage: GATE_SUITE_SECONDS is '{value}'; it must be a whole number "
+        "of seconds above 0 with no leading zero (default 1800). No suite was started."
+    ) in text, text
+    assert re.search(
+        r"^make\[1\]: \*\*\* \[Makefile:\d+: _gate-backend-coverage\] Error 2$", text, re.M
+    )
+    assert run.steps() == [], run.steps()
+
+
+@_needs_make
+@pytest.mark.parametrize("target", ["coverage-parallel", "coverage", "test-root"])
+def test_a_suite_seconds_in_the_environment_bounds_no_suite(processes, target):
+    # An exported SUITE_SECONDS (a developer's shell, a CI job's env) must not put the
+    # bound script in front of any suite outside the gate's phase; only the phase's own
+    # sub-make, which sets it on its command line, does.
+    run = _GatePhase(
+        processes, "/bin/sh", target=target, env={"SUITE_SECONDS": "1", "GATE_SUITE_SECONDS": "1"}
+    )
+    assert run.run.wait() == 0, run.run.text()
+    assert run.suites("start"), run.steps()
+    assert run.bounded() == [], run.steps()
+    assert "run_bounded" not in run.run.text()
 
 
 _PHASE_SIGNALS = {

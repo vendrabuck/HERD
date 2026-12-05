@@ -217,6 +217,91 @@ def test_a_signal_is_sent_on_to_the_suite_once_and_the_script_ends_by_it(process
     assert _gone(pid) and _gone(grandchild)
 
 
+# The script's `run` in a process of its own, with no real suite: `subprocess.Popen`
+# returns a stand-in whose `pid` is fixed, the suite reads as exited at once, and
+# `_signal_group` writes each (group, signal) it is asked to send to `sent` instead of
+# sending it. argv: the script, the record directory, and where the handler runs. Python
+# runs a signal handler between two bytecodes of the main thread; the stand-in runs the
+# script's own handler for SIGHUP at the named point, which is where a real SIGHUP's
+# handler can run: `during-start`, inside the Popen call (no suite yet); `after-start`,
+# on the first read of the suite's pid, after the script has recorded the suite and
+# before it sends on what it got during the start; `while-sending`, inside the send of
+# a SIGTERM handled during the start.
+_FORWARD_DRIVER = r"""
+import importlib.util, os, signal, subprocess, sys
+
+script, directory, where = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("run_bounded", script)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+def handle(signum):
+    signal.getsignal(signum)(signum, None)
+
+
+def record(pgid, signum):
+    with open(os.path.join(directory, "sent"), "a") as f:
+        f.write(f"{pgid} {signum}\n")
+    if where == "while-sending" and signum == signal.SIGTERM:
+        handle(signal.SIGHUP)
+    return False
+
+
+class Suite:
+    reads = 0
+
+    @property
+    def pid(self):
+        Suite.reads += 1
+        if where == "after-start" and Suite.reads == 1:
+            handle(signal.SIGHUP)
+        return 4242
+
+    def wait(self):
+        return 0
+
+
+def start(*args, **kwargs):
+    if where == "during-start":
+        handle(signal.SIGHUP)
+    if where == "while-sending":
+        handle(signal.SIGTERM)
+    return Suite()
+
+
+subprocess.Popen = start
+module._signal_group = record
+module._exited = lambda pid: True
+sys.exit(module.main(["--grace", "0", "--name", "x", "--", "suite"]))
+"""
+
+
+@pytest.mark.parametrize("where", ["during-start", "after-start", "while-sending"])
+def test_each_signal_handled_is_sent_on_exactly_once_wherever_its_handler_runs(tmp_path, where):
+    # The forward happens in the handler once the suite has started, and for a signal
+    # handled before that, right after the start; a handler that runs between the two,
+    # or inside the second, must not make either send a signal the other has sent.
+    driver = tmp_path / "driver.py"
+    driver.write_text(_FORWARD_DRIVER)
+    done = subprocess.run(
+        [sys.executable, "-I", str(driver), str(_SCRIPT), str(tmp_path), where],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    sent = [
+        tuple(int(w) for w in line.split()) for line in (tmp_path / "sent").read_text().splitlines()
+    ]
+    forwarded = [signum for pgid, signum in sent if signum not in (0, signal.SIGKILL)]
+    expected = [signal.SIGHUP] if where != "while-sending" else [signal.SIGTERM, signal.SIGHUP]
+    assert sorted(forwarded) == sorted(expected), (sent, done.stderr)
+    assert {pgid for pgid, _ in sent} == {4242}, sent
+    # The script then ends by the first signal it handled, as it does with a real suite.
+    first = signal.SIGTERM if where == "while-sending" else signal.SIGHUP
+    assert done.returncode == -first, done.stderr
+
+
 def test_a_suite_that_outlives_a_signal_by_the_grace_is_killed(processes):
     run = _Run(processes, "ignore-term", grace="0.5")
     pid, _ = run.wait_started()

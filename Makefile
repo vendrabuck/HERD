@@ -830,7 +830,7 @@ check-herd-common-closure:  ## Import every herd_common module with only herd-co
 # the per-service loops never reach them; both `test` and `coverage` depend on
 # this target so they cannot be silently skipped locally or in CI.
 test-root:  ## Run the repo-root unit tests (tests/unit, no stack needed)
-	$(SUITE_BOUND) uv run pytest tests/unit/ -v
+	$(SUITE_BOUND)uv run pytest tests/unit/ -v
 
 # The restarter (infra/restarter/, issue #1326) is not a service under services/,
 # so the per-service loops never reach its suite either: test depends on this
@@ -1839,7 +1839,7 @@ coverage-parallel: test-root coverage-restarter coverage-ai-mock $(addprefix cov
 # `coverage` loop runs for that service (the release gate sets it).
 COV_HTML ?= 1
 $(addprefix coverage-,$(SERVICES)):
-	cd services/$(@:coverage-%=%) && $(SUITE_BOUND) uv run pytest tests/ -v \
+	cd services/$(@:coverage-%=%) && $(SUITE_BOUND)uv run pytest tests/ -v \
 		--cov=$(call cov_pkg,$(@:coverage-%=%)) --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-$(@:coverage-%=%).xml,$(if $(filter 0,$(COV_HTML)),,--cov-report=html))
 
@@ -1847,12 +1847,12 @@ $(addprefix coverage-,$(SERVICES)):
 # runs a service: html by default, coverage-restarter.xml at the repo root with
 # COV_XML=1 (CI's coverage artifact picks it up with the others).
 coverage-restarter:  ## Run the restarter's suite under coverage (COV_XML=1 emits xml)
-	cd infra/restarter && $(SUITE_BOUND) uv run pytest tests/ -v --cov=restarter --cov-report=term \
+	cd infra/restarter && $(SUITE_BOUND)uv run pytest tests/ -v --cov=restarter --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-restarter.xml,--cov-report=html)
 
 # The AI mock's suite under coverage of its one module, the same way.
 coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xml)
-	cd infra/ai-mock && $(SUITE_BOUND) uv run pytest tests/ -v --cov=ai_mock --cov-report=term \
+	cd infra/ai-mock && $(SUITE_BOUND)uv run pytest tests/ -v --cov=ai_mock --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-ai-mock.xml,--cov-report=html)
 
 # The release gate's backend phase: the suites `coverage` runs one after another,
@@ -1866,16 +1866,23 @@ coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xm
 # GATE_JOBS at the number of suites every suite has started by then.
 #
 # GATE_JOBS defaults to the host's core count, capped at the number of suites (more
-# jobs start nothing). SUITE_SECONDS, set here to GATE_SUITE_SECONDS, makes every
-# recipe of the phase start its suite through scripts/run_bounded.py (SUITE_BOUND):
-# a suite still running after that many seconds is stopped, a line naming it is
-# printed, and its target fails with `Error 124`, so a hung suite fails the phase
-# instead of stalling it silently behind -Otarget. 1800 s is about four times the
-# slowest suite (execution, about 7 minutes). The script also sends a SIGINT, SIGTERM,
-# SIGHUP, or SIGQUIT it gets on to its suite's process group and ends what the suite
-# left in that group (`exec` puts the script where the recipe's shell was, which is
-# where make sends a SIGTERM on to). With SUITE_SECONDS empty, the default, every
-# recipe runs its suite as it always has.
+# jobs start nothing). SUITE_SECONDS, set here to GATE_SUITE_SECONDS on the parallel
+# make's command line, makes every recipe of the phase start its suite through
+# scripts/run_bounded.py (SUITE_BOUND): a suite still running after that many seconds
+# is stopped, a line naming it is printed, and its target fails with `Error 124`, so a
+# hung suite fails the phase instead of stalling it silently behind -Otarget. 1800 s
+# is about four times the slowest suite (execution, about 7 minutes). The script also
+# sends a SIGINT, SIGTERM, SIGHUP, or SIGQUIT it gets on to its suite's process group
+# and ends what the suite left in that group (`exec` puts the script where the
+# recipe's shell was, which is where make sends a SIGTERM on to). SUITE_BOUND reads
+# SUITE_SECONDS only when it comes from make's command line (its origin is `command
+# line`, which a parent make passes on to its sub-makes): one in the environment, a
+# developer's or CI's, is ignored, so `make test`, `make coverage`, and CI's
+# `coverage-parallel` run each suite as they did before the bound existed unless
+# SUITE_SECONDS is given on their own command line. The phase's first line stops it,
+# before any suite starts, when GATE_SUITE_SECONDS is empty or anything but a whole
+# number of seconds above 0 with no leading zero (an empty value would otherwise give
+# every suite no bound at all).
 #
 # The parallel make itself runs through the same script, with no bound. A parallel GNU
 # make that a SIGINT or SIGTERM ends does not always wait for all its running recipes
@@ -1887,9 +1894,9 @@ coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xm
 SUITE_PARALLEL_TARGETS = test-root coverage-restarter coverage-ai-mock $(addprefix coverage-,$(SERVICES))
 GATE_JOBS ?= $(shell n=$$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); m=$(words $(SUITE_PARALLEL_TARGETS)); if [ "$$n" -lt "$$m" ]; then echo "$$n"; else echo "$$m"; fi)
 GATE_SUITE_SECONDS ?= 1800
-SUITE_SECONDS ?=
-SUITE_BOUND = $(if $(SUITE_SECONDS),exec python3 -I $(CURDIR)/scripts/run_bounded.py --seconds $(SUITE_SECONDS) --name $@ --)
+SUITE_BOUND = $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),exec python3 -I $(CURDIR)/scripts/run_bounded.py --seconds $(SUITE_SECONDS) --name $@ -- ))
 _gate-backend-coverage:
+	@case '$(GATE_SUITE_SECONDS)' in ''|0*|*[!0-9]*) echo "_gate-backend-coverage: GATE_SUITE_SECONDS is '$(GATE_SUITE_SECONDS)'; it must be a whole number of seconds above 0 with no leading zero (default 1800). No suite was started." >&2; exit 2;; esac
 	exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ -- \
 		$(MAKE) -j$(GATE_JOBS) -Otarget coverage-parallel COV_HTML=0 SUITE_SECONDS=$(GATE_SUITE_SECONDS)
 
