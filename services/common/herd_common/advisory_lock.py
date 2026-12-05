@@ -11,7 +11,9 @@ SQLite-test no-op gate before a third service invents a third variant.
   operations on ONE dedicated connection (advisory locks are
   session-scoped, not transaction-scoped, and do not release on commit or
   rollback), so the caller owns that connection's lifetime and must
-  acquire and release on the SAME connection.
+  acquire and release on the SAME connection. session_lock is the
+  blocking acquire of the same key (herd_common.schema_init's startup
+  schema upgrade, issue #1349).
 - Transaction-scoped, blocking acquire, key derived from a Python-computed
   int via SHA256 (reservations._acquire_device_locks, serializing
   concurrent creates on the same device set): xact_lock, keyed through
@@ -104,6 +106,19 @@ async def session_try_lock(conn: AsyncConnection, key: str) -> bool:
         return True
     result = await conn.execute(text("SELECT pg_try_advisory_lock(hashtext(:key))"), {"key": key})
     return bool(result.scalar_one())
+
+
+async def session_lock(conn: AsyncConnection, key: str) -> None:
+    """Acquire a session-scoped Postgres advisory lock keyed by the string key
+    (hashed server-side via hashtext(), the same key session_try_lock takes),
+    WAITING for it when another session holds it (issue #1349: the startup
+    schema upgrade, where a second replica must wait for the first to finish
+    rather than skip). Release it with session_unlock on the SAME connection;
+    closing the connection releases it too. Self-gated like session_try_lock:
+    a no-op on any non-Postgres dialect."""
+    if not is_postgres_dialect(conn.dialect.name):
+        return
+    await conn.execute(text("SELECT pg_advisory_lock(hashtext(:key))"), {"key": key})
 
 
 async def session_unlock(conn: AsyncConnection, key: str) -> None:

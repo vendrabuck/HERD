@@ -55,6 +55,8 @@ async def lifespan(app: FastAPI):
         schema=settings.db_schema,
         script_location=Path(__file__).resolve().parents[1] / "migrations",
         log=logger,
+        service="inventory",
+        migrate=settings.db_migrate_on_start,
     )
     await _seed_no_pool()
     init_storage()

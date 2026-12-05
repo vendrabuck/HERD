@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { NavLink, Outlet, useNavigate, useLocation } from "react-router-dom";
 import { useCurrentUser, useLogout } from "@/api/auth";
 import { useAuthStore } from "@/stores/authStore";
@@ -6,6 +6,7 @@ import { usePreferencesStore } from "@/stores/preferencesStore";
 import { NotificationBell } from "@/components/NotificationBell";
 import { HeaderHelpLink } from "@/components/layout/HeaderHelpLink";
 import { RouteErrorBoundary } from "@/components/ui/ErrorBoundary";
+import { PageLoading } from "@/components/layout/PageLoading";
 import { APP_VERSION } from "@/lib/appVersion";
 import { displayName } from "@/lib/profileEdit";
 import { visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
@@ -206,7 +207,12 @@ export function AppLayout() {
 
       <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-hidden focus:outline-none">
         <RouteErrorBoundary>
-          <Outlet />
+          {/* Issue #1340: a lazy page suspends here while its chunk loads, so
+              the header and navigation stay mounted; a failed load throws
+              PageLoadError to the boundary above. */}
+          <Suspense fallback={<PageLoading />}>
+            <Outlet />
+          </Suspense>
         </RouteErrorBoundary>
       </main>
     </div>

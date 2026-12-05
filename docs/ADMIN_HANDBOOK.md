@@ -328,6 +328,6 @@ Without either, switch `AUTH_METHOD` back to `local` in the config editor, make 
 ## Things you cannot do from the admin UI today
 
 - Password reset for a locked-out user. You'd need to update the auth DB directly or delete and re-register the user.
-- Schema migration across services in one click. Use `make migrate`; see [OPERATIONS.md](OPERATIONS.md#upgrade-path).
+- Schema migration from the UI. None is needed: since issue #1349 each service upgrades its own schema when it starts on a new release (`make prod`); see [OPERATIONS.md](OPERATIONS.md#upgrade-path).
 - Cert rotation from the UI. Run `make certs CERT_FORCE=1` (or replace the two files under `infra/traefik/certs/`) and recreate Traefik; see [OPERATIONS.md](OPERATIONS.md#tls-certificate-rotation).
 - Inspect or replay NATS DLQ from the UI. Use the `nats` CLI (see [OPERATIONS.md](OPERATIONS.md#inspecting-the-nats-dlq)).

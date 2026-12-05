@@ -35,10 +35,11 @@ server (e.g. someone else's dev stack) is left clean.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
-from herd_common.advisory_lock import session_try_lock, session_unlock, xact_lock
+from herd_common.advisory_lock import session_lock, session_try_lock, session_unlock, xact_lock
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -131,6 +132,39 @@ async def test_session_try_lock_different_keys_do_not_contend(pg_engine, lock_ke
             await session_unlock(second, other_key)
 
         await session_unlock(first, lock_key)
+
+
+async def test_session_lock_waits_for_the_holder_then_acquires(pg_engine, lock_key):
+    """session_lock (issue #1349) blocks while another session holds the key, and
+    holds it itself once that session releases: session_try_lock agrees both ways."""
+    async with pg_engine.connect() as holder:
+        assert await session_try_lock(holder, lock_key) is True
+        await holder.commit()
+        async with pg_engine.connect() as waiter:
+            waiting = asyncio.create_task(session_lock(waiter, lock_key))
+            # The waiter's backend shows a wait on an advisory lock.
+            async with pg_engine.connect() as probe:
+                for _ in range(600):
+                    ungranted = await probe.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' "
+                            "AND query = 'SELECT pg_advisory_lock(hashtext($1))'"
+                        )
+                    )
+                    if ungranted:
+                        break
+                    await asyncio.sleep(0.05)
+                assert ungranted == 1, "session_lock did not wait on the held key"
+            assert not waiting.done()
+            await session_unlock(holder, lock_key)
+            await holder.commit()
+            await asyncio.wait_for(waiting, timeout=60)
+            await waiter.commit()
+            async with pg_engine.connect() as third:
+                assert await session_try_lock(third, lock_key) is False
+            await session_unlock(waiter, lock_key)
+            await waiter.commit()
 
 
 # ---------------------------------------------------------------------------
