@@ -195,6 +195,8 @@ async def lifespan(app: FastAPI):
         schema=settings.db_schema,
         script_location=Path(__file__).resolve().parents[1] / "migrations",
         log=logger,
+        service="execution",
+        migrate=settings.db_migrate_on_start,
     )
     # Issue #463: on a managed schema missing this release's tables (boot before
     # `make migrate`), defer consumer start so events wait on the stream instead

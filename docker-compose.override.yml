@@ -33,7 +33,13 @@ services:
       - ./services/common/herd_common:/app/common/herd_common
 
   inventory:
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    # --reload-exclude: a file saved under the migrations mount below must not
+    # restart the service, since a start applies and stamps every pending revision
+    # as it stands, an empty skeleton included (issue #1349). The path is absolute
+    # because uvicorn compares an excluded directory with the absolute paths the
+    # watcher reports; a relative one excludes nothing.
+    # tests/unit/test_schema_upgrade_wiring.py pins it.
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude /app/migrations
     # Dev/test-only fault-injection seam (issue #214). Enables the double-gated
     # hook in update_device_status_internal; harmless unless a device name also
     # carries the __herd_fault_status__ sentinel. This override file is excluded

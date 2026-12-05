@@ -325,9 +325,10 @@ async def test_stamped_empty_schema_warns_stamp_mismatch(
     """A stamp with ZERO model tables gets the distinct stamp-mismatch warning.
 
     Reachable via a manual `alembic stamp` on an empty schema or a partial
-    restore that kept alembic_version. `make migrate` cannot fix it (the stamp
-    claims the missing tables' migrations already ran), so the message must
-    name that remedy gap, not misdiagnose it as a missing migration.
+    restore that kept alembic_version. `make migrate` runs only the revisions
+    after the stamp, so it does not recreate the tables of the stamp's own
+    revision or those before it; the message must name that remedy gap, not
+    misdiagnose it as a missing migration.
     """
     engine = make_engine()
     # Stamp head with an EMPTY model set: alembic_version exists, no tables.
