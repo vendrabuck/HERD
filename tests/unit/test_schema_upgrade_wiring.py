@@ -23,7 +23,13 @@ What is checked, without a stack or Docker (YAML, Python ASTs, and Dockerfile te
   `migrate=settings.db_migrate_on_start`;
 - its `migrations/env.py` sets `sqlalchemy.url` to
   `alembic_config_value(settings.database_url)`, the escape Alembic's ConfigParser
-  needs for a percent-encoded URL.
+  needs for a percent-encoded URL;
+- a `docker-compose.override.yml` entry whose command runs `uvicorn --reload` and
+  which bind-mounts a host directory at the image's `/app/migrations` or at a parent
+  of it passes `--reload-exclude /app/migrations` (absolute; uvicorn's watcher
+  ignores a relative excluded directory, which the last test here pins against the
+  installed uvicorn), so saving a revision file does not restart the service, whose
+  start would apply the revision as it stands.
 
 The detector tests at the bottom feed each check a broken input that must be
 reported and an honest variation that must pass.
@@ -33,14 +39,19 @@ branch around it), what `settings.db_migrate_on_start` resolves to at run time (
 `.env` or config.json value), compose files outside this repository or passed with
 `-f`, an override file other than `docker-compose.override.yml`, an `entrypoint`
 that runs something before the `CMD`, and whether the healthcheck's probe reaches the
-service's own port.
+service's own port. The reload check takes the image's migrations directory to be
+`/app/migrations` (each Dockerfile's `WORKDIR /app` and its `COPY` to `migrations/`)
+without reading the Dockerfile; it counts a short-syntax volume as a bind mount when
+its source starts with `.`, `/`, or `~`, and a long-syntax one when its `type` is
+`bind`; it reads the override's `command` only, so a reloader started some other way
+is not seen.
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
@@ -53,6 +64,7 @@ KNOB_VALUE = "${DB_MIGRATE_ON_START:-true}"
 SETTING = "settings.db_migrate_on_start"
 URL_VALUE = "alembic_config_value(settings.database_url)"
 _UVICORN = re.compile(r"^uvicorn\s+app\.main:app(\s|$)")
+MIGRATIONS_IN_IMAGE = PurePosixPath("/app/migrations")
 
 
 def compose_schema_services(services: dict) -> set[str]:
@@ -100,6 +112,51 @@ def compose_problems(name: str, spec: dict, override_spec: dict | None) -> list[
             f"uvicorn app.main:app ({_command_text(override_command)!r})"
         )
     return problems
+
+
+def _bind_targets(volumes) -> list[PurePosixPath]:
+    """Container paths of the host directories a compose `volumes` list bind-mounts."""
+    targets = []
+    for volume in volumes or []:
+        if isinstance(volume, dict):
+            if volume.get("type") == "bind" and volume.get("target"):
+                targets.append(PurePosixPath(volume["target"]))
+            continue
+        parts = str(volume).split(":")
+        if len(parts) >= 2 and parts[0].startswith((".", "/", "~")):
+            targets.append(PurePosixPath(parts[1]))
+    return targets
+
+
+def _reload_excludes(words: list[str]) -> set[PurePosixPath]:
+    excluded = set()
+    for index, word in enumerate(words):
+        if word == "--reload-exclude" and index + 1 < len(words):
+            excluded.add(PurePosixPath(words[index + 1]))
+        elif word.startswith("--reload-exclude="):
+            excluded.add(PurePosixPath(word.split("=", 1)[1]))
+    return excluded
+
+
+def reload_exclude_problems(name: str, override_spec: dict | None) -> list[str]:
+    """A dev reloader over a host mount of the migrations must not watch them."""
+    spec = override_spec or {}
+    command = spec.get("command")
+    words = command.split() if isinstance(command, str) else [str(w) for w in command or []]
+    if "--reload" not in words:
+        return []
+    mounted = [
+        target
+        for target in _bind_targets(spec.get("volumes"))
+        if target == MIGRATIONS_IN_IMAGE or target in MIGRATIONS_IN_IMAGE.parents
+    ]
+    if not mounted or MIGRATIONS_IN_IMAGE in _reload_excludes(words):
+        return []
+    return [
+        f"service {name}: docker-compose.override.yml bind-mounts {mounted[0]} and runs "
+        f"uvicorn --reload without --reload-exclude {MIGRATIONS_IN_IMAGE}, so saving a "
+        "revision file restarts the service, which applies the revision as it stands"
+    ]
 
 
 def dockerfile_problems(name: str, dockerfile_text: str) -> list[str]:
@@ -189,7 +246,14 @@ def test_the_schema_owning_services_agree_between_compose_and_the_chains():
         f"in compose only: {sorted(from_compose - from_chains)}; "
         f"with a chain only: {sorted(from_chains - from_compose)}"
     )
-    assert len(from_compose) == 11
+    # The docs name the eleven (docs/ENV_VARS.md, Schema upgrade at start; OPS-SCHEMA-11
+    # in docs/specs/operations-and-observability.md); the wiring itself is derived.
+    assert len(from_compose) == 11, (
+        f"{len(from_compose)} schema-owning services ({sorted(from_compose)}), the docs "
+        "name eleven: a service added or removed with its wiring in place needs the list "
+        "in docs/ENV_VARS.md (Schema upgrade at start), the count in OPS-SCHEMA-11, and "
+        "this number updated"
+    )
     assert "config" not in from_compose and "common" not in from_chains
 
 
@@ -199,6 +263,7 @@ def test_every_schema_owning_service_is_wired_for_the_upgrade_at_start():
     for name in sorted(compose_schema_services(base)):
         directory = SERVICES_DIR / name
         problems += compose_problems(name, base[name], override.get(name))
+        problems += reload_exclude_problems(name, override.get(name))
         problems += dockerfile_problems(name, (directory / "Dockerfile").read_text())
         problems += main_problems(name, (directory / "app" / "main.py").read_text())
         problems += env_py_problems(name, (directory / "migrations" / "env.py").read_text())
@@ -283,3 +348,66 @@ def test_the_derivation_sees_a_new_service_on_either_side(tmp_path):
         "config": {"environment": {"POSTGRES_DB": "herd"}},
     }
     assert compose_schema_services(services) == {"newsvc"}
+
+
+def test_reload_detector_requires_the_absolute_exclude_only_over_a_migrations_mount():
+    reload = "uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    mounts = ["./services/acl/app:/app/app", "./services/acl/migrations:/app/migrations"]
+    excluded = f"{reload} --reload-exclude /app/migrations"
+    assert reload_exclude_problems("acl", {"command": excluded, "volumes": mounts}) == []
+    assert reload_exclude_problems("acl", {"command": excluded.split(), "volumes": mounts}) == []
+    assert (
+        reload_exclude_problems(
+            "acl",
+            {"command": f"{reload} --reload-exclude=/app/migrations/", "volumes": mounts},
+        )
+        == []
+    )
+    # No mount of the migrations, a named volume, or no reloader: nothing to exclude.
+    assert reload_exclude_problems("acl", {"command": reload, "volumes": mounts[:1]}) == []
+    assert (
+        reload_exclude_problems("acl", {"command": reload, "volumes": ["data:/app/migrations"]})
+        == []
+    )
+    assert reload_exclude_problems("acl", {"command": None, "volumes": mounts}) == []
+    assert reload_exclude_problems("acl", None) == []
+    broken = {
+        "no exclude": {"command": reload, "volumes": mounts},
+        "relative exclude": {"command": f"{reload} --reload-exclude migrations", "volumes": mounts},
+        "other directory": {"command": f"{reload} --reload-exclude /app/app", "volumes": mounts},
+        "whole service mounted": {"command": reload, "volumes": ["./services/acl:/app"]},
+        "long syntax": {
+            "command": reload,
+            "volumes": [
+                {"type": "bind", "source": "./services/acl/migrations", "target": "/app/migrations"}
+            ],
+        },
+    }
+    for label, spec in broken.items():
+        problems = reload_exclude_problems("acl", spec)
+        assert len(problems) == 1 and "--reload-exclude /app/migrations" in problems[0], label
+
+
+def test_uvicorn_ignores_an_absolute_excluded_directory_and_not_a_relative_one(
+    tmp_path, monkeypatch
+):
+    # The reload check above demands an absolute path because of this behavior of the
+    # installed uvicorn's watchfiles filter (the image installs uvicorn[standard]).
+    from uvicorn.config import Config
+    from uvicorn.supervisors.watchfilesreload import FileFilter
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "migrations" / "versions").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    revision = tmp_path / "migrations" / "versions" / "0099_new.py"
+    module = tmp_path / "app" / "main.py"
+
+    def reload_filter(exclude: str) -> FileFilter:
+        return FileFilter(
+            Config("app.main:app", reload=True, reload_excludes=[exclude], log_config=None)
+        )
+
+    absolute = reload_filter(str(tmp_path / "migrations"))
+    assert absolute(revision) is False
+    assert absolute(module) is True
+    assert reload_filter("migrations")(revision) is True

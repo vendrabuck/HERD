@@ -160,7 +160,7 @@ class SchemaStartStep(str, Enum):
     CREATE_AND_STAMP = "create_and_stamp"  # fresh: create_all, then stamp the head
     CREATE_LEGACY = "create_legacy"  # unstamped with tables: create_all, no stamp
     UPGRADE = "upgrade"  # stamped behind the head, migrate on
-    NO_CHANGE = "no_change"  # at the head, migrate off, or a stamp with no tables
+    NO_CHANGE = "no_change"  # at the head, migrate off, or a stamp with no model table
     REFUSE_NEWER = "refuse_newer"  # stamp not in this build's chain, migrate on
     REFUSE_UNREADABLE_CHAIN = "refuse_unreadable_chain"  # stamped, chain unreadable
 
@@ -187,9 +187,14 @@ def decide_start_step(
     ``chain_revisions`` is every revision of this build's chain, or None when the
     chain could not be read; ``chain_head`` is its head (None for an empty chain).
     Unstamped schemas follow ``decide_schema_action`` whatever ``migrate`` says. A
-    stamped schema changes only with ``migrate`` on and model tables present: a
-    stamp with no model table is the stamp-mismatch case, which no upgrade can
-    repair (the stamp claims tables that are not there), so it is only reported.
+    stamped schema changes only with ``migrate`` on and model tables present. A stamp
+    with no model table present (a manual stamp on an empty schema, or a partial
+    restore that kept ``alembic_version``) is only reported, by decision: it is the
+    warn-and-start of issue #419, kept as it was. An upgrade replays only the
+    revisions after the stamp, so it would not recreate the tables of the stamp's own
+    revision and those before it; it would repair a stamp at a revision that creates
+    no model table (integration's 0001 creates only its schema), a state startup
+    itself never produces, which this still only reports.
     """
     action = decide_schema_action(had_tables=had_tables, had_stamp=stamp is not None)
     if action is SchemaInitResult.STAMPED_FRESH:
@@ -231,13 +236,27 @@ def upgrade_failed_line(
 
 
 def not_at_head_line(
-    *, service: str, schema: str | None, stamp: str, now: str, head: str | None
+    *,
+    service: str,
+    schema: str | None,
+    stamp: str,
+    now: str,
+    head: str | None,
+    read_error: str | None = None,
 ) -> str:
+    """``read_error``, the class name of what stopped the stamp being read after the
+    upgrade, replaces ``now``: the service then cannot tell where the schema is."""
+    if read_error is not None:
+        where = (
+            f"its revision could not be read afterwards ({read_error}), so the service "
+            f"cannot tell whether it is at this build's head {head}"
+        )
+    else:
+        where = f"{now}, not at this build's head {head}"
     return (
         f"Service '{service}': upgrading schema '{schema}' from revision {stamp} ran, but "
-        f"{now}, not at this build's head {head}. The service does not start. Fix the "
-        f"cause and start it again, or set {MIGRATE_ON_START_VARIABLE}=false and run the "
-        f"migration by hand ({_REMEDY_DOC})."
+        f"{where}. The service does not start. Fix the cause and start it again, or set "
+        f"{MIGRATE_ON_START_VARIABLE}=false and run the migration by hand ({_REMEDY_DOC})."
     )
 
 
@@ -368,17 +387,19 @@ def _log_managed_schema_drift(
     the script directory a second time.
     """
     if missing_model_tables and not had_tables:
-        # A stamp with ZERO model tables: a manual `alembic stamp` on an empty
-        # schema, or a partial restore that kept alembic_version. `make migrate`
-        # cannot fix this: the stamp claims the missing tables' migrations
-        # already ran, so upgrade replays nothing.
+        # A stamp with ZERO model tables present: a manual `alembic stamp` on an
+        # empty schema, or a partial restore that kept alembic_version. Startup
+        # changes nothing here (decide_start_step); an upgrade would replay only
+        # the revisions after the stamp.
         log.warning(
             "Schema '%s' carries an Alembic stamp (%s) but none of the service's "
             "model tables exist: the stamp does not match the actual schema "
             "contents (a manual stamp on an empty schema, or a partial restore "
-            "that kept alembic_version). `make migrate` will NOT recreate tables "
-            "the stamp claims exist. Either restore the schema contents or drop "
-            "the alembic_version row so the next boot can bootstrap it fresh.",
+            "that kept alembic_version). Startup changes nothing on it, and "
+            "`make migrate` runs only the revisions after the stamp, so it does not "
+            "recreate the tables of the stamp's own revision or those before it. "
+            "Either restore the schema contents or drop the alembic_version row so "
+            "the next boot can bootstrap it fresh.",
             schema,
             stamp,
         )
@@ -800,7 +821,14 @@ async def _upgrade(
     if read_error is not None or after != head:
         raise _refuse(
             log,
-            not_at_head_line(service=label, schema=schema, stamp=before, now=now, head=head),
+            not_at_head_line(
+                service=label,
+                schema=schema,
+                stamp=before,
+                now=now,
+                head=head,
+                read_error=read_error,
+            ),
             reason="not_at_head",
             schema=schema,
             error=read_error,

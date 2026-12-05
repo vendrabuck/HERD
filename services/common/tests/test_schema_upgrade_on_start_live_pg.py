@@ -17,6 +17,14 @@ Alembic that URL escaped (`alembic_config_value`), or it stops before connecting
   schema's startup lock (`schema_upgrade_lock_key`) while two secrets starts are
   launched; both must wait on it (two advisory lock waits on the database), and once
   it is released exactly one upgrades, and the other finds the head after waiting.
+- `test_two_starts_racing_one_fresh_schema_create_and_stamp_it_once`: the same race on
+  a fresh schema (init.sql's, empty and unstamped, the path CI and the gates take):
+  both wait, exactly one creates the tables and stamps the head, `alembic_version`
+  holds one row, and the other finds the head after waiting and does nothing.
+- `test_the_lock_connection_holds_no_open_transaction_while_the_step_runs`: while an
+  upgrade runs under the lock (its `env.py` waits for the test), the one backend
+  holding an advisory lock is `idle` with no open transaction, so a server's
+  `idle_in_transaction_session_timeout` cannot end it and free the lock mid-step.
 - `test_a_failed_upgrade_on_postgres_keeps_the_schema_at_its_old_revision`: a chain
   of three revisions, the third refused by the database, run from the first on a
   used schema: the start is refused, and neither the second revision's column nor a
@@ -235,21 +243,19 @@ async def _advisory_waits(database: str) -> int:
     return rows[0][0]
 
 
-def test_two_starts_racing_one_schema_apply_the_upgrade_once(database, tmp_path):
-    service, schema = "secrets", "secrets"
-    head = _head(service)
-    _run(service, database, tmp_path, "prepare", OLD_REVISION)
-    asyncio.run(_seed(service, database))
+def _race_two_starts(service: str, schema: str, database: str, work_dir: Path) -> list[dict]:
+    """Hold the schema's startup lock, launch two starts of `service`, wait until both
+    wait on the lock in the database, release it, and return both results."""
 
-    async def race() -> tuple[dict, dict]:
+    async def race() -> list[dict]:
         engine = create_async_engine(_database_url(PG_DSN, database))
         try:
             async with engine.connect() as holder:
                 key = schema_upgrade_lock_key(schema)
                 assert await session_try_lock(holder, key) is True
                 await holder.commit()
-                first = _child(service, database, tmp_path, "start")
-                second = _child(service, database, tmp_path, "start")
+                first = _child(service, database, work_dir, "start")
+                second = _child(service, database, work_dir, "start")
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + WAIT_SECONDS
                 while await _advisory_waits(database) < 2:
@@ -261,14 +267,23 @@ def test_two_starts_racing_one_schema_apply_the_upgrade_once(database, tmp_path)
                     await asyncio.sleep(0.05)
                 await session_unlock(holder, key)
                 await holder.commit()
-            return (
+            return [
                 await asyncio.to_thread(_result, first),
                 await asyncio.to_thread(_result, second),
-            )
+            ]
         finally:
             await engine.dispose()
 
-    results = asyncio.run(race())
+    return asyncio.run(race())
+
+
+def test_two_starts_racing_one_schema_apply_the_upgrade_once(database, tmp_path):
+    service, schema = "secrets", "secrets"
+    head = _head(service)
+    _run(service, database, tmp_path, "prepare", OLD_REVISION)
+    asyncio.run(_seed(service, database))
+
+    results = _race_two_starts(service, schema, database, tmp_path)
 
     assert [r.get("refused") for r in results] == [None, None], results
     assert all(r["waited_for_lock"] for r in results)
@@ -282,6 +297,121 @@ def test_two_starts_racing_one_schema_apply_the_upgrade_once(database, tmp_path)
     assert asyncio.run(_stamp(database, schema)) == head
     query, expected = _AFTER[service]
     assert asyncio.run(_rows(database, query)) == expected
+
+
+def test_two_starts_racing_one_fresh_schema_create_and_stamp_it_once(database, tmp_path):
+    # The path CI's integration job and the gates take for every service: a fresh
+    # volume, init.sql's empty schema, no stamp.
+    service, schema = "secrets", "secrets"
+    head = _head(service)
+    assert asyncio.run(_rows(database, f"SELECT to_regclass('{schema}.alembic_version')")) == [
+        (None,)
+    ]
+
+    results = _race_two_starts(service, schema, database, tmp_path)
+
+    assert [r.get("refused") for r in results] == [None, None], results
+    assert all(r["waited_for_lock"] for r in results)
+    assert sorted(r["action"] for r in results) == ["already_managed", "stamped_fresh"]
+    created = f"Fresh schema '{schema}' created; stamped Alembic head {head}"
+    assert sum(any(m.startswith(created) for m in r["messages"]) for r in results) == 1
+    waiter = next(r for r in results if r["action"] == "already_managed")
+    assert waiter["upgraded_from"] is None and waiter["missing_model_tables"] == []
+    assert (
+        f"Service '{service}': schema '{schema}' is at revision {head} after the wait; "
+        "another process did the work." in waiter["messages"]
+    )
+    assert asyncio.run(_rows(database, f"SELECT version_num FROM {schema}.alembic_version")) == [
+        (head,)
+    ]
+
+
+# -- The lock's own connection while a step runs ---------------------------------------
+
+_GATED_ENV_PY = """
+import os, time
+from pathlib import Path
+
+gate = Path(os.environ["HERD_SCHEMA_UPGRADE_LIVE_GATE"])
+(gate / "started").touch()
+deadline = time.monotonic() + 120
+while not (gate / "release").exists():
+    if time.monotonic() > deadline:
+        raise RuntimeError("the test never released the upgrade")
+    time.sleep(0.05)
+"""
+
+
+async def _advisory_lock_holders(database: str) -> list[tuple]:
+    """(state, no open transaction) of every backend holding an advisory lock in it."""
+    return await _rows(
+        database,
+        "SELECT a.state, a.xact_start IS NULL FROM pg_locks l "
+        "JOIN pg_stat_activity a ON a.pid = l.pid "
+        "WHERE l.locktype = 'advisory' AND l.granted "
+        "AND l.database = (SELECT oid FROM pg_database WHERE datname = :name)",
+        {"name": database},
+    )
+
+
+async def test_the_lock_connection_holds_no_open_transaction_while_the_step_runs(
+    database, tmp_path, monkeypatch
+):
+    # A session idle in a transaction for the whole step would be ended by a server
+    # `idle_in_transaction_session_timeout`, freeing the lock mid-upgrade.
+    location = tmp_path / "migrations"
+    (location / "versions").mkdir(parents=True)
+    (location / "env.py").write_text(_ENV_PY)
+    (location / "versions" / "0001.py").write_text(
+        _revision("0001", None, 'op.create_table("widget", sa.Column("id", sa.Integer))')
+    )
+    url = _database_url(PG_DSN, database)
+    monkeypatch.setenv("HERD_SCHEMA_UPGRADE_LIVE_URL", url)
+    config = Config()
+    config.set_main_option("script_location", str(location))
+    await asyncio.to_thread(command.upgrade, config, "0001")
+    (location / "versions" / "0002.py").write_text(
+        _revision("0002", "0001", 'op.add_column("widget", sa.Column("note", sa.String))')
+    )
+    # The upgrade now waits, inside the step and under the lock, for the test.
+    (location / "env.py").write_text(_GATED_ENV_PY + _ENV_PY)
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    monkeypatch.setenv("HERD_SCHEMA_UPGRADE_LIVE_GATE", str(gate))
+    metadata = MetaData()
+    Table("widget", metadata, Column("id", Integer), Column("note", String))
+
+    engine = create_async_engine(url)
+    try:
+        start = asyncio.create_task(
+            create_all_and_stamp(
+                engine,
+                metadata,
+                schema=None,
+                script_location=location,
+                service="widgets",
+                migrate=True,
+            )
+        )
+        try:
+            deadline = asyncio.get_running_loop().time() + WAIT_SECONDS
+            while not (gate / "started").exists():
+                if start.done():
+                    start.result()
+                    pytest.fail("the start finished without running the upgrade")
+                assert asyncio.get_running_loop().time() < deadline, "the upgrade never ran"
+                await asyncio.sleep(0.05)
+            holders = await _advisory_lock_holders(database)
+        finally:
+            (gate / "release").touch()
+        outcome = await start
+    finally:
+        await engine.dispose()
+
+    assert holders == [("idle", True)], "the lock's connection is not idle outside a transaction"
+    assert outcome.upgraded_from == "0001"
+    assert await _stamp(database, None) == "0002"
+    assert await _advisory_lock_holders(database) == []
 
 
 # -- A failed multi-revision upgrade on Postgres ---------------------------------------

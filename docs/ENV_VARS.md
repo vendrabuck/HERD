@@ -64,7 +64,7 @@ The budget: one service process opens at most `DB_POOL_SIZE + DB_MAX_OVERFLOW` c
 
 ## Schema upgrade at start
 
-Read by every database service (auth, inventory, reservations, cabling, acl, execution, ai-orchestrator, user-profile, notifications, integration, secrets; not config) through `HerdBaseSettings` and passed to `herd_common.schema_init.create_all_and_stamp` as `migrate` by each service's lifespan (issue #1349). `docker-compose.yml` passes it to each of the eleven.
+Read by every database service (auth, inventory, reservations, cabling, acl, execution, ai-orchestrator, user-profile, notifications, integration, secrets; not config) through `HerdBaseSettings` and passed to `herd_common.schema_init.create_all_and_stamp` as `migrate` by each service's lifespan (issue #1349). `docker-compose.yml` passes the one variable to each of the eleven, so a value in `.env` applies to all of them; to set it for one service only, give that service the value in a compose file of your own ([OPERATIONS.md](OPERATIONS.md#upgrade-path) says how).
 
 | Variable | Default | Purpose |
 |---|---|---|

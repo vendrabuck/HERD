@@ -13,7 +13,8 @@ database. Two modes, each writing a JSON result to the file its first argument n
   declares) and calls `herd_common.schema_init.create_all_and_stamp` with the
   service's own engine, metadata, schema, and migrations directory, `service=` its
   directory name and `migrate=settings.db_migrate_on_start`, as its lifespan does.
-  The result records the outcome or the refusal, and every log message.
+  The result records the outcome (its action, the revision it upgraded from, whether
+  it waited for the lock, the missing tables) or the refusal, and every log message.
 
 Nothing here prints a database URL.
 """
@@ -73,6 +74,7 @@ def _start(result: dict) -> None:
                 service=Path.cwd().name,
                 migrate=settings.db_migrate_on_start,
             )
+            result["action"] = outcome.action.value
             result["upgraded_from"] = outcome.upgraded_from
             result["waited_for_lock"] = outcome.waited_for_lock
             result["missing_model_tables"] = sorted(outcome.missing_model_tables)

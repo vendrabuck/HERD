@@ -53,6 +53,16 @@ engine.dispose()
 # An env.py that runs nothing: the upgrade "succeeds" and the stamp does not move.
 _IDLE_ENV_PY = "pass\n"
 
+# An env.py whose upgrade succeeds and then leaves a version table with no
+# `version_num` column, so the read of the stamp afterwards raises.
+_UNREADABLE_STAMP_ENV_PY = _ENV_PY.replace(
+    "engine.dispose()",
+    """with engine.begin() as connection:
+    connection.exec_driver_sql("DROP TABLE alembic_version")
+    connection.exec_driver_sql("CREATE TABLE alembic_version (moved_elsewhere VARCHAR)")
+engine.dispose()""",
+)
+
 _FIRST_FILE = f"""
 import sqlalchemy as sa
 from alembic import op
@@ -471,6 +481,42 @@ async def test_an_upgrade_that_leaves_the_schema_short_of_the_head_is_refused(
     assert _errors(caplog)[0].reason == "not_at_head"
 
 
+async def test_an_upgrade_whose_stamp_cannot_be_read_afterwards_is_refused(chain, database, caplog):
+    await _migrate_to_first(chain, database)
+    chain.add(_SECOND_FILE)
+    chain.env(_UNREADABLE_STAMP_ENV_PY)
+
+    with caplog.at_level(logging.INFO), pytest.raises(SchemaStartRefused) as refused:
+        await create_all_and_stamp(
+            database,
+            _widget_and_gadget(),
+            schema=None,
+            script_location=chain.path,
+            service="widgets",
+            migrate=True,
+        )
+
+    line = (
+        "Service 'widgets': upgrading schema 'None' from revision 0001 ran, but its revision "
+        "could not be read afterwards (OperationalError), so the service cannot tell whether "
+        "it is at this build's head 0002. The service does not start. Fix the cause and "
+        "start it again, or set DB_MIGRATE_ON_START=false and run the migration by hand "
+        "(docs/OPERATIONS.md, Upgrade path)."
+    )
+    assert str(refused.value) == line
+    errors = _errors(caplog)
+    assert [r.getMessage() for r in errors] == [line]
+    assert errors[0].reason == "not_at_head" and errors[0].error_class == "OperationalError"
+    assert refused.value.__cause__ is None and refused.value.__context__ is None
+    # The read's own text ("no such column: version_num") reaches neither the log nor
+    # the traceback, and the service never logs the upgrade as done.
+    printed = "".join(traceback.format_exception(refused.value))
+    for record in caplog.records:
+        assert "no such column" not in record.getMessage()
+        assert "upgraded schema" not in record.getMessage()
+    assert "no such column" not in printed
+
+
 async def test_a_stamp_with_no_model_table_is_reported_not_upgraded(
     chain, database, caplog, monkeypatch
 ):
@@ -495,3 +541,10 @@ async def test_a_stamp_with_no_model_table_is_reported_not_upgraded(
     assert outcome.upgraded_from is None
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1 and "none of the service's model tables exist" in warnings[0]
+    # The line states the condition and what an upgrade would replay; it does not
+    # claim that an upgrade could repair nothing.
+    assert (
+        "Startup changes nothing on it, and `make migrate` runs only the revisions after "
+        "the stamp, so it does not recreate the tables of the stamp's own revision or "
+        "those before it." in warnings[0]
+    )

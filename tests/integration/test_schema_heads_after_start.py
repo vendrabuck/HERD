@@ -11,8 +11,10 @@ psql`), and compares it with the head of the same service's chain in this checko
 
 The stack under test is built from this checkout, so a stamp other than the head means
 a service started without reaching it. On CI's `integration` job and the gates the
-volume is fresh, so this pins the fresh path's stamp for every chain; the upgrade of a
-stamped schema is pinned by `services/common/tests/test_schema_upgrade_on_start_live_pg.py`.
+volume is fresh, so this pins the fresh path's create and stamp (OPS-SCHEMA-2) for every
+chain; the upgrade of a stamped schema is pinned by
+`services/common/tests/test_schema_upgrade_on_start_live_pg.py`. The set of services is
+checked against the chains in `services/*/migrations/env.py`, not against a count.
 """
 
 from __future__ import annotations
@@ -36,15 +38,23 @@ def _schemas() -> dict[str, str]:
 
 def _head(service: str) -> str:
     config = Config()
-    config.set_main_option("script_location", str(REPO_ROOT / "services" / service / "migrations"))
+    config.set_main_option("script_location", str(SERVICES_DIR / service / "migrations"))
     return ScriptDirectory.from_config(config).get_current_head()
 
 
+SERVICES_DIR = REPO_ROOT / "services"
 SCHEMAS = _schemas()
 
 
-def test_the_compose_file_names_the_eleven_schema_owning_services():
-    assert len(SCHEMAS) == 11, sorted(SCHEMAS)
+def test_the_compose_file_names_every_service_with_a_migration_chain():
+    # Derived, not counted: a service whose chain exists but that compose gives no
+    # DB_SCHEMA (or the reverse) would otherwise drop out of the check below unseen.
+    chains = {path.parent.parent.name for path in SERVICES_DIR.glob("*/migrations/env.py")}
+    assert chains, f"no migration chain under {SERVICES_DIR}"
+    assert set(SCHEMAS) == chains, (
+        f"in compose only: {sorted(set(SCHEMAS) - chains)}; "
+        f"with a chain only: {sorted(chains - set(SCHEMAS))}"
+    )
 
 
 @pytest.mark.parametrize("service", sorted(SCHEMAS))
