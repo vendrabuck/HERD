@@ -142,12 +142,11 @@ what a test would still need to cover:
   suite `ApplyJobsPanel.test.tsx` since #1098). The view and diff modals' loading
   states are the untested remainder; the browser journey stays with the E2E section
   below.
-- [MEDIUM] AI assistant tabs: `frontend/src/components/reservations/AIAssistantTab.tsx`
-  (77.8%, has a suite) and `frontend/src/components/reservations/AIAssistantTabLegacy.tsx`
-  (68.4%, no suite of its own, the default render path since
-  `VITE_AI_CHAT_ENABLED` defaults false, exercised only indirectly through
-  `AIAssistantTab.test.tsx`). Streaming-error and multi-turn branches are the
-  untested remainder.
+- [MEDIUM] AI assistant tab: `frontend/src/components/reservations/AIAssistantTab.tsx`
+  (77.8% before issue #1338, has a suite). Issue #1338 made it the only assistant UI
+  and deleted the single-shot form; its suite gained the
+  pre-stream status map, the expired-conversation reset, and the per-reservation
+  conversation id across a remount. The coverage figure was not re-measured.
 - [LOW] Topology editor and canvas dialogs: `frontend/src/components/topology-editor/AIDialog.tsx`
   (52.6%, has a suite), `frontend/src/components/topology-editor/VersionDiffDialog.tsx`
   (63.6%, has a suite), `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx`
@@ -236,6 +235,32 @@ it creates one topology, saves the same large canvas to it, and deletes it).
 test provider, only in the OIDC-mode stack phase (`HERD_LOAD_OIDC=1`); a 30 s run of
 five users, so it shows the chain holds under concurrency and the flow table is
 pruned, not a throughput figure.
+Since issue #1305 `make test-load` also fails on a p95 over budget, but only for the
+seven rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
+budgets", which has the numbers for each row from 40 green nightlies). The six rows
+at the 250 ms floor are judged only against it: an added delay fails every one of
+those runs only once it is over about 220 to 250 ms (a 2 s delay always does), and a
+slowdown only once it is large (a threefold slowdown of the device list failed 1 of
+the 40 runs, a fourfold one 5); the login, at 930 ms, needs an added 490 ms, or a
+slowdown of 1.7 times to fail half the runs.
+Busy rows with no budget, judged by nothing but request errors:
+
+- `GET /api/inventory/devices/[id]` (37 to 65 requests a run, among the most
+  requested) and `GET /api/reservations/calendar` (20 to 42 over its per-window
+  rows): #1305 gave them a fixed name, so
+  the five runs the table came from have no row under that name.
+- `GET /api/inventory/templates` (15 to 48 requests a run; under 21 in one of the
+  five runs) and `POST /api/reservations/ [create]` (8 to 28; 21 or more in only 3 of
+  40 runs): too few requests.
+- `POST /api/reservations/ [create several]` (issue #1351): added after the five runs.
+
+They can be budgeted once five green nightlies carry the `nightly-load-stats`
+artifact with the fixed names: remove the old runs' files under
+`tests/unit/fixtures/load_p95/`, then run
+`uv run python tests/load/p95_budgets.py <five run ids> --save-dir tests/unit/fixtures/load_p95`
+(docs/LOAD_TESTING.md, "Deriving the table again"). A row still enters only if it has
+21 requests in each of the five runs, so the two create rows may stay out at the
+one-minute run length.
 Missing coverage:
 
 - [MEDIUM] Topology write endpoints (update other than `LargeCanvasSaver`'s repeated

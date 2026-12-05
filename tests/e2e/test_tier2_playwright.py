@@ -32,9 +32,10 @@ The four flows:
 4. test_assistant_stream_token_by_token: gated on GET /api/ai/status; when the
    assistant is configured it drives the reservation AI Assistant tab, asserts
    the answer renders token by token (the streamed region grows before the final
-   bubble), and proves the conversation persisted by replaying its id against the
-   buffered assistant endpoint (a 404 there would mean nothing was written). When
-   the assistant is unconfigured it skips with the status payload.
+   bubble), on the AI mock stack asserts the mock's DEFAULT_ANSWER exactly, and
+   proves the conversation persisted by replaying its id against the buffered
+   assistant endpoint (a 404 there would mean nothing was written). When the
+   assistant is unconfigured it skips with the status payload.
 
 Shared-stack discipline: every created name carries a uuid suffix, only ports on
 devices this test created are ever claimed, and every mutation is restored in a
@@ -53,6 +54,8 @@ from pathlib import Path
 import httpx
 import pytest
 from playwright.sync_api import expect
+
+from tests.integration._ai_helpers import ai_mock_active, ai_mock_module
 
 from .conftest import HOST_BASE_URL, driver_tarball, pw_login
 
@@ -508,8 +511,8 @@ def _parse_stream_conversation_id(sse_text: str) -> str | None:
 
 
 @pytest.mark.seeded_skip_ok(
-    "the streaming chat UI is built only with VITE_AI_CHAT_ENABLED, which the CI and "
-    "nightly frontends leave off; an environmental gate no seed can satisfy"
+    "skips only on a stack with no AI provider; the gate, CI, and nightly stacks run "
+    "the AI mock (issue #1408)"
 )
 def test_assistant_stream_token_by_token(pw_page):
     pw_login(pw_page)
@@ -540,14 +543,10 @@ def test_assistant_stream_token_by_token(pw_page):
         expect(dialog).to_have_accessible_name("Reservation")
         dialog.get_by_role("button", name="AI Assistant", exact=True).click()
 
-        # The streaming chat UI is behind a build-time flag (VITE_AI_CHAT_ENABLED);
-        # if this stack shipped the legacy single-shot form, the token-render claim
-        # does not apply, so skip rather than fail.
+        # The streaming chat is the only assistant UI (issue #1338).
         send = pw_page.get_by_test_id("assistant-send")
-        if send.count() == 0:
-            pytest.skip("frontend built without VITE_AI_CHAT_ENABLED; no streaming UI")
-
         pw_page.get_by_test_id("assistant-input").fill("Say hi in one short word.")
+        expect(send).to_be_enabled()
         with pw_page.expect_response(lambda r: "/assistant/stream" in r.url) as resp_info:
             send.click()
 
@@ -571,6 +570,10 @@ def test_assistant_stream_token_by_token(pw_page):
         expect(final_bubble.first).to_be_visible(timeout=15000)
         answer = final_bubble.first.inner_text().strip()
         assert answer, "the assistant produced an empty final answer"
+        if ai_mock_active():
+            # The AI mock answers a question with no `herd-ai-mock:` directive with
+            # its DEFAULT_ANSWER, streamed one word per token frame.
+            assert answer == ai_mock_module().DEFAULT_ANSWER, answer
 
         # The UI rendered streamed content live (the streaming region was non-empty
         # while the answer was still arriving).

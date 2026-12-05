@@ -44,6 +44,14 @@ one per area; all ten areas are written.
   devices, topologies, reservations, and secrets, via the acl service's API and
   an admin-only Grants page (`/admin/grants`) to list, filter, create, and
   delete grants (issue #397).
+- **API tokens page** (Shipped): an admin-only page (`/admin/api-tokens`,
+  Administration, API Tokens) over the auth service's token routes: it lists every
+  token with its principal, role, status (Active, Expired, or Revoked), expiry, and
+  last use; creates one for any account the admin does not outrank, offering only the
+  roles the server would accept; shows the raw token once, with a copy action, and
+  keeps it nowhere after the dialog closes; and revokes a token behind a confirm
+  (issue #1330; IAM-APITOK-12 to IAM-APITOK-14 in
+  [docs/specs/identity-and-access.md](docs/specs/identity-and-access.md)).
 - **Encrypted-at-rest credential store** (Shipped): a dedicated secrets service
   holding named secrets whose payloads are AES-GCM envelope-encrypted (an
   environment-supplied key-encryption key wraps per-version data-encryption

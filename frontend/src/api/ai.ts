@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/authStore";
-import apiClient from "./client";
+import apiClient, { freshAccessToken } from "./client";
 import { detailText } from "@/lib/errors";
 import type {
   AICommitRequest,
@@ -61,22 +61,6 @@ export function useAICommit() {
   });
 }
 
-async function askReservationAssistant(
-  reservationId: string,
-  question: string,
-  conversationId?: string | null,
-): Promise<AssistantResponse> {
-  const body: { question: string; conversation_id?: string } = { question };
-  if (conversationId) {
-    body.conversation_id = conversationId;
-  }
-  const resp = await apiClient.post<AssistantResponse>(
-    `/ai/reservations/${reservationId}/assistant`,
-    body,
-  );
-  return resp.data;
-}
-
 // SSE events emitted by POST /ai/reservations/{id}/assistant/stream. Mirrors the
 // backend's status/token/done/error frames (see docs/AI_ASSISTANT.md).
 export interface AssistantStatusEvent {
@@ -106,12 +90,16 @@ export type AssistantStreamEvent =
 /**
  * Stream the reservation assistant over SSE, invoking onEvent per frame.
  *
- * Uses fetch + a ReadableStream reader (axios buffers, so it cannot stream).
- * Reuses the same access token and /api base as apiClient; it does NOT get
- * apiClient's silent 401-refresh interceptor, so a token that expires mid-call
- * surfaces as an error and the caller can fall back to the buffered endpoint. A
- * pre-stream non-2xx (503/404/422/429) is thrown so the caller maps it like the
- * buffered path. Pass an AbortSignal to cancel an in-flight stream.
+ * Uses fetch + a ReadableStream reader (axios buffers, so it cannot stream), with
+ * the same access token and /api base as apiClient. A 401 before the stream opens
+ * gets what apiClient gives any request: the client's single-flight refresh
+ * (`freshAccessToken`), then ONE retry with the new token. A refresh that fails
+ * ends as it does for every other call (a refused refresh signs the session out;
+ * any other failure keeps the tokens), and the turn fails with the 401; a second
+ * 401 fails the turn with no further refresh. Any other pre-stream non-2xx
+ * (503/404/422/429...) is thrown as an AssistantStreamError carrying the status
+ * and the normalized detail, for the caller to map. Pass an AbortSignal to
+ * cancel an in-flight stream.
  */
 async function streamReservationAssistant(
   reservationId: string,
@@ -124,29 +112,33 @@ async function streamReservationAssistant(
   if (conversationId) {
     body.conversation_id = conversationId;
   }
-  const token = useAuthStore.getState().accessToken;
-  const resp = await fetch(`/api/ai/reservations/${reservationId}/assistant/stream`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(body),
-    signal,
-  });
+  const send = (token: string | null) =>
+    fetch(`/api/ai/reservations/${reservationId}/assistant/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+  const sentToken = useAuthStore.getState().accessToken;
+  let resp = await send(sentToken);
+  if (resp.status === 401) {
+    const unauthorized = await streamSetupError(resp);
+    let retryToken: string;
+    try {
+      retryToken = await freshAccessToken(sentToken, unauthorized);
+    } catch {
+      throw unauthorized;
+    }
+    resp = await send(retryToken);
+  }
 
   if (!resp.ok || !resp.body) {
     // Setup failure before the stream opened (auth/config/quota/validation).
-    // Surface a shaped error the caller maps like the buffered path's axios error.
-    let detail: string | undefined;
-    try {
-      // The same normalizer as the axios paths (issue #1314): a 422 list
-      // becomes its readable text, any other non-string shape stays undefined.
-      detail = detailText((await resp.json())?.detail, "") || undefined;
-    } catch {
-      // non-JSON body; leave detail undefined
-    }
-    throw new AssistantStreamError(resp.status, detail);
+    throw await streamSetupError(resp);
   }
 
   const reader = resp.body.getReader();
@@ -167,6 +159,19 @@ async function streamReservationAssistant(
       if (parsed) onEvent(parsed);
     }
   }
+}
+
+/** A shaped error (status and detail) for a stream that never opened. */
+async function streamSetupError(resp: Response): Promise<AssistantStreamError> {
+  let detail: string | undefined;
+  try {
+    // The same normalizer as the axios paths (issue #1314): a 422 list
+    // becomes its readable text, any other non-string shape stays undefined.
+    detail = detailText((await resp.json())?.detail, "") || undefined;
+  } catch {
+    // non-JSON body; leave detail undefined
+  }
+  return new AssistantStreamError(resp.status, detail);
 }
 
 export class AssistantStreamError extends Error {
@@ -207,20 +212,6 @@ function parseSseFrame(frame: string): AssistantStreamEvent | null {
 }
 
 export { streamReservationAssistant };
-
-export function useReservationAssistant() {
-  return useMutation({
-    mutationFn: ({
-      reservationId,
-      question,
-      conversationId,
-    }: {
-      reservationId: string;
-      question: string;
-      conversationId?: string | null;
-    }) => askReservationAssistant(reservationId, question, conversationId),
-  });
-}
 
 async function suggestTemplateIdentity(
   req: SuggestIdentityRequest,

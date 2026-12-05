@@ -67,6 +67,7 @@ export const ADMIN_NAV: readonly AdminNavItem[] = [
   { to: "/admin/ldap-sync", label: "LDAP Sync", requires: "admin" },
   { to: "/admin/purpose-review", label: "Purpose Review", requires: "admin" },
   { to: "/admin/users", label: "Users", requires: "admin" },
+  { to: "/admin/api-tokens", label: "API Tokens", requires: "admin" },
   { to: "/admin/about", label: "About", requires: "admin" },
 ];
 

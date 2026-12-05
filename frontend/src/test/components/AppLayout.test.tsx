@@ -82,6 +82,7 @@ const ADMIN_DROPDOWN_ENTRIES: [string, string][] = [
   ["/admin/hypervisors", "Hypervisors"],
   ["/admin/ldap-sync", "LDAP Sync"],
   ["/admin/users", "Users"],
+  ["/admin/api-tokens", "API Tokens"],
   ["/admin/about", "About"],
 ];
 
