@@ -139,9 +139,13 @@ def _patches(execute_fn, fork_wires=None):
 
     stack = ExitStack()
     for p in [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),

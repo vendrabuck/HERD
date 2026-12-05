@@ -40,9 +40,8 @@ are answered in the page (`page.route`): `/api/ai/status` reports the assistant
 enabled, and the assistant turn returns a `pending_apply` naming the real dry-run job.
 Nothing reaches a model. Everything the review dialog shows after that (the job's
 status, the run's transcript) and the confirm it sends are real backend reads and
-writes. Both assistant transports are answered, so the test runs whether the
-frontend was built with `VITE_AI_CHAT_ENABLED` (the streaming chat) or without it
-(the single-shot form, the default build).
+writes. The assistant is the streaming chat (the only assistant UI since issue
+#1338), so the turn is answered on the streaming route.
 """
 
 from __future__ import annotations
@@ -447,10 +446,11 @@ def test_cancel_a_pending_scheduled_apply_from_the_panel(pw_page):
 
 
 def _route_assistant(page, reservation_id: str, pending_apply: dict) -> list:
-    """Answer the AI status and both assistant transports in the page.
+    """Answer the AI status and the assistant routes in the page.
 
-    Returns the list of assistant requests answered, so the test can prove the turn
-    went to this stub and nowhere else.
+    Both assistant routes (the buffered one and the stream) are caught by one
+    stub that answers with a server-sent `done` frame and records the URL, so the
+    test can prove the turn went to the stream route and reached no backend.
     """
     calls: list = []
     status = {
@@ -484,11 +484,7 @@ def _route_assistant(page, reservation_id: str, pending_apply: dict) -> list:
     def answer_status(route):
         route.fulfill(status=200, content_type="application/json", body=json.dumps(status))
 
-    def answer_buffered(route):
-        calls.append(route.request.url)
-        route.fulfill(status=200, content_type="application/json", body=json.dumps(result))
-
-    def answer_stream(route):
+    def answer_assistant(route):
         calls.append(route.request.url)
         route.fulfill(
             status=200,
@@ -498,29 +494,16 @@ def _route_assistant(page, reservation_id: str, pending_apply: dict) -> list:
 
     base = re.escape(f"/api/ai/reservations/{reservation_id}/assistant")
     page.route(re.compile(r".*/api/ai/status$"), answer_status)
-    page.route(re.compile(f".*{base}$"), answer_buffered)
-    page.route(re.compile(f".*{base}/stream$"), answer_stream)
+    page.route(re.compile(f".*{base}(/stream)?$"), answer_assistant)
     return calls
 
 
-def _ask_the_assistant(page) -> str:
-    """Send one question through whichever assistant form this build renders.
-
-    Returns the path the turn must have gone to: the streaming route for the chat
-    (`VITE_AI_CHAT_ENABLED`), the buffered route for the single-shot form.
-    """
+def _ask_the_assistant(page) -> None:
+    """Send one question through the assistant chat."""
     chat = page.get_by_test_id("assistant-input")
-    single = page.get_by_placeholder(
-        "What devices are in my reservation and how are they connected?", exact=True
-    )
-    expect(chat.or_(single)).to_be_visible(timeout=WAIT_MS)
-    if chat.count():
-        chat.fill("Add the two documentation routes.")
-        page.get_by_test_id("assistant-send").click()
-        return "/assistant/stream"
-    single.fill("Add the two documentation routes.")
-    page.get_by_role("button", name="Ask", exact=True).click()
-    return "/assistant"
+    expect(chat).to_be_visible(timeout=WAIT_MS)
+    chat.fill("Add the two documentation routes.")
+    page.get_by_test_id("assistant-send").click()
 
 
 def test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply(pw_page):
@@ -590,15 +573,15 @@ def test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply(p
         expect(row).to_be_visible(timeout=WAIT_MS)
         row.get_by_text(reservation["purpose"], exact=True).click()
         pw_page.get_by_role("button", name="AI Assistant", exact=True).click()
-        transport = _ask_the_assistant(pw_page)
+        _ask_the_assistant(pw_page)
 
         review = pw_page.locator(
             "dialog[open]", has=pw_page.get_by_role("heading", name=REVIEW_DIALOG)
         )
         expect(review).to_be_visible(timeout=WAIT_MS)
-        # One turn, answered by the stub on the route this build's form uses.
+        # One turn, answered by the stub on the streaming route.
         assert len(calls) == 1, calls
-        assert calls[0].endswith(f"/reservations/{reservation['id']}{transport}"), calls
+        assert calls[0].endswith(f"/reservations/{reservation['id']}/assistant/stream"), calls
         expect(review.get_by_text(PLAN_TEXT, exact=True)).to_be_visible()
         confirm = review.get_by_role("button", name="Confirm and apply", exact=True)
 

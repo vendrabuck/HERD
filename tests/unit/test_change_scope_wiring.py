@@ -84,9 +84,10 @@ Limits:
   script under scripts/ or infra/, a compose `command:`, and any file type other
   than those above are not read; a root document is caught only by its file name.
 - The reader scan matches names, so it also refuses literals that read nothing: one
-  equal to `docs` or `process`, or ending in `/docs`, `/process`, `/docs/design`, or
-  `/docs/specs` once a trailing `/` is cut (a FastAPI `docs_url="/docs"`, a word
-  such as "process" used as a key) fails until it gets a `READER_EXEMPTIONS` entry.
+  equal to `docs`, `process`, or `changelog.d`, or ending in `/docs`, `/process`,
+  `/docs/design`, `/docs/specs`, or `/changelog.d` once a trailing `/` is cut (a
+  FastAPI `docs_url="/docs"`, a word such as "process" used as a key) fails until it
+  gets a `READER_EXEMPTIONS` entry.
   `design` and `specs` alone, or after a `/` other than `docs/`, do not match.
 - The symlink rule judges each tracked link by its target; it does not see a
   symlink a build or a script creates at run time, a link outside the index, or a
@@ -169,6 +170,18 @@ READER_EXEMPTIONS: dict[tuple[str, str], str] = {
         "a member name inside an in-memory archive"
     ),
     ("services/common/tests/test_logging.py", "process"): "a log record attribute name",
+    # The changelog fragment script reads the fragments and writes CHANGELOG.md, but
+    # CI runs it only from tests/unit/test_changelog_fragments.py, which docs-only
+    # mode runs too; no heavy step and no image runs it.
+    ("scripts/changelog_fragments.py", "changelog.d"): (
+        "the fragment directory; the script's only CI caller is tests/unit/"
+    ),
+    ("scripts/changelog_fragments.py", "CHANGELOG.md"): (
+        "the file the release step writes; the script's only CI caller is tests/unit/"
+    ),
+    ("scripts/changelog_fragments.py", "README.md"): (
+        "the fragment directory's own note, skipped; the script's only CI caller is tests/unit/"
+    ),
 }
 
 
@@ -909,6 +922,9 @@ def test_copied_files_follow_the_copy_sources():
         ("../../docs", True),
         ("docs/specs", True),
         ("process", True),
+        ("changelog.d", True),
+        ("../../changelog.d/", True),
+        ("changelog.d/sub", False),
         ("docs/manual", False),
         ("../../../../docs/manual/assets/", False),
         ("README", False),

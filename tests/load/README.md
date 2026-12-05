@@ -24,8 +24,18 @@ make test-load-ui
 
 ```bash
 make test-load
-# Runs 20 users, ramp-up 5/s, for 1 minute
+# Runs 20 users, ramp-up 5/s, for 1 minute, judged against p95_budgets.json
 ```
+
+`make test-load` fails on a request error, and also (issue #1305) when a row of
+`p95_budgets.json` has a p95 over its budget or recorded no requests; a row with no
+budget passes with a `p95 no budget` line. It writes locust's `--csv` files
+(`load_stats.csv` and the rest) and the verdict `load_p95_budgets.txt` to
+`HERD_LOAD_RESULTS_DIR` (default `$TMPDIR/herd-load-results`) whether it passes or
+fails; the nightly uploads them as the `nightly-load-stats` artifact on every run.
+`p95_budgets.py` derives the table from five green nightlies; how, and why the
+250 ms floor and the 21-request minimum, is in docs/LOAD_TESTING.md, "p95 latency
+budgets".
 
 ### Custom parameters
 
@@ -43,7 +53,7 @@ locust -f locustfile.py \
 
 | Class | Weight | Description |
 |-------|--------|-------------|
-| ReservationUser | 3 | Create, list, calendar query, release reservations |
+| ReservationUser | 3 | Create, list, calendar query, release reservations; one task books and releases three devices at once, so overlapping inventory status batches lock the same rows (issue #1351) |
 | InventoryBrowser | 5 | List devices, get device detail, list templates, download one of the driver packages the default seed uploads (`SEEDED_DRIVER_NAMES`) |
 | ACLChecker | 2 | Single and batch permission checks |
 | LoginLimitProbe | exactly 1 user | After 15 s, floods wrong-password logins from this host until auth's per-source attempt limit answers 429; any answer but 401 or 429 fails the run |
@@ -62,6 +72,12 @@ none is expected. `LoginLimitProbe` then shows the limit under load: its flood i
 cut to the allowance with 429s that cost auth nothing, while the other users'
 requests carry on in the same report. Because it empties the host's allowance, a
 suite started right after `make test-load` may meet a 429 until it refills.
+
+## Stats row names
+
+A request whose path carries an id, or whose query parameters change per call, takes
+a fixed `name=` (for example `/api/inventory/devices/[id]`), so it is one stats row in
+every run and can be budgeted; `tests/unit/test_load_p95_budgets.py` checks it.
 
 ## Key Metrics
 

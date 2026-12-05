@@ -60,6 +60,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import gevent
+import p95_budgets
 import urllib3
 from locust import HttpUser, between, constant, events, task
 from locust.clients import HttpSession
@@ -201,6 +202,8 @@ class ReservationUser(HerdUser):
                 "range_start": (now - timedelta(hours=12)).isoformat(),
                 "range_end": (now + timedelta(hours=12)).isoformat(),
             },
+            # One stats row, not one per time window (issue #1305).
+            name="/api/reservations/calendar",
         )
 
     @task(1)
@@ -233,6 +236,46 @@ class ReservationUser(HerdUser):
             # tests/integration/test_reservation_lifecycle.py, which asserts the
             # second booking lands in (409, 422)). Count them as load, not
             # failures; only an unexpected status is a real problem.
+            if resp.status_code in (201, 409, 422):
+                resp.success()
+            else:
+                resp.failure(f"unexpected {resp.status_code}: {resp.text[:200]}")
+                return
+            if resp.status_code != 201:
+                return
+            res_id = resp.json()["id"]
+        self._auth_put(
+            f"/api/reservations/{res_id}/release",
+            name="/api/reservations/[id]/release",
+        )
+
+    @task(1)
+    def create_and_release_several(self):
+        """Book and release three devices at once (issue #1351): the create's hold
+        and the release are each one all-or-nothing inventory batch of three
+        devices, so this puts many-device batches, and the row locks they take, under
+        the load of concurrent users whose device sets overlap (most of their
+        competing creates answer 409 or 422). It does not detect a deadlock between
+        batches: inventory would answer 500 to the batch Postgres aborted, reservations
+        would retry it, and the create would still answer 201. The live suite
+        `services/inventory/tests/test_device_status_batch_live_pg.py` pins the id-order
+        locking."""
+        if len(self._device_ids) < 3:
+            return
+        device_ids = random.sample(self._device_ids, 3)
+        now = datetime.now(timezone.utc)
+        with self._auth_post(
+            "/api/reservations/",
+            name="/api/reservations/ [create several]",
+            catch_response=True,
+            json={
+                "device_ids": device_ids,
+                "purpose": f"load-test-{uuid.uuid4().hex[:8]}",
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(minutes=5)).isoformat(),
+            },
+        ) as resp:
+            # The same expected contention outcomes as create_and_release.
             if resp.status_code in (201, 409, 422):
                 resp.success()
             else:
@@ -288,7 +331,9 @@ class InventoryBrowser(HerdUser):
     def get_device_detail(self):
         if self._device_ids:
             device_id = self._device_ids[0]
-            self._auth_get(f"/api/inventory/devices/{device_id}")
+            self._auth_get(
+                f"/api/inventory/devices/{device_id}", name="/api/inventory/devices/[id]"
+            )
 
     @task(2)
     def list_templates(self):
@@ -448,17 +493,26 @@ class RoutedTopologyValidator(HerdUser):
         if create.status_code != 201:
             return
         self._topology_id = create.json()["id"]
-        self._auth_put(f"/api/cabling/topologies/{self._topology_id}", json={"canvas_data": canvas})
+        self._auth_put(
+            f"/api/cabling/topologies/{self._topology_id}",
+            json={"canvas_data": canvas},
+            name="/api/cabling/topologies/[id] [routed canvas]",
+        )
 
     def on_stop(self):
         if self._topology_id:
-            self._auth_delete(f"/api/cabling/topologies/{self._topology_id}")
+            self._auth_delete(
+                f"/api/cabling/topologies/{self._topology_id}", name="/api/cabling/topologies/[id]"
+            )
 
     @task
     def validate_routed_topology(self):
         if not self._topology_id:
             return
-        self._auth_post(f"/api/cabling/topologies/{self._topology_id}/validate")
+        self._auth_post(
+            f"/api/cabling/topologies/{self._topology_id}/validate",
+            name="/api/cabling/topologies/[id]/validate",
+        )
 
 
 class NotificationUser(HerdUser):
@@ -1111,7 +1165,9 @@ class LargeCanvasSaver(HerdUser):
 
     def on_stop(self):
         if self._topology_id:
-            self._auth_delete(f"/api/cabling/topologies/{self._topology_id}")
+            self._auth_delete(
+                f"/api/cabling/topologies/{self._topology_id}", name="/api/cabling/topologies/[id]"
+            )
 
     @task
     def save_large_canvas(self):
@@ -1129,6 +1185,60 @@ class LargeCanvasSaver(HerdUser):
                 resp.success()
             else:
                 resp.failure(f"HTTP {resp.status_code}, expected 200 for a large canvas save")
+
+
+# --- p95 latency budgets (issue #1305) ------------------------------------------
+#
+# `make test-load` passes `--p95-budgets p95_budgets.json`; then, when locust quits,
+# every row of that table is judged against the p95 locust kept for the whole run
+# (tests/load/p95_budgets.py has the rules and derives the table). A row over its
+# budget, or a budgeted row that recorded no requests, logs an error naming it and
+# sets the exit code to 1; a row with no budget is logged and passes. The verdict,
+# every row with its requests, p95, and budget, is also written next to the `--csv`
+# files as `<prefix>_p95_budgets.txt` when the run has a `--csv` prefix. Without the
+# option (the OIDC sign-in run, `make test-load-ui`, a hand-run locust) nothing is
+# judged. Request failures fail the run as before, whatever the budgets say: this
+# listener only ever sets the exit code to 1, never to 0.
+P95_BUDGETS_OPTION = "--p95-budgets"
+
+
+@events.init_command_line_parser.add_listener
+def _p95_budgets_option(parser, **kwargs):
+    parser.add_argument(
+        P95_BUDGETS_OPTION,
+        default="",
+        include_in_web_ui=False,
+        help="Judge each row's p95 against this budget table when locust quits (issue #1305)",
+    )
+
+
+@events.quitting.add_listener
+def _p95_budgets_quitting(environment, **kwargs):
+    options = environment.parsed_options
+    path = getattr(options, "p95_budgets", "") if options is not None else ""
+    if not path:
+        return
+    try:
+        table = p95_budgets.load_table(Path(path))
+    except (OSError, ValueError) as exc:
+        logger.error("p95 budgets: cannot read the table %s: %s", path, exc)
+        environment.process_exit_code = 1
+        return
+    verdict = p95_budgets.evaluate(table, p95_budgets.observed(environment.stats.entries))
+    for line in verdict.failure_lines():
+        logger.error(line)
+    for line in verdict.note_lines():
+        logger.info(line)
+    logger.info(verdict.summary())
+    csv_prefix = getattr(options, "csv_prefix", None)
+    if csv_prefix:
+        report = Path(f"{csv_prefix}_p95_budgets.txt")
+        try:
+            report.write_text(verdict.table())
+        except OSError as exc:
+            logger.error("p95 budgets: cannot write %s: %s", report, exc)
+    if verdict.failed:
+        environment.process_exit_code = 1
 
 
 # --- Single sign-on (ADR 0016 phase 5b, D12 level 4) ---------------------------

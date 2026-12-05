@@ -18,7 +18,7 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -122,7 +122,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 # Self-documenting help is the default goal: a bare `make` prints the target list.
 .DEFAULT_GOAL := help
 
-.PHONY: help version gateway-url change-scope init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
+.PHONY: help version gateway-url change-scope changelog changelog-release init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
 	up dev prod down build logs restart \
 	migrate test coverage \
 	$(addprefix test-,$(SERVICES)) \
@@ -189,6 +189,19 @@ change-scope:  ## Print docs-only or full for BASE=<ref> to HEAD: committed chan
 	@if ! status=$$(git status --porcelain); then echo "full: could not read the working tree's status"; \
 	elif [ -n "$$status" ]; then echo "full: the working tree has uncommitted or untracked changes"; \
 	else python3 -I scripts/change_scope.py --base "$(BASE)"; fi
+
+# Changelog fragments: each change adds one file under the fragment directory
+# instead of a line under Unreleased (docs/specs/DEVELOPMENT.md, "Branch
+# protection and releases"). `changelog` prints the Unreleased section as a release
+# would assemble it and writes nothing; `changelog-release` is the release pull
+# request's step that writes the fragments under the new version heading and
+# deletes them. Both refuse a malformed fragment, naming its file.
+changelog:  ## Print the Unreleased changelog section assembled from the fragments (writes nothing)
+	@python3 -I scripts/changelog_fragments.py preview
+
+changelog-release:  ## Release step: move the fragments under VERSION=X.Y.Z (DATE=YYYY-MM-DD, default today)
+	@if [ -z "$(VERSION)" ]; then echo "usage: make changelog-release VERSION=X.Y.Z [DATE=YYYY-MM-DD]" >&2; exit 2; fi
+	python3 -I scripts/changelog_fragments.py release --version "$(VERSION)" $(if $(DATE),--date "$(DATE)")
 
 # -- Audit (dependency / security) --------------------------------------------
 #
@@ -888,8 +901,21 @@ test-contract:  ## Run OpenAPI contract snapshot tests (needs a running stack)
 # default carries one, while nightly.yml passes the bare `https://localhost`.
 LOAD_HOST = $(patsubst %/api,%,$(patsubst %/,%,$(HERD_BASE_URL)))
 
-test-load:  ## Run headless locust load test (needs a running stack)
-	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST) --headless -u 20 -r 5 --run-time 1m
+# Where the load runs leave their stats, kept whether the run passes or fails
+# (issue #1305): `make test-load` writes locust's `--csv` files with the prefix
+# `load` (load_stats.csv, load_failures.csv, load_exceptions.csv,
+# load_stats_history.csv) and the p95 budget verdict, load_p95_budgets.txt; the
+# OIDC sign-in load in _gate-oidc-stack-tests writes the same CSV files with the
+# prefix `oidc`. Each run overwrites its own files. An absolute path; nightly.yml
+# points it into the workspace and uploads the directory on every run.
+HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results
+
+# test-load judges every row of tests/load/p95_budgets.json against the run's p95
+# (`--p95-budgets`, see the locustfile): a row over its budget, or a budgeted row
+# with no requests, fails the run like a request error does. The run shape (20
+# users, 5 a second, one minute) is the one the budgets were derived from.
+test-load:  ## Run headless locust load test, judged against the p95 budgets (needs a running stack)
+	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST) --headless -u 20 -r 5 --run-time 1m --csv "$(HERD_LOAD_RESULTS_DIR)/load" --p95-budgets p95_budgets.json; rc=$$?; echo "Load stats and the p95 budget verdict: $(HERD_LOAD_RESULTS_DIR)/load_stats.csv, $(HERD_LOAD_RESULTS_DIR)/load_p95_budgets.txt"; exit $$rc
 
 test-load-ui:  ## Run locust with its web UI (needs a running stack)
 	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST)
@@ -1350,7 +1376,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-eight today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-nine today,
 # in auth, common, cabling, execution, reservations, inventory, and secrets), each run
 # from its own service directory. They prove what the SQLite engine every unit
 # suite uses cannot: advisory locks, row locks and SKIP LOCKED, native enum and
@@ -1439,6 +1465,14 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # health poll picks them up), creates and drops a trigger that fires only for its
 # own rows, asserts every row of those tables it does not own unchanged, and
 # deletes its own and its seeded rows in a finally each.
+# The inventory suite for the device status batch (issue #1351, INV-STATUS-10 and
+# INV-STATUS-11) needs the migrated inventory schema. It calls the real route with
+# the request session on that database, commits its own template and devices under a
+# random tag plus a seeded foreign template and two devices, creates and drops
+# triggers that fire on every UPDATE of inventory.devices and raise only for its own
+# rows, holds row locks of its own devices from a second session while a batch
+# waits, asserts every device it does not own unchanged, and deletes its own and its
+# seeded rows in a finally each.
 # The secrets suite added for issue #1703 (the internal read by name for a name
 # no create could store) needs the migrated secrets schema and writes nothing: it
 # sends only lookups by name, each carrying a random tag, and one select that
@@ -1517,6 +1551,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly) && \
+	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_device_status_batch_live_pg.py -v -p no:randomly) && \
 	(cd services/secrets && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_secret_names_live_pg.py -v -p no:randomly)
 
@@ -1763,7 +1799,7 @@ _gate-oidc-stack-tests:
 			HERD_TEST_OIDC_HOST=$(HERD_TEST_OIDC_HOST) \
 			HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) \
 			uv run locust -f locustfile.py OidcLoginUser --host $(LOAD_HOST) \
-				--headless -u 5 -r 5 --run-time 30s); \
+				--headless -u 5 -r 5 --run-time 30s --csv "$(HERD_LOAD_RESULTS_DIR)/oidc"); \
 	else \
 		echo "" && echo "=== Skipping the OIDC sign-in load (OIDC_STACK_LOAD=$(OIDC_STACK_LOAD)) ==="; \
 	fi && \

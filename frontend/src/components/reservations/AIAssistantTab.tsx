@@ -1,8 +1,9 @@
-// Branch 3: multi-turn chat UI for the reservation assistant. Replaces the
-// pre-Branch-3 single-shot form (which is preserved as AIAssistantTabLegacy
-// behind VITE_AI_CHAT_ENABLED for rollback). The tab owns the conversation
-// state internally; the parent modal only consumes setPendingApply so the
-// AIApplyConfirmModal can mount when the model schedules a dry-run.
+// The reservation assistant: a multi-turn chat that streams each answer over
+// SSE. It is the only assistant UI (issue #1338 removed the single-shot form and
+// its build flag). The tab owns the conversation state internally; the parent
+// modal only receives the latest answer and any pending_apply, so the
+// AIApplyConfirmModal can mount with the plan text when the model schedules a
+// dry-run.
 import { useCallback, useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
@@ -10,29 +11,32 @@ import {
   streamReservationAssistant,
   type AssistantStreamEvent,
 } from "@/api/ai";
-import { AI_CHAT_ENABLED } from "@/config/featureFlags";
-import type { ChatMessage, PendingApply, ToolCall } from "@/types/ai.types";
+import type { ChatMessage, PendingApply } from "@/types/ai.types";
 import { detailText } from "@/lib/errors";
-import { AIAssistantTabLegacy } from "./AIAssistantTabLegacy";
 
 const MAX_QUESTION_LENGTH = 4000;
 
 interface Props {
   reservationId: string;
+  // Whether the tab is the one shown. The parent keeps the chat mounted, hidden,
+  // while another tab is active; showing it again scrolls to the latest message.
+  active?: boolean;
   setPendingApply?: (p: PendingApply | null) => void;
-  // Carried for the legacy fallback only; the chat UI owns its own state.
-  question?: string;
-  setQuestion?: (q: string) => void;
-  answer?: string;
+  // The latest answer's text, which the parent shows as the plan in the
+  // apply confirmation modal.
   setAnswer?: (a: string) => void;
-  toolCalls?: ToolCall[];
-  setToolCalls?: (calls: ToolCall[]) => void;
-  toolIterations?: number;
-  setToolIterations?: (n: number) => void;
 }
 
 function sessionStorageKey(reservationId: string): string {
   return `herd.assistant.conversationId.${reservationId}`;
+}
+
+function storedConversationId(reservationId: string): string | null {
+  try {
+    return sessionStorage.getItem(sessionStorageKey(reservationId));
+  } catch {
+    return null;
+  }
 }
 
 function makeLocalId(): string {
@@ -40,12 +44,11 @@ function makeLocalId(): string {
   return `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function ChatAssistant({
+export function AIAssistantTab({
   reservationId,
+  active = true,
   setPendingApply,
   setAnswer,
-  setToolCalls,
-  setToolIterations,
 }: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -55,22 +58,24 @@ function ChatAssistant({
   const [isStreaming, setIsStreaming] = useState(false);
   const [statusText, setStatusText] = useState<string>("");
   const [streamingText, setStreamingText] = useState<string>("");
-  const [conversationId, setConversationId] = useState<string | null>(() => {
-    try {
-      return sessionStorage.getItem(sessionStorageKey(reservationId));
-    } catch {
-      return null;
-    }
-  });
+  const [conversationId, setConversationId] = useState<string | null>(() =>
+    storedConversationId(reservationId),
+  );
+  // One turn at a time: the input is disabled while a turn streams, and this
+  // ref refuses a second submit (an Enter that reaches the handler anyway)
+  // before React has re-rendered.
+  const turnInFlight = useRef(false);
   const threadRef = useRef<HTMLDivElement>(null);
 
-  // Auto-scroll the thread to the bottom as messages and streamed text grow.
+  // Auto-scroll the thread to the bottom as messages and streamed text grow,
+  // and when the tab is shown again: a browser drops the scroll offset of an
+  // element under display:none and ignores a scrollTop write there.
   useEffect(() => {
     const el = threadRef.current;
-    if (el) {
+    if (el && active) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages.length, isStreaming, streamingText, statusText]);
+  }, [active, messages.length, isStreaming, streamingText, statusText]);
 
   const persistConversationId = useCallback(
     (id: string | null) => {
@@ -93,8 +98,7 @@ function ChatAssistant({
     setConversationId(null);
     setInput("");
     persistConversationId(null);
-    setPendingApply?.(null);
-  }, [persistConversationId, setPendingApply]);
+  }, [persistConversationId]);
 
   const pushErrorBubble = useCallback((errorText: string) => {
     toast.error(errorText);
@@ -105,11 +109,18 @@ function ChatAssistant({
   }, []);
 
   const handleSubmit = async () => {
+    if (turnInFlight.current) return;
     const trimmed = input.trim();
     if (!trimmed) {
       toast.error("Enter a question first");
       return;
     }
+    turnInFlight.current = true;
+    // The id this tab holds, else the one stored for the reservation: a turn
+    // that was still streaming when the dialog closed stores its id when it
+    // ends, after a reopened tab read storage.
+    const storedAtSend = storedConversationId(reservationId);
+    const sendConversationId = conversationId ?? storedAtSend;
     const userMsg: ChatMessage = {
       id: makeLocalId(),
       role: "user",
@@ -143,9 +154,15 @@ function ChatAssistant({
       } else if (ev.type === "done") {
         const result = ev.result;
         const newConvId = result.conversation_id ?? null;
-        if (newConvId && newConvId !== conversationId) {
+        if (newConvId) {
           setConversationId(newConvId);
-          persistConversationId(newConvId);
+          // Compare and set: store the id only while storage still holds what
+          // it held when this turn was sent. A turn that outlived its dialog
+          // then cannot bring back a conversation a reopened tab has reset, or
+          // replace one that tab has started since.
+          if (storedConversationId(reservationId) === storedAtSend) {
+            persistConversationId(newConvId);
+          }
         }
         setMessages((prev) => [
           ...prev,
@@ -158,11 +175,9 @@ function ChatAssistant({
             pendingApply: result.pending_apply ?? null,
           },
         ]);
-        // Bridge the lifted state the parent modal reads for AIApplyConfirmModal
-        // and the legacy tool-call panel; the chat owns its own message list.
+        // Bridge the answer and pending_apply the parent modal reads for
+        // AIApplyConfirmModal; the chat owns its own message list.
         setAnswer?.(result.answer);
-        setToolCalls?.(result.tool_calls);
-        setToolIterations?.(result.tool_iterations);
         setPendingApply?.(result.pending_apply ?? null);
       } else if (ev.type === "error") {
         // A failure after the stream opened (timeout or LLM failure).
@@ -173,10 +188,10 @@ function ChatAssistant({
     };
 
     try {
-      await streamReservationAssistant(reservationId, trimmed, conversationId, onEvent);
+      await streamReservationAssistant(reservationId, trimmed, sendConversationId, onEvent);
     } catch (err) {
-      // Pre-stream failure (the request never opened a stream): map the status
-      // the same way the buffered path does.
+      // Pre-stream failure (the request never opened a stream): map the HTTP
+      // status to a sentence for the error bubble and the toast.
       let errorText = "Failed to ask the assistant";
       if (err instanceof AssistantStreamError) {
         const { status, detail } = err;
@@ -200,11 +215,18 @@ function ChatAssistant({
       }
       pushErrorBubble(errorText);
     } finally {
+      turnInFlight.current = false;
       setIsStreaming(false);
       setStatusText("");
       setStreamingText("");
     }
   };
+
+  // The id the next turn sends, as handleSubmit picks it, for the label under
+  // the input and the reset button. Storage is read at each render, so an id
+  // an earlier mount's turn stored after this tab mounted shows at the next
+  // render (a keystroke, or the tab being shown).
+  const nextConversationId = conversationId ?? storedConversationId(reservationId);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // Enter sends, Shift+Enter inserts a newline. Standard chat convention.
@@ -272,10 +294,10 @@ function ChatAssistant({
         />
         <div className="flex items-center justify-between text-xs">
           <div className="text-gray-400">
-            {conversationId ? (
+            {nextConversationId ? (
               <span>
                 Conversation:{" "}
-                <span className="font-mono">{conversationId.slice(0, 8)}</span>
+                <span className="font-mono">{nextConversationId.slice(0, 8)}</span>
               </span>
             ) : (
               <span>New conversation will start on send.</span>
@@ -288,7 +310,7 @@ function ChatAssistant({
             <button
               type="button"
               onClick={resetConversation}
-              disabled={isStreaming || (!conversationId && messages.length === 0)}
+              disabled={isStreaming || (!nextConversationId && messages.length === 0)}
               className="text-xs px-2 py-1 rounded border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
               data-testid="assistant-reset"
             >
@@ -365,32 +387,3 @@ function ChatBubble({ message }: { message: ChatMessage }) {
     </div>
   );
 }
-
-export function AIAssistantTab(props: Props) {
-  // Branch 3: chat UI behind a feature flag so production can roll forward
-  // with a one-line flag flip and roll back to the legacy single-shot in
-  // the same way. The flag is build-time (VITE_AI_CHAT_ENABLED, a frontend
-  // image build argument), so flipping it needs a frontend image rebuild; a
-  // container restart does not change it.
-  if (!AI_CHAT_ENABLED) {
-    return (
-      <AIAssistantTabLegacy
-        reservationId={props.reservationId}
-        question={props.question ?? ""}
-        setQuestion={props.setQuestion ?? (() => undefined)}
-        answer={props.answer ?? ""}
-        setAnswer={props.setAnswer ?? (() => undefined)}
-        setPendingApply={props.setPendingApply}
-        toolCalls={props.toolCalls ?? []}
-        setToolCalls={props.setToolCalls ?? (() => undefined)}
-        toolIterations={props.toolIterations ?? 0}
-        setToolIterations={props.setToolIterations ?? (() => undefined)}
-      />
-    );
-  }
-  return <ChatAssistant {...props} />;
-}
-
-// Re-export so tests can target the chat path directly without going through
-// the feature-flag fork.
-export { ChatAssistant as AIAssistantChat };

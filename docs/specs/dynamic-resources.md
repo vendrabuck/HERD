@@ -312,13 +312,13 @@ goes live.
   missing template (inventory answers 404, the only answer that means missing since
   #1203) raises `PermanentEventError`, so the event is dead-lettered on its first
   delivery (WIRE-CONSUME-9). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_fetch_template`, `_provision_one_instance`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_provision_one_instance`); `services/execution/app/services/wiring/upstream.py` (`_fetch_template`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_missing_template_is_permanent_dlq_with_failure_callback`, `test_missing_template_raises_permanent_directly`, `test_create_template_read_auth_error_naks_and_never_dead_letters`, `test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`); `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_returns_none_only_on_404`)
 - **DYN-CREATE-9.** The template's current `hypervisor_id` and that hypervisor's
   `secret_id` are then read from inventory and the secrets service; a missing hypervisor
   or secret (any non-200 below 500 other than a 401 or 403, which DYN-CREATE-10 covers)
   raises `PermanentEventError` the same way. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_fetch_hypervisor`, `_fetch_secret_value`, `_provision_one_instance`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_provision_one_instance`); `services/execution/app/services/wiring/upstream.py` (`_fetch_hypervisor`, `_fetch_secret_value`) \
   Pinned by: none
 - **DYN-CREATE-10.** A 5xx or transport error on any of those reads raises
   `TransientUpstreamError`, so the event is nacked and retried; so does a 401 or 403 on
@@ -329,7 +329,7 @@ goes live.
   non-404 non-200 (a 409, a 422) and a 200 whose body is not a JSON object raise it too
   (#1203), while the hypervisor and secret reads still treat any other non-200 below
   500 as missing (DYN-CREATE-9). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_template`, `_inventory_record_or_none`, `_fetch_hypervisor`, `_fetch_secret_value`, `_raise_if_token_refused`) \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_template`, `_inventory_record_or_none`, `_fetch_hypervisor`, `_fetch_secret_value`, `_raise_if_token_refused`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_transient_5xx_naks`, `test_fetch_hypervisor_5xx_raises_transient`, `test_fetch_secret_value_5xx_raises_transient`, `test_create_template_read_auth_error_naks_and_never_dead_letters`, `test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_create_config_read_auth_error_naks_then_redelivery_creates`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`); `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_raises_transient_on_every_other_status`, `test_sibling_read_raises_transient_on_a_token_refusal`)
 - **DYN-CREATE-11.** The `CREATING` row is written before the recipe package is loaded
   and before any recipe call, so every later failure leaves a row for teardown. \
@@ -725,7 +725,7 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   during teardown raises `TransientUpstreamError` the same way, before any recipe call
   and with the row unchanged, so the terminal event is nacked and the redelivery
   destroys the instance (#1203 for the template, #1216 for the hypervisor and secret). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_raise_if_token_refused`, `_teardown_attempt`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_teardown_attempt`); `services/execution/app/services/wiring/upstream.py` (`_raise_if_token_refused`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`, `test_teardown_config_read_5xx_or_transport_error_raises_and_leaves_row_unchanged`)
 
 **Out of scope.** The wiring freeze and wiring teardown that run first

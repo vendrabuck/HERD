@@ -127,7 +127,10 @@ vitest; the totals line is the sum of the rows.
   row of `Response time percentiles (approximated)` (median, p95, p99); the periodic
   tables printed during the run are ignored. The version, user count, and run time
   come from locust's own `Starting Locust`, the first `Ramping to N users`, and `Run
-  time limit set to N seconds` log lines.
+  time limit set to N seconds` log lines. The p95 budget summary is the text after
+  `p95 budgets: ` on the last such line the locustfile logged before `Shutting down`
+  (issue #1305; only `make test-load` judges budgets, so the OIDC sign-in load has
+  none) and is shown after the load figures.
 - the failing make target: the `make[N]: *** [Makefile:LINE: target] Error N` lines
   after the failing phase's header, innermost first, without the gate target itself.
   The chain is the first such line and each line after it whose level is one less
@@ -307,6 +310,7 @@ _LOCUST_START = re.compile(r"Starting Locust (\S+)$")
 _LOCUST_USERS = re.compile(r"Ramping to (\d+) users")
 _LOCUST_RUN_TIME = re.compile(r"Run time limit set to (\d+) seconds")
 _LOCUST_SHUTDOWN = re.compile(r"Shutting down \(exit code (\d+)\)")
+_LOCUST_BUDGETS = re.compile(r"p95 budgets: (\d+ budgeted, .+)$")
 _LOCUST_REQUESTS = re.compile(
     r"^\s+Aggregated\s+(?P<reqs>\d+)\s+(?P<fails>\d+)\((?P<pct>\d+(?:\.\d+)?)%\)\s+\|"
     r"\s+(?P<avg>\d+)\s+(?P<min>\d+)\s+(?P<max>\d+)\s+(?P<med>\d+)\s+\|"
@@ -392,6 +396,7 @@ class LocustRun:
     requests: dict[str, str] | None = None
     percentiles: dict[str, int] | None = None
     awaiting_percentiles: bool = False
+    budgets: str | None = None
 
 
 @dataclass
@@ -649,6 +654,8 @@ class GateParser:
         elif shutdown := _LOCUST_SHUTDOWN.search(text):
             run.exit_code = int(shutdown.group(1))
             self._locust_final = True
+        elif not self._locust_final and (budgets := _LOCUST_BUDGETS.search(text)):
+            run.budgets = budgets.group(1).strip()
         elif self._locust_final:
             if run.requests is None:
                 requests = _LOCUST_REQUESTS.match(text)
@@ -875,6 +882,8 @@ def _load_line(row: Row, status: str) -> str:
     else:
         p = run.percentiles
         text += f"median {p['50']} ms, p95 {p['95']} ms, p99 {p['99']} ms, max {req['max']} ms"
+    if run.budgets is not None:
+        text += f"; p95 budgets: {run.budgets}"
     if run.exit_code:
         text += f" (locust exit code {run.exit_code})"
     return text

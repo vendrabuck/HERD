@@ -38,7 +38,7 @@ import pytest
 from app.database import Base
 from app.models.driver_cache import DriverCache
 from app.models.l1_connection_assignment import L1ConnectionAssignment
-from app.services import driver_loader, nats_consumer
+from app.services import driver_loader
 from app.services.driver_loader import (
     DRIVER_DOWNLOAD_DEADLINE_SECONDS,
     download_driver_package,
@@ -54,6 +54,7 @@ from app.services.nats_consumer import (
     _get_internal,
     process_reservation_message,
 )
+from app.services.wiring import upstream
 from app.services.wiring_retry_service import is_retryable_failure
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -242,7 +243,7 @@ async def test_an_outer_timeout_shorter_than_the_download_deadline_is_the_outer_
 async def test_get_internal_drip_is_cut_at_the_total_deadline():
     peer = DripPeer()
     async with peer.client() as client:
-        with patch.object(nats_consumer, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE):
+        with patch.object(upstream, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE):
             started = time.monotonic()
             with pytest.raises(TransientUpstreamError) as exc:
                 await asyncio.wait_for(
@@ -277,7 +278,7 @@ async def test_switch_device_read_deadline_is_the_transient_error_not_absent():
     (which would pin the switch's rows as unresolvable); it raises."""
     peer = DripPeer()
     async with peer.client() as client:
-        with patch.object(nats_consumer, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE):
+        with patch.object(upstream, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE):
             with pytest.raises(TransientUpstreamError, match="transport error: TimeoutError"):
                 await asyncio.wait_for(_fetch_device("dev-1", client), HANG_GUARD_SECONDS)
 
@@ -299,7 +300,7 @@ async def test_a_stalled_corroboration_read_naks_the_message():
     handler = AsyncMock()
 
     with (
-        patch.object(nats_consumer, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE),
+        patch.object(upstream, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE),
         patch("app.services.nats_consumer.httpx.AsyncClient", side_effect=peer.client),
     ):
         result = await asyncio.wait_for(
@@ -434,7 +435,7 @@ async def test_wiring_retry_with_a_stalled_download_returns_the_transient_outcom
         mock_settings.internal_api_token = "token"
         stack.enter_context(
             patch(
-                "app.services.nats_consumer._fetch_device",
+                "app.services.wiring.upstream._fetch_device",
                 new=AsyncMock(return_value=SWITCH),
             )
         )
@@ -487,7 +488,7 @@ async def test_wiring_retry_with_a_stalled_switch_read_answers_503():
     peer = DripPeer()
     with ExitStack() as stack:
         stack.enter_context(
-            patch.object(nats_consumer, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE)
+            patch.object(upstream, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE)
         )
         stack.enter_context(
             patch(
