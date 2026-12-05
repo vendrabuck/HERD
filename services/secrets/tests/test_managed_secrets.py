@@ -35,6 +35,8 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models import Secret
+from app.routers.internal import InternalTokenFirstRoute
+from app.schemas.secret import NAME_NUL_REFUSAL
 from app.services.keyring import bootstrap_keyring
 from app.services.managed import (
     MANAGED_DATA_REFUSAL,
@@ -55,6 +57,7 @@ from herd_common.validation_errors import body_too_large_error
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 SECRET_KEY = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
@@ -212,31 +215,50 @@ def _docs_paths(application: FastAPI) -> set[str]:
     }
 
 
+# The methods the framework's own docs routes answer (FastAPI adds HEAD to a GET).
+_DOCS_ROUTE_METHODS = {"GET", "HEAD"}
+
+
+def _is_internal(path: str) -> bool:
+    return path == "/internal" or path.startswith("/internal/")
+
+
 def _served_and_unclassifiable(application: FastAPI) -> tuple[set[tuple[str, str]], list[str]]:
-    """Every (method, path) the app serves, read from its routes themselves through
-    FastAPI's `iter_route_contexts` (which descends into every included router),
-    and the routes that cannot be classified at all: anything but an `APIRoute`
-    (a mount, a plain route) that is not one of the framework's own docs routes,
-    and an `APIRoute` left out of the OpenAPI document."""
+    """Every (method, path) the app serves, read from the routes registered on it at
+    import through FastAPI's `iter_route_contexts` (which descends into every
+    included router), and the routes that cannot be classified at all: anything but
+    an `APIRoute` (a mount, a plain route) that is not one of the framework's own
+    docs routes (a plain route at a docs path, with the docs route's own methods),
+    an `APIRoute` left out of the OpenAPI document, and a route under `/internal`
+    that is not an `InternalTokenFirstRoute` (it would validate the request before
+    the token is checked)."""
     served: set[tuple[str, str]] = set()
     unclassifiable: list[str] = []
     for route in iter_route_contexts(application.routes):
         original = route.original_route
-        if type(original) is Route and route.path in _docs_paths(application):
+        if (
+            type(original) is Route
+            and route.path in _docs_paths(application)
+            and original.methods == _DOCS_ROUTE_METHODS
+        ):
             continue
         if not isinstance(original, APIRoute):
             unclassifiable.append(f"{type(original).__name__} {route.path}")
             continue
         if not route.include_in_schema:
             unclassifiable.append(f"hidden {sorted(route.methods)} {route.path}")
+        if _is_internal(route.path) and not isinstance(original, InternalTokenFirstRoute):
+            unclassifiable.append(f"not token-first {sorted(route.methods)} {route.path}")
         served |= {(method, route.path) for method in route.methods}
     return served, unclassifiable
 
 
 def test_every_route_of_the_app_is_classified():
-    """Walks the routes the app serves, not only its OpenAPI document, so a route
-    declared with `include_in_schema=False`, on the app or on any router it
-    includes, fails here as well as an unnamed one."""
+    """Walks the routes registered on the app at import, not only its OpenAPI
+    document, so a route declared with `include_in_schema=False`, on the app or on
+    any router it includes, fails here as well as an unnamed one, and so does a
+    route under `/internal` served by any route class but `InternalTokenFirstRoute`.
+    A route added later (in the lifespan) is not seen."""
     served, unclassifiable = _served_and_unclassifiable(app)
     assert unclassifiable == []
     assert served == set(ROUTE_DECISIONS)
@@ -278,6 +300,60 @@ def test_the_route_walk_sees_a_route_left_out_of_the_schema(hidden_on):
         "DELETE",
         "/admin-extra/secrets/{secret_id}",
     ) in served
+
+
+@pytest.mark.parametrize(
+    "added_on", ["app", "another-router"], ids=["on-the-app", "on-another-router"]
+)
+def test_the_route_walk_sees_an_internal_route_that_does_not_check_the_token_first(added_on):
+    """The secrets app's internal router passes the walk; an internal route on the
+    app itself, or on another router, is reported, since its route class would
+    validate the path before the token is checked."""
+    probe = FastAPI()
+    probe.include_router(routers.internal.router)
+    assert _served_and_unclassifiable(probe)[1] == []
+    if added_on == "app":
+
+        @probe.get("/internal/secrets/{secret_id}/other")
+        async def _plain(secret_id: uuid.UUID):
+            return {}
+
+    else:
+        extra = APIRouter(prefix="/internal/extra")
+
+        @extra.delete("/{secret_id}")
+        async def _plain(secret_id: uuid.UUID):
+            return {}
+
+        probe.include_router(extra)
+    unclassifiable = _served_and_unclassifiable(probe)[1]
+    assert len(unclassifiable) == 1
+    assert unclassifiable[0].startswith("not token-first")
+
+
+@pytest.mark.parametrize(
+    ("docs_route", "methods"),
+    [
+        ("docs_url", ["POST"]),
+        ("openapi_url", ["DELETE"]),
+        ("redoc_url", ["PUT"]),
+        ("swagger_ui_oauth2_redirect_url", ["GET", "POST"]),
+    ],
+    ids=["post-docs", "delete-openapi", "put-redoc", "get-and-post-redirect"],
+)
+def test_the_route_walk_sees_a_plain_route_at_a_docs_path_with_another_method(docs_route, methods):
+    """Only the framework's own docs routes (their path with GET and HEAD) are
+    skipped: a plain route at the same path with another method, or with GET and
+    another, is reported."""
+    probe = FastAPI()
+    assert _served_and_unclassifiable(probe) == (set(), [])
+    path = getattr(probe, docs_route)
+
+    async def _plain(request):
+        return JSONResponse({})
+
+    probe.add_route(path, _plain, methods=methods)
+    assert _served_and_unclassifiable(probe)[1] == [f"Route {path}"]
 
 
 def test_every_admin_route_that_takes_a_secret_id_and_is_not_a_read_is_refused():
@@ -581,6 +657,27 @@ async def test_internal_create_refuses_a_name_without_the_managers_prefix(client
     await _assert_refused_unstored(client, resp, msg, *([name] if name else []))
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["webhook-signing-key-a\x00b", "webhook-signing-key-\x00", "\x00webhook-signing-key-c"],
+    ids=["inside", "after-the-prefix", "before-the-prefix"],
+)
+async def test_internal_create_refuses_a_nul_in_the_name(client, name):
+    """The name is checked before the shape: one item at the name, the fixed text."""
+    resp = await client.post("/internal/secrets", json={**_SHAPE, "name": name}, headers=TOKEN)
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == {
+        "detail": [
+            {
+                "type": "value_error",
+                "loc": ["body", "name"],
+                "msg": f"Value error, {NAME_NUL_REFUSAL}",
+            }
+        ]
+    }
+    assert (await client.get("/secrets", headers=_token())).json() == []
+
+
 @pytest.mark.parametrize("secret_type", ["api_key", "ssh_key", "password", "generic", None])
 async def test_internal_create_refuses_any_type_but_the_managers(client, secret_type):
     body = {**_SHAPE, "name": "webhook-signing-key-t"}
@@ -715,6 +812,50 @@ async def test_internal_create_with_the_token_reads_the_body_and_answers_its_err
 )
 async def test_internal_delete_without_the_token_is_403_whatever_the_path_and_query(client, path):
     resp = await client.delete(path, headers={"X-Internal-Token": "wrong"})
+    assert resp.status_code == 403
+    assert resp.json() == {"detail": "Invalid internal token"}
+
+
+@pytest.mark.parametrize(
+    "headers", [h for h, _ in TOKEN_FAILURES], ids=[i for _, i in TOKEN_FAILURES]
+)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/internal/secrets/not-a-uuid/value",
+        "/internal/secrets/00000000-0000-0000-0000-00000000000g/value",
+        "/internal/secrets/by-name/%00/value",
+        f"/internal/secrets/by-name/{'n' * 300}/value",
+    ],
+    ids=["by-id-not-a-uuid", "by-id-almost-a-uuid", "by-name-nul", "by-name-long"],
+)
+async def test_internal_reveal_without_the_token_is_403_whatever_the_path(client, headers, path):
+    """The reveals check the token in the route class too, before the path is
+    validated: an id that is not a UUID is 403, not 422. The by-name path takes any
+    text, so no name fails validation; a NUL and a name past the column's length
+    are pinned to the same 403."""
+    resp = await client.get(path, headers=headers)
+    assert resp.status_code == 403
+    assert resp.json() == {"detail": "Invalid internal token"}
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/internal/secrets"),
+        ("DELETE", f"/internal/secrets/{uuid.UUID(int=1)}?managed_by=integration"),
+        ("GET", f"/internal/secrets/{uuid.UUID(int=1)}/value"),
+        ("GET", "/internal/secrets/by-name/webhook-signing-key-x/value"),
+    ],
+    ids=["create", "delete", "reveal-by-id", "reveal-by-name"],
+)
+@pytest.mark.parametrize(
+    "token", [b"\xe9", b"test-token\xe9", b"\xfftest-token"], ids=["alone", "suffix", "prefix"]
+)
+async def test_an_internal_token_holding_a_non_ascii_byte_is_403(client, method, path, token):
+    """A header byte past ASCII reaches the app as a non-ASCII character; it is a
+    wrong token like any other, never a 500."""
+    resp = await client.request(method, path, headers={"X-Internal-Token": token})
     assert resp.status_code == 403
     assert resp.json() == {"detail": "Invalid internal token"}
 

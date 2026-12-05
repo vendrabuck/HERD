@@ -13,12 +13,25 @@ from app.services.managed import (
 
 SecretType = Literal["api_key", "ssh_key", "password", "token", "generic"]
 
+# The fixed refusal of a name holding a NUL character, which a PostgreSQL text
+# column does not take (a 422 message; never the submitted value).
+NAME_NUL_REFUSAL = "name must not contain a NUL character"
+
 
 class _SecretFields(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     type: SecretType = "generic"
     description: str | None = Field(default=None, max_length=1024)
     data: dict[str, str] = Field(min_length=1)
+
+    @field_validator("name")
+    @classmethod
+    def _refuse_a_nul_in_the_name(cls, name: str) -> str:
+        """Both creates: a name is stored in a text column, so a NUL in it is a 422
+        here rather than a database error at the insert."""
+        if "\x00" in name:
+            raise ValueError(NAME_NUL_REFUSAL)
+        return name
 
 
 class SecretCreate(_SecretFields):

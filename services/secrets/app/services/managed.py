@@ -16,7 +16,8 @@ and a refusal's detail comes from `MANAGED_SECRET_DETAILS`, never from the row.
 prefix every name starts with, the type, and the exact keys of the data. The internal
 create accepts only that shape, and the admin create refuses a name that starts with
 any manager's prefix, so a name with the prefix is only ever a managed secret's. A
-second manager adds one row here and one name to `ManagedBy`.
+second manager adds a row to `MANAGED_SECRET_SHAPES`, a name to `ManagedBy`, and an
+entry to `MANAGED_SECRET_DETAILS` (its refusal detail).
 """
 
 from dataclasses import dataclass
