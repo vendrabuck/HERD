@@ -20,7 +20,13 @@ pages, in the same order the pure function returns; markup-looking text in the i
 renders inert (served through a fixture index with `page.route`); the header at every
 width from 721 to 1100 px on three page kinds (no nav link outside the bar, no
 horizontal scroll); and the phone breakpoint, where the search sits beside the nav
-toggle.
+toggle. For issue #1361: a result whose match sits only inside a closed Troubleshooting
+accordion opens that accordion, and no other, with the matched text visible below the
+header, when followed from another page, from the same page, from the URL the page
+already has, by a reload, by a pasted link in a fresh context, from `file://`, after
+back and forward, and in a window short enough that the match needs scrolling; and the
+`/` shortcut works through AltGr (Ctrl plus Alt, or `getModifierState("AltGraph")`) but
+not through Ctrl, Alt, or Meta alone.
 
 The pure matching and ranking function is tested directly in
 `frontend/src/test/manual/manualSearch.test.ts`; the index generator and its drift guard
@@ -122,7 +128,7 @@ def test_a_query_typed_before_the_index_arrives_is_answered_when_it_does(pw_page
         pw_page.wait_for_timeout(50)
     assert len(held) == 1
     held[0].continue_()
-    expect(_options(pw_page).first).to_have_attribute("href", "glossary.html#dry-run")
+    expect(_options(pw_page).first).to_have_attribute("href", "glossary.html?q=dry%20run#dry-run")
     expect(pw_page.locator(".msearch-count")).not_to_have_text("Loading the search index\u2026")
 
 
@@ -142,9 +148,9 @@ def test_query_lists_results_and_a_click_lands_on_the_anchor(pw_page, manual_url
     expect(first.locator(".msearch-page")).to_have_text("Glossary")
     expect(first.locator(".msearch-heading")).to_have_text("Dry run")
     expect(first.locator(".msearch-heading mark")).to_have_text(["Dry", "run"])
-    assert first.get_attribute("href") == "glossary.html#dry-run"
+    assert first.get_attribute("href") == "glossary.html?q=dry%20run#dry-run"
     first.click()
-    expect(pw_page).to_have_url(re.compile(r"/glossary\.html#dry-run$"))
+    expect(pw_page).to_have_url(re.compile(r"/glossary\.html\?q=dry%20run#dry-run$"))
     target = pw_page.locator("#dry-run")
     expect(target).to_be_in_viewport()
     # Below the sticky 56 px header, not hidden under it.
@@ -288,9 +294,9 @@ def test_search_works_from_file_urls(pw_page):
     pw_page.goto((MANUAL_DIR / "user-topology.html").as_uri())
     _search(pw_page).fill("fork")
     first = _options(pw_page).first
-    expect(first).to_have_attribute("href", "glossary.html#fork")
+    expect(first).to_have_attribute("href", "glossary.html?q=fork#fork")
     first.click()
-    expect(pw_page).to_have_url(re.compile(r"^file://.*/glossary\.html#fork$"))
+    expect(pw_page).to_have_url(re.compile(r"^file://.*/glossary\.html\?q=fork#fork$"))
     expect(pw_page.locator("#fork")).to_be_in_viewport()
 
 
@@ -317,7 +323,7 @@ def test_mobile_breakpoint_beside_the_nav_toggle(pw_contexts, manual_url):
     no_hscroll = "document.documentElement.scrollWidth <= window.innerWidth"
     assert page.evaluate(no_hscroll)
     _options(page).first.click()
-    expect(page).to_have_url(re.compile(r"/glossary\.html#fork$"))
+    expect(page).to_have_url(re.compile(r"/glossary\.html\?q=fork#fork$"))
 
 
 SWEEP_WIDTHS = [*range(721, 1101, 20), 980, 981, 1100]
@@ -353,3 +359,140 @@ def test_header_fits_its_bar_at_every_width(pw_page, manual_url, name):
         if fit["navShown"] != (width > 980):
             problems.append(f"{width}px: nav shown is {fit['navShown']}")
     assert problems == [], "\n".join(problems)
+
+
+# Issue #1361: a result whose match is inside a closed Troubleshooting accordion.
+# "rmdir" appears in the manual only in the body of the Traefik entry under
+# #admin, which the page ships closed.
+ACCORDION_QUERY = "rmdir"
+ACCORDION_HREF = "troubleshooting.html?q=rmdir#admin"
+ACCORDION_TEXT = "sudo rmdir infra/traefik/traefik.yml"
+OPEN_COUNT = "document.querySelectorAll('details[open]').length"
+BELOW_HEADER = """text => {
+  const el = [...document.querySelectorAll('code')].find(c => c.textContent === text);
+  const r = el.getBoundingClientRect();
+  const bar = document.querySelector('.manualbar').getBoundingClientRect();
+  return r.top >= bar.bottom && r.bottom <= window.innerHeight;
+}"""
+
+
+def _matched(page):
+    return page.locator("code", has_text=ACCORDION_TEXT)
+
+
+def _shipped_open_count(page, base: str) -> int:
+    """Open accordions on a plain load, after checking the match starts hidden."""
+    page.goto(f"{base}/troubleshooting.html")
+    expect(_matched(page)).to_have_count(1)
+    expect(_matched(page)).to_be_hidden()
+    return page.evaluate(OPEN_COUNT)
+
+
+def _assert_revealed(page, shipped_open: int) -> None:
+    expect(_matched(page)).to_be_visible()
+    expect(_matched(page)).to_be_in_viewport()
+    page.wait_for_function(BELOW_HEADER, arg=ACCORDION_TEXT)
+    # Exactly the one accordion that holds the match was opened.
+    assert page.evaluate(OPEN_COUNT) == shipped_open + 1
+
+
+def _follow_accordion_result(page) -> None:
+    _search(page).fill(ACCORDION_QUERY)
+    first = _options(page).first
+    expect(first).to_have_attribute("href", ACCORDION_HREF)
+    expect(_options(page)).to_have_count(1)
+    first.click()
+
+
+def _close_matched_accordion(page) -> None:
+    page.locator("details[open]", has=_matched(page)).locator("summary").click()
+    expect(_matched(page)).to_be_hidden()
+
+
+def test_a_result_inside_a_closed_accordion_opens_it_from_another_page(pw_page, manual_url):
+    errors = _errors(pw_page)
+    shipped_open = _shipped_open_count(pw_page, manual_url)
+    pw_page.goto(f"{manual_url}/index.html")
+    _follow_accordion_result(pw_page)
+    expect(pw_page).to_have_url(f"{manual_url}/{ACCORDION_HREF}")
+    _assert_revealed(pw_page, shipped_open)
+    # Back returns to the page the search was made on (no extra history entry),
+    # and forward shows the match again.
+    pw_page.go_back()
+    expect(pw_page).to_have_url(f"{manual_url}/index.html")
+    pw_page.go_forward()
+    expect(pw_page).to_have_url(f"{manual_url}/{ACCORDION_HREF}")
+    _assert_revealed(pw_page, shipped_open)
+    assert errors == []
+
+
+def test_a_result_inside_a_closed_accordion_on_the_same_page_reload_and_pasted_link(
+    pw_page, pw_contexts, manual_url
+):
+    errors = _errors(pw_page)
+    shipped_open = _shipped_open_count(pw_page, manual_url)
+    # Searching from the page itself: the link adds ?q=, so the page reloads.
+    _follow_accordion_result(pw_page)
+    expect(pw_page).to_have_url(f"{manual_url}/{ACCORDION_HREF}")
+    _assert_revealed(pw_page, shipped_open)
+    # The same result again, from the URL the page already has: no reload, no
+    # hashchange, and the closed accordion still opens.
+    _close_matched_accordion(pw_page)
+    pw_page.evaluate("window.scrollTo(0, 0)")
+    _follow_accordion_result(pw_page)
+    _assert_revealed(pw_page, shipped_open)
+    # A reload after closing it opens it again.
+    _close_matched_accordion(pw_page)
+    pw_page.reload()
+    _assert_revealed(pw_page, shipped_open)
+    # A pasted copy of the link, in a fresh browser context.
+    pasted = pw_contexts.new().new_page()
+    pasted.goto(f"{manual_url}/{ACCORDION_HREF}")
+    _assert_revealed(pasted, shipped_open)
+    assert errors == []
+
+
+def test_a_result_inside_a_closed_accordion_opens_it_from_file_urls(pw_page):
+    shipped_open = _shipped_open_count(pw_page, MANUAL_DIR.as_uri())
+    pw_page.goto((MANUAL_DIR / "index.html").as_uri())
+    _follow_accordion_result(pw_page)
+    expect(pw_page).to_have_url(re.compile(r"^file://.*/troubleshooting\.html\?q=rmdir#admin$"))
+    _assert_revealed(pw_page, shipped_open)
+
+
+def test_an_accordion_match_below_the_fold_is_scrolled_into_view(pw_contexts, manual_url):
+    # In a short window the browser's own scroll to #admin leaves the entry
+    # below the fold; manual.js scrolls the match up below the header.
+    page = pw_contexts.new(viewport={"width": 1100, "height": 360}).new_page()
+    shipped_open = _shipped_open_count(page, manual_url)
+    page.goto(f"{manual_url}/{ACCORDION_HREF}")
+    _assert_revealed(page, shipped_open)
+    heading_top = page.evaluate("document.getElementById('admin').getBoundingClientRect().top")
+    assert heading_top < 0, (
+        "the match is near enough to #admin to need no scroll; shorten the window"
+    )
+
+
+SLASH_WITH_ALTGRAPH = """() => {
+  document.activeElement.blur();
+  const e = new KeyboardEvent('keydown', {key: '/', modifierAltGraph: true, bubbles: true,
+                                          cancelable: true});
+  document.body.dispatchEvent(e);
+  return [document.activeElement.id, e.defaultPrevented];
+}"""
+
+
+def test_slash_shortcut_through_altgr_and_not_through_a_browser_shortcut(pw_page, manual_url):
+    pw_page.goto(f"{manual_url}/index.html")
+    active = "document.activeElement.id"
+    blur = "document.activeElement.blur()"
+    for combination in ("Control+Slash", "Alt+Slash", "Meta+Slash"):
+        pw_page.evaluate(blur)
+        pw_page.keyboard.press(combination)
+        assert pw_page.evaluate(active) != "msearch-input", combination
+    # AltGr as Windows reports it: Ctrl and Alt together.
+    pw_page.evaluate(blur)
+    pw_page.keyboard.press("Control+Alt+Slash")
+    assert pw_page.evaluate(active) == "msearch-input"
+    # AltGr as reported through getModifierState("AltGraph").
+    assert pw_page.evaluate(SLASH_WITH_ALTGRAPH) == ["msearch-input", True]

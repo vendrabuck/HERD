@@ -57,6 +57,13 @@ What a record is:
   end tag except the inline phrasing tags (`a`, `abbr`, `b`, `cite`, `code`, `em`, `i`,
   `kbd`, `mark`, `q`, `s`, `small`, `strong`, `sub`, `sup`, `u`, `var`) counts as a word
   break; each whitespace run (`&nbsp;` included) collapses to one space.
+- `docs/manual/assets/manual.js` reads a page the same way when a reader arrives from a
+  result (issue #1361), to find the section's first match and open the closed
+  `<details>` that hides it, so a change to these rules (the boundaries, the excluded
+  chrome, the inline tags) is made there too: its copies of `EXCLUDED_TAGS`,
+  `EXCLUDED_CLASSES`, `EXCLUDED_IDS`, and `INLINE_TAGS` are checked against this file's,
+  and `frontend/src/test/manual/manualSearch.test.ts` compares its records with this
+  index on every real page.
 - Body text is not truncated: the whole manual indexes to about 240 KB. The guard holds
   the file under `SIZE_BUDGET_BYTES`; past it, cap per-section text here and say so.
 - A page's kind is `release` for the newest `release-X-Y-Z.html` (ordered by the integer

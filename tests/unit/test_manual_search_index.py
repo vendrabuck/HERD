@@ -36,6 +36,15 @@ parser and names any boundary element the index lacks), the generator's own beha
 whitespace normalization, chrome exclusion, word breaks, page names, encodings, release
 kinds, determinism, the CLI), and a scan of manual.js for markup-parsing sinks.
 
+Plus the page reader's lists (issue #1361). A result link carries its query, and on
+arrival manual.js reads the page the way the generator reads its HTML, to find the
+section's first match and open the closed `<details>` that hides it. Its four lists,
+`EXCLUDED_TAGS`, `EXCLUDED_CLASSES`, `EXCLUDED_IDS`, and `INLINE_TAGS`, must each be
+declared once as `var NAME = [...];` and hold exactly the generator's items, no repeats.
+`frontend/src/test/manual/manualSearch.test.ts` runs that reader on every real page and
+requires the same records and body text as the index, and requires every word of every
+record on a page with a `<details>` to be visible after its result is followed.
+
 Limits:
 
 - Check 2 reads `<script src>` values literally (`assets/manual.js`,
@@ -48,12 +57,16 @@ Limits:
 - The sink scan is a substring search of manual.js for `innerHTML`, `outerHTML`,
   `insertAdjacentHTML`, and `document.write`; it does not see a sink reached under
   another spelling (`el["inner" + "HTML"]`).
+- The list check reads the double-quoted strings between `var NAME = [` and the next
+  `]`; it does not prove the reader uses the lists the way the generator does (the
+  vitest comparison on the real pages does, for the markup the pages use today).
 - Only files directly in `docs/manual/` are pages, as in the generator and in
   `tests/unit/test_manual_release_pages.py`.
 """
 
 import importlib.util
 import json
+import re
 import shutil
 import sys
 from collections import Counter
@@ -299,6 +312,38 @@ def check_no_markup_sinks(text: str) -> list[str]:
     return [f"manual.js uses {sink}" for sink in MARKUP_SINKS if sink in text]
 
 
+def _mirrored_lists() -> dict[str, frozenset[str]]:
+    return {
+        "EXCLUDED_TAGS": gen.EXCLUDED_TAGS,
+        "EXCLUDED_CLASSES": gen.EXCLUDED_CLASSES,
+        "EXCLUDED_IDS": gen.EXCLUDED_IDS,
+        "INLINE_TAGS": gen.INLINE_TAGS,
+    }
+
+
+def check_reader_mirrors_generator(text: str) -> list[str]:
+    """manual.js's page reader (issue #1361) uses the generator's four lists, item for item."""
+    problems = []
+    for name, expected in _mirrored_lists().items():
+        found = re.findall(rf"\bvar {name} = \[([^\]]*)\];", text)
+        if len(found) != 1:
+            problems.append(
+                f"manual.js declares `var {name} = [...];` {len(found)} times, not once"
+            )
+            continue
+        items = re.findall(r'"([^"]*)"', found[0])
+        if sorted(items) != sorted(set(items)):
+            problems.append(f"manual.js {name} repeats an item: {sorted(items)}")
+        missing = sorted(expected - set(items))
+        extra = sorted(set(items) - expected)
+        if missing or extra:
+            problems.append(
+                f"manual.js {name} differs from the generator's: missing {missing}, extra "
+                f"{extra}; the page reader must skip and join text exactly as the index does"
+            )
+    return problems
+
+
 # Real tree
 
 
@@ -355,6 +400,60 @@ def test_manual_js_reads_the_global_and_uses_no_markup_sink():
 @pytest.mark.parametrize("sink", MARKUP_SINKS)
 def test_the_markup_sink_scan_refuses_each_sink(sink: str):
     assert check_no_markup_sinks(f"el.{sink}(x);") == [f"manual.js uses {sink}"]
+
+
+def test_manual_js_page_reader_mirrors_the_generator_lists():
+    text = (MANUAL_DIR / MANUAL_JS_SRC).read_text(encoding="utf-8")
+    assert check_reader_mirrors_generator(text) == []
+
+
+def _js_lists(**override: list[str] | None) -> str:
+    lines = []
+    for name, items in _mirrored_lists().items():
+        chosen = override.get(name, sorted(items))
+        if chosen is None:
+            continue
+        lines.append(f"  var {name} = [{', '.join(json.dumps(i) for i in chosen)}];")
+    return "\n".join(lines)
+
+
+def test_mirror_check_passes_the_generator_lists_in_any_order_and_layout():
+    reordered = _js_lists(INLINE_TAGS=sorted(gen.INLINE_TAGS, reverse=True))
+    assert check_reader_mirrors_generator(reordered.replace(", ", ",\n    ")) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "items", "problem"),
+    [
+        (
+            "EXCLUDED_TAGS",
+            sorted(gen.EXCLUDED_TAGS - {"aside"}),
+            "manual.js EXCLUDED_TAGS differs from the generator's: missing ['aside'], extra []",
+        ),
+        (
+            "INLINE_TAGS",
+            sorted(gen.INLINE_TAGS | {"span"}),
+            "manual.js INLINE_TAGS differs from the generator's: missing [], extra ['span']",
+        ),
+        (
+            "EXCLUDED_CLASSES",
+            [*sorted(gen.EXCLUDED_CLASSES), "foot"],
+            "manual.js EXCLUDED_CLASSES repeats an item",
+        ),
+        ("EXCLUDED_IDS", None, "manual.js declares `var EXCLUDED_IDS = [...];` 0 times"),
+    ],
+    ids=["missing-item", "extra-item", "repeated-item", "missing-list"],
+)
+def test_mirror_check_refuses_a_list_that_differs(name: str, items, problem: str):
+    problems = check_reader_mirrors_generator(_js_lists(**{name: items}))
+    assert len(problems) == 1 and problems[0].startswith(problem), problems
+
+
+def test_mirror_check_refuses_a_list_declared_twice():
+    text = _js_lists() + "\n" + _js_lists(EXCLUDED_CLASSES=sorted(gen.EXCLUDED_CLASSES))
+    assert check_reader_mirrors_generator(text)[0].startswith(
+        "manual.js declares `var EXCLUDED_TAGS = [...];` 2 times"
+    )
 
 
 # Fixture trees

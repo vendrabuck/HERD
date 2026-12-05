@@ -14,6 +14,7 @@
 // through Node's process.getBuiltinModule with a local type instead.
 interface NodeFs {
   readFileSync(path: URL, encoding: "utf-8"): string;
+  readdirSync(path: URL): string[];
 }
 const nodeFs = (
   globalThis as unknown as { process: { getBuiltinModule(id: string): unknown } }
@@ -68,9 +69,24 @@ interface Index {
   pages: Page[];
   sections: Section[];
 }
+interface Match {
+  node: Text;
+  offset: number;
+  length: number;
+  word: string;
+}
+interface PageRecord {
+  anchor: string;
+  text: string;
+  pieces: { node: Text; at: number }[];
+}
 interface ManualSearch {
   parseQuery(query: string): { term: string; prefix: boolean }[];
   search(index: Index, query: string, limit?: number): Found;
+  sections(doc: Document): PageRecord[];
+  locate(doc: Document, anchor: string, query: string): Match | null;
+  closedAround(node: Node): HTMLDetailsElement[];
+  reveal(doc: Document, anchor: string, query: string): { match: Match | null; opened: HTMLDetailsElement[] };
 }
 
 function load(): ManualSearch {
@@ -319,9 +335,25 @@ describe("ranking", () => {
 });
 
 describe("result shape", () => {
-  it("links the anchor, or the page itself for an intro record", () => {
+  it("links the anchor, or the page itself for an intro record, carrying the query", () => {
     const idx = index([PAGE], [sec("", "Guide", "intro fork"), sec("x", "X", "fork")]);
-    expect(S.search(idx, "fork").results.map((r) => r.href)).toEqual(["guide.html", "guide.html#x"]);
+    expect(S.search(idx, "fork").results.map((r) => r.href)).toEqual([
+      "guide.html?q=fork",
+      "guide.html?q=fork#x",
+    ]);
+  });
+
+  it.each([
+    ["  dry   run ", "dry%20run"],
+    ["a#b&c?d=e%f", "a%23b%26c%3Fd%3De%25f"],
+    ["eth1/1 +x", "eth1%2F1%20%2Bx"],
+    ["café", "caf%C3%A9"],
+  ])("puts the trimmed query %j into the link as %s, whitespace runs as one space", (query, encoded) => {
+    const idx = index([PAGE], [sec("x", "X", "dry run a b c d e f eth1 1 x café")]);
+    const [r] = S.search(idx, query).results;
+    expect(r.href).toBe(`guide.html?q=${encoded}#x`);
+    const back = new URL(r.href, "http://h/").searchParams.get("q");
+    expect(back).toBe(query.trim().replace(/\s+/g, " "));
   });
 
   it("marks exactly the matched words in the heading", () => {
@@ -549,13 +581,60 @@ describe("browser rendering (jsdom)", () => {
     expect(document.activeElement).toBe(input);
   });
 
+  function slash(init: KeyboardEventInit): KeyboardEvent {
+    const e = new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true, ...init });
+    document.body.dispatchEvent(e);
+    return e;
+  }
+
+  // Issue #1361: where "/" needs AltGr, browsers report the press either with
+  // getModifierState("AltGraph") or as Ctrl plus Alt together.
+  it.each([
+    ["AltGraph", { modifierAltGraph: true }],
+    ["Ctrl+Alt, as AltGr is reported on Windows", { ctrlKey: true, altKey: true }],
+    ["AltGraph reported along with Ctrl+Alt", { ctrlKey: true, altKey: true, modifierAltGraph: true }],
+    ["AltGraph and Shift", { modifierAltGraph: true, shiftKey: true }],
+    ["Shift, as on layouts where / is a shifted key", { shiftKey: true }],
+  ] as [string, KeyboardEventInit][])("focuses the search on a / typed with %s", (_name, init) => {
+    const input = boot(index([PAGE], []));
+    const e = slash(init);
+    expect(document.activeElement).toBe(input);
+    expect(e.defaultPrevented).toBe(true);
+  });
+
   it.each([
     ["Ctrl", { ctrlKey: true }],
     ["Meta", { metaKey: true }],
     ["Alt", { altKey: true }],
-  ])("ignores %s+/", (_name, init) => {
+    ["Ctrl+Shift", { ctrlKey: true, shiftKey: true }],
+    ["Alt+Shift", { altKey: true, shiftKey: true }],
+    ["Meta+AltGraph", { metaKey: true, modifierAltGraph: true }],
+    ["Meta+Ctrl+Alt", { metaKey: true, ctrlKey: true, altKey: true }],
+  ] as [string, KeyboardEventInit][])("ignores %s+/ and leaves it to the browser", (_name, init) => {
     const input = boot(index([PAGE], []));
-    key(document.body, "/", init);
+    const e = slash(init);
+    expect(document.activeElement).not.toBe(input);
+    expect(e.defaultPrevented).toBe(false);
+  });
+
+  it("ignores AltGr with a key that does not produce /", () => {
+    const input = boot(index([PAGE], []));
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "7", ctrlKey: true, altKey: true, bubbles: true, cancelable: true }),
+    );
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "{", modifierAltGraph: true, bubbles: true, cancelable: true }),
+    );
+    expect(document.activeElement).not.toBe(input);
+  });
+
+  it("leaves an AltGr / alone while another field has focus", () => {
+    const input = boot(index([PAGE], []));
+    const other = document.createElement("input");
+    document.body.appendChild(other);
+    other.focus();
+    key(other, "/", { ctrlKey: true, altKey: true });
+    expect(document.activeElement).toBe(other);
     expect(document.activeElement).not.toBe(input);
   });
 
@@ -601,5 +680,307 @@ describe("browser rendering (jsdom)", () => {
     type(input, "fork");
     expect(indexScripts()).toHaveLength(0);
     expect(shown().textContent).toBe("1 result");
+  });
+});
+
+// Issue #1361: a result's match inside a closed <details>. A result link
+// carries its query (?q=); on arrival manual.js reads the page the way the
+// index generator reads its HTML (sections), finds the section's first word a
+// query term matches (locate), and opens every closed <details> that hides it
+// (reveal). These run the real functions on fixture pages and on every real
+// manual page.
+
+function manualFile(name: string): string {
+  return nodeFs.readFileSync(new URL("../../../../docs/manual/" + name, HERE), "utf-8");
+}
+
+const PAGE_NAMES = nodeFs
+  .readdirSync(new URL("../../../../docs/manual/", HERE))
+  .filter((name) => name.endsWith(".html"))
+  .sort();
+
+function parsePage(html: string): Document {
+  return new DOMParser().parseFromString(html, "text/html");
+}
+
+function collapse(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function realIndex(): Index {
+  const fakeWindow: { HERD_MANUAL_SEARCH_INDEX?: Index } = {};
+  new Function("window", searchIndexJs)(fakeWindow);
+  return fakeWindow.HERD_MANUAL_SEARCH_INDEX as Index;
+}
+
+const REAL = realIndex();
+
+function acc(id: string, summary: string, body: string, open = false): string {
+  return (
+    `<details class="accordion" id="${id}"${open ? " open" : ""}><summary><span class="lbl">${summary}</span>` +
+    `</summary><div class="acc-body"><p>${body}</p></div></details>`
+  );
+}
+
+const FIX_MAIN =
+  '<h1 class="title">Fix</h1><p class="dek">Intro words.</p>' +
+  '<h2 class="sec" id="one">One</h2><p class="sectitle">Needle heading</p>' +
+  "<p>Visible text.</p>" +
+  "<aside>needle in an aside</aside>" +
+  '<button data-manual-added="">needle copy button</button>' +
+  acc("first", "First question", "The needle answer, and some text.") +
+  acc("second", "Second question", "Another needle answer.") +
+  acc("already", "Open question", "Already open words.", true) +
+  "<p>sp<b>lit</b>word</p>" +
+  '<h2 class="sec" id="two">Two</h2>' +
+  '<details id="outer"><summary>Outer</summary><div><p>outer words</p>' +
+  '<details id="inner"><summary>Inner</summary><p>deep pin</p></details></div></details>' +
+  '<details id="wrap"><summary>Wrap</summary><p class="sectitle" id="three">Three</p>' +
+  "<p>wrapped words</p></details>";
+
+function fixturePage(main: string = FIX_MAIN): Document {
+  return parsePage(
+    "<!doctype html><html><head><title>HERD Manual: Fix</title></head><body>" +
+      '<header class="manualbar"><nav><a href="index.html">needle nav</a></nav></header>' +
+      `<main class="main">${main}<div class="foot">needle foot</div></main>` +
+      '<button id="totop">needle top</button></body></html>',
+  );
+}
+
+function openIds(doc: Document): string[] {
+  return Array.from(doc.querySelectorAll("details"))
+    .filter((d) => d.open)
+    .map((d) => d.id);
+}
+
+describe("finding a result's match on its page (issue #1361)", () => {
+  it("opens only the details that hide the section's first body match", () => {
+    const doc = fixturePage();
+    const { match, opened } = S.reveal(doc, "one", "needle");
+    // "Needle" in the sectitle is heading text; the aside, the added button,
+    // the nav, the footer, and #totop are not indexed, so the first match is
+    // the one in #first.
+    expect(match?.word).toBe("needle");
+    expect(match?.node.parentElement?.closest("details")?.id).toBe("first");
+    expect(opened.map((d) => d.id)).toEqual(["first"]);
+    expect(S.closedAround(match!.node)).toEqual([]);
+    // Later matches stay closed; nothing else changed.
+    expect(openIds(doc)).toEqual(["first", "already"]);
+  });
+
+  it("opens nothing for a match in a summary, which is already visible", () => {
+    const doc = fixturePage();
+    const { match, opened } = S.reveal(doc, "one", "question");
+    expect(match?.node.parentElement?.closest("summary")).not.toBeNull();
+    expect(opened).toEqual([]);
+    expect(openIds(doc)).toEqual(["already"]);
+  });
+
+  it("opens nothing when the first match is visible, even if a later one is hidden", () => {
+    const doc = fixturePage();
+    const { match, opened } = S.reveal(doc, "one", "text");
+    expect(match?.node.data).toBe("Visible text.");
+    expect(opened).toEqual([]);
+    expect(openIds(doc)).toEqual(["already"]);
+  });
+
+  it("opens every closed details around a match in a nested details", () => {
+    const doc = fixturePage();
+    const { match, opened } = S.reveal(doc, "two", "pin");
+    expect(match?.word).toBe("pin");
+    expect(opened.map((d) => d.id).sort()).toEqual(["inner", "outer"]);
+    expect(S.closedAround(match!.node)).toEqual([]);
+  });
+
+  it("opens only the inner details when the outer one is already open", () => {
+    const doc = fixturePage();
+    (doc.getElementById("outer") as HTMLDetailsElement).open = true;
+    expect(S.reveal(doc, "two", "deep").opened.map((d) => d.id)).toEqual(["inner"]);
+  });
+
+  it("opens a details that hides the anchor's own element", () => {
+    const doc = fixturePage();
+    const { match, opened } = S.reveal(doc, "three", "wrapped");
+    expect(match?.word).toBe("wrapped");
+    expect(opened.map((d) => d.id)).toEqual(["wrap"]);
+  });
+
+  it("looks only in the anchored section, so a match elsewhere opens nothing", () => {
+    const doc = fixturePage();
+    expect(S.locate(doc, "one", "pin")).toBeNull();
+    expect(S.reveal(doc, "one", "pin").opened).toEqual([]);
+    expect(S.locate(doc, "two", "answer")).toBeNull();
+    expect(openIds(doc)).toEqual(["already"]);
+  });
+
+  it("does not take heading text as the match", () => {
+    const doc = fixturePage();
+    expect(S.locate(doc, "one", "heading")).toBeNull();
+    expect(S.locate(doc, "two", "two")).toBeNull();
+  });
+
+  it("reads the intro for the empty anchor, and nothing for an unknown anchor or an empty query", () => {
+    const doc = fixturePage();
+    expect(S.locate(doc, "", "intro")?.word).toBe("Intro");
+    expect(S.reveal(doc, "nope", "needle")).toEqual({ match: null, opened: [] });
+    expect(S.reveal(doc, "one", " -- ")).toEqual({ match: null, opened: [] });
+    expect(openIds(doc)).toEqual(["already"]);
+  });
+
+  it("matches the last term as a prefix and any term first, as the search does", () => {
+    const doc = fixturePage();
+    expect(S.locate(doc, "one", "need")?.word).toBe("needle");
+    expect(S.locate(doc, "one", "answer needle")?.word).toBe("needle");
+    expect(S.locate(doc, "one", "Another")?.node.parentElement?.closest("details")?.id).toBe("second");
+  });
+
+  it("points at the text node a word starts in when inline tags split it", () => {
+    const doc = fixturePage();
+    const match = S.locate(doc, "one", "splitw");
+    expect(match?.word).toBe("splitword");
+    expect(match?.node.data).toBe("sp");
+    expect([match?.offset, match?.length]).toEqual([0, 2]);
+  });
+
+  it("reads sectitle and glossary headings the way the generator does", () => {
+    const doc = fixturePage(
+      '<div><h2 class="sec" id="a">A</h2></div><p class="sectitle">Wrapped title</p><p>a body</p>' +
+        '<h2 class="sec" id="b">B</h2><br><p class="sectitle">After a br</p>' +
+        '<p class="sectitle" id="c">Step C</p><p>c body</p>' +
+        '<dl class="gloss"><div id="d"><dt>Term</dt><dd>d body</dd></div></dl>',
+    );
+    expect(S.sections(doc).map((r) => [r.anchor, collapse(r.text)])).toEqual([
+      ["", ""],
+      ["a", "a body"],
+      ["b", "After a br"],
+      ["c", "c body"],
+      ["d", "d body"],
+    ]);
+  });
+});
+
+describe("the page reader agrees with the index on every real page (issue #1361)", () => {
+  it("reads every page of the manual", () => {
+    expect(PAGE_NAMES).toEqual(REAL.pages.map((p) => p.file));
+  });
+
+  it.each(PAGE_NAMES)("%s: the same records, anchors, and body text as the index", (name) => {
+    const doc = parsePage(manualFile(name));
+    const page = REAL.pages.findIndex((p) => p.file === name);
+    const expected = REAL.sections.filter((s) => s.page === page).map((s) => [s.anchor, s.text]);
+    const got = S.sections(doc)
+      .map((r) => [r.anchor, collapse(r.text)])
+      .filter(([anchor, text]) => anchor !== "" || text !== "");
+    expect(got).toEqual(expected);
+  });
+});
+
+// The invariant, enumerated: on every real page that has a <details>, for
+// every record and every distinct word of its body, a query of that word
+// leads to a match that is the word the result's snippet starts from, and
+// after the reveal that word is not hidden by any closed <details>; the
+// reveal opened only details around it, and closing them restores the page.
+const PAGES_WITH_DETAILS = PAGE_NAMES.filter((name) => /<details[\s>]/.test(manualFile(name)));
+
+describe("every word inside a closed accordion is reachable (issue #1361)", () => {
+  it("covers the troubleshooting page", () => {
+    expect(PAGES_WITH_DETAILS).toContain("troubleshooting.html");
+  });
+
+  it.each(PAGES_WITH_DETAILS)("%s", (name) => {
+    const doc = parsePage(manualFile(name));
+    const all = Array.from(doc.querySelectorAll("details"));
+    const initially = all.map((d) => d.open);
+    const page = REAL.pages.findIndex((p) => p.file === name);
+    let checked = 0;
+    let hidden = 0;
+    const problems: string[] = [];
+    for (const record of REAL.sections.filter((s) => s.page === page)) {
+      const one = index([REAL.pages[page]], [{ ...record, page: 0 }]);
+      for (const { term } of S.parseQuery(record.text)) {
+        checked++;
+        const [result] = S.search(one, term).results;
+        const first = marked(result.snippetParts)[0];
+        const { match, opened } = S.reveal(doc, record.anchor, term);
+        const where = `#${record.anchor} ${JSON.stringify(term)}`;
+        if (!match) {
+          problems.push(`${where}: no match on the page`);
+          continue;
+        }
+        if (match.word !== first) problems.push(`${where}: found ${match.word}, snippet ${first}`);
+        if (S.closedAround(match.node).length) problems.push(`${where}: still hidden`);
+        if (opened.some((d) => !d.contains(match.node))) problems.push(`${where}: opened another`);
+        if (opened.length) hidden++;
+        opened.forEach((d) => {
+          d.open = false;
+        });
+        if (all.some((d, i) => d.open !== initially[i])) problems.push(`${where}: changed others`);
+      }
+    }
+    expect(problems).toEqual([]);
+    // Not vacuous: many words sit only behind a closed accordion.
+    expect(checked).toBeGreaterThan(1000);
+    expect(hidden).toBeGreaterThan(800);
+  });
+});
+
+describe("arriving from a result in the browser part (jsdom, issue #1361)", () => {
+  const win = window as unknown as { HERD_MANUAL_SEARCH_INDEX?: Index };
+
+  function arrive(url: string, main: string = FIX_MAIN) {
+    window.history.replaceState(null, "", url);
+    document.head.querySelectorAll("script").forEach((s) => s.remove());
+    const fixture = fixturePage(main);
+    document.body.replaceChildren(
+      ...Array.from(fixture.body.childNodes).map((n) => document.importNode(n, true)),
+    );
+    new Function("module", manualJs)(undefined);
+  }
+
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+    delete win.HERD_MANUAL_SEARCH_INDEX;
+    document.body.textContent = "";
+  });
+
+  it("opens the accordion that hides the first match when the page loads", () => {
+    arrive("/fix.html?q=needle#one");
+    expect(openIds(document)).toEqual(["first", "already"]);
+  });
+
+  it("opens nothing for a link without a query", () => {
+    arrive("/fix.html#one");
+    expect(openIds(document)).toEqual(["already"]);
+  });
+
+  it("reveals again when the hash changes", () => {
+    arrive("/fix.html?q=pin#one");
+    expect(openIds(document)).toEqual(["already"]);
+    window.history.replaceState(null, "", "/fix.html?q=pin#two");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(openIds(document).sort()).toEqual(["already", "inner", "outer"]);
+  });
+
+  it.each([
+    ["a click", (option: HTMLElement) => option.click()],
+    ["Enter", (_option: HTMLElement, input: HTMLInputElement) =>
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))],
+  ])("reveals when %s follows a result to the URL the page already has", async (_name, follow) => {
+    win.HERD_MANUAL_SEARCH_INDEX = index(
+      [{ file: "fix.html", title: "Fix", kind: "page" }],
+      [sec("one", "Needle heading", "The needle answer.")],
+    );
+    arrive("/fix.html?q=needle#one");
+    const first = document.getElementById("first") as HTMLDetailsElement;
+    first.open = false;
+    const input = document.getElementById("msearch-input") as HTMLInputElement;
+    input.focus();
+    input.value = "needle";
+    input.dispatchEvent(new Event("input"));
+    const option = document.querySelector('[role="option"]') as HTMLAnchorElement;
+    expect(option.href).toBe(window.location.href);
+    follow(option, input);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(first.open).toBe(true);
   });
 });
