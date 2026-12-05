@@ -1648,10 +1648,15 @@ check.
 
 **Rules.**
 
-- **IAM-INTERNAL-1.** The internal token is compared in constant time, and an empty
-  presented or configured value never matches. \
+- **IAM-INTERNAL-1.** The internal token is compared in constant time, as the UTF-8
+  bytes of both sides, and an empty presented or configured value never matches. A
+  presented value of any content is a match or a mismatch, never an error: one holding
+  a non-ASCII character (a header byte past ASCII arrives as one) is compared like any
+  other, and a value with no UTF-8 encoding (a lone surrogate) on either side never
+  matches. Before issue #1650's fix a non-ASCII presented value raised `TypeError`, so
+  the route answered 500 where every other wrong token answers 403. \
   Enforced in: `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
-  Pinned by: `services/common/tests/test_internal_auth.py` (`test_correct_token_matches`, `test_wrong_token_does_not_match`, `test_empty_configured_token_refuses_even_with_empty_header`, `test_empty_provided_header_refuses`, `test_uses_constant_time_comparison`, `test_prefix_match_does_not_short_circuit_match`)
+  Pinned by: `services/common/tests/test_internal_auth.py` (`test_correct_token_matches`, `test_wrong_token_does_not_match`, `test_empty_configured_token_refuses_even_with_empty_header`, `test_empty_provided_header_refuses`, `test_uses_constant_time_comparison`, `test_prefix_match_does_not_short_circuit_match`, `test_a_non_ascii_header_is_a_mismatch_not_an_error`, `test_a_non_ascii_configured_token_matches_the_same_text`, `test_a_non_ascii_configured_token_refuses_other_text`, `test_a_lone_surrogate_on_either_side_never_matches_and_never_raises`)
 - **IAM-INTERNAL-2.** On auth's and acl's internal routes, an unset `INTERNAL_API_TOKEN`
   answers 503, a wrong token 403 `Invalid internal token`, and a missing header 422. \
   Enforced in: `services/auth/app/routers/internal.py` (`_require_internal_token`); `services/acl/app/routers/internal.py` (`_require_internal_token`) \
