@@ -905,12 +905,16 @@ IAM-BOOT-1 to IAM-BOOT-5); the meaning of each field (each area's Configuration 
 ### 8.7 Schema lifecycle
 
 **What it does.** A brand-new database gets its tables at first boot and is stamped so
-later migrations apply cleanly; an existing, migration-managed schema is never touched
-at boot, and the service says in its log what an operator must run.
+later migrations apply cleanly; an existing, migration-managed schema never gets
+`create_all`. Since issue #1349 each service brings a managed schema to its build's
+Alembic head at start, before it answers any request, and refuses to start on a schema
+a newer build migrated; with `DB_MIGRATE_ON_START` off it only says in its log what an
+operator must run.
 
 **Surfaces.** `services/common/herd_common/schema_init.py` and
 `services/common/herd_common/consumer_schema_gate.py`, called from each database
-service's lifespan; `infra/postgres/init.sql`; the upgrade order in
+service's lifespan; each service's `migrations/env.py`; `infra/postgres/init.sql`; the
+upgrade in
 [OPERATIONS.md](../OPERATIONS.md) (Upgrade path).
 
 **Rules.**
@@ -923,9 +927,10 @@ service's lifespan; `infra/postgres/init.sql`; the upgrade order in
 - **OPS-SCHEMA-2.** A fresh schema gets every model table and is stamped at the
   migration head; a chain with no revisions leaves it unstamped, with a warning. \
   Enforced in: `services/common/herd_common/schema_init.py` (`create_all_and_stamp`, `_stamp_head`) \
-  Pinned by: `services/common/tests/test_schema_init.py` (`test_fresh_schema_stamps_head`, `test_fresh_schema_without_revisions_is_left_unstamped`)
-- **OPS-SCHEMA-3.** A managed schema gets no table created and no stamp written at boot;
-  its new tables appear only through `make migrate`. By decision; issue #419. \
+  Pinned by: `services/common/tests/test_schema_init.py` (`test_fresh_schema_stamps_head`, `test_fresh_schema_without_revisions_is_left_unstamped`); `tests/integration/test_schema_heads_after_start.py` (`test_the_compose_file_names_every_service_with_a_migration_chain`, `test_each_schema_is_stamped_at_its_chains_head_after_start`)
+- **OPS-SCHEMA-3.** A managed schema gets no table from `create_all` and no stamp from it
+  at boot; its new tables appear only through its Alembic chain, run at start
+  (OPS-SCHEMA-11) or by `make migrate`. By decision; issue #419. \
   Enforced in: `services/common/herd_common/schema_init.py` (`create_all_and_stamp`) \
   Pinned by: `services/common/tests/test_schema_init.py` (`test_already_stamped_schema_is_untouched`, `test_stamped_schema_gets_no_ghost_tables`, `test_upgrade_in_place_unguarded_migration_applies_cleanly`)
 - **OPS-SCHEMA-4.** A legacy schema still gets missing tables created, is not stamped,
@@ -933,14 +938,17 @@ service's lifespan; `infra/postgres/init.sql`; the upgrade order in
   Enforced in: `services/common/herd_common/schema_init.py` (`create_all_and_stamp`) \
   Pinned by: `services/common/tests/test_schema_init.py` (`test_legacy_unstamped_tables_warn_and_do_not_stamp`, `test_legacy_volume_still_gets_new_tables`)
 - **OPS-SCHEMA-5.** On a managed schema the boot logs one advisory warning when the stamp
-  is behind the head (naming both and `make migrate`), when the stamp is not in this
-  build's chain (an image rollback), when the stamp is at the head but model tables are
+  is behind the head (naming both and `make migrate`) or not in this build's chain (an
+  image rollback), these two only with `DB_MIGRATE_ON_START` off (on, the first is
+  upgraded, OPS-SCHEMA-11, and the second refused, OPS-SCHEMA-13), when the stamp is at
+  the head but model tables are
   missing (a missing migration), or when the stamp exists with no model table at all; a
   managed schema at the head with every table logs nothing. \
   Enforced in: `services/common/herd_common/schema_init.py` (`_log_managed_schema_drift`) \
   Pinned by: `services/common/tests/test_schema_init.py` (`test_upgrade_in_place_unguarded_migration_applies_cleanly`, `test_stamp_ahead_of_build_head_warns_rollback`, `test_stamped_at_head_missing_table_warns_missing_migration`, `test_stamped_empty_schema_warns_stamp_mismatch`, `test_managed_steady_state_is_quiet`)
-- **OPS-SCHEMA-6.** The drift check never blocks boot: an unreadable migration directory
-  is a warning, and the missing tables are still reported to the caller. \
+- **OPS-SCHEMA-6.** The drift check never blocks boot: with `DB_MIGRATE_ON_START` off an
+  unreadable migration directory is a warning (on, it is OPS-SCHEMA-13's refusal), and the
+  missing tables are still reported to the caller. \
   Enforced in: `services/common/herd_common/schema_init.py` (`_log_managed_schema_drift`, `SchemaInitOutcome`) \
   Pinned by: `services/common/tests/test_schema_init.py` (`test_managed_path_survives_broken_script_location`, `test_broken_script_location_still_surfaces_missing_tables`, `test_managed_missing_tables_surfaced_in_outcome`)
 - **OPS-SCHEMA-7.** When a managed schema lacks model tables, an event consumer's start is
@@ -1000,6 +1008,70 @@ service's lifespan; `infra/postgres/init.sql`; the upgrade order in
   migration log, while a device without a template remains. Issue #1348. \
   Enforced in: `services/acl/migrations/versions/0002_converge_on_model_schema.py` (`upgrade`); `services/ai-orchestrator/migrations/versions/0006_converge_on_model_schema.py` (`upgrade`); `services/auth/migrations/versions/0012_converge_on_model_schema.py` (`upgrade`); `services/cabling/migrations/versions/0014_converge_on_model_schema.py` (`upgrade`); `services/execution/migrations/versions/0023_converge_on_model_schema.py` (`upgrade`); `services/integration/migrations/versions/0004_converge_on_model_schema.py` (`upgrade`); `services/inventory/migrations/versions/0025_converge_on_model_schema.py` (`upgrade`, `template_id left nullable`); `services/notifications/migrations/versions/0004_converge_on_model_schema.py` (`upgrade`); `services/reservations/migrations/versions/0021_converge_on_model_schema.py` (`upgrade`); `services/secrets/migrations/versions/0002_converge_on_model_schema.py` (`upgrade`); `services/user-profile/migrations/versions/0002_converge_on_model_schema.py` (`upgrade`) \
   Pinned by: `services/common/tests/test_migration_model_parity_live_pg.py` (`test_migration_chain_builds_the_model_schema`); `services/common/tests/test_migration_parity.py` (`test_every_service_that_owns_tables_is_discovered`, `test_the_live_suite_is_parametrized_over_the_discovery`, `test_chain_has_one_head_and_walks_every_file_to_its_base`, `test_every_allowlist_entry_is_exact_and_explained`, `test_evaluate_reports_a_difference_the_allowlist_does_not_name`, `test_evaluate_reports_an_entry_that_matched_nothing`, `test_an_entry_whose_detail_differs_waives_nothing_and_is_unused`)
+
+- **OPS-SCHEMA-11.** With `DB_MIGRATE_ON_START` on (the default), a schema stamped at a
+  revision of this build's chain other than its head, holding model tables, is upgraded
+  to the head with `alembic upgrade head` through the service's own `migrations/env.py`
+  (in a worker thread, with no ini file) before `create_all_and_stamp` returns, so
+  before the lifespan goes on and uvicorn answers any request, `/health`, the compose
+  healthcheck's probe, included. The log names both revisions before and after. A
+  schema at the head takes no lock and runs no upgrade; a fresh or legacy schema takes
+  OPS-SCHEMA-2 or OPS-SCHEMA-4 whatever the setting; a stamp with no model table present
+  is only reported (OPS-SCHEMA-5), by decision. Each of the eleven database services passes
+  `migrate=settings.db_migrate_on_start` and its own name from its lifespan, and
+  `docker-compose.yml` passes the variable to each, defaulting to true. Issue #1349. \
+  Enforced in: `services/common/herd_common/schema_init.py` (`create_all_and_stamp`, `decide_start_step`, `_upgrade`, `_alembic_upgrade_head`); `services/common/herd_common/base_settings.py` (`db_migrate_on_start`); `services/acl/app/main.py` (`lifespan`); `services/ai-orchestrator/app/main.py` (`lifespan`); `services/auth/app/main.py` (`lifespan`); `services/cabling/app/main.py` (`lifespan`); `services/execution/app/main.py` (`lifespan`); `services/integration/app/main.py` (`lifespan`); `services/inventory/app/main.py` (`lifespan`); `services/notifications/app/main.py` (`lifespan`); `services/reservations/app/main.py` (`lifespan`); `services/secrets/app/main.py` (`lifespan`); `services/user-profile/app/main.py` (`lifespan`); `docker-compose.yml` (`DB_MIGRATE_ON_START`) \
+  Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_decide_start_step_covers_every_input`, `test_only_the_create_and_upgrade_steps_write`, `test_a_schema_behind_the_head_is_upgraded_and_its_rows_kept`, `test_with_migrate_off_a_schema_behind_the_head_is_left_and_warned_about`, `test_a_schema_at_the_head_starts_with_no_upgrade_call`, `test_a_fresh_schema_with_migrate_on_is_created_and_stamped_as_before`, `test_a_stamp_with_no_model_table_is_reported_not_upgraded`); `services/common/tests/test_schema_upgrade_on_start_socket.py` (`test_health_is_not_answered_until_the_upgrade_has_reached_the_head`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_used_schema_of_a_real_chain_is_upgraded_at_start_and_its_rows_kept`); `tests/unit/test_schema_upgrade_wiring.py` (`test_the_schema_owning_services_agree_between_compose_and_the_chains`, `test_every_schema_owning_service_is_wired_for_the_upgrade_at_start`, `test_compose_detector_reports_a_missing_or_wrong_knob_and_accepts_the_right_one`, `test_compose_detector_reports_a_command_or_a_probe_that_skips_the_lifespan`, `test_dockerfile_detector`, `test_main_detector_reports_each_broken_call_and_accepts_an_honest_reorder`, `test_the_derivation_sees_a_new_service_on_either_side`)
+- **OPS-SCHEMA-12.** Every schema write at start (OPS-SCHEMA-2's create and stamp,
+  OPS-SCHEMA-4's create, OPS-SCHEMA-11's upgrade) runs while the process holds a
+  session-level Postgres advisory lock on `herd-schema-upgrade:<schema>` (hashed by
+  `hashtext()`, so the text must never change), taken on a dedicated connection of a
+  NullPool engine, which holds no open transaction while the step runs (a server's
+  `idle_in_transaction_session_timeout` would otherwise end that session and free the
+  lock mid-step), and released, with that connection closed, when the step ends; the
+  schema is read again once the lock is held and the step decided afresh. A process
+  that finds the lock held logs `Service '<service>': another process holds the startup
+  lock of schema '<schema>'; waiting for it to finish.` and waits; if the schema is then
+  done it logs `Service '<service>': schema '<schema>' is at revision <revision> after
+  the wait; another process did the work.` and runs nothing. One lock per schema, so
+  services never wait for one another; SQLite takes none. \
+  Enforced in: `services/common/herd_common/schema_init.py` (`_schema_lock`, `schema_upgrade_lock_key`, `create_all_and_stamp`); `services/common/herd_common/advisory_lock.py` (`session_lock`) \
+  Pinned by: `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_two_starts_racing_one_schema_apply_the_upgrade_once`, `test_two_starts_racing_one_fresh_schema_create_and_stamp_it_once`, `test_the_lock_connection_holds_no_open_transaction_while_the_step_runs`); `services/common/tests/test_schema_upgrade_on_start.py` (`test_the_lock_key_is_one_per_schema_and_its_text_is_fixed`); `services/common/tests/test_advisory_lock.py` (`test_session_lock_issues_the_blocking_pg_advisory_lock_on_the_same_key`, `test_session_lock_noop_on_sqlite_no_sql`); `services/common/tests/test_advisory_lock_live_pg.py` (`test_session_lock_waits_for_the_holder_then_acquires`)
+- **OPS-SCHEMA-13.** With `DB_MIGRATE_ON_START` on, the start is refused, with one ERROR
+  line (`action` `schema_start_refused`, `reason` as named) and `SchemaStartRefused`
+  raised with the same text and no chained exception, when: the stamp is not in this
+  build's chain (`newer_schema`: `Service '<service>': schema '<schema>' is stamped at
+  revision <stamp>, which is not in this build's migration chain (head <head>): a newer
+  build migrated it. ...`); the chain cannot be read (`unreadable_chain`); the upgrade
+  raised (`upgrade_failed`: `... from revision <old> to <head> failed with <class>;
+  <what the schema holds afterwards>. ...`); or it ended short of the head, or its
+  revision could not be read afterwards (`not_at_head`; the second form says `ran, but
+  its revision could not be read afterwards (<class>), so the service cannot tell
+  whether it is at this build's head <head>`). The lines name an exception by its class only, never its text.
+  uvicorn then reports the startup failure and exits with status 3. A failed upgrade
+  keeps nothing of its revisions, since each `env.py` runs the whole upgrade in one
+  transaction and no revision of the eleven chains runs outside it. A newer schema is
+  refused by decision (issue #1349): before it, the service started on it with a
+  warning, which `DB_MIGRATE_ON_START=false` still gives. \
+  Enforced in: `services/common/herd_common/schema_init.py` (`_finish_without_writes`, `_upgrade`, `_refuse`, `SchemaStartRefused`, `upgrade_failed_line`, `not_at_head_line`, `newer_schema_line`, `unreadable_chain_line`) \
+  Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_a_schema_stamped_by_a_newer_build_is_refused_and_left_as_it_is`, `test_a_stamped_schema_whose_chain_cannot_be_read_is_refused`, `test_a_failed_upgrade_is_refused_with_the_class_name_only_and_no_chained_text`, `test_an_upgrade_that_leaves_the_schema_short_of_the_head_is_refused`, `test_an_upgrade_whose_stamp_cannot_be_read_afterwards_is_refused`); `services/common/tests/test_schema_upgrade_on_start_socket.py` (`test_health_is_never_answered_when_the_upgrade_fails`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_failed_upgrade_on_postgres_keeps_the_schema_at_its_old_revision`)
+- **OPS-SCHEMA-14.** Every service's `migrations/env.py` hands Alembic its database URL
+  through `alembic_config_value`, which doubles each `%`: Alembic's Config is a
+  ConfigParser, which refuses a bare `%`, and a URL holds one wherever a character is
+  percent-encoded. Issue #1349. \
+  Enforced in: `services/common/herd_common/schema_init.py` (`alembic_config_value`); `services/acl/migrations/env.py` (`alembic_config_value`); `services/ai-orchestrator/migrations/env.py` (`alembic_config_value`); `services/auth/migrations/env.py` (`alembic_config_value`); `services/cabling/migrations/env.py` (`alembic_config_value`); `services/execution/migrations/env.py` (`alembic_config_value`); `services/integration/migrations/env.py` (`alembic_config_value`); `services/inventory/migrations/env.py` (`alembic_config_value`); `services/notifications/migrations/env.py` (`alembic_config_value`); `services/reservations/migrations/env.py` (`alembic_config_value`); `services/secrets/migrations/env.py` (`alembic_config_value`); `services/user-profile/migrations/env.py` (`alembic_config_value`) \
+  Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_alembic_config_value_round_trips_a_url_through_alembic_config`); `tests/unit/test_schema_upgrade_wiring.py` (`test_every_schema_owning_service_is_wired_for_the_upgrade_at_start`, `test_env_py_detector`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_used_schema_of_a_real_chain_is_upgraded_at_start_and_its_rows_kept`)
+- **OPS-SCHEMA-15.** On the dev stack, a service whose `docker-compose.override.yml`
+  command runs `uvicorn --reload` over a host bind mount of its migrations directory
+  (`/app/migrations` in the image, or a parent of it) passes `--reload-exclude
+  /app/migrations`, an absolute path: uvicorn's watcher compares an excluded directory
+  with the absolute paths it reports, so a relative one excludes nothing. Saving a
+  revision file therefore does not restart the service; the revision is applied, as it
+  stands then, at the service's next start (a restart, or a reload that a change under
+  `app/` or `herd_common` triggers). Inventory is the one service with such a mount.
+  Issue #1349. \
+  Enforced in: `docker-compose.override.yml` (`--reload-exclude`) \
+  Pinned by: `tests/unit/test_schema_upgrade_wiring.py` (`test_every_schema_owning_service_is_wired_for_the_upgrade_at_start`, `test_reload_detector_requires_the_absolute_exclude_only_over_a_migrations_mount`, `test_uvicorn_ignores_an_absolute_excluded_directory_and_not_a_relative_one`)
 
 **Out of scope.** Each service's own migrations. Which consumers use the gate
 (`provisioning-and-wiring.md`, WIRE-CONSUME-5, and `integration.md`).
@@ -2607,6 +2679,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `HEALTH_POLL_IN_USE_INTERVAL_SECONDS`, `HEALTH_POLL_IDLE_INTERVAL_SECONDS` | `0`, `0` | Tier overrides; 0 means none (OPS-TIER-2) |
 | `TEMPLATE_CACHE_TTL_SECONDS` (execution) | `300` | Poller template cache (OPS-POLL-10) |
 | `EXECUTION_POLLER_ONLY` (execution) | `false` | Serve no API routes on this replica (OPS-LIVE-2) |
+| `DB_MIGRATE_ON_START` (every database service) | `true` | Upgrade the schema to the build's head at start and refuse a newer one (OPS-SCHEMA-11, OPS-SCHEMA-13) |
 | `SECRETS_KEK` (secrets) | none; required | Key-encryption key, base64 of 32 bytes (OPS-SECRET-15) |
 | `SECRETS_KEK_PREVIOUS` (secrets) | empty | Previous key during a key rotation (OPS-SECRET-16) |
 | `UTILIZATION_MAX_SPAN_DAYS` (reservations) | `366` | Longest report window; 0 disables (OPS-REPORT-1) |
@@ -2625,9 +2698,9 @@ to 500; the 10 MiB import file bound of the inventory and cabling import routes
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`); `services/execution/tests/test_health_scheduler*.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_compose_settings_wiring.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
-| Functional (through the service API) | each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py` | httpx against the app |
-| Integration (running stack) | `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in); the live-Postgres suite `services/common/tests/test_outbox_wake_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
+| Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`); `services/execution/tests/test_health_scheduler*.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_compose_settings_wiring.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
+| Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py` | httpx against the app |
+| Integration (running stack) | `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
 | Stress and load | `tests/load/locustfile.py` ([LOAD_TESTING.md](../LOAD_TESTING.md)) | The load test drives reservations, inventory, ACL, export, validation, notifications, and bulk cabling, and `OversizedBodySender` sends bodies over the limit to one route of every service beside them (OPS-VALID-9) while `LargeCanvasSaver` saves a canvas over the default to a large-JSON route (OPS-VALID-10); none of its users polls health, reads reports, or touches secrets or the config service. Save and Restart cannot be load tested, since a restart bounces the stack under test; its concurrency property (one pass at a time under twenty concurrent calls) is pinned at the unit level (OPS-CONFIG-27). Scheduler fleet scale is covered only by the unit bounds in section 8.10 |
 | Browser end-to-end | `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py` | No browser test covers the health badge or the help link |
 
@@ -2650,6 +2723,13 @@ OPS-GUARD-9 and OPS-GUARD-10 were added for issue #1340 with their unit tests an
 production build run; the nginx file was not loaded by nginx (`nginx -t`) and no
 browser suite was run against the split bundle.
 
+OPS-SCHEMA-11 to OPS-SCHEMA-15 (issue #1349) were written with their unit, socket, and
+wiring tests run and their live-Postgres suite run against a throwaway PostgreSQL 16;
+OPS-SCHEMA-15's reloader exclusion was run with uvicorn on the host, not in a container;
+`tests/integration/test_schema_heads_after_start.py` was written, not run, and no stack
+was started or upgraded in place for them. Load and browser tests do not apply: the
+upgrade runs once per start, before any request is served.
+
 ## 13. Known limits and gaps
 
 ### Open defects
@@ -2661,8 +2741,24 @@ None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REP
 - `/health` is a liveness answer only (OPS-LIVE-1); there is no readiness route and no
   built-in metrics stack. Recorded in [OPERATIONS.md](../OPERATIONS.md) (Healthchecks
   and monitoring: "There is no built-in Prometheus/Grafana stack").
-- A managed schema gets new tables only from `make migrate`, never at boot (OPS-SCHEMA-3).
-  Recorded in issue #419 and [OPERATIONS.md](../OPERATIONS.md) (Upgrade path).
+- A managed schema gets new tables only from its Alembic chain, at start or by
+  `make migrate`, never from `create_all` (OPS-SCHEMA-3). Recorded in issue #419 and
+  [OPERATIONS.md](../OPERATIONS.md) (Upgrade path).
+- `make migrate` takes no startup lock (OPS-SCHEMA-12): it execs `alembic upgrade head` in
+  the running container, which finds a started service's schema at its head. Recorded in
+  the Makefile's comment above `migrate`.
+- An upgrade at start longer than the healthcheck's allowance (about 70 to 85 seconds) still
+  finishes, but `docker compose up` reports the services that wait on it as failed to
+  start (OPS-SCHEMA-11); `make prod` again starts them. Recorded in
+  [OPERATIONS.md](../OPERATIONS.md) (Upgrade path).
+- A stamp with no model table present is reported, never upgraded or refused
+  (OPS-SCHEMA-5, OPS-SCHEMA-11), by decision: it keeps issue #419's warn-and-start. An
+  upgrade replays only the revisions after the stamp, so it would not recreate the
+  tables of the stamp's own revision and those before it. The hole that remains: a
+  schema stamped behind the head at a revision that creates no model table
+  (integration's 0001 creates only its schema), a state startup itself never produces,
+  starts with no tables and the warning although an upgrade would
+  repair it. Recorded in the docstring of `decide_start_step`.
 - The dev and gate stacks keep no JetStream state across a recreate, and the relay does
   not republish an event the broker acknowledged (OPS-NATS-13, OPS-OUTBOX-14). Recorded
   in issue #620 and [OPERATIONS.md](../OPERATIONS.md) (JetStream durability).

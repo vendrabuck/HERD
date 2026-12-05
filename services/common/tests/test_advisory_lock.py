@@ -16,6 +16,7 @@ import pytest
 from herd_common.advisory_lock import (
     advisory_key_from_string,
     is_postgres_dialect,
+    session_lock,
     session_try_lock,
     session_unlock,
     xact_lock,
@@ -210,4 +211,30 @@ async def test_session_unlock_noop_on_sqlite_no_sql():
     conn.dialect.name = "sqlite"
     conn.execute = AsyncMock()
     await session_unlock(conn, "herd_ldap_group_sync")
+    conn.execute.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# session_lock (issue #1349): the blocking acquire of the same hashtext() key.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_session_lock_issues_the_blocking_pg_advisory_lock_on_the_same_key():
+    conn = MagicMock()
+    conn.dialect.name = "postgresql"
+    conn.execute = AsyncMock()
+    await session_lock(conn, "herd-schema-upgrade:acl")
+    conn.execute.assert_awaited_once()
+    (stmt, params), _kwargs = conn.execute.await_args
+    assert str(stmt) == "SELECT pg_advisory_lock(hashtext(:key))"
+    assert params == {"key": "herd-schema-upgrade:acl"}
+
+
+@pytest.mark.asyncio
+async def test_session_lock_noop_on_sqlite_no_sql():
+    conn = MagicMock()
+    conn.dialect.name = "sqlite"
+    conn.execute = AsyncMock()
+    await session_lock(conn, "herd-schema-upgrade:acl")
     conn.execute.assert_not_awaited()
