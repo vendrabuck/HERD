@@ -125,7 +125,7 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   tried to reserve `AVAILABLE` (holder-aware, RES-HOLD-11), and returns the row as the
   cancel left it. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_lost_activation_race`, `_revert_flipped_devices_best_effort`) \
-  Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_create_loses_to_cancel_during_flip_stays_cancelled`, `test_lost_create_revert_skips_a_device_a_newer_booking_holds`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_create_versus_cancel_mid_flip_never_leaves_a_zombie_active`)
+  Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_create_loses_to_cancel_during_flip_stays_cancelled`, `test_lost_create_revert_skips_a_device_a_newer_booking_holds`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_create_versus_cancel_mid_flip_never_leaves_a_zombie_active`); `services/reservations/tests/test_device_status_batch_client.py` (`test_a_create_that_loses_to_a_cancel_mid_flip_releases_every_device`)
 - **RES-DYN-4.** A booking with dynamic requests that starts now never goes straight to
   `ACTIVE`: it stays `PENDING_PROVISION`, stages `reservation.provision_requested`
   (after the exclusive-device flip when there is one, else in the create transaction),
@@ -624,7 +624,7 @@ runs after the commit.
   `reservation_lost_activation_revert_failed`, `reservation_update_hold_revert_failed`)
   and never raised. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_revert_flipped_devices_best_effort`, `_lost_activation_race`, `create_reservation`, `_hold_added_devices_after_edit`); `services/reservations/app/tasks/expiration.py` (`_activate_pending_reservation`) \
-  Pinned by: `services/reservations/tests/test_device_status_batch_client.py` (`test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_hold_the_row_no_longer_holds_is_released_whole`, `test_a_failed_hold_on_a_row_still_active_releases_nothing`); `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_flip_failure_releases_the_whole_batch`)
+  Pinned by: `services/reservations/tests/test_device_status_batch_client.py` (`test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_create_that_loses_to_a_cancel_mid_flip_releases_every_device`, `test_a_scheduled_activation_whose_flip_fails_releases_every_device`, `test_a_hold_the_row_no_longer_holds_is_released_whole`, `test_a_failed_hold_on_a_row_still_active_releases_nothing`, `test_a_failed_release_is_logged_with_the_paths_action`); `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_flip_failure_releases_the_whole_batch`)
 
 **Out of scope.** Wiring teardown on the hardware is execution's
 (`provisioning-and-wiring.md`).

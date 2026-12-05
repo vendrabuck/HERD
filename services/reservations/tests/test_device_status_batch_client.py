@@ -30,6 +30,7 @@ from app.services.reservation_service import (
     _hold_added_devices_after_edit,
     _update_device_statuses,
 )
+from app.tasks.expiration import _activate_pending_reservation
 from fastapi.security import HTTPAuthorizationCredentials
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -302,6 +303,56 @@ async def test_a_lost_answer_then_a_success_converges_on_every_device_reserved(n
     assert inv.statuses() == {"RESERVED"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ok", "lost"])
+async def test_a_create_that_loses_to_a_cancel_mid_flip_releases_every_device(network, mode):
+    """A cancel commits while the create's batch is in flight (RES-CREATE-16). The
+    cancel here is a bare status write, so it releases nothing itself: the devices end
+    AVAILABLE only through the loser's release, which must carry the whole batch,
+    whether the flip answered (ok, the compare-and-swap into ACTIVE loses) or lost
+    every answer after writing (lost, the compare-and-swap into FAILED loses)."""
+    inv, ids = _inventory(network, 3)
+
+    async def cancel_once():
+        inv.on_call = None
+        async with Session() as s:
+            (row,) = (await s.execute(select(Reservation))).scalars().all()
+            row.status = ReservationStatus.CANCELLED
+            await s.commit()
+
+    inv.on_call = cancel_once
+    inv.mode = mode
+    async with _client() as ac:
+        resp = await ac.post("/", json=_booking(ids))
+    (row,) = await _rows()
+    assert row.status == ReservationStatus.CANCELLED
+    # The loser answers the row as the cancel left it, on both paths.
+    assert resp.status_code == 201
+    assert resp.json()["status"] == "CANCELLED"
+    reserved_calls = 1 if mode == "ok" else 3
+    assert [status for _, status in inv.calls] == ["RESERVED"] * reserved_calls + ["AVAILABLE"]
+    assert inv.calls[-1] == ([str(i) for i in ids], "AVAILABLE")
+    assert inv.statuses() == {"AVAILABLE"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["refuse", "lost"])
+async def test_a_scheduled_activation_whose_flip_fails_releases_every_device(network, mode):
+    """The scheduled path's flip failure reverts the claim to PENDING, which holds
+    nothing, and releases the whole batch: after an answer lost three times every
+    device WAS reserved, and only that release frees them (RES-HOLD-11)."""
+    inv, ids = _inventory(network, 3)
+    rid = await _insert(ReservationStatus.PENDING_PROVISION, ids)
+    inv.mode = mode
+    assert await _activate_pending_reservation(rid) is False
+    async with Session() as s:
+        assert (await s.get(Reservation, rid)).status == ReservationStatus.PENDING
+    assert [status for _, status in inv.calls] == ["RESERVED"] * 3 + ["AVAILABLE"]
+    assert sorted(inv.calls[-1][0]) == sorted(str(i) for i in ids)
+    # In "lost" the release, too, writes and then loses its answer.
+    assert inv.statuses() == {"AVAILABLE"}
+
+
 # --- release: a device inventory no longer has counts as released (RES-HOLD-6) ----------
 
 
@@ -418,3 +469,63 @@ async def test_a_failed_hold_on_a_row_still_active_releases_nothing(network):
         await _hold_added_devices_after_edit(s, rid, ids, OWNER)
     assert [status for _, status in inv.calls] == ["RESERVED"] * 3
     assert inv.statuses() == {"AVAILABLE"}
+
+
+# --- a release that fails is logged with the path's own action (RES-HOLD-11) -----------
+
+
+def _cancel_on_first_call(inv: Inventory, rid_lookup):
+    async def cancel_once():
+        inv.on_call = None
+        async with Session() as s:
+            row = await s.get(Reservation, await rid_lookup())
+            row.status = ReservationStatus.CANCELLED
+            await s.commit()
+
+    return cancel_once
+
+
+async def _only_row_id():
+    (row,) = await _rows()
+    return row.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["create-flip-failure", "create-lost-to-cancel", "patch-hold-on-cancelled-row"],
+)
+async def test_a_failed_release_is_logged_with_the_paths_action(network, caplog, path):
+    """Inventory refuses every batch, the release included: the release is attempted
+    once, nothing is raised to the caller beyond what the path itself answers, and
+    one ERROR line names the path's action and the reservation."""
+    inv, ids = _inventory(network, 2)
+    inv.mode = "refuse"
+    caplog.set_level(logging.INFO)
+    if path == "patch-hold-on-cancelled-row":
+        rid = await _insert(ReservationStatus.ACTIVE, ids)
+
+        async def this_row():
+            return rid
+
+        inv.on_call = _cancel_on_first_call(inv, this_row)
+        async with Session() as s:
+            await _hold_added_devices_after_edit(s, rid, ids, OWNER)
+        action = "reservation_update_hold_revert_failed"
+    else:
+        if path == "create-lost-to-cancel":
+            inv.on_call = _cancel_on_first_call(inv, _only_row_id)
+        async with _client() as ac:
+            resp = await ac.post("/", json=_booking(ids))
+        rid = await _only_row_id()
+        if path == "create-flip-failure":
+            assert resp.status_code == 503
+            action = "reservation_provision_revert_failed"
+        else:
+            assert resp.status_code == 201
+            action = "reservation_lost_activation_revert_failed"
+    assert [status for _, status in inv.calls] == ["RESERVED"] * 3 + ["AVAILABLE"]
+    (line,) = [r for r in caplog.records if r.__dict__.get("action") == action]
+    assert line.levelno == logging.ERROR
+    assert line.reservation_id == str(rid)
+    assert sorted(line.device_ids) == sorted(str(i) for i in ids)
