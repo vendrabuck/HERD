@@ -196,9 +196,10 @@ shared helper `services/common/herd_common/version.py` and the config service's 
 
 - **OPS-LIVE-1.** `GET /health` answers 200 `{"status": "ok", "service": "<name>"}` with
   no authentication and checks nothing else: no database, broker, or peer is consulted,
-  so it reports only that the process serves HTTP. \
-  Enforced in: `services/auth/app/main.py` (`health`); `services/reservations/app/main.py` (`health`); `services/execution/app/main.py` (`health`); `services/config/app/main.py` (`health`) \
-  Pinned by: `services/auth/tests/test_auth.py` (`test_health_endpoint`); `services/reservations/tests/test_reservations.py` (`test_health_endpoint`); `services/execution/tests/test_executions.py` (`test_health`); `services/config/tests/test_config.py` (`test_health`)
+  so it reports only that the process serves HTTP, also while a consumer start is being
+  retried in the background (OPS-NATS-16). \
+  Enforced in: `services/auth/app/main.py` (`health`); `services/reservations/app/main.py` (`health`); `services/execution/app/main.py` (`health`); `services/config/app/main.py` (`health`); `services/integration/app/main.py` (`health`); `services/notifications/app/main.py` (`health`) \
+  Pinned by: `services/auth/tests/test_auth.py` (`test_health_endpoint`); `services/reservations/tests/test_reservations.py` (`test_health_endpoint`); `services/execution/tests/test_executions.py` (`test_health`); `services/config/tests/test_config.py` (`test_health`); `services/integration/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`)
 - **OPS-LIVE-2.** An execution replica started with `EXECUTION_POLLER_ONLY=true` mounts
   no API router but still answers `/health` and `/version`. \
   Enforced in: `services/execution/app/main.py` (`mount_api_routers`, `health`, `add_version_route`) \
@@ -960,7 +961,10 @@ upgrade in
   '<service>': schema is ready; deferred NATS consumer started.` only when it is; when it
   is not, after the start's own warning, `Service '<service>': schema is ready; the
   deferred NATS consumer start ran but did not start every consumer (the warning above
-  names those not running).` A start that raises ends the poll with `Background task
+  names those not running).` For notifications and integration that start leaves the
+  consumers not running to the runtime's background retry (OPS-NATS-16), which logs its
+  own started line once they run; the gate starts no retry of its own. A start that
+  raises ends the poll with `Background task
   <service> consumer schema gate ended with <class>` (`background_tasks.log_task_crash`,
   the class name only; shutdown after it is OPS-SCHEMA-8), and a start cancelled at
   shutdown logs nothing more. \
@@ -1205,10 +1209,12 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   apart, and then raises, so a service whose broker is down at boot logs the failure and
   finishes starting without NATS (about 10 seconds for a refused connection). Once a
   connection is established the reconnect cap is unlimited, so a broker restart never
-  closes it. A service that started without NATS does not connect later: it stays
-  without the broker until it is restarted. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`connect_nats`, `NATS_INITIAL_CONNECT_ATTEMPTS`); `services/reservations/app/main.py` (`lifespan`); `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`); `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`) \
-  Pinned by: `services/common/tests/test_nats_connect.py` (`test_initial_connect_to_a_down_broker_raises_instead_of_hanging`, `test_established_connection_reconnects_past_the_initial_bound`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_starts_without_nats_using_the_real_client`); `services/execution/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`)
+  closes it. Reservations and execution, once started without NATS, do not connect
+  later: each stays without the broker until it is restarted. Notifications and
+  integration, on the shared durable-consumer runtime, keep retrying the connect in the
+  background and start their consumers once it succeeds (OPS-NATS-16). \
+  Enforced in: `services/common/herd_common/jetstream.py` (`connect_nats`, `NATS_INITIAL_CONNECT_ATTEMPTS`, `run_durable_consumer`); `services/reservations/app/main.py` (`lifespan`); `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`); `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`) \
+  Pinned by: `services/common/tests/test_nats_connect.py` (`test_initial_connect_to_a_down_broker_raises_instead_of_hanging`, `test_established_connection_reconnects_past_the_initial_bound`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_starts_without_nats_using_the_real_client`); `services/execution/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`); `services/integration/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`)
 - **OPS-NATS-2.** The owner of a stream declares it with `ensure_stream`: add, and on the
   server's stream-name-in-use error (code 10058) update to the same config; any other
   error propagates. \
@@ -1269,7 +1275,11 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   Pinned by: `services/common/tests/test_jetstream.py` (`test_keep_messages_alive_heartbeats_until_settled_or_cancelled`, `test_keep_messages_alive_swallows_in_progress_errors`, `test_process_batch_settles_in_order_and_survives_a_raising_message`, `test_process_batch_cancelled_mid_message_leaks_no_task`, `test_process_batch_cancel_while_stopping_heartbeat_still_propagates`)
 - **OPS-NATS-12.** Every module that calls `pull_subscribe(` runs its batches through
   `process_batch_with_heartbeat`, keeps no heartbeat of its own, and takes its ack wait
-  from settings and its heartbeat from `heartbeat_interval`. The repository guard
+  from settings and its heartbeat from `heartbeat_interval`. A module that calls the
+  shared runtime `run_durable_consumer` instead hands it `ack_wait` from settings and
+  binds no durable itself, and the runtime takes its heartbeat cadence and every
+  durable's `ack_wait` from its one `ack_wait` parameter (issue #1350; the guard's
+  `runtime_wiring_problems` reads `herd_common/jetstream.py` for that). The repository guard
   refuses an own heartbeat by an AST scan: any call to `keep_messages_alive` under its
   own name, `_keep_messages_alive`, an import alias, or a module attribute, and any
   `.in_progress(` call (what a hand-rolled heartbeat loop must make); a mention in a
@@ -1288,7 +1298,7 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   `ack_wait` it does not read (a tuple, `for`, or `with` target, a `**` dict that is not
   a call's last, a config built from a dict by `ConsumerConfig.from_response`) (#1158). \
   Enforced in: `services/common/herd_common/jetstream.py` (`process_batch_with_heartbeat`, `heartbeat_interval`) \
-  Pinned by: `tests/unit/test_consumer_heartbeat_wiring.py` (`test_consumer_modules_are_discovered`, `test_no_pull_consumer_module_keeps_an_inline_heartbeat`, `test_every_pull_consumer_module_uses_the_shared_heartbeat`, `test_every_pull_consumer_module_takes_ack_wait_and_heartbeat_from_one_source`)
+  Pinned by: `tests/unit/test_consumer_heartbeat_wiring.py` (`test_consumer_modules_are_discovered`, `test_no_pull_consumer_module_keeps_an_inline_heartbeat`, `test_every_pull_consumer_module_uses_the_shared_heartbeat`, `test_every_pull_consumer_module_takes_ack_wait_and_heartbeat_from_one_source`, `test_the_converted_consumers_run_on_the_shared_runtime`, `test_a_runtime_user_keeps_no_pull_consumer_of_its_own`, `test_wiring_scan_flags_a_runtime_user_that_is_not_wired`, `test_runtime_scan_flags_every_way_to_split_the_heartbeat_from_ack_wait`, `test_the_shared_runtime_derives_the_heartbeat_and_ack_wait_from_one_value`)
 - **OPS-NATS-13.** Under `make prod` the broker stores JetStream state in the `nats-data`
   volume (`-sd /data`), so streams, unconsumed events, dead letters, and consumer
   positions survive a recreate; the dev and gate stacks point the store at an unmounted
@@ -1300,6 +1310,21 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   CLI inside the `nats` service. \
   Enforced in: `docs/OPERATIONS.md` (`nats-box`) \
   Pinned by: `tests/unit/test_docs_nats_cli_form.py` (`test_no_tracked_doc_runs_the_nats_cli_inside_the_nats_service`, `test_nats_service_image_is_the_cli_less_server_image`, `test_operations_dlq_section_uses_nats_box`)
+- **OPS-NATS-16.** The shared durable-consumer runtime (`run_durable_consumer`, issue
+  #1350; notifications and integration run on it, execution does not yet) makes one
+  start attempt inline and, when it leaves any durable not running, retries in a
+  background task with no restart, by decision on #1593: the waits are
+  `CONSUMER_START_RETRY_FIRST_SECONDS` (1) doubled each time up to
+  `CONSUMER_START_RETRY_MAX_SECONDS` (60), forever until every durable runs or the
+  service stops, starting over at the first wait after an attempt that connected or
+  started a durable. A retry connects only when there is no connection and sets up only
+  the durables not running. Each failure line is logged once per attempt class (the
+  step, the durable or stream, and the error label), with the class name only; a crash
+  of the retry task is logged by class (`background_tasks.log_task_crash`). Shutdown
+  (`stop_durable_consumer`) cancels the retry first, also mid-wait or mid-connect, then
+  each loop, then closes the connection, and returns without waiting for a handler. \
+  Enforced in: `services/common/herd_common/jetstream.py` (`run_durable_consumer`, `stop_durable_consumer`, `consumer_start_retry_delays`, `CONSUMER_START_RETRY_FIRST_SECONDS`, `CONSUMER_START_RETRY_MAX_SECONDS`, `CONSUMER_START_RETRY_TASK_ATTR`) \
+  Pinned by: `services/common/tests/test_durable_consumer_runtime.py` (`test_the_retry_waits_double_from_the_first_delay_up_to_the_cap`, `test_a_retry_schedule_without_0_lt_first_le_cap_is_refused`, `test_a_bad_retry_schedule_is_refused_before_any_connect`, `test_a_failed_connect_is_retried_with_backoff_until_it_connects`, `test_the_retry_wait_never_exceeds_the_cap`, `test_a_different_failure_class_is_logged_again`, `test_a_failed_setup_retries_only_the_durables_not_running`, `test_an_attempt_that_makes_progress_restarts_the_backoff`, `test_stop_during_a_retry_wait_returns_and_nothing_connects_after`, `test_stop_during_a_retried_connect_returns_with_nothing_running`, `test_a_cancelled_inline_attempt_propagates_and_leaves_no_retry`, `test_a_retry_that_crashes_is_logged_by_class_and_stop_still_closes`); `services/integration/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `tests/integration/test_consumer_start_retry_live.py` (`test_consumers_started_while_nats_was_down_start_when_it_returns`)
 
 **Out of scope.** Each consumer's own subjects, `max_deliver`, dead-letter routing, and
 use of the schedule (`provisioning-and-wiring.md`, WIRE-CONSUME-1 to WIRE-CONSUME-15, and
@@ -2618,7 +2643,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 |---|---|---|
 | secrets exits with `SECRETS_KEK is not set`, `... is not valid base64`, or `... must decode to exactly 32 bytes` | missing or malformed key material | OPS-SECRET-15 |
 | secrets exits naming the key version | a stored key that unwraps under neither key | OPS-SECRET-16 |
-| a service logs that NATS is unavailable and starts without it | the NATS broker is unreachable at boot | OPS-NATS-1 |
+| a service logs that NATS is unavailable and starts without it | the NATS broker is unreachable at boot | OPS-NATS-1, OPS-NATS-16 |
 | a service refuses to load its settings, naming the value | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
 
 ## 10. Interactions with other services
@@ -2627,7 +2652,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 |---|---|---|---|---|
 | Out (every producer) | NATS | outbox relay publish, 10 s per message | deliver staged events | Fail safe: the row stays unpublished and is retried (OPS-OUTBOX-6, OPS-OUTBOX-7) |
 | Out (reservations, execution) | Postgres | `LISTEN herd_outbox_<schema>` on a dedicated connection | wake the relay | Logged and retried each tick; the tick still drains (OPS-OUTBOX-11) |
-| Out (every NATS user) | NATS | connect at startup | streams, consumers, relay | Startup finishes without NATS after a bounded first connect; no later connect until a restart (OPS-NATS-1) |
+| Out (every NATS user) | NATS | connect at startup | streams, consumers, relay | Startup finishes without NATS after a bounded first connect; reservations and execution do not connect later until a restart (OPS-NATS-1), notifications and integration retry in the background until they connect (OPS-NATS-16) |
 | Out (execution) | inventory | `GET /devices/health-config` (internal token, 10 s) | poll registry | Fail safe: the previous registry is kept (OPS-POLL-2) |
 | Out (execution) | inventory | device and template reads per poll | what to poll and with which driver | The poll records `UNREACHABLE` (OPS-POLL-7) |
 | Out (execution) | the device's driver | `login`, `status`, `logout` in the sandbox | health check | Recorded as the poll's status (OPS-POLL-7) |
@@ -2722,6 +2747,11 @@ run against a stack; so were the large canvas save and the 1 MiB fork canvas sav
 OPS-GUARD-9 and OPS-GUARD-10 were added for issue #1340 with their unit tests and a
 production build run; the nginx file was not loaded by nginx (`nginx -t`) and no
 browser suite was run against the split bundle.
+
+OPS-NATS-16 (issue #1350) was written with its unit tests and the two services' real
+client tests run (a closed port, then a listener on it); the live test
+`tests/integration/test_consumer_start_retry_live.py` was written, not run. Load and
+browser tests do not apply: the retry runs once per failed start, before any event.
 
 OPS-SCHEMA-11 to OPS-SCHEMA-15 (issue #1349) were written with their unit, socket, and
 wiring tests run and their live-Postgres suite run against a throwaway PostgreSQL 16;

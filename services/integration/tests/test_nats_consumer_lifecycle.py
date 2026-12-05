@@ -30,6 +30,7 @@ from app import main as main_module
 from app.database import Base
 from app.services import nats_consumer
 from app.services.nats_consumer import start_nats_consumer, stop_nats_consumer
+from herd_common.jetstream import DurableSubscription
 from herd_common.schema_init import SchemaInitOutcome, SchemaInitResult
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -151,6 +152,11 @@ async def _cancel_both(mock_app):
         task = getattr(mock_app.state, attr, None)
         if task is not None:
             await _cancel(task)
+    # A start that failed leaves the background retry (issue #1350); stop it
+    # before the test's stand-in modules are removed.
+    retry = getattr(mock_app.state, "nats_consumer_retry_task", None)
+    if isinstance(retry, asyncio.Task):
+        await _cancel(retry)
 
 
 # --- start_nats_consumer -----------------------------------------------------
@@ -167,6 +173,9 @@ async def test_start_nats_consumer_connection_failure_is_swallowed():
 
     with patch.dict("sys.modules", _patched_nats_modules(mock_nats)):
         await start_nats_consumer(mock_app)
+        # The failed start left the background retry (issue #1350); stop it
+        # before the stand-in modules are removed.
+        await _cancel(mock_app.state.nats_consumer_retry_task)
 
     # Neither task was stashed since connect() never returned.
     assert not hasattr(mock_app.state, "nats_consumer_task") or not isinstance(
@@ -196,7 +205,7 @@ async def test_start_nats_consumer_stream_ensure_failure_still_starts_both_consu
     ensure_stream_mock = AsyncMock(side_effect=RuntimeError("stream ensure failed"))
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", ensure_stream_mock),
+        patch("herd_common.jetstream.ensure_stream_exists", ensure_stream_mock),
         caplog.at_level(logging.WARNING, logger=_LOGGER),
     ):
         await start_nats_consumer(mock_app)
@@ -240,10 +249,11 @@ def _setup_failure_line(durable, stream, not_running, running):
     return (
         f"NATS consumer setup failed for durable {durable} on stream {stream} "
         f"(RuntimeError); not running: {not_running}; still running: {running}. The "
-        "connection is kept, but nothing retries the setup, so a consumer that is not "
-        "running starts only when the service is restarted; events published to its "
-        "stream meanwhile wait there, kept up to the stream's max age, and are "
-        "processed after that restart"
+        "connection is kept, and the setup of each consumer not running is retried in "
+        "this process at intervals that start at 1s and double up to 60s, until it "
+        "succeeds or the service stops, and a later attempt that fails the same way is "
+        "not logged again; events published to their streams meanwhile wait there, "
+        "kept up to each stream's max age, and are processed once these consumers start"
     )
 
 
@@ -255,7 +265,7 @@ async def _start_with(js, caplog):
     mock_nats.connect = AsyncMock(return_value=mock_nc)
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         caplog.at_level(logging.INFO, logger=_LOGGER),
     ):
         await start_nats_consumer(app)
@@ -290,6 +300,7 @@ async def test_reservations_setup_failure_is_not_called_a_connect_failure(caplog
     assert not hasattr(app.state, "nats_consumer_task")
     assert not hasattr(app.state, "nats_health_consumer_task")
     assert js.subscribe_calls == []
+    await _cancel_both(app)
 
 
 async def test_health_setup_failure_leaves_the_reservations_consumer_running(caplog):
@@ -339,7 +350,7 @@ async def test_a_cancelled_start_propagates_the_cancellation(caplog, step):
         mock_nats.connect = AsyncMock(return_value=mock_nc)
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         caplog.at_level(logging.WARNING, logger=_LOGGER),
         pytest.raises(asyncio.CancelledError),
     ):
@@ -364,7 +375,7 @@ async def test_start_nats_consumer_wires_both_subscriptions():
     patched_modules = _patched_nats_modules(mock_nats)
     with (
         patch.dict("sys.modules", patched_modules),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
     ):
         await start_nats_consumer(mock_app)
 
@@ -454,7 +465,7 @@ async def test_start_nats_consumer_success_processes_fetched_reservation_message
 
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         patch("app.database.AsyncSessionLocal", test_session_factory),
     ):
         await start_nats_consumer(mock_app)
@@ -514,7 +525,7 @@ async def test_start_nats_consumer_success_processes_fetched_health_message():
 
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         patch("app.database.AsyncSessionLocal", test_session_factory),
     ):
         await start_nats_consumer(mock_app)
@@ -536,7 +547,7 @@ async def test_consumer_loop_fetches_one_message_at_a_time_on_both_subscriptions
     """Pins the issue #648 fix on BOTH subscriptions: the consumer loop must
     call fetch with batch == 1 on every call, never a larger batch, for the
     reservations subscription and the health subscription alike (both run
-    the same shared `_consumer_loop` closure).
+    the same loop of the shared runtime, issue #1350).
 
     nats-py's multi-message fetch (`_fetch_n`) holds already-received messages
     until the batch fills or the fetch's deadline expires, so a batch of 10 with
@@ -589,7 +600,7 @@ async def test_consumer_loop_fetches_one_message_at_a_time_on_both_subscriptions
 
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         patch("app.database.AsyncSessionLocal", test_session_factory),
         patch("app.services.nats_consumer.NATS_FETCH_TIMEOUT_SECONDS", 0.01),
     ):
@@ -644,7 +655,7 @@ async def test_consumer_loop_survives_fetch_exception_and_retries():
 
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         patch("app.services.nats_consumer.NATS_FETCH_TIMEOUT_SECONDS", 0.01),
     ):
         await start_nats_consumer(mock_app)
@@ -677,7 +688,7 @@ async def test_consumer_loop_continues_after_idle_timeout():
 
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         patch("app.services.nats_consumer.NATS_FETCH_TIMEOUT_SECONDS", 0.01),
     ):
         await start_nats_consumer(mock_app)
@@ -717,7 +728,7 @@ async def test_consumer_loop_logs_and_continues_on_process_message_exception():
     process_message_mock = AsyncMock(side_effect=RuntimeError("unexpected escape"))
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         patch("app.services.nats_consumer.process_message", process_message_mock),
     ):
         await start_nats_consumer(mock_app)
@@ -760,7 +771,7 @@ async def test_consumer_loop_passes_health_dlq_subject_for_health_subscription()
 
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
     ):
         await start_nats_consumer(mock_app)
 
@@ -850,10 +861,10 @@ async def test_stop_nats_consumer_close_failure_is_swallowed():
 
 
 async def test_started_consumer_loop_heartbeats_a_slow_handler():
-    """Issue #911, wired end to end: a message fetched by the real
-    `_consumer_loop` whose handler outlasts several heartbeat intervals gets
-    `in_progress` before it is acked. Fails if a loop is ever wired straight
-    to `process_message` without the heartbeat."""
+    """Issue #911, wired end to end: a message fetched by the real consumer
+    loop (the shared runtime's, issue #1350) whose handler outlasts several
+    heartbeat intervals gets `in_progress` before it is acked. Fails if a loop
+    is ever wired straight to `process_message` without the heartbeat."""
     mock_app = MagicMock()
     mock_app.state = MagicMock()
 
@@ -879,9 +890,10 @@ async def test_started_consumer_loop_heartbeats_a_slow_handler():
 
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
         patch("app.services.nats_consumer.handle_event", _slow_handler),
-        patch("app.services.nats_consumer.NATS_HEARTBEAT_SECONDS", 0.01),
+        # The runtime heartbeats at half of the ack_wait it is handed: 0.01 s.
+        patch("app.services.nats_consumer.NATS_ACK_WAIT_SECONDS", 0.02),
         patch("app.database.AsyncSessionLocal", MagicMock()),
     ):
         await start_nats_consumer(mock_app)
@@ -917,7 +929,7 @@ async def test_start_nats_consumer_reports_whether_both_consumers_run(failure):
         mock_nats.connect = AsyncMock(return_value=mock_nc)
     with (
         patch.dict("sys.modules", _patched_nats_modules(mock_nats)),
-        patch("app.services.nats_consumer.ensure_stream_exists", _fake_ensure_stream_exists),
+        patch("herd_common.jetstream.ensure_stream_exists", _fake_ensure_stream_exists),
     ):
         started = await start_nats_consumer(app)
     await _cancel_both(app)
@@ -959,3 +971,27 @@ async def test_shutdown_after_a_deferred_start_that_raised_still_stops_the_consu
         assert isinstance(gate_task.exception(), RuntimeError)
 
     stop.assert_awaited_once_with(app)
+
+
+def test_the_durables_keep_their_server_side_names_and_settings():
+    """Issue #1350: the move onto the shared runtime renames nothing the broker
+    knows. A durable is found by its name and filter subject, so a renamed one
+    would replay its stream or orphan its backlog on a live deployment; the
+    dead-letter subjects are what operators inspect. The literals are the point."""
+    assert nats_consumer.SUBSCRIPTIONS == (
+        DurableSubscription(
+            stream="HERD_RESERVATIONS",
+            subject="herd.reservations.*",
+            durable="integration-webhooks-consumer",
+            dlq_subject="herd.reservations.dlq.integration",
+            task_attr="nats_consumer_task",
+        ),
+        DurableSubscription(
+            stream="HERD_HEALTH",
+            subject="herd.health.*",
+            durable="integration-webhooks-health-consumer",
+            dlq_subject="herd.health.dlq.integration",
+            task_attr="nats_health_consumer_task",
+        ),
+    )
+    assert (nats_consumer.NATS_MAX_DELIVER, nats_consumer.NATS_FETCH_TIMEOUT_SECONDS) == (5, 5)

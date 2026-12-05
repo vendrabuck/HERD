@@ -721,9 +721,12 @@ for an operator.
   setup then fails with WIRE-CONSUME-4's setup warning. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/common/herd_common/jetstream.py` (`ensure_stream_exists`) \
   Pinned by: `services/execution/tests/test_nats_consumer_full.py` (`test_start_nats_consumer_stream_create_failure`); `services/common/tests/test_jetstream.py` (`test_ensure_stream_exists_existing_stream_never_calls_add_stream`, `test_ensure_stream_exists_not_found_triggers_one_add_stream_with_no_max_age`)
-- **WIRE-CONSUME-4.** A failed consumer start is logged in the `integration.md`
-  INTEG-CONSUME-3 wording (the same `herd_common.jetstream` helpers, issue #1418), with
-  the exception class name only (plus a JetStream API error's integer `err_code` on the
+- **WIRE-CONSUME-4.** A failed consumer start is logged through the
+  `herd_common.jetstream` startup helpers that say nothing retries
+  (`log_consumer_connect_failure`, `log_consumer_setup_failure`, and
+  `log_consumer_stream_check_failure`, issue #1418; notifications and integration
+  moved to the shared runtime, which retries and words its lines so, `integration.md`
+  INTEG-CONSUME-3), with the exception class name only (plus a JetStream API error's integer `err_code` on the
   setup and stream-check lines), and the service runs without the consumer until it is
   restarted; nothing retries the connect or the setup in that process, and reservation
   events wait on `HERD_RESERVATIONS` and are processed after a restart that comes while

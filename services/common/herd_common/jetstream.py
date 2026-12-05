@@ -44,6 +44,16 @@ a server description, or the NATS URL (a URL can hold credentials).
 #895's helpers: the durable-config upgrade path, and the NAK-delay schedule
 every consumer's transient-error branch consults so a bare `msg.nak()` no
 longer redelivers immediately (see each function's docstring).
+
+`run_durable_consumer` and `stop_durable_consumer` (issue #1350) are THE
+durable pull-consumer runtime: connect, ensure each durable, bind it, run one
+fetch loop per durable with the heartbeat batch, and retry a failed first
+connect or setup in the background with a capped backoff until it succeeds or
+the service stops. `process_durable_message` is its per-message step (poison
+to the dead-letter subject, ack, NAK with the schedule's delay, dead-letter at
+`max_deliver`). Integration and notifications run on it; execution still
+carries its own copy of the loop and the startup warnings above that say
+nothing retries, until it adopts the runtime.
 """
 
 from __future__ import annotations
@@ -51,10 +61,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from nats.js.api import ConsumerConfig, StreamConfig
 from nats.js.errors import APIError, BadRequestError, NotFoundError
+
+from herd_common.background_tasks import await_stopped_task, log_task_crash
 
 logger = logging.getLogger(__name__)
 
@@ -144,13 +158,17 @@ async def connect_nats(
 
 
 # Consumer startup warnings (issue #1418). A consumer service that fails to
-# start a durable keeps serving its API, and nothing retries the connect or the
-# setup in that process. The streams use limits retention, so a message
+# start a durable keeps serving its API. The three lines below are execution's,
+# whose own start does not retry the connect or the setup in that process; the
+# durable-consumer runtime further down (issue #1350, integration and
+# notifications) retries both and logs its own two lines, which say so. The
+# streams use limits retention, so a message
 # published meanwhile stays on its stream until the stream's max age
 # (NATS_STREAM_MAX_AGE_SECONDS) passes, and a durable, existing or created at
 # the restart, reads every message it has not acked that the stream still
 # holds. So each line says the events wait, up to the max age, and are
-# processed after a restart; none says they are not delivered. WARNING, not
+# processed after a restart (the runtime's lines: once the consumers start);
+# none says they are not delivered. WARNING, not
 # ERROR, as for reservations' RES-EVENT-5 lines: the service keeps serving and
 # the backlog is delayed, not dropped, while the restart comes within the max
 # age.
@@ -174,7 +192,10 @@ def _error_label(exc: BaseException) -> str:
 def log_consumer_connect_failure(
     log: logging.Logger, exc: BaseException, *, not_running: Sequence[str]
 ) -> None:
-    """Log that `connect_nats` raised, so the durables `not_running` never start."""
+    """Log that `connect_nats` raised, so the durables `not_running` never start.
+
+    For a start that does not retry (execution's); `run_durable_consumer` logs
+    `log_consumer_connect_retry` instead."""
     log.warning(
         "NATS connect failed (%s); not running: %s. Nothing retries the connect, so "
         "these consumers start only when the service is restarted with the broker "
@@ -198,7 +219,8 @@ def log_consumer_setup_failure(
 
     `not_running` lists the failed durable and every durable the start did not
     reach; `running` lists the durables whose loops were already started and
-    keep running.
+    keep running. For a start that does not retry (execution's);
+    `run_durable_consumer` logs `log_consumer_setup_retry` instead.
     """
     log.warning(
         "NATS consumer setup failed for durable %s on stream %s (%s); not running: "
@@ -470,6 +492,445 @@ async def process_batch_with_heartbeat(
         await asyncio.gather(heartbeat, return_exceptions=True)
 
 
+# --- The durable pull-consumer runtime (issue #1350) ---------------------------
+
+
+async def publish_to_dlq(js, payload: bytes, *, subject: str, log: logging.Logger) -> None:
+    """Publish `payload` to the dead-letter `subject`. Never raises: a failed
+    publish is logged on `log` and the caller still acks the message."""
+    try:
+        await js.publish(subject, payload)
+    except Exception:
+        log.error("Failed to publish to NATS DLQ subject %s", subject, exc_info=True)
+
+
+async def process_durable_message(
+    msg,
+    js,
+    handle: Callable[[dict, Any], Awaitable[object]],
+    *,
+    max_deliver: int,
+    nak_schedule: Sequence[float],
+    dlq_subject: str,
+    log: logging.Logger,
+) -> str:
+    """Settle one consumed message. Returns 'ack', 'nak', or 'dlq'.
+
+    - A body that is not a JSON object (`decode_event_object` answers None) is
+      poison: published to `dlq_subject` and acked before `handle` runs.
+    - `handle(event, msg)` returning acks the message.
+    - `handle` raising an `Exception` at delivery `max_deliver` or later
+      dead-letters the message and acks it; earlier, it NAKs with
+      `nak_delay(num_delivered, nak_schedule)` (issue #895: a bare `msg.nak()`
+      would redeliver immediately).
+
+    A dead-letter publish that fails is logged and the message is still acked
+    (`publish_to_dlq`). Every line goes to `log`, the service's own logger, with
+    the `action` extras `nats_poison_message`, `nats_dlq_exhausted`, and
+    `nats_message_nak`. A `CancelledError` from `handle` propagates unsettled.
+    """
+    event_data = decode_event_object(msg.data)
+    if event_data is None:
+        log.error(
+            "Poison message on stream; routing to DLQ",
+            extra={
+                "action": "nats_poison_message",
+                "size": len(msg.data),
+                "dlq_subject": dlq_subject,
+            },
+        )
+        await publish_to_dlq(js, msg.data, subject=dlq_subject, log=log)
+        await msg.ack()
+        return "dlq"
+
+    try:
+        await handle(event_data, msg)
+    except Exception as exc:
+        num_delivered = getattr(getattr(msg, "metadata", None), "num_delivered", 1) or 1
+        if num_delivered >= max_deliver:
+            log.error(
+                "Message exhausted max_deliver; routing to DLQ",
+                extra={
+                    "action": "nats_dlq_exhausted",
+                    "delivered": num_delivered,
+                    "event": event_data.get("event"),
+                    "dlq_subject": dlq_subject,
+                },
+                exc_info=exc,
+            )
+            await publish_to_dlq(js, msg.data, subject=dlq_subject, log=log)
+            await msg.ack()
+            return "dlq"
+        delay = nak_delay(num_delivered, nak_schedule)
+        log.warning(
+            "Transient error processing NATS message; NAK for retry",
+            extra={
+                "action": "nats_message_nak",
+                "delivered": num_delivered,
+                "delay_seconds": delay,
+                "event": event_data.get("event"),
+            },
+            exc_info=exc,
+        )
+        await msg.nak(delay=delay)
+        return "nak"
+
+    await msg.ack()
+    return "ack"
+
+
+async def process_durable_batch(
+    msgs: list,
+    js,
+    subscription: DurableSubscription,
+    process_message: Callable[[Any, Any, DurableSubscription], Awaitable[object]],
+    *,
+    ack_wait: float,
+) -> None:
+    """THE batch step of `run_durable_consumer`'s loops: run
+    `process_message(msg, js, subscription)` for each fetched message in order,
+    through `process_batch_with_heartbeat` at `heartbeat_interval(ack_wait)`
+    (issues #911 and #944), so every message not yet settled, the running one
+    and any queued behind it, gets `in_progress` at half the durable's
+    `ack_wait` and a slow handler never reaches it."""
+
+    async def _one(msg) -> None:
+        await process_message(msg, js, subscription)
+
+    await process_batch_with_heartbeat(msgs, _one, heartbeat_interval(ack_wait))
+
+
+@dataclass(frozen=True)
+class DurableSubscription:
+    """One durable pull consumer the runtime starts: the stream it reads, its
+    filter subject, its durable name, its dead-letter subject, and the
+    `app.state` attribute that holds its loop task. The durable name and the
+    subject are what the server knows the consumer by: renaming either on a
+    live deployment replays or orphans its backlog."""
+
+    stream: str
+    subject: str
+    durable: str
+    dlq_subject: str
+    task_attr: str
+
+
+# The background retry of a failed first connect or consumer setup (issue
+# #1350, decided on #1593): the first retry waits CONSUMER_START_RETRY_FIRST_SECONDS
+# after the failed attempt, each later one twice the previous wait, capped at
+# CONSUMER_START_RETRY_MAX_SECONDS, forever until it succeeds or the service
+# stops. Read at CALL time, so a test can shorten them by patching. Each retried
+# connect is itself `connect_nats`'s bounded attempt (about 10 seconds against a
+# refused port), which adds to the wait.
+CONSUMER_START_RETRY_FIRST_SECONDS = 1
+CONSUMER_START_RETRY_MAX_SECONDS = 60
+CONSUMER_START_RETRY_TASK_ATTR = "nats_consumer_retry_task"
+CONSUMER_START_RETRY_TASK_NAME = "NATS consumer start retry"
+
+
+def consumer_start_retry_delays(first: float, cap: float) -> Iterator[float]:
+    """The waits before each retry: `first`, then doubled each time, never
+    above `cap`, without end (`1, 2, 4, ..., 32, 60, 60, ...` for 1 and 60).
+    Raises ValueError, before yielding anything, unless 0 < first <= cap."""
+    if not 0 < first <= cap:
+        raise ValueError("the consumer start retry needs 0 < first delay <= cap")
+
+    def _delays() -> Iterator[float]:
+        delay = first
+        while True:
+            yield delay
+            delay = min(delay * 2, cap)
+
+    return _delays()
+
+
+def log_consumer_connect_retry(
+    log: logging.Logger,
+    exc: BaseException,
+    *,
+    not_running: Sequence[str],
+    first_delay: float,
+    max_delay: float,
+) -> None:
+    """The runtime's line for a failed connect: the durables `not_running`
+    start once a background retry connects."""
+    log.warning(
+        "NATS connect failed (%s); not running: %s. The start is retried in this "
+        "process at intervals that start at %gs and double up to %gs, until it "
+        "succeeds or the service stops, and a later attempt that fails the same way "
+        "is not logged again; events published to their streams meanwhile wait "
+        "there, kept up to each stream's max age, and are processed once these "
+        "consumers start",
+        type(exc).__name__,
+        _durable_names(not_running),
+        first_delay,
+        max_delay,
+    )
+
+
+def log_consumer_setup_retry(
+    log: logging.Logger,
+    exc: BaseException,
+    *,
+    durable: str,
+    stream: str,
+    not_running: Sequence[str],
+    running: Sequence[str],
+    first_delay: float,
+    max_delay: float,
+) -> None:
+    """The runtime's line for a setup of `durable` on `stream` that raised
+    after a good connect; the setup of every durable `not_running` is retried."""
+    log.warning(
+        "NATS consumer setup failed for durable %s on stream %s (%s); not running: "
+        "%s; still running: %s. The connection is kept, and the setup of each "
+        "consumer not running is retried in this process at intervals that start at "
+        "%gs and double up to %gs, until it succeeds or the service stops, and a "
+        "later attempt that fails the same way is not logged again; events "
+        "published to their streams meanwhile wait there, kept up to each stream's "
+        "max age, and are processed once these consumers start",
+        durable,
+        stream,
+        _error_label(exc),
+        _durable_names(not_running),
+        _durable_names(running),
+        first_delay,
+        max_delay,
+    )
+
+
+async def run_durable_consumer(
+    app: Any,
+    *,
+    url: str,
+    subscriptions: Sequence[DurableSubscription],
+    max_deliver: int,
+    ack_wait: float,
+    fetch_timeout: float,
+    process_message: Callable[[Any, Any, DurableSubscription], Awaitable[object]],
+    log: logging.Logger,
+    started_line: str,
+    retry_first_seconds: float | None = None,
+    retry_max_seconds: float | None = None,
+    retry_sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> bool:
+    """Start the durable pull consumers `subscriptions` on one NATS connection.
+
+    THE runtime of every converted consumer service (issue #1350). One start
+    attempt runs inline: `connect_nats(url)` (bounded, issue #1083), stored on
+    `app.state.nats`; then, in order, for each durable: `ensure_stream_exists`
+    (a failure is logged and the setup goes on), `ensure_consumer` with
+    `ConsumerConfig(max_deliver=max_deliver, ack_wait=ack_wait)` (issue #895),
+    `pull_subscribe`, and a loop task stored on `app.state.<task_attr>`. The
+    first setup that raises stops the attempt there; durables already running
+    keep running and the connection is kept.
+
+    Each loop fetches ONE message per pull (issue #648) with `fetch_timeout`; an
+    empty wait fetches again, and any other fetch error is logged and waits
+    `fetch_timeout` before the next fetch (an established connection reconnects
+    by itself). Each fetched batch runs through `process_batch_with_heartbeat`
+    at `heartbeat_interval(ack_wait)`, the same `ack_wait` the durable is
+    configured with, calling `process_message(msg, js, subscription)` per
+    message (`process_durable_batch`); whatever it raises is logged and the
+    loop goes on.
+
+    Returns True when every durable runs after the inline attempt; the
+    `started_line` is logged at INFO. Otherwise it logs
+    `log_consumer_connect_retry` or `log_consumer_setup_retry`, starts the
+    background retry on `app.state.nats_consumer_retry_task`, and returns
+    False: the retry waits `consumer_start_retry_delays` between attempts,
+    starting over at the first delay after an attempt that connected or started
+    a durable, retries only the connect if there is no connection and only the
+    durables not running, and logs `started_line` once every durable runs. A
+    line is logged once per attempt class (the step, the durable, and the
+    error's label): a later attempt that fails the same way logs nothing. Every
+    line carries the exception's class name only (plus a JetStream API error's
+    integer `err_code` on the setup and stream-check lines), never its text or
+    the URL.
+
+    Never raises an `Exception`; a `CancelledError` raised by the inline attempt
+    propagates and starts no retry. Call once per app, and pair with
+    `stop_durable_consumer`.
+    """
+    if retry_first_seconds is None:
+        retry_first_seconds = CONSUMER_START_RETRY_FIRST_SECONDS
+    if retry_max_seconds is None:
+        retry_max_seconds = CONSUMER_START_RETRY_MAX_SECONDS
+    # Validates the pair now, before any attempt, rather than in the retry task.
+    consumer_start_retry_delays(retry_first_seconds, retry_max_seconds)
+
+    # Resolved at call time, as each service's start used to, so a test that
+    # installs stand-ins for these modules is honored.
+    import nats
+    from nats.js.api import ConsumerConfig
+
+    fetch_wait_errors = (nats.errors.TimeoutError, asyncio.TimeoutError)
+    durables = [subscription.durable for subscription in subscriptions]
+    running: list[str] = []
+    logged: set[tuple[str, str | None, str]] = set()
+    connection = None
+
+    def _first_time(key: tuple[str, str | None, str]) -> bool:
+        """Whether a line of this attempt class has not been logged yet."""
+        if key in logged:
+            return False
+        logged.add(key)
+        return True
+
+    async def _consume(js, psub, subscription: DurableSubscription) -> None:
+        while True:
+            try:
+                # batch is deliberately 1: nats-py's multi-message fetch holds
+                # already-received messages until the batch fills or the deadline
+                # expires, which added up to `fetch_timeout` of latency to every
+                # event (issue #648); the batch=1 path returns the first message
+                # immediately. Do not "optimize" this back to a batch without a
+                # pull API that returns partial batches promptly.
+                msgs = await psub.fetch(1, timeout=fetch_timeout)
+            except asyncio.CancelledError:
+                raise
+            except fetch_wait_errors:
+                # No message this cycle; fetch again. The fetch also
+                # re-establishes delivery after a broker reconnect (issue #21).
+                continue
+            except Exception:
+                log.warning(
+                    "NATS pull fetch failed for %s; will retry",
+                    subscription.subject,
+                    exc_info=True,
+                )
+                await asyncio.sleep(fetch_timeout)
+                continue
+            await process_durable_batch(msgs, js, subscription, process_message, ack_wait=ack_wait)
+
+    async def _start_one(js, subscription: DurableSubscription) -> None:
+        try:
+            await ensure_stream_exists(
+                js, name=subscription.stream, subjects=[subscription.subject]
+            )
+        except Exception as exc:
+            if _first_time(("stream", subscription.stream, _error_label(exc))):
+                log_consumer_stream_check_failure(log, exc, stream=subscription.stream)
+        config = ConsumerConfig(max_deliver=max_deliver, ack_wait=ack_wait)
+        # Create-or-update the durable BEFORE pull_subscribe binds to it (issue
+        # #895): pull_subscribe alone only creates a missing durable and
+        # otherwise keeps the server's old config. See ensure_consumer.
+        await ensure_consumer(
+            js,
+            stream=subscription.stream,
+            subject=subscription.subject,
+            durable=subscription.durable,
+            config=config,
+        )
+        psub = await js.pull_subscribe(
+            subscription.subject, durable=subscription.durable, config=config
+        )
+        task = asyncio.create_task(
+            _consume(js, psub, subscription), name=f"NATS consumer {subscription.durable}"
+        )
+        setattr(app.state, subscription.task_attr, task)
+
+    async def _attempt() -> tuple[tuple[DurableSubscription | None, BaseException] | None, bool]:
+        """One start attempt: (the failure or None, whether it made progress)."""
+        nonlocal connection
+        progressed = False
+        if connection is None:
+            try:
+                connected = await connect_nats(url)
+            except Exception as exc:
+                return (None, exc), progressed
+            connection = connected
+            app.state.nats = connected
+            progressed = True
+        for subscription in subscriptions:
+            if subscription.durable in running:
+                continue
+            try:
+                await _start_one(connection.jetstream(), subscription)
+            except Exception as exc:
+                return (subscription, exc), progressed
+            running.append(subscription.durable)
+            progressed = True
+        return None, progressed
+
+    def _log_failure(failure: tuple[DurableSubscription | None, BaseException]) -> None:
+        subscription, exc = failure
+        if subscription is None:
+            if _first_time(("connect", None, type(exc).__name__)):
+                log_consumer_connect_retry(
+                    log,
+                    exc,
+                    not_running=durables,
+                    first_delay=retry_first_seconds,
+                    max_delay=retry_max_seconds,
+                )
+            return
+        if _first_time(("setup", subscription.durable, _error_label(exc))):
+            log_consumer_setup_retry(
+                log,
+                exc,
+                durable=subscription.durable,
+                stream=subscription.stream,
+                not_running=[d for d in durables if d not in running],
+                running=running,
+                first_delay=retry_first_seconds,
+                max_delay=retry_max_seconds,
+            )
+
+    async def _retry() -> None:
+        delays = consumer_start_retry_delays(retry_first_seconds, retry_max_seconds)
+        while True:
+            await retry_sleep(next(delays))
+            failure, progressed = await _attempt()
+            if failure is None:
+                log.info(started_line)
+                return
+            if progressed:
+                delays = consumer_start_retry_delays(retry_first_seconds, retry_max_seconds)
+            _log_failure(failure)
+
+    failure, _ = await _attempt()
+    if failure is None:
+        log.info(started_line)
+        return True
+    _log_failure(failure)
+    retry = asyncio.create_task(_retry(), name=CONSUMER_START_RETRY_TASK_NAME)
+    log_task_crash(retry, name=CONSUMER_START_RETRY_TASK_NAME, log=log)
+    setattr(app.state, CONSUMER_START_RETRY_TASK_ATTR, retry)
+    return False
+
+
+async def stop_durable_consumer(
+    app: Any, *, subscriptions: Sequence[DurableSubscription], log: logging.Logger
+) -> None:
+    """Stop what `run_durable_consumer` started, safe whatever it got to.
+
+    Cancels the start retry first (so it cannot start a loop after the loops
+    are stopped), then each durable's loop task, awaiting each through
+    `background_tasks.await_stopped_task` (a task that had ended with an error
+    is logged by class name and does not stop the rest), then closes
+    `app.state.nats`; a close failure is logged and not raised. An attribute
+    that is not an `asyncio.Task` is not one the runtime started and is left
+    alone.
+    """
+    retry = getattr(app.state, CONSUMER_START_RETRY_TASK_ATTR, None)
+    if isinstance(retry, asyncio.Task):
+        retry.cancel()
+        await await_stopped_task(retry, name=CONSUMER_START_RETRY_TASK_NAME, log=log)
+    for subscription in subscriptions:
+        task = getattr(app.state, subscription.task_attr, None)
+        if isinstance(task, asyncio.Task):
+            task.cancel()
+            await await_stopped_task(task, name=f"NATS consumer {subscription.durable}", log=log)
+
+    nc = getattr(app.state, "nats", None)
+    if nc:
+        try:
+            await nc.close()
+        except Exception:
+            log.warning("Failed to close NATS connection", exc_info=True)
+
+
 __all__ = [
     "MIN_ACK_WAIT_SECONDS",
     "heartbeat_interval",
@@ -483,4 +944,16 @@ __all__ = [
     "parse_nak_backoff_schedule",
     "DEFAULT_NAK_BACKOFF_SECONDS",
     "JS_STREAM_NAME_IN_USE",
+    "CONSUMER_START_RETRY_FIRST_SECONDS",
+    "CONSUMER_START_RETRY_MAX_SECONDS",
+    "CONSUMER_START_RETRY_TASK_ATTR",
+    "DurableSubscription",
+    "consumer_start_retry_delays",
+    "log_consumer_connect_retry",
+    "log_consumer_setup_retry",
+    "process_durable_batch",
+    "process_durable_message",
+    "publish_to_dlq",
+    "run_durable_consumer",
+    "stop_durable_consumer",
 ]

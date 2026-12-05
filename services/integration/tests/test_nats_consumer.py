@@ -282,7 +282,7 @@ def test_health_consumer_config_pinned():
     """Pins the HERD_HEALTH consumer's constants: its own stream, subject
     filter, durable name, and DLQ subject, distinct from the reservations
     consumer's, plus the batch == 1 rule (issue #648) which is enforced by the
-    single shared `_consumer_loop` closure calling `psub.fetch(1, ...)`
+    shared runtime's one loop calling `psub.fetch(1, ...)` (issue #1350)
     regardless of which subscription it belongs to (see
     test_consumer_loop_fetches_one_message_at_a_time in
     test_nats_consumer_lifecycle.py, which proves this for both
