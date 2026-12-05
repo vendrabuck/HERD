@@ -89,8 +89,10 @@ Outbox row:
 Health status row (`last_status`):
 
 - `UNKNOWN`: seeded, not yet polled.
-- `HEALTHY`: the last poll's `login` and `status` succeeded.
-- `DEGRADED`: `login` succeeded and `status` did not.
+- `HEALTHY`: the last poll's `login` and `status` succeeded, and `status` did not answer
+  that the device is unreachable.
+- `DEGRADED`: `login` succeeded and `status` did not, or `status` answered that the
+  device is unreachable (OPS-POLL-7).
 - `UNREACHABLE`: the device or template could not be read, or `login` failed.
 
 **Transitions.**
@@ -1278,9 +1280,16 @@ INV-POLL-3); the event in section 6.
   `login`, `status`, and `logout` as the nil user: a read failure or a failed `login` is
   `UNREACHABLE`, a failed `status` is `DEGRADED`, success is `HEALTHY`, and a failed or
   raising `logout` changes nothing. Success is judged by the driver result, not only the
-  sandbox. \
-  Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`, `SYSTEM_POLL_USER_ID`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_fire_poll_login_failure_marks_unreachable`, `test_fire_poll_status_success_marks_healthy`, `test_fire_poll_status_non_success_marks_degraded`, `test_fire_poll_logout_failure_does_not_mask_outcome`, `test_fire_poll_fetch_device_failure_marks_unreachable`, `test_fire_poll_driver_result_status_failure_marks_degraded`, `test_fire_poll_driver_result_login_failure_marks_unreachable`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
+  sandbox. A `status` run that ends `SUCCESS` is still a failed `status`, so `DEGRADED`
+  with the failure counted (OPS-POLL-8), when its stored output decodes to a JSON object
+  that holds a `reachable` key with a falsy value (false, 0, an empty string, null, an
+  empty list or object), either at the top level or inside a JSON object under the key
+  `output` (#1694). The run itself stays `SUCCESS` with that output (CFG-RUNSTATE-4). No
+  stored output, text that is not JSON, JSON that is not an object, and an object with
+  no `reachable` key in either place keep the run's verdict, so a driver that never
+  reports reachability is judged by the run alone. \
+  Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`, `_status_output_says_unreachable`, `SYSTEM_POLL_USER_ID`) \
+  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_fire_poll_login_failure_marks_unreachable`, `test_fire_poll_status_success_marks_healthy`, `test_fire_poll_status_non_success_marks_degraded`, `test_fire_poll_logout_failure_does_not_mask_outcome`, `test_fire_poll_fetch_device_failure_marks_unreachable`, `test_fire_poll_driver_result_status_failure_marks_degraded`, `test_fire_poll_driver_result_login_failure_marks_unreachable`, `test_fire_poll_status_reachable_false_marks_degraded`, `test_fire_poll_status_falsy_reachable_fails_poll`, `test_fire_poll_status_without_falsy_reachable_stays_healthy`, `test_fire_poll_status_output_that_does_not_decode_stays_healthy`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
 - **OPS-POLL-8.** A failed poll adds one to `consecutive_failures` and a successful one
   resets it to zero; the row records the status, the last run id, and the poll time, and
   a missing row is created. \
@@ -1302,7 +1311,7 @@ INV-POLL-3); the event in section 6.
   that stays above the threshold, a first failure below it, and a healthy repeat stage
   nothing, and lowering the threshold at runtime does not fire again. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_decide_transition`, `fire_poll`, `HEALTH_NATS_SUBJECT`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_enqueue_on_threshold_crossing`, `test_enqueue_shares_transaction_with_status_update`, `test_no_enqueue_below_threshold`, `test_no_re_enqueue_on_continued_failure`, `test_enqueue_on_recovery`, `test_no_enqueue_healthy_to_healthy`, `test_decide_transition_threshold_lowered_at_runtime`)
+  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_enqueue_on_threshold_crossing`, `test_enqueue_shares_transaction_with_status_update`, `test_no_enqueue_below_threshold`, `test_no_re_enqueue_on_continued_failure`, `test_enqueue_on_recovery`, `test_no_enqueue_healthy_to_healthy`, `test_decide_transition_threshold_lowered_at_runtime`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`)
 - **OPS-POLL-12.** `HEALTH_POLL_NOTIFY_ENABLED` off stages no health event while polling
   continues. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`) \

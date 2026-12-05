@@ -109,9 +109,9 @@
       <table class="hd-table">
         <thead><tr><th>Badge</th><th>Means</th></tr></thead>
         <tbody>
-          <tr><td><span class="hd-badge healthy"><span class="hd-dot healthy"></span>HEALTHY</span></td><td>Last poll logged in, read status, and logged out cleanly.</td></tr>
-          <tr><td><span class="hd-badge degraded"><span class="hd-dot degraded"></span>DEGRADED</span></td><td>Reachable, but the driver reported something off &mdash; a partial or warning condition.</td></tr>
-          <tr><td><span class="hd-badge unreachable"><span class="hd-dot unreachable"></span>UNREACHABLE</span></td><td>The poll couldn't complete &mdash; login failed or the device didn't answer.</td></tr>
+          <tr><td><span class="hd-badge healthy"><span class="hd-dot healthy"></span>HEALTHY</span></td><td>Last poll logged in, and the status check succeeded without answering that the device is not reachable. A failed logout does not change the badge.</td></tr>
+          <tr><td><span class="hd-badge degraded"><span class="hd-dot degraded"></span>DEGRADED</span></td><td>Login worked, but the status check failed or answered that the device is not reachable.</td></tr>
+          <tr><td><span class="hd-badge unreachable"><span class="hd-dot unreachable"></span>UNREACHABLE</span></td><td>The device or its template could not be read, or login failed.</td></tr>
           <tr><td><span class="hd-badge unknown"><span class="hd-dot unknown"></span>UNKNOWN</span></td><td>Not yet polled, or polling was just turned on. A transient starting state.</td></tr>
         </tbody>
       </table>

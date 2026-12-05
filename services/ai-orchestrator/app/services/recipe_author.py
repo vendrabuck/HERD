@@ -89,8 +89,10 @@ class Driver:
 
     def status(self):
         if self.dry_run:
-            return {"success": True, "state": "simulated"}
-        return {"success": True, "state": "reachable"}
+            return {"reachable": True, "simulated": True}
+        # ... ask self.endpoint whether it answers; on no answer return
+        # {"reachable": False, "error": "..."} instead of raising ...
+        return {"reachable": True}
 """
 
 RECIPE_SYSTEM_PROMPT = f"""You draft HERD service-recipe packages: driver packages that provision \
@@ -135,8 +137,12 @@ keys (HERD_endpoint, HERD_username, HERD_password, plus the template's \
 field keys). NEVER hardcode a credential, token, or secret string literal.
 - Optionally define a config_schema() classmethod returning a JSON Schema \
 dict describing any configure vocabulary the recipe accepts.
+- status returns a top-level "reachable": bool in every branch: True when \
+the hypervisor endpoint answers, False with an "error" when it does not, \
+and "reachable": True with "simulated": True under dry-run.
 - Return dicts, never raise for expected failures: report them as \
-{{"success": False, "error": "..."}}.
+{{"success": False, "error": "..."}}, except status, which reports \
+{{"reachable": False, "error": "..."}}.
 
 REFERENCE SHAPE (a minimal valid recipe; match its structure):
 {_REFERENCE_RECIPE}

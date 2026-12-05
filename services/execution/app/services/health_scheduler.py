@@ -40,6 +40,7 @@ logged and the row resweeps on the next tick.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import random
@@ -492,6 +493,38 @@ def _decide_transition(
     return None
 
 
+def _status_output_says_unreachable(output: str | None) -> bool:
+    """Whether a SUCCESS `status` run's stored output reports the device unreachable.
+
+    The run-level gate (`driver_result_failed`, issue #370) fails a run only on
+    a present falsy `success` key, so a `status` that returns
+    `{"reachable": False, ...}` ends `SUCCESS`. The poller reads the answer
+    itself (issue #1694): the device is unreachable when the decoded output is
+    a dict with a PRESENT `reachable` key whose value is falsy (False, 0, empty
+    string, null, the same falsy rule `driver_result_failed` applies to
+    `success`), or when it carries a dict `output` with such a key, the
+    Management shape `{"success": true, "output": {"reachable": false}}` the
+    driver guide's example taught before #1694.
+
+    Anything else keeps the run's verdict: no output (`run_driver_action`
+    stores None for an empty or falsy return), text that is not JSON, JSON
+    that is not an object, or an object with no `reachable` key at either
+    place, so a bare-data driver that never reports reachability is unaffected.
+    """
+    if not output:
+        return False
+    try:
+        decoded = json.loads(output)
+    except ValueError:
+        return False
+    if not isinstance(decoded, dict):
+        return False
+    if "reachable" in decoded and not decoded["reachable"]:
+        return True
+    nested = decoded.get("output")
+    return isinstance(nested, dict) and "reachable" in nested and not nested["reachable"]
+
+
 async def fire_poll(
     session_factory: async_sessionmaker[AsyncSession],
     device_id: uuid.UUID,
@@ -503,6 +536,11 @@ async def fire_poll(
     Each poll runs in a fresh session so the outer "due rows" session's
     locks are released between devices (matches apply_scheduler).
     Logout failure does not mask the real outcome.
+
+    A `status` run that is not SUCCESS, or one that is SUCCESS but whose
+    output reports the device unreachable (`_status_output_says_unreachable`,
+    issue #1694), is DEGRADED and counts as a failed poll; the run row itself
+    keeps its SUCCESS status.
 
     If iter 2's notify path is enabled and the new consecutive_failures
     count crosses the bad-news or recovery threshold, a health-transition
@@ -557,7 +595,9 @@ async def fire_poll(
                     run_session, device_data, template_data, "status", SYSTEM_POLL_USER_ID
                 )
                 last_run_id = status_run.id
-                if status_run.status == "SUCCESS":
+                if status_run.status == "SUCCESS" and not _status_output_says_unreachable(
+                    status_run.output
+                ):
                     last_status = "HEALTHY"
                 else:
                     last_status = "DEGRADED"
