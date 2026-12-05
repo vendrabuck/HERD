@@ -352,14 +352,26 @@ def _failure_answer(result: subprocess.CompletedProcess):
 
 def test_runner_main_guard_prints_error_and_exits_one():
     """Run as the sandbox runs it, a driver that raises makes the child exit 1
-    with one JSON document {exception_class, message} and a newline on stdout,
-    the answer channel, and nothing of the runner's own on stderr."""
+    with its failure answer on stdout, the answer channel: the marker, one JSON
+    object {exception_class, message}, and a newline; and nothing of the
+    runner's own on stderr."""
     result = _run_driver(FAILING_DRIVER, "login")
     assert result.returncode == 1
     assert result.stdout == (
-        json.dumps({"exception_class": "ValueError", "message": "Init failed"}) + "\n"
+        "#driver-raised "
+        + json.dumps({"exception_class": "ValueError", "message": "Init failed"})
+        + "\n"
     )
     assert result.stderr == ""
+
+
+def test_the_runner_and_the_parent_hold_the_same_failure_answer_marker():
+    """The marker is written by the runner and matched by the parent; the two
+    copies are one text, and no JSON text can start with it."""
+    from app.services import _runner, driver_sandbox
+
+    assert _runner.FAILURE_ANSWER_MARKER == driver_sandbox.FAILURE_ANSWER_MARKER
+    assert _runner.FAILURE_ANSWER_MARKER == "#driver-raised "
 
 
 @pytest.mark.parametrize("case", RUNNER_CASES, ids=lambda c: c.name)
@@ -648,6 +660,39 @@ class Driver:
 """
     result = _run_driver(driver, "login")
     assert _failure_answer(result) == ("Unprintable", "")
+
+
+def test_a_message_utf8_cannot_encode_still_leaves_the_failure_answer():
+    """A message holding a lone surrogate, which UTF-8 cannot encode, is escaped
+    in the failure answer's JSON, so the class name and the message still
+    arrive whole."""
+    driver = """
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        raise ValueError("half a pair: \\ud800 end")
+"""
+    result = _run_driver(driver, "login")
+    assert _failure_answer(result) == ("ValueError", "half a pair: \ud800 end")
+
+
+def test_the_failure_answer_names_a_nested_exception_class_by_its_own_name():
+    """The class is reported by its `__name__`, not its qualified name, so a
+    class defined inside another reads as itself."""
+    driver = """
+class Session:
+    class LoginRefused(Exception):
+        pass
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        raise Session.LoginRefused("refused")
+"""
+    result = _run_driver(driver, "login")
+    assert _failure_answer(result) == ("LoginRefused", "refused")
 
 
 def test_an_answer_json_cannot_encode_is_a_failure_and_never_half_an_answer():

@@ -41,6 +41,10 @@ DEPS_INSTALL_FAILED = "failed"
 ANSWER_MISSING_ERROR = "driver process exited 0 without an answer"
 ANSWER_UNPARSABLE_ERROR = "driver process exited 0 with an answer that is not JSON"
 
+# The first bytes of the runner's failure answer (`_runner.FAILURE_ANSWER_MARKER`,
+# the same text): no JSON text starts with `#`, so no encoded return value does.
+FAILURE_ANSWER_MARKER = "#driver-raised "
+
 # How much of an unparsable answer the log line keeps.
 _LOGGED_ANSWER_CHARS = 1000
 
@@ -578,6 +582,35 @@ def execute_driver_method(
             elapsed_ms = int((time.monotonic() - start) * 1000)
 
             transcript = _read_transcript(transcript_file)
+            # The runner's failure answer on stdout, at status 1 or 0, means a
+            # driver method (or its instantiation, or driver loading inside
+            # the child) raised (issue #840). It travels on the answer
+            # channel, never on stderr, which the driver and every process it
+            # starts share, and it starts with FAILURE_ANSWER_MARKER, which no
+            # encoded return value starts with. The runner exits 1 after
+            # writing it; status 0 beside it means driver code ended the
+            # process between the write and that exit (a thread calling
+            # os._exit(0)), and the run is still the raise it reports, never a
+            # success. Surface only the exception CLASS as 'error' (what a
+            # caller may store or return); the full exception_message rides
+            # along for the caller to LOG, never to persist or return, since it
+            # can carry hosts, paths, or credential-adjacent text. Any other
+            # status, or a stdout that is not one whole failure answer, is
+            # judged below.
+            parsed_exception = (
+                _parse_driver_exception(result.stdout) if result.returncode in (0, 1) else None
+            )
+            if parsed_exception is not None:
+                exception_class, exception_message = parsed_exception
+                return {
+                    "success": False,
+                    "output": None,
+                    "error": driver_raised_text(exception_class),
+                    "exception_class": exception_class,
+                    "exception_message": exception_message,
+                    "duration_ms": elapsed_ms,
+                    "transcript": transcript,
+                }
             if result.returncode == 0:
                 # stdout is the answer channel and carries only the runner's
                 # one JSON document (issue #1701): stray driver output went to
@@ -585,7 +618,8 @@ def execute_driver_method(
                 # whose stdout is empty (a driver that called sys.exit(0) or
                 # os._exit(0) before the runner answered) or is not one JSON
                 # document (something other than the runner wrote to the answer
-                # channel) is a failed run with a fixed error. The answer text
+                # channel, or a failure answer that is not whole) is a failed
+                # run with a fixed error. The answer text
                 # goes to this log line only, and the child's stderr rides on
                 # the 'stderr' key for the caller to log, as on the unstructured
                 # failure below.
@@ -631,33 +665,6 @@ def execute_driver_method(
                         "success": False,
                         "output": None,
                         "error": error,
-                        "duration_ms": elapsed_ms,
-                        "transcript": transcript,
-                    }
-                # Status 1 with the runner's failure answer on stdout means a
-                # driver method (or its instantiation, or driver loading inside
-                # the child) raised (issue #840). The answer travels on the
-                # answer channel, never on stderr, which the driver and every
-                # process it starts share: a helper still writing there after
-                # the runner answered can no longer push the answer out of
-                # place. Surface only the exception CLASS as 'error' (what a
-                # caller may store or return); the full exception_message
-                # rides along for the caller to LOG, never to persist or
-                # return, since it can carry hosts, paths, or
-                # credential-adjacent text. Any other positive status, or a
-                # stdout that is not that one document, is the unstructured
-                # failure below.
-                parsed_exception = (
-                    _parse_driver_exception(result.stdout) if result.returncode == 1 else None
-                )
-                if parsed_exception is not None:
-                    exception_class, exception_message = parsed_exception
-                    return {
-                        "success": False,
-                        "output": None,
-                        "error": driver_raised_text(exception_class),
-                        "exception_class": exception_class,
-                        "exception_message": exception_message,
                         "duration_ms": elapsed_ms,
                         "transcript": transcript,
                     }
@@ -734,27 +741,31 @@ def driver_raised_text(exception_class: str) -> str:
 
 
 def _parse_driver_exception(stdout: str | None) -> tuple[str, str] | None:
-    """Parse _runner.py's failure answer, `{"exception_class": ..., "message": ...}`.
+    """Parse _runner.py's failure answer (issue #840).
 
-    When the driver raises, the runner writes that one JSON document to the
-    answer channel, the child's stdout, and exits 1 (`_runner._entry`). Returns
-    (exception_class, message) when the whole of `stdout` is one JSON object
-    (whitespace around it allowed, as for an answer) whose `exception_class`
-    and `message` are strings; returns None for anything else (empty, not
-    JSON, more than one document, any other value), which tells the caller the
-    failure is unstructured.
+    When the driver raises, the runner writes its failure answer to the answer
+    channel, the child's stdout, and exits 1 (`_runner._entry`):
+    FAILURE_ANSWER_MARKER, then one JSON object
+    `{"exception_class": ..., "message": ...}`, then a newline. Returns
+    (exception_class, message) when the whole of `stdout`, whitespace around it
+    allowed, is the marker followed by one JSON object whose `exception_class`
+    and `message` are strings; returns None for anything else (empty, no
+    marker, not JSON after it, more than one document, any other value).
 
-    The answer channel, not stderr, carries it: stderr is shared with the
-    driver, its threads, and every process it starts, so no line there can be
-    known to be the runner's. A helper process still writing to stderr after
-    the child answered (it runs until the group kill), or a thread writing
-    between the runner's last write and its exit, used to land after a failure
-    line written there and turn a raise into an unstructured exit.
+    The marker is what sets a failure answer apart from an answer: an answer is
+    one JSON document, and no JSON text starts with the marker, so no value a
+    driver method returns is ever read as a raise, and a failure answer is
+    never read as a returned value. The answer channel, not stderr, carries
+    it: stderr is shared with the driver, its threads, and every process it
+    starts, so no line there can be known to be the runner's.
     """
-    if not stdout or not stdout.strip():
+    if not stdout:
+        return None
+    text = stdout.strip()
+    if not text.startswith(FAILURE_ANSWER_MARKER):
         return None
     try:
-        parsed = json.loads(stdout)
+        parsed = json.loads(text[len(FAILURE_ANSWER_MARKER) :])
     except json.JSONDecodeError:
         return None
     if not isinstance(parsed, dict):

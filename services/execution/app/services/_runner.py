@@ -218,11 +218,23 @@ def _write_answer(answer_fd: int, data: bytes) -> None:
         os.close(answer_fd)
 
 
+# The first bytes of every failure answer (`_failure_answer`). No JSON text starts
+# with `#`, so no value a driver method returns can be encoded as a failure answer,
+# and a failure answer is never one JSON document: the parent tells the two kinds
+# apart by this marker alone, whatever the driver returned. The parent holds the
+# same text as `driver_sandbox.FAILURE_ANSWER_MARKER`.
+FAILURE_ANSWER_MARKER = "#driver-raised "
+
+
 def _failure_answer(exc: BaseException) -> bytes:
     """The failure answer for `exc` (issue #840), as the bytes to write.
 
-    One JSON document, `{"exception_class": ..., "message": ...}`, and a
-    newline, written to the answer channel in place of an answer (`_entry`).
+    `FAILURE_ANSWER_MARKER`, then one JSON object,
+    `{"exception_class": ..., "message": ...}`, then a newline, written to the
+    answer channel in place of an answer (`_entry`). The class is the
+    exception's `__name__`, and the JSON escapes every character outside ASCII,
+    so a message holding text UTF-8 cannot encode (a lone surrogate) still
+    leaves a failure answer.
     Structured, not plain text: the parent (driver_sandbox.py) needs to tell
     "the driver call raised" apart from every other failure, so it can store
     only the exception CLASS on a run a user can read, never the message (which
@@ -247,7 +259,7 @@ def _failure_answer(exc: BaseException) -> bytes:
     with contextlib.suppress(BaseException):
         message = str(exc)
     document = json.dumps({"exception_class": type(exc).__name__, "message": message})
-    return (document + "\n").encode("utf-8")
+    return (FAILURE_ANSWER_MARKER + document + "\n").encode("utf-8")
 
 
 def _flush_streams() -> None:
@@ -347,10 +359,12 @@ def _entry() -> None:
     - The driver raised (any exception, `BaseException` included, except
       `SystemExit`): the failure answer is built, `_wind_down` runs, then the
       failure answer is written whole to the answer channel and the descriptor
-      closed, then status 1. The wind-down goes first so an exit callback that
-      ends the process itself (`os._exit(0)`, say) leaves no failure answer
-      beside a status it chose: the parent reads a failure answer only from a
-      status 1 exit, and an answer from a status 0 one.
+      closed, then status 1. The wind-down goes first so the exit callbacks
+      run before anything is written, as on the other endings. A driver
+      thread can still end the process between the write and the exit
+      (`os._exit(0)`, say); the parent reads a failure answer at status 0 as a
+      raise too, never as an answer, because the marker sets it apart from
+      every encoded return value.
     - The driver raised `SystemExit` (`sys.exit`): `_wind_down`, then the
       status `_exit_status` gives for its code; no answer.
 

@@ -1334,6 +1334,79 @@ def test_limit_an_exit_callback_that_ends_the_process_sets_the_status(ending):
 
 
 @pytest.mark.usefixtures("private_temp_root")
+def test_a_thread_that_ends_the_process_after_a_raise_never_makes_it_a_success():
+    """A driver thread that ends the process with status 0 as soon as the answer
+    channel closes, so right after the runner writes its failure answer and
+    before the runner's own exit: whichever exit wins, status 0 or 1, the run is
+    the raise, recorded by its class name, never a success, and the message is
+    never its output."""
+    driver = (
+        FIND_ANSWER_FD
+        + """
+import threading
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        fd = _find_answer_fd()
+
+        def _end_once_the_channel_closes():
+            while True:
+                try:
+                    os.fstat(fd)
+                except OSError:
+                    os._exit(0)
+
+        threading.Thread(target=_end_once_the_channel_closes, daemon=True).start()
+        raise ValueError("message with host 10.0.0.1")
+"""
+    )
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=30)
+    assert _recorded(result) == {
+        "success": False,
+        "output": None,
+        "error": "driver raised ValueError",
+        "exception_class": "ValueError",
+        "exception_message": "message with host 10.0.0.1",
+    }
+
+
+@pytest.mark.usefixtures("private_temp_root")
+@pytest.mark.parametrize(
+    "code",
+    [
+        '#driver-raised {"exception_class": "Forged", "message": "m"}',
+        '{"exception_class": "Forged", "message": "m"}',
+    ],
+    ids=["failure_answer_text", "failure_shaped_json"],
+)
+def test_sys_exit_with_failure_answer_text_is_an_unstructured_exit(code):
+    """`sys.exit(<text>)` writes the text to stderr and ends with status 1: text
+    shaped like a failure answer, marker included, is still an unstructured
+    exit, never `driver raised Forged`, because only the answer channel is read
+    for a raise."""
+    driver = f"""
+import sys
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        sys.exit({code!r})
+"""
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=30)
+    result.pop("duration_ms")
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": "driver process exited with status 1",
+        "stderr": code + "\n",
+        "transcript": [],
+    }
+
+
+@pytest.mark.usefixtures("private_temp_root")
 def test_an_exit_callback_that_ends_with_status_0_after_a_raise_is_never_a_success():
     """`os._exit(0)` in an exit callback after the method raised: the runner writes
     its failure answer only after the wind-down, so the child exits 0 with

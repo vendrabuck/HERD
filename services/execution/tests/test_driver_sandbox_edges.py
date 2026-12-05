@@ -319,12 +319,22 @@ def test_unstructured_failure_never_stores_raw_stderr_as_error(monkeypatch):
     assert "exception_class" not in result
 
 
-_NETMIKO_FAILURE = json.dumps(
+_MARKER = "#driver-raised "
+
+_NETMIKO_FAILURE = _MARKER + json.dumps(
     {
         "exception_class": "NetmikoTimeoutException",
         "message": "TCP connection to device failed: 10.9.9.9:22 user admin",
     }
 )
+
+_RAISED_NETMIKO = {
+    "success": False,
+    "output": None,
+    "error": "driver raised NetmikoTimeoutException",
+    "exception_class": "NetmikoTimeoutException",
+    "exception_message": "TCP connection to device failed: 10.9.9.9:22 user admin",
+}
 
 # What a network driver that cannot reach its device leaves on stderr: a warning and
 # library log records, and a reader thread's or helper's text that can come after
@@ -336,85 +346,157 @@ _NOISY_STDERR = (
 )
 
 
+def _child(returncode: int, stdout: str, stderr: str):
+    class _Ended:
+        pass
+
+    _Ended.returncode, _Ended.stdout, _Ended.stderr = returncode, stdout, stderr
+    return _Ended()
+
+
+def _recorded_by_the_sandbox(monkeypatch, returncode: int, stdout: str, stderr: str) -> dict:
+    monkeypatch.setattr(
+        driver_sandbox, "_run_child", lambda *a, **kw: _child(returncode, stdout, stderr)
+    )
+    result = execute_driver_method(_make_driver_dir(VALID_DRIVER), "login", {}, timeout=10)
+    result.pop("duration_ms")
+    assert result.pop("transcript") == []
+    return result
+
+
 @pytest.mark.parametrize(
     "stderr",
     ["", _NOISY_STDERR, _NOISY_STDERR + _NETMIKO_FAILURE.replace("Netmiko", "Spoofed") + "\n"],
-    ids=["quiet", "noisy", "noise_ending_in_another_structured_line"],
+    ids=["quiet", "noisy", "noise_ending_in_another_failure_answer"],
 )
 def test_a_raise_is_read_from_the_failure_answer_whatever_stderr_holds(monkeypatch, stderr):
     """The realistic failure: a network driver cannot reach its device and raises.
     The class name comes from the runner's failure answer on stdout, and the
     message rides along for the log only, whatever stderr holds, text a helper
-    wrote last and a structured line included: stderr is never parsed."""
-    driver_dir = _make_driver_dir(VALID_DRIVER)
+    wrote last and a failure answer included: stderr is never parsed."""
+    result = _recorded_by_the_sandbox(monkeypatch, 1, _NETMIKO_FAILURE + "\n", stderr)
+    assert result == _RAISED_NETMIKO
 
-    class _Failed:
-        returncode = 1
-        stdout = _NETMIKO_FAILURE + "\n"
 
-    _Failed.stderr = stderr
-    monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: _Failed())
-    result = execute_driver_method(driver_dir, "login", {}, timeout=10)
-    result.pop("duration_ms")
-    assert result == {
+_A_RETURNED_VALUE = {"success": True, "detail": "ok"}
+_RETURNED_FAILURE_SHAPE = {"exception_class": "ValueError", "message": "returned, not raised"}
+_RETURNED_WITH_THE_MARKER_KEY = {_MARKER: {"exception_class": "ValueError", "message": "m"}}
+_RETURNED_MARKER_TEXT = _MARKER + json.dumps({"exception_class": "ValueError", "message": "m"})
+
+# What the answer channel can hold. The returned values are as the runner encodes
+# them: one JSON document and a newline.
+_ANSWERS = {
+    "returned_value": json.dumps(_A_RETURNED_VALUE) + "\n",
+    "failure_answer": _NETMIKO_FAILURE + "\n",
+    "returned_dict_shaped_like_a_failure": json.dumps(_RETURNED_FAILURE_SHAPE) + "\n",
+    "returned_dict_holding_the_marker_key": json.dumps(_RETURNED_WITH_THE_MARKER_KEY) + "\n",
+    "returned_string_starting_with_the_marker": json.dumps(_RETURNED_MARKER_TEXT) + "\n",
+    "empty": "",
+    "not_json": "plain text\n",
+    "returned_value_then_other_bytes": json.dumps(_A_RETURNED_VALUE) + "\ntrailing",
+    "failure_answer_then_other_bytes": _NETMIKO_FAILURE + "\ntrailing",
+    "other_text_then_failure_answer": "noise\n" + _NETMIKO_FAILURE + "\n",
+}
+
+_STDERR = "a warning\n"
+
+
+def _succeeded(output) -> dict:
+    return {"success": True, "output": output, "error": None, "stderr": _STDERR}
+
+
+def _failed_exit_zero(error: str) -> dict:
+    return {"success": False, "output": None, "error": error, "stderr": _STDERR}
+
+
+def _unstructured(status: int) -> dict:
+    return {
         "success": False,
         "output": None,
-        "error": "driver raised NetmikoTimeoutException",
-        "exception_class": "NetmikoTimeoutException",
-        "exception_message": "TCP connection to device failed: 10.9.9.9:22 user admin",
-        "transcript": [],
+        "error": f"driver process exited with status {status}",
+        "stderr": _STDERR,
     }
 
 
+# What the sandbox records for each answer, by exit status. Status 0: a failure
+# answer is the raise it reports, never a success; any other whole JSON document is
+# the returned value, whatever it holds. Status 1: only a failure answer is a raise.
+# Status 2 and 3: every answer is an unstructured exit.
+_RECORDED = {
+    0: {
+        "returned_value": _succeeded(_A_RETURNED_VALUE),
+        "failure_answer": _RAISED_NETMIKO,
+        "returned_dict_shaped_like_a_failure": _succeeded(_RETURNED_FAILURE_SHAPE),
+        "returned_dict_holding_the_marker_key": _succeeded(_RETURNED_WITH_THE_MARKER_KEY),
+        "returned_string_starting_with_the_marker": _succeeded(_RETURNED_MARKER_TEXT),
+        "empty": _failed_exit_zero(driver_sandbox.ANSWER_MISSING_ERROR),
+        "not_json": _failed_exit_zero(driver_sandbox.ANSWER_UNPARSABLE_ERROR),
+        "returned_value_then_other_bytes": _failed_exit_zero(
+            driver_sandbox.ANSWER_UNPARSABLE_ERROR
+        ),
+        "failure_answer_then_other_bytes": _failed_exit_zero(
+            driver_sandbox.ANSWER_UNPARSABLE_ERROR
+        ),
+        "other_text_then_failure_answer": _failed_exit_zero(driver_sandbox.ANSWER_UNPARSABLE_ERROR),
+    },
+    1: {answer: _unstructured(1) for answer in _ANSWERS} | {"failure_answer": _RAISED_NETMIKO},
+    2: {answer: _unstructured(2) for answer in _ANSWERS},
+    3: {answer: _unstructured(3) for answer in _ANSWERS},
+}
+
+
+@pytest.mark.parametrize("answer", list(_ANSWERS))
+@pytest.mark.parametrize("status", list(_RECORDED))
+def test_what_each_exit_status_and_answer_records(monkeypatch, caplog, status, answer):
+    """Every exit status the runner can end with against every kind of answer the
+    channel can hold: a raise is never recorded as a success, a returned value
+    is never recorded as a raise, and nothing of a failure answer's message
+    reaches `output` or `error`."""
+    caplog.set_level(logging.ERROR, logger="app.services.driver_sandbox")
+    result = _recorded_by_the_sandbox(monkeypatch, status, _ANSWERS[answer], _STDERR)
+    assert result == _RECORDED[status][answer]
+    assert "10.9.9.9" not in json.dumps({k: result[k] for k in ("output", "error")})
+
+
 @pytest.mark.parametrize(
-    "returncode, stdout, stderr",
-    [
-        (1, "", _NOISY_STDERR + _NETMIKO_FAILURE + "\n"),
-        (3, _NETMIKO_FAILURE + "\n", ""),
-        (2, _NETMIKO_FAILURE + "\n", ""),
-        (1, "noise\n" + _NETMIKO_FAILURE + "\n", ""),
-    ],
-    ids=[
-        "structured_line_on_stderr_only",
-        "failure_answer_with_status_3",
-        "failure_answer_with_status_2",
-        "failure_answer_behind_other_text",
-    ],
+    "stderr",
+    [_NETMIKO_FAILURE + "\n", json.dumps(_RETURNED_FAILURE_SHAPE) + "\n"],
+    ids=["failure_answer", "failure_shaped_json"],
 )
-def test_a_failure_answer_counts_only_as_the_whole_stdout_of_a_status_1_exit(
-    monkeypatch, returncode, stdout, stderr
-):
-    """The runner writes its failure answer and exits 1, nothing else: a failure
-    shaped line on stderr, a failure answer with another status, or one behind
-    other text on stdout is an unstructured exit, its class never stored."""
-    driver_dir = _make_driver_dir(VALID_DRIVER)
-
-    class _Failed:
-        pass
-
-    _Failed.returncode, _Failed.stdout, _Failed.stderr = returncode, stdout, stderr
-    monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: _Failed())
-    result = execute_driver_method(driver_dir, "login", {}, timeout=10)
-    assert result["success"] is False
-    assert result["error"] == f"driver process exited with status {returncode}"
-    assert "exception_class" not in result
-    assert result["stderr"] == (stderr or stdout)
+def test_a_failure_answer_on_stderr_alone_is_an_unstructured_exit(monkeypatch, stderr):
+    """A status 1 exit with nothing on stdout and stderr that is exactly a failure
+    answer (as `sys.exit(<that text>)` leaves it) is an unstructured exit: stderr
+    is never read for a raise, whole or by its last line."""
+    result = _recorded_by_the_sandbox(monkeypatch, 1, "", stderr)
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": "driver process exited with status 1",
+        "stderr": stderr,
+    }
 
 
 def test_parser_reads_only_one_whole_failure_answer():
     from app.services.driver_sandbox import _parse_driver_exception
 
-    answer = json.dumps({"exception_class": "ValueError", "message": "bad"})
+    document = json.dumps({"exception_class": "ValueError", "message": "bad"})
+    answer = _MARKER + document
     assert _parse_driver_exception(answer) == ("ValueError", "bad")
     assert _parse_driver_exception(answer + "\n") == ("ValueError", "bad")
     assert _parse_driver_exception(" \n" + answer + "\n\t\n") == ("ValueError", "bad")
-    # Anything but that one document is not the runner's failure answer.
+    # Anything but the marker and that one object is not the runner's failure answer.
+    assert _parse_driver_exception(document) is None
+    assert _parse_driver_exception(document + "\n") is None
     assert _parse_driver_exception("noise\n" + answer + "\n") is None
     assert _parse_driver_exception(answer + "\ntrailing noise") is None
     assert _parse_driver_exception(answer + "\n" + answer + "\n") is None
-    assert _parse_driver_exception(json.dumps(["ValueError", "bad"])) is None
-    assert _parse_driver_exception(json.dumps({"exception_class": "ValueError"})) is None
-    assert _parse_driver_exception(json.dumps({"exception_class": 1, "message": "m"})) is None
+    assert _parse_driver_exception(_MARKER + json.dumps(["ValueError", "bad"])) is None
+    assert _parse_driver_exception(_MARKER + json.dumps({"exception_class": "ValueError"})) is None
+    assert (
+        _parse_driver_exception(_MARKER + json.dumps({"exception_class": 1, "message": "m"}))
+        is None
+    )
+    assert _parse_driver_exception(_MARKER.strip()) is None
     assert _parse_driver_exception("   \n") is None
     assert _parse_driver_exception("") is None
     assert _parse_driver_exception(None) is None
