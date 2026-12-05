@@ -19,10 +19,14 @@ own reveal routes return it, see below).
   service binds at the next delivery and the cleartext lives only in memory
   while one delivery is signed.
 - `delete_signing_key` removes it through `DELETE /internal/secrets/{id}` with
-  `INTERNAL_API_TOKEN` and `managed_by=integration`. A 404 counts as removed; a 409
-  whose detail is `secret_in_use` (a hypervisor was pointed at the key before it was
-  marked managed, OPS-SECRET-13) is SigningKeyInUse; any other 409 (the secret is not
-  managed by this service) is SigningKeyStoreError.
+  `INTERNAL_API_TOKEN` and `managed_by=integration`. A 404 counts as removed only when
+  its body is the secrets service's own answer for an unknown id, `{"detail": "Secret
+  not found"}` (OPS-SECRET-23); any other 404 (a secrets service that has no such
+  route answers the framework's `Not Found`) is SigningKeyStoreError, so the
+  subscription is never deleted while its key may still exist. A 409 whose detail is
+  `secret_in_use` (a hypervisor was pointed at the key before it was marked managed,
+  OPS-SECRET-13) is SigningKeyInUse; any other 409 (the secret is not managed by this
+  service) is SigningKeyStoreError.
 
 The stored key is a managed secret: an admin sees it in the secrets service's list,
 with its `managed_by`, but its admin reveal, replace, and delete answer 409, and
@@ -50,6 +54,9 @@ SIGNING_KEY_NAME_PREFIX = "webhook-signing-key-"
 # The name this service manages its secrets under (issue #1650): one of the
 # secrets service's fixed `ManagedBy` names.
 MANAGED_BY = "integration"
+# The secrets service's detail for an id it does not hold (OPS-SECRET-23): the one 404
+# a delete takes as "already removed".
+SECRET_NOT_FOUND_DETAIL = "Secret not found"
 SECRETS_TIMEOUT_SECONDS = 10.0
 KEY_STORE_UNAVAILABLE_DETAIL = "Secrets service unavailable"
 MISSING_TOKEN_MESSAGE = "INTERNAL_API_TOKEN is not configured"
@@ -195,6 +202,15 @@ async def store_signing_key(subscription_id: uuid.UUID, key: str) -> uuid.UUID:
     raise failure
 
 
+def _is_secret_not_found(resp: httpx.Response) -> bool:
+    """Whether a 404 is the secrets service's own answer for an unknown id."""
+    try:
+        body = read_json_body(resp, expect=dict)
+    except UpstreamBodyUnusable:
+        return False
+    return body.get("detail") == SECRET_NOT_FOUND_DETAIL
+
+
 def _is_in_use_refusal(resp: httpx.Response) -> bool:
     """Whether a 409 is the reference check's `secret_in_use` (OPS-SECRET-13)."""
     try:
@@ -207,9 +223,9 @@ def _is_in_use_refusal(resp: httpx.Response) -> bool:
 
 async def delete_signing_key(key_id: uuid.UUID) -> None:
     """Remove the key from the secrets service as the service that manages it.
-    A 204 or a 404 (already gone) returns; a 409 `secret_in_use` raises
-    SigningKeyInUse; anything else, another 409 included, raises
-    SigningKeyStoreError."""
+    A 204, or a 404 whose detail is `Secret not found` (already gone), returns; a
+    409 `secret_in_use` raises SigningKeyInUse; anything else, another 404 or 409
+    included, raises SigningKeyStoreError."""
     failure: SigningKeyStoreError | None = None
     try:
         resp = await call_service(
@@ -230,5 +246,9 @@ async def delete_signing_key(key_id: uuid.UUID) -> None:
         if _is_in_use_refusal(resp):
             raise SigningKeyInUse("HTTP 409")
         raise SigningKeyStoreError("HTTP 409, not managed here")
-    if resp.status_code not in (204, 404):
+    if resp.status_code == 404:
+        if _is_secret_not_found(resp):
+            return
+        raise SigningKeyStoreError("HTTP 404, not the secrets not-found answer")
+    if resp.status_code != 204:
         raise SigningKeyStoreError(f"HTTP {resp.status_code}")

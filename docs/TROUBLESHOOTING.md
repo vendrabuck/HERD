@@ -1025,6 +1025,52 @@ Expected gating, not an outage: no grant on the secret returns 404, a `view`
 grant returns metadata but 403 on `/value` (plaintext needs `manage`). See the
 secrets matrix in [ROLES.md](ROLES.md).
 
+### Reveal, update, or delete answers 409 `This secret is managed by the integration service; ...`
+
+The secret is a webhook signing key, which the integration service manages
+(`managed_by` is `integration` in `GET /api/secrets/secrets`). No admin route reveals,
+replaces, or deletes it. Deleting the webhook (`DELETE /api/v1/webhooks/{id}`) removes
+its key; to replace a key, delete the webhook and register it again.
+
+### Log action `webhook_signing_key_orphaned`
+
+A webhook registration stored its signing key, and then its subscription row could not
+be written, or whether it was written could not be read. The key was kept. The log line
+names the subscription id, the key's secret id and name, and the command that removes
+it. The admin delete refuses the key with the managed 409 above; only the internal
+delete removes it.
+
+1. As an admin, check the subscription: `GET /api/v1/webhooks/<subscription id>`. If it
+   exists, keep the key: removing it fails every delivery to that subscription.
+2. If the answer is 404, remove the key with the internal token (`INTERNAL_API_TOKEN`
+   from `.env`), through the gateway (`GW` is the address users browse to):
+
+   ```bash
+   curl -sS -X DELETE "$GW/api/secrets/internal/secrets/<secret id>?managed_by=integration" -H "X-Internal-Token: $INTERNAL_API_TOKEN"
+   ```
+
+   A 204 removed it; a 404 `Secret not found` means it was already gone.
+
+A line from a release before the key was managed names only the secret; find its id by
+name in `GET /api/secrets/secrets`, which lists managed secrets with their names and
+`managed_by`.
+
+### A webhook delete answers 503 `Secrets service unavailable`
+
+The signing key could not be removed, so the subscription was kept (log action
+`webhook_signing_key_delete_failed`, with a fixed reason). Besides an unreachable
+secrets service or inventory (the secrets delete asks inventory whether a hypervisor
+uses the key), two reasons are upgrade states:
+
+- `HTTP 404, not the secrets not-found answer`: the secrets service runs a release
+  without the internal delete. Upgrade it (and run `make migrate-secrets`), then delete
+  again.
+- `HTTP 409, not managed here`: the key's secret is not marked as managed by
+  integration (a row changed by hand, or created by an admin while an older release
+  ran after a downgrade). Delete that secret with the admin delete
+  (`DELETE /api/secrets/secrets/<secret id>`), then delete the webhook again; the
+  secrets service then answers `Secret not found`, which counts as removed.
+
 ## Migrations and database volumes
 
 ### `make migrate` fails with "already exists", or a route 500s on a column that is in the code

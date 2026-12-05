@@ -178,9 +178,11 @@ async def _settle_unwritten_registration(
         logger.error(
             "Webhook registration failed after its signing key was stored, and whether "
             "the subscription was written could not be read (%s); the key is kept. If no "
-            "subscription %s exists, delete the secret named %s",
+            "subscription %s exists, remove the key with DELETE /internal/secrets/%s"
+            "?managed_by=integration and the internal token (the secret named %s)",
             type(exc).__name__,
             subscription_id,
+            key_id,
             signing_key_name(subscription_id),
             extra={"action": "webhook_signing_key_orphaned", "webhook_id": str(subscription_id)},
         )
@@ -203,8 +205,10 @@ async def _remove_orphaned_key(subscription_id: uuid.UUID, key_id: uuid.UUID):
     except SigningKeyStoreError as exc:
         logger.error(
             "Webhook registration failed after its signing key was stored, and the key "
-            "could not be removed (%s); delete the secret named %s",
+            "could not be removed (%s); remove it with DELETE /internal/secrets/%s"
+            "?managed_by=integration and the internal token (the secret named %s)",
             exc.reason,
+            key_id,
             signing_key_name(subscription_id),
             extra={"action": "webhook_signing_key_orphaned", "webhook_id": str(subscription_id)},
         )
@@ -295,11 +299,12 @@ async def delete_webhook(
 
     The key is removed from the secrets service first (issue #1106), through the
     internal route with INTERNAL_API_TOKEN as the service that manages it (issue
-    #1650); a key the secrets service no longer has counts as removed. When the
+    #1650); a key the secrets service no longer has (its 404 `Secret not found`, and
+    no other 404) counts as removed. When the
     secrets service refuses because a hypervisor references the key (its 409
     `secret_in_use`, OPS-SECRET-13), the answer is 409 with fixed wording; when it
-    cannot remove it for any other reason (unreachable, or any answer but 204, 404,
-    or that 409), the answer is 503.
+    cannot remove it for any other reason (unreachable, or any answer but 204, that
+    404, or that 409), the answer is 503.
     Either way nothing is deleted, so a subscription is never deleted while its
     key stays behind. The secrets service's own delete asks inventory whether a
     hypervisor references the secret (OPS-SECRET-14), so an unreachable inventory

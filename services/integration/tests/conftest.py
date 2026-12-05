@@ -37,11 +37,14 @@ class FakeSecretsService:
     of `signing_keys.call_service` for every test. It keeps the real service's
     answers, each 403 without the configured internal token: `POST
     /internal/secrets` (201 with the new id, 409 on a taken name, 422 unless
-    `managed_by` is `integration`), `GET /internal/secrets/{id}/value` (404 for an
+    `managed_by` is `integration` and the secret has that manager's shape: a name
+    starting with `webhook-signing-key-`, type `token`, data with exactly the key
+    `hmac_key`), `GET /internal/secrets/{id}/value` (404 `Secret not found` for an
     unknown id, else `{id, name, data, managed_by}`), and `DELETE
     /internal/secrets/{id}` (422 unless the `managed_by` parameter is
-    `integration`, 404 for an unknown id, 409 `secret_in_use` for a key named in
-    `in_use`, 409 not-managed for a key named in `unmanaged`, else 204).
+    `integration`, 404 `Secret not found` for an unknown id, 409 `secret_in_use`
+    for a key named in `in_use`, 409 not-managed for a key named in `unmanaged`,
+    else 204).
 
     `down` names methods that raise `httpx.ConnectError`; `answer` maps a method to
     a status code (and optional raw body) answered instead; `failing_reads` names
@@ -86,7 +89,13 @@ class FakeSecretsService:
         if not isinstance(auth, InternalTokenAuth) or auth.token != settings.internal_api_token:
             return httpx.Response(403, json={"detail": "Invalid internal token"}, request=request)
         if method == "POST" and path == "/internal/secrets":
-            if json_body.get("managed_by") != "integration":
+            shaped = (
+                json_body.get("managed_by") == "integration"
+                and json_body.get("name", "").startswith("webhook-signing-key-")
+                and json_body.get("type") == "token"
+                and set(json_body.get("data", {})) == {"hmac_key"}
+            )
+            if not shaped:
                 return httpx.Response(422, json={"detail": []}, request=request)
             if json_body["name"] in self.names.values():
                 return httpx.Response(409, json={"detail": "taken"}, request=request)
