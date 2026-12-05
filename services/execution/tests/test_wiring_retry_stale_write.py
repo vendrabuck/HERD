@@ -143,12 +143,12 @@ def _patches(driver_side_effect):
 
     stack = ExitStack()
     for p in [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
         ),
         patch(
-            "app.services.nats_consumer._fetch_latest_config", new=AsyncMock(side_effect=_config)
+            "app.services.wiring.upstream._fetch_latest_config", new=AsyncMock(side_effect=_config)
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch(

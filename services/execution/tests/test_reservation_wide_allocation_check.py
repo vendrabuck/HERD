@@ -201,13 +201,19 @@ class _Upstreams:
         if inventory:
             stack.enter_context(
                 patch(
-                    "app.services.nats_consumer._fetch_device",
+                    "app.services.wiring.upstream._fetch_device",
                     new=AsyncMock(side_effect=self._device),
                 )
             )
             stack.enter_context(
                 patch(
                     "app.services.nats_consumer._fetch_template",
+                    new=AsyncMock(side_effect=self._template),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "app.services.wiring.upstream._fetch_template",
                     new=AsyncMock(side_effect=self._template),
                 )
             )
