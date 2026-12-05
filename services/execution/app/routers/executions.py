@@ -38,12 +38,14 @@ from app.services.driver_loader import (
     load_driver,
 )
 from app.services.execution_service import (
+    STATUS_UNREACHABLE_ERROR,
     fetch_device,
     fetch_template,
     get_execution_run,
     list_command_log,
     list_execution_runs,
     run_driver_action,
+    status_output_says_unreachable,
 )
 from app.services.l1_assignment_service import (
     all_assignments_for_reservation,
@@ -392,11 +394,20 @@ async def device_check(
     _: None = Depends(_require_internal_token),
     db: AsyncSession = Depends(get_db),
 ):
-    """Trigger a status check on a device. Internal token auth."""
+    """Trigger a status check on a device. Internal token auth.
+
+    The answer's `status` is the check's verdict on the device. It is the
+    status run's own status and error, except when that run ended `SUCCESS`
+    and its stored output says the device is unreachable
+    (`status_output_says_unreachable`, the health poll's reading, issue #1702):
+    then the answer is `FAILED` with the fixed `STATUS_UNREACHABLE_ERROR`, and
+    the run row stays `SUCCESS`. `run_id` and `output` are the status run's
+    either way.
+    """
     device_data = await fetch_device(body.device_id)
     template_data = await fetch_template(device_data["template_id"])
 
-    # Execute login -> status -> logout
+    # Execute login, then status, then logout.
     login_run = await run_driver_action(db, device_data, template_data, "login", body.user_id)
     if login_run.status != "SUCCESS":
         return DeviceCheckResponse(
@@ -410,6 +421,14 @@ async def device_check(
 
     await run_driver_action(db, device_data, template_data, "logout", body.user_id)
 
+    if status_run.status == "SUCCESS" and status_output_says_unreachable(status_run.output):
+        return DeviceCheckResponse(
+            run_id=status_run.id,
+            device_id=body.device_id,
+            status="FAILED",
+            output=status_run.output,
+            error=STATUS_UNREACHABLE_ERROR,
+        )
     return DeviceCheckResponse(
         run_id=status_run.id,
         device_id=body.device_id,

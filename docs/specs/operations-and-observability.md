@@ -1289,9 +1289,12 @@ INV-POLL-3); the event in section 6.
   `output` (#1694). The run itself stays `SUCCESS` with that output (CFG-RUNSTATE-4). No
   stored output, text that is not JSON, JSON that is not an object, and an object with
   no `reachable` key in either place keep the run's verdict, so a driver that never
-  reports reachability is judged by the run alone. \
-  Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`, `_status_output_says_unreachable`, `SYSTEM_POLL_USER_ID`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_fire_poll_login_failure_marks_unreachable`, `test_fire_poll_status_success_marks_healthy`, `test_fire_poll_status_non_success_marks_degraded`, `test_fire_poll_logout_failure_does_not_mask_outcome`, `test_fire_poll_fetch_device_failure_marks_unreachable`, `test_fire_poll_driver_result_status_failure_marks_degraded`, `test_fire_poll_driver_result_login_failure_marks_unreachable`, `test_fire_poll_status_reachable_false_marks_degraded`, `test_fire_poll_status_falsy_reachable_fails_poll`, `test_fire_poll_status_without_falsy_reachable_stays_healthy`, `test_fire_poll_status_output_that_does_not_decode_stays_healthy`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
+  reports reachability is judged by the run alone. Only the `status` answer is read: a
+  `login` or `logout` answer holding a falsy `reachable` changes nothing. The reading is
+  one public predicate, `status_output_says_unreachable`, which the device check
+  applies too (OPS-HEALTH-9, #1702). \
+  Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`, `SYSTEM_POLL_USER_ID`); `services/execution/app/services/execution_service.py` (`status_output_says_unreachable`) \
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_status_output_says_unreachable_table`); `services/execution/tests/test_health_scheduler.py` (`test_fire_poll_login_failure_marks_unreachable`, `test_fire_poll_status_success_marks_healthy`, `test_fire_poll_status_non_success_marks_degraded`, `test_fire_poll_logout_failure_does_not_mask_outcome`, `test_fire_poll_fetch_device_failure_marks_unreachable`, `test_fire_poll_driver_result_status_failure_marks_degraded`, `test_fire_poll_driver_result_login_failure_marks_unreachable`, `test_fire_poll_status_reachable_false_marks_degraded`, `test_fire_poll_status_falsy_reachable_fails_poll`, `test_fire_poll_status_without_falsy_reachable_stays_healthy`, `test_fire_poll_status_output_that_does_not_decode_stays_healthy`, `test_fire_poll_reads_reachability_on_the_status_run_only`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
 - **OPS-POLL-8.** A failed poll adds one to `consecutive_failures` and a successful one
   resets it to zero; the row records the status, the last run id, and the poll time, and
   a missing row is created. \
@@ -1424,17 +1427,26 @@ check one device now, through the same login, status, and logout sequence a poll
   answers 200 with `status` `FAILED`, the login run's id, and the login run's `error`,
   and runs neither `status` nor `logout`. \
   Enforced in: `services/execution/app/routers/executions.py` (`device_check`) \
-  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_login_failure`); `services/execution/tests/test_router_direct.py` (`test_device_check_login_failure_short_circuits`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_login_failure_short_circuits`)
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_login_failure`, `test_device_check_login_failure_short_circuits_before_status`); `services/execution/tests/test_router_direct.py` (`test_device_check_login_failure_short_circuits`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_login_failure_short_circuits`)
 - **OPS-HEALTH-9.** After a successful login the check runs `status` and then `logout`
-  and answers 200 with the status run's id, `status`, `output`, and `error`; the logout
-  run's outcome is not reported. \
-  Enforced in: `services/execution/app/routers/executions.py` (`device_check`) \
-  Pinned by: `services/execution/tests/test_router_direct.py` (`test_device_check_status_success_path`); `services/execution/tests/test_api_endpoints.py` (`test_device_check_success`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_success`)
+  and answers 200 with the status run's id and `output`, and a `status` and `error` that
+  are the check's verdict on the device; the logout run's outcome is not reported. The
+  verdict is the status run's own `status` and `error`, except when that run ended
+  `SUCCESS` and its stored output says the device is unreachable by the poll's reading
+  (OPS-POLL-7, the one predicate `status_output_says_unreachable`): then the answer is
+  `status` `FAILED` with the fixed `error` `device reported unreachable`, never the
+  driver's own text, while the run row stays `SUCCESS` with no error (#1702). A status
+  run that ended `FAILED` or `TIMEOUT` answers its own status and error even when its
+  output also says unreachable. A `POST /execute` or a retry of a `status` run reports
+  the run, not this verdict (CFG-RUNSTATE-4). \
+  Enforced in: `services/execution/app/routers/executions.py` (`device_check`); `services/execution/app/services/execution_service.py` (`status_output_says_unreachable`, `STATUS_UNREACHABLE_ERROR`) \
+  Pinned by: `services/execution/tests/test_router_direct.py` (`test_device_check_status_success_path`, `test_device_check_unreachable_output_verdict`); `services/execution/tests/test_api_endpoints.py` (`test_device_check_success`, `test_device_check_verdict_follows_the_shared_predicate`, `test_device_check_status_run_that_failed_keeps_its_own_verdict`, `test_device_check_reads_reachability_on_the_status_run_only`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_success`); `tests/integration/test_device_check_internal_fetch.py` (`test_device_check_answers_failed_when_status_says_unreachable`)
 - **OPS-HEALTH-10.** The check writes only execution run rows, one per action it ran,
   with no reservation; it neither reads nor writes the device's health status row, so
-  the badge and the poll schedule do not change, and it stages no event. \
+  the badge and the poll schedule do not change, and it stages no event; a `FAILED`
+  verdict from an unreachable answer (OPS-HEALTH-9) is not a failed poll. \
   Enforced in: `services/execution/app/routers/executions.py` (`device_check`) \
-  Pinned by: none
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_writes_no_health_row_and_stages_no_event`)
 
 **Out of scope.** Health history: each poll's driver runs are the history
 (`device-configuration.md`).
@@ -2675,5 +2687,4 @@ None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REP
 - OPS-SET-9: settings read once at import.
 - OPS-OUTBOX-14: the relay does not republish an acknowledged event.
 - OPS-NATS-13: JetStream store durability under `make prod`.
-- OPS-HEALTH-10: the device check writes no health status row and stages no event.
 - OPS-NATS-15: reservations' declaration of `HERD_RESERVATIONS`.

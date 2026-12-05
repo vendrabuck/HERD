@@ -10,6 +10,8 @@ Covers:
 - run_driver_action driver-result gating (issue #370): a returned
   {"success": False} records FAILED with the output preserved; a bare-data
   output without a success key stays SUCCESS.
+- status_output_says_unreachable (issues #1694, #1702): the one reading of an
+  unreachable `status` answer, on its whole truth table.
 - run_driver_action "Starting driver execution" log line (issue #872
   follow-up): method_kwargs values never reach the log, only the key names.
 """
@@ -29,6 +31,7 @@ from app.services.execution_service import (
     insert_command_log,
     list_execution_runs,
     run_driver_action,
+    status_output_says_unreachable,
 )
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -46,6 +49,7 @@ from tests._driver_audit import (
     run_input_params,
     utc,
 )
+from tests._status_unreachable_cases import CASES
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -318,6 +322,18 @@ async def test_run_driver_action_bare_data_output_stays_success(db, monkeypatch)
     run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
     assert run.status == "SUCCESS"
     assert run.error is None
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda c: c.id)
+def test_status_output_says_unreachable_table(case):
+    """The one predicate for an unreachable `status` answer, on its whole table.
+
+    The health poll (OPS-POLL-7) and the device check (OPS-HEALTH-9) both read
+    a `status` run through this function (issue #1702); the table lives in
+    tests/_status_unreachable_cases.py so the device-check tests drive the same
+    rows through the API.
+    """
+    assert status_output_says_unreachable(case.stored) is case.unreachable
 
 
 @pytest.mark.asyncio
