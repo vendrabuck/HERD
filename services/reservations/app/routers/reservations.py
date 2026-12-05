@@ -95,14 +95,14 @@ ReservationSortDir = Literal["asc", "desc"]
 
 
 def _as_utc(value: datetime | None, name: str) -> datetime | None:
-    """Normalize a list filter bound or a report bound to UTC (issues #959, #1523).
+    """Normalize a list filter, calendar, or report bound to UTC (issues #959, #1523).
 
     Postgres compares timestamptz by instant, but SQLite compares the stored text, so
     an offset like +05:00 must be converted before it reaches the query for both
     dialects to agree. The report routes read UTC dates off their bounds (the day
     section, the CSV file name), so they convert too. A naive value is taken as UTC,
-    never as the host's local zone (which is what astimezone would assume); only the
-    report routes admit one, the list filters are AwareDatetime.
+    never as the host's local zone (which is what astimezone would assume); the
+    calendar and report routes admit one, the list filters are AwareDatetime.
 
     A value near datetime's limits can have no UTC equivalent
     (0001-01-01T00:00:00+05:00 is before year 1 in UTC, 9999-12-31T23:00:00-05:00
@@ -300,7 +300,13 @@ async def get_calendar_reservations(
     rows carry purpose, owner name, and device ids, so an unverifiable filter must
     never degrade into an unfiltered one. Admins are unfiltered and never trigger
     the lookup.
+
+    Each bound is first converted to the UTC instant it names, a naive value taken as
+    UTC (RES-CAL-4), so the span check and the query compare instants whatever offset
+    the client wrote; a bound with no UTC equivalent is a 422 before any lookup.
     """
+    range_start = _as_utc(range_start, "range_start")
+    range_end = _as_utc(range_end, "range_end")
     role = payload.get("role", "user")
     visible_device_ids = None
     if role not in ("admin", "superadmin"):

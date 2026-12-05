@@ -265,9 +265,9 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-18, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1 |
+| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1 |
 | GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9 |
-| GET | `/calendar` | any signed-in user | 200 | RES-CAL-1, RES-CAL-2, RES-CAL-3 |
+| GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4 |
 | GET | `/purpose-categories` | any signed-in user | 200 | RES-PURPOSE-1 |
 | GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2 |
 | PATCH | `/{id}` | owner only, every role | 200 | RES-PATCH-1 to RES-PATCH-13 |
@@ -421,7 +421,22 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   `POST /` and get the same refusal. The bound is server-side only: the create form sets
   no date-picker maximum (issue #1556). \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`, `start_ahead_text`); `services/reservations/app/config.py` (`Settings`) \
-  Pinned by: `services/reservations/tests/test_start_ahead_bound.py` (`test_the_bound_accepts_exactly_now_plus_the_bound_and_refuses_anything_later`, `test_the_default_bound_is_365_days`, `test_the_boundary_is_judged_by_the_instant_in_every_written_form`, `test_zero_disables_the_bound_up_to_the_end_of_the_calendar`, `test_a_bound_larger_than_a_timedelta_can_hold_refuses_nothing`, `test_validation_reads_the_clock_once_for_both_start_checks`, `test_a_bound_shorter_than_the_grace_still_allows_a_start_now`, `test_the_refusal_names_whole_days_in_days_and_anything_else_in_seconds`, `test_a_start_past_the_bound_in_an_over_long_window_gets_the_future_wording`, `test_a_negative_or_non_integer_setting_stops_startup`, `test_zero_and_positive_integers_are_taken_as_written`, `test_create_at_the_bound_is_201_and_one_second_past_is_422_storing_nothing`, `test_create_names_a_configured_bound_and_zero_disables_it`, `test_a_reservation_already_beyond_the_bound_stays_readable_editable_cancellable`); `tests/integration/test_reservation_start_ahead.py` (`test_a_start_past_the_bound_is_refused_and_one_inside_is_booked`)
+  Pinned by: `services/reservations/tests/test_start_ahead_bound.py` (`test_the_bound_accepts_exactly_now_plus_the_bound_and_refuses_anything_later`, `test_the_default_bound_is_365_days`, `test_the_boundary_is_judged_by_the_instant_in_every_written_form`, `test_zero_disables_the_bound_up_to_the_end_of_the_calendar`, `test_a_bound_larger_than_a_timedelta_can_hold_refuses_nothing`, `test_validation_reads_the_clock_once_for_both_start_checks`, `test_a_bound_shorter_than_the_grace_still_allows_a_start_now`, `test_the_refusal_names_whole_days_in_days_and_anything_else_in_seconds`, `test_a_start_past_the_bound_in_an_over_long_window_gets_the_future_wording`, `test_a_negative_or_non_integer_setting_stops_startup`, `test_zero_and_positive_integers_are_taken_as_written`, `test_create_at_the_bound_is_201_and_one_second_past_is_422_storing_nothing`, `test_create_names_a_configured_bound_and_zero_disables_it`, `test_a_reservation_already_beyond_the_bound_stays_readable_editable_cancellable`); `services/reservations/tests/test_reservation_create_utc.py` (`test_the_past_grace_and_the_start_ahead_bound_are_judged_by_the_instant`, `test_a_start_past_the_bound_is_refused_in_every_form`); `tests/integration/test_reservation_start_ahead.py` (`test_a_start_past_the_bound_is_refused_and_one_inside_is_booked`)
+- **RES-CREATE-20.** `start_time` and `end_time` are each taken as the instant they name,
+  once, in the request schema: a value with an offset is converted to UTC and a value
+  without one is taken as UTC, never as the host's zone. That aware UTC value is all any
+  later step sees: the order check (RES-CREATE-3), the past grace (RES-CREATE-4), the
+  duration cap (RES-CREATE-5), the start-ahead bound (RES-CREATE-19), the starts-now
+  decision (RES-CREATE-12 to RES-CREATE-14), the conflict check (RES-CONFLICT-1), and the
+  stored row, so one instant gets the same answer, the same stored value, and the same
+  event in every written form, the two fields in the same form or not. A value whose
+  instant has no UTC equivalent (an offset near year 1 or year 9999) is 422, a validation
+  list located at the field whose message is `<field> must fall between
+  0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC`, never a
+  500. The v1 facade forwards the times as written (INTEG-FACADE-3 in `integration.md`),
+  so its creates follow this rule too. \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`, `as_utc_instant`, `request_utc_instant`); `services/common/herd_common/timeutil.py` (`to_utc_instant`) \
+  Pinned by: `services/reservations/tests/test_reservation_create_utc.py` (`test_schema_converts_each_field_in_every_form_to_its_utc_instant`, `test_a_naive_create_time_is_utc_not_the_host_zone`, `test_every_pair_of_forms_is_judged_by_the_instants`, `test_the_past_grace_and_the_start_ahead_bound_are_judged_by_the_instant`, `test_a_create_time_with_no_utc_equivalent_is_a_validation_error`, `test_an_end_time_at_the_edge_of_the_utc_range_is_accepted`, `test_a_scheduled_create_answers_and_stores_the_instant_in_every_form`, `test_a_start_now_in_every_form_takes_the_start_now_path`, `test_a_start_past_the_bound_is_refused_in_every_form`, `test_the_conflict_check_is_judged_by_the_instant_in_every_form`, `test_route_answers_422_for_a_create_time_with_no_utc_equivalent`); `tests/integration/test_reservation_lifecycle.py` (`test_a_start_now_with_no_offset_is_booked_as_utc`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live
@@ -790,7 +805,7 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   or year 9999) is 422, a validation list whose message is `end_time must fall between
   0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC`, never a
   500. \
-  Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationUpdate`, `end_time_as_utc_instant`); `services/common/herd_common/timeutil.py` (`to_utc_instant`); `services/reservations/app/services/reservation_service.py` (`update_reservation`) \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationUpdate`, `end_time_as_utc_instant`, `request_utc_instant`); `services/common/herd_common/timeutil.py` (`to_utc_instant`); `services/reservations/app/services/reservation_service.py` (`update_reservation`) \
   Pinned by: `services/reservations/tests/test_coverage_gaps.py` (`test_update_reservation_end_time_not_after_start_rejected`, `test_update_reservation_end_time_in_past_rejected`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_schema_converts_every_form_to_its_utc_instant`, `test_a_naive_end_time_is_utc_not_the_host_zone`, `test_an_end_time_with_no_utc_equivalent_is_a_validation_error`, `test_an_end_time_at_the_edge_of_the_utc_range_is_accepted`, `test_patch_end_time_is_judged_by_its_instant`, `test_patch_end_time_is_judged_against_now_by_its_instant`, `test_route_answers_the_same_for_one_instant_in_every_form`, `test_route_answers_422_for_an_end_time_with_no_utc_equivalent`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_free_extension_stores_the_instant_in_every_offset_form`)
 - **RES-PATCH-4.** Extending the end time (a new end whose instant, RES-PATCH-3, is later
   than the stored end) conflict-checks the added span `[old end, new end)` for the booked
@@ -1066,6 +1081,16 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   message. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_calendar_reservations`, `_fetch_visible_device_ids_strict`); `frontend/src/pages/ReservationCalendarPage.tsx` (`ReservationCalendarPage`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_calendar_non_admin_visibility_filtering`, `test_calendar_non_admin_fails_closed_when_visibility_is_unanswerable`, `test_calendar_admin_is_unfiltered_and_never_asks_for_visibility`, `test_calendar_non_admin_with_a_real_answer_is_filtered`, `test_calendar_visibility_is_the_callers_and_judged_per_row`); `services/reservations/tests/test_reservation_service_unit.py` (`test_calendar_visibility_subset_and_empty_set`, `test_calendar_visibility_keeps_a_row_only_when_all_its_devices_are_visible`); `frontend/src/test/pages/ReservationCalendarPage.test.tsx` (`ReservationCalendarPage`)
+- **RES-CAL-4.** `range_start` and `range_end` are each taken as the instant they name:
+  a value with an offset is converted to UTC and a value without one is taken as UTC.
+  The window (RES-CAL-1) and the span cap (RES-CAL-2) compare those instants, so one
+  window returns the same rows in every written form, the two bounds in the same form
+  or not. Unlike the list filters (RES-LIST-8), a bound with no offset is accepted. A
+  bound whose instant has no UTC equivalent (an offset near year 1 or year 9999) is 422
+  `<parameter> must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z
+  once converted to UTC`, never a 500. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_calendar_reservations`, `_as_utc`); `services/common/herd_common/timeutil.py` (`to_utc_instant`) \
+  Pinned by: `services/reservations/tests/test_reservation_create_utc.py` (`test_the_calendar_window_is_judged_by_the_instant_in_every_form`, `test_the_calendar_answers_422_for_a_bound_with_no_utc_equivalent`)
 
 **Out of scope.** Utilization reports (`GET /reports/utilization` and its CSV) live in
 this service but belong to `operations-and-observability.md`.
@@ -1667,8 +1692,10 @@ sweep, and event delivery never return an error to a caller.
 | 422 | validation list whose message is `Value error, start_time is too far in the future (more than <bound> after now)` | create, the v1 facade included, with a start later than now plus `RESERVATION_MAX_START_AHEAD_SECONDS` | RES-CREATE-19 |
 | 422 | validation list | PATCH with an empty or over-cap `device_ids` | RES-PATCH-6 |
 | 422 | validation list whose message is `end_time must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | PATCH `end_time` whose instant has no UTC equivalent (an offset near year 1 or year 9999) | RES-PATCH-3 |
+| 422 | validation list whose message is `<field> must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | create `start_time` or `end_time` whose instant has no UTC equivalent (an offset near year 1 or year 9999) | RES-CREATE-20 |
 | 422 | validation list | list: unknown sort field or direction, unknown status, naive or bad timestamp, search over 200 characters | RES-LIST-3, RES-LIST-6, RES-LIST-8 |
 | 422 | `<parameter> must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | list: a time bound whose instant has no UTC equivalent (an offset near year 1 or year 9999) | RES-LIST-8 |
+| 422 | `<parameter> must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | calendar: a `range_start` or `range_end` whose instant has no UTC equivalent | RES-CAL-4 |
 | 422 | validation list | calendar without `range_start` or `range_end`; internal route without the token header | RES-CAL-1, RES-INTERNAL-1 |
 | 422 | validation list | provision-result callback whose `device_ids` is not a list of UUIDs; the row is unchanged | RES-DYN-7 |
 | 422 | `Unknown purpose_category; allowed: <list>` | an unknown category on create, purpose-category PATCH, accept, or the list filter | RES-PURPOSE-1, RES-PURPOSE-10, RES-LIST-7 |
