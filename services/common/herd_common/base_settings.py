@@ -59,6 +59,13 @@ class HerdBaseSettings(BaseSettings):
     db_max_overflow: int = Field(default=DEFAULT_MAX_OVERFLOW, ge=0)
     db_pool_pre_ping: bool = DEFAULT_POOL_PRE_PING
 
+    # Upgrade at start (issue #1349), passed to herd_common.schema_init.create_all_and_stamp
+    # as `migrate` by every service's lifespan: a schema stamped behind this build's
+    # Alembic head is upgraded to it before the service serves, and one stamped by a
+    # newer build is refused. False is for operators who run migrations out of band:
+    # startup then only warns, as before.
+    db_migrate_on_start: bool = True
+
     # The request body limit (issue #1466), passed to
     # herd_common.validation_errors.install_validation_errors by every service's
     # app/main.py: a body over it is a 413 before it is parsed or authenticated. A
