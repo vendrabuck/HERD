@@ -228,9 +228,13 @@ referencing service: the row records its manager instead of every reference.
   its caller does not manage and keeps the hypervisor reference check, for a
   hypervisor pointed at a signing key before the key was marked managed. The shared
   token admits every service, so the manager name prevents mistakes; it is not an
-  identity.
+  identity. The create accepts only its manager's shape (for `integration` the
+  `webhook-signing-key-` name prefix, type `token`, and the one data key `hmac_key`),
+  and the admin create refuses a name with a manager's prefix. Every internal route
+  checks the token before the request body is read.
 - The internal reveals answer `managed_by`, and inventory refuses a managed secret as a
-  hypervisor credential at registration and on a change of `secret_id`.
+  hypervisor credential at registration and on an update that changes `secret_id`,
+  `endpoint`, or `hypervisor_type`.
 
 The rules are OPS-SECRET-20 to OPS-SECRET-24 in
 `docs/specs/operations-and-observability.md`, INV-HYP-17 in `docs/specs/inventory.md`,

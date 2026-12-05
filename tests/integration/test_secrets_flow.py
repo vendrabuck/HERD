@@ -213,11 +213,14 @@ async def test_managed_secret_lifecycle_through_the_internal_routes(base_url, ad
     token is 403 and creates or removes nothing; the admin list shows the row with
     `managed_by`, and the admin reveal, replace, and delete refuse it with the fixed
     409; the internal delete refuses a secret its caller does not manage (the
-    `secret` fixture, created by an admin) and keeps it."""
+    `secret` fixture, created by an admin) and keeps it. The internal create accepts
+    only its manager's shape (a name with the signing-key prefix, OPS-SECRET-22), the
+    admin create refuses that prefix (OPS-SECRET-20), and a body that is not JSON
+    without the token is 403 (OPS-SECRET-24)."""
     internal_token = os.getenv("INTERNAL_API_TOKEN")
     if not internal_token:
         pytest.skip("INTERNAL_API_TOKEN not set in this environment")
-    name = _unique("int-managed")
+    name = f"webhook-signing-key-{uuid.uuid4()}"
     body = {
         "name": name,
         "type": "token",
@@ -230,6 +233,30 @@ async def test_managed_secret_lifecycle_through_the_internal_routes(base_url, ad
             for headers in ({"X-Internal-Token": "definitely-wrong"}, {}):
                 denied = await client.post("/secrets/internal/secrets", json=body, headers=headers)
                 assert denied.status_code == 403, denied.text
+            not_json = await client.post(
+                "/secrets/internal/secrets",
+                content=b"{not json",
+                headers={"content-type": "application/json"},
+            )
+            assert not_json.status_code == 403, not_json.text
+            unprefixed = await client.post(
+                "/secrets/internal/secrets",
+                json={**body, "name": _unique("int-managed")},
+                headers={"X-Internal-Token": internal_token},
+            )
+            if unprefixed.status_code == 201:
+                await client.delete(
+                    f"/secrets/internal/secrets/{unprefixed.json()['id']}",
+                    params={"managed_by": "integration"},
+                    headers={"X-Internal-Token": internal_token},
+                )
+            assert unprefixed.status_code == 422, unprefixed.text
+            reserved = await admin_client.post(
+                "/secrets/secrets", json={"name": name, "type": "token", "data": {"k": "v"}}
+            )
+            if reserved.status_code == 201:
+                await admin_client.delete(f"/secrets/secrets/{reserved.json()['id']}")
+            assert reserved.status_code == 422, reserved.text
             listed = await admin_client.get("/secrets/secrets")
             assert name not in [s["name"] for s in listed.json()]
 
