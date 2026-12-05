@@ -1923,9 +1923,10 @@ page and the `/login/sso` page are in section 8.19.
   Pinned by: `frontend/src/test/components/guards.test.tsx` (`redirects an unauthenticated user to /login`, `redirects an authenticated user to /topology`, `renders children for an authenticated user`, `renders children for an unauthenticated user`, `AuthGuard records the path, query, and hash it was asked for`, `AuthGuard records the account that was last signed in with the path`, `GuestGuard sends a signed-in visitor to the safe recorded path`, `GuestGuard ignores an unsafe recorded path`, `GuestGuard returns the same account to its recorded page`, `GuestGuard sends another account to /topology`); `frontend/src/test/routes.test.tsx` (`the GuestGuard paths are exactly /login, /login/sso, and /register`)
 - **IAM-UI-6.** `AdminGuard` renders nothing until the account is loaded, then sends a
   non-admin to `/topology`. It is a convenience: the backend gates every admin route on
-  its own. \
+  its own. Its pages load lazily (issue #1340), so a refused visitor, like a signed-out
+  one at `AuthGuard`, never fetches the page's chunk. \
   Enforced in: `frontend/src/components/guards.tsx` (`AdminGuard`) \
-  Pinned by: `frontend/src/test/components/AdminGuard.test.tsx` (`redirects a non-admin user to /topology and renders nothing`, `renders children for an admin user`, `renders children for a superadmin user`, `renders nothing without crashing while unauthenticated`)
+  Pinned by: `frontend/src/test/components/AdminGuard.test.tsx` (`redirects a non-admin user to /topology and renders nothing`, `renders children for an admin user`, `renders children for a superadmin user`, `renders nothing without crashing while unauthenticated`); `frontend/src/test/lazyRoutes.test.tsx` (`a lazy route in the real route table (issue #1340)`)
 - **IAM-UI-7.** Exactly sixteen paths sit behind `AdminGuard` (the fifteen `/admin/*`
   pages and `/reporting`), all inside `AuthGuard`. \
   Enforced in: `frontend/src/routes.tsx` (`appRouteElements`) \

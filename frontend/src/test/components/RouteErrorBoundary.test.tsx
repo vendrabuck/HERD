@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { server } from "../mocks/server";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
+import { PageLoadError } from "@/lib/lazyPage";
 import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 
@@ -24,11 +25,20 @@ function BrokenPage(): never {
 // Per-test switches: whether /topology throws, and whether /flaky still
 // throws (a test clears it to model a fault that a retry gets past).
 let topologyThrows = false;
+// What /topology throws when it throws: a render error, or (issue #1340) the
+// error a lazy page's failed chunk fetch raises.
+let topologyThrowsLoadError = false;
 let flakyThrows = false;
 
 function TopologyPage() {
-  if (topologyThrows) throw new Error(RAW);
+  if (topologyThrows) {
+    throw topologyThrowsLoadError ? new PageLoadError("TopologyPage", new Error(RAW)) : new Error(RAW);
+  }
   return <div>topology page content</div>;
+}
+
+function LoadFailedPage(): never {
+  throw new PageLoadError("LoadFailedPage", new Error(RAW));
 }
 
 function FlakyPage() {
@@ -71,6 +81,7 @@ function renderApp(initialEntry: string) {
               <Route path="/templates" element={<div>templates page content</div>} />
               <Route path="/topology" element={<TopologyPage />} />
               <Route path="/flaky" element={<FlakyPage />} />
+              <Route path="/load-failed" element={<LoadFailedPage />} />
               <Route path="/items/:id" element={<CounterPage />} />
             </Route>
           </Routes>
@@ -86,6 +97,7 @@ beforeEach(() => {
   // React and the boundary both log the caught error; keep the run quiet.
   consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
   topologyThrows = false;
+  topologyThrowsLoadError = false;
   flakyThrows = false;
   useAuthStore.setState({ accessToken: "t", refreshToken: "r", user: null, isAuthenticated: true });
   usePreferencesStore.setState({ savedFilters: {}, pageSizes: {}, extras: {}, loaded: false });
@@ -221,5 +233,36 @@ describe("RouteErrorBoundary in AppLayout (issue #1344)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open item 2" }));
     expect(await screen.findByText("item 2 count 0")).toBeInTheDocument();
+  });
+
+  // Issue #1340: a lazy page whose chunk failed throws PageLoadError. React
+  // keeps that failure, so Try again could only throw it again: the fallback
+  // offers Reload page instead, and the same Go to Topology rule.
+  it("shows the reload state, with no Try again, for a page whose chunk failed to load", async () => {
+    renderApp("/load-failed");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This page could not be loaded");
+    expect(alert).not.toHaveTextContent(RAW);
+    expect(screen.getByRole("button", { name: "Reload page" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "Main" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Go to Topology" }));
+    expect(await screen.findByText("topology page content")).toBeInTheDocument();
+  });
+
+  it("offers no Go to Topology link when the page whose chunk failed is /topology", async () => {
+    topologyThrows = true;
+    topologyThrowsLoadError = true;
+    renderApp("/topology");
+    expect(await screen.findByText("This page could not be loaded")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reload page" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Go to Topology" })).not.toBeInTheDocument();
+  });
+
+  it("still offers Try again for a page that threw while rendering", async () => {
+    renderApp("/inventory");
+    expect(await screen.findByText("This page could not be displayed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(screen.queryByText("This page could not be loaded")).not.toBeInTheDocument();
   });
 });
