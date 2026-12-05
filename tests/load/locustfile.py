@@ -246,6 +246,46 @@ class ReservationUser(HerdUser):
             name="/api/reservations/[id]/release",
         )
 
+    @task(1)
+    def create_and_release_several(self):
+        """Book and release three devices at once (issue #1351): the create's hold
+        and the release are each one all-or-nothing inventory batch of three
+        devices, so this puts many-device batches, and the row locks they take, under
+        the load of concurrent users whose device sets overlap (most of their
+        competing creates answer 409 or 422). It does not detect a deadlock between
+        batches: inventory would answer 500 to the batch Postgres aborted, reservations
+        would retry it, and the create would still answer 201. The live suite
+        `services/inventory/tests/test_device_status_batch_live_pg.py` pins the id-order
+        locking."""
+        if len(self._device_ids) < 3:
+            return
+        device_ids = random.sample(self._device_ids, 3)
+        now = datetime.now(timezone.utc)
+        with self._auth_post(
+            "/api/reservations/",
+            name="/api/reservations/ [create several]",
+            catch_response=True,
+            json={
+                "device_ids": device_ids,
+                "purpose": f"load-test-{uuid.uuid4().hex[:8]}",
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(minutes=5)).isoformat(),
+            },
+        ) as resp:
+            # The same expected contention outcomes as create_and_release.
+            if resp.status_code in (201, 409, 422):
+                resp.success()
+            else:
+                resp.failure(f"unexpected {resp.status_code}: {resp.text[:200]}")
+                return
+            if resp.status_code != 201:
+                return
+            res_id = resp.json()["id"]
+        self._auth_put(
+            f"/api/reservations/{res_id}/release",
+            name="/api/reservations/[id]/release",
+        )
+
 
 # The driver packages the default seed uploads through the API (seedtools/cli.py),
 # so each one's archive is stored. A package another suite left listed may have

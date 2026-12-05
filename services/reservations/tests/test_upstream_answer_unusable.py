@@ -468,7 +468,7 @@ def _release_network(network, body: bytes):
     """Inventory answers `body` for the device read and accepts the status write;
     cabling accepts the archive. Returns (status route, archive route)."""
     network.get(f"{INV}/devices/{DEVICE}/internal").mock(return_value=answer(200, body))
-    status = network.post(f"{INV}/devices/{DEVICE}/status").mock(
+    status = network.post(f"{INV}/devices/status/batch").mock(
         return_value=httpx.Response(200, json={})
     )
     archive = network.post(url__regex=rf"^{CAB}/internal/forks/[^/]+/archive$").mock(
@@ -479,7 +479,10 @@ def _release_network(network, body: bytes):
 
 def _assert_released_and_archived(status, archive, reservation_id) -> None:
     assert status.call_count == 1
-    assert json.loads(status.calls.last.request.content) == {"status": "AVAILABLE"}
+    assert json.loads(status.calls.last.request.content) == {
+        "device_ids": [str(DEVICE)],
+        "status": "AVAILABLE",
+    }
     assert archive.call_count == 1
     assert str(archive.calls.last.request.url) == (f"{CAB}/internal/forks/{reservation_id}/archive")
 
@@ -584,7 +587,7 @@ async def test_the_expiration_cycle_completes_releases_and_activates_through_a_r
         await s.commit()
         due_id = due.id
     network.get(url__regex=rf"^{INV}/devices/[^/]+/internal$").mock(return_value=answer(200, body))
-    status = network.post(url__regex=rf"^{INV}/devices/[^/]+/status$").mock(
+    status = network.post(f"{INV}/devices/status/batch").mock(
         return_value=httpx.Response(200, json={})
     )
     archive = network.post(url__regex=rf"^{CAB}/internal/forks/[^/]+/archive$").mock(
@@ -596,12 +599,12 @@ async def test_the_expiration_cycle_completes_releases_and_activates_through_a_r
 
     assert [await _status_of(rid) for rid in ended] == [ReservationStatus.COMPLETED] * 2
     assert await _status_of(due_id) == ReservationStatus.ACTIVE
-    writes = {
-        str(call.request.url).split("/devices/")[1].split("/")[0]: json.loads(call.request.content)[
-            "status"
-        ]
-        for call in status.calls
-    }
+    # One status batch per transition (RES-HOLD-10), each naming its one device here.
+    writes = {}
+    for call in status.calls:
+        sent = json.loads(call.request.content)
+        (device,) = sent["device_ids"]
+        writes[device] = sent["status"]
     assert writes == {
         str(devices[0]): "AVAILABLE",
         str(devices[1]): "AVAILABLE",
