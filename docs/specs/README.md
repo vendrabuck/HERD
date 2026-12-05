@@ -135,7 +135,8 @@ not finished.
 ## Keeping a specification current
 
 - A change that alters behavior a specification describes updates that specification
-  in the same pull request, the same way it updates `CHANGELOG.md`.
+  in the same pull request, the same way it adds a changelog fragment in `changelog.d/`
+  ([DEVELOPMENT.md](DEVELOPMENT.md), "Branch protection and releases").
 - `tests/unit/test_spec_references.py` is the drift guard. Its module docstring
   defines exactly what counts as a path, a reference line, a rule, and a table
   citation. It fails when a specification:

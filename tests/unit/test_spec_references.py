@@ -115,6 +115,7 @@ REPO_DIRS = (
     "scripts",
     "process",
     ".github",
+    "changelog.d",
 )
 ROOT_FILES = {
     "README.md",
