@@ -52,7 +52,7 @@ import re
 
 import yaml
 
-from tests.unit.test_compose_ports import _load_compose_text
+from tests.unit.test_compose_ports import ReplacedMapping, _load_compose_text
 from tests.unit.test_image_pins import REPO_ROOT, compose_files
 
 EXPECTED_LOGGING = {"driver": "json-file", "options": {"max-size": "10m", "max-file": "5"}}
@@ -63,9 +63,17 @@ _DEFAULTED = re.compile(r"\$\{(?P<var>[A-Z_]+):-(?P<default>[^}$]*)\}")
 
 
 def logging_problems(services: dict, covered: set[str] = frozenset()) -> list[str]:
+    """A problem for each service whose logging block is not EXPECTED_LOGGING. A
+    `covered` service (one the base file defines, seen from an override file) keeps
+    the base's block when it gives none; one that gives a block, or that a merge tag
+    (`!reset`, `!override`) replaces whole, is judged like any other."""
     problems = []
     for name, spec in services.items():
-        if name in covered:
+        if (
+            name in covered
+            and not isinstance(spec, ReplacedMapping)
+            and "logging" not in (spec or {})
+        ):
             continue
         logging = (spec or {}).get("logging")
         if logging != EXPECTED_LOGGING:
@@ -230,3 +238,26 @@ def test_pool_budget_check_sums_defaults_and_compares_with_max_connections():
         "service b: DB_MAX_OVERFLOW must be ${DB_MAX_OVERFLOW:-<default>}"
         in pool_budget(services)[3]
     )
+
+
+def test_a_merge_tag_cannot_drop_a_covered_services_logging():
+    """An override file's `logging: !reset null`, or a service it replaces whole
+    without the block, removes the base's logging: judged, not skipped as covered. A
+    replacement that carries the block passes; an untouched covered service is
+    skipped as before."""
+    text = (
+        "services:\n"
+        "  reset:\n    logging: !reset null\n"
+        "  replaced: !override\n    image: x\n"
+        "  emptied: !reset null\n"
+        "  restated: !override\n"
+        "    logging: {driver: json-file, options: {max-size: 10m, max-file: '5'}}\n"
+        "  untouched:\n    environment: {A: '1'}\n"
+    )
+    services = _load_compose_text(text)["services"]
+    problems = logging_problems(services, set(services))
+    assert [p.split(":")[0] for p in problems] == [
+        "service reset",
+        "service replaced",
+        "service emptied",
+    ]

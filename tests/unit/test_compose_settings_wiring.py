@@ -873,12 +873,15 @@ def secrets_dependency_problem(integration: dict, *, base: bool) -> str | None:
 
 def compose_file_secrets_problem(text: str, *, base: bool) -> str | None:
     """secrets_dependency_problem for one compose file's text, or None when the file
-    does not define both services; a tagged (`!override`, `!reset`) integration block
-    or depends_on is held to the base file's rule, since it replaces the base's."""
+    does not define integration; a tagged (`!override`, `!reset`) integration block
+    or depends_on is held to the base file's rule, since it replaces the base's,
+    whether or not the file defines secrets too."""
     services = _load_compose_text(text).get("services") or {}
-    if "integration" not in services or "secrets" not in services:
+    if "integration" not in services:
         return None
-    integration = services["integration"] or {}
+    integration = services["integration"]
+    if integration is None:
+        integration = {}
     replaced = isinstance(integration, ReplacedMapping) or isinstance(
         integration.get("depends_on"), (ReplacedMapping, Replaced)
     )
@@ -917,6 +920,41 @@ def test_a_tagged_depends_on_replaces_the_base_and_must_wait_itself(depends_on, 
         f"    ports: !override []\n    depends_on: {depends_on}\n"
     )
     assert (compose_file_secrets_problem(text, base=False) is not None) is fails
+
+
+@pytest.mark.parametrize(
+    ("integration", "fails"),
+    [
+        ("\n    depends_on: !reset {}", True),
+        ("\n    depends_on: !override\n      postgres: {condition: service_healthy}", True),
+        (" !reset null", True),
+        (" !override\n    image: x", True),
+        ("\n    depends_on: !override\n      secrets: {condition: service_healthy}", False),
+        ("\n    depends_on:\n      postgres: {condition: service_healthy}", False),
+        ("\n    depends_on: [secrets]", True),
+        ("\n    image: x", False),
+    ],
+    ids=[
+        "reset-depends-on",
+        "override-depends-on-without-secrets",
+        "reset-service",
+        "override-service-without-depends-on",
+        "override-depends-on-with-secrets",
+        "merged",
+        "merged-short-form",
+        "no-depends-on",
+    ],
+)
+def test_a_file_without_secrets_is_judged_too(integration, fails):
+    """An overlay that defines integration but not secrets (an overlay holding only
+    `integration: depends_on: !reset {}`) still replaces or merges over the base's
+    entries, so it is judged like any other file."""
+    text = f"services:\n  integration:{integration}\n"
+    assert (compose_file_secrets_problem(text, base=False) is not None) is fails
+
+
+def test_a_file_without_integration_is_not_judged():
+    assert compose_file_secrets_problem("services:\n  secrets: !reset {}\n", base=True) is None
 
 
 @pytest.mark.parametrize(

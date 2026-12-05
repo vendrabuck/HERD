@@ -61,7 +61,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.unit.test_compose_ports import _load_compose_text
+from tests.unit.test_compose_ports import ReplacedMapping, _load_compose_text
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -204,13 +204,17 @@ def dockerfile_references(text: str) -> list[tuple[int, str]]:
 
 
 def compose_references(text: str) -> list[tuple[str, str]]:
-    """(service, image) for every compose service that runs an image it does not build."""
+    """(service, image) for every compose service that runs an image it does not build.
+    A `build: !reset` removes the build, so that service runs its image unbuilt."""
     # Compose's merge tags (`ports: !override` in docker-compose.stack.yml) read as
     # their plain values; plain safe_load raises on them.
     data = _load_compose_text(text)
     found: list[tuple[str, str]] = []
     for service, spec in (data.get("services") or {}).items():
-        if not isinstance(spec, dict) or "image" not in spec or "build" in spec:
+        if not isinstance(spec, dict) or "image" not in spec:
+            continue
+        removed = isinstance(spec.get("build"), ReplacedMapping) and not spec["build"]
+        if "build" in spec and not removed:
             continue
         found.append((service, str(spec["image"])))
     return found
@@ -368,6 +372,24 @@ def test_compose_scan_exempts_built_images_and_reads_the_rest():
     assert compose_references(text) == [
         ("gateway", "traefik:latest"),
         ("db", "postgres:16.15-alpine"),
+    ]
+
+
+def test_compose_scan_reads_merge_tagged_images_and_builds():
+    """A merge tag must not hide an image from the scan: a tagged image is read, and
+    a `build: !reset` (which leaves the service running its image unbuilt) does not
+    exempt it; a tagged build that still builds does."""
+    text = (
+        "services:\n"
+        "  tagged:\n    image: !override traefik:latest\n"
+        "  reset-build:\n    build: !reset null\n    image: postgres:latest\n"
+        "  reset-empty:\n    build: !reset {}\n    image: nats:latest\n"
+        "  replaced-build:\n    build: !override {context: .}\n    image: herd-built-here\n"
+    )
+    assert compose_references(text) == [
+        ("tagged", "traefik:latest"),
+        ("reset-build", "postgres:latest"),
+        ("reset-empty", "nats:latest"),
     ]
 
 

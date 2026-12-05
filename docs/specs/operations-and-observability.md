@@ -2238,24 +2238,38 @@ job, the gates' "Building frontend" step, and the frontend image build).
   port variable to the base plus its default (every default is under 10000, so stacks
   on different bases share no port) and exports them with `COMPOSE_PROJECT_NAME`,
   `COMPOSE_FILE`, the harness URLs (`SEED_BASE_URL` and `E2E_BASE_URL` included), and
-  `CORS_ORIGINS`, over any value from the environment or the command line. A malformed
-  name or base stops make before Docker is asked, and so does any goal not in
-  `STACK_TARGETS` (no goal is judged as help, and one refused goal refuses a goal
-  list): the targets whose every docker and compose call, through their prerequisites,
-  sub-makes, and test code, acts on the stack's own project. Then
+  `CORS_ORIGINS`, over any value from the environment, the command line, or an
+  `--eval`; the e2e artifact and load stats directories default to ones named after
+  the stack. A malformed name or base stops make before Docker is asked, and so does
+  any goal not in `STACK_TARGETS` (no goal is judged as help, and one refused goal
+  refuses a goal list): the targets whose every docker and compose call, through their
+  prerequisites, sub-makes, and test code, acts on the stack's own project. Make also
+  stops before any recipe, with or without `STACK`, when `MAKECMDGOALS` has an origin
+  other than make's own (`default` for goals given, `undefined` for none), since every
+  goal check reads it; under `STACK` it refuses `--eval`; and when `STACK` or
+  `STACK_PORT_BASE` is given in any form (command line, environment, `MAKEFLAGS`,
+  `--eval`), even empty, while `STACK` is blank, it stops rather than falling back to
+  the default stack (an `export STACK=` in a shell profile stops plain make too). So a
+  command line that gives `STACK` or `STACK_PORT_BASE` either acts only on that stack's
+  own marked project or stops before any recipe. Then
   `scripts/extra_stack.sh owned` refuses the project unless each of its containers
   (running or stopped), each volume and network labelled with it or named
   `<project>_...`, and each image labelled with it carries the label, or it has none.
   The list, the ownership check, and the internal variables are `override`, so the
-  command line cannot widen or skip them. `make stack-up` runs the gateway ports guard,
+  command line cannot widen or skip them, nor can an `--eval`, which runs before the
+  Makefile is read. `make stack-up` runs the gateway ports guard,
   `make certs`, and one `up --build --wait`; `make stack-down` runs one `--profile e2e
   down -v --remove-orphans`, removes through `scripts/extra_stack.sh rmi` only the
   images that carry both the project's label and the marker label, and fails unless
   `scripts/extra_stack.sh gone` finds no container, volume, network, or image of the
   project left; both name `-p <STACK>` and the four files on the compose call. The OIDC
-  test lab registers the callback on each base's HTTPS port beside 443. \
-  Enforced in: `docker-compose.stack.yml` (`herd.extra-stack`, `x-extra-stack-built-service`); `Makefile` (`STACK_TARGETS`, `STACK_REFUSED`, `STACK_PORT_BASES`, `STACK_PORTS`, `STACK_COMPOSE`, `STACK_OWNER_CHECK`, `SEED_BASE_URL`); `scripts/extra_stack.sh` (`LABEL`, `marked_images`); `infra/oidc-test/dex.yaml` (`redirectURIs`) \
-  Pinned by: `tests/unit/test_compose_ports.py` (`test_the_extra_stack_marker_replaces_the_gateway_ports_without_plain_http`); `tests/unit/test_extra_stack.py` (`test_every_target_under_stack_is_refused_or_acts_only_on_the_stack`, `test_the_stray_call_judge_reads_project_files_and_subcommand`, `test_no_goal_and_every_goal_of_a_list_are_judged`, `test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check`, `test_rmi_removes_only_the_images_with_both_labels`, `test_stack_down_never_removes_the_images_of_a_project_it_did_not_start`, `test_stack_down_fails_when_an_image_of_the_stack_is_left`, `test_the_oidc_lab_registers_each_extra_stack_bases_callback`, `test_the_nats_probe_reads_the_port_from_the_url`, `test_no_stack_suite_probes_a_loopback_port_at_a_literal_number`, `test_the_literal_probe_scan_flags_both_kinds`, `test_the_marker_adds_only_the_label_and_each_services_logging`, `test_the_marker_names_every_service_volume_and_network_of_the_stack`, `test_the_marked_stack_runs_exactly_what_the_test_stack_runs`, `test_owned_accepts_only_a_fully_marked_or_empty_project`, `test_docker_that_cannot_answer_is_a_distinct_failure`, `test_gone_lists_every_leftover_and_fails`, `test_gone_is_silent_when_nothing_is_left`, `test_a_malformed_call_is_a_usage_error_that_asks_docker_nothing`, `test_a_compose_project_name_is_accepted`, `test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack`, `test_the_environment_and_the_command_line_cannot_redirect_a_stack`, `test_without_stack_nothing_is_exported_for_a_stack`, `test_a_malformed_stack_is_refused_before_docker_is_asked`, `test_the_stack_targets_need_a_stack`, `test_a_project_stack_up_did_not_start_is_never_acted_on`, `test_docker_that_cannot_answer_refuses_a_stack`, `test_stack_up_starts_the_marked_stack_beside_a_gate_on_80_and_443`, `test_stack_up_is_refused_while_another_stack_holds_its_ports`, `test_stack_down_removes_exactly_the_project_and_proves_it`, `test_stack_down_fails_when_something_of_the_stack_is_left`, `test_every_compose_call_of_the_stack_targets_names_the_project_and_files`, `test_the_base_moves_every_port_the_stacks_files_publish`, `test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint`)
+  test lab registers the callback on each base's HTTPS port beside 443. The test that
+  runs every target under `STACK` judges each recorded docker call by compose's global
+  options in every form (`-p X`, `-pX`, `-p=X`, `--project-name X`,
+  `--project-name=X`, and the same for `-f`); a state-changing call with
+  `--env-file` or `--project-directory`, or with an option it does not know, fails. \
+  Enforced in: `docker-compose.stack.yml` (`herd.extra-stack`, `x-extra-stack-built-service`); `Makefile` (`MAKECMDGOALS`, `STACK_TARGETS`, `STACK_REFUSED`, `STACK_PORT_BASES`, `STACK_PORTS`, `STACK_COMPOSE`, `STACK_OWNER_CHECK`, `SEED_BASE_URL`); `scripts/extra_stack.sh` (`LABEL`, `marked_images`); `infra/oidc-test/dex.yaml` (`redirectURIs`) \
+  Pinned by: `tests/unit/test_compose_ports.py` (`test_the_extra_stack_marker_replaces_the_gateway_ports_without_plain_http`); `tests/unit/test_extra_stack.py` (`test_every_target_under_stack_is_refused_or_acts_only_on_the_stack`, `test_the_stray_call_judge_reads_project_files_and_subcommand`, `test_no_goal_and_every_goal_of_a_list_are_judged`, `test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check`, `test_a_blank_stack_given_in_any_form_stops_make`, `test_a_goal_list_not_from_make_stops_make`, `test_an_eval_cannot_widen_the_stack_mode`, `test_an_eval_under_stack_is_refused_before_docker_is_asked`, `test_each_stack_keeps_its_e2e_artifacts_and_load_stats_apart`, `test_rmi_removes_only_the_images_with_both_labels`, `test_stack_down_never_removes_the_images_of_a_project_it_did_not_start`, `test_stack_down_fails_when_an_image_of_the_stack_is_left`, `test_the_oidc_lab_registers_each_extra_stack_bases_callback`, `test_the_nats_probe_reads_the_port_from_the_url`, `test_no_stack_suite_probes_a_loopback_port_at_a_literal_number`, `test_the_literal_probe_scan_flags_both_kinds`, `test_the_marker_adds_only_the_label_and_each_services_logging`, `test_the_marker_names_every_service_volume_and_network_of_the_stack`, `test_the_marked_stack_runs_exactly_what_the_test_stack_runs`, `test_owned_accepts_only_a_fully_marked_or_empty_project`, `test_docker_that_cannot_answer_is_a_distinct_failure`, `test_gone_lists_every_leftover_and_fails`, `test_gone_is_silent_when_nothing_is_left`, `test_a_malformed_call_is_a_usage_error_that_asks_docker_nothing`, `test_a_compose_project_name_is_accepted`, `test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack`, `test_the_environment_and_the_command_line_cannot_redirect_a_stack`, `test_without_stack_nothing_is_exported_for_a_stack`, `test_a_malformed_stack_is_refused_before_docker_is_asked`, `test_the_stack_targets_need_a_stack`, `test_a_project_stack_up_did_not_start_is_never_acted_on`, `test_docker_that_cannot_answer_refuses_a_stack`, `test_stack_up_starts_the_marked_stack_beside_a_gate_on_80_and_443`, `test_stack_up_is_refused_while_another_stack_holds_its_ports`, `test_stack_down_removes_exactly_the_project_and_proves_it`, `test_stack_down_fails_when_something_of_the_stack_is_left`, `test_every_compose_call_of_the_stack_targets_names_the_project_and_files`, `test_the_base_moves_every_port_the_stacks_files_publish`, `test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).

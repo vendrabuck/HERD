@@ -106,8 +106,8 @@ env_port = $(call strip_zeros,$(call env_or_dotenv,$(1)))
 
 # An isolated extra stack (docs/specs/DEVELOPMENT.md "A second stack"). STACK names
 # its compose project and STACK_PORT_BASE (10000, 20000, 30000, 40000, or 50000)
-# moves every host port the stack publishes up by that much: the gateway to
-# STACK_PORT_BASE+80 and +443, the dashboard +8080, Postgres +5433, NATS +4222 and
+# moves every host port the stack publishes up by that much: the gateway's HTTPS
+# port to STACK_PORT_BASE+443, the dashboard +8080, Postgres +5433, NATS +4222 and
 # +8222, Selenium +4444 and +7900. Every default port is under 10000, so stacks on
 # different bases never share a port, nor share one with a stack on the defaults.
 # (An extra stack publishes no plain-HTTP port, docker-compose.stack.yml drops it;
@@ -125,11 +125,13 @@ env_port = $(call strip_zeros,$(call env_or_dotenv,$(1)))
 # prod`), or a call no project scopes (`docker image prune`, `docker run`) is not
 # listed, and a target added to this file later is refused until someone adds it.
 # tests/unit/test_extra_stack.py runs every target of this file under STACK with a
-# stub docker and fails on a state-changing call that lacks the stack's project.
+# stub docker and fails on a state-changing call outside the stack's project, and
+# on a compose call whose global options it cannot read.
 # The port variables below are set from the base and exported, as are
-# COMPOSE_PROJECT_NAME and COMPOSE_FILE; a value from the environment or the
-# command line cannot redirect them, nor widen STACK_TARGETS or skip the
-# ownership check (every variable of this block is `override`). Then
+# COMPOSE_PROJECT_NAME and COMPOSE_FILE; a value from the environment, the command
+# line, or an --eval cannot redirect them, nor widen STACK_TARGETS or skip the
+# ownership check (every variable of this block is `override`, and an --eval runs
+# before this file, whose later `override` wins; STACK refuses --eval as well). Then
 # scripts/extra_stack.sh refuses a STACK whose containers, volumes, networks, or
 # built images lack the marker label: a project `make stack-up` did not start (the
 # dev stack, a gate stack, a lab) is never acted on. `make stack-up` and
@@ -141,12 +143,35 @@ override STACK_TARGETS := stack-up stack-down gateway-url down logs \
 	test-contract test-integration test-smoke test-e2e test-e2e-seeded _test-e2e-run test-e2e-stop test-load \
 	seed seed-frr seed-nos migrate $(addprefix migrate-,$(DB_SERVICES))
 override strip_chars = $(if $(2),$(call strip_chars,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
+# The goal checks below read MAKECMDGOALS, which make sets to the goals given (origin
+# `default`) or leaves unset when there are none (origin `undefined`). A value from
+# the command line, the environment, MAKEFLAGS, or --eval would hide the real goals
+# from every check, so make stops on one, with or without STACK.
+ifeq ($(filter default undefined,$(origin MAKECMDGOALS)),)
+$(error MAKECMDGOALS is make's own list of the goals given, not a setting (here its origin is $(origin MAKECMDGOALS)); remove it from the command line, the environment, and --eval)
+endif
 ifneq ($(filter stack-up stack-down,$(MAKECMDGOALS)),)
 ifeq ($(strip $(STACK)),)
 $(error stack-up and stack-down need STACK=<compose project> and STACK_PORT_BASE=<one of $(STACK_PORT_BASES)>)
 endif
 endif
+# STACK or STACK_PORT_BASE given in any form (on the command line, in the environment,
+# through MAKEFLAGS or --eval, even empty or blank) asks for the extra-stack mode, so
+# a blank STACK stops make rather than falling back to the default stack: `make
+# STACK=$S down` or `STACK=$S make down` with S unset would otherwise act on the
+# default project. Make cannot tell `export STACK=` in a shell profile from the
+# second form, so that stops plain `make up` too; unset STACK there.
+ifeq ($(strip $(STACK)),)
+ifneq ($(filter-out undefined,$(origin STACK) $(origin STACK_PORT_BASE)),)
+$(error STACK is empty or blank but STACK or STACK_PORT_BASE is given (on the command line, in the environment, in MAKEFLAGS, or by --eval): name the extra stack with STACK=<compose project> and STACK_PORT_BASE=<one of $(STACK_PORT_BASES)>, or unset both for the default stack)
+endif
+endif
 ifneq ($(strip $(STACK)),)
+# --eval runs makefile text before this file is read; it could add a prerequisite to
+# an allowed target, so STACK refuses it.
+ifneq ($(filter --eval=%,$(MAKEFLAGS)),)
+$(error STACK=$(STACK) does not work with --eval)
+endif
 ifneq ($(words $(STACK))$(call strip_chars,$(STACK),$(STACK_NAME_CHARS))$(filter -% _%,$(STACK)),1)
 $(error STACK must be a compose project name: lowercase letters, digits, - and _, starting with a letter or digit)
 endif
@@ -217,8 +242,8 @@ ifneq ($(strip $(STACK)),)
 # seed whatever stack it names; E2E_BASE_URL (the Selenium browser's address for
 # the gateway, inside the stack's network) is the stack's own Traefik, its
 # default. CORS_ORIGINS is the stack's own origin (its pages call the API on that
-# origin), and its e2e failure artifacts go to a directory of its own, so two
-# stacks' runs never mix.
+# origin), and its e2e failure artifacts and load stats go to directories of its
+# own (unless set), so two stacks' runs never overwrite each other's.
 override HERD_BASE_URL := $(GATEWAY_URL)/api
 override SEED_BASE_URL := $(GATEWAY_URL)/api
 override E2E_HOST_BASE_URL := $(GATEWAY_URL)
@@ -227,7 +252,8 @@ override NATS_URL_HOST := nats://localhost:$(NATS_HOST_PORT)
 override SELENIUM_HUB := http://localhost:$(SELENIUM_HOST_PORT)/wd/hub
 override CORS_ORIGINS := $(GATEWAY_URL)
 HERD_E2E_ARTIFACT_DIR ?= $(or $(TMPDIR),/tmp)/herd-e2e-artifacts-$(STACK)
-export SEED_BASE_URL E2E_BASE_URL CORS_ORIGINS HERD_E2E_ARTIFACT_DIR
+HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results-$(STACK)
+export SEED_BASE_URL E2E_BASE_URL CORS_ORIGINS HERD_E2E_ARTIFACT_DIR HERD_LOAD_RESULTS_DIR
 endif
 export HERD_BASE_URL E2E_HOST_BASE_URL NATS_URL_HOST SELENIUM_HUB
 
@@ -1051,7 +1077,8 @@ LOAD_HOST = $(patsubst %/api,%,$(patsubst %/,%,$(HERD_BASE_URL)))
 # load_stats_history.csv) and the p95 budget verdict, load_p95_budgets.txt; the
 # OIDC sign-in load in _gate-oidc-stack-tests writes the same CSV files with the
 # prefix `oidc`. Each run overwrites its own files. An absolute path; nightly.yml
-# points it into the workspace and uploads the directory on every run.
+# points it into the workspace and uploads the directory on every run. Under STACK
+# the default is herd-load-results-<STACK> instead (set above, before this line).
 HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results
 
 # test-load judges every row of tests/load/p95_budgets.json against the run's p95

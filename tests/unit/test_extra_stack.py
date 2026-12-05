@@ -21,8 +21,9 @@ without a stack and without a Docker daemon:
 - the Makefile's STACK mode through real `make` in a scratch copy of the
   checkout with that stub on PATH and DOCKER_HOST pointed at a dead socket: the
   port table for every base, the exported project, files, and harness URLs
-  beating the environment and the command line, the refusals (a malformed name or
-  base, a goal not in STACK_TARGETS, a project the marker does not cover) before
+  beating the environment, the command line, and --eval, the refusals (a malformed
+  name or base, a goal not in STACK_TARGETS, a project the marker does not cover, a
+  blank STACK given in any form, a MAKECMDGOALS make did not set, an --eval) before
   any compose call, the exact calls of stack-up and stack-down, and, over EVERY
   target the Makefile defines, that none makes a state-changing docker or compose
   call outside the stack's project;
@@ -617,12 +618,14 @@ PRINTED = (
 
 def _recipe_environment(root: Path, env, *args: str) -> dict[str, str]:
     """The environment a recipe of the checkout's Makefile sees, plus the make-level
-    GATEWAY_URL and POSTGRES_HOST_PORT, from a scratch target in a second makefile.
+    HERD_LOAD_RESULTS_DIR, GATEWAY_URL, and POSTGRES_HOST_PORT, from a scratch target
+    in a second makefile.
     The scratch target runs as a prerequisite of `gateway-url` (a goal STACK
     allows), so the goal list make judges is the Makefile's own."""
     (root / "print.mk").write_text(
         "gateway-url: _test-print\n_test-print:\n"
         + "".join(f"\t@echo '{name}='\"$${name}\"\n" for name in PRINTED)
+        + "\t@echo 'HERD_LOAD_RESULTS_DIR=$(HERD_LOAD_RESULTS_DIR)'\n"
         + "\t@echo 'GATEWAY_URL=$(GATEWAY_URL)'\n"
         + "\t@echo 'POSTGRES_HOST_PORT=$(POSTGRES_HOST_PORT)'\n"
     )
@@ -670,6 +673,7 @@ def test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack(tmp_pat
         "SELENIUM_HUB": f"http://localhost:{base + 4444}/wd/hub",
         "CORS_ORIGINS": url,
         "HERD_E2E_ARTIFACT_DIR": f"{os.environ.get('TMPDIR') or '/tmp'}/herd-e2e-artifacts-herd-x",
+        "HERD_LOAD_RESULTS_DIR": f"{os.environ.get('TMPDIR') or '/tmp'}/herd-load-results-herd-x",
         "SEED_BASE_URL": f"{url}/api",
         "E2E_BASE_URL": "https://traefik",
         "GATEWAY_URL": url,
@@ -722,6 +726,28 @@ def test_the_environment_and_the_command_line_cannot_redirect_a_stack(tmp_path):
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_each_stack_keeps_its_e2e_artifacts_and_load_stats_apart(tmp_path):
+    """Two stacks' `test-e2e` and `test-load` runs never write to one directory:
+    under STACK both default to a directory named after the stack; a value the
+    caller sets still wins (nightly.yml sets both)."""
+    root = _checkout(tmp_path)
+    env, _ = _stub_docker(tmp_path)
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    for stack, base in (("herd-x", 10000), ("herd-y", 20000)):
+        seen = _recipe_environment(root, env, f"STACK={stack}", f"STACK_PORT_BASE={base}")
+        assert seen["HERD_LOAD_RESULTS_DIR"] == f"{tmp}/herd-load-results-{stack}"
+        assert seen["HERD_E2E_ARTIFACT_DIR"] == f"{tmp}/herd-e2e-artifacts-{stack}"
+    chosen = _recipe_environment(
+        root,
+        {**env, "HERD_LOAD_RESULTS_DIR": "/srv/load", "HERD_E2E_ARTIFACT_DIR": "/srv/e2e"},
+        "STACK=herd-x",
+        "STACK_PORT_BASE=10000",
+    )
+    assert chosen["HERD_LOAD_RESULTS_DIR"] == "/srv/load"
+    assert chosen["HERD_E2E_ARTIFACT_DIR"] == "/srv/e2e"
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
 def test_without_stack_nothing_is_exported_for_a_stack(tmp_path):
     root = _checkout(tmp_path)
     env, calls = _stub_docker(tmp_path)
@@ -731,6 +757,8 @@ def test_without_stack_nothing_is_exported_for_a_stack(tmp_path):
     assert seen["SEED_BASE_URL"] == seen["E2E_BASE_URL"] == ""
     assert seen["HERD_GATEWAY_HTTPS_PORT"] == ""
     assert seen["GATEWAY_URL"] == "https://localhost"
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    assert seen["HERD_LOAD_RESULTS_DIR"] == f"{tmp}/herd-load-results"
     assert _calls(calls) == []
 
 
@@ -1058,23 +1086,68 @@ REFUSAL = "does not work with"
 READ_ONLY_DOCKER = {"ps", "inspect", "version", "info", "images"}
 READ_ONLY_SUBCOMMAND = {("volume", "ls"), ("network", "ls"), ("image", "ls"), ("image", "inspect")}
 READ_ONLY_COMPOSE = {"config", "ps", "logs", "images", "version", "ls", "top", "port"}
+# docker compose's global options (before the subcommand), in every form its flag
+# parser takes: `--name value`, `--name=value`, and for the short ones `-p value`,
+# `-pvalue`, and `-p=value`. The value options say which project and files a call
+# acts on (-p, -f) or nothing about them; the flags take no value.
 COMPOSE_VALUE_OPTIONS = {
-    "-p",
-    "--project-name",
-    "-f",
-    "--file",
-    "--profile",
-    "--env-file",
-    "--project-directory",
-    "--ansi",
-    "--progress",
+    "-p": "project",
+    "--project-name": "project",
+    "-f": "file",
+    "--file": "file",
+    "--profile": None,
+    "--ansi": None,
+    "--progress": None,
+    "--parallel": None,
 }
+COMPOSE_FLAG_OPTIONS = {"--compatibility", "--dry-run", "--all-resources"}
+# Options that redirect a call in a way the recorded line does not show: an env file
+# can set COMPOSE_PROJECT_NAME and COMPOSE_FILE, and a project directory moves where
+# `.env` and relative files are read. A state-changing call with one is stray.
+COMPOSE_UNREADABLE_OPTIONS = {"--env-file", "--project-directory"}
+
+
+def _compose_globals(words: list[str]) -> tuple[str | None, list[str], list[str], str | None]:
+    """(project named, files named, unreadable options given, subcommand) of the
+    words after `compose`; raises ValueError on an option the judge does not know
+    or one that lacks its value, since its arity, and so where the subcommand
+    starts, is then unknown."""
+    project, files, unreadable, i = None, [], [], 0
+    while i < len(words):
+        word = words[i]
+        if not word.startswith("-") or word == "-":
+            return project, files, unreadable, word
+        name, value = word, None
+        if word.startswith("--"):
+            if "=" in word:
+                name, value = word.split("=", 1)
+        elif len(word) > 2:
+            name, value = word[:2], word[2:].removeprefix("=")
+        if name in COMPOSE_FLAG_OPTIONS and value is None:
+            i += 1
+            continue
+        if name not in COMPOSE_VALUE_OPTIONS and name not in COMPOSE_UNREADABLE_OPTIONS:
+            raise ValueError(f"an option the judge does not know: {word}")
+        if value is None:
+            if i + 1 >= len(words):
+                raise ValueError(f"{word} without its value")
+            value, i = words[i + 1], i + 2
+        else:
+            i += 1
+        if name in COMPOSE_UNREADABLE_OPTIONS:
+            unreadable.append(name)
+        elif COMPOSE_VALUE_OPTIONS[name] == "project":
+            project = value
+        elif COMPOSE_VALUE_OPTIONS[name] == "file":
+            files.append(value)
+    return project, files, unreadable, None
 
 
 def _stray_call(line: str, project: str) -> str | None:
     """None when one recorded docker call (`<COMPOSE_PROJECT_NAME>|<COMPOSE_FILE>|
     <arguments>`) only reads, or changes state only in `project` with the marker
-    file among its compose files; otherwise the reason it does not."""
+    file among its compose files; otherwise the reason it does not. A compose
+    option the judge cannot read fails the call (fail closed)."""
     env_project, env_files, args = line.split("|", 2)
     words = args.split()
     if not words:
@@ -1083,23 +1156,15 @@ def _stray_call(line: str, project: str) -> str | None:
         return None
     if words[0] != "compose":
         return f"`docker {args}` is not scoped to any compose project"
-    named_project, files, subcommand, i = None, [], None, 1
-    while i < len(words):
-        word = words[i]
-        if word in COMPOSE_VALUE_OPTIONS:
-            if word in ("-p", "--project-name"):
-                named_project = words[i + 1]
-            elif word in ("-f", "--file"):
-                files.append(words[i + 1])
-            i += 2
-            continue
-        if not word.startswith("-"):
-            subcommand = word
-            break
-        i += 1
+    try:
+        named_project, files, unreadable, subcommand = _compose_globals(words[1:])
+    except ValueError as error:
+        return f"`docker {args}`: {error}"
     if subcommand in READ_ONLY_COMPOSE:
         return None
-    acted_on = named_project or env_project
+    if unreadable:
+        return f"`docker {args}` passes {unreadable}, which can name another project"
+    acted_on = env_project if named_project is None else named_project
     file_list = files or [f for f in env_files.split(":") if f]
     if acted_on != project:
         return f"`docker {args}` acts on project {acted_on or '(none)'}"
@@ -1196,11 +1261,59 @@ def test_every_target_under_stack_is_refused_or_acts_only_on_the_stack(tmp_path)
         ("herd-x|a.yml:docker-compose.stack.yml|image rm herd-x-auth", True),
         ("herd-x|a.yml:docker-compose.stack.yml|run --rm alpine true", True),
         ("herd-x|a.yml:docker-compose.stack.yml|network connect n c", True),
+        # Every form of -p: another project fails though the environment names the
+        # stack; the stack's own passes though the environment names another.
+        *(
+            (f"{env}|a.yml:docker-compose.stack.yml|compose {form} down -v", env == "herd-x")
+            for env, named in (("herd-x", "herd-public-gate"), ("herd-public-gate", "herd-x"))
+            for form in (
+                f"-p {named}",
+                f"-p{named}",
+                f"-p={named}",
+                f"--project-name {named}",
+                f"--project-name={named}",
+            )
+        ),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --project-name= down", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose down -p", False),
+        # Every form of -f: a list without the marker fails though the environment's
+        # has it; a list with it passes though the environment's has not.
+        *(
+            (f"herd-x|{env}|compose {form} up -d", env == "a.yml:docker-compose.stack.yml")
+            for env, named in (
+                ("a.yml:docker-compose.stack.yml", "docker-compose.yml"),
+                ("docker-compose.yml", "docker-compose.stack.yml"),
+            )
+            for form in (
+                f"-f {named}",
+                f"-f{named}",
+                f"-f={named}",
+                f"--file {named}",
+                f"--file={named}",
+            )
+        ),
+        # Options that can redirect a call out of sight fail a state-changing call,
+        # in both forms, and leave a read-only one alone.
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --env-file x.env up -d", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --env-file=x.env up -d", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --project-directory /x up -d", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --project-directory=/x down", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --env-file x.env config", False),
+        # An option the judge does not know, or one without its value, fails closed.
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --frobnicate up -d", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose -h up -d", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --dry-run=true up -d", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose -p", True),
+        # Known value options and flags, in each form, pass on the stack.
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --profile=e2e --ansi never up", False),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --dry-run --compatibility up", False),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --progress=plain --parallel 2 up", False),
     ],
 )
 def test_the_stray_call_judge_reads_project_files_and_subcommand(line, stray):
     """The enumeration test's judge, both directions: a scoped or read-only call
-    passes, a call on another project, without the marker, or outside compose fails."""
+    passes, a call on another project, without the marker, or outside compose fails,
+    whichever form compose's global options are written in."""
     assert (_stray_call(line, "herd-x") is not None) is stray
 
 
@@ -1246,6 +1359,144 @@ def test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check(t
     assert skipped.returncode != 0
     assert "Refusing to act on compose project herd-public-gate" in skipped.stderr
     assert not [c for c in _calls(calls) if c.startswith("compose")]
+
+
+def _stubbed(tmp_path: Path, **objects):
+    """The stub docker plus stub uv, npm, and curl, so a target that make wrongly
+    lets through records its calls instead of running a suite or a seed."""
+    env, calls = _stub_docker(tmp_path, **objects)
+    for tool in ("uv", "npm", "curl"):
+        _stub_tool(env, calls, tool)
+    return env, calls
+
+
+def _all_calls(calls: Path) -> list[str]:
+    tools = calls.parent / "tools.log"
+    return _calls(calls) + (tools.read_text().splitlines() if tools.exists() else [])
+
+
+BLANK = "STACK is empty or blank but STACK or STACK_PORT_BASE is given"
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("args", "environment"),
+    [
+        (("STACK=",), {}),
+        (("STACK= ",), {}),
+        (("STACK=", "STACK_PORT_BASE=10000"), {}),
+        (("STACK_PORT_BASE=10000",), {}),
+        (("STACK_PORT_BASE=",), {}),
+        (("--eval=STACK :=",), {}),
+        ((), {"STACK": ""}),
+        ((), {"STACK": " "}),
+        ((), {"STACK_PORT_BASE": "10000"}),
+        ((), {"MAKEFLAGS": "STACK="}),
+        ((), {"MAKEFLAGS": "STACK_PORT_BASE=10000"}),
+    ],
+    ids=[
+        "cli-empty",
+        "cli-blank",
+        "cli-empty-with-base",
+        "cli-base-alone",
+        "cli-empty-base",
+        "eval-empty",
+        "env-empty",
+        "env-blank",
+        "env-base-alone",
+        "makeflags-empty",
+        "makeflags-base-alone",
+    ],
+)
+@pytest.mark.parametrize("target", ["down", "test-integration", "gate-down", "seed"])
+def test_a_blank_stack_given_in_any_form_stops_make(tmp_path, target, args, environment):
+    """`make STACK=$S down` with S unset must not act on the default project: STACK
+    or STACK_PORT_BASE given anywhere, even empty, with a blank STACK stops make
+    before any recipe. An empty STACK exported from a shell profile stops plain make
+    too (make cannot tell it from `STACK=$S make down`)."""
+    root = _checkout(tmp_path)
+    env, calls = _stubbed(tmp_path)
+    env.update(environment)
+    result = _make(root, env, *args, target)
+    assert result.returncode != 0
+    assert BLANK in result.stderr
+    assert _all_calls(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("args", "environment", "origin"),
+    [
+        (("MAKECMDGOALS=down",), {}, "command line"),
+        ((), {"MAKECMDGOALS": "down"}, "environment"),
+        ((), {"MAKEFLAGS": "MAKECMDGOALS=down"}, "command line"),
+        (("--eval=MAKECMDGOALS := down",), {}, "file"),
+        (("--eval=override MAKECMDGOALS := down",), {}, "override"),
+    ],
+    ids=["cli", "env", "makeflags", "eval", "eval-override"],
+)
+@pytest.mark.parametrize(
+    "stack", [("STACK=herd-x", "STACK_PORT_BASE=10000"), ()], ids=["stack", "no-stack"]
+)
+@pytest.mark.parametrize("goal", ["gate-down", "stack-down"])
+def test_a_goal_list_not_from_make_stops_make(tmp_path, args, environment, origin, stack, goal):
+    """Every goal check reads MAKECMDGOALS; one given on the command line, in the
+    environment, or through --eval would hide the real goal (gate-down passing as
+    down, stack-down passing the need-a-STACK check), so make stops on it."""
+    root = _checkout(tmp_path)
+    env, calls = _stubbed(tmp_path)
+    env.update(environment)
+    result = _make(root, env, *stack, *args, goal)
+    assert result.returncode != 0
+    message = "MAKECMDGOALS is make's own list of the goals given, not a setting"
+    assert f"{message} (here its origin is {origin})" in result.stderr
+    assert _all_calls(calls) == []
+
+
+def _state_changing_calls(calls: Path) -> list[str]:
+    """Every recorded docker call that changes state, on any project (each is judged
+    against a project no test names), and every uv, npm, or curl call."""
+    lines = (calls.parent / "env.log").read_text().splitlines() if calls.exists() else []
+    tools = calls.parent / "tools.log"
+    ran = tools.read_text().splitlines() if tools.exists() else []
+    return [line for line in lines if _stray_call(line, "no-such-project")] + ran
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("project", "evaluated", "goals"),
+    [
+        ("herd-x", "override STACK_TARGETS := gate-down", ("gate-down",)),
+        ("herd-public-gate", "override STACK_OWNER_CHECK :=", ("stack-down",)),
+        ("herd-public-gate", "STACK_OWNER_CHECK :=", ("stack-down",)),
+        ("herd-x", "override .DEFAULT_GOAL := down", ()),
+        ("herd-x", "override STACK_REFUSED :=", ("gate-down",)),
+        ("herd-x", "down: gate-down", ("down",)),
+    ],
+    ids=["targets", "owner-check", "owner-check-plain", "default-goal", "refused", "prerequisite"],
+)
+def test_an_eval_cannot_widen_the_stack_mode(tmp_path, project, evaluated, goals):
+    """An --eval runs before the Makefile is read, and the block's later `override`
+    assignments win over it; STACK also refuses --eval outright, since one could add
+    a prerequisite to an allowed target. Each is refused with no call that changes
+    state; with the outright refusal removed, the first five still are."""
+    root = _checkout(tmp_path)
+    env, calls = _stubbed(tmp_path, **FOREIGN)
+    result = _make(
+        root, env, f"STACK={project}", "STACK_PORT_BASE=10000", f"--eval={evaluated}", *goals
+    )
+    assert result.returncode != 0
+    assert _state_changing_calls(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_an_eval_under_stack_is_refused_before_docker_is_asked(tmp_path):
+    root = _checkout(tmp_path)
+    env, calls = _stubbed(tmp_path)
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", "--eval=X := 1", "down")
+    assert result.returncode != 0
+    assert "STACK=herd-x does not work with --eval" in result.stderr
+    assert _all_calls(calls) == []
 
 
 # -- `.env` read the way compose reads it ---------------------------------------

@@ -53,7 +53,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.unit.test_compose_ports import _load_compose_text
+from tests.unit.test_compose_ports import ReplacedMapping, _load_compose_text
 from tests.unit.test_image_pins import REPO_ROOT, _instructions, compose_files, dockerfiles
 
 
@@ -126,23 +126,45 @@ def is_excluded(path: str, rules: list[tuple[bool, re.Pattern[str]]]) -> bool:
 
 
 def _builds() -> list[tuple[Path, Path]]:
-    """(context directory, Dockerfile) for every compose build stanza that defines a
-    build; a stanza naming neither a context nor a Dockerfile only adds keys to a
-    build another file defines, and is skipped."""
+    """(context directory, Dockerfile) for every build the repo's compose files
+    declare (builds_of)."""
+    # Compose's merge tags (`ports: !override` in docker-compose.stack.yml) read as
+    # their plain values; plain safe_load raises on them.
+    return builds_of([(c, _load_compose_text(c.read_text())) for c in compose_files()])
+
+
+def _names_a_build(build) -> bool:
+    return isinstance(build, str) or (
+        isinstance(build, dict) and ("context" in build or "dockerfile" in build)
+    )
+
+
+def builds_of(files: list[tuple[Path, dict]]) -> list[tuple[Path, Path]]:
+    """(context directory, Dockerfile) for every compose build stanza of `files`
+    ((path, parsed compose file) pairs). A stanza naming neither a context nor a
+    Dockerfile (the extra-stack marker's `build: labels:`) only adds keys to the
+    build another file gives that service, and is skipped when another file of
+    `files` names one; otherwise compose builds it from "." beside its file, and it
+    is judged so. A `build: !reset` removes the build and is skipped."""
+    # A service is defined once per file, so a labels-only stanza's own file never
+    # names a build for it: a name in this set is built by another file.
+    named = {
+        name
+        for _, data in files
+        for name, spec in (data.get("services") or {}).items()
+        if isinstance(spec, dict) and _names_a_build(spec.get("build"))
+    }
     found: set[tuple[Path, Path]] = set()
-    for compose in compose_files():
-        # Compose's merge tags (`ports: !override` in docker-compose.stack.yml) read
-        # as their plain values; plain safe_load raises on them.
-        data = _load_compose_text(compose.read_text())
-        for spec in (data.get("services") or {}).values():
+    for compose, data in files:
+        for name, spec in (data.get("services") or {}).items():
             if not isinstance(spec, dict) or "build" not in spec:
                 continue
             build = spec["build"]
+            if isinstance(build, ReplacedMapping) and not build:
+                continue
             if isinstance(build, str):
                 build = {"context": build}
-            if "context" not in build and "dockerfile" not in build:
-                # An overlay on a build another file defines (the extra-stack
-                # marker's `build: labels:`), not a build of its own.
+            if not _names_a_build(build) and name in named:
                 continue
             context = (compose.parent / build.get("context", ".")).resolve()
             dockerfile = (context / build.get("dockerfile", "Dockerfile")).resolve()
@@ -216,6 +238,39 @@ def test_every_dockerfile_is_built_by_a_compose_file():
     built = {dockerfile for _, dockerfile in _builds()}
     missing = [str(p.relative_to(REPO_ROOT)) for p in dockerfiles() if p.resolve() not in built]
     assert not missing, f"Dockerfiles no compose build declares, so unchecked here: {missing}"
+
+
+def test_a_labels_only_build_stanza_is_skipped_only_over_another_files_build(tmp_path):
+    """The extra-stack marker's `build: labels:` adds to the build the base file
+    gives the service, and is skipped; the same stanza with no other file building
+    the service is a build from "." beside its file, and is judged. A `build:
+    !reset` builds nothing."""
+    base = tmp_path / "docker-compose.yml"
+    overlay = tmp_path / "docker-compose.stack.yml"
+    parsed = {
+        base: _load_compose_text(
+            "services:\n  auth:\n    build: {context: ./services/auth}\n"
+            "  frontend:\n    build: ./frontend\n"
+        ),
+        overlay: _load_compose_text(
+            "services:\n"
+            "  auth:\n    build: {labels: {herd.extra-stack: 'true'}}\n"
+            "  frontend:\n    build: {labels: {herd.extra-stack: 'true'}}\n"
+            "  lone:\n    build: {labels: {herd.extra-stack: 'true'}}\n"
+            "  gone:\n    build: !reset null\n"
+        ),
+    }
+    assert builds_of(list(parsed.items())) == sorted(
+        [
+            (tmp_path / "services" / "auth", tmp_path / "services" / "auth" / "Dockerfile"),
+            (tmp_path / "frontend", tmp_path / "frontend" / "Dockerfile"),
+            (tmp_path, tmp_path / "Dockerfile"),
+        ]
+    )
+    alone = builds_of([(overlay, parsed[overlay])])
+    assert alone == [(tmp_path, tmp_path / "Dockerfile")]
+    reset = _load_compose_text("services:\n  gone:\n    build: !reset null\n")
+    assert builds_of([(overlay, reset)]) == []
 
 
 def test_no_copy_source_is_excluded_by_its_dockerignore():
