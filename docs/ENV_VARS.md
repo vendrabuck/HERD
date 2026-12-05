@@ -533,11 +533,10 @@ receives the `VITE_`-prefixed equivalents below.
 
 ## Frontend (Vite build-time)
 
-These are baked into the bundle at build time (Vite reads `VITE_*` env vars during `npm run build`). To flip a flag you rebuild the frontend image (`docker compose up -d --build frontend`).
+These are baked into the bundle at build time (Vite reads `VITE_*` env vars during `npm run build`). To change one you rebuild the frontend image (`docker compose up -d --build frontend`). The frontend has no feature flags: issue #1338 removed the assistant's, when the multi-turn chat became the only reservation assistant UI.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VITE_AI_CHAT_ENABLED` | `false` | Render the multi-turn chat UI for the reservation assistant. When `false` the legacy single-shot UI renders instead and each request is independent. Flip to `true` per environment after smoke-testing the round-trip. |
 | `VITE_HERD_BUILD` | `dev` | The build identifier, mapped in `docker-compose.yml` from the host `HERD_BUILD` value described above (Vite only bakes in vars that carry the `VITE_` prefix). |
 | `VITE_HERD_BUILD_DATE` | (empty) | The build date, mapped from the host `HERD_BUILD_DATE` value described above. |
 

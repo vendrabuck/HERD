@@ -1,7 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
@@ -11,41 +10,8 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { useAuthStore } from "@/stores/authStore";
 import { AIAssistantTab } from "@/components/reservations/AIAssistantTab";
-import type { ToolCall } from "@/types/ai.types";
-
-function Harness({
-  initialQuestion = "",
-  initialAnswer = "",
-  initialToolCalls = [],
-  initialToolIterations = 0,
-  onPendingApply,
-}: {
-  initialQuestion?: string;
-  initialAnswer?: string;
-  initialToolCalls?: ToolCall[];
-  initialToolIterations?: number;
-  onPendingApply?: (p: unknown) => void;
-}) {
-  const [question, setQuestion] = useState(initialQuestion);
-  const [answer, setAnswer] = useState(initialAnswer);
-  const [toolCalls, setToolCalls] = useState<ToolCall[]>(initialToolCalls);
-  const [toolIterations, setToolIterations] = useState(initialToolIterations);
-  return (
-    <AIAssistantTab
-      reservationId="res-1"
-      question={question}
-      setQuestion={setQuestion}
-      answer={answer}
-      setAnswer={setAnswer}
-      setPendingApply={onPendingApply}
-      toolCalls={toolCalls}
-      setToolCalls={setToolCalls}
-      toolIterations={toolIterations}
-      setToolIterations={setToolIterations}
-    />
-  );
-}
 
 function renderWithProviders(node: ReactNode) {
   const client = new QueryClient({
@@ -54,260 +20,22 @@ function renderWithProviders(node: ReactNode) {
   return render(<QueryClientProvider client={client}>{node}</QueryClientProvider>);
 }
 
-beforeEach(() => {
-  toastError.mockClear();
-});
+// The multi-turn chat is the only assistant UI (issue #1338). Every turn goes
+// through the streaming route; the buffered route has no caller in the browser.
 
-describe("AIAssistantTab", () => {
-  it("shows the empty-state placeholder when there is no answer", () => {
-    renderWithProviders(<Harness />);
-    expect(screen.getByText("No answer yet.")).toBeInTheDocument();
-  });
+function ChatHarness({
+  onPendingApply,
+  onAnswer,
+}: { onPendingApply?: (p: unknown) => void; onAnswer?: (a: string) => void } = {}) {
+  return (
+    <AIAssistantTab reservationId="res-1" setPendingApply={onPendingApply} setAnswer={onAnswer} />
+  );
+}
 
-  it("submits the question and renders the answer", async () => {
-    server.use(
-      http.post("/api/ai/reservations/res-1/assistant", () =>
-        HttpResponse.json({
-          answer: "You have one firewall reserved.",
-          model: "claude-sonnet-4-6",
-          input_tokens: 50,
-          output_tokens: 10,
-          stop_reason: "end_turn",
-          tool_calls: [],
-          tool_iterations: 0,
-          conversation_id: null,
-        }),
-      ),
-    );
-
-    renderWithProviders(<Harness />);
-
-    const textarea = screen.getByPlaceholderText(/What devices are in my reservation/i);
-    fireEvent.change(textarea, { target: { value: "what do I have?" } });
-
-    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
-
-    await waitFor(() =>
-      expect(screen.getByText("You have one firewall reserved.")).toBeInTheDocument(),
-    );
-  });
-
-  it("renders the tool-calls panel with name, args, duration, and iterations badge", async () => {
-    server.use(
-      http.post("/api/ai/reservations/res-1/assistant", () =>
-        HttpResponse.json({
-          answer: "You have two switches.",
-          model: "claude-sonnet-4-6",
-          input_tokens: 60,
-          output_tokens: 20,
-          stop_reason: "end_turn",
-          tool_calls: [
-            {
-              name: "get_reservation_inventory",
-              arguments_summary: "reservation_id=res-1",
-              duration_ms: 124,
-              error: null,
-            },
-            {
-              name: "get_device_connections",
-              arguments_summary: "device_id=dev-7",
-              duration_ms: 88,
-              error: null,
-            },
-          ],
-          tool_iterations: 2,
-          conversation_id: null,
-        }),
-      ),
-    );
-
-    renderWithProviders(<Harness />);
-    fireEvent.change(screen.getByPlaceholderText(/What devices/i), {
-      target: { value: "what's in my reservation?" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
-
-    await waitFor(() => expect(screen.getByText("You have two switches.")).toBeInTheDocument());
-
-    expect(screen.getByText("Tool calls (2)")).toBeInTheDocument();
-    expect(screen.getByText("2 iterations")).toBeInTheDocument();
-    expect(screen.getByText("get_reservation_inventory")).toBeInTheDocument();
-    expect(screen.getByText("reservation_id=res-1")).toBeInTheDocument();
-    expect(screen.getByText("124ms")).toBeInTheDocument();
-    expect(screen.getByText("get_device_connections")).toBeInTheDocument();
-  });
-
-  it("renders error styling on a tool call that errored", async () => {
-    server.use(
-      http.post("/api/ai/reservations/res-1/assistant", () =>
-        HttpResponse.json({
-          answer: "Partial answer.",
-          model: "claude-sonnet-4-6",
-          input_tokens: 50,
-          output_tokens: 10,
-          stop_reason: "end_turn",
-          tool_calls: [
-            {
-              name: "get_device_connections",
-              arguments_summary: "device_id=missing",
-              duration_ms: 12,
-              error: "device not found",
-            },
-          ],
-          tool_iterations: 1,
-          conversation_id: null,
-        }),
-      ),
-    );
-
-    renderWithProviders(<Harness />);
-    fireEvent.change(screen.getByPlaceholderText(/What devices/i), { target: { value: "x" } });
-    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
-
-    await waitFor(() => expect(screen.getByText("Partial answer.")).toBeInTheDocument());
-
-    expect(screen.getByText("1 iteration")).toBeInTheDocument();
-    expect(screen.getByText("device not found")).toBeInTheDocument();
-  });
-
-  it("hides the panel and emits an info log when no tools were called", async () => {
-    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
-
-    server.use(
-      http.post("/api/ai/reservations/res-1/assistant", () =>
-        HttpResponse.json({
-          answer: "Direct answer, no tools needed.",
-          model: "claude-sonnet-4-6",
-          input_tokens: 40,
-          output_tokens: 8,
-          stop_reason: "end_turn",
-          tool_calls: [],
-          tool_iterations: 0,
-          conversation_id: null,
-        }),
-      ),
-    );
-
-    renderWithProviders(<Harness />);
-    fireEvent.change(screen.getByPlaceholderText(/What devices/i), { target: { value: "x" } });
-    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
-
-    await waitFor(() =>
-      expect(screen.getByText("Direct answer, no tools needed.")).toBeInTheDocument(),
-    );
-
-    expect(screen.queryByText(/Tool calls/)).not.toBeInTheDocument();
-    expect(infoSpy).toHaveBeenCalledWith("ai_assistant_no_tools_called", {
-      reservationId: "res-1",
-      iterations: 0,
-    });
-
-    infoSpy.mockRestore();
-  });
-
-  it("disables submit when question is empty", () => {
-    renderWithProviders(<Harness />);
-    expect(screen.getByRole("button", { name: "Ask" })).toBeDisabled();
-  });
-
-  it("names the question box (issue #1405)", () => {
-    renderWithProviders(<Harness />);
-    expect(screen.getByRole("textbox", { name: "Question" })).toHaveAttribute(
-      "placeholder",
-      "What devices are in my reservation and how are they connected?",
-    );
-  });
-
-  it("toasts on 503 and clears the prior answer", async () => {
-    server.use(
-      http.post("/api/ai/reservations/res-1/assistant", () =>
-        HttpResponse.json(
-          { detail: "AI orchestrator is not configured: ANTHROPIC_API_KEY is blank" },
-          { status: 503 },
-        ),
-      ),
-    );
-
-    renderWithProviders(<Harness initialAnswer="previous answer" initialQuestion="x" />);
-
-    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
-
-    await waitFor(() => expect(toastError).toHaveBeenCalled());
-    expect(toastError.mock.calls[0][0]).toMatch(/not configured/i);
-    expect(screen.queryByText("previous answer")).not.toBeInTheDocument();
-  });
-
-  it("enforces the 4000-character question cap", () => {
-    renderWithProviders(<Harness />);
-    const textarea = screen.getByPlaceholderText(/What devices/i) as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "a".repeat(5000) } });
-    expect(textarea.value.length).toBe(4000);
-    expect(screen.getByText("4000 / 4000")).toBeInTheDocument();
-  });
-
-  it("forwards pending_apply to the parent when the assistant scheduled a dry-run", async () => {
-    const onPendingApply = vi.fn();
-    const pending = {
-      job_id: "job-1",
-      version_id: "ver-1",
-      device_id: "dev-1",
-      dry_run: true,
-      scheduled_for: "2026-05-26T12:00:00Z",
-    };
-    server.use(
-      http.post("/api/ai/reservations/res-1/assistant", () =>
-        HttpResponse.json({
-          answer: "I drafted the change and scheduled a dry-run.",
-          model: "claude-sonnet-4-6",
-          input_tokens: 50,
-          output_tokens: 10,
-          stop_reason: "end_turn",
-          tool_calls: [],
-          tool_iterations: 0,
-          conversation_id: null,
-          pending_apply: pending,
-        }),
-      ),
-    );
-
-    renderWithProviders(<Harness initialQuestion="set vlan 200" onPendingApply={onPendingApply} />);
-    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
-
-    await waitFor(() => expect(onPendingApply).toHaveBeenCalled());
-    expect(onPendingApply.mock.calls[onPendingApply.mock.calls.length - 1][0]).toEqual(pending);
-  });
-
-  it("clears pending_apply on the parent when the response has none", async () => {
-    const onPendingApply = vi.fn();
-    server.use(
-      http.post("/api/ai/reservations/res-1/assistant", () =>
-        HttpResponse.json({
-          answer: "Nothing to schedule.",
-          model: "claude-sonnet-4-6",
-          input_tokens: 5,
-          output_tokens: 5,
-          stop_reason: "end_turn",
-          tool_calls: [],
-          tool_iterations: 0,
-          conversation_id: null,
-        }),
-      ),
-    );
-    renderWithProviders(<Harness initialQuestion="just a question" onPendingApply={onPendingApply} />);
-    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
-
-    await waitFor(() => expect(onPendingApply).toHaveBeenCalled());
-    expect(onPendingApply.mock.calls[onPendingApply.mock.calls.length - 1][0]).toBeNull();
-  });
-});
-
-
-// --- Branch 3: chat-style assistant (now streaming over SSE) ---
-
-import { AIAssistantChat } from "@/components/reservations/AIAssistantTab";
-
-function ChatHarness({ onPendingApply }: { onPendingApply?: (p: unknown) => void } = {}) {
-  return <AIAssistantChat reservationId="res-1" setPendingApply={onPendingApply} />;
+/** Type a question into the chat and press Send. */
+function ask(question: string) {
+  fireEvent.change(screen.getByTestId("assistant-input"), { target: { value: question } });
+  fireEvent.click(screen.getByTestId("assistant-send"));
 }
 
 const STREAM_URL = "/api/ai/reservations/res-1/assistant/stream";
@@ -341,7 +69,7 @@ function doneFrame(overrides: Record<string, unknown> = {}) {
   };
 }
 
-describe("AIAssistantChat (Branch 3, streaming)", () => {
+describe("AIAssistantTab (streaming chat)", () => {
   beforeEach(() => {
     try {
       sessionStorage.clear();
@@ -669,5 +397,446 @@ describe("AIAssistantChat (Branch 3, streaming)", () => {
     fireEvent.click(screen.getByTestId("assistant-send"));
 
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("AI feature is not configured"));
+  });
+
+  it("shows the empty-thread prompt before the first question", () => {
+    renderWithProviders(<ChatHarness />);
+    expect(
+      screen.getByText(/Ask anything about this reservation\. The assistant will use only/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+    expect(screen.getByTestId("assistant-reset")).toBeDisabled();
+  });
+
+  it("keeps Send disabled for an empty or whitespace-only question", () => {
+    renderWithProviders(<ChatHarness />);
+    const send = screen.getByTestId("assistant-send");
+    expect(send).toBeDisabled();
+    fireEvent.change(screen.getByTestId("assistant-input"), { target: { value: "   \n " } });
+    expect(send).toBeDisabled();
+    fireEvent.change(screen.getByTestId("assistant-input"), { target: { value: "x" } });
+    expect(send).toBeEnabled();
+  });
+
+  it("enforces the 4000-character question cap", () => {
+    renderWithProviders(<ChatHarness />);
+    const textarea = screen.getByTestId("assistant-input") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "a".repeat(5000) } });
+    expect(textarea.value.length).toBe(4000);
+    expect(screen.getByText("4000 / 4000")).toBeInTheDocument();
+  });
+
+  it("sends with Enter and leaves Shift+Enter to the text box", async () => {
+    const questions: string[] = [];
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        questions.push(((await request.json()) as { question: string }).question);
+        return sseStream([doneFrame({ answer: "sent by enter" })]);
+      }),
+    );
+    renderWithProviders(<ChatHarness />);
+    const input = screen.getByTestId("assistant-input");
+    fireEvent.change(input, { target: { value: "by keyboard" } });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(screen.queryByTestId("bubble-user")).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByText("sent by enter")).toBeInTheDocument();
+    expect(questions).toEqual(["by keyboard"]);
+  });
+
+  it("renders the tool-calls panel with name, args, duration, error, and iterations badge", async () => {
+    server.use(
+      http.post(STREAM_URL, () =>
+        sseStream([
+          doneFrame({
+            answer: "You have two switches.",
+            tool_calls: [
+              {
+                name: "get_reservation_inventory",
+                arguments_summary: "reservation_id=res-1",
+                duration_ms: 124,
+                error: null,
+              },
+              {
+                name: "get_device_connections",
+                arguments_summary: "device_id=missing",
+                duration_ms: 12,
+                error: "device not found",
+              },
+            ],
+            tool_iterations: 1,
+          }),
+        ]),
+      ),
+    );
+    renderWithProviders(<ChatHarness />);
+    ask("what's in my reservation?");
+
+    expect(await screen.findByText("You have two switches.")).toBeInTheDocument();
+    expect(screen.getByText("Tool calls (2)")).toBeInTheDocument();
+    expect(screen.getByText("1 iteration")).toBeInTheDocument();
+    expect(screen.getByText("get_reservation_inventory")).toBeInTheDocument();
+    expect(screen.getByText("reservation_id=res-1")).toBeInTheDocument();
+    expect(screen.getByText("124ms")).toBeInTheDocument();
+    expect(screen.getByText("get_device_connections")).toBeInTheDocument();
+    expect(screen.getByText("device not found")).toBeInTheDocument();
+  });
+
+  it("shows no tool-calls panel when the answer called no tools", async () => {
+    server.use(
+      http.post(STREAM_URL, () =>
+        sseStream([doneFrame({ answer: "Direct answer, no tools needed.", tool_calls: [] })]),
+      ),
+    );
+    renderWithProviders(<ChatHarness />);
+    ask("x");
+    expect(await screen.findByText("Direct answer, no tools needed.")).toBeInTheDocument();
+    expect(screen.queryByText(/Tool calls/)).not.toBeInTheDocument();
+  });
+
+  it("hands each answer and its pending_apply to the parent, null when the answer has none", async () => {
+    // The parent shows the answer as the plan text of the apply confirmation
+    // modal, so both must move together on every turn.
+    const onPendingApply = vi.fn();
+    const onAnswer = vi.fn();
+    const pending = {
+      job_id: "job-1",
+      version_id: "ver-1",
+      device_id: "dev-1",
+      dry_run: true,
+      scheduled_for: "2026-05-26T12:00:00Z",
+    };
+    let turn = 0;
+    server.use(
+      http.post(STREAM_URL, () => {
+        turn += 1;
+        return sseStream([
+          turn === 1
+            ? doneFrame({ answer: "I drafted the change.", pending_apply: pending })
+            : doneFrame({ answer: "Nothing to schedule." }),
+        ]);
+      }),
+    );
+    renderWithProviders(<ChatHarness onPendingApply={onPendingApply} onAnswer={onAnswer} />);
+
+    ask("set vlan 200");
+    expect(await screen.findByText("I drafted the change.")).toBeInTheDocument();
+    expect(onAnswer).toHaveBeenLastCalledWith("I drafted the change.");
+    expect(onPendingApply).toHaveBeenLastCalledWith(pending);
+
+    ask("just a question");
+    expect(await screen.findByText("Nothing to schedule.")).toBeInTheDocument();
+    expect(onAnswer).toHaveBeenLastCalledWith("Nothing to schedule.");
+    expect(onPendingApply).toHaveBeenLastCalledWith(null);
+  });
+
+  it("maps each pre-stream refusal to its sentence in the error bubble and the toast", async () => {
+    // Every branch of the status map, plus statuses it does not name: a 413 (the
+    // gateway's body cap; the 4000-character input never reaches it) and a 500.
+    const cases: Array<{ status: number; body: Record<string, string>; text: string }> = [
+      { status: 503, body: { detail: "not configured" }, text: "AI feature is not configured" },
+      { status: 404, body: { detail: "Reservation not found" }, text: "Reservation not found" },
+      { status: 429, body: { detail: "Daily AI token quota reached" }, text: "Daily AI token quota reached" },
+      { status: 429, body: {}, text: "Daily AI limit reached" },
+      { status: 422, body: { detail: "question is too long" }, text: "question is too long" },
+      { status: 422, body: {}, text: "Question was rejected" },
+      { status: 504, body: { detail: "upstream" }, text: "Assistant timed out; try again" },
+      { status: 502, body: { detail: "Assistant answer failed" }, text: "Assistant answer failed" },
+      { status: 502, body: {}, text: "Assistant failed" },
+      { status: 413, body: { detail: "Request body too large" }, text: "Failed to ask the assistant" },
+      { status: 500, body: { detail: "boom" }, text: "Failed to ask the assistant" },
+    ];
+    for (const { status, body, text } of cases) {
+      toastError.mockClear();
+      server.use(http.post(STREAM_URL, () => HttpResponse.json(body, { status })));
+      const view = renderWithProviders(<ChatHarness />);
+      ask("anything");
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+      expect(toastError, `status ${status}`).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("bubble-assistant"), `status ${status}`).toHaveTextContent(text);
+      // A refusal starts no conversation.
+      expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+      view.unmount();
+    }
+  });
+
+  it("starts a fresh conversation after a 404 that names the conversation", async () => {
+    sessionStorage.setItem("herd.assistant.conversationId.res-1", "conv-gone");
+    const bodies: Record<string, unknown>[] = [];
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        bodies.push(body);
+        if (body.conversation_id) {
+          return HttpResponse.json({ detail: "Conversation not found" }, { status: 404 });
+        }
+        return sseStream([doneFrame({ answer: "fresh answer", conversation_id: "conv-new" })]);
+      }),
+    );
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByText("conv-gon")).toBeInTheDocument();
+
+    ask("still there?");
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Conversation expired; starting a new one"),
+    );
+    expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBeNull();
+
+    ask("again");
+    expect(await screen.findByText("fresh answer")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { question: "still there?", conversation_id: "conv-gone" },
+      { question: "again" },
+    ]);
+  });
+
+  it("keeps the conversation id per reservation across a remount and resends it", async () => {
+    // Closing the reservation dialog unmounts the chat: the rendered thread goes,
+    // the conversation id stays in sessionStorage and the next turn continues it.
+    const bodies: Record<string, unknown>[] = [];
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        return sseStream([doneFrame({ answer: `turn ${bodies.length}`, conversation_id: "conv-7" })]);
+      }),
+    );
+    const first = renderWithProviders(<ChatHarness />);
+    ask("first");
+    expect(await screen.findByText("turn 1")).toBeInTheDocument();
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBe("conv-7");
+    first.unmount();
+
+    renderWithProviders(<ChatHarness />);
+    expect(screen.queryByText("turn 1")).not.toBeInTheDocument();
+    expect(screen.getByText("conv-7")).toBeInTheDocument();
+    ask("second");
+    expect(await screen.findByText("turn 2")).toBeInTheDocument();
+    expect(bodies).toEqual([{ question: "first" }, { question: "second", conversation_id: "conv-7" }]);
+
+    // Another reservation's chat does not see this reservation's conversation.
+    renderWithProviders(<AIAssistantTab reservationId="res-2" />);
+    expect(screen.getAllByText("New conversation will start on send.")).toHaveLength(1);
+  });
+
+  it("sends no conversation_id on the first turn or on the turn after Start new conversation", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        return sseStream([
+          doneFrame({ answer: `answer ${bodies.length}`, conversation_id: `conv-${bodies.length}` }),
+        ]);
+      }),
+    );
+    renderWithProviders(<ChatHarness />);
+    ask("one");
+    expect(await screen.findByText("answer 1")).toBeInTheDocument();
+    ask("two");
+    expect(await screen.findByText("answer 2")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("assistant-reset"));
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBeNull();
+    ask("three");
+    expect(await screen.findByText("answer 3")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { question: "one" },
+      { question: "two", conversation_id: "conv-1" },
+      { question: "three" },
+    ]);
+  });
+
+  it("refreshes an expired session once and shows the answer", async () => {
+    localStorage.clear();
+    useAuthStore.getState().setTokens("old-access", "valid-refresh");
+    let refreshes = 0;
+    const seen: string[] = [];
+    server.use(
+      http.post(STREAM_URL, ({ request }) => {
+        const auth = request.headers.get("Authorization") ?? "";
+        seen.push(auth);
+        if (auth === "Bearer old-access") {
+          return HttpResponse.json({ detail: "Could not validate credentials" }, { status: 401 });
+        }
+        return sseStream([doneFrame({ answer: "answered after refresh" })]);
+      }),
+      http.post("/api/auth/refresh", () => {
+        refreshes += 1;
+        return HttpResponse.json({ access_token: "new-access", refresh_token: "new-refresh" });
+      }),
+    );
+    renderWithProviders(<ChatHarness />);
+    ask("still signed in?");
+    expect(await screen.findByText("answered after refresh")).toBeInTheDocument();
+    expect(refreshes).toBe(1);
+    expect(seen).toEqual(["Bearer old-access", "Bearer new-access"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  /** Serve one turn that stays open until the returned release is called. */
+  function holdTurn(bodies: Record<string, unknown>[]) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const encoder = new TextEncoder();
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        const turn = bodies.length;
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(encoder.encode(`event: token\ndata: {"text": "part"}\n\n`));
+            await released;
+            const frame = doneFrame({ answer: `turn ${turn}`, conversation_id: "conv-held" });
+            controller.enqueue(
+              encoder.encode(`event: done\ndata: ${JSON.stringify(frame.data)}\n\n`),
+            );
+            controller.close();
+          },
+        });
+        return new HttpResponse(body, { headers: { "Content-Type": "text/event-stream" } });
+      }),
+    );
+    return release;
+  }
+
+  it("disables the input and Start new conversation while a turn streams", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdTurn(bodies);
+    // A kept conversation, so only the streaming turn can disable the reset.
+    sessionStorage.setItem("herd.assistant.conversationId.res-1", "conv-0");
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByTestId("assistant-reset")).toBeEnabled();
+    ask("first");
+    await waitFor(() => expect(screen.getByTestId("assistant-streaming")).toBeInTheDocument());
+    expect(screen.getByTestId("assistant-input")).toBeDisabled();
+    expect(screen.getByTestId("assistant-reset")).toBeDisabled();
+    expect(screen.getByTestId("assistant-send")).toBeDisabled();
+    release();
+    await waitFor(() => expect(screen.getByTestId("assistant-input")).toBeEnabled());
+    expect(screen.getByTestId("assistant-reset")).toBeEnabled();
+  });
+
+  it("refuses a second turn while one streams, even from an Enter that reaches the handler", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdTurn(bodies);
+    renderWithProviders(<ChatHarness />);
+    ask("first");
+    await waitFor(() => expect(screen.getByTestId("assistant-streaming")).toBeInTheDocument());
+    // React still delivers change and key events to a disabled textarea when
+    // they are dispatched directly; the handler itself must refuse the turn.
+    const input = screen.getByTestId("assistant-input");
+    fireEvent.change(input, { target: { value: "second" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(bodies).toEqual([{ question: "first" }]);
+    release();
+    expect(await screen.findByText("turn 1")).toBeInTheDocument();
+    expect(screen.getAllByTestId("bubble-user")).toHaveLength(1);
+  });
+
+  it("continues a conversation whose id was stored after this tab mounted", async () => {
+    // A turn still streaming when the dialog closed stores its id when it ends;
+    // the reopened tab mounted before that and must still continue it.
+    const bodies: Record<string, unknown>[] = [];
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        return sseStream([doneFrame({ answer: "continued", conversation_id: "conv-late" })]);
+      }),
+    );
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+    expect(screen.getByTestId("assistant-reset")).toBeDisabled();
+    sessionStorage.setItem("herd.assistant.conversationId.res-1", "conv-late");
+    // The label names the id the next turn sends from the next render on.
+    fireEvent.change(screen.getByTestId("assistant-input"), { target: { value: "and now?" } });
+    expect(screen.getByText("conv-lat")).toBeInTheDocument();
+    expect(screen.queryByText("New conversation will start on send.")).not.toBeInTheDocument();
+    expect(screen.getByTestId("assistant-reset")).toBeEnabled();
+    fireEvent.click(screen.getByTestId("assistant-send"));
+    expect(await screen.findByText("continued")).toBeInTheDocument();
+    expect(bodies).toEqual([{ question: "and now?", conversation_id: "conv-late" }]);
+    expect(screen.getByText("conv-lat")).toBeInTheDocument();
+  });
+
+  /**
+   * Hold the first turn open until the returned release is called; it ends with
+   * `heldConversation`. Every later turn answers at once with conv-new.
+   */
+  function holdFirstTurnOnly(bodies: Record<string, unknown>[], heldConversation: string) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        if (bodies.length === 1) {
+          await released;
+          return sseStream([doneFrame({ answer: "orphan answer", conversation_id: heldConversation })]);
+        }
+        return sseStream([doneFrame({ answer: `answer ${bodies.length}`, conversation_id: "conv-new" })]);
+      }),
+    );
+    return release;
+  }
+
+  it("keeps a reset conversation reset when an earlier mount's turn ends after Start new conversation", async () => {
+    // A turn still streaming when the dialog closed ends later and must not
+    // bring back the conversation the reopened tab has just reset.
+    sessionStorage.setItem("herd.assistant.conversationId.res-1", "conv-old");
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnOnly(bodies, "conv-old");
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByText("conv-old")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("assistant-reset"));
+    expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBeNull();
+
+    ask("after the reset");
+    expect(await screen.findByText("answer 2")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { question: "asked before closing", conversation_id: "conv-old" },
+      { question: "after the reset" },
+    ]);
+  });
+
+  it("keeps the conversation a reopened tab started when an earlier mount's turn ends later", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnOnly(bodies, "conv-orphan");
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    const second = renderWithProviders(<ChatHarness />);
+    ask("asked after reopening");
+    expect(await screen.findByText("answer 2")).toBeInTheDocument();
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBe("conv-new");
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBe("conv-new");
+
+    // The next reopen continues the conversation the reopened tab started.
+    second.unmount();
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByText("conv-new")).toBeInTheDocument();
+    ask("third dialog");
+    expect(await screen.findByText("answer 3")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { question: "asked before closing" },
+      { question: "asked after reopening" },
+      { question: "third dialog", conversation_id: "conv-new" },
+    ]);
   });
 });
