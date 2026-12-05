@@ -247,25 +247,22 @@ def _flip_failure_seams(dev, *, update):
     )
 
 
-class _PartialFlip:
-    """RESERVED succeeds for the first device, then raises; records every write."""
+class _FailedFlip:
+    """Every RESERVED batch raises; records every write."""
 
     def __init__(self):
         self.calls: list[tuple[list[str], str]] = []
 
-    async def __call__(self, ids, status, *, raise_on_failure=False, succeeded=None):
+    async def __call__(self, ids, status, *, raise_on_failure=False):
         self.calls.append(([str(i) for i in ids], status))
         if status == "RESERVED":
-            if succeeded is not None:
-                succeeded.add(ids[0])
             raise RuntimeError("inventory down")
-        return list(ids)
 
 
 @pytest.mark.asyncio
 async def test_create_flip_failure_stamps_marker():
     dev = uuid.uuid4()
-    inv = _PartialFlip()
+    inv = _FailedFlip()
     p1, p2, p3 = _flip_failure_seams(dev, update=inv)
     body = ReservationCreate(
         device_ids=[dev],
@@ -280,7 +277,7 @@ async def test_create_flip_failure_stamps_marker():
         res = (await db.execute(select(Reservation))).scalar_one()
     assert res.status == ReservationStatus.FAILED
     assert res.purpose_classify_requested_at is not None
-    # The partially reserved device is reverted.
+    # The whole batch is released (issue #1351).
     assert inv.calls[-1] == ([str(dev)], "AVAILABLE")
 
 
@@ -293,7 +290,7 @@ async def test_create_flip_failure_revert_skips_a_device_another_live_row_holds(
         row = await db.get(Reservation, holder)
         row.device_ids = [dev]
         await db.commit()
-    inv = _PartialFlip()
+    inv = _FailedFlip()
     p1, p2, p3 = _flip_failure_seams(dev, update=inv)
     body = ReservationCreate(
         device_ids=[dev],
