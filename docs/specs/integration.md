@@ -423,7 +423,8 @@ and read each one's delivery history.
   not that JSON object) is the 503 below, so the row is never deleted while its key may
   still exist. A 409 whose detail's `error` is
   `secret_in_use` (a hypervisor references the secret, OPS-SECRET-13; since issue #1650
-  only a hypervisor pointed at the key before the key was marked managed, INV-HYP-17)
+  only a hypervisor pointed at the key before the key was marked managed, or by an
+  inventory still running an older release during an upgrade, INV-HYP-17)
   answers 409 `The
   signing key of this subscription is in use elsewhere in the secrets service; release
   it there first, then delete the subscription again`, nothing is deleted, the log

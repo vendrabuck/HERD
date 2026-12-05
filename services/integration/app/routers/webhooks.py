@@ -53,7 +53,8 @@ NO_SIGNING_KEY_DETAIL = "This subscription has no signing key; delete it and reg
 # The secrets service refuses to delete a secret a hypervisor references
 # (OPS-SECRET-13); the upstream detail is never relayed. Since issue #1650 a
 # hypervisor can no longer be pointed at a signing key, so this answers only for a
-# reference made before the key was marked managed.
+# reference made before the key was marked managed (or by an inventory still running
+# an older release during the upgrade).
 SIGNING_KEY_IN_USE_DETAIL = (
     "The signing key of this subscription is in use elsewhere in the secrets service; "
     "release it there first, then delete the subscription again"
