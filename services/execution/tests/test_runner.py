@@ -441,32 +441,130 @@ class Driver:
     assert result.stdout == '{"ok": true}\n'
 
 
-def test_wind_down_suppresses_whatever_the_exit_callbacks_raise_and_still_flushes(monkeypatch):
-    """The interpreter's own runner of exit callbacks reports a callback that
-    raises and goes on; should anything still escape it, `_wind_down` suppresses
-    it (a `BaseException` included) and flushes the streams anyway, so the
-    runner goes on to its failure line and its exit."""
+class _Escapes(BaseException):
+    """Raised by a stand-in step; a `BaseException`, so no `except Exception`
+    catches it."""
+
+
+def test_wind_down_runs_its_steps_in_order_whatever_each_raises(monkeypatch):
+    """`_wind_down` runs the exit callbacks, then one garbage collection, then
+    flushes the streams. Should anything escape the callbacks or the collection
+    (a `BaseException` included), it is suppressed and the next step still runs,
+    so the runner goes on to its failure line and its exit. Every step is a
+    stand-in: the test process's own exit hooks and garbage are left alone."""
+    import gc
+
     from app.services import _runner
 
-    flushed = []
+    steps = []
 
     class _Recorder:
         def write(self, text):
             return len(text)
 
         def flush(self):
-            flushed.append(True)
+            steps.append("flush")
 
-    class _Escapes(BaseException):
-        pass
+    def _step(name):
+        def _run():
+            steps.append(name)
+            raise _Escapes
 
-    def _escapes():
-        raise _Escapes
+        return _run
 
-    monkeypatch.setattr(_runner, "_run_exit_callbacks", _escapes)
+    monkeypatch.setattr(_runner, "_run_exit_callbacks", _step("exit callbacks"))
+    monkeypatch.setattr(gc, "collect", _step("collection"))
     monkeypatch.setattr(sys, "stdout", _Recorder())
     _runner._wind_down()
-    assert flushed == [True]
+    assert steps == ["exit callbacks", "collection", "flush"]
+
+
+def test_run_exit_callbacks_runs_the_threading_hooks_newest_first_then_the_atexit_handlers(
+    monkeypatch,
+):
+    """The threading exit hooks run newest first, as `threading._shutdown` runs
+    them, and all of them before the `atexit` handlers; a hook that raises (a
+    `BaseException` included) is skipped and the rest still run, and whatever
+    escapes the `atexit` runner is suppressed. Both lists are stand-ins, so the
+    test process's own executors and exit handlers are left alone."""
+    from app.services import _runner
+
+    ran = []
+
+    def _hook(name, raises=False):
+        def _run():
+            ran.append(name)
+            if raises:
+                raise _Escapes
+
+        return _run
+
+    def _atexit_handlers():
+        ran.append("atexit handlers")
+        raise _Escapes
+
+    monkeypatch.setattr(
+        _runner,
+        "_threading_exit_hooks",
+        [_hook("first registered"), _hook("second registered", raises=True), _hook("newest")],
+    )
+    monkeypatch.setattr(_runner, "_run_atexit_callbacks", _atexit_handlers)
+    _runner._run_exit_callbacks()
+    assert ran == ["newest", "second registered", "first registered", "atexit handlers"]
+
+
+def test_the_runner_binds_the_two_lists_of_exit_callbacks_interpreter_shutdown_runs():
+    """The names the runner binds at import are the standard library's own
+    objects, not copies, so a hook or handler registered after the runner loaded
+    (by the driver) is in them."""
+    import atexit
+    import threading
+
+    from app.services import _runner
+
+    assert _runner._threading_exit_hooks is threading._threading_atexits
+    assert _runner._run_atexit_callbacks is atexit._run_exitfuncs
+
+
+# Text an exit callback and a finalizer write without a newline: line-buffered
+# stderr holds it until a flush, so only a flush after both steps puts it out.
+_UNTERMINATED_TEXT_DRIVER = """
+import atexit, sys
+
+atexit.register(lambda: sys.stderr.write("STRAY-callback"))
+
+class _Session:
+    def __del__(self):
+        sys.stderr.write("STRAY-finalizer")
+
+_SESSION = _Session()
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        return {"ok": True}
+    def logout(self):
+        raise ValueError("raised with text left unterminated")
+"""
+
+
+def test_text_the_wind_down_leaves_without_a_newline_still_arrives_when_the_method_returns():
+    """The streams are flushed after the exit callbacks and the collection, so
+    text either one writes without a newline is on stderr, callback first."""
+    result = _run_driver(_UNTERMINATED_TEXT_DRIVER, "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout == '{"ok": true}\n'
+    assert result.stderr == "STRAY-callbackSTRAY-finalizer"
+
+
+def test_text_the_wind_down_leaves_without_a_newline_comes_before_the_failure_line():
+    """On a raise the same text is on stderr ahead of the failure line, which
+    still starts a line of its own and is the line the parent reads."""
+    result = _run_driver(_UNTERMINATED_TEXT_DRIVER, "logout")
+    assert result.returncode == 1
+    assert result.stderr.startswith("STRAY-callbackSTRAY-finalizer\n{")
+    assert _failure_line(result.stderr) == ("ValueError", "raised with text left unterminated")
 
 
 # The ways a driver can close or break the Python streams the runner flushes on
@@ -538,12 +636,14 @@ class Driver:
     assert _failure_line(result.stderr) == ("ValueError", "raised with stderr rebound")
 
 
-def test_an_exception_whose_text_raises_is_reported_with_an_empty_message():
-    """str() of the exception raising must not cost the structured line."""
-    driver = """
+@pytest.mark.parametrize("raised", ["RuntimeError", "KeyboardInterrupt"])
+def test_an_exception_whose_text_raises_is_reported_with_an_empty_message(raised):
+    """str() of the exception raising, a `BaseException` included, must not cost
+    the structured line."""
+    driver = f"""
 class Unprintable(Exception):
     def __str__(self):
-        raise RuntimeError("no text")
+        raise {raised}("no text")
 
 class Driver:
     def __init__(self, context):
