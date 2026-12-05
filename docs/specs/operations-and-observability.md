@@ -2046,14 +2046,26 @@ job, the gates' "Building frontend" step, and the frontend image build).
 - **OPS-GUARD-10.** `vite build` fails, listing every problem, when the production
   bundle breaks its budget (issue #1340). The initial load is the entry chunk plus every
   chunk it reaches through static imports. It fails when the initial load holds a module
-  of `@xyflow/react`, a topology editor component, or any page but the four the entry
-  keeps (`ENTRY_PAGES`: the sign-in, registration, single sign-on return, and
-  first-startup config pages); when the initial load is over `MAX_INITIAL_BYTES`; when any
-  chunk is over `MAX_CHUNK_BYTES`, the 500 kB of Vite's default chunk size warning (1 kB
-  is 1000 bytes of minified code); or when the bundle has no entry or the initial load
-  names a chunk it does not hold. CSS is not judged. \
-  Enforced in: `frontend/tooling/bundleBudget.ts` (`bundleBudgetProblems`, `bundleBudgetPlugin`, `initialChunks`, `ENTRY_PAGES`, `LAZY_MODULES`) \
-  Pinned by: `frontend/src/test/tooling/bundleBudget.test.ts` (`initialChunks`, `bundleBudgetProblems: lazy modules stay out of the initial load`, `bundleBudgetProblems: sizes`, `bundleBudgetPlugin`); `frontend/src/test/routes.test.tsx` (`the pages outside AppLayout are imported directly and are exactly the budget's ENTRY_PAGES`)
+  of an `@xyflow/` package; a module under one of the `src/components/` directories
+  `LAZY_COMPONENT_DIRS` names, the ones only lazy pages import (`admin`, `device-config`,
+  `devices`, `equipment-browser`, `inventory`, `profile`, `reservations`, `templates`,
+  `topology-editor`, subdirectories included); or any page under `src/pages/` but the
+  four the entry keeps (`ENTRY_PAGES`: the sign-in, registration, single sign-on return,
+  and first-startup config pages). Such a problem names the module, the initial chunk
+  that holds it, and a shortest chain of static imports from the entry to that chunk. It
+  also fails when the initial load is over `MAX_INITIAL_BYTES`; when any chunk is over
+  `MAX_CHUNK_BYTES`, the 500 kB of Vite's default chunk size warning; or when the bundle
+  has no entry or the initial load names a chunk it does not hold. Sizes are printed in
+  bytes and are the UTF-8 bytes of each chunk's minified code as written to `dist/`,
+  read in the plugin's `writeBundle` hook after Vite has inserted its preload map (1 kB
+  is 1000 bytes). Every directory under `src/components/` must be in
+  `LAZY_COMPONENT_DIRS` or `EAGER_COMPONENT_DIRS` (`layout`, `ui`), or the unit suite
+  fails naming the list to edit. Not judged: a file directly in `src/components/`, any
+  module outside `src/pages/` and `src/components/` (`src/lib/`, `src/api/`, the stores,
+  the hooks), and CSS. A failing build has already written its files to `dist/` and
+  still exits non-zero. \
+  Enforced in: `frontend/tooling/bundleBudget.ts` (`bundleBudgetProblems`, `bundleBudgetPlugin`, `initialChunks`, `initialImportChains`, `ENTRY_PAGES`, `LAZY_COMPONENT_DIRS`, `EAGER_COMPONENT_DIRS`, `LAZY_MODULES`) \
+  Pinned by: `frontend/src/test/tooling/bundleBudget.test.ts` (`initialChunks`, `bundleBudgetProblems: lazy modules stay out of the initial load`, `src/components/ directories`, `bundleBudgetProblems: sizes`, `bundleBudgetPlugin`); `frontend/src/test/routes.test.tsx` (`the pages outside AppLayout are imported directly and are exactly the budget's ENTRY_PAGES`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).

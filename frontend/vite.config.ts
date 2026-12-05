@@ -2,7 +2,7 @@ import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import path from "path";
 import { readFileSync } from "fs";
-import { bundleBudgetPlugin } from "./tooling/bundleBudget";
+import { bundleBudgetPlugin } from "./tooling/bundleBudget.ts";
 
 // Read straight from package.json rather than hardcoding, so a release bump
 // (which touches only the pyprojects and package.json per issue #846) needs

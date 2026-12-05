@@ -49,7 +49,8 @@ describe("lazyPage (issue #1340)", () => {
   });
 
   it("shows the Suspense fallback, then the named export, not another one", async () => {
-    const chunk = deferred<{ GrantsPage: () => React.JSX.Element; Other: () => React.JSX.Element }>();
+    // The decoy export comes first, so a lookup by position renders it.
+    const chunk = deferred<{ Other: () => React.JSX.Element; GrantsPage: () => React.JSX.Element }>();
     const Page = lazyPage("GrantsPage", () => chunk.promise);
     render(
       <Suspense fallback={<p>loading</p>}>
@@ -57,7 +58,7 @@ describe("lazyPage (issue #1340)", () => {
       </Suspense>,
     );
     expect(screen.getByText("loading")).toBeInTheDocument();
-    chunk.resolve({ GrantsPage: () => <p>grants page</p>, Other: () => <p>other export</p> });
+    chunk.resolve({ Other: () => <p>other export</p>, GrantsPage: () => <p>grants page</p> });
     expect(await screen.findByText("grants page")).toBeInTheDocument();
     expect(screen.queryByText("loading")).not.toBeInTheDocument();
     expect(screen.queryByText("other export")).not.toBeInTheDocument();

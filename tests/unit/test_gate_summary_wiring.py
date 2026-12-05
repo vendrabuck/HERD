@@ -403,7 +403,7 @@ def test_the_script_is_linted_locally_and_in_ci():
 # --- Detectors: the phase table -------------------------------------------------
 
 LINT_FRONTEND = (
-    '\t@echo "=== Linting frontend ==="\n\tcd frontend && npx eslint src --max-warnings 0\n'
+    '\t@echo "=== Linting frontend ==="\n\tcd frontend && npx eslint src tooling --max-warnings 0\n'
 )
 
 
@@ -486,7 +486,7 @@ def test_a_table_title_holding_a_shell_expansion_fails(title):
 
 
 def test_a_stale_entry_whose_header_the_recipe_no_longer_prints_fails():
-    text = _gate_with(LINT_FRONTEND, "\tcd frontend && npx eslint src --max-warnings 0\n")
+    text = _gate_with(LINT_FRONTEND, "\tcd frontend && npx eslint src tooling --max-warnings 0\n")
     assert phase_table_problems(text) == [
         "the phase table lists 'Linting frontend' and the everything recipe does not print it"
     ]

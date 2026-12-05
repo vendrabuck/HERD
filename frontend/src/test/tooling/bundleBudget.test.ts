@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   BUDGET,
+  EAGER_COMPONENT_DIRS,
   ENTRY_PAGES,
+  LAZY_COMPONENT_DIRS,
   LAZY_MODULES,
   MAX_CHUNK_BYTES,
   MAX_INITIAL_BYTES,
   bundleBudgetPlugin,
   bundleBudgetProblems,
   initialChunks,
+  initialImportChains,
   type BuiltChunk,
 } from "../../../tooling/bundleBudget";
 import viteConfig from "../../../vite.config";
@@ -94,6 +97,27 @@ describe("initialChunks", () => {
     ];
     expect(initialChunks(graph).sort()).toEqual(["a.js", "b.js"]);
   });
+
+  // d.js is reached directly and through b.js and c.js; both import orders,
+  // so a depth-first walk takes the long way in one of them.
+  it.each([[["b.js", "d.js"]], [["d.js", "b.js"]]])(
+    "maps each initial chunk to a shortest chain of static imports from an entry (entry imports %j)",
+    (imports) => {
+      const graph = [
+        chunk("a.js", { isEntry: true, imports }),
+        chunk("b.js", { imports: ["c.js"] }),
+        chunk("c.js", { imports: ["d.js"] }),
+        chunk("d.js"),
+        chunk("lazy.js"),
+      ];
+      expect(Object.fromEntries(initialImportChains(graph))).toEqual({
+        "a.js": ["a.js"],
+        "b.js": ["a.js", "b.js"],
+        "c.js": ["a.js", "b.js", "c.js"],
+        "d.js": ["a.js", "d.js"],
+      });
+    },
+  );
 });
 
 describe("bundleBudgetProblems: lazy modules stay out of the initial load", () => {
@@ -107,11 +131,18 @@ describe("bundleBudgetProblems: lazy modules stay out of the initial load", () =
     ["@xyflow/react", "/node_modules/@xyflow/react/dist/esm/index.js"],
     ["@xyflow/system", "/node_modules/@xyflow/system/dist/esm/index.js"],
     ["the topology editor page", "/src/pages/TopologyEditorPage.tsx"],
-    ["a topology editor component", "/src/components/topology-editor/RoutingPanel.tsx"],
     ["the reporting page", "/src/pages/ReportingPage.tsx"],
     ["the calendar page", "/src/pages/ReservationCalendarPage.tsx"],
     ["an admin page", "/src/pages/admin/UsersPage.tsx"],
     ["a main page under the layout", "/src/pages/InventoryPage.tsx"],
+    // A component of every directory only lazy pages import, one level down
+    // too (admin/connections, topology-editor/nodes).
+    ...LAZY_COMPONENT_DIRS.map((dir): [string, string] => [
+      `a ${dir} component`,
+      `/src/components/${dir}/Widget.tsx`,
+    ]),
+    ["a nested admin component", "/src/components/admin/connections/Widget.tsx"],
+    ["a nested topology editor component", "/src/components/topology-editor/nodes/Widget.tsx"],
   ];
   const initialNames = ["assets/index.js", "assets/vendor.js", "assets/cn.js"];
 
@@ -133,8 +164,41 @@ describe("bundleBudgetProblems: lazy modules stay out of the initial load", () =
       { bytes: 1000 },
     );
     expect(bundleBudgetProblems(graph)).toEqual([
-      `@xyflow/react (${ROOT}/node_modules/@xyflow/react/dist/esm/index.js) is in assets/xyflow.js, which the initial load fetches`,
+      `@xyflow/react (${ROOT}/node_modules/@xyflow/react/dist/esm/index.js) is in assets/xyflow.js, which the initial load fetches (static imports assets/index.js to assets/cn.js to assets/xyflow.js)`,
     ]);
+  });
+
+  it("names the chunk that holds the module and how the entry reaches it", () => {
+    const module = `${ROOT}/src/components/admin/UserManagementTable.tsx`;
+    expect(bundleBudgetProblems(adding(healthyGraph(), "assets/index.js", module))).toEqual([
+      `a module of src/components/admin/, a LAZY_COMPONENT_DIRS directory only lazy pages may import (${module}) is in assets/index.js, which the initial load fetches (an entry chunk)`,
+    ]);
+    expect(bundleBudgetProblems(adding(healthyGraph(), "assets/vendor.js", module))).toEqual([
+      `a module of src/components/admin/, a LAZY_COMPONENT_DIRS directory only lazy pages may import (${module}) is in assets/vendor.js, which the initial load fetches (static imports assets/index.js to assets/vendor.js)`,
+    ]);
+  });
+
+  it("tells a page outside ENTRY_PAGES to load lazily or join ENTRY_PAGES", () => {
+    const page = `${ROOT}/src/pages/ReportingPage.tsx`;
+    expect(bundleBudgetProblems(adding(healthyGraph(), "assets/index.js", page))).toEqual([
+      `a page outside ENTRY_PAGES, which must load lazily or be added to ENTRY_PAGES (${page}) is in assets/index.js, which the initial load fetches (an entry chunk)`,
+    ]);
+  });
+
+  it("does not judge the eager component directories or a file directly in src/components/", () => {
+    for (const dir of EAGER_COMPONENT_DIRS) {
+      expect(
+        bundleBudgetProblems(adding(healthyGraph(), "assets/index.js", `${ROOT}/src/components/${dir}/Widget.tsx`)),
+      ).toEqual([]);
+    }
+    // A documented limit: a top-level component file is not judged.
+    expect(
+      bundleBudgetProblems(adding(healthyGraph(), "assets/index.js", `${ROOT}/src/components/guards.tsx`)),
+    ).toEqual([]);
+    // A directory whose name only starts like a lazy one is not matched.
+    expect(
+      bundleBudgetProblems(adding(healthyGraph(), "assets/index.js", `${ROOT}/src/components/adminish/Widget.tsx`)),
+    ).toEqual([]);
   });
 
   it("passes the entry pages, and only those, inside the initial load", () => {
@@ -148,6 +212,14 @@ describe("bundleBudgetProblems: lazy modules stay out of the initial load", () =
     expect(
       bundleBudgetProblems(adding(healthyGraph(), "assets/cn.js", `${ROOT}/src/pages/admin/LoginPage.tsx`)),
     ).toHaveLength(1);
+  });
+
+  it("judges an entry page's id with a query suffix by its path: still an entry page", () => {
+    for (const page of ENTRY_PAGES) {
+      expect(
+        bundleBudgetProblems(adding(healthyGraph(), "assets/index.js", `${ROOT}/src/pages/${page}.tsx?used`)),
+      ).toEqual([]);
+    }
   });
 
   it("matches an id with a query or Windows separators", () => {
@@ -176,6 +248,41 @@ describe("bundleBudgetProblems: lazy modules stay out of the initial load", () =
   });
 });
 
+describe("src/components/ directories", () => {
+  // Every file under src/components/, by path; the modules are not loaded.
+  const componentFiles = Object.keys(import.meta.glob("/src/components/**/*"));
+  const directories = Array.from(
+    new Set(
+      componentFiles
+        .map((file) => file.split("/"))
+        .filter((parts) => parts.length > 4)
+        .map((parts) => parts[3]),
+    ),
+  ).sort();
+
+  it("reads the real tree", () => {
+    expect(directories).toEqual(expect.arrayContaining(["admin", "layout", "topology-editor", "ui"]));
+  });
+
+  it("each is in LAZY_COMPONENT_DIRS or EAGER_COMPONENT_DIRS, so a new one is never missed silently", () => {
+    const classified = new Set<string>([...LAZY_COMPONENT_DIRS, ...EAGER_COMPONENT_DIRS]);
+    const unclassified = directories.filter((dir) => !classified.has(dir));
+    expect(
+      unclassified.map(
+        (dir) =>
+          `src/components/${dir}/ is in neither list: add it to LAZY_COMPONENT_DIRS in ` +
+          "frontend/tooling/bundleBudget.ts if only lazy pages import it, or to " +
+          "EAGER_COMPONENT_DIRS if the entry's own code (the layout, the sign-in pages) does",
+      ),
+    ).toEqual([]);
+  });
+
+  it("names only directories that exist, and none in both lists", () => {
+    expect([...LAZY_COMPONENT_DIRS, ...EAGER_COMPONENT_DIRS].filter((d) => !directories.includes(d))).toEqual([]);
+    expect(LAZY_COMPONENT_DIRS.filter((d) => (EAGER_COMPONENT_DIRS as readonly string[]).includes(d))).toEqual([]);
+  });
+});
+
 describe("bundleBudgetProblems: sizes", () => {
   it("limits every chunk to Vite's default 500 kB warning limit, the entry included", () => {
     expect(MAX_CHUNK_BYTES).toBe(500_000);
@@ -183,7 +290,7 @@ describe("bundleBudgetProblems: sizes", () => {
     for (const name of ["assets/xyflow.js", "assets/TopologyEditorPage.js", "assets/UsersPage.js"]) {
       expect(bundleBudgetProblems(withChunk(healthyGraph(), name, { bytes: MAX_CHUNK_BYTES }))).toEqual([]);
       expect(bundleBudgetProblems(withChunk(healthyGraph(), name, { bytes: MAX_CHUNK_BYTES + 1 }))).toEqual([
-        `chunk ${name} is 500.00 kB, over the 500.00 kB limit`,
+        `chunk ${name} is 500001 bytes (500.00 kB), over the 500000 bytes (500.00 kB) limit`,
       ]);
     }
   });
@@ -196,7 +303,7 @@ describe("bundleBudgetProblems: sizes", () => {
       { bytes: MAX_CHUNK_BYTES + 1 },
     );
     expect(bundleBudgetProblems(graph)).toEqual([
-      "entry chunk assets/index.js is 500.00 kB, over the 500.00 kB limit",
+      "entry chunk assets/index.js is 500001 bytes (500.00 kB), over the 500000 bytes (500.00 kB) limit",
     ]);
   });
 
@@ -213,7 +320,7 @@ describe("bundleBudgetProblems: sizes", () => {
     // One byte more: fails, though every chunk is under its own limit.
     const over = withChunk(base, "assets/cn.js", { bytes: 1001 + spare });
     expect(bundleBudgetProblems(over)).toEqual([
-      "the initial load is 600.00 kB, over the 600.00 kB budget",
+      "the initial load is 600001 bytes (600.00 kB), over the 600000 bytes (600.00 kB) budget",
     ]);
     // The same bytes in a lazy chunk do not count against the initial load.
     expect(bundleBudgetProblems(withChunk(base, "assets/UsersPage.js", { bytes: 1001 + spare }))).toEqual([]);
@@ -238,7 +345,7 @@ describe("bundleBudgetProblems: sizes", () => {
 });
 
 describe("bundleBudgetPlugin", () => {
-  type Bundle = Parameters<ReturnType<typeof bundleBudgetPlugin>["generateBundle"]>[1];
+  type Bundle = Parameters<ReturnType<typeof bundleBudgetPlugin>["writeBundle"]>[1];
 
   function outputOf(graph: BuiltChunk[]): Bundle {
     const bundle: Bundle = { "assets/index.css": { type: "asset" } };
@@ -264,7 +371,7 @@ describe("bundleBudgetPlugin", () => {
       },
     };
     try {
-      bundleBudgetPlugin().generateBundle.call(context, {}, bundle);
+      bundleBudgetPlugin().writeBundle.call(context, {}, bundle);
     } catch {
       // the failure is read from `message`
     }
@@ -273,6 +380,13 @@ describe("bundleBudgetPlugin", () => {
 
   it("runs at build time only", () => {
     expect(bundleBudgetPlugin()).toMatchObject({ name: "herd-bundle-budget", apply: "build" });
+  });
+
+  it("checks the bundle in writeBundle, where the code is what dist/ receives", () => {
+    // Vite inserts its preload map after a user plugin's generateBundle, so a
+    // check there would measure every chunk that imports lazily short.
+    const plugin = bundleBudgetPlugin();
+    expect(Object.keys(plugin).sort()).toEqual(["apply", "name", "writeBundle"]);
   });
 
   it("passes a healthy bundle and ignores assets", () => {
@@ -285,7 +399,7 @@ describe("bundleBudgetPlugin", () => {
     );
     expect(run(bundle)).toBe(
       "Bundle budget (frontend/tooling/bundleBudget.ts, issue #1340):\n" +
-        `- a page that loads lazily (every page under AppLayout) (${ROOT}/src/pages/admin/GrantsPage.tsx) is in assets/index.js, which the initial load fetches`,
+        `- a page outside ENTRY_PAGES, which must load lazily or be added to ENTRY_PAGES (${ROOT}/src/pages/admin/GrantsPage.tsx) is in assets/index.js, which the initial load fetches (an entry chunk)`,
     );
   });
 
@@ -293,7 +407,9 @@ describe("bundleBudgetPlugin", () => {
     const bundle = outputOf(withChunk(healthyGraph(), "assets/UsersPage.js", { bytes: 0 }));
     // 250,001 two-byte characters: 500,002 bytes, over the limit.
     (bundle["assets/UsersPage.js"] as { code: string }).code = "\u00e9".repeat(250_001);
-    expect(run(bundle)).toContain("chunk assets/UsersPage.js is 500.00 kB, over the 500.00 kB limit");
+    expect(run(bundle)).toContain(
+      "chunk assets/UsersPage.js is 500002 bytes (500.00 kB), over the 500000 bytes (500.00 kB) limit",
+    );
   });
 
   it("is in vite.config.ts's plugin list", () => {
