@@ -58,7 +58,16 @@ needs Python 3.10 or newer (`zip(..., strict=True)` and the one-argument
   phase header reads `Hangup`, `Interrupt`, `Quit`, `Killed`, or `Terminated` (each
   also with ` (core dumped)` after it), or `Error 129`, `Error 130`, `Error 131`,
   `Error 137`, or `Error 143` (128 plus the signal); FAILED when it reads anything
-  else; otherwise INCOMPLETE (the log ends inside a phase). In the log of
+  else; otherwise INCOMPLETE (the log ends inside a phase). A signal does not always
+  leave a signal on that line: when it reaches a make while that make waits for a
+  child, GNU make can find the child already reaped, print `make[N]: *** wait: No
+  child processes.  Stop.`, and stop with status 2, so the makes above it report
+  `Error 2`. Such a summary stays FAILED, since the log names no signal, and when the
+  phase holds that line and the gate's line reads `Error <n>` it adds
+  MAKE_LOST_CHILD_NOTE, a line after the failing target and the first failures saying
+  that make printed it and that the gate was probably interrupted. In `run` mode a
+  signal the runner sent on makes the summary INTERRUPTED whatever status the gate
+  ended with. In the log of
   `make everything-withsummary`, the outer make's `everything-withsummary` line,
   printed after the summary with the runner's exit status, is not one of those
   lines (a log in which it is the only one reads FAILED). A log that holds more than
@@ -316,6 +325,17 @@ _SIGNAL_STATUSES = {
     "Error 143": 15,
 }
 _CORE_DUMPED = " (core dumped)"
+# What GNU make (4.3 at least) prints, at any make level, when a signal reaches it while
+# it waits for a child and the wait finds the child already reaped: it stops with
+# status 2 instead of dying by the signal, so the lines above it read `Error 2`, not
+# a signal. A summary that reads FAILED says so in MAKE_LOST_CHILD_NOTE.
+_MAKE_LOST_CHILD = re.compile(r"^make(?:\[\d+\])?: \*\*\* wait: No child processes\.  Stop\.$")
+_ERROR_STATUS = re.compile(r"^Error \d+$")
+MAKE_LOST_CHILD_NOTE = (
+    "Note: make printed `*** wait: No child processes.  Stop.`, which GNU make prints "
+    "when a signal reaches it while it waits for a child, so the gate was probably "
+    "interrupted; its `Error` line names no signal."
+)
 
 
 def title_pattern(title: str) -> re.Pattern[str]:
@@ -401,6 +421,7 @@ class Row:
     locust: list[LocustRun] = field(default_factory=list)
     load_skipped: bool = False
     make_errors: list[MakeError] = field(default_factory=list)
+    lost_child: bool = False
     failures: list[str] = field(default_factory=list)
 
     @property
@@ -491,6 +512,8 @@ class GateParser:
                     error["reason"],
                 )
             )
+        elif _MAKE_LOST_CHILD.match(text):
+            self.row.lost_child = True
 
     def _open_phase(self, title: str, at: float | None) -> bool:
         if self._position > 0 and self.patterns[0].fullmatch(title):
@@ -716,6 +739,14 @@ def _signal_in_log(row: Row) -> int | None:
     return _SIGNAL_STATUSES.get(reason)
 
 
+def _lost_child_note(row: Row) -> bool:
+    """Whether a FAILED summary carries MAKE_LOST_CHILD_NOTE: the phase holds make's
+    `wait: No child processes` line and the gate's exit line (the last gate-level line
+    but the wrapper's) reads `Error <n>`."""
+    errors = [e for e in _gate_errors(row) if e.target != WRAPPER_TARGET]
+    return row.lost_child and bool(errors) and bool(_ERROR_STATUS.match(errors[-1].reason))
+
+
 def verdict(parser: GateParser, outcome: Outcome) -> tuple[str, int | None]:
     """(`passed`, `FAILED`, `INTERRUPTED`, or `INCOMPLETE`; the signal, if any)."""
     if outcome.signal is not None:
@@ -908,6 +939,8 @@ def render(parser: GateParser, outcome: Outcome) -> str:
             lines.extend(f"  {f}" for f in last.failures[:FIRST_FAILURES_SHOWN])
             if len(last.failures) > FIRST_FAILURES_SHOWN:
                 lines.append(f"  ... and {len(last.failures) - FIRST_FAILURES_SHOWN} more")
+    if result == "FAILED" and _lost_child_note(last):
+        lines.append(MAKE_LOST_CHILD_NOTE)
     lines.append("")
 
     times = _row_times(parser, outcome)
