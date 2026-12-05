@@ -2074,13 +2074,13 @@ _down:
 # when a signal reaches it while it waits for a child the wait finds already reaped:
 # make's own two lines at its level, then status 2, never the signal. Real make does
 # this only when the timing falls that way (a few runs in a hundred on a busy core);
-# the stand-in does it every run, so the tests below see that ending for certain.
+# the stand-in does it every run, so the tests below see that ending for certain. Its
+# handlers are in place before it prints `slow start` and starts the sleep the tests
+# wait for.
 _LOSTCHILD = (
     "import os, signal, subprocess, sys\n"
     "level = os.environ.get('MAKELEVEL', '0')\n"
     "make = 'make' if level == '0' else f'make[{level}]'\n"
-    "print('slow start', flush=True)\n"
-    "child = subprocess.Popen(['sleep', sys.argv[1]])\n"
     "def lost(signum, frame):\n"
     "    print(f'{make}: *** wait: No child processes.  Stop.', flush=True)\n"
     "    print(f'{make}: *** Waiting for unfinished jobs....', flush=True)\n"
@@ -2088,7 +2088,8 @@ _LOSTCHILD = (
     "    os._exit(2)\n"
     "for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n"
     "    signal.signal(signum, lost)\n"
-    "child.wait()\n"
+    "print('slow start', flush=True)\n"
+    "subprocess.run(['sleep', sys.argv[1]])\n"
     "print('slow end', flush=True)\n"
 )
 
