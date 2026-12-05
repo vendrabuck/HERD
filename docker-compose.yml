@@ -486,6 +486,8 @@ services:
       SECRET_KEY: ${AUTH_SECRET_KEY}
       ALGORITHM: ${AUTH_ALGORITHM:-HS256}
       RESERVATIONS_SERVICE_URL: http://reservations:8000
+      RESERVATIONS_TIMEOUT_SECONDS: ${RESERVATIONS_TIMEOUT_SECONDS:-10}
+      SECRETS_TIMEOUT_SECONDS: ${SECRETS_TIMEOUT_SECONDS:-10}
       # Webhook signing keys live in the secrets service (issue #1106); delivery
       # reads each one over its internal route with this token.
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
@@ -603,6 +605,7 @@ services:
       ALGORITHM: ${AUTH_ALGORITHM:-HS256}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://localhost}
       AUTH_SERVICE_URL: http://auth:8000
+      AUTH_TIMEOUT_SECONDS: ${AUTH_TIMEOUT_SECONDS:-10}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - herd-config:/etc/herd:ro
@@ -697,6 +700,7 @@ services:
       NATS_NAK_BACKOFF_SECONDS: ${NATS_NAK_BACKOFF_SECONDS:-1,5,15,60,120}
       NATS_ACK_WAIT_SECONDS: ${NATS_ACK_WAIT_SECONDS:-30}
       USER_PROFILE_SERVICE_URL: http://user-profile:8000
+      USER_PROFILE_TIMEOUT_SECONDS: ${USER_PROFILE_TIMEOUT_SECONDS:-10}
       AUTH_SERVICE_URL: http://auth:8000
       RESERVATIONS_SERVICE_URL: http://reservations:8000
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}

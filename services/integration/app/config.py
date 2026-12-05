@@ -1,5 +1,6 @@
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
+from herd_common.internal_client import UpstreamTimeoutSeconds
 from herd_common.jetstream import parse_nak_backoff_schedule, validate_ack_wait_seconds
 from pydantic import field_validator
 
@@ -13,10 +14,16 @@ class Settings(HerdBaseSettings):
     algorithm: JwtAlgorithm = "HS256"
     cors_origins: str = ""
     reservations_service_url: str = "http://reservations:8000"
+    # Seconds each /api/v1 facade forward to reservations may take, per phase
+    # (issue #1346).
+    reservations_timeout_seconds: UpstreamTimeoutSeconds = 10.0
     # Webhook signing keys live in the secrets service (issue #1106, ADR 0003):
     # create, read, and delete all use the internal routes with INTERNAL_API_TOKEN,
     # and the keys are secrets this service manages (issue #1650).
     secrets_service_url: str = "http://secrets:8000"
+    # Seconds each signing key call to the secrets service may take, per phase
+    # (issue #1346).
+    secrets_timeout_seconds: UpstreamTimeoutSeconds = 10.0
     internal_api_token: str = ""
 
     # Outbound webhook delivery (issue #33, phase 4).

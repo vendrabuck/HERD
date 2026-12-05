@@ -57,7 +57,6 @@ MANAGED_BY = "integration"
 # The secrets service's detail for an id it does not hold (OPS-SECRET-23): the one 404
 # a delete takes as "already removed".
 SECRET_NOT_FOUND_DETAIL = "Secret not found"
-SECRETS_TIMEOUT_SECONDS = 10.0
 KEY_STORE_UNAVAILABLE_DETAIL = "Secrets service unavailable"
 MISSING_TOKEN_MESSAGE = "INTERNAL_API_TOKEN is not configured"
 
@@ -130,7 +129,7 @@ async def fetch_signing_key(key_id: uuid.UUID | None, subscription_id: uuid.UUID
             settings.secrets_service_url,
             "GET",
             f"/internal/secrets/{key_id}/value",
-            timeout=SECRETS_TIMEOUT_SECONDS,
+            timeout=settings.secrets_timeout_seconds,
             auth=_internal_auth(),
         )
     except RuntimeError:
@@ -178,7 +177,7 @@ async def store_signing_key(subscription_id: uuid.UUID, key: str) -> uuid.UUID:
                 "data": {SIGNING_KEY_FIELD: key},
                 "managed_by": MANAGED_BY,
             },
-            timeout=SECRETS_TIMEOUT_SECONDS,
+            timeout=settings.secrets_timeout_seconds,
             auth=_internal_auth(),
         )
     except RuntimeError:
@@ -233,7 +232,7 @@ async def delete_signing_key(key_id: uuid.UUID) -> None:
             "DELETE",
             f"/internal/secrets/{key_id}",
             params={"managed_by": MANAGED_BY},
-            timeout=SECRETS_TIMEOUT_SECONDS,
+            timeout=settings.secrets_timeout_seconds,
             auth=_internal_auth(),
         )
     except RuntimeError:

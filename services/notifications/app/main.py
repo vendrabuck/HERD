@@ -7,6 +7,7 @@ from herd_common.consumer_schema_gate import (
     stop_consumer_schema_gate,
 )
 from herd_common.cors import add_cors_middleware
+from herd_common.internal_client import internal_client_lifespan
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
 from herd_common.schema_init import create_all_and_stamp
 from herd_common.validation_errors import install_validation_errors
@@ -24,28 +25,31 @@ setup_logging("notifications", level=settings.log_level)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    outcome = await create_all_and_stamp(
-        engine,
-        Base.metadata,
-        schema=settings.db_schema,
-        script_location=Path(__file__).resolve().parents[1] / "migrations",
-        service="notifications",
-        migrate=settings.db_migrate_on_start,
-    )
-    # Issue #463: defer consumer start while a managed schema is missing this
-    # release's tables, so events wait on the stream instead of dead-lettering.
-    await start_consumer_when_schema_ready(
-        app,
-        outcome,
-        engine=engine,
-        metadata=Base.metadata,
-        schema=settings.db_schema,
-        start_consumer=start_nats_consumer,
-        service="notifications",
-    )
-    yield
-    await stop_consumer_schema_gate(app)
-    await stop_nats_consumer(app)
+    # Issue #1346: THE client of every call to a sibling service, open before the
+    # consumer starts and closed after it has stopped.
+    async with internal_client_lifespan():
+        outcome = await create_all_and_stamp(
+            engine,
+            Base.metadata,
+            schema=settings.db_schema,
+            script_location=Path(__file__).resolve().parents[1] / "migrations",
+            service="notifications",
+            migrate=settings.db_migrate_on_start,
+        )
+        # Issue #463: defer consumer start while a managed schema is missing this
+        # release's tables, so events wait on the stream instead of dead-lettering.
+        await start_consumer_when_schema_ready(
+            app,
+            outcome,
+            engine=engine,
+            metadata=Base.metadata,
+            schema=settings.db_schema,
+            start_consumer=start_nats_consumer,
+            service="notifications",
+        )
+        yield
+        await stop_consumer_schema_gate(app)
+        await stop_nats_consumer(app)
 
 
 app = FastAPI(

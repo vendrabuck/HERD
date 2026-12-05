@@ -1618,7 +1618,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
 - **OPS-SECRET-5.** `GET /secrets` lists every secret, by name, for an admin; for anyone
   else only the secrets the ACL service reports a `view` or `manage` grant on, and none
   when the ACL service fails or answers anything but a readable 200. \
-  Enforced in: `services/secrets/app/routers/secrets.py` (`list_secrets`, `_granted_secret_ids`) \
+  Enforced in: `services/secrets/app/routers/secrets.py` (`list_secrets`, `_granted_secret_ids`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
   Pinned by: `services/secrets/tests/test_api.py` (`test_admin_list_sees_all`, `test_non_admin_list_is_acl_filtered`); `services/secrets/tests/test_managed_secrets.py` (`test_the_list_and_the_metadata_read_show_a_managed_secret_as_managed`); `services/secrets/tests/test_routers_direct.py` (`test_granted_secret_ids_transport_error_returns_empty_set`, `test_granted_secret_ids_non_200_returns_empty_set`, `test_granted_secret_ids_malformed_body_returns_empty_set`)
 - **OPS-SECRET-6.** `GET /secrets/{secret_id}` answers metadata to an admin or a holder of
   `view` or `manage`; anyone else gets the same 404 `Secret not found` as an unknown id. \
@@ -1672,11 +1672,14 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   references the secret; there is no force flag. By decision; issue #456. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`delete_secret`); `services/secrets/app/services/inventory_guard.py` (`find_hypervisors_referencing_secret`) \
   Pinned by: `services/secrets/tests/test_api.py` (`test_delete_refused_while_hypervisor_references_secret`); `services/secrets/tests/test_routers_direct.py` (`test_delete_secret_direct_refused_while_referenced`)
-- **OPS-SECRET-14.** An unreachable inventory, a non-200 answer, or a 200 whose body is
-  not a JSON list of objects refuses the delete with 503 and deletes nothing; the
-  unreadable 200 uses the non-200 wording. \
-  Enforced in: `services/secrets/app/services/inventory_guard.py` (`find_hypervisors_referencing_secret`, `UPSTREAM_ERROR_DETAIL`) \
-  Pinned by: `services/secrets/tests/test_inventory_guard.py` (`test_transport_error_fails_closed_503`, `test_upstream_error_fails_closed_503`, `test_malformed_200_fails_closed_503`); `services/secrets/tests/test_api.py` (`test_delete_fails_closed_when_inventory_unreachable`, `test_delete_fails_closed_on_malformed_inventory_200`)
+- **OPS-SECRET-14.** An unreachable inventory (a timeout of 5 seconds a phase, the wait
+  for a pooled connection included), a non-200 answer, or a 200 whose body is not a JSON
+  list of objects refuses the delete with 503 and deletes nothing; the unreadable 200
+  uses the non-200 wording. With `INTERNAL_API_TOKEN` unset the guard answers the
+  non-200 503 without calling inventory, whose internal route refuses an empty token
+  (issue #1346). \
+  Enforced in: `services/secrets/app/services/inventory_guard.py` (`find_hypervisors_referencing_secret`, `UPSTREAM_ERROR_DETAIL`, `INVENTORY_TIMEOUT_SECONDS`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
+  Pinned by: `services/secrets/tests/test_inventory_guard.py` (`test_transport_error_fails_closed_503`, `test_upstream_error_fails_closed_503`, `test_malformed_200_fails_closed_503`, `test_unset_internal_token_fails_closed_503_without_calling`); `services/secrets/tests/test_api.py` (`test_delete_fails_closed_when_inventory_unreachable`, `test_delete_fails_closed_on_malformed_inventory_200`)
 - **OPS-SECRET-15.** The service refuses to start unless `SECRETS_KEK` is base64 for
   exactly 32 bytes, naming the variable; on an empty key table it creates key version 1. \
   Enforced in: `services/secrets/app/services/crypto.py` (`load_kek`); `services/secrets/app/services/keyring.py` (`bootstrap_keyring`); `services/secrets/app/main.py` (`lifespan`) \
