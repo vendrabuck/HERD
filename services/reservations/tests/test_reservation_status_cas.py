@@ -108,14 +108,10 @@ class Inventory:
         self.calls: list[tuple[list[str], str]] = []
         self.on_reserved = on_reserved
 
-    async def __call__(self, ids, status, *, raise_on_failure=False, succeeded=None):
+    async def __call__(self, ids, status, *, raise_on_failure=False):
         self.calls.append(([str(i) for i in ids], status))
-        if status == "RESERVED":
-            if succeeded is not None:
-                succeeded.update(ids)
-            if self.on_reserved is not None:
-                await self.on_reserved()
-        return list(ids)
+        if status == "RESERVED" and self.on_reserved is not None:
+            await self.on_reserved()
 
 
 async def _exclusive(ids):

@@ -41,6 +41,7 @@ NAMED = {
     ("post", "/internal/devices/batch"): ("200", "InternalDeviceBatchEntry", True),
     ("get", "/devices/{device_id}/internal"): ("200", "DeviceResponse", False),
     ("post", "/devices/{device_id}/status"): ("200", "DeviceResponse", False),
+    ("post", "/devices/status/batch"): ("200", "DeviceStatusBatchResponse", False),
     # bulk
     ("post", "/devices/import"): ("200", "BulkImportReport", False),
     ("post", "/templates/import"): ("200", "BulkImportReport", False),

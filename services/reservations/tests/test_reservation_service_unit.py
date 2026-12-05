@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from app.database import Base
 from app.models.outbox import OutboxEvent
@@ -615,7 +616,9 @@ async def test_update_device_statuses_no_token():
 
 @pytest.mark.asyncio
 async def test_update_device_statuses_success():
+    """One POST to the status batch carries every device (issue #1351)."""
     mock_resp = MagicMock()
+    mock_resp.status_code = 200
     mock_resp.raise_for_status = MagicMock(return_value=None)
 
     mock_client = AsyncMock()
@@ -625,7 +628,10 @@ async def test_update_device_statuses_success():
 
     with patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client):
         await _update_device_statuses([DEVICE_A, DEVICE_B], "RESERVED")
-    assert mock_client.post.call_count == 2
+    mock_client.post.assert_awaited_once()
+    (url,), kwargs = mock_client.post.call_args
+    assert url.endswith("/devices/status/batch")
+    assert kwargs["json"] == {"device_ids": [str(DEVICE_A), str(DEVICE_B)], "status": "RESERVED"}
 
 
 @pytest.mark.asyncio
@@ -652,27 +658,41 @@ async def test_update_device_statuses_raises_when_requested():
             await _update_device_statuses([DEVICE_A], "RESERVED", raise_on_failure=True)
 
 
-@pytest.mark.asyncio
-async def test_update_device_statuses_404_on_release_is_success(caplog):
-    """Issue #716: a 404 while releasing a device to AVAILABLE (execution's
-    teardown already deleted it, e.g. a dynamic-only booking's materialized
-    device) counts as success: no retry-triggering failure, no ERROR log."""
-    mock_resp = MagicMock()
-    mock_resp.status_code = 404
-    mock_resp.raise_for_status = MagicMock(side_effect=AssertionError("should not be called"))
+def _gone(*device_ids) -> httpx.Response:
+    """Inventory's status-batch refusal naming devices it has no row for."""
+    return httpx.Response(
+        404,
+        json={
+            "detail": {
+                "error": "devices_not_found",
+                "device_ids": sorted(str(d) for d in device_ids),
+            }
+        },
+        request=httpx.Request("POST", "http://inventory/devices/status/batch"),
+    )
 
+
+def _batch_client(*responses) -> AsyncMock:
     mock_client = AsyncMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(return_value=mock_resp)
+    mock_client.post = AsyncMock(side_effect=list(responses))
+    return mock_client
 
+
+@pytest.mark.asyncio
+async def test_update_device_statuses_404_on_release_is_success(caplog):
+    """Issue #716: releasing a device inventory no longer has (execution's teardown
+    already deleted it, e.g. a dynamic-only booking's materialized device) counts as
+    success: no retry-triggering failure, no ERROR log, no second call when every
+    listed device is gone."""
+    mock_client = _batch_client(_gone(DEVICE_A))
     with (
         patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client),
         caplog.at_level("INFO", logger="app.services.reservation_service"),
     ):
-        succeeded = await _update_device_statuses([DEVICE_A], "AVAILABLE", raise_on_failure=True)
+        await _update_device_statuses([DEVICE_A], "AVAILABLE", raise_on_failure=True)
 
-    assert succeeded == [DEVICE_A]
     assert mock_client.post.call_count == 1
     assert not [rec for rec in caplog.records if rec.levelname == "ERROR"]
 
@@ -697,30 +717,20 @@ async def test_update_device_statuses_404_on_reserved_still_raises():
 
 @pytest.mark.asyncio
 async def test_update_device_statuses_mixed_batch_404_flips_others_once():
-    """A release batch with one 404 (device already gone) and one normal
-    success both land as successes, and the non-404 device's status POST is
-    made exactly once (no retry triggered by the 404 sibling)."""
-    ok_resp = MagicMock()
-    ok_resp.status_code = 200
-    ok_resp.raise_for_status = MagicMock(return_value=None)
-    gone_resp = MagicMock()
-    gone_resp.status_code = 404
-    gone_resp.raise_for_status = MagicMock(side_effect=AssertionError("should not be called"))
-
-    async def fake_post(url, **_):
-        return gone_resp if str(DEVICE_A) in url else ok_resp
-
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = fake_post
-
+    """A release batch naming one device inventory no longer has: inventory refuses
+    the whole batch naming it, and the rest is sent once more without it; the 404
+    triggers no retry of the whole call."""
+    ok = httpx.Response(
+        200,
+        json={"status": "AVAILABLE", "device_ids": [str(DEVICE_B)]},
+        request=httpx.Request("POST", "http://inventory/devices/status/batch"),
+    )
+    mock_client = _batch_client(_gone(DEVICE_A), ok)
     with patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client):
-        succeeded = await _update_device_statuses(
-            [DEVICE_A, DEVICE_B], "AVAILABLE", raise_on_failure=True
-        )
+        await _update_device_statuses([DEVICE_A, DEVICE_B], "AVAILABLE", raise_on_failure=True)
 
-    assert set(succeeded) == {DEVICE_A, DEVICE_B}
+    sent = [call.kwargs["json"]["device_ids"] for call in mock_client.post.call_args_list]
+    assert sent == [[str(DEVICE_A), str(DEVICE_B)], [str(DEVICE_B)]]
 
 
 # --- _acquire_device_locks ---
@@ -984,8 +994,9 @@ async def test_create_reservation_fails_when_inventory_exhausts_retries():
             with pytest.raises(RuntimeError, match="Failed to reserve devices"):
                 await create_reservation(db, data, USER_ID, "token")
 
-        # _update_device_statuses was retried 3 times (default attempts).
-        assert mock_update.await_count == 3
+        # _update_device_statuses was retried 3 times (default attempts), then the
+        # whole batch was released once (issue #1351).
+        assert [c.args[1] for c in mock_update.await_args_list] == ["RESERVED"] * 3 + ["AVAILABLE"]
         # A reservation.failed event is staged atomically with the FAILED commit
         # (issue #33), so the failure is delivered to webhooks/notifications.
         rows = await _outbox(db)
@@ -1004,16 +1015,14 @@ async def test_create_reservation_fails_when_inventory_exhausts_retries():
 
 
 @pytest.mark.asyncio
-async def test_create_reservation_reverts_partially_reserved_devices_on_failure():
-    """Regression: on a partial RESERVED failure that exhausts retries, the devices
-    that DID get set RESERVED must be reverted to AVAILABLE so they are not orphaned
-    (FAILED reservations are excluded from the conflict set, so nothing references
-    them; without the compensating revert they stay RESERVED and unbookable).
+async def test_create_reservation_flip_failure_releases_the_whole_batch():
+    """Issue #1351: the RESERVED write is one all-or-nothing batch, so no attempt
+    leaves a partial flip; after the attempts are exhausted the row is FAILED and the
+    whole batch is released once, holder-aware, since an attempt whose outcome was
+    unknown (a timeout after inventory committed) may have reserved every device.
 
-    DEVICE_A's RESERVED POST always fails; DEVICE_B's succeeds. The create path
-    should flip to FAILED, raise, and issue a compensating AVAILABLE POST for
-    DEVICE_B (and not for DEVICE_A, which never reached RESERVED).
-    """
+    Every attempt and the release are one call each, and every call carries both
+    devices: there is no per-device write left to compensate."""
     async with TestSessionLocal() as db:
         devices = [_make_device(DEVICE_A), _make_device(DEVICE_B)]
         data = ReservationCreate(
@@ -1022,19 +1031,16 @@ async def test_create_reservation_reverts_partially_reserved_devices_on_failure(
             end_time=NOW + timedelta(hours=3),
         )
 
-        # Record every inventory status POST as (device_id_str, status).
-        posts: list[tuple[str, str]] = []
+        posts: list[tuple[list[str], str]] = []
 
         async def fake_post(url, json=None, headers=None, timeout=None):
-            device_id = url.rstrip("/").split("/")[-2]
-            status = json["status"]
-            posts.append((device_id, status))
+            assert url.endswith("/devices/status/batch")
+            posts.append((json["device_ids"], json["status"]))
             resp = MagicMock()
-            if device_id == str(DEVICE_A) and status == "RESERVED":
-                # DEVICE_A never succeeds at reserving, which drives the failure.
-                resp.raise_for_status = MagicMock(side_effect=Exception("inventory 500"))
-            else:
-                resp.raise_for_status = MagicMock(return_value=None)
+            resp.status_code = 503 if json["status"] == "RESERVED" else 200
+            resp.raise_for_status = MagicMock(
+                side_effect=Exception("inventory 503") if json["status"] == "RESERVED" else None
+            )
             return resp
 
         mock_client = AsyncMock()
@@ -1058,12 +1064,8 @@ async def test_create_reservation_reverts_partially_reserved_devices_on_failure(
         assert len(rows) == 1
         assert rows[0].status == ReservationStatus.FAILED
 
-        # The succeeded device (DEVICE_B) was reverted to AVAILABLE.
-        assert (str(DEVICE_B), "AVAILABLE") in posts
-        # DEVICE_B was set RESERVED at least once (the success the revert compensates).
-        assert (str(DEVICE_B), "RESERVED") in posts
-        # DEVICE_A never reached RESERVED, so it must not be reverted.
-        assert (str(DEVICE_A), "AVAILABLE") not in posts
+    both = [str(DEVICE_A), str(DEVICE_B)]
+    assert posts == [(both, "RESERVED")] * 3 + [(both, "AVAILABLE")]
 
 
 @pytest.mark.asyncio
