@@ -7,10 +7,32 @@
    focus of, or keystroke in, the search box adds a script element for it
    (which also works from file://), and a query typed before it arrives is
    answered when it does.
-   HERDManualSearch below is the pure matching and ranking part: no DOM, so
-   Node can load this file (module.exports) and test it directly. The browser
-   part builds every result from text nodes and createElement, never from
-   markup, so page text cannot inject anything through a result.
+   HERDManualSearch below is the pure matching and ranking part, plus the
+   functions that find a result's match on a page (issue #1361), which take
+   the document they read as an argument and touch no global, so Node can
+   load this file (module.exports) and test it directly. The browser part
+   builds every result from text nodes and createElement, never from markup,
+   so page text cannot inject anything through a result.
+
+   Arriving from a result (issue #1361): a result's link is the page, the
+   query as ?q=, and the section's anchor. The reveal below runs only on
+   arrival from a result: when a page whose URL has ?q= loads (which covers
+   a result on another page, a reload, and a pasted copy of the link), and
+   when a result is followed within the same document (its URL differs from
+   the page's only in the hash, or not at all). It never runs on any other
+   hash change, so the page's own in-page links land where they point.
+   The reveal: for each query term, the first word of that section's body the
+   term matches (by the search's rules: the last term is a prefix) is a
+   match, so a query has at most one match per term. For each match it opens
+   every closed <details> that hides it, and the closed <details> whose own
+   <summary> holds it (the reader searched for that entry, so its answer is
+   shown); it also opens any closed <details> that hides the anchor's
+   element. It opens nothing else, and it closes nothing: at most one chain
+   of nested <details> per term, plus the anchor's. Later matches of a term
+   stay closed. Then, once the page has laid out, the first match in
+   document order, which is the word the result's snippet starts from, is
+   scrolled into view if it is not already below the header and inside the
+   window. The other terms' matches are open but may be off screen.
 
    Matching and ranking (HERDManualSearch.search):
    - The query is split into terms, lower-cased: a dotted version such as
@@ -146,6 +168,14 @@ var HERDManualSearch = (function () {
     });
   }
 
+  // A result's link carries the query (issue #1361), so the page it opens can
+  // find the matches and open the accordions around them, on arrival, on a
+  // reload, and from a pasted copy of the link.
+  function resultHref(file, anchor, query) {
+    var q = String(query || "").trim().replace(/\s+/g, " ");
+    return file + (q ? "?q=" + encodeURIComponent(q) : "") + (anchor ? "#" + anchor : "");
+  }
+
   function search(index, query, limit) {
     var prepared = index && index.__prepared ? index.__prepared : prepare(index);
     var terms = parseQuery(query);
@@ -201,7 +231,7 @@ var HERDManualSearch = (function () {
           kind: page.kind,
           release: page.kind === "release" || page.kind === "earlier-release",
           anchor: s.anchor,
-          href: s.anchor ? page.file + "#" + s.anchor : page.file,
+          href: resultHref(page.file, s.anchor, query),
           heading: s.heading,
           eyebrow: s.eyebrow,
           headingParts: markParts(s.heading, h.p.ownHeadingSpans, terms),
@@ -211,7 +241,226 @@ var HERDManualSearch = (function () {
     };
   }
 
-  return { parseQuery: parseQuery, prepare: prepare, search: search };
+  // ----- the match on the page (issue #1361) -----
+  // sections() reads a parsed page the way scripts/build_manual_search_index.py
+  // reads its HTML, so a record's body here holds the same words, in the same
+  // order, as that record's "text" in the index. These four lists mirror the
+  // generator's EXCLUDED_TAGS, EXCLUDED_CLASSES, EXCLUDED_IDS, and INLINE_TAGS;
+  // tests/unit/test_manual_search_index.py fails when they differ (keep each a
+  // single literal of quoted strings, changed nowhere else). Any other way the
+  // two readers differ fails the frontend test that compares this reader's
+  // records with the index on every real page, once a page uses that markup.
+  var EXCLUDED_TAGS = ["script", "style", "template", "noscript", "header", "nav", "aside"];
+  var EXCLUDED_CLASSES = ["foot", "pagenav", "shot-stage"];
+  var EXCLUDED_IDS = ["totop"];
+  var INLINE_TAGS = ["a", "abbr", "b", "cite", "code", "em", "i", "kbd", "mark", "q", "s",
+    "small", "strong", "sub", "sup", "u", "var"];
+  // Elements this file adds to a page (the copy buttons) carry this attribute
+  // and are skipped: the generator never sees them.
+  var ADDED = "data-manual-added";
+
+  function tagOf(node) { return node.localName ? node.localName.toLowerCase() : ""; }
+
+  function classesOf(node) {
+    return (node.getAttribute("class") || "").split(/\s+/).filter(Boolean);
+  }
+
+  function hasClass(node, name) { return classesOf(node).indexOf(name) >= 0; }
+
+  function excluded(node) {
+    return EXCLUDED_TAGS.indexOf(tagOf(node)) >= 0
+      || classesOf(node).some(function (c) { return EXCLUDED_CLASSES.indexOf(c) >= 0; })
+      || EXCLUDED_IDS.indexOf(node.getAttribute("id") || "") >= 0
+      || node.hasAttribute(ADDED);
+  }
+
+  function isSectionH2(node) { return tagOf(node) === "h2" && hasClass(node, "sec"); }
+
+  function isGlossary(node) {
+    return !!node && tagOf(node) === "dl" && hasClass(node, "gloss");
+  }
+
+  // A <p class="sectitle"> is a section's heading when the section <h2> is the
+  // last element to end before it, with no start tag and no text but
+  // whitespace between (comments do not count), as in the generator.
+  function followsSectionH2(node) {
+    var prev = node.previousSibling;
+    for (;;) {
+      while (prev && (prev.nodeType === 8 || (prev.nodeType === 3 && !/\S/.test(prev.data)))) {
+        prev = prev.previousSibling;
+      }
+      if (!prev || prev.nodeType !== 1 || excluded(prev)) return false;
+      if (isSectionH2(prev)) return true;
+      prev = prev.lastChild;
+    }
+  }
+
+  // The page's records: [{anchor, text, pieces}], each piece {node, at}, the
+  // position of a text node's data in text. Word breaks are single spaces.
+  function sections(doc) {
+    var out = [{ anchor: "", text: "", pieces: [] }];
+    var current = out[0];
+    function brk(capture) { if (!capture) current.text += " "; }
+    function visit(parent, capture) {
+      for (var child = parent.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 3) {
+          if (!capture && child.data) {
+            current.pieces.push({ node: child, at: current.text.length });
+            current.text += child.data;
+          }
+          continue;
+        }
+        if (child.nodeType !== 1) continue;
+        var tag = tagOf(child);
+        var inline = INLINE_TAGS.indexOf(tag) >= 0;
+        if (!inline) brk(capture);
+        if (excluded(child)) continue;
+        var own = false;
+        var id = (child.getAttribute("id") || "").trim();
+        if (isSectionH2(child)) {
+          current = { anchor: id, text: "", pieces: [] };
+          out.push(current);
+          own = true;
+        } else if (tag === "p" && hasClass(child, "sectitle")) {
+          if (followsSectionH2(child)) {
+            own = true;
+          } else if (id) {
+            current = { anchor: id, text: "", pieces: [] };
+            out.push(current);
+            own = true;
+          }
+        } else if (tag === "div" && isGlossary(child.parentElement)) {
+          current = { anchor: id, text: "", pieces: [] };
+          out.push(current);
+        } else if (tag === "dt" && child.parentElement && tagOf(child.parentElement) === "div"
+            && isGlossary(child.parentElement.parentElement)) {
+          own = true;
+        }
+        visit(child, capture || own);
+        if (!inline) brk(capture || own);
+      }
+    }
+    if (doc.body) visit(doc.body, false);
+    return out;
+  }
+
+  function recordAt(records, anchor) {
+    for (var i = 0; i < records.length; i++) {
+      if (records[i].anchor === (anchor || "")) return records[i];
+    }
+    return null;
+  }
+
+  // For each query term, the first word of the record at `anchor` ("" for
+  // the intro) that the term matches, by the search's rules (the last term is
+  // a prefix). One entry per position, in document order, so a word two
+  // terms match is one entry; a term the body does not hold adds none. The
+  // first entry is the word the result's snippet starts from. Each entry is
+  // {node, offset, length, word, start}: the text node the word starts in,
+  // the word's offset and length in that node, the word, and its position in
+  // the record's text. `records` is sections(doc), read again when omitted.
+  function locateEach(doc, anchor, query, records) {
+    var terms = parseQuery(query);
+    if (!terms.length) return [];
+    var record = recordAt(records || sections(doc), anchor);
+    if (!record) return [];
+    if (!record.wordSpans) record.wordSpans = spans(record.text);
+    var wordSpans = record.wordSpans;
+    var found = [], left = terms.slice();
+    for (var w = 0; w < wordSpans.length && left.length; w++) {
+      var s = wordSpans[w], hit = false;
+      left = left.filter(function (t) {
+        if (!termMatches(t, s.word)) return true;
+        hit = true;
+        return false;
+      });
+      if (hit) found.push(s);
+    }
+    return found.map(function (s) {
+      var piece = null;
+      for (var p = 0; p < record.pieces.length; p++) {
+        if (record.pieces[p].at > s.start) break;
+        piece = record.pieces[p];
+      }
+      return {
+        node: piece.node,
+        offset: s.start - piece.at,
+        length: Math.min(s.end, piece.at + piece.node.data.length) - s.start,
+        word: record.text.slice(s.start, s.end),
+        start: s.start,
+      };
+    });
+  }
+
+  // The first word of the record that any query term matches (the word the
+  // result's snippet starts from), or null.
+  function locate(doc, anchor, query, records) {
+    return locateEach(doc, anchor, query, records)[0] || null;
+  }
+
+  function summaryOf(details) {
+    for (var c = details.firstElementChild; c; c = c.nextElementSibling) {
+      if (tagOf(c) === "summary") return c;
+    }
+    return null;
+  }
+
+  // The closed <details> elements that keep `node` from showing, outermost
+  // last: every closed ancestor whose own <summary> does not hold the node.
+  function closedAround(node) {
+    var out = [];
+    for (var el = node && node.parentNode; el && el.nodeType === 1; el = el.parentNode) {
+      if (tagOf(el) !== "details" || el.open) continue;
+      var summary = summaryOf(el);
+      if (!summary || !summary.contains(node)) out.push(el);
+    }
+    return out;
+  }
+
+  // The closed <details> whose own <summary> holds `node`, or null: the entry
+  // a match in its title names.
+  function closedEntryOf(node) {
+    for (var el = node && node.parentNode; el && el.nodeType === 1; el = el.parentNode) {
+      if (tagOf(el) !== "details") continue;
+      var summary = summaryOf(el);
+      if (summary && summary.contains(node)) return el.open ? null : el;
+    }
+    return null;
+  }
+
+  // Open what hides the anchor's element, and for each term's first match
+  // what hides it plus the closed entry whose summary holds it; nothing else.
+  // Returns {match, matches, opened}: match is the first of matches in
+  // document order, the one to scroll to.
+  function reveal(doc, anchor, query, records) {
+    var opened = [];
+    function open(list) {
+      list.forEach(function (d) {
+        if (d.open) return;
+        d.open = true;
+        opened.push(d);
+      });
+    }
+    var target = anchor ? doc.getElementById(anchor) : null;
+    if (target) open(closedAround(target));
+    var matches = locateEach(doc, anchor, query, records);
+    matches.forEach(function (m) {
+      var entry = closedEntryOf(m.node);
+      open(closedAround(m.node).concat(entry ? [entry] : []));
+    });
+    return { match: matches[0] || null, matches: matches, opened: opened };
+  }
+
+  return {
+    parseQuery: parseQuery,
+    prepare: prepare,
+    search: search,
+    sections: sections,
+    locate: locate,
+    locateEach: locateEach,
+    closedAround: closedAround,
+    reveal: reveal,
+  };
 })();
 
 if (typeof module !== "undefined" && module.exports) module.exports = HERDManualSearch;
@@ -225,6 +474,7 @@ if (typeof module !== "undefined" && module.exports) module.exports = HERDManual
     var btn = document.createElement("button");
     btn.className = "copy";
     btn.type = "button";
+    btn.setAttribute("data-manual-added", "");
     btn.textContent = "Copy";
     btn.addEventListener("click", function () {
       var code = block.querySelector("code");
@@ -279,7 +529,70 @@ if (typeof module !== "undefined" && module.exports) module.exports = HERDManual
     : "assets/search-index.js";
   var bar = document.querySelector(".manualbar");
   if (bar) initSearch(bar, indexUrl);
+
+  // ----- arriving from a search result (issue #1361) -----
+  // A result link carries its query (?q=). On load, open the closed
+  // <details> that hide the section's matches, before the browser scrolls to
+  // the anchor, then bring the first match into view once the page has laid
+  // out. There is deliberately no hashchange listener: the query stays in the
+  // URL, so the page's own in-page links (the sidebar, "back to top") change
+  // the hash under it, and those must land where they point. A result
+  // followed within this document reveals through following() instead.
+  revealFromLocation();
 })();
+
+function revealFromLocation() {
+  var query = null;
+  try {
+    query = new URLSearchParams(window.location.search).get("q");
+  } catch (e) {
+    query = null;
+  }
+  if (!query) return;
+  var anchor = "";
+  try {
+    anchor = decodeURIComponent(window.location.hash.slice(1));
+  } catch (e) {
+    anchor = window.location.hash.slice(1);
+  }
+  var found = HERDManualSearch.reveal(document, anchor, query);
+  if (!found.match) return;
+  var match = found.match;
+  function show() {
+    if (!match.node.isConnected) return;
+    var range = document.createRange();
+    range.setStart(match.node, match.offset);
+    range.setEnd(match.node, match.offset + match.length);
+    // The word's own box; its parent element's where Range has no geometry.
+    var rect = (range.getBoundingClientRect ? range : match.node.parentNode)
+      .getBoundingClientRect();
+    var bar = document.querySelector(".manualbar");
+    var top = bar ? bar.getBoundingClientRect().bottom : 0;
+    if (rect.top >= top && rect.bottom <= window.innerHeight) return;
+    window.scrollTo({
+      top: window.scrollY + rect.top - Math.max(top + 24, window.innerHeight / 3),
+      behavior: "instant",
+    });
+  }
+  function later() { window.requestAnimationFrame(show); }
+  if (document.readyState === "complete") later();
+  else window.addEventListener("load", later, { once: true });
+}
+
+// The "/" shortcut (issue #1361): a key press that produces "/", Shift or not,
+// with no other modifier, or through AltGr, which browsers report either as
+// getModifierState("AltGraph") or as Ctrl plus Alt together. A Meta, Ctrl-only,
+// or Alt-only press stays the browser's. Not covered: a Mac layout where "/"
+// needs Option reports Alt alone, which this leaves to the browser, since
+// Alt plus a key is also a browser or system shortcut on other platforms.
+// The press is ignored while the reader types in an input, a textarea, a
+// select, or a contenteditable element.
+function isSlashShortcut(e) {
+  if (e.key !== "/" || e.metaKey) return false;
+  var altGraph = (typeof e.getModifierState === "function" && e.getModifierState("AltGraph"))
+    || (e.ctrlKey && e.altKey);
+  return altGraph || (!e.ctrlKey && !e.altKey);
+}
 
 function initSearch(bar, indexUrl) {
   var LIMIT = 20;
@@ -444,17 +757,34 @@ function initSearch(bar, indexUrl) {
       a.appendChild(head);
       a.appendChild(snip);
       a.addEventListener("mousemove", function () { if (active !== i) setActive(i); });
-      a.addEventListener("click", function () { setOpen(false); });
+      a.addEventListener("click", function () { setOpen(false); following(a.href); });
       list.appendChild(a);
       options.push(a);
     });
     setOpen(true);
   }
 
+  // A result that differs from this page's URL in the query or the path loads
+  // a document, which reveals on load. One that differs only in the hash, or
+  // not at all, stays in this document, so it is revealed here, once, after
+  // the navigation: a link's fragment navigation, and the assignment in go(),
+  // happen before a task queued now runs. Revealing then, and only if the
+  // URL is still the one followed, needs no hashchange listener (the same URL
+  // fires none), cannot be consumed by some later hash change, and lets a
+  // rapid second follow win: the first one's check finds the second's URL and
+  // does nothing.
+  function following(href) {
+    if (href.split("#")[0] !== window.location.href.split("#")[0]) return;
+    window.setTimeout(function () {
+      if (window.location.href === href) revealFromLocation();
+    }, 0);
+  }
+
   function go(i) {
     var target = options[i];
     if (!target) return;
     setOpen(false);
+    following(target.href);
     window.location.href = target.href;
   }
 
@@ -493,7 +823,7 @@ function initSearch(bar, indexUrl) {
   });
   document.addEventListener("keydown", function (e) {
     if (!box.isConnected) return;
-    if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    if (!isSlashShortcut(e) || e.defaultPrevented) return;
     var t = e.target;
     var tag = t && t.tagName ? t.tagName.toLowerCase() : "";
     if (tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable)) return;
