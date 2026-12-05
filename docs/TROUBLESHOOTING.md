@@ -98,12 +98,24 @@ A file with `config.bootstrapped` beside it never stops a service this way: it i
 
 ### A service exits at startup with `column <table>.<name> does not exist`
 
-The stack was upgraded in place and the new release added a column that a startup read names, before `make migrate` ran (the schema is stamped at the previous release, so startup never runs `create_all`; see [OPERATIONS.md](OPERATIONS.md#upgrade-path)). The log ends with `Application startup failed. Exiting.`, the service's healthcheck never passes, and `make up` reports `dependency failed to start: container <project>-<svc>-1 is unhealthy`. Run the service's migration, then restart it:
+Since issue #1349 this happens only with `DB_MIGRATE_ON_START=false`: each service otherwise upgrades its schema before anything at startup reads it. The stack was upgraded in place and the new release added a column that a startup read names, before `make migrate` ran (the schema is stamped at the previous release, so startup never runs `create_all`; see [OPERATIONS.md](OPERATIONS.md#upgrade-path)). The log ends with `Application startup failed. Exiting.`, the service's healthcheck never passes, and `make up` reports `dependency failed to start: container <project>-<svc>-1 is unhealthy`. Run the service's migration, then restart it:
 
 - Under `make up`: `make migrate-<svc>`, then `docker compose restart <svc>`. The dev reloader keeps the crashed container running, so the exec works.
 - Under `make prod`: the container crash-loops and `docker compose exec` races the restarts, so use a one-off container: `docker compose -f docker-compose.yml run --rm <svc> alembic upgrade head`, then `docker compose -f docker-compose.yml restart <svc>`.
 
 Since issue #1261 auth's own startup seed reads only ids, so `column users.<name> does not exist` from the superadmin or "Not Grouped" seed no longer happens; the remedy above still applies to any other startup read.
+
+### A service does not start: `upgrading schema ... failed with <class>`
+
+The service's log carries `Service '<svc>': upgrading schema '<schema>' from revision <old> to <head> failed with <class>; the schema is still at revision <old>. The service does not start. ...` and then uvicorn's `Application startup failed. Exiting.` (issue #1349). On start the service ran its new release's migrations (`alembic upgrade head`) and one of them failed. The whole upgrade runs in one transaction, so the schema is still at `<old>` with nothing of the new revisions kept; the line says what the schema holds afterwards. Only the exception's class is logged, never its text, since a database message can quote row values. Under `make prod` the container restarts and tries again, logging the same line each time; under `make up` it stays up with its healthcheck failing; the services that wait on it do not start either way.
+
+To see the database's own message, run the upgrade by hand in a one-off container, which prints it to your terminal and nowhere else: `docker compose -f docker-compose.yml run --rm <svc> alembic upgrade head` (drop `-f docker-compose.yml` on a dev stack). Fix the cause (usually rows a new constraint or `NOT NULL` refuses), then `docker compose restart <svc>`. To bring the service up without the upgrade meanwhile, set `DB_MIGRATE_ON_START=false` for it; it then starts on the old schema with a warning, which is what the release before it expects, not this one.
+
+### A service does not start: `is stamped at revision ..., which is not in this build's migration chain`
+
+The schema was migrated by a newer release than the image now running, typically an image rolled back after an upgrade (issue #1349). The service refuses to start on it rather than run code older than its schema, and migrates nothing down. Either start the newer release again, or downgrade the schema with the newer image first (`docker compose -f docker-compose.yml run --rm <svc> alembic downgrade <revision>`, with `<revision>` this build's head, which the line names), then start the older one. `DB_MIGRATE_ON_START=false` starts it on the newer schema anyway, with a warning, as before #1349. A dev stack whose volume was last started from a branch with a migration that main does not have shows the same line on main; recreating the dev volume (`docker compose down -v`, discarding its data) or the same downgrade from that branch fixes it.
+
+The line `... and this build's migration chain at <path> could not be read (<class>), so the service cannot tell whether the schema is at its head` means the image has no readable `migrations/` directory; rebuild it.
 
 ### No superadmin account after the first boot
 
