@@ -160,7 +160,7 @@ help:  ## Show this help (the default target)
 	@echo "Per-service targets (one per name in SERVICES / DB_SERVICES):"
 	@echo "  test-<svc>      run one service's unit suite (integration: test-integration-service)"
 	@echo "  coverage-<svc>  run one service's suite under coverage (html)"
-	@echo "  migrate-<svc>   alembic upgrade head in one DB service"
+	@echo "  migrate-<svc>   alembic upgrade head in one DB service (services do it at start)"
 	@echo "  shell-<svc>     open a bash shell in one DB service container"
 	@echo "  SERVICES    = $(SERVICES)"
 	@echo "  DB_SERVICES = $(DB_SERVICES)"
@@ -732,8 +732,15 @@ restart:  ## Restart all running services
 # DB_SERVICES. Only `config` is DB-less, so it has no migrate target;
 # ai-orchestrator IS DB-backed (it owns the ai_orchestrator schema) and is
 # included in DB_SERVICES, so `make migrate-ai-orchestrator` works.
+#
+# Since issue #1349 every DB service runs the same upgrade itself when it starts,
+# before it answers /health (DB_MIGRATE_ON_START, default true), so once the
+# services have started these targets find each schema at its head and change
+# nothing. They are for a stack started with DB_MIGRATE_ON_START=false. They exec
+# into the RUNNING container, so they run that container's image's migrations, and
+# they take no startup lock.
 
-migrate:  ## Run alembic upgrade head in every DB service
+migrate:  ## Run alembic upgrade head in every DB service (services already do it at start)
 	@for svc in $(DB_SERVICES); do \
 		echo ">>> migrate $$svc"; \
 		docker compose exec $$svc alembic upgrade head || exit $$?; \
@@ -1285,7 +1292,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	$(SUBMAKE) seed-nos && \
 	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-seven today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-eight today,
 # in auth, common, cabling, execution, reservations, inventory, and secrets), each run
 # from its own service directory. They prove what the SQLite engine every unit
 # suite uses cannot: advisory locks, row locks and SKIP LOCKED, native enum and
@@ -1384,6 +1391,10 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # (herd_parity_<service>_<random>_chain and ..._fresh), runs init.sql, the chain,
 # and create_all_and_stamp in them, and drops both WITH (FORCE) after, so it needs
 # the CREATEDB privilege the compose Postgres user has.
+# The common suite added for issue #1349 (the schema upgrade at service start) also
+# writes nothing to the gate's database: each test creates a database of its own
+# (herd_upgrade_<random>), runs init.sql and a real or a test chain there, and drops
+# it WITH (FORCE) after, so it needs CREATEDB too.
 # tests/unit/test_pg_live_gate_wiring.py fails if a new *_live_pg.py file is
 # written and then wired into nothing.
 _gate-pg-live-tests:
@@ -1406,6 +1417,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_outbox_wake_live_pg.py -v -p no:randomly) && \
 	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_migration_model_parity_live_pg.py -v -p no:randomly) && \
+	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_schema_upgrade_on_start_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_restore_save_race_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
