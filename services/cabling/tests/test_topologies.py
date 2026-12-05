@@ -1,3 +1,4 @@
+import copy
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -392,6 +393,177 @@ async def test_update_topology_canvas_allowed_for_reservation_owner(user_client)
         )
     assert resp.status_code == 200
     assert resp.json()["canvas_data"] == new_canvas
+
+
+def _reserved_device_canvas(status: str, x: int = 0) -> dict:
+    """One hydrated device node and one line, as the editor saves them, with the
+    device's status as inventory answered the load (issue #1658)."""
+    return {
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "deviceNode",
+                "position": {"x": x, "y": 0},
+                "data": {
+                    "device": {
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "name": "leaf-a",
+                        "status": status,
+                    },
+                    "label": "leaf-a",
+                },
+            },
+            {"id": "n2", "position": {"x": 300, "y": 0}, "data": {}},
+        ],
+        "edges": [
+            {
+                "id": "e1",
+                "source": "n1",
+                "target": "n2",
+                "data": {"layer": "L1", "pathValid": status == "AVAILABLE"},
+            }
+        ],
+        "selectedEdgeLayer": "L2",
+    }
+
+
+async def _version_count(topology_id: str) -> int:
+    from app.models.topology import TopologyVersion
+    from sqlalchemy import func, select
+
+    async with TestSessionLocal() as session:
+        return (
+            await session.execute(
+                select(func.count())
+                .select_from(TopologyVersion)
+                .where(TopologyVersion.topology_id == uuid.UUID(topology_id))
+            )
+        ).scalar_one()
+
+
+@pytest.mark.asyncio
+async def test_a_load_derived_only_save_skips_the_lock_under_another_users_reservation(
+    user_client,
+):
+    """Issue #1658 (TOPO-EDIT-4): the non-admin owner saves after another user's
+    live reservation set the device RESERVED and the path check answered again;
+    nothing on the canvas changed, so the save is 200 with no version and the
+    reservation lookup is never made. A move in the same state is still 409."""
+    create_resp = await user_client.post("/topologies", json={"name": "Reserved Lab"})
+    topology_id = create_resp.json()["id"]
+    first = await user_client.put(
+        f"/topologies/{topology_id}",
+        json={"canvas_data": _reserved_device_canvas("AVAILABLE")},
+    )
+    assert first.status_code == 200
+    blocking = [
+        {
+            "id": "r1",
+            "user_id": OTHER_USER_ID,
+            "status": "ACTIVE",
+            "end_time": "2026-12-01T00:00:00Z",
+        }
+    ]
+    reserved = _reserved_device_canvas("RESERVED")
+    with patch(
+        "app.routes.topologies.find_blocking_reservations",
+        AsyncMock(return_value=blocking),
+    ) as lookup:
+        resp = await user_client.put(
+            f"/topologies/{topology_id}",
+            json={"canvas_data": reserved},
+            headers={"Authorization": "Bearer faketoken"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["canvas_data"] == reserved
+        lookup.assert_not_called()
+
+        moved = await user_client.put(
+            f"/topologies/{topology_id}",
+            json={"canvas_data": _reserved_device_canvas("RESERVED", x=40)},
+            headers={"Authorization": "Bearer faketoken"},
+        )
+        assert moved.status_code == 409
+        assert moved.json()["detail"]["reservations"][0]["id"] == "r1"
+        lookup.assert_awaited_once()
+    assert await _version_count(topology_id) == 1
+    stored = (await user_client.get(f"/topologies/{topology_id}")).json()["canvas_data"]
+    assert stored == reserved
+
+
+def _editor_save_of(stored: dict, devices: dict[str, dict]) -> dict:
+    """The canvas the editor's Save sends for `stored` after its load: every node
+    with a device id typed deviceNode, its `data.device` replaced by the inventory
+    record's persisted keys (no `role`), label and topologyType from the record,
+    each line's path status, and the layer tool."""
+    sent = copy.deepcopy(stored)
+    for node in sent["nodes"]:
+        record = devices[node["data"]["device"]["id"]]
+        node["type"] = "deviceNode"
+        node["data"]["device"] = dict(record)
+        node["data"]["label"] = record["name"]
+        node["data"]["topologyType"] = record["topology_type"]
+    for edge in sent["edges"]:
+        edge["data"] = {**edge.get("data", {}), "pathValid": True, "pathHopCount": 1}
+    sent["selectedEdgeLayer"] = "L2"
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_a_save_of_an_instantiated_topology_skips_version_and_lock(user_client):
+    """Issue #1658: instantiate stores `data.device = {role, id}` and no node type;
+    the editor's Save after the load sends the inventory record's keys, no role, and
+    a deviceNode type. That is not a canvas change: no version beyond the v1
+    instantiate wrote, and no lock lookup under another user's live reservation. A
+    node moved in the same state is still refused with 409."""
+    template = {
+        "nodes": [
+            {"id": "a", "position": {"x": 0, "y": 0}, "data": {"device": {"role": "sw-1"}}},
+            {"id": "b", "position": {"x": 300, "y": 0}, "data": {"device": {"role": "sw-2"}}},
+        ],
+        "edges": [{"id": "e", "source": "a", "target": "b", "data": {"layer": "L2"}}],
+    }
+    template_id = (
+        await user_client.post("/templates", json={"name": "tmpl", "canvas_data": template})
+    ).json()["id"]
+    dev_a, dev_b = str(uuid.uuid4()), str(uuid.uuid4())
+    made = await user_client.post(
+        f"/templates/{template_id}/instantiate",
+        json={"name": "From template", "role_assignments": {"sw-1": dev_a, "sw-2": dev_b}},
+    )
+    assert made.status_code == 201
+    topology_id = made.json()["id"]
+    stored = made.json()["canvas_data"]
+    assert stored["nodes"][0]["data"]["device"] == {"role": "sw-1", "id": dev_a}
+    records = {
+        dev: {"id": dev, "name": name, "topology_type": "PHYSICAL", "status": "RESERVED"}
+        for dev, name in ((dev_a, "leaf-a"), (dev_b, "leaf-b"))
+    }
+    sent = _editor_save_of(stored, records)
+    blocking = [{"id": "r1", "user_id": OTHER_USER_ID, "status": "ACTIVE", "end_time": None}]
+    with patch(
+        "app.routes.topologies.find_blocking_reservations",
+        AsyncMock(return_value=blocking),
+    ) as lookup:
+        resp = await user_client.put(
+            f"/topologies/{topology_id}",
+            json={"canvas_data": sent},
+            headers={"Authorization": "Bearer faketoken"},
+        )
+        assert resp.status_code == 200, resp.text
+        lookup.assert_not_called()
+        moved = copy.deepcopy(sent)
+        moved["nodes"][1]["position"] = {"x": 300, "y": 60}
+        refused = await user_client.put(
+            f"/topologies/{topology_id}",
+            json={"canvas_data": moved},
+            headers={"Authorization": "Bearer faketoken"},
+        )
+        assert refused.status_code == 409
+        lookup.assert_awaited_once()
+    assert await _version_count(topology_id) == 1
+    stored_after = (await user_client.get(f"/topologies/{topology_id}")).json()["canvas_data"]
+    assert stored_after == sent
 
 
 @pytest.mark.asyncio
