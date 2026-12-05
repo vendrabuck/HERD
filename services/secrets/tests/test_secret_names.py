@@ -85,14 +85,14 @@ REFUSED = [
     "\x80",
     "\x85",
     "\x9f",
-    " ",
-    " ",
+    "\u2028",
+    "\u2029",
 ]
 REFUSED_IDS = [f"U+{ord(c):04X}" for c in REFUSED]
 
 # The neighbors of each refused run, two format characters (Cf, allowed by decision),
 # and a character outside the BMP.
-ALLOWED = [" ", "~", "\xa0", "‧", "‪", "​", "﻿", "\U0001d11e"]
+ALLOWED = [" ", "~", "\xa0", "\u2027", "\u202a", "\u200b", "\ufeff", "\U0001d11e"]
 ALLOWED_IDS = [f"U+{ord(c):04X}" for c in ALLOWED]
 
 POSITIONS = {
@@ -110,7 +110,7 @@ MANAGED_POSITIONS = {
 
 # What an earlier release stored and the rule now refuses (never a NUL: PostgreSQL
 # never took one).
-LEGACY = ["pve\troot", "pve\x85root", "pve root"]
+LEGACY = ["pve\troot", "pve\x85root", "pve\u2028root"]
 LEGACY_IDS = ["tab", "C1-NEL", "U+2028"]
 
 
@@ -185,7 +185,7 @@ def _assert_the_name_refusal(resp) -> None:
             {
                 "type": "value_error",
                 "loc": ["body", "name"],
-                "msg": f"Value error, {NAME_CONTROL_CHARACTER_REFUSAL}",
+                "msg": "Value error, name must not contain a control character",
             }
         ]
     }
@@ -270,6 +270,16 @@ async def test_the_admin_create_refuses_a_control_character_and_stores_nothing(
     assert await _stored_names(client) == []
 
 
+@pytest.mark.parametrize("character", REFUSED, ids=REFUSED_IDS)
+async def test_the_admin_create_refuses_a_name_that_is_only_a_refused_character(client, character):
+    """The shortest name the rule refuses: one character, nothing around it."""
+    resp = await client.post(
+        "/secrets", json={"name": character, "data": CREDENTIAL}, headers=_admin()
+    )
+    _assert_the_name_refusal(resp)
+    assert await _stored_names(client) == []
+
+
 @pytest.mark.parametrize("position", MANAGED_POSITIONS, ids=list(MANAGED_POSITIONS))
 @pytest.mark.parametrize("character", REFUSED, ids=REFUSED_IDS)
 async def test_the_internal_create_refuses_a_control_character_before_the_shape(
@@ -342,6 +352,47 @@ async def test_the_read_by_name_answers_404_for_a_control_character_without_a_qu
     assert statements == 0
 
 
+@pytest.mark.parametrize("character", REFUSED, ids=REFUSED_IDS)
+async def test_the_read_by_name_answers_404_for_a_name_that_is_only_a_refused_character(
+    client, character
+):
+    """Includes the name that is only a NUL, sent as %00 on the path."""
+    resp, statements = await _get_counting(client, _by_name(character), TOKEN)
+    assert resp.status_code == 404
+    assert resp.json() == NOT_FOUND
+    assert statements == 0
+
+
+async def test_a_stored_name_holding_a_slash_is_not_found_by_name_and_is_read_by_id(client):
+    """The route's `{name}` matches one path segment, so a name holding `/` (which both
+    creates accept) matches no by-name route, however it is written: the framework's own
+    404 `Not Found`, not the route's `Secret not found`, with and without the token.
+    The row is read by id."""
+    created = await client.post(
+        "/secrets", json={"name": "lab/pve", "data": CREDENTIAL}, headers=_admin()
+    )
+    assert created.status_code == 201, created.text
+    for path in (_by_name("lab/pve"), "/internal/secrets/by-name/lab/pve/value"):
+        for headers in (TOKEN, {}):
+            resp, statements = await _get_counting(client, path, headers)
+            assert resp.status_code == 404, (path, resp.text)
+            assert resp.json() == {"detail": "Not Found"}
+            assert statements == 0
+    by_id = await client.get(f"/internal/secrets/{created.json()['id']}/value", headers=TOKEN)
+    assert by_id.status_code == 200, by_id.text
+    assert by_id.json()["name"] == "lab/pve"
+
+
+async def test_the_empty_name_matches_no_by_name_route_and_is_404_before_the_token(client):
+    """`/by-name//value` has no segment for `{name}`: the framework's own 404, before
+    the token is checked, so even a request with no token is not a 403."""
+    for headers in (TOKEN, {}):
+        resp, statements = await _get_counting(client, "/internal/secrets/by-name//value", headers)
+        assert resp.status_code == 404, resp.text
+        assert resp.json() == {"detail": "Not Found"}
+        assert statements == 0
+
+
 @pytest.mark.parametrize("length", [NAME_MAX_LENGTH + 1, 300])
 async def test_the_read_by_name_answers_404_for_a_name_past_the_limit_without_a_query(
     client, length
@@ -385,8 +436,8 @@ async def test_the_read_by_name_queries_for_an_unknown_name_it_could_store(clien
 )
 @pytest.mark.parametrize(
     "name",
-    [*(POSITIONS["middle"](c) for c in REFUSED), "n" * (NAME_MAX_LENGTH + 1)],
-    ids=[*REFUSED_IDS, "past-the-limit"],
+    [*(POSITIONS["middle"](c) for c in REFUSED), "\x00", "n" * (NAME_MAX_LENGTH + 1)],
+    ids=[*REFUSED_IDS, "only-a-nul", "past-the-limit"],
 )
 async def test_the_read_by_name_without_the_token_is_403_for_an_unstorable_name(
     client, headers, name
@@ -400,7 +451,7 @@ async def test_the_read_by_name_without_the_token_is_403_for_an_unstorable_name(
 
 @pytest.mark.parametrize(
     "name",
-    ["pve\ud800root", "\udfff", "", "n" * (NAME_MAX_LENGTH + 1), "pve\x00root", "pve "],
+    ["pve\ud800root", "\udfff", "", "n" * (NAME_MAX_LENGTH + 1), "pve\x00root", "pve\u2029"],
     ids=["lone-surrogate", "lone-low-surrogate", "empty", "past-the-limit", "nul", "U+2029"],
 )
 async def test_the_read_by_name_handler_never_queries_for_an_unstorable_name(name):

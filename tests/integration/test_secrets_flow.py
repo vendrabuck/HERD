@@ -329,7 +329,7 @@ async def test_a_name_with_a_control_character_is_refused_and_nothing_is_stored(
     the name with the fixed message, which never carries the name, and nothing is
     stored."""
     tag = _unique("int-name-rule")
-    for name in (f"{tag}\tx", f"{tag}\n", f"\x85{tag}", f"{tag} x"):
+    for name in (f"{tag}\tx", f"{tag}\n", f"\x85{tag}", f"{tag}\u2028x"):
         resp = await admin_client.post(
             "/secrets/secrets", json={"name": name, "data": {"password": CANARY}}
         )
@@ -357,11 +357,12 @@ async def test_the_read_by_name_answers_404_for_a_name_no_create_could_store(bas
     characters, is the ordinary 404 `Secret not found`, never a 500 (before the
     change a NUL reached PostgreSQL, which refused it, and the read answered 500).
 
-    An encoded NUL may be refused by the gateway itself before it reaches the
-    service (Traefik can reject encoded control characters in a path); that answer
-    is a 400 from the gateway, not a 5xx, and is accepted for the two NUL paths only.
-    The assertion message names which layer answered. Without the token every path
-    is still 403 (OPS-SECRET-24), when the gateway passes the path on."""
+    The gateway forwards an encoded NUL to the service: the Traefik version pinned in
+    docker-compose.yml leaves its encoded-character options at their defaults, so
+    every path below, the two NUL paths included, must be the service's own 404. If a
+    gateway change starts answering one of them itself, the test fails and its message
+    names the layer that answered. Without the token every path is still 403
+    (OPS-SECRET-24)."""
     internal_token = os.getenv("INTERNAL_API_TOKEN")
     if not internal_token:
         pytest.skip("INTERNAL_API_TOKEN not set in this environment")
@@ -374,8 +375,6 @@ async def test_the_read_by_name_answers_404_for_a_name_no_create_could_store(bas
             resp = await client.get(url, headers={"X-Internal-Token": internal_token})
             from_the_service = resp.headers.get("content-type", "").startswith("application/json")
             layer = "the secrets service" if from_the_service else "the gateway"
-            if path in nul_paths and resp.status_code == 400 and not from_the_service:
-                continue
             assert resp.status_code == 404, f"{path[:20]}: {resp.status_code} from {layer}"
             assert resp.json() == {"detail": "Secret not found"}
             denied = await client.get(url, headers={"X-Internal-Token": "definitely-wrong"})

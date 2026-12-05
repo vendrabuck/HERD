@@ -52,8 +52,8 @@ NOT_FOUND = {"detail": "Secret not found"}
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
-REFUSED = ["\x00", "\x01", "\t", "\n", "\x1f", "\x7f", "\x80", "\x9f", " ", " "]
-ALLOWED = [" ", "~", "\xa0", "‧", "‪", "​", "﻿", "\U0001d11e"]
+REFUSED = ["\x00", "\x01", "\t", "\n", "\x1f", "\x7f", "\x80", "\x9f", "\u2028", "\u2029"]
+ALLOWED = [" ", "~", "\xa0", "\u2027", "\u202a", "\u200b", "\ufeff", "\U0001d11e"]
 
 
 @pytest.fixture(autouse=True)
