@@ -13,12 +13,14 @@ nothing else. Before any driver code loads, `_claim_answer_channel` keeps the
 real stdout on a descriptor of its own and points descriptor 1, and
 `sys.stdout`, at stderr. Whatever the driver, a library it calls, a thread it
 starts, or a process it starts writes to stdout therefore lands on stderr, and
-the one JSON document on stdout is the value the method returned. A failure is
-reported on stderr, as the last line the runner writes (`_report_failure`).
-Every ending leaves the same way (`_entry`): the threading exit hooks and the
-exit callbacks run once, one garbage collection runs, the streams are flushed
-(`_wind_down`), and the process ends with `os._exit`, never through interpreter
-shutdown, so no driver thread decides how or when it ends.
+the one JSON document on stdout is the value the method returned, or, when the
+method raised, the runner's failure answer (`_failure_answer`). Stderr is shared
+with the driver, its threads, and every process it starts, so nothing the
+parent decides on travels there. Every ending leaves the same way (`_entry`):
+the threading exit hooks and the exit callbacks run once, one garbage collection
+runs, the streams are flushed (`_wind_down`), and the process ends with
+`os._exit`, never through interpreter shutdown, so no driver thread decides how
+or when it ends.
 
 method_kwargs_json_file is the optional path of a JSON file holding the keyword
 arguments to pass to the driver method (e.g. {"port_a": "0/0/1", "port_b":
@@ -216,44 +218,36 @@ def _write_answer(answer_fd: int, data: bytes) -> None:
         os.close(answer_fd)
 
 
-def _failure_line(exc: BaseException) -> bytes:
-    """The structured failure line for `exc` (issue #840), as bytes to write.
+def _failure_answer(exc: BaseException) -> bytes:
+    """The failure answer for `exc` (issue #840), as the bytes to write.
 
+    One JSON document, `{"exception_class": ..., "message": ...}`, and a
+    newline, written to the answer channel in place of an answer (`_entry`).
     Structured, not plain text: the parent (driver_sandbox.py) needs to tell
-    "the driver call raised" apart from every other failure shape on stderr,
-    so it can store only the exception CLASS on a run a user can read, never
-    the message (which can carry hosts, paths, or credential-adjacent text) or
-    a traceback. The full message still goes out on this same stderr line for
-    the parent to log; it just never reaches an API response or a database row
-    past that point. An exception whose `str()` itself raises (anything, a
-    `BaseException` included) is reported with an empty message.
+    "the driver call raised" apart from every other failure, so it can store
+    only the exception CLASS on a run a user can read, never the message (which
+    can carry hosts, paths, or credential-adjacent text) or a traceback. The
+    full message goes to the parent for it to log; it never reaches an API
+    response or a database row past that point. An exception whose `str()`
+    itself raises (anything, a `BaseException` included) is reported with an
+    empty message.
+
+    On the answer channel, not on stderr: stderr is shared with the driver, its
+    threads, and every process it starts, and a helper still running writes
+    there after the runner's last write (until the parent kills the group), so
+    no line on it can be known to be the runner's. The answer channel is a
+    descriptor no program the driver starts inherits, and nothing but the
+    runner writes to it unless the driver goes looking for it.
 
     Built while `_entry` still handles the exception, so the exception itself,
     its traceback, and the driver's frames and module it keeps alive can be let
-    go before the wind-down's garbage collection. The line starts with a
-    newline, so text the driver left without one cannot share its line.
+    go before the wind-down's garbage collection.
     """
     message = ""
     with contextlib.suppress(BaseException):
         message = str(exc)
-    line = "\n" + json.dumps({"exception_class": type(exc).__name__, "message": message}) + "\n"
-    return line.encode("utf-8")
-
-
-def _report_failure(line: bytes) -> None:
-    """Write the failure line `_failure_line` built to stderr, last.
-
-    The parent parses only the last non-empty line of stderr, and since issue
-    #1701 stray driver output lands on stderr too, so the line must come after
-    it and on a line of its own. `_entry` has already wound down (`_wind_down`),
-    so text the exit callbacks and finalizers write is ahead of it. The line is
-    written straight to descriptor 2, so a driver that rebound `sys.stderr`
-    cannot divert it. A failure to write it (the driver closed descriptor 2)
-    raises to `_entry`, which still ends the process with status 1.
-    """
-    view = memoryview(line)
-    while view:
-        view = view[os.write(2, view) :]
+    document = json.dumps({"exception_class": type(exc).__name__, "message": message})
+    return (document + "\n").encode("utf-8")
 
 
 def _flush_streams() -> None:
@@ -305,8 +299,8 @@ def _wind_down() -> None:
        held of the driver by now. What one collection cannot free stays
        unfinalized: what a module the driver imported holds (it is in
        `sys.modules`), and what a thread still running holds.
-    3. Python's streams are flushed, so text the first two steps print is on
-       stderr before anything the runner writes after this.
+    3. Python's streams are flushed, so text the first two steps print reaches
+       stderr before the process ends.
 
     It does not join a plain thread, and it does not do everything interpreter
     shutdown does: the modules in `sys.modules` are not torn down.
@@ -351,9 +345,12 @@ def _entry() -> None:
       that closes descriptors, say); the parent judges the status before the
       answer.
     - The driver raised (any exception, `BaseException` included, except
-      `SystemExit`): the failure line is built, `_wind_down` runs, then the
-      line is written, then status 1. The wind-down goes first so the line is
-      the last thing the runner writes.
+      `SystemExit`): the failure answer is built, `_wind_down` runs, then the
+      failure answer is written whole to the answer channel and the descriptor
+      closed, then status 1. The wind-down goes first so an exit callback that
+      ends the process itself (`os._exit(0)`, say) leaves no failure answer
+      beside a status it chose: the parent reads a failure answer only from a
+      status 1 exit, and an answer from a status 0 one.
     - The driver raised `SystemExit` (`sys.exit`): `_wind_down`, then the
       status `_exit_status` gives for its code; no answer.
 
@@ -363,8 +360,8 @@ def _entry() -> None:
     writing the answer raises, the wind-down still runs.
 
     Every ending is `os._exit` in a `finally`, so nothing the runner hits on the
-    way (an answer descriptor the driver closed, a descriptor 2 it closed) can
-    lead back into interpreter shutdown; that ends the process with status 1.
+    way (an answer descriptor the driver closed, say) can lead back into
+    interpreter shutdown; that ends the process with status 1.
     Interpreter shutdown would join the driver's non-daemon threads (waiting up
     to the sandbox timeout) and can abort on a daemon thread that holds a
     stream's lock (signal 6). A thread still running is cut off where it is:
@@ -382,14 +379,14 @@ def _entry() -> None:
             except SystemExit as exc:
                 status = _exit_status(exc)
             except BaseException as exc:
-                failure = _failure_line(exc)
+                failure = _failure_answer(exc)
             else:
                 _write_answer(answer_fd, answer)
                 status = 0
         finally:
             _wind_down()
         if failure is not None:
-            _report_failure(failure)
+            _write_answer(answer_fd, failure)
     finally:
         os._exit(status)
 

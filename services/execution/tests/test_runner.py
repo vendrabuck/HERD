@@ -167,7 +167,7 @@ def test_runner_driver_init_exception():
         ctx_file.write_text(json.dumps({}))
         result = _run_runner([tmpdir.name, "login", str(ctx_file)])
     assert result.returncode == 1
-    assert "Init failed" in result.stderr
+    assert "Init failed" in result.stdout
 
 
 # --- _put_package_on_path (issue #1180) ---
@@ -320,7 +320,7 @@ def test_runner_config_schema_absent_returns_no_schema():
     assert result["schema"] is None
 
 
-# --- the answer channel and the failure line, in a real child (issue #1701) ---
+# --- the answer channel and the failure answer, in a real child (issue #1701) ---
 
 # A rich answer, so "equal" means equal: nested, falsy values, every JSON type.
 ANSWER = {
@@ -341,22 +341,25 @@ def _run_driver(driver_code: str, action: str, timeout: int = 60):
         return _run_runner([tmpdir.name, action, str(ctx_file)], timeout=timeout)
 
 
-def _failure_line(stderr: str):
-    """What the parent reads from a failed child's stderr."""
+def _failure_answer(result: subprocess.CompletedProcess):
+    """What the parent reads from a child that raised: the status is 1 and the
+    whole of stdout, the answer channel, is the runner's failure answer."""
     from app.services.driver_sandbox import _parse_driver_exception
 
-    return _parse_driver_exception(stderr)
+    assert result.returncode == 1, result.stderr[-2000:]
+    return _parse_driver_exception(result.stdout)
 
 
 def test_runner_main_guard_prints_error_and_exits_one():
     """Run as the sandbox runs it, a driver that raises makes the child exit 1
-    with nothing on stdout and one JSON line {exception_class, message} as the
-    last non-empty line of stderr."""
+    with one JSON document {exception_class, message} and a newline on stdout,
+    the answer channel, and nothing of the runner's own on stderr."""
     result = _run_driver(FAILING_DRIVER, "login")
     assert result.returncode == 1
-    assert result.stdout == ""
-    last_line = result.stderr.strip().splitlines()[-1]
-    assert json.loads(last_line) == {"exception_class": "ValueError", "message": "Init failed"}
+    assert result.stdout == (
+        json.dumps({"exception_class": "ValueError", "message": "Init failed"}) + "\n"
+    )
+    assert result.stderr == ""
 
 
 @pytest.mark.parametrize("case", RUNNER_CASES, ids=lambda c: c.name)
@@ -373,18 +376,16 @@ def test_stray_output_never_reaches_the_answer(case):
 
 
 @pytest.mark.parametrize("case", RUNNER_CASES, ids=lambda c: c.name)
-def test_stray_output_then_a_raise_leaves_the_failure_line_last(case):
-    """A driver that writes stray text and then raises: the child exits 1, stdout
-    is empty, and the parent's last-line parse still finds the runner's line.
-    This holds for a thread that would write once the main thread is done and
-    for text left without a newline, because the failure line starts on a line
-    of its own and the process ends right after it. Text still in a Python
-    stream's buffer is flushed ahead of the line, so the log keeps it; the text
-    a case keeps is the same as when its method returns."""
+def test_stray_output_then_a_raise_still_answers_the_class_name(case):
+    """A driver that writes stray text and then raises: the child exits 1 and
+    stdout holds exactly the runner's failure answer, whatever the driver, a
+    library, a thread, or a process it starts wrote, because none of them can
+    reach the answer channel. Text still in a Python stream's buffer is flushed
+    to stderr, so the log keeps it; the text a case keeps is the same as when
+    its method returns."""
     result = _run_driver(driver_source(case, {}, raises=("login",)), "login")
-    assert result.returncode == 1
-    assert result.stdout == ""
-    assert _failure_line(result.stderr) == ("ValueError", "raised after stray output")
+    assert _failure_answer(result) == ("ValueError", "raised after stray output")
+    assert case.marker not in result.stdout
     assert (case.marker in result.stderr) is case.kept
 
 
@@ -402,15 +403,12 @@ class Driver:
 """
 
 
-def test_an_exit_callback_that_prints_comes_before_the_failure_line():
-    """The runner runs the exit callbacks, then writes the failure line, then
-    ends: a handler the driver registered with atexit runs once, and its text
-    is on stderr ahead of the line, never after it."""
+def test_an_exit_callback_runs_once_when_the_method_raises():
+    """On a raise the exit callbacks run too, once: their text is on stderr and
+    the failure answer is untouched."""
     result = _run_driver(ATEXIT_PRINTING_DRIVER, "logout")
-    assert result.returncode == 1
-    assert _failure_line(result.stderr) == ("ValueError", "raised after registering a handler")
-    assert result.stderr.count("STRAY-atexit") == 1
-    assert result.stderr.index("STRAY-atexit") < result.stderr.index('{"exception_class"')
+    assert _failure_answer(result) == ("ValueError", "raised after registering a handler")
+    assert result.stderr == "STRAY-atexit\n"
 
 
 def test_an_exit_callback_runs_once_when_the_method_returns():
@@ -450,7 +448,7 @@ def test_wind_down_runs_its_steps_in_order_whatever_each_raises(monkeypatch):
     """`_wind_down` runs the exit callbacks, then one garbage collection, then
     flushes the streams. Should anything escape the callbacks or the collection
     (a `BaseException` included), it is suppressed and the next step still runs,
-    so the runner goes on to its failure line and its exit. Every step is a
+    so the runner goes on to its failure answer and its exit. Every step is a
     stand-in: the test process's own exit hooks and garbage are left alone."""
     import gc
 
@@ -558,18 +556,17 @@ def test_text_the_wind_down_leaves_without_a_newline_still_arrives_when_the_meth
     assert result.stderr == "STRAY-callbackSTRAY-finalizer"
 
 
-def test_text_the_wind_down_leaves_without_a_newline_comes_before_the_failure_line():
-    """On a raise the same text is on stderr ahead of the failure line, which
-    still starts a line of its own and is the line the parent reads."""
+def test_text_the_wind_down_leaves_without_a_newline_still_arrives_when_the_method_raises():
+    """On a raise the same text is on stderr, callback first, and the failure
+    answer is on stdout."""
     result = _run_driver(_UNTERMINATED_TEXT_DRIVER, "logout")
-    assert result.returncode == 1
-    assert result.stderr.startswith("STRAY-callbackSTRAY-finalizer\n{")
-    assert _failure_line(result.stderr) == ("ValueError", "raised with text left unterminated")
+    assert _failure_answer(result) == ("ValueError", "raised with text left unterminated")
+    assert result.stderr == "STRAY-callbackSTRAY-finalizer"
 
 
 # The ways a driver can close or break the Python streams the runner flushes on
 # its way out (issue #1701). A stream that is closed, or whose flush raises, is
-# skipped: the runner still answers, or still writes the failure line.
+# skipped: the runner still answers, or still writes the failure answer.
 _BROKEN_STREAMS = {
     "closed_sys_stdout": "sys.stdout.close()",
     "closed_sys_stderr": "sys.stderr.close()",
@@ -609,18 +606,17 @@ def test_a_broken_stream_never_costs_the_answer(breaks):
 
 
 @pytest.mark.parametrize("breaks", list(_BROKEN_STREAMS.values()), ids=list(_BROKEN_STREAMS))
-def test_a_broken_stream_never_costs_the_failure_line(breaks):
+def test_a_broken_stream_never_costs_the_failure_answer(breaks):
     """A method that closes or breaks a stream and raises: the parent still reads
-    the class name from the runner's line."""
+    the class name from the runner's failure answer."""
     result = _run_driver(_BROKEN_STREAM_DRIVER.replace("BREAK", breaks), "logout")
-    assert result.returncode == 1
-    assert result.stdout == ""
-    assert _failure_line(result.stderr) == ("ValueError", "raised with a broken stream")
+    assert _failure_answer(result) == ("ValueError", "raised with a broken stream")
 
 
-def test_a_driver_that_rebinds_sys_stderr_cannot_divert_the_failure_line():
-    """The failure line is written to descriptor 2 itself, not through whatever
-    object `sys.stderr` names when the driver raises."""
+def test_a_driver_that_rebinds_sys_stderr_cannot_divert_the_failure_answer():
+    """The failure answer is written to the answer descriptor itself, not
+    through whatever object `sys.stderr` or `sys.stdout` names when the driver
+    raises."""
     driver = """
 import io, sys
 
@@ -632,14 +628,13 @@ class Driver:
         raise ValueError("raised with stderr rebound")
 """
     result = _run_driver(driver, "login")
-    assert result.returncode == 1
-    assert _failure_line(result.stderr) == ("ValueError", "raised with stderr rebound")
+    assert _failure_answer(result) == ("ValueError", "raised with stderr rebound")
 
 
 @pytest.mark.parametrize("raised", ["RuntimeError", "KeyboardInterrupt"])
 def test_an_exception_whose_text_raises_is_reported_with_an_empty_message(raised):
     """str() of the exception raising, a `BaseException` included, must not cost
-    the structured line."""
+    the failure answer."""
     driver = f"""
 class Unprintable(Exception):
     def __str__(self):
@@ -652,13 +647,13 @@ class Driver:
         raise Unprintable()
 """
     result = _run_driver(driver, "login")
-    assert result.returncode == 1
-    assert _failure_line(result.stderr) == ("Unprintable", "")
+    assert _failure_answer(result) == ("Unprintable", "")
 
 
 def test_an_answer_json_cannot_encode_is_a_failure_and_never_half_an_answer():
     """A return value json.dumps rejects (a circular reference) is reported as
-    the runner's failure line, with nothing written to stdout."""
+    the runner's failure answer, and stdout holds nothing else: no part of the
+    value is written."""
     driver = """
 class Driver:
     def __init__(self, context):
@@ -669,9 +664,7 @@ class Driver:
         return loop
 """
     result = _run_driver(driver, "login")
-    assert result.returncode == 1
-    assert result.stdout == ""
-    assert _failure_line(result.stderr) == ("ValueError", "Circular reference detected")
+    assert _failure_answer(result) == ("ValueError", "Circular reference detected")
 
 
 def test_stray_stdout_and_stderr_text_keep_the_order_written():

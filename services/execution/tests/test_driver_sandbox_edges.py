@@ -298,9 +298,9 @@ def test_success_with_empty_stderr_leaves_both_error_and_stderr_none(monkeypatch
 
 
 def test_unstructured_failure_never_stores_raw_stderr_as_error(monkeypatch):
-    """A non-zero, non-signal returncode whose stderr carries NO structured line
-    (an older _runner.py, or a child that died before its handler ran): 'error'
-    is a pinned string and the raw output rides on 'stderr' for the caller to
+    """A non-zero, non-signal returncode with NO failure answer on stdout (a
+    driver that called sys.exit, or a child that died before the runner
+    answered): 'error' is a pinned string and the raw output rides on 'stderr' for the caller to
     log. Before issue #840's follow-up this test pinned the opposite, 'error'
     sourced straight from stderr, which is the leak."""
     driver_dir = _make_driver_dir(VALID_DRIVER)
@@ -319,46 +319,105 @@ def test_unstructured_failure_never_stores_raw_stderr_as_error(monkeypatch):
     assert "exception_class" not in result
 
 
-def test_raise_behind_stderr_noise_is_still_sanitized(monkeypatch):
-    """The realistic failure: a network driver cannot reach its device, so the
-    child's stderr holds a warning and a library log record AHEAD of the
-    runner's structured line. Parsing the whole stream fails on the noise and
-    used to fall through to storing raw stderr, message and host included. Only
-    the last line is the runner's, so only the last line is parsed."""
+_NETMIKO_FAILURE = json.dumps(
+    {
+        "exception_class": "NetmikoTimeoutException",
+        "message": "TCP connection to device failed: 10.9.9.9:22 user admin",
+    }
+)
+
+# What a network driver that cannot reach its device leaves on stderr: a warning and
+# library log records, and a reader thread's or helper's text that can come after
+# anything the runner writes.
+_NOISY_STDERR = (
+    "DeprecationWarning: something benign\n"
+    "paramiko.transport: Error reading SSH protocol banner\n"
+    "paramiko.transport: Socket exception: Connection reset by peer\n"
+)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    ["", _NOISY_STDERR, _NOISY_STDERR + _NETMIKO_FAILURE.replace("Netmiko", "Spoofed") + "\n"],
+    ids=["quiet", "noisy", "noise_ending_in_another_structured_line"],
+)
+def test_a_raise_is_read_from_the_failure_answer_whatever_stderr_holds(monkeypatch, stderr):
+    """The realistic failure: a network driver cannot reach its device and raises.
+    The class name comes from the runner's failure answer on stdout, and the
+    message rides along for the log only, whatever stderr holds, text a helper
+    wrote last and a structured line included: stderr is never parsed."""
     driver_dir = _make_driver_dir(VALID_DRIVER)
-    structured = json.dumps(
-        {
-            "exception_class": "NetmikoTimeoutException",
-            "message": "TCP connection to device failed: 10.9.9.9:22 user admin",
-        }
-    )
 
     class _Failed:
         returncode = 1
-        stdout = ""
-        stderr = (
-            "DeprecationWarning: something benign\n"
-            "paramiko.transport: Error reading SSH protocol banner\n\n" + structured + "\n"
-        )
+        stdout = _NETMIKO_FAILURE + "\n"
 
+    _Failed.stderr = stderr
+    monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: _Failed())
+    result = execute_driver_method(driver_dir, "login", {}, timeout=10)
+    result.pop("duration_ms")
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": "driver raised NetmikoTimeoutException",
+        "exception_class": "NetmikoTimeoutException",
+        "exception_message": "TCP connection to device failed: 10.9.9.9:22 user admin",
+        "transcript": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "returncode, stdout, stderr",
+    [
+        (1, "", _NOISY_STDERR + _NETMIKO_FAILURE + "\n"),
+        (3, _NETMIKO_FAILURE + "\n", ""),
+        (2, _NETMIKO_FAILURE + "\n", ""),
+        (1, "noise\n" + _NETMIKO_FAILURE + "\n", ""),
+    ],
+    ids=[
+        "structured_line_on_stderr_only",
+        "failure_answer_with_status_3",
+        "failure_answer_with_status_2",
+        "failure_answer_behind_other_text",
+    ],
+)
+def test_a_failure_answer_counts_only_as_the_whole_stdout_of_a_status_1_exit(
+    monkeypatch, returncode, stdout, stderr
+):
+    """The runner writes its failure answer and exits 1, nothing else: a failure
+    shaped line on stderr, a failure answer with another status, or one behind
+    other text on stdout is an unstructured exit, its class never stored."""
+    driver_dir = _make_driver_dir(VALID_DRIVER)
+
+    class _Failed:
+        pass
+
+    _Failed.returncode, _Failed.stdout, _Failed.stderr = returncode, stdout, stderr
     monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: _Failed())
     result = execute_driver_method(driver_dir, "login", {}, timeout=10)
     assert result["success"] is False
-    assert result["error"] == "driver raised NetmikoTimeoutException"
-    assert "10.9.9.9" not in result["error"]
-    assert result["exception_class"] == "NetmikoTimeoutException"
-    assert result["exception_message"] == "TCP connection to device failed: 10.9.9.9:22 user admin"
+    assert result["error"] == f"driver process exited with status {returncode}"
+    assert "exception_class" not in result
+    assert result["stderr"] == (stderr or stdout)
 
 
-def test_parser_reads_only_the_last_line():
+def test_parser_reads_only_one_whole_failure_answer():
     from app.services.driver_sandbox import _parse_driver_exception
 
-    line = json.dumps({"exception_class": "ValueError", "message": "bad"})
-    assert _parse_driver_exception(line) == ("ValueError", "bad")
-    assert _parse_driver_exception("noise\n" + line + "\n\n") == ("ValueError", "bad")
-    # A structured line that is NOT last is not the runner's exit line.
-    assert _parse_driver_exception(line + "\ntrailing noise") is None
+    answer = json.dumps({"exception_class": "ValueError", "message": "bad"})
+    assert _parse_driver_exception(answer) == ("ValueError", "bad")
+    assert _parse_driver_exception(answer + "\n") == ("ValueError", "bad")
+    assert _parse_driver_exception(" \n" + answer + "\n\t\n") == ("ValueError", "bad")
+    # Anything but that one document is not the runner's failure answer.
+    assert _parse_driver_exception("noise\n" + answer + "\n") is None
+    assert _parse_driver_exception(answer + "\ntrailing noise") is None
+    assert _parse_driver_exception(answer + "\n" + answer + "\n") is None
+    assert _parse_driver_exception(json.dumps(["ValueError", "bad"])) is None
+    assert _parse_driver_exception(json.dumps({"exception_class": "ValueError"})) is None
+    assert _parse_driver_exception(json.dumps({"exception_class": 1, "message": "m"})) is None
     assert _parse_driver_exception("   \n") is None
+    assert _parse_driver_exception("") is None
+    assert _parse_driver_exception(None) is None
 
 
 # --- dry-run gate (lines 147-149, 157-158) ---

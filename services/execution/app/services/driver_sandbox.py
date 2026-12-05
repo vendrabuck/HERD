@@ -634,18 +634,22 @@ def execute_driver_method(
                         "duration_ms": elapsed_ms,
                         "transcript": transcript,
                     }
-                # A positive returncode means _runner.py's own except-and-exit-1
-                # handler ran, which prints structured JSON (issue #840): a
+                # Status 1 with the runner's failure answer on stdout means a
                 # driver method (or its instantiation, or driver loading inside
-                # the child) raised. Surface only the exception CLASS as
-                # 'error' (what a caller may store or return); the full
-                # exception_message rides along for the caller to LOG, never to
-                # persist or return, since it can carry hosts, paths, or
-                # credential-adjacent text. A stderr that does not parse as
-                # that JSON shape (an older _runner.py, or a failure that never
-                # reached its handler) falls back to the old plain-text
-                # behavior unchanged.
-                parsed_exception = _parse_driver_exception(result.stderr)
+                # the child) raised (issue #840). The answer travels on the
+                # answer channel, never on stderr, which the driver and every
+                # process it starts share: a helper still writing there after
+                # the runner answered can no longer push the answer out of
+                # place. Surface only the exception CLASS as 'error' (what a
+                # caller may store or return); the full exception_message
+                # rides along for the caller to LOG, never to persist or
+                # return, since it can carry hosts, paths, or
+                # credential-adjacent text. Any other positive status, or a
+                # stdout that is not that one document, is the unstructured
+                # failure below.
+                parsed_exception = (
+                    _parse_driver_exception(result.stdout) if result.returncode == 1 else None
+                )
                 if parsed_exception is not None:
                     exception_class, exception_message = parsed_exception
                     return {
@@ -657,8 +661,10 @@ def execute_driver_method(
                         "duration_ms": elapsed_ms,
                         "transcript": transcript,
                     }
-                # No structured line at all: an older _runner.py, or a child
-                # that died before its handler ran. The raw stderr is NOT
+                # No failure answer: a driver that called sys.exit, a child
+                # that died before the runner answered, or an answer the
+                # runner could not write (the driver closed the answer
+                # channel). The raw stderr is NOT
                 # stored as 'error' (issue #840): a caller may persist or return
                 # 'error', and unstructured child output can carry the same
                 # hosts, paths, and credential-adjacent text an exception
@@ -727,29 +733,28 @@ def driver_raised_text(exception_class: str) -> str:
     return f"driver raised {exception_class}"
 
 
-def _parse_driver_exception(stderr: str | None) -> tuple[str, str] | None:
-    """Parse _runner.py's structured "driver raised" stderr line (issue #840).
+def _parse_driver_exception(stdout: str | None) -> tuple[str, str] | None:
+    """Parse _runner.py's failure answer, `{"exception_class": ..., "message": ...}`.
 
-    On any exception escaping main(), _runner.py prints a single JSON line
-    {"exception_class": ..., "message": ...} to stderr instead of plain
-    text. Returns (exception_class, message) on a match; returns None for
-    anything else (empty stderr, non-JSON text, JSON that is not that exact
-    shape), which tells the caller to fall back to treating stderr as plain
-    text, matching the pre-#840 behavior.
+    When the driver raises, the runner writes that one JSON document to the
+    answer channel, the child's stdout, and exits 1 (`_runner._entry`). Returns
+    (exception_class, message) when the whole of `stdout` is one JSON object
+    (whitespace around it allowed, as for an answer) whose `exception_class`
+    and `message` are strings; returns None for anything else (empty, not
+    JSON, more than one document, any other value), which tells the caller the
+    failure is unstructured.
 
-    Only the LAST non-empty line is parsed. The handler's line is the last
-    thing the child writes before it exits, but it is rarely the only thing on
-    stderr: a Python warning, a paramiko or netmiko log record, or a driver's
-    own print all land ahead of it. Parsing the whole stream would fail on any
-    of those and drop the caller into the unstructured branch, which is worst
-    exactly when a network driver cannot reach its device: the noisy case and
-    the case whose message names a host.
+    The answer channel, not stderr, carries it: stderr is shared with the
+    driver, its threads, and every process it starts, so no line there can be
+    known to be the runner's. A helper process still writing to stderr after
+    the child answered (it runs until the group kill), or a thread writing
+    between the runner's last write and its exit, used to land after a failure
+    line written there and turn a raise into an unstructured exit.
     """
-    if not stderr or not stderr.strip():
+    if not stdout or not stdout.strip():
         return None
-    last_line = stderr.strip().splitlines()[-1].strip()
     try:
-        parsed = json.loads(last_line)
+        parsed = json.loads(stdout)
     except json.JSONDecodeError:
         return None
     if not isinstance(parsed, dict):
