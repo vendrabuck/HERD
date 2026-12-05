@@ -15,17 +15,19 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable
+from unittest.mock import patch
 
 import pytest
 from app.services.canvas_nodes import (
     DEVICE_NODE_ALLOWED_KEYS,
     EDGE_VIEW_KEYS,
     EDITOR_VIEW_CANVAS_KEYS,
-    LOAD_DERIVED_DEVICE_KEYS,
+    HYDRATED_DEVICE_KEPT_KEYS,
     LOAD_DERIVED_DEVICE_NODE_DATA_KEYS,
-    LOAD_DERIVED_DEVICE_NODE_TYPE,
+    LOAD_DERIVED_DEVICE_NODE_KEYS,
     NODE_VIEW_KEYS,
     PATH_CHECK_EDGE_DATA_KEYS,
+    canvas_save_changed,
     canvas_save_projection,
 )
 
@@ -167,14 +169,19 @@ def _top(canvas: dict) -> dict:
     return canvas
 
 
+# The keys of a stored device besides its id. The load REPLACES a hydrated node's
+# `data.device` with the inventory record, so all of them are the load's, the
+# template placeholder `role` included (an instantiated topology stores one; the
+# record and the Save never carry it).
+_REPLACED_DEVICE_KEYS = sorted(DEVICE_NODE_ALLOWED_KEYS - {"id", "role"})
+
 # What the load, the path check, React Flow, and the layer tool write: each one
 # alone leaves the projection equal.
 DROPPED: list[tuple[str, Edit]] = [
-    *[
-        (f"device {k} changed", _set(_n1_device, k, f"other-{k}"))
-        for k in sorted(LOAD_DERIVED_DEVICE_KEYS)
-    ],
-    *[(f"device {k} missing", _drop(_n1_device, k)) for k in sorted(LOAD_DERIVED_DEVICE_KEYS)],
+    *[(f"device {k} changed", _set(_n1_device, k, f"other-{k}")) for k in _REPLACED_DEVICE_KEYS],
+    *[(f"device {k} missing", _drop(_n1_device, k)) for k in _REPLACED_DEVICE_KEYS],
+    ("device role added (an instantiated topology)", _set(_n1_device, "role", "spine")),
+    ("device key outside the allowlist added", _set(_n1_device, "vendor", "x")),
     *[
         (f"node data {k} changed", _set(_n1_data, k, f"other-{k}"))
         for k in sorted(LOAD_DERIVED_DEVICE_NODE_DATA_KEYS)
@@ -185,6 +192,11 @@ DROPPED: list[tuple[str, Edit]] = [
     ],
     ("node type missing", _drop(_n1, "type")),
     ("node type null", _set(_n1, "type", None)),
+    (
+        "node type a placeholder's (the load types it deviceNode)",
+        _set(_n1, "type", "dynamicPlaceholderNode"),
+    ),
+    ("node type React Flow's default", _set(_n1, "type", "default")),
     *[(f"node view {k} added", _set(_n1, k, True)) for k in sorted(NODE_VIEW_KEYS)],
     *[
         (f"element node view {k} added", _set(lambda c: _node(c, "el"), k, True))
@@ -231,20 +243,23 @@ KEPT: list[tuple[str, Edit]] = [
     ),
     ("node removed", lambda c: c["nodes"].pop(1)),
     ("nodes reordered", lambda c: c["nodes"].reverse()),
+    ("node hidden", _set(_n1, "hidden", True)),
+    ("node given a parent", _set(_n1, "parentId", "el")),
+    ("another node key added", _set(_n1, "extent", "parent")),
     ("device id changed", _set(_n1_device, "id", DEV_B)),
-    ("device role added", _set(_n1_device, "role", "spine")),
+    ("device id removed", _drop(_n1_device, "id")),
     ("route changed", _set(_n1_data, "l3", {"routes": []})),
     ("route removed", _drop(_n1_data, "l3")),
     ("AI proposal flag set", _set(_n1_data, "isProposal", True)),
     ("another data key added", _set(_n1_data, "note", "x")),
     ("node type changed to an element", _set(_n1, "type", "networkElementNode")),
-    ("node type changed to a placeholder", _set(_n1, "type", "dynamicPlaceholderNode")),
     ("element renamed", _set(lambda c: _node(c, "el")["data"]["element"], "label", "VLAN 20")),
     (
         "element type changed",
         _set(lambda c: _node(c, "el")["data"]["element"], "element_type", "other"),
     ),
     ("edge removed", lambda c: c["edges"].pop(0)),
+    ("edges reordered", lambda c: c["edges"].reverse()),
     (
         "edge added",
         lambda c: c["edges"].append(
@@ -349,17 +364,43 @@ def test_drops_exactly_the_listed_fields_and_keeps_the_rest():
     }
 
 
-def test_load_derived_device_keys_are_the_allowlist_but_id_and_role():
-    """The device keys a save sends that inventory, not the user, decides; `id`
-    names the device and `role` is a template placeholder, so both stay compared."""
-    assert LOAD_DERIVED_DEVICE_KEYS == DEVICE_NODE_ALLOWED_KEYS - {"id", "role"}
-    assert LOAD_DERIVED_DEVICE_NODE_TYPE == "deviceNode"
+def test_a_hydrated_device_is_compared_by_its_id_alone():
+    """The load replaces a hydrated node's `data.device`, so its id is the only key
+    the projection keeps, whatever else the stored or the sent device holds."""
+    assert HYDRATED_DEVICE_KEPT_KEYS == {"id"}
+    assert LOAD_DERIVED_DEVICE_NODE_KEYS == {"type"}
     assert EDITOR_VIEW_CANVAS_KEYS == {"selectedEdgeLayer", "viewport"}
+    canvas = _canvas()
+    _n1_device(canvas).update(role="spine", vendor="x")
+    projected = canvas_save_projection(canvas)
+    assert projected["nodes"][0]["data"]["device"] == {"id": DEV_A}
+
+
+def test_an_instantiated_node_and_the_save_after_its_load_compare_equal():
+    """The template case: instantiate stores `{"role", "id"}` and no type; the
+    editor's Save after the load sends the inventory record's keys and no role."""
+    stored = _canvas()
+    _n1(stored).pop("type")
+    stored_data = _n1(stored)["data"]
+    stored_data["device"] = {"role": "generic-switch-1", "id": DEV_A}
+    del stored_data["label"], stored_data["topologyType"]
+    assert canvas_save_projection(_canvas()) == canvas_save_projection(stored)
+    assert canvas_save_changed(_canvas(), stored) is False
+
+
+def test_canvas_save_changed_compares_projections_and_short_circuits_equal_canvases():
+    canvas = _canvas()
+    with patch("app.services.canvas_nodes.canvas_save_projection", side_effect=AssertionError):
+        assert canvas_save_changed(canvas, copy.deepcopy(canvas)) is False
+    assert canvas_save_changed(_apply(_set(_n1_device, "status", "RESERVED")), canvas) is False
+    assert canvas_save_changed(_apply(_set(_n1, "position", {"x": 1, "y": 0})), canvas) is True
+    assert canvas_save_changed(canvas, None) is True
 
 
 # A node the load does not hydrate (no device id, an empty or non-string one, or a
-# network element carrying a stray data.device) keeps every field: the load writes
-# nothing on it, so a difference there is the writer's own.
+# network element carrying a stray data.device) keeps every device and data field
+# and its type: the load writes nothing on it, so a difference there is the
+# writer's own.
 def _unhydrated(device: object, node_type: object = "deviceNode") -> dict:
     node: dict = {
         "id": "u",

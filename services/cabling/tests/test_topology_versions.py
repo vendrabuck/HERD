@@ -689,6 +689,10 @@ _LOAD_DERIVED_EDITS = {
     "node label": lambda c: _n1(c)["data"].update(label="leaf-a-renamed"),
     "node topologyType": lambda c: _n1(c)["data"].update(topologyType="CLOUD"),
     "node type on a stored node that had none": lambda c: _n1(c).pop("type"),
+    "node type the load overrides": lambda c: _n1(c).update(type="default"),
+    "device role (an instantiated topology)": lambda c: _n1(c)["data"]["device"].update(
+        role="sw-1"
+    ),
     "line pathValid": lambda c: _e1(c)["data"].update(pathValid=False),
     "line pathHopCount": lambda c: _e1(c)["data"].update(pathHopCount=3),
     "node view state (measured)": lambda c: _n1(c).update(measured={"width": 1, "height": 2}),
@@ -815,3 +819,18 @@ async def test_a_status_only_save_then_a_real_change_diffs_unprojected(user_clie
     assert set(modified) == {"n1", "n2"}
     assert modified["n1"]["before"]["data"]["device"]["status"] == "AVAILABLE"
     assert modified["n1"]["after"]["data"]["device"]["status"] == "RESERVED"
+
+
+@pytest.mark.asyncio
+async def test_a_load_derived_only_save_still_records_its_caller_as_modified_by(user_client):
+    """TOPO-EDIT-3 on the write a no-version save still makes (option 1a): an admin
+    saves the creator's canvas with only a device status changed; no version is
+    appended, the body is stored, and `modified_by` names the admin."""
+    topology_id = await _make_topology(user_client)
+    await _save_canvas(user_client, topology_id, _editor_canvas())
+    app.dependency_overrides[get_current_user_payload] = _override_admin
+    status_only = _edited(_LOAD_DERIVED_EDITS["device status"])
+    answered = await _save_canvas(user_client, topology_id, status_only)
+    assert answered["modified_by"] == ADMIN_ID
+    assert answered["canvas_data"] == status_only
+    assert await _count_versions(topology_id) == 1

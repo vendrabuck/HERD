@@ -158,7 +158,10 @@ async def test_non_owner_gets_403_not_the_reservation_ids(admin_client, user_cli
         await delete_topology_checked(admin_client, topology_id)
 
 
-RESERVED_POLL_SECONDS = 20
+# Under the suite's 30 s per-test cap: the booking below starts now, so reservations
+# sets an exclusive device RESERVED before its create answers; this only rides out a
+# slow inventory write.
+RESERVED_POLL_SECONDS = 10
 
 
 async def _wait_device_status(client, device_id: str, wanted: str) -> str:
@@ -174,47 +177,85 @@ async def _wait_device_status(client, device_id: str, wanted: str) -> str:
     return status
 
 
-def _editor_canvas(device: dict, *, x: int = 0, path_valid: bool = True) -> dict:
-    """The canvas the editor saves for one device node and one line, carrying the
-    device's fields as inventory answered and the line's path status."""
+async def _create_connection(client, device_a_id: str, device_b_id: str) -> str:
+    """A real cable between the two devices, so the line on the canvas below is
+    reachable and the reservation's topology gate (validate/internal) passes."""
+    resp = await client.post(
+        "/cabling/connections",
+        json={
+            "device_a_id": device_a_id,
+            "port_a": "eth1",
+            "device_b_id": device_b_id,
+            "port_b": "eth1",
+            "connection_type": "L1",
+        },
+    )
+    resp.raise_for_status()
+    return resp.json()["id"]
+
+
+def _device_node(node_id: str, device: dict, x: int) -> dict:
     return {
-        "nodes": [
-            {
-                "id": "n1",
-                "type": "deviceNode",
-                "position": {"x": x, "y": 0},
-                "data": {
-                    "device": {
-                        "id": device["id"],
-                        "name": device["name"],
-                        "topology_type": device["topology_type"],
-                        "status": device["status"],
-                    },
-                    "label": device["name"],
-                    "topologyType": device["topology_type"],
-                },
+        "id": node_id,
+        "type": "deviceNode",
+        "position": {"x": x, "y": 0},
+        "data": {
+            "device": {
+                "id": device["id"],
+                "name": device["name"],
+                "topology_type": device["topology_type"],
+                "status": device["status"],
             },
-            {"id": "n2", "position": {"x": 300, "y": 0}, "data": {}},
-        ],
+            "label": device["name"],
+            "topologyType": device["topology_type"],
+        },
+    }
+
+
+def _editor_canvas(a: dict, b: dict, *, a_x: int = 0, path_valid: bool = True) -> dict:
+    """The canvas the editor saves for two cabled devices and the line between
+    them, carrying each device's fields as inventory answered and the line's path
+    status as the path check answered."""
+    return {
+        "nodes": [_device_node("nA", a, a_x), _device_node("nB", b, 300)],
         "edges": [
             {
                 "id": "e1",
-                "source": "n1",
-                "target": "n2",
-                "data": {"layer": "L1", "pathValid": path_valid, "pathHopCount": 1},
+                "source": "nA",
+                "target": "nB",
+                "data": {
+                    "layer": "L2",
+                    "isProposal": False,
+                    "pathValid": path_valid,
+                    "pathHopCount": 1,
+                },
             }
         ],
         "selectedEdgeLayer": "L2",
     }
 
 
+async def _device(client, device_id: str) -> dict:
+    resp = await client.get(f"/inventory/devices/{device_id}")
+    resp.raise_for_status()
+    return resp.json()
+
+
 async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
-    admin_client, user_client, fresh_device
+    admin_client, user_client, fresh_devices
 ):
     """Issue #1658 (TOPO-EDIT-4, TOPO-TVER-1): a non-admin owner saved a topology;
-    another user's live reservation then set its device RESERVED in inventory. The
-    owner's Save with the fresh status and a new path status, and nothing else
-    changed, is 200 with no new version; a Save that moves a node is still 409."""
+    another user's live reservation then set its devices RESERVED in inventory. The
+    owner's Save with the fresh statuses and a new path status, and nothing else
+    changed, is 200 with no new version; a Save that moves a node is still 409.
+
+    The same actors as `test_live_edit_topology.py`'s 409 test: the intuser owns
+    the topology (so it passes the creator check), the admin owns the reservation,
+    and two ungrouped fresh devices joined by a real cable keep the reservation's
+    topology gate green. Teardown: the reservation is cancelled, then the topology
+    is deleted, then the cable, before `fresh_devices` deletes the devices."""
+    a, b = await fresh_devices(2)
+    connection_id = await _create_connection(admin_client, a["id"], b["id"])
     create = await user_client.post(
         "/cabling/topologies", json={"name": f"int-topo-noop-{uuid.uuid4().hex[:8]}"}
     )
@@ -224,19 +265,20 @@ async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
     try:
         first = await user_client.put(
             f"/cabling/topologies/{topology_id}",
-            json={"canvas_data": _editor_canvas(fresh_device)},
+            json={"canvas_data": _editor_canvas(a, b)},
         )
         assert first.status_code == 200, first.text
 
-        reservation = await _reserve(
-            admin_client, fresh_device["id"], topology_id, starts_in=timedelta(0)
-        )
+        reservation = await _reserve_devices(admin_client, [a["id"], b["id"]], topology_id)
         reservation_id = reservation["id"]
-        assert await _wait_active(admin_client, reservation_id) == "ACTIVE"
-        assert await _wait_device_status(admin_client, fresh_device["id"], "RESERVED") == "RESERVED"
-        fresh = (await admin_client.get(f"/inventory/devices/{fresh_device['id']}")).json()
+        assert reservation["status"] in ("PENDING_PROVISION", "ACTIVE"), reservation
+        for device in (a, b):
+            assert await _wait_device_status(admin_client, device["id"], "RESERVED") == "RESERVED"
+        fresh_a = await _device(admin_client, a["id"])
+        fresh_b = await _device(admin_client, b["id"])
 
-        no_op = _editor_canvas(fresh, path_valid=False)
+        no_op = _editor_canvas(fresh_a, fresh_b, path_valid=False)
+        assert no_op != _editor_canvas(a, b)
         resp = await user_client.put(
             f"/cabling/topologies/{topology_id}", json={"canvas_data": no_op}
         )
@@ -246,9 +288,11 @@ async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
         versions.raise_for_status()
         assert versions.json()["total"] == 1
 
+        # The 409 shows the reservation still held the topology after the no-op
+        # Save, so the 200 above was the projection's doing, not a lapsed lock.
         moved = await user_client.put(
             f"/cabling/topologies/{topology_id}",
-            json={"canvas_data": _editor_canvas(fresh, x=40, path_valid=False)},
+            json={"canvas_data": _editor_canvas(fresh_a, fresh_b, a_x=40, path_valid=False)},
         )
         assert moved.status_code == 409, f"expected 409, got {moved.status_code}: {moved.text}"
         assert [r["id"] for r in moved.json()["detail"]["reservations"]] == [reservation_id]
@@ -258,3 +302,20 @@ async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
         if reservation_id:
             await admin_client.delete(f"/reservations/{reservation_id}")
         await delete_topology_checked(admin_client, topology_id)
+        await admin_client.delete(f"/cabling/connections/{connection_id}")
+
+
+async def _reserve_devices(client, device_ids: list[str], topology_id: str) -> dict:
+    start = datetime.now(timezone.utc)
+    resp = await client.post(
+        "/reservations/",
+        json={
+            "device_ids": device_ids,
+            "topology_id": topology_id,
+            "purpose": "topology no-op save integration",
+            "start_time": start.isoformat(),
+            "end_time": (start + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert resp.status_code == 201, f"reservation create failed: {resp.status_code} {resp.text}"
+    return resp.json()

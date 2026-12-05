@@ -382,8 +382,9 @@ describe("hydrateCanvasNodes", () => {
   });
 
   // Issue #1658: cabling judges whether a Save changed the canvas without what the
-  // load writes (canvas_save_projection, LOAD_DERIVED_DEVICE_NODE_TYPE and
-  // LOAD_DERIVED_DEVICE_NODE_DATA_KEYS in services/cabling/app/services/canvas_nodes.py;
+  // load writes (canvas_save_projection, HYDRATED_DEVICE_KEPT_KEYS,
+  // LOAD_DERIVED_DEVICE_NODE_KEYS, and LOAD_DERIVED_DEVICE_NODE_DATA_KEYS in
+  // services/cabling/app/services/canvas_nodes.py;
   // tests/unit/test_canvas_save_projection_parity.py reads this function's source
   // against them). This pins what hydration writes when it runs, on every branch: a
   // new key written here must be added to cabling's projection too.
@@ -393,12 +394,15 @@ describe("hydrateCanvasNodes", () => {
         .filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]))
         .sort();
 
+    // A stored type other than deviceNode: the load types the node deviceNode
+    // whatever it held, which is why cabling drops a hydrated node's type.
     const storedNode = () => ({
       id: "n0",
+      type: "default",
       position: { x: 5, y: 6 },
       extra: "kept",
       data: {
-        device: { id: "dev-1", name: "stale", status: "AVAILABLE" },
+        device: { id: "dev-1", name: "stale", status: "AVAILABLE", role: "generic-switch-1" },
         label: "stale",
         topologyType: "PHYSICAL",
         l3: { routes: [] },
@@ -433,6 +437,10 @@ describe("hydrateCanvasNodes", () => {
           keys: dataKeys,
         });
         expect(node.type).toBe("deviceNode");
+        if (mode === "answers") {
+          // The stored device is replaced whole: its template role is gone.
+          expect((node.data as { device: Record<string, unknown> }).device).not.toHaveProperty("role");
+        }
       }
     });
   });

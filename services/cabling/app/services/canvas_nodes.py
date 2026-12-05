@@ -16,9 +16,9 @@ codebase actually reads off it, so a device's ``field_data`` (which can carry
 clear-text credentials) never enters a stored canvas.
 
 ``canvas_save_projection`` is the one reading of whether a save changed a canvas
-(issue #1658): a topology PUT and an import update compare projections, so a save
-that differs from the stored canvas only in what the editor derives on load is not a
-change.
+(issue #1658): a topology PUT and an import update ask ``canvas_save_changed``, which
+compares projections, so a save that differs from the stored canvas only in the fields
+the editor derives on load is not a change.
 """
 
 import uuid
@@ -151,21 +151,23 @@ def is_device_node(node: object) -> bool:
 
 
 # What the editor writes into a canvas from somewhere other than a user edit
-# (issue #1658): `canvas_save_projection` drops exactly these when a topology
-# PUT or an import update judges whether the canvas changed. Each set mirrors a
-# place in the frontend, and tests/unit/test_canvas_save_projection_parity.py
-# reads that source and holds the two equal, so a key the editor starts writing
-# on load fails a test until it is added here.
+# (issue #1658): `canvas_save_projection` drops these when a topology PUT or an
+# import update judges whether the canvas changed. Each set mirrors a place in
+# the frontend, and tests/unit/test_canvas_save_projection_parity.py reads that
+# source and holds the two equal, so a key the editor starts writing on load fails
+# a test until it is added here.
 #
-# - LOAD_DERIVED_DEVICE_KEYS: a hydrated device node's `data.device` is the
-#   inventory record the load fetched (`hydrateCanvasNodes`), narrowed on save to
-#   `PERSISTABLE_DEVICE_KEYS` (frontend/src/lib/canvasNodes.ts); every one of
-#   those but `id` is inventory's. `id` and the template placeholder key `role`
-#   stay compared.
+# - HYDRATED_DEVICE_KEPT_KEYS: on a node the load hydrates, `hydrateCanvasNodes`
+#   REPLACES `data.device` with the inventory record it fetched by `id`, so every
+#   other key of the stored `data.device` is the load's, including keys the load
+#   removes (the template placeholder `role` an instantiated topology stores,
+#   which the inventory record and `PERSISTABLE_DEVICE_KEYS` never carry). Only
+#   the id, which names the device and is all the wiring reads, is compared.
+# - LOAD_DERIVED_DEVICE_NODE_KEYS: what `hydrateCanvasNodes` writes on the node
+#   itself beside `data`: its `type`, which the load sets to "deviceNode" over
+#   whatever was stored (a network element is never hydrated).
 # - LOAD_DERIVED_DEVICE_NODE_DATA_KEYS: the keys `hydrateCanvasNodes` writes
 #   beside `device` on the node's `data`.
-# - LOAD_DERIVED_DEVICE_NODE_TYPE: the `type` the load gives every hydrated
-#   node; a stored node with no type, or a null one, compares equal to it.
 # - PATH_CHECK_EDGE_DATA_KEYS: what `updateEdgePathStatuses`
 #   (frontend/src/stores/topologyStore.ts) writes on a line's `data` from the
 #   path check.
@@ -175,11 +177,9 @@ def is_device_node(node: object) -> bool:
 # - EDITOR_VIEW_CANVAS_KEYS: the top-level `selectedEdgeLayer` (the editor's
 #   layer tool, which every editor Save sends) and `viewport` (which no editor
 #   Save sends, but an API create or import may store).
-LOAD_DERIVED_DEVICE_KEYS = frozenset(
-    {"name", "topology_type", "connection_type", "status", "template_name", "template_icon"}
-)
+HYDRATED_DEVICE_KEPT_KEYS = frozenset({"id"})
+LOAD_DERIVED_DEVICE_NODE_KEYS = frozenset({"type"})
 LOAD_DERIVED_DEVICE_NODE_DATA_KEYS = frozenset({"label", "topologyType"})
-LOAD_DERIVED_DEVICE_NODE_TYPE = "deviceNode"
 PATH_CHECK_EDGE_DATA_KEYS = frozenset({"pathValid", "pathHopCount"})
 NODE_VIEW_KEYS = frozenset({"selected", "dragging", "resizing", "measured", "width", "height"})
 EDGE_VIEW_KEYS = frozenset({"selected", "animated", "style", "zIndex"})
@@ -188,8 +188,8 @@ EDITOR_VIEW_CANVAS_KEYS = frozenset({"selectedEdgeLayer", "viewport"})
 
 def _is_hydrated_by_load(node: dict) -> bool:
     """True for a node the editor's load rewrites from inventory: a device node
-    (``is_device_node``) whose ``data.device.id`` is a non-empty string, the same
-    nodes ``hydrateCanvasNodes`` types and refreshes."""
+    (``is_device_node``, so never a network element) whose ``data.device.id`` is a
+    non-empty string, the same nodes ``hydrateCanvasNodes`` types and refreshes."""
     if not is_device_node(node):
         return False
     device_id = node["data"]["device"].get("id")
@@ -199,15 +199,17 @@ def _is_hydrated_by_load(node: dict) -> bool:
 def _project_node(node: object) -> object:
     if not isinstance(node, dict):
         return node
-    projected = {k: v for k, v in node.items() if k not in NODE_VIEW_KEYS}
     if not _is_hydrated_by_load(node):
-        return projected
-    if projected.get("type") in (None, LOAD_DERIVED_DEVICE_NODE_TYPE):
-        projected.pop("type", None)
+        return {k: v for k, v in node.items() if k not in NODE_VIEW_KEYS}
+    projected = {
+        k: v
+        for k, v in node.items()
+        if k not in NODE_VIEW_KEYS and k not in LOAD_DERIVED_DEVICE_NODE_KEYS
+    }
     data = node["data"]
     projected_data = {k: v for k, v in data.items() if k not in LOAD_DERIVED_DEVICE_NODE_DATA_KEYS}
     projected_data["device"] = {
-        k: v for k, v in data["device"].items() if k not in LOAD_DERIVED_DEVICE_KEYS
+        k: v for k, v in data["device"].items() if k in HYDRATED_DEVICE_KEPT_KEYS
     }
     projected["data"] = projected_data
     return projected
@@ -227,27 +229,32 @@ def canvas_save_projection(canvas: object) -> object:
     """The part of a canvas a save is judged on: ``canvas`` without what the
     editor writes from inventory, the path check, or React Flow (issue #1658).
 
-    The ONE reading of "did this save change the canvas", used only where a
-    topology PUT (``update_topology``) and an import update (``import_topologies``)
-    decide whether to append a version and consult the edit lock: two canvases
-    whose projections are equal differ only in what the editor's load, its path
-    check, React Flow, or its layer tool wrote, never in a node, a line, a
-    position, a port, or a route. It is never stored, never returned, and never
-    applied to a version diff.
+    The ONE reading of "did this save change the canvas" (through
+    ``canvas_save_changed``), used only where a topology PUT (``update_topology``)
+    and an import update (``import_topologies``) decide whether to append a version
+    and consult the edit lock: two canvases whose projections are equal differ only
+    in the fields the editor's load, its path check, React Flow, or its layer tool
+    write, never in a node, a line, their order, a position, a device id, a port,
+    or a route. It is never stored, never returned, and never applied to a version
+    diff. A limit by decision: the PUT stores the display fields as sent, and the JSON
+    and CSV exports read device names from the stored canvas, so a save that differs
+    only in them can change the names an export shows with no version; the wiring
+    reads device ids, which are always compared.
 
     Dropped: the top-level ``EDITOR_VIEW_CANVAS_KEYS``; ``NODE_VIEW_KEYS`` on every
     node and ``EDGE_VIEW_KEYS`` on every edge; ``PATH_CHECK_EDGE_DATA_KEYS`` from an
     edge's ``data``; and, on a node the load hydrates (a device node whose
-    ``data.device.id`` is a non-empty string), ``LOAD_DERIVED_DEVICE_KEYS`` from
-    ``data.device``, ``LOAD_DERIVED_DEVICE_NODE_DATA_KEYS`` from ``data``, and a
-    ``type`` that is absent, null, or ``LOAD_DERIVED_DEVICE_NODE_TYPE``. Everything
-    else is kept, in particular node ids and positions, ``data.device.id`` and
-    ``role``, ``data.l3``, ``isProposal``, a network element's ``data.element``,
-    and an edge's endpoints, handles, layer, ports, and ``portsCabled``. A node of
-    any other type keeps its ``type``, and a node or edge that is not an object, a
-    non-object ``data``, and a canvas that is not an object pass through as they
-    are, so a stored canvas of any shape can be compared. Never mutates
-    ``canvas``; idempotent.
+    ``data.device.id`` is a non-empty string), every key of ``data.device`` but
+    ``HYDRATED_DEVICE_KEPT_KEYS``, ``LOAD_DERIVED_DEVICE_NODE_DATA_KEYS`` from
+    ``data``, and ``LOAD_DERIVED_DEVICE_NODE_KEYS`` (its ``type``, whatever it is)
+    from the node. Everything else is kept, in particular node ids and positions,
+    the order of nodes and of edges, ``data.device.id``, ``data.l3``,
+    ``isProposal``, a network element's ``type`` and ``data.element``, and an
+    edge's endpoints, handles, layer, ports, and ``portsCabled``. A node the load
+    does not hydrate keeps every key but the view keys, and a node or edge that is
+    not an object, a non-object ``data``, and a canvas that is not an object pass
+    through as they are, so a stored canvas of any shape can be compared. Never
+    mutates ``canvas``; idempotent.
     """
     if not isinstance(canvas, dict):
         return canvas
@@ -259,6 +266,16 @@ def canvas_save_projection(canvas: object) -> object:
     if isinstance(edges, list):
         projected["edges"] = [_project_edge(edge) for edge in edges]
     return projected
+
+
+def canvas_save_changed(sent: object, stored: object) -> bool:
+    """Whether a save of ``sent`` over ``stored`` changes the canvas (TOPO-STRIP-4):
+    their save projections differ. An equal pair answers False without projecting,
+    so the common no-op Save costs one comparison (the projection runs on the event
+    loop)."""
+    if sent == stored:
+        return False
+    return canvas_save_projection(sent) != canvas_save_projection(stored)
 
 
 def node_to_device_map(canvas: dict) -> dict[str, uuid.UUID]:
@@ -415,6 +432,7 @@ def redact_invisible_device_nodes(
 
 
 __all__ = [
+    "canvas_save_changed",
     "canvas_save_projection",
     "classify_element_edge",
     "DEVICE_NODE_ALLOWED_KEYS",
@@ -423,10 +441,10 @@ __all__ = [
     "ELEMENT_NODE_TYPE",
     "edge_port_constraints",
     "is_device_node",
+    "HYDRATED_DEVICE_KEPT_KEYS",
     "is_element_node",
-    "LOAD_DERIVED_DEVICE_KEYS",
     "LOAD_DERIVED_DEVICE_NODE_DATA_KEYS",
-    "LOAD_DERIVED_DEVICE_NODE_TYPE",
+    "LOAD_DERIVED_DEVICE_NODE_KEYS",
     "NODE_VIEW_KEYS",
     "node_to_device_map",
     "PATH_CHECK_EDGE_DATA_KEYS",

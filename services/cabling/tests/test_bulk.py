@@ -562,30 +562,49 @@ def _canvas_with_names_as_loaded():
 @pytest.mark.asyncio
 async def test_reimport_differing_only_in_load_derived_fields_skips_version_and_lock(user_client):
     """TOPO-BULK-16, issue #1658: a non-admin re-import whose canvas differs from
-    the stored one only in load-derived fields is an `update` with no version and
-    no lock lookup, even while another user's live reservation holds the topology,
-    and the import's canvas is stored (option 1a)."""
+    the stored one only in load-derived fields is an `update` with no version, no
+    lock lookup (even while another user's live reservation holds the topology),
+    and no write: an import file's display fields are as old as its export."""
     await _seed_connection()
     loaded = _canvas_with_names_as_loaded()
     other = {"id": str(uuid.uuid4()), "status": "ACTIVE", "user_id": str(uuid.uuid4())}
     with _resolver({"switch-a": DEV_A, "switch-b": DEV_B}):
         await _import_json(user_client, [{"name": "RT", "canvas": _canvas_with_names()}])
+        listing = (await user_client.get("/topologies")).json()["items"]
+        tid = next(t["id"] for t in listing if t["name"] == "RT")
+        before = (await user_client.get(f"/topologies/{tid}")).json()
         with _blocking([other]) as lookup:
             resp = await _import_json(user_client, [{"name": "RT", "canvas": loaded}])
             lookup.assert_not_called()
     report = resp.json()
     assert (report["updated"], report["rejected"], report["created"]) == (1, 0, 0)
+    assert report["rows"][0]["action"] == "update"
     assert await _count_versions() == 1
-    listing = (await user_client.get("/topologies")).json()["items"]
-    tid = next(t["id"] for t in listing if t["name"] == "RT")
-    stored = (await user_client.get(f"/topologies/{tid}")).json()["canvas_data"]
-    assert stored["nodes"][0]["data"]["device"] == {
-        "name": "switch-a",
-        "status": "RESERVED",
-        "id": DEV_A,
-    }
-    assert stored["edges"][0]["data"]["pathValid"] is False
-    assert stored["selectedEdgeLayer"] == "L3"
+    after = (await user_client.get(f"/topologies/{tid}")).json()
+    assert after["canvas_data"] == before["canvas_data"]
+    assert after["canvas_data"]["nodes"][0]["data"]["device"] == {"name": "switch-a", "id": DEV_A}
+
+
+@pytest.mark.asyncio
+async def test_admin_reimport_differing_only_in_load_derived_fields_writes_nothing(admin_client):
+    """The same re-import by an admin (who skips the lock anyway) writes nothing:
+    the stored canvas is the first import's and `modified_by` is still unset, as
+    the creating import left it (a write would set it to the importer)."""
+    await _seed_connection()
+    with _resolver({"switch-a": DEV_A, "switch-b": DEV_B}):
+        await _import_json(admin_client, [{"name": "RT", "canvas": _canvas_with_names()}])
+        listing = (await admin_client.get("/topologies")).json()["items"]
+        tid = next(t["id"] for t in listing if t["name"] == "RT")
+        before = (await admin_client.get(f"/topologies/{tid}")).json()
+        assert before["modified_by"] is None
+        resp = await _import_json(
+            admin_client, [{"name": "RT", "canvas": _canvas_with_names_as_loaded()}]
+        )
+    assert resp.json()["updated"] == 1
+    after = (await admin_client.get(f"/topologies/{tid}")).json()
+    assert after["canvas_data"] == before["canvas_data"]
+    assert after["modified_by"] is None
+    assert await _count_versions() == 1
 
 
 @pytest.mark.asyncio

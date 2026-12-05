@@ -12,22 +12,29 @@ longer writes would hide a real difference.
 
 The pairs:
 
-- `LOAD_DERIVED_DEVICE_KEYS` equals `PERSISTABLE_DEVICE_KEYS`
-  (frontend/src/lib/canvasNodes.ts) without `id`: the device keys a save sends, all
-  of them copied from the inventory record the load fetched, except the id.
-- `LOAD_DERIVED_DEVICE_NODE_TYPE` and `LOAD_DERIVED_DEVICE_NODE_DATA_KEYS` equal what
-  `hydrateCanvasNodes` (frontend/src/api/inventory.ts) writes in every object literal
-  that spreads `...node`: the node keys other than `data` (only `type`, always the
-  string `"deviceNode"`), and the keys of its `data` literal (the one that spreads
-  `...nodeData`) other than `device`. `device` must be written there, which is what
-  makes the device keys above load-derived.
+- `HYDRATED_DEVICE_KEPT_KEYS` is `{"id"}`: `hydrateCanvasNodes`
+  (frontend/src/api/inventory.ts) fetches each device by `data.device.id` and writes
+  the fetched record as the whole new `data.device` (the shorthand entry `device` in
+  the `data` literal that spreads `...nodeData`, never a spread of the stored device),
+  so every other key of a hydrated node's stored device is replaced or removed by the
+  load. `PERSISTABLE_DEVICE_KEYS` (frontend/src/lib/canvasNodes.ts), what a Save sends
+  of that record, holds `id` and is within cabling's `DEVICE_NODE_ALLOWED_KEYS`, so
+  the keys the projection drops from a hydrated device are the allowlist without `id`.
+- `LOAD_DERIVED_DEVICE_NODE_KEYS` and `LOAD_DERIVED_DEVICE_NODE_DATA_KEYS` equal what
+  `hydrateCanvasNodes` writes in every object literal that spreads `...node`: the node
+  keys other than `data` (only `type`), and the keys of its `data` literal other than
+  `device`.
 - `PATH_CHECK_EDGE_DATA_KEYS` equals the keys `updateEdgePathStatuses`
   (frontend/src/stores/topologyStore.ts) writes in the object literal that spreads
-  `...e.data`.
+  `...e.data` (with or without a non-null `!`).
 - `NODE_VIEW_KEYS` and `EDGE_VIEW_KEYS` equal `NODE_VIEW_FIELDS` and
   `EDGE_VIEW_FIELDS` (frontend/src/lib/canvasPersist.ts).
 - The top-level keys `persistableCanvasOf` (canvasPersist.ts) returns, other than
   `nodes` and `edges`, are all in `EDITOR_VIEW_CANVAS_KEYS`.
+
+A failure names the frontend file and function it read and the cabling constant to
+update; when the frontend was only refactored and the reader no longer finds what it
+names, the message says which pattern to update here.
 
 No import of the cabling package (every service names its package `app`): the Python
 constants are read with `ast`, each a module-level `NAME = frozenset({...})` or a
@@ -195,23 +202,34 @@ def _without_comments(text: str) -> str:
     return "".join(out)
 
 
-def _function_text(path: Path, start_pattern: str) -> str:
+def _function_text(path: Path, start_pattern: str, function: str) -> str:
     """The body, braces included and comments blanked, of the first function or
     property whose start ``start_pattern`` matches: from the first ``{`` after the
     match to its matching ``}``."""
     text = _without_comments(path.read_text())
     match = re.search(start_pattern, text)
-    assert match, f"{start_pattern!r} not found in {path}"
+    assert match, (
+        f"{function} not found in {path.relative_to(REPO_ROOT)} by the pattern "
+        f"{start_pattern!r}: if it was renamed or moved, update that pattern and the "
+        "path in tests/unit/test_canvas_save_projection_parity.py"
+    )
     open_index = text.index("{", match.end())
     return text[open_index : _matching_close(text, open_index) + 1]
 
 
-def _literals_spreading(text: str, spread: str) -> list[dict[str, str]]:
+def _literals_spreading(
+    text: str, spread_pattern: str, path: Path, function: str
+) -> list[dict[str, str]]:
     found = [
         _entries(_enclosing_literal(text, m.start()))
-        for m in re.finditer(re.escape(spread) + r"\s*,", text)
+        for m in re.finditer(spread_pattern + r"\s*,", text)
     ]
-    assert found, f"no object literal spreads {spread!r}"
+    assert found, (
+        f"no object literal in {function} ({path.relative_to(REPO_ROOT)}) spreads "
+        f"{spread_pattern!r}: if the function was refactored, update the spread pattern "
+        "in tests/unit/test_canvas_save_projection_parity.py to the literal that now "
+        "writes those keys"
+    )
     return found
 
 
@@ -219,66 +237,107 @@ def _written_keys(literal: dict[str, str]) -> set[str]:
     return {k for k in literal if not k.startswith("...")}
 
 
+def _drift(function: str, path: Path, writes: set[str], constant: str) -> str:
+    return (
+        f"{function} ({path.relative_to(REPO_ROOT)}) writes {sorted(writes)} but cabling's "
+        f"{constant} is {sorted(_python_constant(constant))}: a key the editor writes on "
+        f"load goes into {constant} in services/cabling/app/services/canvas_nodes.py "
+        "(TOPO-STRIP-4), and one it no longer writes comes out of it"
+    )
+
+
 # The readers, on what the editor writes -------------------------------------------
+
+_HYDRATION = "hydrateCanvasNodes"
+_PATH_CHECK = "updateEdgePathStatuses"
+
+
+def _hydration_body() -> str:
+    return _function_text(INVENTORY_TS, r"export async function hydrateCanvasNodes\(", _HYDRATION)
 
 
 def _hydration() -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    body = _function_text(INVENTORY_TS, r"export async function hydrateCanvasNodes\(")
-    return _literals_spreading(body, "...node"), _literals_spreading(body, "...nodeData")
+    body = _hydration_body()
+    return (
+        _literals_spreading(body, r"\.\.\.node", INVENTORY_TS, _HYDRATION),
+        _literals_spreading(body, r"\.\.\.nodeData", INVENTORY_TS, _HYDRATION),
+    )
 
 
-def test_device_keys_dropped_are_the_keys_a_save_sends_but_id():
-    sent = _ts_string_array(CANVAS_NODES_TS, "PERSISTABLE_DEVICE_KEYS")
-    assert "id" in sent
-    assert _python_constant("LOAD_DERIVED_DEVICE_KEYS") == frozenset(sent) - {"id"}, (
-        f"{CANVAS_NODES_TS.name} PERSISTABLE_DEVICE_KEYS={sorted(sent)} but cabling "
-        f"LOAD_DERIVED_DEVICE_KEYS={sorted(_python_constant('LOAD_DERIVED_DEVICE_KEYS'))}"
+def test_a_hydrated_device_is_compared_by_its_id_alone():
+    kept = _python_constant("HYDRATED_DEVICE_KEPT_KEYS")
+    assert kept == frozenset({"id"}), kept
+    body = _hydration_body()
+    assert re.search(r"\.device\?\.id\b", body), (
+        f"{_HYDRATION} ({INVENTORY_TS.relative_to(REPO_ROOT)}) no longer reads the "
+        "stored data.device.id: HYDRATED_DEVICE_KEPT_KEYS assumes the load fetches by id"
+    )
+    _, data_literals = _hydration()
+    for literal in data_literals:
+        assert literal.get("device") == "device", (
+            f"{_HYDRATION} writes data.device as {literal.get('device')!r}, not the whole "
+            "fetched record: if the load now keeps keys of the stored device, those keys "
+            "are no longer load-derived; review HYDRATED_DEVICE_KEPT_KEYS in "
+            "services/cabling/app/services/canvas_nodes.py"
+        )
+    sent = frozenset(_ts_string_array(CANVAS_NODES_TS, "PERSISTABLE_DEVICE_KEYS"))
+    allowed = _python_constant("DEVICE_NODE_ALLOWED_KEYS")
+    assert kept <= sent <= allowed, (
+        f"PERSISTABLE_DEVICE_KEYS ({CANVAS_NODES_TS.relative_to(REPO_ROOT)}) "
+        f"{sorted(sent)} must hold the id and stay within cabling's "
+        f"DEVICE_NODE_ALLOWED_KEYS {sorted(allowed)}"
     )
 
 
 def test_node_type_and_data_keys_dropped_are_what_hydration_writes():
     node_literals, data_literals = _hydration()
     node_keys = set().union(*(_written_keys(lit) for lit in node_literals)) - {"data"}
-    assert node_keys == {"type"}, f"hydrateCanvasNodes writes node keys {sorted(node_keys)}"
-    types = {lit["type"] for lit in node_literals}
-    assert types == {f'"{_python_constant("LOAD_DERIVED_DEVICE_NODE_TYPE")}"'}, types
-
-    data_keys = set().union(*(_written_keys(lit) for lit in data_literals))
-    assert "device" in data_keys, "hydrateCanvasNodes no longer replaces data.device"
-    assert _python_constant("LOAD_DERIVED_DEVICE_NODE_DATA_KEYS") == data_keys - {"device"}, (
-        f"hydrateCanvasNodes writes data keys {sorted(data_keys)}"
+    assert _python_constant("LOAD_DERIVED_DEVICE_NODE_KEYS") == node_keys, _drift(
+        _HYDRATION, INVENTORY_TS, node_keys, "LOAD_DERIVED_DEVICE_NODE_KEYS"
+    )
+    data_keys = set().union(*(_written_keys(lit) for lit in data_literals)) - {"device"}
+    assert _python_constant("LOAD_DERIVED_DEVICE_NODE_DATA_KEYS") == data_keys, _drift(
+        _HYDRATION, INVENTORY_TS, data_keys, "LOAD_DERIVED_DEVICE_NODE_DATA_KEYS"
     )
 
 
 def test_edge_data_keys_dropped_are_what_the_path_check_writes():
-    body = _function_text(TOPOLOGY_STORE_TS, r"\n\s*updateEdgePathStatuses:\s*\(updates\)\s*=>")
-    literals = _literals_spreading(body, "...e.data!")
+    body = _function_text(
+        TOPOLOGY_STORE_TS, r"\n\s*updateEdgePathStatuses:\s*\(updates\)\s*=>", _PATH_CHECK
+    )
+    literals = _literals_spreading(body, r"\.\.\.e\.data!?", TOPOLOGY_STORE_TS, _PATH_CHECK)
     written = set().union(*(_written_keys(lit) for lit in literals))
-    assert _python_constant("PATH_CHECK_EDGE_DATA_KEYS") == written, (
-        f"updateEdgePathStatuses writes {sorted(written)}"
+    assert _python_constant("PATH_CHECK_EDGE_DATA_KEYS") == written, _drift(
+        _PATH_CHECK, TOPOLOGY_STORE_TS, written, "PATH_CHECK_EDGE_DATA_KEYS"
     )
 
 
 def test_view_keys_dropped_are_the_view_fields_a_save_strips():
-    assert _python_constant("NODE_VIEW_KEYS") == frozenset(
-        _ts_string_array(CANVAS_PERSIST_TS, "NODE_VIEW_FIELDS")
-    )
-    assert _python_constant("EDGE_VIEW_KEYS") == frozenset(
-        _ts_string_array(CANVAS_PERSIST_TS, "EDGE_VIEW_FIELDS")
-    )
+    for field, constant in (
+        ("NODE_VIEW_FIELDS", "NODE_VIEW_KEYS"),
+        ("EDGE_VIEW_FIELDS", "EDGE_VIEW_KEYS"),
+    ):
+        fields = set(_ts_string_array(CANVAS_PERSIST_TS, field))
+        assert _python_constant(constant) == fields, _drift(
+            field, CANVAS_PERSIST_TS, fields, constant
+        )
 
 
 def test_top_level_keys_a_save_sends_beside_nodes_and_edges_are_dropped():
-    body = _function_text(CANVAS_PERSIST_TS, r"export function persistableCanvasOf\(")
+    function = "persistableCanvasOf"
+    body = _function_text(CANVAS_PERSIST_TS, r"export function persistableCanvasOf\(", function)
     returned = re.search(r"\breturn\s*\{", body)
-    assert returned, "persistableCanvasOf returns no object literal"
+    assert returned, (
+        f"{function} ({CANVAS_PERSIST_TS.relative_to(REPO_ROOT)}) returns no object "
+        "literal: update the reader in tests/unit/test_canvas_save_projection_parity.py"
+    )
     open_index = returned.end() - 1
     keys = _written_keys(_entries(body[open_index + 1 : _matching_close(body, open_index)]))
     assert {"nodes", "edges"} <= keys, keys
     extra = keys - {"nodes", "edges"}
-    assert extra, "persistableCanvasOf sends only nodes and edges; review the dropped keys"
-    assert extra <= _python_constant("EDITOR_VIEW_CANVAS_KEYS"), (
-        f"persistableCanvasOf sends {sorted(extra)} beside nodes and edges"
+    assert extra, f"{function} sends only nodes and edges; review EDITOR_VIEW_CANVAS_KEYS"
+    assert extra <= _python_constant("EDITOR_VIEW_CANVAS_KEYS"), _drift(
+        function, CANVAS_PERSIST_TS, extra, "EDITOR_VIEW_CANVAS_KEYS"
     )
 
 
@@ -295,6 +354,14 @@ def test_the_object_literal_reader_reads_spreads_shorthand_nesting_and_strings()
     assert outer["type"] == '"a,b"'
     inner = _entries(_enclosing_literal(text, text.index("...nodeData")))
     assert set(inner) == {"...nodeData", "device", "label"}
+    assert inner["device"] == "device"
+
+
+def test_the_spread_reader_takes_the_path_check_literal_with_or_without_a_bang():
+    for spread in ("...e.data!", "...e.data"):
+        text = f"x.map((e) => ({{ ...e, data: {{ {spread}, pathValid: 1, pathHopCount: 2 }} }}))"
+        (literal,) = _literals_spreading(text, r"\.\.\.e\.data!?", TOPOLOGY_STORE_TS, "t")
+        assert _written_keys(literal) == {"pathValid", "pathHopCount"}
 
 
 def test_the_readers_find_what_they_name():
@@ -302,6 +369,4 @@ def test_the_readers_find_what_they_name():
     assert len(node_literals) >= 2, "hydration's fallback and hydrated branches"
     assert all("...node" in lit for lit in node_literals)
     assert all("...nodeData" in lit for lit in data_literals)
-    assert _python_constant("DEVICE_NODE_ALLOWED_KEYS") >= _python_constant(
-        "LOAD_DERIVED_DEVICE_KEYS"
-    )
+    assert {lit["type"] for lit in node_literals} == {'"deviceNode"'}

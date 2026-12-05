@@ -676,25 +676,29 @@ needs.
   Pinned by: `services/cabling/tests/test_device_node_field_data_scrub_http.py` (`test_topology_get_strips_a_dirty_row_without_rewriting_it`, `test_topology_version_get_strips_a_dirty_row_without_rewriting_it`, `test_topology_version_diff_strips_dirty_rows_on_both_sides`, `test_fork_get_strips_a_dirty_row_without_rewriting_it`, `test_fork_version_get_strips_a_dirty_row_without_rewriting_it`, `test_template_get_strips_a_dirty_row_without_rewriting_it`, `test_topology_export_json_and_csv_scrub_field_data`)
 - **TOPO-STRIP-4.** A topology PUT and an import update judge "the canvas changed" by
   comparing the save projection of the stripped canvas sent with that of the stored one
-  (issue #1658), so a canvas that differs only in a device key outside the allowlist, or
-  only in what the editor writes from inventory, the path check, React Flow, or its
-  layer tool, appends no version and never consults the edit lock, and is still stored
-  as sent. The projection drops the top-level `selectedEdgeLayer` and `viewport`;
+  (issue #1658); an equal pair is unchanged without projecting. A canvas that differs
+  only in a device key outside the allowlist, or only in the fields the editor writes
+  from inventory, the path check, React Flow, or its layer tool, appends no version and
+  never consults the edit lock; the PUT still stores it as sent (TOPO-BULK-16 for the
+  import). The projection drops the top-level `selectedEdgeLayer` and `viewport`;
   `selected`, `dragging`, `resizing`, `measured`, `width`, and `height` on every node,
   and `selected`, `animated`, `style`, and `zIndex` on every line; `pathValid` and
   `pathHopCount` from a line's `data`; and, on a node the editor's load hydrates (a device
-  node whose `data.device.id` is a non-empty string), `name`, `topology_type`,
-  `connection_type`, `status`, `template_name`, and `template_icon` from `data.device`,
-  `label` and `topologyType` from `data`, and a `type` that is absent, null, or
-  `deviceNode`. Everything else counts: a node added, removed, reordered, or moved by any
-  amount, its id, `data.device.id` and `role`, `data.l3`, `isProposal`, any other `type`,
-  a network element's `data.element`, a line added or removed, and its id, endpoints,
-  handles, `type`, layer, port ids and names, `portsCabled`, and `isProposal`. A node the
-  load does not hydrate keeps every field. A repository-root test holds each dropped list
-  equal to the frontend code that writes it (`PERSISTABLE_DEVICE_KEYS`, `hydrateCanvasNodes`,
-  `updateEdgePathStatuses`, `NODE_VIEW_FIELDS`, `EDGE_VIEW_FIELDS`, `persistableCanvasOf`). \
-  Enforced in: `services/cabling/app/services/canvas_nodes.py` (`canvas_save_projection`, `LOAD_DERIVED_DEVICE_KEYS`, `LOAD_DERIVED_DEVICE_NODE_DATA_KEYS`, `LOAD_DERIVED_DEVICE_NODE_TYPE`, `PATH_CHECK_EDGE_DATA_KEYS`, `NODE_VIEW_KEYS`, `EDGE_VIEW_KEYS`, `EDITOR_VIEW_CANVAS_KEYS`); `services/cabling/app/routes/topologies.py` (`update_topology`); `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
-  Pinned by: `services/cabling/tests/test_canvas_save_projection.py` (`test_a_dropped_field_alone_leaves_the_projection_equal`, `test_every_dropped_field_together_leaves_the_projection_equal`, `test_a_kept_field_alone_makes_the_projection_differ`, `test_a_kept_field_with_every_dropped_field_still_differs`, `test_each_dropped_field_with_a_real_change_still_differs`, `test_key_order_does_not_count`, `test_drops_exactly_the_listed_fields_and_keeps_the_rest`, `test_load_derived_device_keys_are_the_allowlist_but_id_and_role`, `test_a_node_the_load_does_not_hydrate_keeps_every_field`, `test_a_device_node_with_no_type_is_hydrated_and_compares_equal_to_a_typed_one`, `test_a_canvas_of_any_shape_projects_without_raising_and_is_kept`, `test_does_not_mutate_input`, `test_idempotent`); `tests/unit/test_canvas_save_projection_parity.py` (`test_device_keys_dropped_are_the_keys_a_save_sends_but_id`, `test_node_type_and_data_keys_dropped_are_what_hydration_writes`, `test_edge_data_keys_dropped_are_what_the_path_check_writes`, `test_view_keys_dropped_are_the_view_fields_a_save_strips`, `test_top_level_keys_a_save_sends_beside_nodes_and_edges_are_dropped`); `frontend/src/test/api/inventory.test.tsx` (`hydration writes type on the node and device, label, and topologyType on its data, and nothing else (issue #1658)`); `frontend/src/test/stores/topologyStore.test.ts` (`updateEdgePathStatuses writes pathValid and pathHopCount on the line's data and nothing else (issue #1658)`); `services/cabling/tests/test_topology_versions.py` (`test_a_save_differing_only_in_load_derived_fields_appends_no_version`)
+  node whose `data.device.id` is a non-empty string, never a network element), every key
+  of `data.device` but `id` (the load replaces the whole object with the inventory
+  record, so a stored key it does not carry, such as the `role` an instantiated topology
+  holds, is the load's too), `label` and `topologyType` from `data`, and the node's
+  `type`, whatever it is (the load sets it to `deviceNode`). Everything else counts: a
+  node added, removed, reordered, or moved by any amount, its id, `data.device.id`,
+  `data.l3`, `isProposal`, a network element's `type` and `data.element`, any other
+  node key, a line added, removed, or reordered, and its id, endpoints, handles, `type`,
+  layer, port ids and names, `portsCabled`, and `isProposal`. A node the load does not
+  hydrate keeps every device and data field and its `type`. A repository-root test holds
+  each dropped list to the frontend code that writes it (`hydrateCanvasNodes`,
+  `PERSISTABLE_DEVICE_KEYS`, `updateEdgePathStatuses`, `NODE_VIEW_FIELDS`,
+  `EDGE_VIEW_FIELDS`, `persistableCanvasOf`). \
+  Enforced in: `services/cabling/app/services/canvas_nodes.py` (`canvas_save_projection`, `canvas_save_changed`, `HYDRATED_DEVICE_KEPT_KEYS`, `LOAD_DERIVED_DEVICE_NODE_KEYS`, `LOAD_DERIVED_DEVICE_NODE_DATA_KEYS`, `PATH_CHECK_EDGE_DATA_KEYS`, `NODE_VIEW_KEYS`, `EDGE_VIEW_KEYS`, `EDITOR_VIEW_CANVAS_KEYS`); `services/cabling/app/routes/topologies.py` (`update_topology`); `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
+  Pinned by: `services/cabling/tests/test_canvas_save_projection.py` (`test_a_dropped_field_alone_leaves_the_projection_equal`, `test_every_dropped_field_together_leaves_the_projection_equal`, `test_a_kept_field_alone_makes_the_projection_differ`, `test_a_kept_field_with_every_dropped_field_still_differs`, `test_each_dropped_field_with_a_real_change_still_differs`, `test_key_order_does_not_count`, `test_drops_exactly_the_listed_fields_and_keeps_the_rest`, `test_a_hydrated_device_is_compared_by_its_id_alone`, `test_an_instantiated_node_and_the_save_after_its_load_compare_equal`, `test_canvas_save_changed_compares_projections_and_short_circuits_equal_canvases`, `test_a_node_the_load_does_not_hydrate_keeps_every_field`, `test_a_device_node_with_no_type_is_hydrated_and_compares_equal_to_a_typed_one`, `test_a_canvas_of_any_shape_projects_without_raising_and_is_kept`, `test_does_not_mutate_input`, `test_idempotent`); `tests/unit/test_canvas_save_projection_parity.py` (`test_a_hydrated_device_is_compared_by_its_id_alone`, `test_node_type_and_data_keys_dropped_are_what_hydration_writes`, `test_edge_data_keys_dropped_are_what_the_path_check_writes`, `test_view_keys_dropped_are_the_view_fields_a_save_strips`, `test_top_level_keys_a_save_sends_beside_nodes_and_edges_are_dropped`); `frontend/src/test/api/inventory.test.tsx` (`hydration writes type on the node and device, label, and topologyType on its data, and nothing else (issue #1658)`); `frontend/src/test/stores/topologyStore.test.ts` (`updateEdgePathStatuses writes pathValid and pathHopCount on the line's data and nothing else (issue #1658)`); `services/cabling/tests/test_topology_versions.py` (`test_a_save_differing_only_in_load_derived_fields_appends_no_version`, `test_a_load_derived_only_save_still_records_its_caller_as_modified_by`); `services/cabling/tests/test_topologies.py` (`test_a_save_of_an_instantiated_topology_skips_version_and_lock`)
 - **TOPO-STRIP-5.** Migration 0013 scrubs every stored canvas in the five canvas tables
   with a frozen copy of the allowlist, which a test holds equal to the live set. \
   Enforced in: `services/cabling/migrations/versions/0013_scrub_device_node_field_data.py` (`upgrade`) \
@@ -1322,12 +1326,13 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   may update any. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_NOT_OWNED_TOPOLOGY_REASON`) \
   Pinned by: `services/cabling/tests/test_bulk.py` (`test_cross_owner_update_rejected_for_nonadmin`, `test_cross_owner_update_succeeds_for_admin`, `test_self_update_succeeds_for_nonadmin`, `test_ownership_gate_precedes_reservation_lock`, `test_dry_run_reports_cross_owner_rejection_identically`)
-- **TOPO-BULK-16.** An update whose canvas equals the stored one is reported `update`
-  with no write and no version; one that differs only in what TOPO-STRIP-4 leaves out is
-  reported `update` and written with no version and no lock lookup; a changed canvas
-  (TOPO-STRIP-4) is written with a version described `Updated via bulk import`. \
+- **TOPO-BULK-16.** An update whose canvas is unchanged by TOPO-STRIP-4 (equal to the
+  stored one, or differing only in what the projection leaves out) is reported `update`
+  with no write, no version, and no lock lookup: unlike the PUT, the import does not
+  store those fields, as a file's display fields are as old as its export. A changed
+  canvas is written with a version described `Updated via bulk import`. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_reimport_identical_is_noop_update`, `test_reimport_changed_canvas_updates_in_place`, `test_reimport_differing_only_in_load_derived_fields_skips_version_and_lock`, `test_reimport_with_a_real_change_beside_load_derived_fields_appends_a_version`)
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_reimport_identical_is_noop_update`, `test_reimport_changed_canvas_updates_in_place`, `test_reimport_differing_only_in_load_derived_fields_skips_version_and_lock`, `test_admin_reimport_differing_only_in_load_derived_fields_writes_nothing`, `test_reimport_with_a_real_change_beside_load_derived_fields_appends_a_version`)
 - **TOPO-BULK-17.** A non-admin's changed canvas on a topology another user's live
   reservation references is rejected with the pinned lock reason; the caller's own
   reservation does not block, admins skip the check, and the lookup fails open. \
@@ -2464,6 +2469,12 @@ None at present.
 
 ### Limits by decision
 
+- A topology PUT stores `data.device.name` and the other display fields as sent, and a
+  save that differs from the stored canvas only in them appends no version
+  (TOPO-STRIP-4). The JSON and CSV exports read device names from the stored canvas, so
+  such a save can change the names an export shows with no version recording it. The
+  wiring reads device ids, which every save compares. Recorded in the docstring of
+  `canvas_save_projection` and in issue #1658.
 - Duplicate, reverse-duplicate, and second-cable-on-a-port connections are accepted, and
   ports are not checked against inventory (TOPO-CONN-4). Recorded in the docstring of
   `create_connections_bulk`, the "warn, never block" comment in `MultiConnectDialog.tsx`,
