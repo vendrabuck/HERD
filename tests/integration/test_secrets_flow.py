@@ -321,3 +321,62 @@ async def test_managed_secret_lifecycle_through_the_internal_routes(base_url, ad
                     params={"managed_by": "integration"},
                     headers={"X-Internal-Token": internal_token},
                 )
+
+
+async def test_a_name_with_a_control_character_is_refused_and_nothing_is_stored(admin_client):
+    """Issue #1703 (OPS-SECRET-1), through the gateway: a create whose name holds a
+    tab, an LF, a C1 character, or U+2028 is the shared 422, one `value_error` item at
+    the name with the fixed message, which never carries the name, and nothing is
+    stored."""
+    tag = _unique("int-name-rule")
+    for name in (f"{tag}\tx", f"{tag}\n", f"\x85{tag}", f"{tag} x"):
+        resp = await admin_client.post(
+            "/secrets/secrets", json={"name": name, "data": {"password": CANARY}}
+        )
+        if resp.status_code == 201:
+            await admin_client.delete(f"/secrets/secrets/{resp.json()['id']}")
+        assert resp.status_code == 422, resp.text
+        assert resp.json() == {
+            "detail": [
+                {
+                    "type": "value_error",
+                    "loc": ["body", "name"],
+                    "msg": "Value error, name must not contain a control character",
+                }
+            ]
+        }
+        assert tag not in resp.text
+        assert CANARY not in resp.text
+    listed = await admin_client.get("/secrets/secrets")
+    assert [s["name"] for s in listed.json() if tag in s["name"]] == []
+
+
+async def test_the_read_by_name_answers_404_for_a_name_no_create_could_store(base_url):
+    """Issue #1703 (OPS-SECRET-9), through the gateway with the internal token: a
+    name holding a control character or U+2028, percent-encoded, or longer than 255
+    characters, is the ordinary 404 `Secret not found`, never a 500 (before the
+    change a NUL reached PostgreSQL, which refused it, and the read answered 500).
+
+    An encoded NUL may be refused by the gateway itself before it reaches the
+    service (Traefik can reject encoded control characters in a path); that answer
+    is a 400 from the gateway, not a 5xx, and is accepted for the two NUL paths only.
+    The assertion message names which layer answered. Without the token every path
+    is still 403 (OPS-SECRET-24), when the gateway passes the path on."""
+    internal_token = os.getenv("INTERNAL_API_TOKEN")
+    if not internal_token:
+        pytest.skip("INTERNAL_API_TOKEN not set in this environment")
+    tag = uuid.uuid4().hex[:10]
+    nul_paths = ["%00", f"int-{tag}%00x"]
+    other_paths = [f"int-{tag}%09x", f"int-{tag}%C2%85", f"%E2%80%A8int-{tag}", "n" * 256]
+    async with httpx.AsyncClient(base_url=base_url, verify=False, timeout=30.0) as client:
+        for path in nul_paths + other_paths:
+            url = f"/secrets/internal/secrets/by-name/{path}/value"
+            resp = await client.get(url, headers={"X-Internal-Token": internal_token})
+            from_the_service = resp.headers.get("content-type", "").startswith("application/json")
+            layer = "the secrets service" if from_the_service else "the gateway"
+            if path in nul_paths and resp.status_code == 400 and not from_the_service:
+                continue
+            assert resp.status_code == 404, f"{path[:20]}: {resp.status_code} from {layer}"
+            assert resp.json() == {"detail": "Secret not found"}
+            denied = await client.get(url, headers={"X-Internal-Token": "definitely-wrong"})
+            assert denied.status_code == 403, f"{path[:20]}: {denied.status_code} from {layer}"

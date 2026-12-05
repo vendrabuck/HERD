@@ -44,7 +44,12 @@ from app.config import settings
 from app.database import get_db
 from app.models import Secret
 from app.routers.secrets import _encrypt_into
-from app.schemas.secret import InternalSecretCreate, InternalSecretValueResponse, SecretResponse
+from app.schemas.secret import (
+    InternalSecretCreate,
+    InternalSecretValueResponse,
+    SecretResponse,
+    could_be_stored,
+)
 from app.services import crypto
 from app.services.inventory_guard import (
     find_hypervisors_referencing_secret,
@@ -198,6 +203,10 @@ async def internal_reveal_by_name(
     db: AsyncSession = Depends(get_db),
 ):
     _check_internal_token(x_internal_token)
+    # A name no create could have stored matches no row: the same 404, with no
+    # query (issue #1703; PostgreSQL refuses a NUL in the bound value outright).
+    if not could_be_stored(name):
+        raise HTTPException(status_code=404, detail="Secret not found")
     secret = (await db.execute(select(Secret).where(Secret.name == name))).scalar_one_or_none()
     if secret is None:
         raise HTTPException(status_code=404, detail="Secret not found")
