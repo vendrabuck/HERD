@@ -25,6 +25,9 @@ bytes, exit status, signal forwarding, environment and stdin, a summary that
 raises, a gate that leaves its output pipe open), and run the Makefile's real
 `everything-withsummary` recipe with real make over a fake `everything` target whose
 stack line starts with the `everything` recipe's own traps, read from the Makefile.
+The traps' teardown counts run over the same stand-in: a green run starts no
+teardown, and a signal that cuts the EXIT trap's teardown short starts it again even
+when an earlier teardown had already run to its end.
 
 After a signal, GNU make can stop with `wait: No child processes` lines and status 2
 instead of dying by the signal (see `_lost_its_child`). Which endings run on every
@@ -2676,6 +2679,42 @@ def test_a_sigterm_that_cuts_the_exit_trap_s_teardown_short_starts_it_again(proc
     assert _teardowns(text) == ["start", "start", "start", "done"], text
     assert "========== 3 passed" in text and "=== Integration tests ===" not in text
     _assert_gate_make_ended(text, status, (signal.SIGTERM,), long_phase_cut=False)
+
+
+@_needs_make
+def test_a_green_run_starts_no_teardown(processes, make_dir):
+    # A run that passes starts no teardown from the stack line's traps.
+    green = processes.start(_make(make_dir, "everything", "SLOW=0"), stderr=subprocess.STDOUT)
+    assert green.wait() == 0, green.text()
+    assert "=== everything complete" in green.text()
+    assert _teardowns(green.text()) == [], green.text()
+
+
+@_needs_make
+def test_a_signal_that_cuts_the_exit_trap_s_teardown_after_a_finished_one_starts_it_again(
+    processes, make_dir
+):
+    # A signal that cuts the EXIT trap's teardown short starts it again even when an
+    # earlier teardown had already run to its end.
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300")
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    shell = _stack_shell(gate.run.proc.pid, processes.token)
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(1)
+    os.kill(shell, signal.SIGSTOP)
+    try:
+        gate.release.touch()
+        wait_until(lambda: "teardown done" in gate.run.text(), "the first teardown to end")
+        wait_until(lambda: not _running(processes.token, *gate.holder), "the holder to end")
+        gate.release.unlink()
+    finally:
+        os.kill(shell, signal.SIGCONT)
+    gate.wait_for_teardown(2)
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(3)
+    status, text = gate.finish()
+    assert _teardowns(text) == ["start", "done", "start", "start", "done"], text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,))
 
 
 @_needs_make
