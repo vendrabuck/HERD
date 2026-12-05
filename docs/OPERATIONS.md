@@ -198,7 +198,7 @@ recoverable.
 
 ## Remote access to NATS and Postgres
 
-`docker-compose.yml` publishes NATS (4222, 8222) and Postgres (`POSTGRES_PORT`, default 5433) on loopback only, matching the Traefik dashboard's loopback bind (issue #708): NATS carries no broker authentication at all, and a wide bind on either would be reachable from the LAN or the open internet on a host with no firewall in front of it. The recipes below reach NATS from a one-off `natsio/nats-box` container on the stack's Docker network, which needs no host port at all. From a remote host, either run the same commands over SSH, or forward the port first (`ssh -L 4222:localhost:4222 <host>` or `-L 5433:localhost:5433`) and point a local client (the `nats` CLI, `psql`) at `localhost`. Never widen the compose binding to reach either service remotely.
+`docker-compose.yml` publishes NATS (`HERD_NATS_PORT` and `HERD_NATS_MONITOR_PORT`, default 4222 and 8222) and Postgres (`POSTGRES_PORT`, default 5433) on loopback only, matching the Traefik dashboard's loopback bind (issue #708): NATS carries no broker authentication at all, and a wide bind on either would be reachable from the LAN or the open internet on a host with no firewall in front of it. The recipes below reach NATS from a one-off `natsio/nats-box` container on the stack's Docker network, which needs no host port at all. From a remote host, either run the same commands over SSH, or forward the port first (`ssh -L 4222:localhost:4222 <host>` or `-L 5433:localhost:5433`) and point a local client (the `nats` CLI, `psql`) at `localhost`. Never widen the compose binding to reach either service remotely.
 
 ## Inspecting the NATS DLQ
 
