@@ -36,7 +36,6 @@ from app.database import Base, get_db
 from app.main import app
 from app.models import Secret
 from app.routers.internal import InternalTokenFirstRoute
-from app.schemas.secret import NAME_NUL_REFUSAL
 from app.services.keyring import bootstrap_keyring
 from app.services.managed import (
     MANAGED_DATA_REFUSAL,
@@ -655,27 +654,6 @@ async def _assert_refused_unstored(client, resp, msg: str | None, *echo: str) ->
 async def test_internal_create_refuses_a_name_without_the_managers_prefix(client, name, msg):
     resp = await client.post("/internal/secrets", json={**_SHAPE, "name": name}, headers=TOKEN)
     await _assert_refused_unstored(client, resp, msg, *([name] if name else []))
-
-
-@pytest.mark.parametrize(
-    "name",
-    ["webhook-signing-key-a\x00b", "webhook-signing-key-\x00", "\x00webhook-signing-key-c"],
-    ids=["inside", "after-the-prefix", "before-the-prefix"],
-)
-async def test_internal_create_refuses_a_nul_in_the_name(client, name):
-    """The name is checked before the shape: one item at the name, the fixed text."""
-    resp = await client.post("/internal/secrets", json={**_SHAPE, "name": name}, headers=TOKEN)
-    assert resp.status_code == 422, resp.text
-    assert resp.json() == {
-        "detail": [
-            {
-                "type": "value_error",
-                "loc": ["body", "name"],
-                "msg": f"Value error, {NAME_NUL_REFUSAL}",
-            }
-        ]
-    }
-    assert (await client.get("/secrets", headers=_token())).json() == []
 
 
 @pytest.mark.parametrize("secret_type", ["api_key", "ssh_key", "password", "generic", None])

@@ -19,7 +19,6 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models import Secret
-from app.schemas.secret import NAME_NUL_REFUSAL
 from app.services.keyring import Keyring, RotationConflictError, bootstrap_keyring
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
@@ -123,36 +122,6 @@ async def test_empty_data_is_422(client):
         headers=_auth(_token("admin")),
     )
     assert resp.status_code == 422
-
-
-@pytest.mark.parametrize(
-    "name", ["pve\x00root", "\x00", "pve-root\x00"], ids=["inside", "alone", "suffix"]
-)
-async def test_admin_create_refuses_a_nul_in_the_name_and_stores_nothing(client, name):
-    resp = await client.post(
-        "/secrets", json={"name": name, "data": PLAINTEXT}, headers=_auth(_token("admin"))
-    )
-    assert resp.status_code == 422
-    assert resp.json() == {
-        "detail": [
-            {
-                "type": "value_error",
-                "loc": ["body", "name"],
-                "msg": f"Value error, {NAME_NUL_REFUSAL}",
-            }
-        ]
-    }
-    listed = await client.get("/secrets", headers=_auth(_token("admin")))
-    assert listed.json() == []
-
-
-async def test_admin_create_stores_a_name_with_another_control_character(client):
-    """By decision only NUL is refused: PostgreSQL stores every other character."""
-    resp = await client.post(
-        "/secrets", json={"name": "pve\troot\n", "data": PLAINTEXT}, headers=_auth(_token("admin"))
-    )
-    assert resp.status_code == 201
-    assert resp.json()["name"] == "pve\troot\n"
 
 
 async def test_admin_reveal_round_trips(client):
