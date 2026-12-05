@@ -3,12 +3,19 @@ import hashlib
 import io
 import json
 import logging
+import tarfile
 import uuid
 import zipfile
 from typing import IO
 
 from fastapi import HTTPException
-from herd_common.bounded_tar import TAR_READ_LIMIT_TEXT, TarReadLimitError, open_bounded_tar
+from herd_common.bounded_tar import (
+    DRIVER_PACKAGE_CEILINGS,
+    TAR_READ_LIMIT_TEXT,
+    BoundedTarWalk,
+    TarCeilingError,
+    TarReadLimitError,
+)
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +42,13 @@ METADATA_TOO_LARGE_DETAIL = (
 TAR_READ_LIMIT_DETAIL = f"Driver package has a {TAR_READ_LIMIT_TEXT}; nothing was stored"
 
 
+def tar_ceiling_detail(exc: TarCeilingError) -> str:
+    """The 422 detail of a .tar.gz refused at one of herd_common's
+    DRIVER_PACKAGE_CEILINGS (issue #1649): fixed for each ceiling, naming it and its
+    value, never any text from the archive."""
+    return f"Driver package has {exc}; nothing was stored"
+
+
 class _MetadataTooLargeError(ValueError):
     """driver_metadata.json declares, or holds, more than MAX_DRIVER_METADATA_BYTES."""
 
@@ -59,6 +73,52 @@ def _read_metadata_bytes(stream: IO[bytes], declared_size: int) -> bytes:
     return raw
 
 
+def _read_tar_metadata(raw: IO[bytes]) -> bytes | None:
+    """The bytes of the last driver_metadata.json in the decompressed tar stream `raw`,
+    or None when there is none or the last one is not a regular file.
+
+    The last one, because it is the one execution's extraction leaves on disk (a later
+    file of the same name overwrites an earlier one) and the one ``TarFile.getmember``
+    returned here before issue #1649. A tar names its members only as it reaches them,
+    so the walk goes to the end of the archive to know which is last; it holds one
+    member at a time, and the bytes of at most one metadata entry, under herd_common's
+    DRIVER_PACKAGE_CEILINGS (``BoundedTarWalk``). A metadata entry is read when it is
+    reached, through ``_read_metadata_bytes``; one over MAX_DRIVER_METADATA_BYTES is
+    remembered, not read, and refused only when it is the last. An entry of that name
+    that is not a regular file (a directory, a link) reads as no metadata: following a
+    link would make tarfile look back through members the walk no longer holds.
+    """
+    found: bytes | None = None
+    oversized = False
+    with BoundedTarWalk(raw, DRIVER_PACKAGE_CEILINGS) as walk:
+        for member in walk:
+            if member.name != "driver_metadata.json":
+                continue
+            found, oversized = None, False
+            if not member.isreg():
+                continue
+            try:
+                found = _read_tar_member(walk.tar, member)
+            except _MetadataTooLargeError:
+                oversized = True
+    if oversized:
+        raise _MetadataTooLargeError
+    return found
+
+
+def _read_tar_member(tar: tarfile.TarFile, member: tarfile.TarInfo) -> bytes | None:
+    """One regular tar member read through ``_read_metadata_bytes``, or None when
+    tarfile gives no reader for it. A declared size over the bound is refused before
+    tarfile opens a reader, and the reader is closed before the walk goes on."""
+    if member.size > MAX_DRIVER_METADATA_BYTES:
+        raise _MetadataTooLargeError
+    extracted = tar.extractfile(member)
+    if extracted is None:
+        return None
+    with extracted:
+        return _read_metadata_bytes(extracted, member.size)
+
+
 def _parse_driver_metadata(filename: str, file_data: bytes) -> dict:
     """Peek inside a driver package for `driver_metadata.json` and return it.
 
@@ -67,12 +127,16 @@ def _parse_driver_metadata(filename: str, file_data: bytes) -> dict:
     else surprising. Every capability flag read from the result is therefore
     opt-in and closed by default.
 
-    Two failures are refused instead, with a 422 that names the bound and nothing
+    Three failures are refused instead, with a 422 that names the bound and nothing
     stored (issue #1180), because they are about the package's size, not its
-    content: a metadata entry over MAX_DRIVER_METADATA_BYTES (declared or read),
-    and a tar header record over MAX_TAR_READ_BYTES, which the tar is opened through
+    content: a metadata entry over MAX_DRIVER_METADATA_BYTES (declared or read); a
+    tar header record over MAX_TAR_READ_BYTES, which the tar is read through
     ``herd_common.bounded_tar.open_bounded_tar`` to refuse at its header block,
-    before it is read into memory (issue #1279).
+    before it is read into memory (issue #1279); and a tar past one of
+    ``DRIVER_PACKAGE_CEILINGS`` (entries, uncompressed stream bytes, extended header
+    bytes in front of one member, pax global header bytes, a pax global header that
+    sets a member size, or a sparse member), which the walk refuses before it reads
+    past the ceiling (issue #1649).
     """
     lower = filename.lower()
     try:
@@ -86,15 +150,10 @@ def _parse_driver_metadata(filename: str, file_data: bytes) -> dict:
                     raw = _read_metadata_bytes(entry, info.file_size)
         elif lower.endswith(".tar.gz") or lower.endswith(".tgz"):
             with gzip.GzipFile(fileobj=io.BytesIO(file_data), mode="rb") as gz:
-                with open_bounded_tar(gz) as tf:
-                    try:
-                        member = tf.getmember("driver_metadata.json")
-                    except KeyError:
-                        return {}
-                    extracted = tf.extractfile(member)
-                    if extracted is None:
-                        return {}
-                    raw = _read_metadata_bytes(extracted, member.size)
+                found = _read_tar_metadata(gz)
+            if found is None:
+                return {}
+            raw = found
         else:
             return {}
         meta = json.loads(raw.decode("utf-8"))
@@ -102,6 +161,8 @@ def _parse_driver_metadata(filename: str, file_data: bytes) -> dict:
         raise HTTPException(status_code=422, detail=METADATA_TOO_LARGE_DETAIL)
     except TarReadLimitError:
         raise HTTPException(status_code=422, detail=TAR_READ_LIMIT_DETAIL)
+    except TarCeilingError as exc:
+        raise HTTPException(status_code=422, detail=tar_ceiling_detail(exc))
     except Exception as exc:
         logger.info("driver upload: could not parse driver_metadata.json (%s)", exc)
         return {}

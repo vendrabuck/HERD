@@ -13,8 +13,14 @@ import zipfile
 from pathlib import Path
 
 import httpx
+from herd_common.bounded_tar import (
+    DRIVER_PACKAGE_CEILINGS,
+    TAR_READ_LIMIT_TEXT,
+    BoundedTarWalk,
+    TarCeilingError,
+    TarReadLimitError,
+)
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES as MAX_TAR_READ_BYTES
-from herd_common.bounded_tar import TAR_READ_LIMIT_TEXT, TarReadLimitError, open_bounded_tar
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -152,19 +158,37 @@ async def download_driver_package(driver_id: uuid.UUID) -> bytes:
 # upload is capped compressed (inventory's DRIVER_MAX_SIZE_BYTES), but a highly
 # compressible archive under that cap could still expand to fill the driver cache
 # volume every load shares. Real packages are a few files and kilobytes. Constants by
-# decision, not settings.
+# decision, not settings. The entry ceiling is herd_common's DRIVER_PACKAGE_CEILINGS
+# entry ceiling, the one inventory's upload walks with; MAX_EXTRACTED_BYTES bounds the
+# members' declared sizes, and the walk's own stream ceiling, the same value, bounds the
+# decompressed tar stream with its headers and padding (issue #1649).
 MAX_EXTRACTED_BYTES = 100 * 1024 * 1024
-MAX_ARCHIVE_ENTRIES = 10_000
+MAX_ARCHIVE_ENTRIES = DRIVER_PACKAGE_CEILINGS.entries
 # MAX_TAR_READ_BYTES, the largest tar header record and the largest single read the
 # tar reader may make from the decompressed stream (issues #1179 and #1279), lives in
 # herd_common.bounded_tar since #1180, which shares it with inventory's driver upload;
 # it is re-exported from this module above.
-# The refusal text for a tar header record over that bound:
-TAR_READ_REFUSAL = f"Driver package has a {TAR_READ_LIMIT_TEXT}; nothing was extracted"
+# How a tar refusal's text ends. The check pass refuses before anything is written. The
+# extraction pass reads the same bytes in the same order unless tarfile reads ahead
+# during a link lookup (a hard or symbolic link that cannot be made on disk) and then
+# seeks back, so only such an archive can be refused there, after files were written;
+# that text claims nothing about what is on disk (load_driver and the package validator
+# each remove the directory after a failure).
+_CHECK_PASS_ENDING = "nothing was extracted"
+_EXTRACTION_PASS_ENDING = "extraction stopped"
+# The refusal text for a tar header record over MAX_TAR_READ_BYTES, from the check pass:
+TAR_READ_REFUSAL = f"Driver package has a {TAR_READ_LIMIT_TEXT}; {_CHECK_PASS_ENDING}"
+# The refusal text for a member whose declared size is negative, from a pax ``size``
+# record or a base-256 size field (tarfile hands one over only on a member that is not
+# a regular file, and reads a regular member with one as the end of the archive):
+NEGATIVE_SIZE_REFUSAL = (
+    "Driver package has a member with a negative size, which is not supported; "
+    f"{_CHECK_PASS_ENDING}"
+)
 
 
 class PackageLimitError(ValueError):
-    """A driver archive declares more entries or more uncompressed bytes than the ceilings.
+    """A driver archive is past one of the extraction ceilings.
 
     The message is HERD-authored and names the ceiling that was exceeded. load_driver
     turns it into a DriverPackageError like any other extraction failure, so the row
@@ -184,23 +208,46 @@ def _check_archive_limits(entries: int, total_bytes: int) -> None:
         )
 
 
+def _walk_tar(raw: gzip.GzipFile) -> BoundedTarWalk:
+    try:
+        return BoundedTarWalk(raw, DRIVER_PACKAGE_CEILINGS)
+    except OSError as exc:
+        # What tarfile.open(mode="r:gz") raises for a stream that is not gzip.
+        raise tarfile.ReadError("not a gzip file") from exc
+
+
+def _tar_refusal(exc: TarReadLimitError | TarCeilingError, ending: str) -> PackageLimitError:
+    """The PackageLimitError for a refusal by the tar walk, its text ending `ending`."""
+    if isinstance(exc, TarReadLimitError):
+        return PackageLimitError(f"Driver package has a {TAR_READ_LIMIT_TEXT}; {ending}")
+    return PackageLimitError(f"Driver package has {exc}; {ending}")
+
+
 def _extract_tar_gz(package_bytes: bytes, dest_dir: Path) -> None:
     """The tar branch of extract_driver_package; see its docstring for the rules."""
-    with gzip.GzipFile(fileobj=io.BytesIO(package_bytes), mode="rb") as raw:
-        try:
-            tf = open_bounded_tar(raw)
-        except OSError as exc:
-            # What tarfile.open(mode="r:gz") raises for a stream that is not gzip.
-            raise tarfile.ReadError("not a gzip file") from exc
-        with tf:
-            entries = 0
-            total_bytes = 0
-            for member in tf:
-                entries += 1
-                total_bytes += member.size
-                _check_archive_limits(entries, total_bytes)
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            tf.extractall(dest_dir, filter="data")
+    # The check: the whole archive under the ceilings, nothing written. The walk counts
+    # entries against DRIVER_PACKAGE_CEILINGS; _check_archive_limits counts them again
+    # against MAX_ARCHIVE_ENTRIES, the same value, and sums the declared sizes, none of
+    # which may be negative.
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(package_bytes), mode="rb") as raw:
+            with _walk_tar(raw) as walk:
+                total_bytes = 0
+                for member in walk:
+                    if member.size < 0:
+                        raise PackageLimitError(NEGATIVE_SIZE_REFUSAL)
+                    total_bytes += member.size
+                    _check_archive_limits(walk.entries, total_bytes)
+    except (TarReadLimitError, TarCeilingError) as exc:
+        raise _tar_refusal(exc, _CHECK_PASS_ENDING) from exc
+    # The extraction: the same walk again, one member at a time.
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(package_bytes), mode="rb") as raw:
+            with _walk_tar(raw) as walk:
+                walk.tar.extractall(dest_dir, members=walk, filter="data")
+    except (TarReadLimitError, TarCeilingError) as exc:
+        raise _tar_refusal(exc, _EXTRACTION_PASS_ENDING) from exc
 
 
 def extract_driver_package(package_bytes: bytes, filename: str, dest_dir: Path) -> None:
@@ -212,16 +259,42 @@ def extract_driver_package(package_bytes: bytes, filename: str, dest_dir: Path) 
     reads no more than an entry's ``file_size`` and tarfile writes exactly a member's
     ``size``.
 
-    A tar is opened through ``herd_common.bounded_tar.open_bounded_tar``: a pax or GNU
-    long-name header declaring more than MAX_TAR_READ_BYTES is refused at its header
-    block, before its record is read into memory, and no single read from the
-    decompressed stream exceeds that bound; either refusal is raised here as
-    ``PackageLimitError`` with TAR_READ_REFUSAL (issues #1179 and #1279). Member
-    headers are read one at a time and the scan stops at the first one past a
-    ceiling; skipping over member data still decompresses it in small chunks, and
-    extraction then decompresses the stream a second time from the start. The work
-    is synchronous, and load_driver calls it on the event loop (a limit: up to about
-    twice MAX_EXTRACTED_BYTES of gunzip per cache miss blocks the loop).
+    A tar is walked through ``herd_common.bounded_tar.BoundedTarWalk``, which opens
+    it through ``open_bounded_tar``: a pax or GNU long-name header declaring more than
+    MAX_TAR_READ_BYTES is refused at its header block, before its record is read into
+    memory, and no single read from the decompressed stream exceeds that bound; either
+    refusal from the check pass is raised here as ``PackageLimitError`` with
+    TAR_READ_REFUSAL (issues #1179 and #1279). The walk also refuses, under
+    ``DRIVER_PACKAGE_CEILINGS``, the member after the entry ceiling (10,000,
+    MAX_ARCHIVE_ENTRIES), more than 104,857,600 bytes of decompressed stream (headers,
+    extended headers, data, and padding, a backward seek counted as reading again from
+    the start), more than MAX_TAR_READ_BYTES of extended headers in front of one
+    member, more than 4,096 bytes of pax global headers, a member after a pax global
+    header that sets a member size, and a sparse member; each, from the check pass, is
+    raised here as ``PackageLimitError`` ``Driver package has <the walk's text>;
+    nothing was extracted`` (issue #1649). The check pass also refuses a member whose
+    declared size is negative, with NEGATIVE_SIZE_REFUSAL.
+
+    The check walks the whole archive first, writing nothing, and stops at the first
+    header, read, or seek past a ceiling; skipping over member data still decompresses
+    it in small chunks. Extraction then walks the stream a second time from the start,
+    through the same ceilings, and hands the walk to ``extractall``. Each walk holds one
+    member at a time, except the members tarfile reads ahead during a link lookup (a
+    hard or symbolic link that cannot be made on disk; at most the entry ceiling, which
+    the check pass has counted) and the directory members ``extractall`` keeps until it
+    sets their attributes at the end (at most the entry ceiling). After a hard link
+    lookup the extraction fails. After a symbolic link lookup it goes on, whether or not
+    the lookup finds the link's target (when it does, tarfile extracts the target in the
+    link's place), and extracting the data of the members read ahead seeks back to it,
+    which the stream ceiling counts as reading again from the start. So the extraction
+    pass can be refused at the stream ceiling when the check pass was under it, after
+    files were written; a refusal in the extraction pass is raised here as
+    ``PackageLimitError`` ``Driver package has <the walk's text>; extraction stopped``,
+    and dest_dir is left to the caller (load_driver and the package validator each
+    remove it after a failure). The work is synchronous, and load_driver calls it on
+    the event loop (a limit: each walk decompresses at most the stream ceiling, plus
+    the gzip layer's read-ahead, so up to about twice the stream ceiling of gunzip per
+    cache miss blocks the loop).
     """
     if filename.endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(package_bytes)) as zf:
@@ -230,10 +303,7 @@ def extract_driver_package(package_bytes: bytes, filename: str, dest_dir: Path) 
             dest_dir.mkdir(parents=True, exist_ok=True)
             zf.extractall(dest_dir)
     elif filename.endswith(".tar.gz") or filename.endswith(".tgz"):
-        try:
-            _extract_tar_gz(package_bytes, dest_dir)
-        except TarReadLimitError as exc:
-            raise PackageLimitError(TAR_READ_REFUSAL) from exc
+        _extract_tar_gz(package_bytes, dest_dir)
     else:
         raise ValueError(f"Unsupported package format: {filename}")
 
