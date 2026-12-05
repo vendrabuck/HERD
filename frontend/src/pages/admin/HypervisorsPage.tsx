@@ -173,7 +173,10 @@ export function HypervisorsPage() {
   // server is the real gate (inventory refuses a managed secret); the picker
   // only stops offering what it would refuse. A hypervisor pointed at a managed
   // secret before the secret was marked keeps it: the edit form shows it as the
-  // current, disabled choice, and saving without choosing another keeps it.
+  // current, disabled choice, and saving without choosing another keeps it while
+  // the endpoint and the type stay as stored. Inventory refuses a change to either
+  // with a 422 until another secret is chosen (INV-HYP-17); that 422 is toasted
+  // like any other refusal.
   const pickableSecrets = secrets?.filter((s) => !s.managed_by);
   const currentManagedSecret = form.secretId
     ? secrets?.find((s) => s.id === form.secretId && s.managed_by)
@@ -269,7 +272,8 @@ export function HypervisorsPage() {
         {currentManagedSecret && (
           <p className="text-xs text-amber-600 mt-1">
             This hypervisor uses a secret the {currentManagedSecret.managed_by} service manages.
-            Saving keeps the stored reference; select another secret to replace it.
+            Saving keeps it only while the endpoint and the type stay as they are; to change
+            either, select another secret.
           </p>
         )}
         {form.secretId && secretIsOrphaned(form.secretId) && (

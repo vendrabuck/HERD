@@ -478,6 +478,52 @@ describe("HypervisorsPage", () => {
     );
   });
 
+  it("the note on a managed secret says the endpoint and the type cannot change with it", () => {
+    mockUsePaginatedHypervisors.mockReturnValue({
+      data: { items: [POINTS_AT_MANAGED], total: 1 },
+      isLoading: false,
+    });
+    mockUseSecrets.mockReturnValue({ data: [...SAMPLE_SECRETS, MANAGED_SECRET] });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    expect(
+      screen.getByText(
+        /Saving keeps it only while the endpoint and the type stay as they are; to change either, select another secret\./,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("moving a hypervisor that keeps a managed secret toasts inventory's 422", async () => {
+    const detail = "Secret is managed by a service and cannot be used as a hypervisor credential";
+    mockUpdateHypervisor.mutateAsync.mockRejectedValueOnce({
+      response: { status: 422, data: { detail } },
+    });
+    mockUsePaginatedHypervisors.mockReturnValue({
+      data: { items: [POINTS_AT_MANAGED], total: 1 },
+      isLoading: false,
+    });
+    mockUseSecrets.mockReturnValue({ data: [...SAMPLE_SECRETS, MANAGED_SECRET] });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    fireEvent.change(screen.getByLabelText("Endpoint"), {
+      target: { value: "https://elsewhere.example:8006" },
+    });
+    clickSubmit("Save");
+    await waitFor(() =>
+      expect(mockUpdateHypervisor.mutateAsync).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: "h4",
+          data: expect.objectContaining({
+            secret_id: "m1",
+            endpoint: "https://elsewhere.example:8006",
+          }),
+        }),
+      ),
+    );
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith(detail));
+    expect(mockToastSuccess).not.toHaveBeenCalled();
+  });
+
   it("choosing another secret replaces the managed one and the disabled choice goes", () => {
     mockUsePaginatedHypervisors.mockReturnValue({
       data: { items: [POINTS_AT_MANAGED], total: 1 },

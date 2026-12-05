@@ -1275,8 +1275,9 @@ None at present.
   reveals, replaces, or deletes it (OPS-SECRET-21), and inventory refuses it as a
   hypervisor credential (INV-HYP-17); a caller with the internal token can read it
   (OPS-SECRET-9). A hypervisor pointed at a key before the key was marked managed keeps
-  working and still blocks the webhook's delete with 409 (INTEG-HOOK-25) until an admin
-  points it at another secret. Recorded in issue #1650 and the docstring of
+  working, cannot have its endpoint or type changed until it is pointed at another
+  secret (INV-HYP-6), and still blocks the webhook's delete with 409 (INTEG-HOOK-25)
+  until an admin points it at another secret. Recorded in issue #1650 and the docstring of
   `services/integration/app/services/signing_keys.py`.
 - The cleanup after a registration commit that raised or was cancelled (INTEG-HOOK-24)
   decides by reading the row again. When that read fails the key is kept and logged
