@@ -8,6 +8,7 @@ import { ADMIN_NAV, MAIN_NAV, visibleAdminNav, visibleMainNav } from "@/lib/admi
 import { isAdminRole } from "@/lib/roles";
 import { ROUTE_TITLES } from "@/lib/routeTitles";
 import { OidcCompletePage } from "@/pages/OidcCompletePage";
+import { ENTRY_PAGES } from "../../tooling/bundleBudget";
 
 // Issue #551: structural walk via createRoutesFromElements (public API), no
 // render, so AppLayout and the pages never mount. AdminGuard.test.tsx pins
@@ -294,5 +295,65 @@ describe("the /login/sso route (ADR 0016)", () => {
     expect(elementTreeContains(route!.element, OidcCompletePage)).toBe(true);
     expect(guardsByPath.get("/login/sso")).toEqual({ adminGuarded: false, authGuarded: false });
     expect(pathsUnderAppLayout(routeObjects, false, [])).not.toContain("/login/sso");
+  });
+});
+
+// Issue #1340: every page under AppLayout is a lazy page (lib/lazyPage.ts), so
+// it stays out of the entry chunk; the pages outside the layout are the entry
+// chunk's pages, imported directly. tooling/bundleBudget.ts's ENTRY_PAGES is
+// the list the build's budget exempts, so it must be exactly that set.
+describe("lazy pages in the route table (issue #1340)", () => {
+  const REACT_LAZY_TYPE = Symbol.for("react.lazy");
+
+  // The page component a route renders: the innermost element of its element
+  // tree whose type is a lazy component or a function named like a page.
+  function pageTypes(node: ReactNode, into: unknown[]): unknown[] {
+    if (Array.isArray(node)) {
+      node.forEach((child) => pageTypes(child, into));
+      return into;
+    }
+    if (!isValidElement(node)) return into;
+    const type: unknown = node.type;
+    const isLazy =
+      typeof type === "object" && type !== null && (type as { $$typeof?: symbol }).$$typeof === REACT_LAZY_TYPE;
+    const isPageFunction = typeof type === "function" && /Page$/.test(type.name);
+    if (isLazy || isPageFunction) into.push(type);
+    return pageTypes((node.props as { children?: ReactNode }).children, into);
+  }
+
+  function routedPages(routes: RouteObject[], inside: boolean, out: [boolean, unknown][]) {
+    for (const route of routes) {
+      const here = inside || elementTreeContains(route.element, AppLayout);
+      if (typeof route.path === "string") {
+        for (const type of pageTypes(route.element, [])) out.push([here, type]);
+      }
+      if (route.children) routedPages(route.children, here, out);
+    }
+    return out;
+  }
+
+  const pages = routedPages(routeObjects, false, []);
+  const isLazy = (type: unknown) =>
+    typeof type === "object" && type !== null && (type as { $$typeof?: symbol }).$$typeof === REACT_LAZY_TYPE;
+  const nameOf = (type: unknown) =>
+    isLazy(type) ? (type as { displayName?: string }).displayName : (type as { name: string }).name;
+
+  it("finds the routed pages on both sides of the layout", () => {
+    expect(pages.filter(([inside]) => inside).length).toBeGreaterThan(20);
+    expect(pages.filter(([inside]) => !inside).length).toBe(ENTRY_PAGES.length);
+  });
+
+  it("every page under AppLayout is a lazy page named after its export", () => {
+    const eager = pages.filter(([inside, type]) => inside && !isLazy(type)).map(([, type]) => nameOf(type));
+    expect(eager).toEqual([]);
+    for (const [inside, type] of pages) {
+      if (inside) expect(nameOf(type), "a lazy page without a displayName").toMatch(/Page$/);
+    }
+  });
+
+  it("the pages outside AppLayout are imported directly and are exactly the budget's ENTRY_PAGES", () => {
+    const outside = pages.filter(([inside]) => !inside);
+    expect(outside.filter(([, type]) => isLazy(type))).toEqual([]);
+    expect(outside.map(([, type]) => nameOf(type)).sort()).toEqual([...ENTRY_PAGES].sort());
   });
 });

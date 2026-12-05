@@ -1936,12 +1936,16 @@ page's Frontend card; the name links to the author's LinkedIn profile in a new t
 
 **What it does.** Static tests keep the deployment files honest: every setting can be set
 from `.env`, nothing but the gateway listens beyond the host, the gateway serves a
-certificate the checkout generated, and the images run the locked dependency set.
+certificate the checkout generated, and the images run the locked dependency set. The
+frontend build fails when its bundle breaks its budget, and the frontend's nginx never
+lets a browser reuse a cached `index.html` without asking.
 
 **Surfaces.** `docker-compose.yml`, `docker-compose.override.yml`, the service
 Dockerfiles, `frontend/nginx.conf`, the Makefile's `certs` target with `scripts/make_certs.sh` and
 `infra/traefik/dynamic.yml`, and the unit tests under `tests/unit/` named below; the CI
-backend job (`.github/workflows/ci.yml`).
+backend job (`.github/workflows/ci.yml`); `frontend/vite.config.ts` and
+`frontend/tooling/bundleBudget.ts`, which every `npm run build` runs (the CI frontend
+job, the gates' "Building frontend" step, and the frontend image build).
 
 **Rules.**
 
@@ -1971,9 +1975,15 @@ backend job (`.github/workflows/ci.yml`).
   Enforced in: `docker-compose.yml` (`4222`) \
   Pinned by: `tests/unit/test_compose_ports.py` (`test_base_compose_publishes_every_port_loopback_only_except_traefik_http_https`)
 - **OPS-GUARD-4.** The CI backend job builds the ai-orchestrator image and fails when the
-  packages installed in it differ from the locked export. \
-  Enforced in: `scripts/check_image_matches_lock.py` (`main`) \
-  Pinned by: `tests/unit/test_check_image_matches_lock.py` (`test_main_matching_sets_pass`, `test_main_version_mismatch_fails_with_exact_message`, `test_main_missing_from_image_fails_with_exact_message`, `test_main_unexpected_in_image_fails_with_exact_message`)
+  packages installed in it differ from the locked export's pins for the image's
+  environment: each pin's marker is evaluated against the marker environment `pip
+  inspect` reports inside the image, and the image must hold, for every package with a
+  pin whose marker is true there (or with no marker), exactly that pin's version, and no
+  package without one beyond the allowed editable packages and pip. A marker that does
+  not parse or evaluate, two pins at different versions both true for the image, and an
+  environment missing a PEP 508 variable each fail the check. \
+  Enforced in: `scripts/check_image_matches_lock.py` (`main`, `load_image_environment`) \
+  Pinned by: `tests/unit/test_check_image_matches_lock.py` (`test_main_matching_sets_pass`, `test_main_version_mismatch_fails_with_exact_message`, `test_main_missing_from_image_fails_with_exact_message`, `test_main_unexpected_in_image_fails_with_exact_message`, `test_main_two_forks_pass_when_image_holds_its_own_fork`, `test_main_two_forks_fail_when_image_holds_another_version`, `test_main_three_forks_pass_only_on_the_image_fork`, `test_main_marker_true_for_image_package_absent_fails`, `test_main_marker_false_for_image_package_present_fails`, `test_main_evaluates_markers_against_the_image_not_the_host`, `test_main_overlapping_markers_at_two_versions_fail_as_ambiguous`, `test_main_unmarked_pin_beside_a_true_marked_pin_is_ambiguous`, `test_main_one_version_under_two_true_markers_is_one_pin`, `test_main_reads_every_marker_variable_from_the_image`, `test_main_environment_missing_or_non_string_variable_fails`, `test_main_invalid_marker_fails_closed_with_a_message`, `test_main_unreadable_image_environment_fails_before_comparing`, `test_main_real_forked_export_passes_on_a_312_linux_image`)
 - **OPS-GUARD-5.** The gateway serves a certificate the checkout generated, never
   Traefik's built-in one, to clients with and without SNI (issue #1239). No certificate
   or key is tracked; `make certs` writes `server.key` and a self-signed
@@ -2031,6 +2041,37 @@ backend job (`.github/workflows/ci.yml`).
   outside `/api/` are still the web app. \
   Enforced in: `frontend/nginx.conf` (`location ^~ /api/`) \
   Pinned by: `tests/unit/test_frontend_nginx_api_fallback.py` (`test_api_block_answers_503_json_with_the_fixed_detail`, `test_api_block_is_prefix_priority_so_the_asset_regex_cannot_claim_it`, `test_api_block_does_not_fall_back_to_the_spa`); `tests/integration/test_gateway_unrouted_api.py` (`test_an_unrouted_api_path_is_a_json_503_not_the_web_app`, `test_an_unrouted_api_path_ending_like_a_static_asset_is_still_the_json_503`, `test_a_page_route_still_serves_the_web_app`)
+- **OPS-GUARD-9.** The frontend's nginx serves `index.html`, for `/` and for every page
+  route that falls back to it, with `Cache-Control: no-cache`, so a browser revalidates it
+  on every load: it names the hashed chunks of the build that serves it, and a copy kept
+  from before a deploy would ask for chunks the new image no longer holds (issue #1340).
+  The static assets (`.js`, `.css`, images, fonts) keep `Cache-Control: public, immutable`
+  for a year. \
+  Enforced in: `frontend/nginx.conf` (`location = /index.html`) \
+  Pinned by: `tests/unit/test_frontend_nginx_caching.py` (`test_index_html_is_revalidated_on_every_load`, `test_the_spa_fallback_redirects_to_the_index_html_block`, `test_html_is_not_in_the_immutable_asset_rule`)
+- **OPS-GUARD-10.** `vite build` fails, listing every problem, when the production
+  bundle breaks its budget (issue #1340). The initial load is the entry chunk plus every
+  chunk it reaches through static imports. It fails when the initial load holds a module
+  of an `@xyflow/` package; a module under one of the `src/components/` directories
+  `LAZY_COMPONENT_DIRS` names, the ones only lazy pages import (`admin`, `device-config`,
+  `devices`, `equipment-browser`, `inventory`, `profile`, `reservations`, `templates`,
+  `topology-editor`, subdirectories included); or any page under `src/pages/` but the
+  four the entry keeps (`ENTRY_PAGES`: the sign-in, registration, single sign-on return,
+  and first-startup config pages). Such a problem names the module, the initial chunk
+  that holds it, and a shortest chain of static imports from the entry to that chunk. It
+  also fails when the initial load is over `MAX_INITIAL_BYTES`; when any chunk is over
+  `MAX_CHUNK_BYTES`, the 500 kB of Vite's default chunk size warning; or when the bundle
+  has no entry or the initial load names a chunk it does not hold. Sizes are printed in
+  bytes and are the UTF-8 bytes of each chunk's minified code as written to `dist/`,
+  read in the plugin's `writeBundle` hook after Vite has inserted its preload map (1 kB
+  is 1000 bytes). Every directory under `src/components/` must be in
+  `LAZY_COMPONENT_DIRS` or `EAGER_COMPONENT_DIRS` (`layout`, `ui`), or the unit suite
+  fails naming the list to edit. Not judged: a file directly in `src/components/`, any
+  module outside `src/pages/` and `src/components/` (`src/lib/`, `src/api/`, the stores,
+  the hooks), and CSS. A failing build has already written its files to `dist/` and
+  still exits non-zero. \
+  Enforced in: `frontend/tooling/bundleBudget.ts` (`bundleBudgetProblems`, `bundleBudgetPlugin`, `initialChunks`, `initialImportChains`, `ENTRY_PAGES`, `LAZY_COMPONENT_DIRS`, `EAGER_COMPONENT_DIRS`, `LAZY_MODULES`) \
+  Pinned by: `frontend/src/test/tooling/bundleBudget.test.ts` (`initialChunks`, `bundleBudgetProblems: lazy modules stay out of the initial load`, `src/components/ directories`, `bundleBudgetProblems: sizes`, `bundleBudgetPlugin`); `frontend/src/test/routes.test.tsx` (`the pages outside AppLayout are imported directly and are exactly the budget's ENTRY_PAGES`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -2605,6 +2646,9 @@ run against a stack; so were the large canvas save and the 1 MiB fork canvas sav
 `LargeCanvasSaver` load user, and the browser test of a large canvas save, for issue
 #1484, whose unit and functional suites were run. OPS-CREDIT-1 was added on
 2026-11-20 with its unit tests run; its three browser tests were written, not run.
+OPS-GUARD-9 and OPS-GUARD-10 were added for issue #1340 with their unit tests and a
+production build run; the nginx file was not loaded by nginx (`nginx -t`) and no
+browser suite was run against the split bundle.
 
 ## 13. Known limits and gaps
 

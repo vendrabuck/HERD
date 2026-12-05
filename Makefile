@@ -246,7 +246,7 @@ master-quick:  ## Fast gate: lock check + format + lint + unit + frontend + buil
 	$(MAKE) check-herd-common-closure
 	@echo ""
 	@echo "=== Linting frontend ==="
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 	@echo ""
 	@echo "=== Backend tests ($(words $(SERVICES)) services) ==="
 	$(MAKE) test
@@ -416,7 +416,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-herd-common-closure
 	@echo ""
 	@echo "=== Linting frontend ==="
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 	@echo ""
 	@echo "=== Backend tests with coverage ($(words $(SERVICES)) services) ==="
 	$(MAKE) coverage
@@ -526,10 +526,11 @@ gate-down: _master-stack-down  ## Stop and purge the gate stack an `everything` 
 # the lock export its Dockerfile installs from. It reads the image this
 # checkout's `docker compose build` tagged (the name comes from `docker compose
 # config --images`, so it follows COMPOSE_PROJECT_NAME the way the build did;
-# the grep drops the dependency images config also lists) and runs it once as
-# a throwaway container with no stack, network, or volume. ci.yml builds the
-# image with a plain `docker build`; the Dockerfile and build context are the
-# same.
+# the grep drops the dependency images config also lists) and runs it twice as
+# a throwaway container with no stack, network, or volume: `pip list` for what
+# it installed, `pip inspect` for the marker environment the lock's markers are
+# evaluated against. ci.yml builds the image with a plain `docker build`; the
+# Dockerfile and build context are the same.
 check-image-lock:  ## Check the built ai-orchestrator image installs exactly what uv.lock pins (run make build first)
 	@img=$$(docker compose config --images ai-orchestrator 2>/dev/null | grep -e '-ai-orchestrator$$' | head -1); \
 		echo "Image: $${img:-none found, run make build first}"; \
@@ -539,8 +540,10 @@ check-image-lock:  ## Check the built ai-orchestrator image installs exactly wha
 			--no-emit-workspace --no-default-groups --no-header --no-annotate \
 			> "$$tmp/lock-export.txt" && \
 		docker run --rm "$$img" pip list --format=freeze > "$$tmp/image-installed.txt" && \
-		uv run python scripts/check_image_matches_lock.py \
+		docker run --rm "$$img" pip inspect > "$$tmp/image-inspect.json" && \
+		uv run --frozen python scripts/check_image_matches_lock.py \
 			"$$tmp/lock-export.txt" "$$tmp/image-installed.txt" \
+			--image-inspect "$$tmp/image-inspect.json" \
 			--allow herd-ai-orchestrator --allow herd-common --allow pip
 
 ## --- Seeding ---
@@ -1783,7 +1786,7 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 
 lint:  ## Lint backend (services/ + root scripts) and frontend
 	uv run ruff check services/ $(ROOT_PY)
-	cd frontend && npx eslint src --max-warnings 0
+	cd frontend && npx eslint src tooling --max-warnings 0
 
 format:  ## Format and autofix backend Python (services/ + root scripts)
 	uv run ruff format services/ $(ROOT_PY)

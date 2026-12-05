@@ -1923,9 +1923,10 @@ page and the `/login/sso` page are in section 8.19.
   Pinned by: `frontend/src/test/components/guards.test.tsx` (`redirects an unauthenticated user to /login`, `redirects an authenticated user to /topology`, `renders children for an authenticated user`, `renders children for an unauthenticated user`, `AuthGuard records the path, query, and hash it was asked for`, `AuthGuard records the account that was last signed in with the path`, `GuestGuard sends a signed-in visitor to the safe recorded path`, `GuestGuard ignores an unsafe recorded path`, `GuestGuard returns the same account to its recorded page`, `GuestGuard sends another account to /topology`); `frontend/src/test/routes.test.tsx` (`the GuestGuard paths are exactly /login, /login/sso, and /register`)
 - **IAM-UI-6.** `AdminGuard` renders nothing until the account is loaded, then sends a
   non-admin to `/topology`. It is a convenience: the backend gates every admin route on
-  its own. \
+  its own. Its pages load lazily (issue #1340), so a refused visitor, like a signed-out
+  one at `AuthGuard`, never fetches the page's chunk. \
   Enforced in: `frontend/src/components/guards.tsx` (`AdminGuard`) \
-  Pinned by: `frontend/src/test/components/AdminGuard.test.tsx` (`redirects a non-admin user to /topology and renders nothing`, `renders children for an admin user`, `renders children for a superadmin user`, `renders nothing without crashing while unauthenticated`)
+  Pinned by: `frontend/src/test/components/AdminGuard.test.tsx` (`redirects a non-admin user to /topology and renders nothing`, `renders children for an admin user`, `renders children for a superadmin user`, `renders nothing without crashing while unauthenticated`); `frontend/src/test/lazyRoutes.test.tsx` (`a lazy route in the real route table (issue #1340)`)
 - **IAM-UI-7.** Exactly sixteen paths sit behind `AdminGuard` (the fifteen `/admin/*`
   pages and `/reporting`), all inside `AuthGuard`. \
   Enforced in: `frontend/src/routes.tsx` (`appRouteElements`) \
@@ -2666,7 +2667,7 @@ it on the pre-#1355 commit, is replayed by the tests
   Pinned by: `services/auth/tests/test_password_hashing_off_loop.py` (`test_the_automatic_thread_count_is_half_the_cpus_between_1_and_4`, `test_a_configured_thread_count_wins_up_to_the_available_cpus`, `test_the_cgroup_v2_quota_is_read_rounded_up`, `test_no_cgroup_files_means_no_quota`, `test_the_processes_own_cgroup_is_read_first`, `test_the_cgroup_v1_quota_is_read`, `test_available_cpus_is_the_affinity_lowered_to_the_quota`, `test_a_quota_lowers_the_automatic_and_a_configured_count`, `test_the_pool_is_built_from_the_setting`, `test_at_most_threads_computations_run_at_once_never_on_the_default_pool`, `test_the_worker_limiter_binds_without_a_slot`, `test_a_slot_that_does_not_come_free_in_time_is_busy`, `test_past_the_waiting_bound_a_request_is_busy_at_once`, `test_concurrent_logins_never_block_the_event_loop`, `test_a_registration_never_blocks_the_event_loop`, `test_the_break_glass_login_never_blocks_the_event_loop`, `test_real_bcrypt_releases_the_event_loop`, `test_every_check_of_a_stored_account_runs_off_the_loop`, `test_the_startup_seed_hashes_off_the_loop`, `test_another_route_answers_while_every_slot_is_taken`, `test_a_login_with_no_free_slot_is_503_with_retry_after_and_checks_nothing`, `test_a_registration_with_no_free_slot_is_503_and_creates_nothing`, `test_ldap_mode_takes_no_hashing_slot`, `test_a_login_waits_for_a_slot_within_the_bound_and_then_signs_in`); `tests/integration/test_login_limits_flow.py` (`test_other_auth_routes_answer_while_logins_are_hashing`)
 - **IAM-HASH-8.** The auth service depends on bcrypt alone for hashing, with no upper
   bound, and passlib is not installed; importing and first use raise no warning. \
-  Enforced in: `services/auth/pyproject.toml` (`bcrypt>=5.0.0`) \
+  Enforced in: `services/auth/pyproject.toml` (`"bcrypt>=`) \
   Pinned by: `services/auth/tests/test_password_hashing.py` (`test_passlib_is_not_installed`, `test_import_and_first_use_raise_no_warning`)
 - **IAM-HASH-9.** No 422 the auth service answers carries pydantic's `input` or
   `ctx` (issue #1426): each validation error is rendered as exactly `{type, loc,
