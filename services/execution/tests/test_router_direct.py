@@ -288,6 +288,42 @@ async def test_device_check_status_success_path(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_status", "run_error", "expected_status", "expected_error"),
+    [
+        # A SUCCESS run whose output says unreachable: the check's verdict.
+        ("SUCCESS", None, "FAILED", "device reported unreachable"),
+        # A run that failed keeps its own status and error (issue #1702).
+        ("FAILED", "driver reported failure", "FAILED", "driver reported failure"),
+        ("TIMEOUT", "Execution timed out after 30s", "TIMEOUT", "Execution timed out after 30s"),
+    ],
+    ids=["success-run", "failed-run", "timeout-run"],
+)
+async def test_device_check_unreachable_output_verdict(
+    db, monkeypatch, run_status, run_error, expected_status, expected_error
+):
+    """An unreachable output fails the check only on a SUCCESS status run."""
+    monkeypatch.setattr(ex_router, "fetch_device", AsyncMock(return_value=_device_data()))
+    monkeypatch.setattr(ex_router, "fetch_template", AsyncMock(return_value=_template_data()))
+
+    output = '{"success": true, "output": {"reachable": false}}'
+    status_run = _make_run(status=run_status, output=output, error=run_error, action="status")
+    runs = [_make_run(status="SUCCESS", action="login"), status_run, _make_run(action="logout")]
+    monkeypatch.setattr(ex_router, "run_driver_action", AsyncMock(side_effect=runs))
+
+    body = DeviceCheckRequest(device_id=DEVICE_ID, user_id=USER_ID)
+    resp = await ex_router.device_check(body, None, db)
+    assert resp.model_dump() == {
+        "run_id": str(status_run.id),
+        "device_id": str(DEVICE_ID),
+        "status": expected_status,
+        "output": output,
+        "error": expected_error,
+    }
+    assert (status_run.status, status_run.error) == (run_status, run_error)
+
+
+@pytest.mark.asyncio
 async def test_device_check_login_failure_short_circuits(db, monkeypatch):
     monkeypatch.setattr(ex_router, "fetch_device", AsyncMock(return_value=_device_data()))
     monkeypatch.setattr(ex_router, "fetch_template", AsyncMock(return_value=_template_data()))

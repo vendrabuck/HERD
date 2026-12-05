@@ -1,3 +1,4 @@
+import unicodedata
 import uuid
 from datetime import datetime
 from typing import Literal
@@ -13,24 +14,63 @@ from app.services.managed import (
 
 SecretType = Literal["api_key", "ssh_key", "password", "token", "generic"]
 
-# The fixed refusal of a name holding a NUL character, which a PostgreSQL text
-# column does not take (a 422 message; never the submitted value).
-NAME_NUL_REFUSAL = "name must not contain a NUL character"
+# The longest name a create accepts: the width of the `secrets.name` column,
+# String(255), counted in characters as PostgreSQL counts them.
+NAME_MAX_LENGTH = 255
+
+# What a secret name may not hold (issue #1703): every control character, Unicode
+# category Cc (U+0000 to U+001F, U+007F, U+0080 to U+009F), and the line and
+# paragraph separators U+2028 and U+2029 (categories Zl and Zp, one character each),
+# which break a line in text as LF does. Format characters (Cf) are allowed.
+REFUSED_NAME_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
+# The fixed refusal of such a name (a 422 message; never the submitted value).
+NAME_CONTROL_CHARACTER_REFUSAL = "name must not contain a control character"
+
+
+def name_problem(name: str) -> str | None:
+    """THE character rule for a secret name: the fixed refusal when `name` holds a
+    character in `REFUSED_NAME_CATEGORIES`, else None. Both creates apply it through
+    `_SecretFields`, and `could_be_stored` applies it for the by-name read."""
+    if any(unicodedata.category(character) in REFUSED_NAME_CATEGORIES for character in name):
+        return NAME_CONTROL_CHARACTER_REFUSAL
+    return None
+
+
+def could_be_stored(name: str) -> bool:
+    """Whether a create could have stored `name` (issue #1703): 1 to
+    `NAME_MAX_LENGTH` characters (the name field's bounds), no lone surrogate (the
+    shared body check refuses one in any JSON body before a field is read, and the
+    database driver cannot encode one), and nothing `name_problem` refuses. The
+    internal read by name answers its ordinary 404 for any other name without a
+    query, since no row can hold it (a NUL, sent to PostgreSQL, is a database error).
+    A row stored before issue #1703 may hold a character `name_problem` now refuses
+    (never a NUL); such a row is found by id only."""
+    if not 1 <= len(name) <= NAME_MAX_LENGTH:
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return name_problem(name) is None
 
 
 class _SecretFields(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
+    name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
     type: SecretType = "generic"
     description: str | None = Field(default=None, max_length=1024)
     data: dict[str, str] = Field(min_length=1)
 
     @field_validator("name")
     @classmethod
-    def _refuse_a_nul_in_the_name(cls, name: str) -> str:
-        """Both creates: a name is stored in a text column, so a NUL in it is a 422
-        here rather than a database error at the insert."""
-        if "\x00" in name:
-            raise ValueError(NAME_NUL_REFUSAL)
+    def _refuse_a_control_character_in_the_name(cls, name: str) -> str:
+        """Both creates, after the field's length bounds and before the reserved-prefix
+        check and the managed shape: a name `name_problem` refuses is a 422 with its
+        fixed message. The response shapes
+        below carry no such check, so a row stored before issue #1703 still lists
+        and reads."""
+        refusal = name_problem(name)
+        if refusal is not None:
+            raise ValueError(refusal)
         return name
 
 

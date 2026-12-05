@@ -183,9 +183,14 @@ job write and every run write reads the row and overwrites it, except the final
   `provisioning-and-wiring.md`), with the output stored either way; when the child did
   not, the run is `TIMEOUT` if the sandbox error contains `timed out`, else `FAILED`,
   with the sandbox's error. Either way the run records `completed_at` and the sandbox's
-  `duration_ms`. \
+  `duration_ms`. A `status` answer that says the device is unreachable
+  (`{"reachable": false}`, with no falsy `success`) is not a failure by this rule: a
+  `status` run through `POST /execute`, or a retry of one, is `SUCCESS` with that answer
+  as its output and no error. The health poll and the device check read that answer as
+  a verdict on the device, not on the run (`operations-and-observability.md`,
+  OPS-POLL-7 and OPS-HEALTH-9; #1702). \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`, `driver_result_failed`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_run_driver_action_success`, `test_run_driver_action_execution_timeout`, `test_run_driver_action_execution_failure`); `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_driver_result_failure_records_failed`, `test_run_driver_action_bare_data_output_stays_success`, `test_run_driver_action_falsy_success_value_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_run_driver_action_success`, `test_run_driver_action_execution_timeout`, `test_run_driver_action_execution_failure`); `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_driver_result_failure_records_failed`, `test_run_driver_action_bare_data_output_stays_success`, `test_run_driver_action_falsy_success_value_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`); `services/execution/tests/test_api_endpoints.py` (`test_manual_status_run_with_unreachable_answer_stays_success`, `test_retry_of_status_run_with_unreachable_answer_stays_success`, `test_manual_non_status_action_with_unreachable_answer_stays_success`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
 - **CFG-RUNSTATE-5.** An exception nothing else handles that escapes the work after
   the row is written (a database error, a sandbox call that raises) ends the run
   `FAILED` with `execution failed: <ClassName>` and `completed_at`, through a

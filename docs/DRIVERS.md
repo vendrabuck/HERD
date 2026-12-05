@@ -383,7 +383,10 @@ What the execution service does with the answer:
   `SUCCESS` whenever the driver answered without raising, whatever `reachable` says. A
   present falsy `success` key, or a raise, fails the run as it does for any method. A
   manual `status` run through `POST /api/execution/execute` reports the run as it is:
-  `SUCCESS`, with your `{"reachable": false, ...}` as its output.
+  `SUCCESS`, with your `{"reachable": false, ...}` as its output. The internal device
+  check (`POST /device-check`, which runs `login`, `status`, and `logout` on demand)
+  reads your answer the way the health poll below does and answers `status` `FAILED`
+  with the error `device reported unreachable`, while its `status` run stays `SUCCESS`.
 - The health poll. The scheduled health poll (`login`, `status`, `logout`, which sets the
   device's health badge) reads the stored answer after a `SUCCESS` run. When the answer
   is a dict whose `reachable` key is present and falsy (`False`, `0`, an empty string,

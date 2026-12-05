@@ -406,6 +406,51 @@ def driver_result_failed(result: dict) -> tuple[bool, str | None]:
     return False, None
 
 
+# The fixed `error` a device verdict carries when a SUCCESS `status` run's
+# answer says the device is unreachable (`status_output_says_unreachable`). It
+# is HERD-authored text, never the driver's own `error`.
+STATUS_UNREACHABLE_ERROR = "device reported unreachable"
+
+
+def status_output_says_unreachable(output: str | None) -> bool:
+    """Whether a `status` run's stored output reports the device unreachable.
+
+    The one reading of a `status` answer's reachability (issues #1694, #1702),
+    used by every reader that reports a DEVICE verdict from a `status` run: the
+    health poll (`health_scheduler.fire_poll`) and the device check
+    (`routers.executions.device_check`). Both apply it only to a run that ended
+    `SUCCESS`; a run that failed keeps its own status and error. The run row
+    itself is never changed by it: `driver_result_failed` fails a run only on a
+    present falsy `success` key, so a `status` that returns
+    `{"reachable": False, ...}` ends `SUCCESS` and records what the driver call
+    did (CFG-RUNSTATE-4).
+
+    The device is unreachable when the decoded output is a dict with a PRESENT
+    `reachable` key whose value is falsy (False, 0, empty string, null, an empty
+    list or dict: the same falsy rule `driver_result_failed` applies to
+    `success`), or when it carries a dict `output` with such a key, the
+    Management shape `{"success": true, "output": {"reachable": false}}` the
+    driver guide's example taught before #1694.
+
+    Anything else is not an unreachable answer: no output (`run_driver_action`
+    stores None for an empty or falsy return), text that is not JSON, JSON that
+    is not an object, or an object with no `reachable` key at either place, so
+    a bare-data driver that never reports reachability is unaffected.
+    """
+    if not output:
+        return False
+    try:
+        decoded = json.loads(output)
+    except ValueError:
+        return False
+    if not isinstance(decoded, dict):
+        return False
+    if "reachable" in decoded and not decoded["reachable"]:
+        return True
+    nested = decoded.get("output")
+    return isinstance(nested, dict) and "reachable" in nested and not nested["reachable"]
+
+
 def _assert_action_permitted(device_data: dict, action: str) -> None:
     """Refuse an action before any run row is created or driver loaded (issue #870).
 

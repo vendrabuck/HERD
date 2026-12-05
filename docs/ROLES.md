@@ -1524,8 +1524,12 @@ Content-Type: application/json
 }
 ```
 
-Executes login, status, logout sequence on the device. Used by other services
-for automated health checks.
+Runs `login`, then `status`, then `logout` on the device and answers the status
+run's id and output with a verdict: the status run's own status and error, or
+`FAILED` with `device reported unreachable` when that run ended `SUCCESS` but its
+answer says the device is unreachable. It is an API surface for operators and
+callers holding the internal token; no HERD service calls it today, and the
+scheduled health poll runs the same sequence itself without going through it.
 
 ### Get device health snapshot
 
