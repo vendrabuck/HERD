@@ -37,13 +37,17 @@ whitespace normalization, chrome exclusion, word breaks, page names, encodings, 
 kinds, determinism, the CLI), and a scan of manual.js for markup-parsing sinks.
 
 Plus the page reader's lists (issue #1361). A result link carries its query, and on
-arrival manual.js reads the page the way the generator reads its HTML, to find the
-section's first match and open the closed `<details>` that hides it. Its four lists,
-`EXCLUDED_TAGS`, `EXCLUDED_CLASSES`, `EXCLUDED_IDS`, and `INLINE_TAGS`, must each be
-declared once as `var NAME = [...];` and hold exactly the generator's items, no repeats.
-`frontend/src/test/manual/manualSearch.test.ts` runs that reader on every real page and
-requires the same records and body text as the index, and requires every word of every
-record on a page with a `<details>` to be visible after its result is followed.
+arrival manual.js reads the page the way the generator reads its HTML, to find each query
+term's first match in the section and open the closed `<details>` around it. Its four
+lists, `EXCLUDED_TAGS`, `EXCLUDED_CLASSES`, `EXCLUDED_IDS`, and `INLINE_TAGS`, must each
+be declared once, comments ignored, with `var`, `let`, or `const` as an array literal of
+single- or double-quoted strings holding exactly the generator's items, no repeats, and
+must not be changed after the declaration (no assignment to the name or an element of
+it, no `.length =`, no `push`, `pop`, `shift`, `unshift`, `splice`, `concat`, `sort`,
+`reverse`, `fill`, or `copyWithin` called on it). `frontend/src/test/manual/manualSearch.test.ts`
+runs that reader on every real page and requires the same records and body text as the
+index, and requires every word of every record on a page with a `<details>` to be
+visible after its result is followed.
 
 Limits:
 
@@ -57,9 +61,14 @@ Limits:
 - The sink scan is a substring search of manual.js for `innerHTML`, `outerHTML`,
   `insertAdjacentHTML`, and `document.write`; it does not see a sink reached under
   another spelling (`el["inner" + "HTML"]`).
-- The list check reads the double-quoted strings between `var NAME = [` and the next
-  `]`; it does not prove the reader uses the lists the way the generator does (the
-  vitest comparison on the real pages does, for the markup the pages use today).
+- The list check reads manual.js with a small scanner, not a JavaScript parser (comments,
+  strings, and regex literals after an operator or punctuation; see `_js_code_only`). It
+  does not see a list changed through another name (`var t = INLINE_TAGS; t.push(x)`),
+  through a computed member (`INLINE_TAGS["push"](x)`), or through `Object` or
+  `Array.prototype` methods, and it does not prove the reader uses the lists the way the
+  generator does. The backstop for all of these is the vitest comparison of the reader's
+  records with the index on every real page: a divergence fails there once a page uses
+  the markup it concerns, not before.
 - Only files directly in `docs/manual/` are pages, as in the generator and in
   `tests/unit/test_manual_release_pages.py`.
 """
@@ -321,17 +330,124 @@ def _mirrored_lists() -> dict[str, frozenset[str]]:
     }
 
 
+_REGEX_BEFORE = set("(,=:[!&|?{};+-*%<>~^")
+
+
+def _js_code_only(text: str) -> tuple[str, str]:
+    """Two copies of `text`, positions kept: comments blanked, and comments and strings blanked.
+
+    A small scanner, not a JavaScript parser: it knows `//` and `/* */` comments, single,
+    double, and backtick strings (a template's `${...}` is read as string text), and a
+    regex literal where a `/` follows one of `_REGEX_BEFORE` or starts the text. Blanked
+    characters become spaces; newlines are kept.
+    """
+    plain, bare = list(text), list(text)
+    i, n, last = 0, len(text), ""
+
+    def blank(a: int, b: int, *copies: list[str]) -> None:
+        for copy in copies:
+            for k in range(a, b):
+                if copy[k] != "\n":
+                    copy[k] = " "
+
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j, plain, bare)
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            blank(i, j, plain, bare)
+            i = j
+        elif c in "\"'`":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            blank(i + 1, min(j, n), bare)
+            i, last = j + 1, c
+        elif c == "/" and (not last or last in _REGEX_BEFORE):
+            j, in_class = i + 1, False
+            while j < n and text[j] != "\n" and (in_class or text[j] != "/"):
+                if text[j] == "\\":
+                    j += 1
+                elif text[j] == "[":
+                    in_class = True
+                elif text[j] == "]":
+                    in_class = False
+                j += 1
+            blank(i + 1, min(j, n), bare)
+            i, last = j + 1, "/"
+        else:
+            if not c.isspace():
+                last = c
+            i += 1
+    return "".join(plain), "".join(bare)
+
+
+_LIST_ITEM = re.compile(r"\"([^\"\\]*)\"|'([^'\\]*)'|,|\s+")
+# A later change to one of the lists: an assignment to the name or to one of its
+# elements (`=`, `+=`, `NAME[i] =`), `.length =`, or a call of an array method that
+# changes the list or builds a new one from it.
+_LIST_CHANGE = re.compile(
+    r"\s*(?:\[[^\]]*\]\s*)?(?:[-+*/%&|^]|\*\*|<<|>>>?|&&|\|\||\?\?)?=(?!=)"
+    r"|\s*\.\s*length\s*(?:[-+*/%&|^]|\*\*|<<|>>>?)?=(?!=)"
+    r"|\s*\.\s*(?:push|pop|shift|unshift|splice|concat|sort|reverse|fill|copyWithin)\b"
+)
+
+
 def check_reader_mirrors_generator(text: str) -> list[str]:
-    """manual.js's page reader (issue #1361) uses the generator's four lists, item for item."""
+    """manual.js's page reader (issue #1361) uses the generator's four lists, item for item.
+
+    Each list must be declared once (comments ignored) with `var`, `let`, or `const` as
+    an array literal of quoted strings, single or double, holding exactly the generator's
+    items with no repeats, and must not be changed anywhere after (see `_LIST_CHANGE`).
+    """
+    plain, bare = _js_code_only(text)
     problems = []
     for name, expected in _mirrored_lists().items():
-        found = re.findall(rf"\bvar {name} = \[([^\]]*)\];", text)
-        if len(found) != 1:
+        decls = list(re.finditer(rf"\b(?:var|let|const)\s+({name})\b\s*=?\s*", bare))
+        if len(decls) != 1:
             problems.append(
-                f"manual.js declares `var {name} = [...];` {len(found)} times, not once"
+                f"manual.js declares {name} {len(decls)} times (comments ignored), not once"
             )
             continue
-        items = re.findall(r'"([^"]*)"', found[0])
+        decl = decls[0]
+        for use in re.finditer(rf"(?<![\w$.]){name}\b", bare):
+            if use.start() == decl.start(1):
+                continue
+            change = _LIST_CHANGE.match(bare, use.end())
+            if change:
+                line = bare.count("\n", 0, use.start()) + 1
+                problems.append(
+                    f"manual.js changes {name} after its declaration, at line {line} "
+                    f"({name}{change.group(0).strip()}); the guard reads only the declaration, "
+                    f"so the list must stay the one literal it declares"
+                )
+        at = decl.end()
+        close = bare.find("]", at)
+        if not decl.group(0).rstrip().endswith("=") or bare[at : at + 1] != "[" or close < 0:
+            problems.append(
+                f"manual.js declares {name} as something other than an array literal; the "
+                f"guard reads only `var {name} = [...]` (or `let` or `const`) of quoted strings"
+            )
+            continue
+        body = plain[at + 1 : close]
+        items, pos = [], 0
+        for token in _LIST_ITEM.finditer(body):
+            if token.start() != pos:
+                break
+            pos = token.end()
+            if token.group(1) is not None or token.group(2) is not None:
+                items.append(token.group(1) if token.group(1) is not None else token.group(2))
+        if pos != len(body):
+            problems.append(
+                f"manual.js {name} holds something other than quoted strings "
+                f"({body[pos:].strip()[:40]!r}); the guard compares only string items"
+            )
+            continue
         if sorted(items) != sorted(set(items)):
             problems.append(f"manual.js {name} repeats an item: {sorted(items)}")
         missing = sorted(expected - set(items))
@@ -440,7 +556,7 @@ def test_mirror_check_passes_the_generator_lists_in_any_order_and_layout():
             [*sorted(gen.EXCLUDED_CLASSES), "foot"],
             "manual.js EXCLUDED_CLASSES repeats an item",
         ),
-        ("EXCLUDED_IDS", None, "manual.js declares `var EXCLUDED_IDS = [...];` 0 times"),
+        ("EXCLUDED_IDS", None, "manual.js declares EXCLUDED_IDS 0 times (comments ignored)"),
     ],
     ids=["missing-item", "extra-item", "repeated-item", "missing-list"],
 )
@@ -452,8 +568,114 @@ def test_mirror_check_refuses_a_list_that_differs(name: str, items, problem: str
 def test_mirror_check_refuses_a_list_declared_twice():
     text = _js_lists() + "\n" + _js_lists(EXCLUDED_CLASSES=sorted(gen.EXCLUDED_CLASSES))
     assert check_reader_mirrors_generator(text)[0].startswith(
-        "manual.js declares `var EXCLUDED_TAGS = [...];` 2 times"
+        "manual.js declares EXCLUDED_TAGS 2 times (comments ignored), not once"
     )
+
+
+def _inline(items: str) -> str:
+    """The real lists, with INLINE_TAGS replaced by the given declaration text."""
+    others = _js_lists(INLINE_TAGS=None)
+    return others + "\n" + items
+
+
+INLINE = sorted(gen.INLINE_TAGS)
+INLINE_DQ = ", ".join(f'"{t}"' for t in INLINE)
+INLINE_SQ = ", ".join(f"'{t}'" for t in INLINE)
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        f"  var INLINE_TAGS = [{INLINE_SQ}];",
+        f"  const INLINE_TAGS = [{INLINE_DQ}];",
+        f"  let INLINE_TAGS = [{INLINE_DQ}]",
+        "  var INLINE_TAGS = [\n    " + ",\n    ".join(f'"{t}"' for t in INLINE) + ",\n  ];",
+        f'  // var INLINE_TAGS = ["a"];\n  var INLINE_TAGS = [{INLINE_DQ}];',
+        f'  /* var INLINE_TAGS = ["a"]; */ var INLINE_TAGS = [{INLINE_DQ}]; // INLINE_TAGS = []',
+        f"  var INLINE_TAGS = [{INLINE_DQ}];\n"
+        "  if (INLINE_TAGS.indexOf(tag) >= 0 && INLINE_TAGS.length === INLINE_TAGS.length) {}\n"
+        '  var first = INLINE_TAGS[0] === "a"; var s = "INLINE_TAGS.push(x)";\n'
+        "  var re = /INLINE_TAGS = \\[/;",
+    ],
+    ids=[
+        "single-quotes",
+        "const",
+        "let-without-semicolon",
+        "one-item-per-line-trailing-comma",
+        "line-comment-declaration",
+        "block-comment-declaration",
+        "reads-only",
+    ],
+)
+def test_mirror_check_passes_an_honest_reformat(declaration: str):
+    assert check_reader_mirrors_generator(_inline(declaration)) == []
+
+
+@pytest.mark.parametrize(
+    ("declaration", "problem"),
+    [
+        (
+            f'  var INLINE_TAGS = [{INLINE_DQ}];\n  INLINE_TAGS.push("span");',
+            "manual.js changes INLINE_TAGS after its declaration, at line 5 (INLINE_TAGS.push)",
+        ),
+        (
+            f'  var INLINE_TAGS = [{INLINE_DQ}];\n  INLINE_TAGS = ["a"];',
+            "manual.js changes INLINE_TAGS after its declaration, at line 5 (INLINE_TAGS=)",
+        ),
+        (
+            f'  var INLINE_TAGS = [{INLINE_DQ}];\n  INLINE_TAGS[0] = "span";',
+            "manual.js changes INLINE_TAGS after its declaration, at line 5 (INLINE_TAGS[0] =)",
+        ),
+        (
+            f"  var INLINE_TAGS = [{INLINE_DQ}];\n  INLINE_TAGS.length = 3;",
+            "manual.js changes INLINE_TAGS after its declaration, at line 5 (INLINE_TAGS.length =)",
+        ),
+        (
+            f"  var INLINE_TAGS = [{INLINE_DQ}];\n  INLINE_TAGS.splice(0, 1);",
+            "manual.js changes INLINE_TAGS after its declaration, at line 5 (INLINE_TAGS.splice)",
+        ),
+        (
+            f'  var INLINE_TAGS = [{INLINE_DQ}];\n  var more = INLINE_TAGS.concat(["span"]);',
+            "manual.js changes INLINE_TAGS after its declaration, at line 5 (INLINE_TAGS.concat)",
+        ),
+        (
+            f'  // var INLINE_TAGS = [{INLINE_DQ}];\n  var INLINE_TAGS = BASE.concat(["span"]);',
+            "manual.js declares INLINE_TAGS as something other than an array literal",
+        ),
+        (
+            "  var INLINE_TAGS;",
+            "manual.js declares INLINE_TAGS as something other than an array literal",
+        ),
+        (
+            f"  var INLINE_TAGS = [SPAN, {INLINE_DQ}];",
+            "manual.js INLINE_TAGS holds something other than quoted strings ('SPAN,",
+        ),
+        (
+            f'  /* var INLINE_TAGS = [{INLINE_DQ}]; */\n  var INLINE_TAGS = ["a"];',
+            "manual.js INLINE_TAGS differs from the generator's: missing",
+        ),
+        (
+            f"  var INLINE_TAGS = [{INLINE_DQ}];\n  function f() {{ var INLINE_TAGS = []; }}",
+            "manual.js declares INLINE_TAGS 2 times (comments ignored), not once",
+        ),
+    ],
+    ids=[
+        "push",
+        "reassigned",
+        "element-assigned",
+        "length-assigned",
+        "splice",
+        "concat",
+        "commented-literal-beside-concat",
+        "no-initializer",
+        "non-string-item",
+        "commented-literal-beside-wrong-one",
+        "shadowed",
+    ],
+)
+def test_mirror_check_refuses_a_list_changed_or_hidden(declaration: str, problem: str):
+    problems = check_reader_mirrors_generator(_inline(declaration))
+    assert len(problems) >= 1 and problems[0].startswith(problem), problems
 
 
 # Fixture trees

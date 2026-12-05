@@ -74,6 +74,7 @@ interface Match {
   offset: number;
   length: number;
   word: string;
+  start: number;
 }
 interface PageRecord {
   anchor: string;
@@ -82,11 +83,18 @@ interface PageRecord {
 }
 interface ManualSearch {
   parseQuery(query: string): { term: string; prefix: boolean }[];
+  prepare(index: Index): unknown;
   search(index: Index, query: string, limit?: number): Found;
   sections(doc: Document): PageRecord[];
-  locate(doc: Document, anchor: string, query: string): Match | null;
+  locate(doc: Document, anchor: string, query: string, records?: PageRecord[]): Match | null;
+  locateEach(doc: Document, anchor: string, query: string, records?: PageRecord[]): Match[];
   closedAround(node: Node): HTMLDetailsElement[];
-  reveal(doc: Document, anchor: string, query: string): { match: Match | null; opened: HTMLDetailsElement[] };
+  reveal(
+    doc: Document,
+    anchor: string,
+    query: string,
+    records?: PageRecord[],
+  ): { match: Match | null; matches: Match[]; opened: HTMLDetailsElement[] };
 }
 
 function load(): ManualSearch {
@@ -685,10 +693,11 @@ describe("browser rendering (jsdom)", () => {
 
 // Issue #1361: a result's match inside a closed <details>. A result link
 // carries its query (?q=); on arrival manual.js reads the page the way the
-// index generator reads its HTML (sections), finds the section's first word a
-// query term matches (locate), and opens every closed <details> that hides it
-// (reveal). These run the real functions on fixture pages and on every real
-// manual page.
+// index generator reads its HTML (sections), finds each query term's first
+// word in the section (locateEach; locate is the first of them), and opens
+// every closed <details> that hides one, and the closed one whose summary
+// holds one (reveal). These run the real functions on fixture pages and on
+// every real manual page.
 
 function manualFile(name: string): string {
   return nodeFs.readFileSync(new URL("../../../../docs/manual/" + name, HERE), "utf-8");
@@ -698,6 +707,9 @@ const PAGE_NAMES = nodeFs
   .readdirSync(new URL("../../../../docs/manual/", HERE))
   .filter((name) => name.endsWith(".html"))
   .sort();
+
+// Each page's text, read from disk once for every test below.
+const PAGE_HTML = new Map(PAGE_NAMES.map((name) => [name, manualFile(name)]));
 
 function parsePage(html: string): Document {
   return new DOMParser().parseFromString(html, "text/html");
@@ -735,8 +747,8 @@ const FIX_MAIN =
   '<h2 class="sec" id="two">Two</h2>' +
   '<details id="outer"><summary>Outer</summary><div><p>outer words</p>' +
   '<details id="inner"><summary>Inner</summary><p>deep pin</p></details></div></details>' +
-  '<details id="wrap"><summary>Wrap</summary><p class="sectitle" id="three">Three</p>' +
-  "<p>wrapped words</p></details>";
+  '<details id="wrap"><summary>Wrap</summary><p class="sectitle" id="three">Three</p></details>' +
+  "<p>wrapped words</p>";
 
 function fixturePage(main: string = FIX_MAIN): Document {
   return parsePage(
@@ -768,11 +780,26 @@ describe("finding a result's match on its page (issue #1361)", () => {
     expect(openIds(doc)).toEqual(["first", "already"]);
   });
 
-  it("opens nothing for a match in a summary, which is already visible", () => {
+  it("opens the entry whose summary holds the match, so its answer shows", () => {
     const doc = fixturePage();
     const { match, opened } = S.reveal(doc, "one", "question");
     expect(match?.node.parentElement?.closest("summary")).not.toBeNull();
-    expect(opened).toEqual([]);
+    expect(match?.node.parentElement?.closest("details")?.id).toBe("first");
+    expect(opened.map((d) => d.id)).toEqual(["first"]);
+    // Only that entry: "question" in the later summaries stays closed.
+    expect(openIds(doc)).toEqual(["first", "already"]);
+  });
+
+  it("opens the outer details too when the matched summary is nested in it", () => {
+    const doc = fixturePage();
+    const { match, opened } = S.reveal(doc, "two", "inner");
+    expect(match?.node.parentElement?.tagName).toBe("SUMMARY");
+    expect(opened.map((d) => d.id).sort()).toEqual(["inner", "outer"]);
+  });
+
+  it("leaves a matched summary's entry alone when it is already open", () => {
+    const doc = fixturePage();
+    expect(S.reveal(doc, "one", "open").opened).toEqual([]);
     expect(openIds(doc)).toEqual(["already"]);
   });
 
@@ -800,8 +827,10 @@ describe("finding a result's match on its page (issue #1361)", () => {
 
   it("opens a details that hides the anchor's own element", () => {
     const doc = fixturePage();
+    // The match follows the </details>, so only the anchor rule opens #wrap.
     const { match, opened } = S.reveal(doc, "three", "wrapped");
     expect(match?.word).toBe("wrapped");
+    expect(match?.node.parentElement?.closest("details")).toBeNull();
     expect(opened.map((d) => d.id)).toEqual(["wrap"]);
   });
 
@@ -822,8 +851,8 @@ describe("finding a result's match on its page (issue #1361)", () => {
   it("reads the intro for the empty anchor, and nothing for an unknown anchor or an empty query", () => {
     const doc = fixturePage();
     expect(S.locate(doc, "", "intro")?.word).toBe("Intro");
-    expect(S.reveal(doc, "nope", "needle")).toEqual({ match: null, opened: [] });
-    expect(S.reveal(doc, "one", " -- ")).toEqual({ match: null, opened: [] });
+    expect(S.reveal(doc, "nope", "needle")).toEqual({ match: null, matches: [], opened: [] });
+    expect(S.reveal(doc, "one", " -- ")).toEqual({ match: null, matches: [], opened: [] });
     expect(openIds(doc)).toEqual(["already"]);
   });
 
@@ -832,6 +861,41 @@ describe("finding a result's match on its page (issue #1361)", () => {
     expect(S.locate(doc, "one", "need")?.word).toBe("needle");
     expect(S.locate(doc, "one", "answer needle")?.word).toBe("needle");
     expect(S.locate(doc, "one", "Another")?.node.parentElement?.closest("details")?.id).toBe("second");
+  });
+
+  it("reveals the first match of each term, and scrolls to the first in document order", () => {
+    for (const query of ["another needle", "needle another"]) {
+      const doc = fixturePage();
+      const { match, matches, opened } = S.reveal(doc, "one", query);
+      expect(matches.map((m) => [m.word, m.node.parentElement?.closest("details")?.id])).toEqual([
+        ["needle", "first"],
+        ["Another", "second"],
+      ]);
+      expect(match).toBe(matches[0]);
+      expect(opened.map((d) => d.id)).toEqual(["first", "second"]);
+      expect(openIds(doc)).toEqual(["first", "second", "already"]);
+    }
+  });
+
+  it("holds every term but the last to a whole word, as the search does", () => {
+    const doc = fixturePage();
+    // "need" is not the last term, so it does not match "needle".
+    expect(S.locateEach(doc, "one", "need answer").map((m) => m.word)).toEqual(["answer"]);
+    expect(S.reveal(doc, "one", "need answer").opened.map((d) => d.id)).toEqual(["first"]);
+  });
+
+  it("counts a word two terms match once", () => {
+    const doc = fixturePage();
+    const { matches, opened } = S.reveal(doc, "one", "needle need");
+    expect(matches.map((m) => m.word)).toEqual(["needle"]);
+    expect(opened.map((d) => d.id)).toEqual(["first"]);
+  });
+
+  it("adds nothing for a term the section's body does not hold", () => {
+    const doc = fixturePage();
+    const { matches, opened } = S.reveal(doc, "one", "zzz another");
+    expect(matches.map((m) => m.word)).toEqual(["Another"]);
+    expect(opened.map((d) => d.id)).toEqual(["second"]);
   });
 
   it("points at the text node a word starts in when inline tags split it", () => {
@@ -865,7 +929,7 @@ describe("the page reader agrees with the index on every real page (issue #1361)
   });
 
   it.each(PAGE_NAMES)("%s: the same records, anchors, and body text as the index", (name) => {
-    const doc = parsePage(manualFile(name));
+    const doc = parsePage(PAGE_HTML.get(name)!);
     const page = REAL.pages.findIndex((p) => p.file === name);
     const expected = REAL.sections.filter((s) => s.page === page).map((s) => [s.anchor, s.text]);
     const got = S.sections(doc)
@@ -876,52 +940,133 @@ describe("the page reader agrees with the index on every real page (issue #1361)
 });
 
 // The invariant, enumerated: on every real page that has a <details>, for
-// every record and every distinct word of its body, a query of that word
-// leads to a match that is the word the result's snippet starts from, and
-// after the reveal that word is not hidden by any closed <details>; the
-// reveal opened only details around it, and closing them restores the page.
-const PAGES_WITH_DETAILS = PAGE_NAMES.filter((name) => /<details[\s>]/.test(manualFile(name)));
+// every record, every query of one distinct word of its body, and one
+// two-word query per distinct word (the word with the word half the record's
+// list away, so every word is a first, whole-word term once and a last,
+// prefix term once): after the reveal, each term's match is the term's own
+// word and no closed <details> encloses it (neither one that hides it nor one
+// whose summary holds it); the matches are at most one per term, in document
+// order, the first being the word the result's snippet starts from; the
+// reveal opened only details around a match or the anchor's element, so a
+// query opens at most one chain of nested accordions per term plus the
+// anchor's; and closing what it opened restores the page.
+const PAGES_WITH_DETAILS = PAGE_NAMES.filter((name) => /<details[\s>]/.test(PAGE_HTML.get(name)!));
+
+function closedAncestors(node: Node): Element[] {
+  const out: Element[] = [];
+  for (let el = node.parentElement; el; el = el.parentElement) {
+    if (el.tagName === "DETAILS" && !(el as HTMLDetailsElement).open) out.push(el);
+  }
+  return out;
+}
+
+function termOwns(t: { term: string; prefix: boolean }, word: string): boolean {
+  const w = word.toLowerCase();
+  return t.prefix ? w.startsWith(t.term) : w === t.term;
+}
+
+interface Tally {
+  single: number;
+  singleHidden: number;
+  pairs: number;
+  pairsTwoChains: number;
+}
+
+// Floors that keep the enumeration from passing vacuously. They apply to the
+// Troubleshooting page only, whose 35 closed entries are what issue #1361 is
+// about; another page that gains an accordion is checked for the invariant
+// but held to no count.
+const FLOOR_PAGE = "troubleshooting.html";
+const FLOORS: Tally = { single: 1000, singleHidden: 900, pairs: 1000, pairsTwoChains: 800 };
+
+// One page: parsed once, read by the page reader once, each record's
+// one-record index prepared once, so a query costs one search and one reveal.
+function enumeratePage(name: string): { problems: string[]; tally: Tally } {
+  const doc = parsePage(PAGE_HTML.get(name)!);
+  const records = S.sections(doc);
+  const all = Array.from(doc.querySelectorAll("details"));
+  const initially = all.map((d) => d.open);
+  const page = REAL.pages.findIndex((p) => p.file === name);
+  const tally: Tally = { single: 0, singleHidden: 0, pairs: 0, pairsTwoChains: 0 };
+  const problems: string[] = [];
+
+  // Returns how many matches the reveal had to open something for.
+  function check(one: Index, anchor: string, query: string): number {
+    const where = `#${anchor} ${JSON.stringify(query)}`;
+    const terms = S.parseQuery(query);
+    const [result] = S.search(one, query).results;
+    const first = result ? marked(result.snippetParts)[0] : undefined;
+    const target = anchor ? doc.getElementById(anchor) : null;
+    const hiddenBefore = new Set<Match>();
+    const { match, matches, opened } = S.reveal(doc, anchor, query, records);
+    if (!match) {
+      problems.push(`${where}: no match on the page`);
+      return 0;
+    }
+    if (match !== matches[0]) problems.push(`${where}: match is not the first of matches`);
+    if (match.word !== first) problems.push(`${where}: found ${match.word}, snippet ${first}`);
+    if (matches.length > terms.length) problems.push(`${where}: ${matches.length} matches`);
+    for (const t of terms) {
+      if (!matches.some((m) => termOwns(t, m.word))) problems.push(`${where}: no match for ${t.term}`);
+    }
+    matches.forEach((m, i) => {
+      if (i && m.start <= matches[i - 1].start) problems.push(`${where}: matches out of order`);
+      if (closedAncestors(m.node).length) problems.push(`${where}: ${m.word} still closed`);
+      if (opened.some((d) => d.contains(m.node))) hiddenBefore.add(m);
+    });
+    const around = (d: Element) => matches.some((m) => d.contains(m.node)) || (!!target && d.contains(target));
+    if (!opened.every(around)) problems.push(`${where}: opened another`);
+    opened.forEach((d) => {
+      d.open = false;
+    });
+    if (all.some((d, i) => d.open !== initially[i])) problems.push(`${where}: changed others`);
+    return hiddenBefore.size;
+  }
+
+  for (const record of REAL.sections.filter((s) => s.page === page)) {
+    const one = index([REAL.pages[page]], [{ ...record, page: 0 }]);
+    (one as Index & { __prepared?: unknown }).__prepared = S.prepare(one);
+    const words = S.parseQuery(record.text).map((t) => t.term);
+    words.forEach((word, i) => {
+      tally.single++;
+      if (check(one, record.anchor, word)) tally.singleHidden++;
+      if (words.length < 2) return;
+      tally.pairs++;
+      const partner = words[(i + Math.ceil(words.length / 2)) % words.length];
+      if (check(one, record.anchor, `${word} ${partner}`) >= 2) tally.pairsTwoChains++;
+    });
+  }
+  return { problems, tally };
+}
 
 describe("every word inside a closed accordion is reachable (issue #1361)", () => {
   it("covers the troubleshooting page", () => {
-    expect(PAGES_WITH_DETAILS).toContain("troubleshooting.html");
+    expect(PAGES_WITH_DETAILS).toContain(FLOOR_PAGE);
   });
 
-  it.each(PAGES_WITH_DETAILS)("%s", (name) => {
-    const doc = parsePage(manualFile(name));
-    const all = Array.from(doc.querySelectorAll("details"));
-    const initially = all.map((d) => d.open);
-    const page = REAL.pages.findIndex((p) => p.file === name);
-    let checked = 0;
-    let hidden = 0;
-    const problems: string[] = [];
-    for (const record of REAL.sections.filter((s) => s.page === page)) {
-      const one = index([REAL.pages[page]], [{ ...record, page: 0 }]);
-      for (const { term } of S.parseQuery(record.text)) {
-        checked++;
-        const [result] = S.search(one, term).results;
-        const first = marked(result.snippetParts)[0];
-        const { match, opened } = S.reveal(doc, record.anchor, term);
-        const where = `#${record.anchor} ${JSON.stringify(term)}`;
-        if (!match) {
-          problems.push(`${where}: no match on the page`);
-          continue;
-        }
-        if (match.word !== first) problems.push(`${where}: found ${match.word}, snippet ${first}`);
-        if (S.closedAround(match.node).length) problems.push(`${where}: still hidden`);
-        if (opened.some((d) => !d.contains(match.node))) problems.push(`${where}: opened another`);
-        if (opened.length) hidden++;
-        opened.forEach((d) => {
-          d.open = false;
-        });
-        if (all.some((d, i) => d.open !== initially[i])) problems.push(`${where}: changed others`);
+  // The enumeration runs a few thousand real searches and reveals. When it
+  // read the whole page again for every query it took about 5.5 s on a
+  // shared CI runner, past vitest's 5 s default. It now reads each page once
+  // (enumeratePage), and it still carries its own timeout, many times its
+  // run time on one pinned core, because a shared runner can be that much
+  // slower and a timeout there says nothing about the reveal.
+  it.each(PAGES_WITH_DETAILS)(
+    "%s",
+    (name) => {
+      const { problems, tally } = enumeratePage(name);
+      expect(problems).toEqual([]);
+      if (name !== FLOOR_PAGE) return;
+      for (const key of Object.keys(FLOORS) as (keyof Tally)[]) {
+        expect(
+          tally[key],
+          `${FLOOR_PAGE} ${key}: the floor keeps this enumeration from passing on a page whose ` +
+            `entries no longer hide anything; if entries were removed on purpose, lower FLOORS ` +
+            `in this file`,
+        ).toBeGreaterThan(FLOORS[key]);
       }
-    }
-    expect(problems).toEqual([]);
-    // Not vacuous: many words sit only behind a closed accordion.
-    expect(checked).toBeGreaterThan(1000);
-    expect(hidden).toBeGreaterThan(800);
-  });
+    },
+    60_000,
+  );
 });
 
 describe("arriving from a result in the browser part (jsdom, issue #1361)", () => {
@@ -953,19 +1098,54 @@ describe("arriving from a result in the browser part (jsdom, issue #1361)", () =
     expect(openIds(document)).toEqual(["already"]);
   });
 
-  it("reveals again when the hash changes", () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  // The query stays in the URL, so the page's own in-page links change the
+  // hash under it; those must land where they point and open nothing.
+  it("reveals nothing on an ordinary hash change, such as an in-page link", async () => {
     arrive("/fix.html?q=pin#one");
     expect(openIds(document)).toEqual(["already"]);
-    window.history.replaceState(null, "", "/fix.html?q=pin#two");
+    const link = document.createElement("a");
+    link.href = "#two";
+    document.body.appendChild(link);
+    link.click();
+    await tick();
+    expect(window.location.hash).toBe("#two");
     window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await tick();
+    expect(openIds(document)).toEqual(["already"]);
+  });
+
+  function searchFor(query: string): { input: HTMLInputElement; option: HTMLAnchorElement } {
+    const input = document.getElementById("msearch-input") as HTMLInputElement;
+    input.focus();
+    input.value = query;
+    input.dispatchEvent(new Event("input"));
+    return { input, option: document.querySelector('[role="option"]') as HTMLAnchorElement };
+  }
+
+  const FOLLOW: [string, (option: HTMLElement, input: HTMLInputElement) => void][] = [
+    ["a click", (option) => option.click()],
+    ["Enter", (_option, input) =>
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))],
+  ];
+
+  it.each(FOLLOW)("reveals when %s follows a result that differs from the page's URL only in the hash", async (_name, follow) => {
+    win.HERD_MANUAL_SEARCH_INDEX = index(
+      [{ file: "fix.html", title: "Fix", kind: "page" }],
+      [sec("two", "Two", "Outer outer words Inner deep pin")],
+    );
+    arrive("/fix.html?q=pin#one");
+    expect(openIds(document)).toEqual(["already"]);
+    const { input, option } = searchFor("pin");
+    expect(option.href).toBe(window.location.href.replace("#one", "#two"));
+    follow(option, input);
+    await tick();
+    expect(window.location.hash).toBe("#two");
     expect(openIds(document).sort()).toEqual(["already", "inner", "outer"]);
   });
 
-  it.each([
-    ["a click", (option: HTMLElement) => option.click()],
-    ["Enter", (_option: HTMLElement, input: HTMLInputElement) =>
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))],
-  ])("reveals when %s follows a result to the URL the page already has", async (_name, follow) => {
+  it.each(FOLLOW)("reveals when %s follows a result to the URL the page already has", async (_name, follow) => {
     win.HERD_MANUAL_SEARCH_INDEX = index(
       [{ file: "fix.html", title: "Fix", kind: "page" }],
       [sec("one", "Needle heading", "The needle answer.")],
@@ -973,14 +1153,10 @@ describe("arriving from a result in the browser part (jsdom, issue #1361)", () =
     arrive("/fix.html?q=needle#one");
     const first = document.getElementById("first") as HTMLDetailsElement;
     first.open = false;
-    const input = document.getElementById("msearch-input") as HTMLInputElement;
-    input.focus();
-    input.value = "needle";
-    input.dispatchEvent(new Event("input"));
-    const option = document.querySelector('[role="option"]') as HTMLAnchorElement;
+    const { input, option } = searchFor("needle");
     expect(option.href).toBe(window.location.href);
     follow(option, input);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await tick();
     expect(first.open).toBe(true);
   });
 });

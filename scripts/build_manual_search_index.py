@@ -58,12 +58,14 @@ What a record is:
   `kbd`, `mark`, `q`, `s`, `small`, `strong`, `sub`, `sup`, `u`, `var`) counts as a word
   break; each whitespace run (`&nbsp;` included) collapses to one space.
 - `docs/manual/assets/manual.js` reads a page the same way when a reader arrives from a
-  result (issue #1361), to find the section's first match and open the closed
-  `<details>` that hides it, so a change to these rules (the boundaries, the excluded
-  chrome, the inline tags) is made there too: its copies of `EXCLUDED_TAGS`,
+  result (issue #1361), to find each query term's first match in the section and open
+  the closed `<details>` around it, so a change to these rules (the boundaries, the
+  excluded chrome, the inline tags) is made there too: its copies of `EXCLUDED_TAGS`,
   `EXCLUDED_CLASSES`, `EXCLUDED_IDS`, and `INLINE_TAGS` are checked against this file's,
   and `frontend/src/test/manual/manualSearch.test.ts` compares its records with this
-  index on every real page.
+  index on every real page. That comparison is the backstop for any other divergence
+  between the two readers: it fails once a page uses the markup they read differently,
+  not before.
 - Body text is not truncated: the whole manual indexes to about 240 KB. The guard holds
   the file under `SIZE_BUDGET_BYTES`; past it, cap per-section text here and say so.
 - A page's kind is `release` for the newest `release-X-Y-Z.html` (ordered by the integer
