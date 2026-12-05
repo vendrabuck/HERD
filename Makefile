@@ -640,8 +640,8 @@ _gate-ai-mock-off:
 # (POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, AUTH_SECRET_KEY,
 # INTERNAL_API_TOKEN), SECRETS_KEK in a `.env` it creates, and the superadmin seed's
 # placeholders. It never changes a value that is set, writes nothing when nothing
-# is missing, and prints the names it set; the only value it prints is a superadmin
-# password it generated, once. The script's docstring has the rules. Nothing calls
+# is missing, and prints the names it set; the only generated secret it prints is a
+# superadmin password it generated, once. The script's docstring has the rules. Nothing calls
 # this target: no other target depends on it and no recipe or workflow runs it, so
 # a `.env` changes only when someone types `make init`
 # (tests/unit/test_make_init.py pins that). `python3 -I` because a fresh clone may

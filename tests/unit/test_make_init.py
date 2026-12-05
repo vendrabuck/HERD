@@ -49,6 +49,7 @@ name and for `make init`.
 
 from __future__ import annotations
 
+import ast
 import base64
 import importlib.util
 import io
@@ -56,7 +57,9 @@ import json
 import logging
 import os
 import re
+import resource
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -64,6 +67,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 from dotenv import dotenv_values
 from sqlalchemy.engine import make_url
 
@@ -131,14 +135,46 @@ COMPLETE = "".join(
 )
 
 
+SEED_NOTE = (
+    "make init: note: the superadmin seed (SUPERADMIN_EMAIL, SUPERADMIN_USERNAME, "
+    "SUPERADMIN_PASSWORD) is not complete in {env_file}, so a first start creates no "
+    "superadmin. If the stack has none yet, set all three before its first start "
+    "(FRESH_SETUP.md, step 2); if it has one, nothing is needed."
+)
+
+
 # --- helpers -------------------------------------------------------------------------
 
 
-def run_cli(*args: str, umask: int | None = None, cwd: Path | None = None):
-    command = [sys.executable, "-I", str(SCRIPT), *args]
+def run_cli(
+    *args: str,
+    umask: int | None = None,
+    cwd: Path | None = None,
+    env: dict | None = None,
+    preexec_fn=None,
+    prelude: str | None = None,
+):
+    """The script through its real command line. `prelude` is Python run before the
+    script in the same process (through runpy), to reach a point inside a write."""
+    if prelude is None:
+        command = [sys.executable, "-I", str(SCRIPT), *args]
+    else:
+        boot = (
+            f"{prelude}\nimport runpy, sys\nsys.argv = [{str(SCRIPT)!r}] + sys.argv[1:]\n"
+            f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')"
+        )
+        command = [sys.executable, "-I", "-c", boot, *args]
     if umask is not None:
         command = ["sh", "-c", f'umask {umask:03o}; exec "$@"', "sh", *command]
-    return subprocess.run(command, capture_output=True, text=True, timeout=60, cwd=cwd)
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=cwd,
+        env=env,
+        preexec_fn=preexec_fn,
+    )
 
 
 def init(env_file: Path, example: Path = EXAMPLE, **kwargs):
@@ -289,6 +325,7 @@ def test_a_partly_filled_file_keeps_every_set_value_and_gets_only_the_missing_on
     assert result.stdout.splitlines() == [
         "make init: generated POSTGRES_PASSWORD",
         "make init: generated INTERNAL_API_TOKEN",
+        SEED_NOTE.format(env_file=env_file),
     ]
 
 
@@ -342,6 +379,7 @@ def test_an_empty_file_gets_the_required_values_only(tmp_path):
     assert set(values(env_file)) == ALWAYS
     assert "note: SECRETS_KEK is not set" in result.stdout
     assert "password:" not in result.stdout
+    assert SEED_NOTE.format(env_file=env_file) + "\n" in result.stdout
 
 
 def test_with_duplicate_keys_the_last_line_is_the_one_judged_and_filled(tmp_path):
@@ -384,7 +422,7 @@ def test_a_commented_out_key_is_not_a_value_and_its_comment_is_kept(tmp_path):
 
 def test_inline_comments_quotes_and_white_space_values_are_filled_in_place(tmp_path):
     original = (
-        "AUTH_SECRET_KEY= # set me\n"
+        'AUTH_SECRET_KEY="" # set me\n'
         'INTERNAL_API_TOKEN=""\n'
         "POSTGRES_PASSWORD='<db password>'\n"
         "POSTGRES_USER=   \n"
@@ -394,10 +432,10 @@ def test_inline_comments_quotes_and_white_space_values_are_filled_in_place(tmp_p
     assert init(env_file).returncode == 0
     loaded = values(env_file)
     assert env_file.read_text() == (
-        f"AUTH_SECRET_KEY={loaded['AUTH_SECRET_KEY']} # set me\n"
+        f'AUTH_SECRET_KEY="{loaded["AUTH_SECRET_KEY"]}" # set me\n'
         f'INTERNAL_API_TOKEN="{loaded["INTERNAL_API_TOKEN"]}"\n'
         f"POSTGRES_PASSWORD='{loaded['POSTGRES_PASSWORD']}'\n"
-        "POSTGRES_USER=herd\n"
+        "POSTGRES_USER=   herd\n"
         "  export POSTGRES_DB=herd # trailing note\n"
     )
     for name in ("AUTH_SECRET_KEY", "INTERNAL_API_TOKEN", "POSTGRES_PASSWORD"):
@@ -438,12 +476,178 @@ def test_a_symbolic_link_is_kept_and_its_target_completed(tmp_path):
     assert mode(target) == 0o600
 
 
-@pytest.mark.parametrize("file_mode", [0o600, 0o640, 0o644])
+@pytest.mark.parametrize("file_mode", [0o600, 0o640, 0o644, 0o755, 0o4750])
 def test_an_existing_file_keeps_its_mode(tmp_path, file_mode):
     env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
     os.chmod(env_file, file_mode)
     assert init(env_file).returncode == 0
     assert mode(env_file) == file_mode
+
+
+# --- every line shape, judged by what compose reads -------------------------------
+#
+# One row per shape of the POSTGRES_PASSWORD line (`{K}`), placed first in a file
+# whose other four required values are set: what Docker Compose reads from it, and
+# what make init must do. "fill" rows give the line after the run (`{V}` is the
+# generated value); "keep" and "doubt" rows must leave the file byte for byte, and a
+# "doubt" row must say so. test_compose_reads_every_shape_as_the_table_says checks the
+# reading column against real `docker compose config`, before and after the run.
+
+K = "POSTGRES_PASSWORD"
+REST = "POSTGRES_USER=x\nPOSTGRES_DB=x\nAUTH_SECRET_KEY=x\nINTERNAL_API_TOKEN=x\n"
+FILL, KEEP, DOUBT = "fill", "keep", "doubt"
+SHAPES = [
+    # id, line(s), what compose reads, action, line(s) after a fill
+    ("empty", "{K}=\n", "", FILL, "{K}={V}\n"),
+    ("spaces", "{K}=   \n", "", FILL, "{K}=   {V}\n"),
+    ("tab", "{K}=\t\n", "", FILL, "{K}=\t{V}\n"),
+    ("placeholder", "{K}=<x>\n", "<x>", FILL, "{K}={V}\n"),
+    ("placeholder-with-spaces", "{K}=<db password>\n", "<db password>", FILL, "{K}={V}\n"),
+    ("placeholder-after-space", "{K}= <x>\n", "<x>", FILL, "{K}= {V}\n"),
+    ("placeholder-and-comment", "{K}=<x> # note\n", "<x>", FILL, "{K}={V} # note\n"),
+    ("dq-placeholder", '{K}="<x>"\n', "<x>", FILL, '{K}="{V}"\n'),
+    ("dq-padded-placeholder", '{K}=" <x> "\n', " <x> ", FILL, '{K}="{V}"\n'),
+    ("dq-empty", '{K}=""\n', "", FILL, '{K}="{V}"\n'),
+    ("sq-empty", "{K}=''\n", "", FILL, "{K}='{V}'\n"),
+    ("dq-empty-and-comment", '{K}="" # c\n', "", FILL, '{K}="{V}" # c\n'),
+    ("colon-empty", "{K}:\n", "", FILL, "{K}:{V}\n"),
+    ("colon-space-empty", "{K}: \n", "", FILL, "{K}: {V}\n"),
+    ("colon-placeholder", "{K}: <x>\n", "<x>", FILL, "{K}: {V}\n"),
+    ("space-before-separator", "{K} =\n", "", FILL, "{K} ={V}\n"),
+    ("export-empty", "export {K}=\n", "", FILL, "export {K}={V}\n"),
+    ("bom-empty", "\ufeff{K}=\n", "", FILL, "\ufeff{K}={V}\n"),
+    ("crlf-empty", "{K}=\r\n", "", FILL, "{K}={V}\r\n"),
+    ("duplicate-last-empty", "{K}=keepme\n{K}=\n", "", FILL, "{K}=keepme\n{K}={V}\n"),
+    ("colon", "{K}: keepme\n", "keepme", KEEP, None),
+    ("colon-no-space", "{K}:keepme\n", "keepme", KEEP, None),
+    ("space-colon", "{K} : keepme\n", "keepme", KEEP, None),
+    ("export-colon", "export {K}: keepme\n", "keepme", KEEP, None),
+    ("colon-then-equals", "{K}:=x\n", "=x", KEEP, None),
+    ("bom", "\ufeff{K}=keepme\n", "keepme", KEEP, None),
+    ("space-hash", "{K}= #keepme\n", "#keepme", KEEP, None),
+    ("hash", "{K}=#keepme\n", "#keepme", KEEP, None),
+    ("spaces-hash", "{K}=  #keepme\n", "#keepme", KEEP, None),
+    ("tab-hash", "{K}=\t#keepme\n", "#keepme", KEEP, None),
+    ("space-hash-words", "{K}= # set me\n", "# set me", KEEP, None),
+    ("value-and-comment", "{K}=keepme # c\n", "keepme", KEEP, None),
+    ("value-hash", "{K}=keepme#c\n", "keepme#c", KEEP, None),
+    ("value-tab-hash", "{K}=keep\t#c\n", "keep\t#c", KEEP, None),
+    ("trailing-spaces", "{K}=keep   \n", "keep", KEEP, None),
+    ("sq-spaces", "{K}='  '\n", "  ", KEEP, None),
+    ("dq-spaces", '{K}="  "\n', "  ", KEEP, None),
+    ("sq-escaped-quote", "{K}='a\\'b'\n", "a'b", KEEP, None),
+    ("sq-escaped-quote-runs-on", "{K}='a\\'\n{K}=\n'\n", "a'\n{K}=\n", KEEP, None),
+    ("dq-escaped-quote", '{K}="a\\"b"\n', 'a"b', KEEP, None),
+    ("sq-reference", "{K}='${UNDEFINED_X}'\n", "${UNDEFINED_X}", KEEP, None),
+    ("quoted-quotes", "{K}='\"\"'\n", '""', KEEP, None),
+    ("lt-only", "{K}=<abc\n", "<abc", KEEP, None),
+    ("gt-only", "{K}=abc>\n", "abc>", KEEP, None),
+    ("zero-width-space", "{K}=\u200b\n", "\u200b", KEEP, None),
+    ("duplicate-last-set", "{K}=\n{K}=keepme\n", "keepme", KEEP, None),
+    ("tab-before-key", "\t{K}=keepme\n", "keepme", KEEP, None),
+    ("tab-before-value", "{K}=\tkeepme\n", "keepme", KEEP, None),
+    ("spaces-around-separator", "{K} = keepme\n", "keepme", KEEP, None),
+    ("export-tab", "export\t{K}=keepme\n", "keepme", KEEP, None),
+    ("escaped-dollar", "{K}=a$$b\n", "a$b", KEEP, None),
+    ("partial-reference", "{K}=pre${UNDEFINED_X}\n", "pre", KEEP, None),
+    ("multi-line", '{K}="a\nb"\n', "a\nb", KEEP, None),
+    ("reference", "{K}=${UNDEFINED_X}\n", "", DOUBT, None),
+    ("bare-reference", "{K}=$UNDEFINED_X\n", "", DOUBT, None),
+    ("dq-reference", '{K}="${UNDEFINED_X}"\n', "", DOUBT, None),
+    ("no-separator", "{K}\n", "", DOUBT, None),
+    ("export-no-separator", "export {K}\n", "", DOUBT, None),
+]
+SHAPE_IDS = [row[0] for row in SHAPES]
+DOUBT_REASONS = {
+    "no-separator": init_env.FROM_THE_ENVIRONMENT,
+    "export-no-separator": init_env.FROM_THE_ENVIRONMENT,
+}
+
+
+def _shape_file(tmp_path: Path, lines: str) -> Path:
+    return write(tmp_path / ".env", lines.replace("{K}", K) + REST)
+
+
+@pytest.mark.parametrize(("shape", "lines", "reads", "action", "after"), SHAPES, ids=SHAPE_IDS)
+def test_make_init_fills_exactly_the_shapes_compose_reads_as_unset(
+    tmp_path, shape, lines, reads, action, after
+):
+    env_file = _shape_file(tmp_path, lines)
+    original = env_file.read_bytes()
+    result = init(env_file)
+    assert result.returncode == 0, result.stderr
+    if action == FILL:
+        assert f"make init: generated {K}\n" in result.stdout
+        text = env_file.read_bytes().decode()
+        [value] = re.findall(r"[0-9a-f]{64}", text)
+        assert text == after.replace("{K}", K).replace("{V}", value) + REST
+        assert init_env.is_unset(reads)
+    else:
+        assert env_file.read_bytes() == original
+        assert "generated" not in result.stdout
+    reason = DOUBT_REASONS.get(shape, init_env.FROM_ANOTHER_VARIABLE)
+    left = f"make init: left {K}: {reason}; check it by hand\n"
+    assert (left in result.stdout) == (action == DOUBT)
+    if action == KEEP:
+        assert not init_env.is_unset(reads)
+
+
+def compose_reads(tmp_path: Path, env_file: Path) -> str:
+    """POSTGRES_PASSWORD as real `docker compose config` reads it from `env_file`,
+    with the names the rows use removed from the environment."""
+    compose = tmp_path / "compose.yml"
+    compose.write_text(
+        f'services:\n  x:\n    image: busybox\n    environment:\n      P: "[${{{K}}}]"\n'
+    )
+    env = {k: v for k, v in os.environ.items() if k not in {K, "UNDEFINED_X"}}
+    env.pop("COMPOSE_PROJECT_NAME", None)
+    env["DOCKER_HOST"] = DEAD_DOCKER_HOST
+    result = subprocess.run(
+        [
+            REAL_DOCKER,
+            "compose",
+            "--env-file",
+            str(env_file),
+            "-f",
+            str(compose),
+            "-p",
+            "herd-init-shape",
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    rendered = json.loads(result.stdout)["services"]["x"]["environment"]["P"]
+    # `config` writes a literal `$` as `$$`.
+    return rendered[1:-1].replace("$$", "$")
+
+
+@pytest.mark.skipif(REAL_DOCKER is None, reason="docker is not installed")
+@pytest.mark.parametrize(("shape", "lines", "reads", "action", "after"), SHAPES, ids=SHAPE_IDS)
+def test_compose_reads_every_shape_as_the_table_says(tmp_path, shape, lines, reads, action, after):
+    env_file = _shape_file(tmp_path, lines)
+    reads = reads.replace("{K}", K)
+    assert compose_reads(tmp_path, env_file) == reads
+    assert init(env_file).returncode == 0
+    if action == FILL:
+        [value] = re.findall(r"[0-9a-f]{64}", env_file.read_text())
+        assert compose_reads(tmp_path, env_file) == value
+    else:
+        assert compose_reads(tmp_path, env_file) == reads
+
+
+def test_a_cr_only_final_line_end_is_read_and_kept(tmp_path):
+    env_file = write(tmp_path / ".env", REST + f"{K}=\r")
+    assert init(env_file).returncode == 0
+    text = env_file.read_bytes().decode()
+    [value] = re.findall(r"[0-9a-f]{64}", text)
+    assert text == REST + f"{K}={value}\r"
 
 
 # --- which blanks are filled -------------------------------------------------------
@@ -638,6 +842,190 @@ def test_without_hard_links_the_file_is_created_exclusively_with_mode_0600(
     assert leftovers(tmp_path) == []
 
 
+def test_a_failed_write_leaves_no_temporary_file(tmp_path):
+    """RLIMIT_FSIZE makes the temporary file's write fail with EFBIG after the file
+    exists (SIGXFSZ ignored, so the write returns the error instead of killing)."""
+
+    def small_files():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))
+
+    env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
+    os.chmod(env_file, 0o644)
+    result = init(env_file, preexec_fn=small_files)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        f"make init: cannot write in {tmp_path.resolve()}: File too large; nothing was changed\n"
+    )
+    assert env_file.read_text() == "POSTGRES_USER=herd\n"
+    assert leftovers(tmp_path) == []
+    created = tmp_path / "new"
+    created.mkdir()
+    assert init(created / ".env", preexec_fn=small_files).returncode == 1
+    assert list(created.iterdir()) == []
+
+
+# Signals the script's own process from inside the temporary file's fsync: the
+# signal lands while the new content is written and before it is in place.
+_SIGNAL_IN_FSYNC = """
+import os, signal
+_real = os.fsync
+def _fsync(fd):
+    os.fsync = _real
+    os.kill(os.getpid(), signal.{name})
+    return _real(fd)
+os.fsync = _fsync
+"""
+
+
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_a_signal_during_the_write_leaves_no_temporary_file(tmp_path, name):
+    env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
+    os.chmod(env_file, 0o644)
+    prelude = _SIGNAL_IN_FSYNC.format(name=name)
+    args = ("--env-file", str(env_file), "--example", str(EXAMPLE))
+    result = run_cli(*args, prelude=prelude)
+    assert result.returncode == 128 + getattr(signal, name)
+    assert result.stderr == "make init: interrupted\n"
+    assert env_file.read_text() == "POSTGRES_USER=herd\n"
+    assert leftovers(tmp_path) == []
+    created = tmp_path / "new"
+    created.mkdir()
+    fresh = run_cli("--env-file", str(created / ".env"), "--example", str(EXAMPLE), prelude=prelude)
+    assert fresh.returncode == 128 + getattr(signal, name)
+    assert list(created.iterdir()) == []
+
+
+@pytest.mark.parametrize("appears", ["file", "link"])
+def test_without_hard_links_a_file_or_link_that_appears_is_never_written(
+    tmp_path, monkeypatch, capsys, appears
+):
+    env_file = tmp_path / ".env"
+    victim = write(tmp_path / "victim", "VICTIM=1\n")
+
+    def no_links_and_someone_writes(source, target):
+        if appears == "file":
+            Path(target).write_text("THEIRS=1\n")
+        else:
+            Path(target).symlink_to(victim)
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(init_env.os, "link", no_links_and_someone_writes)
+    status = init_env.main(["--env-file", str(env_file), "--example", str(EXAMPLE)])
+    assert status == 1
+    assert capsys.readouterr().err == (
+        f"make init: {env_file} appeared while make init ran; nothing was written, run it again\n"
+    )
+    assert victim.read_text() == "VICTIM=1\n"
+    if appears == "file":
+        assert env_file.read_text() == "THEIRS=1\n"
+    else:
+        assert env_file.is_symlink()
+    assert leftovers(tmp_path) == []
+
+
+def test_a_failed_replace_prints_no_file_data(tmp_path, monkeypatch, capsys):
+    env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
+
+    def refused(source, target):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(init_env.os, "replace", refused)
+    status = init_env.main(["--env-file", str(env_file), "--example", str(EXAMPLE)])
+    captured = capsys.readouterr()
+    assert status == 1
+    assert captured.out == ""
+    assert captured.err == f"make init: cannot replace {env_file}: Input/output error\n"
+    assert env_file.read_text() == "POSTGRES_USER=herd\n"
+    assert leftovers(tmp_path) == []
+
+
+def test_a_failed_exclusive_create_prints_no_file_data_and_leaves_no_file(
+    tmp_path, monkeypatch, capsys
+):
+    env_file = tmp_path / ".env"
+    real_fsync = os.fsync
+    calls = []
+
+    def no_links(source, target):
+        raise PermissionError(1, "Operation not permitted")
+
+    def second_fsync_fails(fd):
+        calls.append(fd)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(init_env.os, "link", no_links)
+    monkeypatch.setattr(init_env.os, "fsync", second_fsync_fails)
+    status = init_env.main(["--env-file", str(env_file), "--example", str(EXAMPLE)])
+    captured = capsys.readouterr()
+    assert status == 1
+    assert captured.out == ""
+    assert captured.err == f"make init: cannot write {env_file}: No space left on device\n"
+    assert list(tmp_path.iterdir()) == []
+
+
+def _git_env(tmp_path: Path) -> dict:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(home),
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+    )
+    return env
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_written_file_git_would_stage_gets_a_warning(tmp_path):
+    env = _git_env(tmp_path)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], env=env, check=True, timeout=60)
+    result = init(repo / ".env", env=env)
+    assert result.returncode == 0
+    warning = (
+        f"make init: WARNING: git does not ignore {repo / '.env'}, so `git add -A` would "
+        "commit the credentials in it; add it to an ignore file (make init edits none).\n"
+    )
+    assert result.stdout.endswith(warning)
+    assert sorted(p.name for p in repo.iterdir()) == [".env", ".git"]
+    # A second run writes nothing, so it warns about nothing.
+    assert "WARNING" not in init(repo / ".env", env=env).stdout
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_written_file_git_ignores_gets_no_warning(tmp_path):
+    env = _git_env(tmp_path)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], env=env, check=True, timeout=60)
+    write(repo / ".gitignore", ".env\n")
+    result = init(repo / ".env", env=env)
+    assert result.returncode == 0
+    assert "WARNING" not in result.stdout
+    assert (repo / ".gitignore").read_text() == ".env\n"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_outside_a_repository_there_is_no_warning(tmp_path):
+    env = {**_git_env(tmp_path), "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+    outside = tmp_path / "plain"
+    outside.mkdir()
+    result = init(outside / ".env", env=env)
+    assert result.returncode == 0
+    assert "WARNING" not in result.stdout
+
+
+def test_without_git_there_is_no_warning(tmp_path):
+    env = {**_git_env(tmp_path), "PATH": str(tmp_path / "no-tools")}
+    result = init(tmp_path / ".env", env=env)
+    assert result.returncode == 0
+    assert "WARNING" not in result.stdout
+
+
 # --- generated values --------------------------------------------------------------
 
 
@@ -740,22 +1128,71 @@ def test_compose_renders_the_generated_file_into_a_database_url_that_parses_back
 
 # --- the required set is derived ----------------------------------------------------
 
-_BARE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_DEFAULTED = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?-([^}]*)\}")
+_REF = re.compile(
+    r"\$\$|\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?P<op>:?[-?])?(?P<arg>[^}]*)\}"
+    r"|\$(?P<bare>[A-Za-z_][A-Za-z0-9_]*)"
+)
+# Names a reference may use that compose or the shell supply, never `.env`.
+PROVIDED_ELSEWHERE = {"COMPOSE_PROJECT_NAME", "HOME", "PWD", "USER"}
 
 
-def no_default_names(compose_text: str) -> set[str]:
-    """Names a compose file interpolates with no default (`${NAME}`)."""
-    return set(_BARE.findall(compose_text))
+def references(text: str):
+    """(name, operator, argument) of each interpolation: operator is "" for
+    `${NAME}` and `$NAME`, else `-`, `:-`, `?`, or `:?`; `$$` is a literal `$`."""
+    for match in _REF.finditer(text):
+        if match.group("bare"):
+            yield match.group("bare"), "", ""
+        elif match.group("braced"):
+            yield match.group("braced"), match.group("op") or "", match.group("arg")
+
+
+def _requires(op: str, arg: str) -> bool:
+    """A reference compose renders empty, or refuses, when the name is unset."""
+    return op in ("", "?", ":?") or (op in ("-", ":-") and arg == "")
+
+
+def compose_required_names(compose_text: str) -> set[str]:
+    """`${NAME}`, `$NAME`, `${NAME?msg}`, and `${NAME:?msg}` anywhere in the file."""
+    return {n for n, op, _ in references(compose_text) if op in ("", "?", ":?")}
+
+
+def settings_required_fields(service: str) -> set[str]:
+    """Upper-cased Settings fields with no default in services/<service>/app/config.py."""
+    path = REPO_ROOT / "services" / service / "app" / "config.py"
+    if not path.is_file():
+        return set()
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.ClassDef) and node.name == "Settings":
+            return {
+                item.target.id.upper()
+                for item in node.body
+                if isinstance(item, ast.AnnAssign)
+                and isinstance(item.target, ast.Name)
+                and item.value is None
+            }
+    return set()
+
+
+def settings_required_names(compose_text: str) -> set[str]:
+    """Names referenced with no default, or an empty one, by an environment entry
+    that a service's Settings requires (no default in its Settings class)."""
+    names = set()
+    for service, spec in (yaml.safe_load(compose_text).get("services") or {}).items():
+        required = settings_required_fields(service)
+        environment = (spec or {}).get("environment") or {}
+        if isinstance(environment, list):
+            environment = dict(item.split("=", 1) for item in environment if "=" in item)
+        for key, value in environment.items():
+            if key.upper() in required:
+                names |= {n for n, op, arg in references(str(value)) if _requires(op, arg)}
+    return names
 
 
 def override_only_names(base_text: str, override_text: str) -> set[str]:
     """Names the base file leaves empty (no default, or an empty one) that the dev
     override gives a non-empty default: values only `make up` supplies."""
-    empty_in_base = no_default_names(base_text) | {
-        name for name, default in _DEFAULTED.findall(base_text) if default == ""
-    }
-    supplied = {name for name, default in _DEFAULTED.findall(override_text) if default}
+    empty_in_base = {n for n, op, arg in references(base_text) if _requires(op, arg)}
+    supplied = {n for n, op, arg in references(override_text) if op in ("-", ":-") and arg}
     return empty_in_base & supplied
 
 
@@ -772,19 +1209,35 @@ def template_assignments(example_text: str) -> dict[str, str]:
 
 def required_set_problems(base, override, schema, example, always, new_file, not_filled):
     problems = []
-    required = no_default_names(base) | config_required_keys(schema)
-    if always != required:
+    excluded = set(not_filled)
+    required = (
+        compose_required_names(base) | settings_required_names(base) | config_required_keys(schema)
+    ) - PROVIDED_ELSEWHERE
+    missing = required - excluded - always
+    if missing:
         problems.append(
-            f"always entries {sorted(always)} are not the required set {sorted(required)}"
+            f"required but not filled by make init: {sorted(missing)}; add an entry to "
+            "ENTRIES or exclude it in NOT_FILLED with the reason"
         )
+    extra = always - required
+    if extra:
+        problems.append(f"filled as required but nothing read requires them: {sorted(extra)}")
     only_dev = override_only_names(base, override) - required
-    if new_file & set(not_filled):
-        problems.append(f"{sorted(new_file & set(not_filled))} both filled and not filled")
-    if only_dev != new_file | set(not_filled):
+    if new_file & excluded:
+        problems.append(f"both filled and in NOT_FILLED: {sorted(new_file & excluded)}")
+    undecided = only_dev - new_file - excluded
+    if undecided:
         problems.append(
-            f"values only the dev override supplies {sorted(only_dev)} are not exactly the "
-            f"new_file entries plus NOT_FILLED {sorted(new_file | set(not_filled))}"
+            f"only the dev override supplies {sorted(undecided)}: add an entry to ENTRIES "
+            "or exclude it in NOT_FILLED with the reason"
         )
+    if new_file - only_dev:
+        problems.append(
+            f"new_file entries the override does not supply: {sorted(new_file - only_dev)}"
+        )
+    stale = excluded - required - only_dev
+    if stale:
+        problems.append(f"NOT_FILLED names nothing read requires: {sorted(stale)}")
     assignments = template_assignments(example)
     entry_names = always | new_file | SEED
     for name, value in sorted(assignments.items()):
@@ -821,9 +1274,57 @@ def _with(**changes):
     return required_set_problems(**{**REAL, **changes})
 
 
-def test_a_new_value_compose_requires_without_an_entry_fails():
-    base = REAL["base"] + "\n# x: ${NEW_REQUIRED_TOKEN}\n"
-    assert any("NEW_REQUIRED_TOKEN" in p for p in _with(base=base))
+AUTH_DB_URL = "DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:"
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        "\n# x: ${NEW_REQUIRED_TOKEN}\n",
+        "\n# x: ${NEW_REQUIRED_TOKEN:?set it}\n",
+        "\n# x: ${NEW_REQUIRED_TOKEN?set it}\n",
+        "\n# x: $NEW_REQUIRED_TOKEN\n",
+    ],
+)
+def test_a_new_value_compose_requires_without_an_entry_fails(added):
+    problems = _with(base=REAL["base"] + added)
+    assert problems == [
+        "required but not filled by make init: ['NEW_REQUIRED_TOKEN']; add an entry to "
+        "ENTRIES or exclude it in NOT_FILLED with the reason"
+    ]
+    excluded = {**init_env.NOT_FILLED, "NEW_REQUIRED_TOKEN": "set elsewhere"}
+    assert _with(base=REAL["base"] + added, not_filled=excluded) == []
+
+
+@pytest.mark.parametrize("reference", ["${NEW_DB_USER:-}", "${NEW_DB_USER-}", "${NEW_DB_USER}"])
+def test_a_value_a_service_s_settings_require_through_an_empty_default_fails(reference):
+    """An environment entry the auth Settings require (DATABASE_URL has no default)
+    that refers to a new name with an empty default is a required value too."""
+    base = REAL["base"]
+    assert base.count(AUTH_DB_URL) >= 1
+    changed = base.replace(AUTH_DB_URL, AUTH_DB_URL.replace("${POSTGRES_USER}", reference), 1)
+    assert any("NEW_DB_USER" in p for p in _with(base=changed))
+
+
+def test_a_new_value_with_a_real_default_in_a_required_entry_needs_no_entry():
+    base = REAL["base"].replace(
+        AUTH_DB_URL, AUTH_DB_URL.replace("${POSTGRES_USER}", "${POSTGRES_USER}${NEW_SUFFIX:-x}"), 1
+    )
+    assert _with(base=base) == []
+
+
+@pytest.mark.parametrize(
+    "added",
+    ["\n# x: ${HOME}/.ssh:/root/.ssh:ro\n", "\n# x: $${NOT_A_REFERENCE}\n", "\n# x: $$PATH\n"],
+)
+def test_names_the_shell_supplies_and_escaped_dollars_need_no_entry(added):
+    assert _with(base=REAL["base"] + added) == []
+
+
+def test_a_required_value_written_in_another_form_still_counts():
+    base = REAL["base"].replace("${POSTGRES_USER}", "${POSTGRES_USER:?run make init}")
+    assert base != REAL["base"]
+    assert _with(base=base) == []
 
 
 def test_a_new_required_config_key_without_an_entry_fails():
@@ -838,7 +1339,10 @@ def test_a_new_required_config_key_without_an_entry_fails():
 def test_a_new_value_only_the_dev_override_supplies_fails_until_it_is_decided():
     base = REAL["base"] + "\n# x: ${NEW_DEV_ONLY:-}\n"
     override = REAL["override"] + "\n# x: ${NEW_DEV_ONLY:-dev-value}\n"
-    assert any("NEW_DEV_ONLY" in p for p in _with(base=base, override=override))
+    assert _with(base=base, override=override) == [
+        "only the dev override supplies ['NEW_DEV_ONLY']: add an entry to ENTRIES or "
+        "exclude it in NOT_FILLED with the reason"
+    ]
     decided = {**init_env.NOT_FILLED, "NEW_DEV_ONLY": "optional"}
     assert _with(base=base, override=override, not_filled=decided) == []
 
@@ -849,9 +1353,11 @@ def test_a_new_value_with_a_real_default_needs_no_entry():
     assert _with(base=base, override=override) == []
 
 
-def test_a_dropped_entry_fails():
+def test_a_dropped_or_stale_entry_fails():
     assert _with(always=ALWAYS - {"INTERNAL_API_TOKEN"}) != []
+    assert _with(always=ALWAYS | {"NOT_REQUIRED"}) != []
     assert _with(new_file=set()) != []
+    assert _with(not_filled={**init_env.NOT_FILLED, "NOTHING_READS_THIS": "x"}) != []
 
 
 def test_a_new_template_placeholder_without_an_entry_fails_and_a_commented_one_does_not():
