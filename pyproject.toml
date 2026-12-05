@@ -44,9 +44,9 @@ dev = [
     "ruff>=0.17.6",
     "pip-audit>=2.10.1",
     "selenium>=4.54.0",
-    "playwright>=1.65.2",
+    "playwright>=1.65.3",
     "pytest-timeout>=2.4.0",
     "pytest-randomly>=5.1.0",
     "packaging>=26.4",
-    "locust>=2.47.0",
+    "locust>=2.48.0",
 ]
