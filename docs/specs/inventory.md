@@ -81,9 +81,13 @@ order: every writer below may set any of the four statuses.
 | any | any | `PUT /devices/{id}` with `status` | admin | nothing | INV-STATUS-4, INV-STATUS-7, INV-STATUS-9 |
 | any | any | `POST /devices/import` (update row) | admin | nothing | INV-STATUS-2, INV-STATUS-9 |
 | any | any | `POST /devices/{id}/status` | internal token | nothing | INV-STATUS-5, INV-STATUS-6 |
+| any | any, for every listed device or none | `POST /devices/status/batch` | internal token | nothing | INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 
-**Concurrency.** None. Every status write reads the row and overwrites the column; there
-is no compare-and-swap and no lock, so the last writer wins (INV-STATUS-7).
+**Concurrency.** No status write is a compare-and-swap: every write overwrites the
+column, so the last writer wins (INV-STATUS-7). The status batch alone takes row locks:
+it reads its rows `FOR UPDATE` in id order before its one UPDATE, so a concurrent write
+or delete of one of them waits for it, and two overlapping batches lock their common rows
+in the same order (INV-STATUS-11).
 
 **Rules.**
 
@@ -102,17 +106,18 @@ is no compare-and-swap and no lock, so the last writer wins (INV-STATUS-7).
   Enforced in: `services/inventory/app/services/inventory_service.py` (`update_device`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_update_device`)
 - **INV-STATUS-5.** `POST /devices/{id}/status` (internal token) sets the status as given
-  and answers the full device; an unknown id answers 404. Its only caller is
-  reservations, which uses it to write holds (`reservations.md`, RES-HOLD-1 and
-  RES-HOLD-6). \
+  and answers the full device; an unknown id answers 404. No HERD service calls it since
+  issue #1351: reservations writes every hold through the status batch (INV-STATUS-10). \
   Enforced in: `services/inventory/app/routers/devices.py` (`update_device_status_internal`); `services/inventory/app/services/inventory_service.py` (`set_device_status`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update`, `test_internal_status_update_to_available`, `test_internal_status_update_to_maintenance`, `test_internal_status_update_nonexistent_device`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-STATUS-6.** When `HERD_FAULT_INJECTION` is on (`1`, `true`, `yes`, or `on`) and
   the device's name contains `__herd_fault_status__`, `POST /devices/{id}/status`
-  answers 503 and writes nothing. With the variable unset, or for any other device, the
-  route behaves normally. Only `docker-compose.override.yml` sets the variable. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`_fault_injection_enabled`, `_FAULT_STATUS_SENTINEL`, `update_device_status_internal`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_fault_injection_fails_sentinel_device`, `test_fault_injection_skips_normal_device`, `test_fault_injection_inert_when_env_unset`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_reverts_devices`)
+  answers 503 and writes nothing, and so does a `POST /devices/status/batch` that lists
+  such a device, for every device in it, whatever the status. With the variable unset, or
+  for any other device, the routes behave normally. Only `docker-compose.override.yml`
+  sets the variable. \
+  Enforced in: `services/inventory/app/routers/devices.py` (`_fault_injection_enabled`, `_FAULT_STATUS_SENTINEL`, `update_device_status_internal`, `update_device_statuses_batch_internal`) \
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_fault_injection_fails_sentinel_device`, `test_fault_injection_skips_normal_device`, `test_fault_injection_inert_when_env_unset`); `services/inventory/tests/test_device_status_batch.py` (`test_the_fault_seam_refuses_a_batch_holding_a_sentinel_device_whole`, `test_the_fault_seam_needs_both_the_variable_and_the_name`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`)
 - **INV-STATUS-7.** Status writes are plain overwrites with no compare-and-swap, so an
   admin write and a reservations hold write racing for one device leave whichever
   committed last. \
@@ -127,6 +132,34 @@ is no compare-and-swap and no lock, so the last writer wins (INV-STATUS-7).
   one `RESERVED`. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`, `update_device`) \
   Pinned by: none
+- **INV-STATUS-10.** `POST /devices/status/batch` (internal token) sets every listed
+  device to the given status in one transaction, or none of them: a list naming an id no
+  device has writes nothing and answers 404 with
+  `{"error": "devices_not_found", "device_ids": [...]}`, every such id once, sorted; a
+  database refusal of any row, or of the commit, leaves every row as it was. Repeated ids
+  count once; the answer is `{status, device_ids}` with the distinct ids sorted. Sending
+  the same batch again changes nothing, so a caller may retry after an unknown outcome.
+  The transition order is not checked, as for every status writer (section 4). Its one
+  caller is reservations (`reservations.md`, RES-HOLD-10). \
+  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_statuses_batch_internal`, `DeviceStatusBatchResponse`); `services/inventory/app/services/inventory_service.py` (`set_device_statuses`) \
+  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_every_listed_device_takes_the_status_and_no_other_device_moves`, `test_a_device_listed_twice_is_written_once_and_answered_once`, `test_the_same_batch_sent_again_answers_the_same_and_changes_nothing`, `test_an_unknown_id_anywhere_writes_nothing_and_is_named`, `test_every_unknown_id_is_named_sorted_once`); `services/inventory/tests/test_device_status_batch_live_pg.py` (`test_an_unknown_id_writes_nothing_on_a_used_table`, `test_a_refusal_on_the_last_row_leaves_every_row_as_it_was`); `tests/integration/test_device_status_batch.py` (`test_the_internal_token_sets_the_whole_batch_or_nothing`)
+- **INV-STATUS-11.** The batch runs two statements whatever its size: one SELECT of the
+  listed rows `FOR UPDATE` in id order, then one UPDATE of the rows whose status
+  differs; a row already at the status is not written and keeps its `updated_at`. \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`set_device_statuses`) \
+  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_one_select_and_one_update_whatever_the_batch_size`, `test_rows_already_at_the_status_are_not_written`); `services/inventory/tests/test_device_status_batch_live_pg.py` (`test_every_listed_row_takes_the_status_and_only_changed_rows_are_written`)
+- **INV-STATUS-12.** The batch takes the internal token exactly as the per-device route
+  does (INV-INT-1): a wrong or empty token, or none configured, answers 403
+  `Invalid internal token`, a missing header 422, and either writes nothing; a user's
+  bearer token alone does not reach it, through the gateway or not. \
+  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_statuses_batch_internal`); `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
+  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_without_the_internal_token_nothing_is_written`, `test_an_unconfigured_token_refuses_every_caller`); `services/inventory/tests/test_refusal_wording.py` (`test_a_wrong_internal_token_answers_403_invalid_internal_token`); `tests/integration/test_device_status_batch.py` (`test_an_admin_without_the_internal_token_writes_nothing`)
+- **INV-STATUS-13.** A batch lists between 1 and 500 ids (the read batches' cap, counted
+  before repeats collapse) and one of the four statuses; any other body answers 422 and
+  writes nothing. The largest set its caller sends is one reservation's devices, at most
+  250 (200 booked plus one instance device for each of at most 50 dynamic requests). \
+  Enforced in: `services/inventory/app/routers/devices.py` (`DeviceStatusBatchRequest`, `DEVICE_BATCH_MAX_IDS`) \
+  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_the_cap_is_the_read_batch_cap_counted_before_deduplication`, `test_a_body_the_schema_refuses_answers_422_and_writes_nothing`)
 
 ## 5. API surface
 
@@ -201,7 +234,8 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
-| POST | `/devices/{id}/status` | `X-Internal-Token` | reservations (device holds) | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6 |
+| POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351 | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6 |
+| POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3 |
 | POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
@@ -1949,6 +1983,7 @@ other error carries `detail` as a string or as the object shown.
 | 403 | `Invalid internal token` | an internal route with a wrong token, or with none configured | INV-INT-1 |
 | 404 | `Device not found` | unknown device on read, update, delete, port create, internal read, status write; a hidden device for a non-admin | INV-DEV-8, INV-DEL-1, INV-PORT-2, INV-PORT-3, INV-INT-2, INV-STATUS-5, INV-VIS-6, INV-DYN-7 |
 | 404 | `Device <id> not found` | the by-device group lookup on an unknown or hidden device | INV-GRP-10, INV-GRP-13 |
+| 404 | `{"error": "devices_not_found", "device_ids"}` | a status batch naming an id no device has; nothing written | INV-STATUS-10 |
 | 404 | `Port not found` | unknown port, or a port on a hidden device | INV-PORT-2, INV-PORT-7, INV-PORT-8 |
 | 404 | `Template not found` | unknown template on read, update, or delete | INV-TPL-1, INV-TPL-15, INV-TPL-19 |
 | 404 | `Driver package not found` | unknown driver package | INV-DRV-1, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
@@ -1970,7 +2005,7 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
 | 409 | `Cannot delete hypervisor: templates still reference it` | hypervisor delete while referenced | INV-HYP-7 |
 | 409 | `Device group '<name>' already exists` | duplicate group name | INV-GRP-2 |
-| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3 |
+| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3 |
 | 422 | `Devices not found: <ids>` | group bulk add naming a device that does not exist | INV-GRP-7 |
 | 422 | `Template not found`, `Template is not a device template`, `Template is not a port template`, `Template is not a dynamic template` | device, port, or dynamic-instance create from the wrong template | INV-DEV-2, INV-PORT-3, INV-DYN-1 |
 | 422 | `Template '<name>' has unknown hardware identity. ...` | device create from a template whose vendor or model is `unknown` | INV-DEV-3 |
@@ -1991,13 +2026,14 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `generated port names would exceed 255 characters; ...` (validation list) | a bulk port create whose last generated name is too long | INV-PORT-6 |
 | 500 | `internal: missing Authorization header while resolving user groups` or `... group names` | a visibility lookup, or a name lookup with a user group to name, with no header to forward | INV-VIS-3 |
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | the driver archive could not be stored on upload or file replace; no row is committed or changed | INV-DRV-20 |
+| 500 | `Internal Server Error` (the framework's unhandled-error answer) | the database refused a row of a status batch, or its commit; no row is changed | INV-STATUS-10 |
 | 503 | `auth service unreachable while fetching user groups` or `auth service returned <status> when fetching user groups` | visibility lookup failed | INV-VIS-2, INV-VIS-6, INV-VIS-8, INV-BATCH-5 |
 | 503 | `auth service unreachable while fetching group names` or `auth service returned <status> when fetching group names` | by-device group name lookup failed | INV-GRP-11 |
 | 503 | `Could not verify device is not in use` | the delete guard could not ask reservations or cabling | INV-DEL-5 |
 | 503 | `Could not verify port is not cabled` | the port delete or rename guard could not ask cabling | INV-PORT-8, INV-PORT-10 |
 | 503 | `secrets service unreachable while validating secret` or `secrets service returned <status> while validating secret` | hypervisor secret check failed | INV-HYP-4, INV-HYP-6 |
 | 503 | `secrets service returned an unreadable answer while validating secret` | the secrets service answered 200 without a readable `managed_by` | INV-HYP-17, INV-HYP-6 |
-| 503 | `fault injection: simulated inventory status-update failure` | the test seam fired | INV-STATUS-6 |
+| 503 | `fault injection: simulated inventory status-update failure` | the test seam fired, on the per-device route or for a whole status batch | INV-STATUS-6 |
 
 A rejected import row is not an HTTP error: it is a `reject` entry with a `reason` in a
 200 report (INV-BULK-7), and its reason is chosen as INV-BULK-28 says.
@@ -2034,9 +2070,9 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28) |
-| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
-| Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`) | Read and export load only; no write load on inventory |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11) |
+| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
+| Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several` |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
 
 Run while writing this document: the inventory backend suite (876 passed), the cited

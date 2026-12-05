@@ -1295,7 +1295,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	$(SUBMAKE) seed-nos && \
 	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-eight today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-nine today,
 # in auth, common, cabling, execution, reservations, inventory, and secrets), each run
 # from its own service directory. They prove what the SQLite engine every unit
 # suite uses cannot: advisory locks, row locks and SKIP LOCKED, native enum and
@@ -1384,6 +1384,12 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # health poll picks them up), creates and drops a trigger that fires only for its
 # own rows, asserts every row of those tables it does not own unchanged, and
 # deletes its own and its seeded rows in a finally each.
+# The inventory suite for the device status batch (issue #1351, INV-STATUS-10 and
+# INV-STATUS-11) needs the migrated inventory schema. It calls the real route with
+# the request session on that database, commits its own template and devices under a
+# random tag plus a seeded foreign template and two devices, creates and drops
+# triggers that fire only for its own rows, asserts every device it does not own
+# unchanged, and deletes its own and its seeded rows in a finally each.
 # The secrets suite added for issue #1703 (the internal read by name for a name
 # no create could store) needs the migrated secrets schema and writes nothing: it
 # sends only lookups by name, each carrying a random tag, and one select that
@@ -1462,6 +1468,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly) && \
+	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_device_status_batch_live_pg.py -v -p no:randomly) && \
 	(cd services/secrets && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_secret_names_live_pg.py -v -p no:randomly)
 

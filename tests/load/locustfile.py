@@ -246,6 +246,42 @@ class ReservationUser(HerdUser):
             name="/api/reservations/[id]/release",
         )
 
+    @task(1)
+    def create_and_release_several(self):
+        """Book and release three devices at once (issue #1351): every hold and
+        release is one all-or-nothing inventory batch, so concurrent users whose
+        device sets overlap make overlapping batches lock the same rows. Inventory
+        locks them in id order, so a deadlock would surface here as an unexpected
+        status (a 503 from the create once the batch failed), not as contention."""
+        if len(self._device_ids) < 3:
+            return
+        device_ids = random.sample(self._device_ids, 3)
+        now = datetime.now(timezone.utc)
+        with self._auth_post(
+            "/api/reservations/",
+            name="/api/reservations/ [create several]",
+            catch_response=True,
+            json={
+                "device_ids": device_ids,
+                "purpose": f"load-test-{uuid.uuid4().hex[:8]}",
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(minutes=5)).isoformat(),
+            },
+        ) as resp:
+            # The same expected contention outcomes as create_and_release.
+            if resp.status_code in (201, 409, 422):
+                resp.success()
+            else:
+                resp.failure(f"unexpected {resp.status_code}: {resp.text[:200]}")
+                return
+            if resp.status_code != 201:
+                return
+            res_id = resp.json()["id"]
+        self._auth_put(
+            f"/api/reservations/{res_id}/release",
+            name="/api/reservations/[id]/release",
+        )
+
 
 # The driver packages the default seed uploads through the API (seedtools/cli.py),
 # so each one's archive is stored. A package another suite left listed may have

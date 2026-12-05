@@ -1904,6 +1904,7 @@ Authorization: Bearer <admin-token>
 | `/api/inventory/devices/{id}` | PUT | | yes | yes |
 | `/api/inventory/devices/{id}` | DELETE | | yes | yes |
 | `/api/inventory/devices/{id}/status` | POST | internal | internal | internal |
+| `/api/inventory/devices/status/batch` | POST | internal | internal | internal |
 | `/api/inventory/devices/internal` | POST | internal | internal | internal |
 | `/api/inventory/devices/{id}/internal` | DELETE | internal | internal | internal |
 | `/api/inventory/drivers/{id}/internal-download` | GET | internal | internal | internal |

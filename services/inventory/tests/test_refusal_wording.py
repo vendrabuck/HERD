@@ -572,6 +572,7 @@ _INTERNAL_ROUTES = [
     ("GET", "/devices/{device_id}/internal", None),
     ("DELETE", "/devices/{device_id}/internal", None),
     ("POST", "/devices/{device_id}/status", {"status": "AVAILABLE"}),
+    ("POST", "/devices/status/batch", {"device_ids": ["{unknown}"], "status": "AVAILABLE"}),
     ("GET", "/hypervisors/{hypervisor_id}/internal", None),
     ("GET", "/hypervisors/by-secret/{secret_id}/internal", None),
     ("GET", "/templates/{template_id}/internal", None),
