@@ -12,17 +12,22 @@ What this pins:
   definition of well formed: the name rule, each line an entry of a known kind with
   text, no heading, no blank or empty-text line, a final newline, the style rules,
   and no entry repeated across fragments); the real CHANGELOG.md has the one
-  `## [Unreleased]` line the release step anchors on; and the assembled section
-  does not depend on the order the files are listed in. Names are unique because a
-  directory cannot hold one name twice and the name rule allows lower case only,
-  so two names cannot differ by case alone.
+  `## [Unreleased]` line the release step anchors on, whether Unreleased has
+  entries or is empty. Its failure message says untracked files count and to fix,
+  delete, or rename the file. Names are unique because a directory cannot hold one
+  name twice and the name rule allows lower case only, so two names cannot differ
+  by case alone.
 - Unit tests for the script, in both directions: each rule refuses its broken input
-  and names the file, and the honest near misses pass; the order (kind, then
-  numbered fragments by number, then slug-only ones, lines of one fragment kept
-  together); preview; and the release write on a copy of the real CHANGELOG.md:
-  the fragments land under the new heading byte for byte, the existing Unreleased
-  entries follow them unchanged, every other byte of the file is kept, the
-  fragments are deleted and README.md stays, and a second run changes nothing.
+  and names the file, and the honest near misses pass; the order (newest first:
+  numbered fragments by number, highest first, then the rest by name, kinds mixed,
+  a fragment's lines kept together), the same for every listing order; preview;
+  and the release write. Byte for byte on a fixed changelog whose Unreleased holds
+  entries; on a copy of the real CHANGELOG.md (as checked in, and emptied by an
+  earlier release) only the invariant, since the real file's shape changes at every
+  release: the inserted lines sit right under `## [Unreleased]`, the rest of the
+  file is unchanged, the fragments are deleted and README.md stays. A failed write
+  keeps every fragment and the file, a second run changes nothing, and a rerun
+  after a partial delete names the leftover fragments to delete by hand.
 - Functional: the CLI as `make` runs it (`python3 -I`, `--root`), and
   `make changelog` and `make changelog-release` through real make on a scratch
   copy of the Makefile.
@@ -37,6 +42,7 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
+import itertools
 import os
 import shutil
 import subprocess
@@ -85,25 +91,42 @@ def _root(tmp_path: Path, fragments: dict[str, str | bytes], changelog: str | No
 
 def test_every_checked_in_fragment_is_well_formed():
     fragments, problems = cf.read_fragments(REPO_ROOT)
-    assert problems == []
+    assert problems == [], (
+        "changelog.d/ holds files that are not well-formed fragments (the guard reads the "
+        "working tree, so an untracked file counts too): fix the fragment, or delete or "
+        "rename the file:\n" + "\n".join(problems)
+    )
     assert (REPO_ROOT / "changelog.d" / "README.md").is_file()
     for name in fragments:
         assert cf.NAME.fullmatch(name) and name == name.lower(), name
 
 
 def test_the_real_changelog_has_one_unreleased_heading_to_anchor_on():
-    head, _entries, rest = cf.split_changelog((REPO_ROOT / "CHANGELOG.md").read_text())
+    # Holds whether Unreleased has entries or is empty (right after a release step).
+    text = (REPO_ROOT / "CHANGELOG.md").read_bytes().decode()
+    head, _entries, rest = cf.split_changelog(text)
     assert head.endswith("## [Unreleased]\n")
     assert rest.startswith("## [")
+    assert cf.preview(REPO_ROOT).startswith("## [Unreleased]\n")
 
 
 def test_the_assembled_section_does_not_depend_on_listing_order():
-    fragments, _ = cf.read_fragments(REPO_ROOT)
-    names = list(fragments)
-    expected = cf.assemble(fragments)
-    for order in (names[::-1], sorted(names, key=len), names[1:] + names[:1]):
-        assert cf.assemble({n: fragments[n] for n in order}) == expected
-    assert cf.preview(REPO_ROOT) == cf.preview(REPO_ROOT)
+    fragments = {
+        "9-nine.md": "- Fixed: nine (#9).\n",
+        "10-ten.md": "- Added: ten (#10).\n- Upgrade: step for ten (#10).\n",
+        "alpha.md": "- Tests: alpha.\n",
+        "1200-big.md": "- Changed: big (#1200).\n",
+        "beta.md": "- Docs: beta.\n",
+    }
+    expected = (
+        "- Changed: big (#1200).\n"
+        "- Added: ten (#10).\n- Upgrade: step for ten (#10).\n"
+        "- Fixed: nine (#9).\n"
+        "- Tests: alpha.\n"
+        "- Docs: beta.\n"
+    )
+    for order in itertools.permutations(fragments):
+        assert cf.assemble({n: fragments[n] for n in order}) == expected, order
 
 
 def test_the_guard_refuses_a_broken_tree_and_accepts_an_honest_one(tmp_path):
@@ -234,6 +257,10 @@ def test_well_formed_content_has_no_problem(text):
         ),
         (b"- Fixed: x\r\n", ["line 1 holds the control character U+000D"]),
         (b"- Fixed: a\tb\n", ["line 1 holds the control character U+0009"]),
+        (b"- Fixed: a\x7fb\n", ["line 1 holds the control character U+007F"]),
+        ("- Fixed: a\x85b\n".encode(), ["line 1 holds the control character U+0085"]),
+        ("- Fixed: a\x9fb\n".encode(), ["line 1 holds the control character U+009F"]),
+        ("- Fixed: a\xa0b\n".encode(), []),
         ("- Fixed: a\u2028b\n".encode(), ["line 1 holds the control character U+2028"]),
         (
             (FIX + "- Fixed: a \u2014 b\n").encode(),
@@ -258,6 +285,11 @@ def test_malformed_content_names_each_problem(data, problems):
         ("a \u27f6 b", "holds an arrow (U+27F6)"),
         ("a \u2b95 b", "holds an arrow (U+2B95)"),
         ("\u2022 a", "holds a bullet character (U+2022)"),
+        ("\u2023 a", "holds a bullet character (U+2023)"),
+        ("\u25cf a", "holds a bullet character (U+25CF)"),
+        ("a \u2b95 b and \u2b50", "holds an arrow (U+2B95)"),
+        ("star \u2b50", "holds an emoji (U+2B50)"),
+        ("a \u2b5a b", "holds an arrow (U+2B5A)"),
         ("a \u2502 b", "holds a box-drawing character (U+2502)"),
         ("done \u2705", "holds an emoji (U+2705)"),
         ("ok \U0001f680", "holds an emoji (U+1F680)"),
@@ -286,6 +318,16 @@ def test_read_fragments_skips_the_note_and_names_every_bad_file(tmp_path):
     ]
 
 
+def test_only_the_exact_name_readme_md_is_the_note(tmp_path):
+    # `readme.md` is a well-formed fragment NAME, so it is read as a fragment, and a
+    # note written there is refused as one.
+    root = _root(tmp_path, {"readme.md": "# Changelog fragments\n"})
+    assert cf.read_fragments(root) == (
+        {},
+        ["changelog.d/readme.md: line 1 is a heading; a fragment holds entries only"],
+    )
+
+
 def test_a_missing_directory_holds_no_fragments(tmp_path):
     assert cf.read_fragments(tmp_path) == ({}, [])
 
@@ -300,8 +342,8 @@ def test_a_repeated_entry_is_refused_in_the_later_file_only(tmp_path):
 # --- Order -----------------------------------------------------------------------------
 
 
-def test_the_kinds_keep_their_order():
-    assert cf.KINDS == (
+def test_the_kinds_are_the_closed_set():
+    assert set(cf.KINDS) == {
         "Fixed",
         "Added",
         "Changed",
@@ -312,10 +354,10 @@ def test_the_kinds_keep_their_order():
         "Manual",
         "Build",
         "CI",
-    )
+    }
 
 
-def test_order_is_kind_then_number_then_slug_with_each_fragments_lines_together():
+def test_order_is_newest_number_first_then_names_with_each_fragments_lines_together():
     fragments = {
         "zeta.md": "- Fixed: zeta.\n",
         "alpha.md": "- Fixed: alpha.\n",
@@ -327,18 +369,19 @@ def test_order_is_kind_then_number_then_slug_with_each_fragments_lines_together(
         "2-added.md": "- Added: two.\n- Tests: two's test.\n",
         "3-ci.md": "- CI: three.\n",
     }
+    # Kinds mixed, no grouping: 500, 10, 9 (two names, by name), 3, 2, 1, then names.
     assert cf.assemble(fragments) == (
-        "- Fixed: nine again.\n"
-        "- Fixed: nine.\n"
-        "- Fixed: ten.\n"
-        "- Fixed: alpha.\n"
-        "- Fixed: zeta.\n"
-        "- Added: two.\n"
-        "- Tests: two's test.\n"
         "- Changed: five hundred.\n"
         "- Upgrade: step for 500.\n"
-        "- Tests: one.\n"
+        "- Fixed: ten.\n"
+        "- Fixed: nine again.\n"
+        "- Fixed: nine.\n"
         "- CI: three.\n"
+        "- Added: two.\n"
+        "- Tests: two's test.\n"
+        "- Tests: one.\n"
+        "- Fixed: alpha.\n"
+        "- Fixed: zeta.\n"
     )
     assert cf.assemble(dict(reversed(fragments.items()))) == cf.assemble(fragments)
 
@@ -378,30 +421,95 @@ def real_copy(tmp_path) -> Path:
     return root
 
 
-def test_release_writes_the_fragments_under_the_new_heading_byte_for_byte(real_copy):
-    original = (real_copy / "CHANGELOG.md").read_bytes().decode()
-    before, after = original.split("## [Unreleased]\n\n", 1)
-    # The entries under Unreleased run to the blank line before the next release.
-    blank = after.index("\n\n## [")
-    entries, rest = after[: blank + 1], after[blank + 2 :]
-    assert entries.startswith("- ") and entries.endswith(".\n") and rest.startswith("## [0.7.0]")
+SYNTHETIC = (
+    "# Changelog\n\n## [Unreleased]\n\n"
+    "- Fixed: newest old entry (#30).\n- Upgrade: its step (#30).\n- Tests: older (#20).\n"
+    "\n## [0.2.0] - 2026-02-01\n\n- A summary.\n\n### Delivery detail\n\n- Fixed: y (#5).\n"
+    "\n## [0.1.0] - 2026-01-01\n\n- x\n"
+)
 
-    report = cf.release(real_copy, "9.9.9", "2030-01-02")
 
-    written = (real_copy / "CHANGELOG.md").read_bytes().decode()
-    assert written == (
-        before
-        + "## [Unreleased]\n\n## [9.9.9] - 2030-01-02\n\n### Delivery detail\n\n"
+def test_release_writes_the_fragments_under_the_new_heading_byte_for_byte(tmp_path):
+    root = _root(
+        tmp_path, {"12-a-fix.md": FIX, "7-new.md": ADD + "- Upgrade: step (#7).\n"}, SYNTHETIC
+    )
+    report = cf.release(root, "9.9.9", "2030-01-02")
+    assert (root / "CHANGELOG.md").read_bytes().decode() == (
+        "# Changelog\n\n## [Unreleased]\n\n## [9.9.9] - 2030-01-02\n\n### Delivery detail\n\n"
         + FIX
         + ADD
         + "- Upgrade: step (#7).\n"
-        + entries
-        + "\n"
-        + rest
+        + "- Fixed: newest old entry (#30).\n- Upgrade: its step (#30).\n- Tests: older (#20).\n"
+        "\n## [0.2.0] - 2026-02-01\n\n- A summary.\n\n### Delivery detail\n\n- Fixed: y (#5).\n"
+        "\n## [0.1.0] - 2026-01-01\n\n- x\n"
     )
-    assert sorted(p.name for p in (real_copy / "changelog.d").iterdir()) == ["README.md"]
+    assert sorted(p.name for p in (root / "changelog.d").iterdir()) == ["README.md"]
     assert report == "CHANGELOG.md: wrote ## [9.9.9] - 2030-01-02 with 2 fragments, removed them"
+    assert [p.name for p in root.iterdir() if p.name.startswith(".")] == []
+
+
+def _nonblank(text: str) -> list[str]:
+    return [line for line in text.split("\n") if line.strip()]
+
+
+@pytest.mark.parametrize("unreleased", ["as-checked-in", "emptied-by-a-release"])
+def test_release_on_a_copy_of_the_real_changelog_only_inserts_its_block(real_copy, unreleased):
+    # The real file's shape changes at every release, so only the invariant is
+    # asserted: the written file is the original plus the inserted lines, placed
+    # right under `## [Unreleased]` and above the old entries, with everything from
+    # the next release heading on kept byte for byte.
+    if unreleased == "emptied-by-a-release":
+        saved = {p.name: p.read_bytes() for p in (real_copy / "changelog.d").iterdir()}
+        cf.release(real_copy, "9.9.8", "2030-01-01")
+        for name, data in saved.items():
+            (real_copy / "changelog.d" / name).write_bytes(data)
+    original = (real_copy / "CHANGELOG.md").read_bytes().decode()
+    head, _entries, rest = cf.split_changelog(original)
+    assert rest.startswith("## [")
+
+    cf.release(real_copy, "9.9.9", "2030-01-02")
+
+    written = (real_copy / "CHANGELOG.md").read_bytes().decode()
+    inserted = ["## [9.9.9] - 2030-01-02", "### Delivery detail", *_nonblank(FIX + ADD)]
+    inserted.append("- Upgrade: step (#7).")
+    lines = _nonblank(written)
+    at = lines.index("## [Unreleased]") + 1
+    assert lines[at : at + len(inserted)] == inserted
+    assert lines[:at] + lines[at + len(inserted) :] == _nonblank(original)
+    assert written.startswith(head) and written.endswith("\n" + rest)
+    assert sorted(p.name for p in (real_copy / "changelog.d").iterdir()) == ["README.md"]
+
+
+def test_a_failed_write_keeps_every_fragment_and_the_changelog(real_copy, monkeypatch):
+    original = (real_copy / "CHANGELOG.md").read_bytes()
+    names = sorted(p.name for p in (real_copy / "changelog.d").iterdir())
+
+    def refuse_replace(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cf.os, "replace", refuse_replace)
+    with pytest.raises(OSError, match="disk full"):
+        cf.release(real_copy, "9.9.9", "2030-01-02")
+    assert (real_copy / "CHANGELOG.md").read_bytes() == original
+    assert sorted(p.name for p in (real_copy / "changelog.d").iterdir()) == names
     assert [p.name for p in real_copy.iterdir() if p.name.startswith(".")] == []
+
+
+def test_a_rerun_after_a_partial_delete_names_the_leftovers_to_delete(real_copy):
+    leftover = (real_copy / "changelog.d" / "7-new.md").read_bytes()
+    cf.release(real_copy, "9.9.9", "2030-01-02")
+    once = (real_copy / "CHANGELOG.md").read_bytes()
+    # As if the run had stopped after deleting 12-a-fix.md but before 7-new.md.
+    (real_copy / "changelog.d" / "7-new.md").write_bytes(leftover)
+    with pytest.raises(cf.Refused) as refused:
+        cf.release(real_copy, "9.9.9", "2030-01-02")
+    assert str(refused.value) == (
+        "CHANGELOG.md already has a '## [9.9.9]' section; if an earlier release run "
+        "stopped while deleting fragments, these are already in it, so delete them by "
+        "hand: changelog.d/7-new.md"
+    )
+    assert (real_copy / "CHANGELOG.md").read_bytes() == once
+    assert (real_copy / "changelog.d" / "7-new.md").read_bytes() == leftover
 
 
 def test_a_second_release_run_changes_nothing(real_copy):
@@ -423,7 +531,13 @@ def test_a_second_release_run_changes_nothing(real_copy):
         ("9.9.9", "2030-13-02", "date '2030-13-02' is not YYYY-MM-DD"),
         ("9.9.9", "2030-1-2", "date '2030-1-2' is not YYYY-MM-DD"),
         ("9.9.9", "20300102", "date '20300102' is not YYYY-MM-DD"),
-        ("0.7.0", "2030-01-02", "CHANGELOG.md already has a '## [0.7.0]' section"),
+        (
+            "0.7.0",
+            "2030-01-02",
+            "CHANGELOG.md already has a '## [0.7.0]' section; if an earlier release run "
+            "stopped while deleting fragments, these are already in it, so delete them by "
+            "hand: changelog.d/12-a-fix.md, changelog.d/7-new.md",
+        ),
     ],
 )
 def test_release_refuses_a_bad_version_or_date_and_writes_nothing(

@@ -24,11 +24,12 @@ A fragment:
   or a Unicode arrow), no bullet character, no box-drawing character, no emoji;
 - repeats no entry line of another fragment (the later file by name is refused).
 
-Order: fragments are sorted by the Kind of their FIRST line in KINDS order, then
-numbered fragments by number (ascending), then slug-only fragments, each by name;
-a fragment's own lines stay together in the order written, so an `Upgrade:` line
-written under its change stays under it. The result depends only on the names and
-contents, never on the order the file system lists them.
+Order: newest first, like the Unreleased section and every release's Delivery
+detail, with kinds mixed: numbered fragments by number, highest first, then the
+fragments with no number by name. A fragment's own lines stay together in the order
+written, so an `Upgrade:` line written under its change stays under it. The Kind
+carries no order. The result depends only on the names, never on the order the file
+system lists them.
 
 Commands (each takes `--root`, the directory holding `CHANGELOG.md` and
 `changelog.d/`, default the repository this script sits in):
@@ -49,6 +50,14 @@ Commands (each takes `--root`, the directory holding `CHANGELOG.md` and
   the version already has a heading, `## [Unreleased]` is missing or not unique, or
   there is nothing to release.
 
+  Failure: `CHANGELOG.md` is written whole (a temporary file renamed over it) BEFORE
+  any fragment is deleted, so a failure up to and including the write leaves the
+  file and every fragment as they were. A failure partway through the deletions
+  leaves the fragments not yet deleted in place, already written into the release;
+  a later release would write them again. Rerunning the same version is refused
+  because its heading exists, and that refusal lists the fragments still present
+  and says to delete them by hand.
+
 Exit status: 0 success, 1 a refusal (`check` prints its problems on standard
 output, `preview` and `release` print the reason on standard error), 2 a usage
 error. Standard library only.
@@ -68,7 +77,7 @@ FRAGMENT_DIR = "changelog.d"
 CHANGELOG = "CHANGELOG.md"
 DIRECTORY_NOTE = "README.md"
 
-# The entry kinds, in the order the assembled section lists them.
+# The entry kinds a fragment may use. A closed set; it implies no order.
 KINDS = (
     "Fixed",
     "Added",
@@ -94,13 +103,23 @@ DELIVERY_DETAIL = "### Delivery detail"
 _ASCII_ARROWS = ("->", "<-", "=>")
 _STYLE_RANGES = (
     ("an em-dash", ((0x2014, 0x2014),)),
-    ("an arrow", ((0x2190, 0x21FF), (0x27F0, 0x27FF), (0x2900, 0x297F), (0x2B00, 0x2BFF))),
+    (
+        "an arrow",
+        (
+            (0x2190, 0x21FF),
+            (0x27F0, 0x27FF),
+            (0x2900, 0x297F),
+            (0x2B00, 0x2B4F),
+            (0x2B5A, 0x2BFF),
+        ),
+    ),
     ("a bullet character", ((0x2022, 0x2022), (0x2023, 0x2023), (0x25CF, 0x25CF))),
     ("a box-drawing character", ((0x2500, 0x257F),)),
     (
         "an emoji",
         (
             (0x2600, 0x27BF),
+            (0x2B50, 0x2B59),
             (0xFE0F, 0xFE0F),
             (0x1F000, 0x1FAFF),
         ),
@@ -225,19 +244,18 @@ def read_fragments(root: Path) -> tuple[dict[str, str], list[str]]:
     return fragments, problems
 
 
-def sort_key(name: str, text: str) -> tuple[int, int, int, str]:
-    """The order of a VALID fragment: the kind rank of its first line, numbered
-    fragments before slug-only ones, the number, then the name."""
-    entry = ENTRY.fullmatch(text.split("\n", 1)[0])
+def sort_key(name: str) -> tuple[int, int, str]:
+    """The order of a VALID fragment name: numbered ones first, highest number first,
+    then the ones with no number, by name."""
     match = NAME.fullmatch(name)
-    assert entry is not None and match is not None, name
+    assert match is not None, name
     number = match.group("number")
-    return (KINDS.index(entry.group("kind")), 0 if number else 1, int(number or 0), name)
+    return (0, -int(number), name) if number else (1, 0, name)
 
 
 def assemble(fragments: dict[str, str]) -> str:
     """The fragments' entries in order, as one block of lines (empty for none)."""
-    ordered = sorted(fragments, key=lambda n: sort_key(n, fragments[n]))
+    ordered = sorted(fragments, key=sort_key)
     return "".join(fragments[name] for name in ordered)
 
 
@@ -306,7 +324,14 @@ def release(root: Path, version: str, date: str) -> str:
     text = _read_changelog(root)
     heading = f"## [{version}]"
     if any(line.startswith(heading) for line in text.splitlines()):
-        raise Refused(f"{CHANGELOG} already has a {heading!r} section")
+        message = f"{CHANGELOG} already has a {heading!r} section"
+        if fragments:
+            leftovers = ", ".join(f"{FRAGMENT_DIR}/{n}" for n in sorted(fragments))
+            message += (
+                f"; if an earlier release run stopped while deleting fragments, these are"
+                f" already in it, so delete them by hand: {leftovers}"
+            )
+        raise Refused(message)
     head, entries, rest = split_changelog(text)
     body = assemble(fragments) + entries
     if not body:
