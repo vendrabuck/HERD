@@ -11,7 +11,7 @@
 
 This document depends on four others. Every reservation rule the facade reaches (who may
 create, list, view, cancel, release, and read wiring status, and every error those routes
-answer) is specified in `reservations.md` (section 5, rules RES-CREATE-1 to RES-CREATE-18,
+answer) is specified in `reservations.md` (section 5, rules RES-CREATE-1 to RES-CREATE-20,
 RES-LIST-1 to RES-LIST-9, RES-VIEW-1, RES-VIEW-2, RES-CANCEL-1 to RES-CANCEL-5,
 RES-RELEASE-1 to RES-RELEASE-4, RES-FORK-4, RES-FORK-18); the facade adds only what it
 does to the request and the answer. The lifecycle events this area consumes, their
@@ -190,9 +190,11 @@ the web interface's API does.
   Pinned by: `services/integration/tests/test_facade.py` (`test_create_forwards_jwt_and_translated_body`); `tests/integration/test_v1_facade.py` (`test_v1_reserve_status_list_release`, `test_machine_principal_reserves_via_token_exchange`)
 - **INTEG-FACADE-3.** A create sends reservations exactly `device_ids`, `start_time`,
   `end_time`, `purpose`, `topology_id`, and `purpose_category` (null when omitted), and
-  answers 201 with the v1 view of the created reservation. \
+  answers 201 with the v1 view of the created reservation. `start_time` and `end_time`
+  are forwarded naming the instant the caller wrote, a value with no offset still without
+  one, so reservations judges them under its own rule (RES-CREATE-20: no offset means UTC). \
   Enforced in: `services/integration/app/routers/reservations.py` (`create_reservation`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_create_forwards_jwt_and_translated_body`, `test_create_forwards_and_returns_purpose_category`, `test_create_purpose_category_defaults_to_none`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_create_forwards_jwt_and_translated_body`, `test_create_forwards_and_returns_purpose_category`, `test_create_purpose_category_defaults_to_none`, `test_create_forwards_the_instant_the_caller_wrote_in_every_form`); `tests/integration/test_reservation_lifecycle.py` (`test_a_start_now_with_no_offset_is_booked_as_utc`)
 - **INTEG-FACADE-4.** The facade validates its own request body before any upstream call:
   `device_ids` holds 1 to 200 UUIDs, `start_time` and `end_time` are required datetimes,
   `purpose` is at most 2000 characters; a failure is 422 with the
