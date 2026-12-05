@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
@@ -119,7 +119,7 @@ function renderDialog() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  const dialog = (reservation: Reservation) => (
+  const dialog = (reservation: Reservation | null) => (
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <ReservationDetailModal
@@ -131,7 +131,8 @@ function renderDialog() {
     </QueryClientProvider>
   );
   const view = render(dialog(RESERVATION));
-  return { ...view, showReservation: (r: Reservation) => view.rerender(dialog(r)) };
+  // `null` closes the dialog: the modal stays mounted and renders nothing.
+  return { ...view, showReservation: (r: Reservation | null) => view.rerender(dialog(r)) };
 }
 
 function showTab(label: string) {
@@ -225,5 +226,101 @@ describe("ReservationDetailModal assistant tab (#1338)", () => {
     expect(screen.queryByText("first question")).not.toBeInTheDocument();
     expect(screen.queryByText("answer 1")).not.toBeInTheDocument();
     expect(screen.getByText("New conversation will start on send.")).toBeVisible();
+  });
+
+  it("scrolls the thread to the latest message when the assistant tab is shown again", async () => {
+    holdFirstTurn().release();
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: "AI Assistant" }));
+    ask("first question");
+    expect(await screen.findByText("answer 1")).toBeVisible();
+    showTab("Details");
+
+    // jsdom lays nothing out: give the thread a height and record the writes
+    // to its scroll offset, the call the auto-scroll effect makes.
+    const thread = screen.getByTestId("assistant-thread");
+    const scrollWrites: number[] = [];
+    Object.defineProperty(thread, "scrollHeight", { configurable: true, get: () => 480 });
+    Object.defineProperty(thread, "scrollTop", {
+      configurable: true,
+      get: () => 0,
+      set: (value: number) => scrollWrites.push(value),
+    });
+    showTab("AI Assistant");
+    expect(scrollWrites).toEqual([480]);
+  });
+});
+
+describe("ReservationDetailModal AI-proposed change belongs to its reservation (#1338)", () => {
+  const KEY = "herd.assistant.conversationId.res-1";
+  const PENDING_APPLY = {
+    job_id: "jobres1aaaaaaaa",
+    version_id: "v-1",
+    device_id: "d-1",
+    dry_run: true,
+    scheduled_for: "2026-06-01T00:00:00Z",
+  };
+
+  /** Serve res-1's stream with a dry run scheduled; held until release when `hold`. */
+  function serveDryRun(hold: boolean) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.post(STREAM_URL, () => {
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(frame("token", { text: "plan" }));
+            if (hold) await released;
+            controller.enqueue(
+              frame("done", { ...done("plan for res-1", "conv-1"), pending_apply: PENDING_APPLY }),
+            );
+            controller.close();
+          },
+        });
+        return new HttpResponse(body, { headers: { "Content-Type": "text/event-stream" } });
+      }),
+      http.get("/api/inventory/apply-jobs/:id", () =>
+        HttpResponse.json({ detail: "x" }, { status: 404 }),
+      ),
+    );
+    return release;
+  }
+
+  it("shows a dry run in the dialog of the reservation whose turn scheduled it", async () => {
+    serveDryRun(false);
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: "AI Assistant" }));
+    ask("apply it");
+    expect(await screen.findByText("Review AI-proposed change")).toBeInTheDocument();
+    expect(screen.getByText("jobres1a")).toBeInTheDocument();
+    expect(screen.getAllByText("plan for res-1").length).toBeGreaterThan(0);
+  });
+
+  it("never shows a turn's dry run in another reservation's dialog, or after its own reopens", async () => {
+    const release = serveDryRun(true);
+    const { showReservation } = renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: "AI Assistant" }));
+    ask("apply it");
+    await waitFor(() => expect(screen.getByTestId("assistant-streaming")).toBeInTheDocument());
+
+    // Close res-1's dialog mid-turn and open res-2's; the turn ends there.
+    showReservation(null);
+    showReservation({ ...RESERVATION, id: "res-2", purpose: "other" });
+    release();
+    // The done frame's handler stores the conversation id, then hands the
+    // answer and the pending apply to the modal, in one synchronous call.
+    await waitFor(() => expect(sessionStorage.getItem(KEY)).toBe("conv-1"));
+    await act(async () => {});
+    expect(screen.queryByText("Review AI-proposed change")).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("jobres1a");
+
+    // Nor does it come back when res-1's own dialog opens again.
+    showReservation(null);
+    showReservation(RESERVATION);
+    await act(async () => {});
+    expect(screen.queryByText("Review AI-proposed change")).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("jobres1a");
   });
 });

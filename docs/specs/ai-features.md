@@ -1783,8 +1783,9 @@ plain sentences.
   characters, Enter sends and Shift+Enter inserts a newline, and an answer that called
   tools shows a collapsible panel naming each call with its argument summary, duration,
   and error, and the iteration count; an answer that called none shows no panel. One turn
-  runs at a time: while a turn streams the input, Send, and Start new conversation are
-  disabled, and the submit handler refuses a second turn. \
+  at a time in a dialog: while a turn streams the input, Send, and Start new conversation
+  are disabled, and the submit handler refuses a second turn. A dialog reopened while the
+  previous one's turn still streams can ask on the same conversation. \
   Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `MAX_QUESTION_LENGTH`, `ChatBubble`, `turnInFlight`) \
   Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `keeps Send disabled for an empty or whitespace-only question`, `enforces the 4000-character question cap`, `sends with Enter and leaves Shift+Enter to the text box`, `renders the tool-calls panel with name, args, duration, error, and iterations badge`, `shows no tool-calls panel when the answer called no tools`, `disables the input and Start new conversation while a turn streams`, `refuses a second turn while one streams, even from an Enter that reaches the handler`)
 - **AI-UI-10.** The chat streams, discards interim tokens on an `interim` status, keeps
@@ -1795,16 +1796,28 @@ plain sentences.
   it is focusable or in the accessibility tree) when another tab is active, so the thread, a turn still streaming,
   and the conversation id survive a tab switch; mounting it sends no request. Closing the
   dialog unmounts it: a reopened dialog shows an empty thread with the kept conversation
-  id under the input, and its next turn resends that id. The id is read at send time,
-  so one a turn stored after the tab mounted (a turn still streaming when the dialog
-  closed) is resent too. \
+  id under the input, and its next turn resends that id. Showing the tab again scrolls
+  the thread to the latest message. A turn stores the id it ends with only while
+  sessionStorage still holds the id it held when the turn was sent (compare and set), so a
+  turn still streaming when the dialog closed cannot bring back a conversation the
+  reopened tab reset, or replace one that tab started since; the tab that sent the turn,
+  while still open, takes the id either way. The next turn sends the tab's id, else the
+  stored one, read at send time, so an id such a turn stored after the reopened tab
+  mounted is resent too; the label under the input and Start new conversation use the
+  same choice, read at each render, so until the tab next renders (a keystroke, or
+  showing the tab) the label can still say a new conversation will start. \
   Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `sessionStorageKey`, `storedConversationId`, `resetConversation`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`assistant-panel`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`, `keeps the conversation id per reservation across a remount and resends it`, `sends no conversation_id on the first turn or on the turn after Start new conversation`, `starts a fresh conversation after a 404 that names the conversation`, `continues a conversation whose id was stored after this tab mounted`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a turn that finished while another tab was active and continues its conversation`, `keeps the thread across a tab switch after an answer`, `hides the mounted assistant from keyboard and assistive technology until its tab is shown`, `never shows one reservation's thread on another`); `tests/e2e/test_ai_chat_multi_turn.py` (`test_chat_tab_renders_thread_and_input`); `tests/e2e/test_tier2_playwright.py` (`test_assistant_stream_token_by_token`)
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`, `keeps the conversation id per reservation across a remount and resends it`, `sends no conversation_id on the first turn or on the turn after Start new conversation`, `starts a fresh conversation after a 404 that names the conversation`, `continues a conversation whose id was stored after this tab mounted`, `keeps a reset conversation reset when an earlier mount's turn ends after Start new conversation`, `keeps the conversation a reopened tab started when an earlier mount's turn ends later`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a turn that finished while another tab was active and continues its conversation`, `keeps the thread across a tab switch after an answer`, `hides the mounted assistant from keyboard and assistive technology until its tab is shown`, `never shows one reservation's thread on another`, `scrolls the thread to the latest message when the assistant tab is shown again`); `tests/e2e/test_ai_chat_multi_turn.py` (`test_chat_tab_renders_thread_and_input`); `tests/e2e/test_tier2_playwright.py` (`test_assistant_stream_token_by_token`)
 - **AI-UI-11.** A `pending_apply` in an answer, also on an incomplete turn, opens the
   review modal; its Confirm stays disabled until the dry-run job succeeds, and Cancel
-  cancels the dry-run job. \
+  cancels the dry-run job. The reservation dialog keeps the pending apply and the answer
+  with the id of the reservation whose turn produced them, drops both when the open
+  reservation changes or the dialog closes, and shows the review modal only while that
+  reservation's dialog is open: a turn that ends while the dialog is closed or shows
+  another reservation never opens its review modal, then or later; one that ends while
+  its own reservation's dialog is open, a reopened one included, opens it. \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`AIApplyConfirmModal`); `frontend/src/components/reservations/AIApplyConfirmModal.tsx` (`AIApplyConfirmModal`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`surfaces pending_apply up to the parent`, `still opens the confirmation modal from pending_apply on an incomplete turn (issue #871)`, `hands each answer and its pending_apply to the parent, null when the answer has none`); `frontend/src/test/components/AIApplyConfirmModal.test.tsx` (`disables Confirm until the dry-run succeeds`, `Confirm POSTs to the confirm endpoint and closes`, `Cancel button cancels the dry-run job and closes`, `shows the transcript with simulated badges once the dry-run succeeds`)
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`surfaces pending_apply up to the parent`, `still opens the confirmation modal from pending_apply on an incomplete turn (issue #871)`, `hands each answer and its pending_apply to the parent, null when the answer has none`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a dry run in the dialog of the reservation whose turn scheduled it`, `never shows a turn's dry run in another reservation's dialog, or after its own reopens`); `frontend/src/test/components/AIApplyConfirmModal.test.tsx` (`disables Confirm until the dry-run succeeds`, `Confirm POSTs to the confirm endpoint and closes`, `Cancel button cancels the dry-run job and closes`, `shows the transcript with simulated badges once the dry-run succeeds`)
 - **AI-UI-12.** The drivers page shows "Draft with AI" only when the status reports both
   `enabled` and `recipe_authoring`. \
   Enforced in: `frontend/src/pages/admin/DriversPage.tsx` (`DriversPage`) \

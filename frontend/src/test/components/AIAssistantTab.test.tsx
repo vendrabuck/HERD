@@ -592,8 +592,8 @@ describe("AIAssistantTab (streaming chat)", () => {
   });
 
   it("keeps the conversation id per reservation across a remount and resends it", async () => {
-    // Switching the modal's tabs unmounts the chat: the rendered thread goes, the
-    // conversation id stays in sessionStorage and the next turn continues it.
+    // Closing the reservation dialog unmounts the chat: the rendered thread goes,
+    // the conversation id stays in sessionStorage and the next turn continues it.
     const bodies: Record<string, unknown>[] = [];
     server.use(
       http.post(STREAM_URL, async ({ request }) => {
@@ -747,10 +747,96 @@ describe("AIAssistantTab (streaming chat)", () => {
     );
     renderWithProviders(<ChatHarness />);
     expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+    expect(screen.getByTestId("assistant-reset")).toBeDisabled();
     sessionStorage.setItem("herd.assistant.conversationId.res-1", "conv-late");
-    ask("and now?");
+    // The label names the id the next turn sends from the next render on.
+    fireEvent.change(screen.getByTestId("assistant-input"), { target: { value: "and now?" } });
+    expect(screen.getByText("conv-lat")).toBeInTheDocument();
+    expect(screen.queryByText("New conversation will start on send.")).not.toBeInTheDocument();
+    expect(screen.getByTestId("assistant-reset")).toBeEnabled();
+    fireEvent.click(screen.getByTestId("assistant-send"));
     expect(await screen.findByText("continued")).toBeInTheDocument();
     expect(bodies).toEqual([{ question: "and now?", conversation_id: "conv-late" }]);
     expect(screen.getByText("conv-lat")).toBeInTheDocument();
+  });
+
+  /**
+   * Hold the first turn open until the returned release is called; it ends with
+   * `heldConversation`. Every later turn answers at once with conv-new.
+   */
+  function holdFirstTurnOnly(bodies: Record<string, unknown>[], heldConversation: string) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        if (bodies.length === 1) {
+          await released;
+          return sseStream([doneFrame({ answer: "orphan answer", conversation_id: heldConversation })]);
+        }
+        return sseStream([doneFrame({ answer: `answer ${bodies.length}`, conversation_id: "conv-new" })]);
+      }),
+    );
+    return release;
+  }
+
+  it("keeps a reset conversation reset when an earlier mount's turn ends after Start new conversation", async () => {
+    // A turn still streaming when the dialog closed ends later and must not
+    // bring back the conversation the reopened tab has just reset.
+    sessionStorage.setItem("herd.assistant.conversationId.res-1", "conv-old");
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnOnly(bodies, "conv-old");
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByText("conv-old")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("assistant-reset"));
+    expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBeNull();
+
+    ask("after the reset");
+    expect(await screen.findByText("answer 2")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { question: "asked before closing", conversation_id: "conv-old" },
+      { question: "after the reset" },
+    ]);
+  });
+
+  it("keeps the conversation a reopened tab started when an earlier mount's turn ends later", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnOnly(bodies, "conv-orphan");
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    const second = renderWithProviders(<ChatHarness />);
+    ask("asked after reopening");
+    expect(await screen.findByText("answer 2")).toBeInTheDocument();
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBe("conv-new");
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-1")).toBe("conv-new");
+
+    // The next reopen continues the conversation the reopened tab started.
+    second.unmount();
+    renderWithProviders(<ChatHarness />);
+    expect(screen.getByText("conv-new")).toBeInTheDocument();
+    ask("third dialog");
+    expect(await screen.findByText("answer 3")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { question: "asked before closing" },
+      { question: "asked after reopening" },
+      { question: "third dialog", conversation_id: "conv-new" },
+    ]);
   });
 });

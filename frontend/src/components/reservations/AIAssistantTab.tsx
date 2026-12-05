@@ -18,6 +18,9 @@ const MAX_QUESTION_LENGTH = 4000;
 
 interface Props {
   reservationId: string;
+  // Whether the tab is the one shown. The parent keeps the chat mounted, hidden,
+  // while another tab is active; showing it again scrolls to the latest message.
+  active?: boolean;
   setPendingApply?: (p: PendingApply | null) => void;
   // The latest answer's text, which the parent shows as the plan in the
   // apply confirmation modal.
@@ -41,7 +44,12 @@ function makeLocalId(): string {
   return `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Props) {
+export function AIAssistantTab({
+  reservationId,
+  active = true,
+  setPendingApply,
+  setAnswer,
+}: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   // The assistant answer streams in: isStreaming gates the input, statusText
@@ -59,13 +67,15 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
   const turnInFlight = useRef(false);
   const threadRef = useRef<HTMLDivElement>(null);
 
-  // Auto-scroll the thread to the bottom as messages and streamed text grow.
+  // Auto-scroll the thread to the bottom as messages and streamed text grow,
+  // and when the tab is shown again: a browser drops the scroll offset of an
+  // element under display:none and ignores a scrollTop write there.
   useEffect(() => {
     const el = threadRef.current;
-    if (el) {
+    if (el && active) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages.length, isStreaming, streamingText, statusText]);
+  }, [active, messages.length, isStreaming, streamingText, statusText]);
 
   const persistConversationId = useCallback(
     (id: string | null) => {
@@ -109,7 +119,8 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
     // The id this tab holds, else the one stored for the reservation: a turn
     // that was still streaming when the dialog closed stores its id when it
     // ends, after a reopened tab read storage.
-    const sendConversationId = conversationId ?? storedConversationId(reservationId);
+    const storedAtSend = storedConversationId(reservationId);
+    const sendConversationId = conversationId ?? storedAtSend;
     const userMsg: ChatMessage = {
       id: makeLocalId(),
       role: "user",
@@ -145,7 +156,13 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
         const newConvId = result.conversation_id ?? null;
         if (newConvId) {
           setConversationId(newConvId);
-          persistConversationId(newConvId);
+          // Compare and set: store the id only while storage still holds what
+          // it held when this turn was sent. A turn that outlived its dialog
+          // then cannot bring back a conversation a reopened tab has reset, or
+          // replace one that tab has started since.
+          if (storedConversationId(reservationId) === storedAtSend) {
+            persistConversationId(newConvId);
+          }
         }
         setMessages((prev) => [
           ...prev,
@@ -204,6 +221,12 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
       setStreamingText("");
     }
   };
+
+  // The id the next turn sends, as handleSubmit picks it, for the label under
+  // the input and the reset button. Storage is read at each render, so an id
+  // an earlier mount's turn stored after this tab mounted shows at the next
+  // render (a keystroke, or the tab being shown).
+  const nextConversationId = conversationId ?? storedConversationId(reservationId);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // Enter sends, Shift+Enter inserts a newline. Standard chat convention.
@@ -271,10 +294,10 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
         />
         <div className="flex items-center justify-between text-xs">
           <div className="text-gray-400">
-            {conversationId ? (
+            {nextConversationId ? (
               <span>
                 Conversation:{" "}
-                <span className="font-mono">{conversationId.slice(0, 8)}</span>
+                <span className="font-mono">{nextConversationId.slice(0, 8)}</span>
               </span>
             ) : (
               <span>New conversation will start on send.</span>
@@ -287,7 +310,7 @@ export function AIAssistantTab({ reservationId, setPendingApply, setAnswer }: Pr
             <button
               type="button"
               onClick={resetConversation}
-              disabled={isStreaming || (!conversationId && messages.length === 0)}
+              disabled={isStreaming || (!nextConversationId && messages.length === 0)}
               className="text-xs px-2 py-1 rounded border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
               data-testid="assistant-reset"
             >

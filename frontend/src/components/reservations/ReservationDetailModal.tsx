@@ -59,6 +59,11 @@ function groupDynamicRequests(
   return Array.from(counts.entries()).map(([templateId, count]) => ({ templateId, count }));
 }
 
+interface AssistantOwned<T> {
+  reservationId: string;
+  value: T;
+}
+
 interface Props {
   reservation: Reservation | null;
   deviceNames: Map<string, string>;
@@ -85,8 +90,20 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const [activeTab, setActiveTab] = useState<Tab>("details");
   const [editDevicesOpen, setEditDevicesOpen] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
-  const [assistantAnswer, setAssistantAnswer] = useState("");
-  const [pendingApply, setPendingApply] = useState<PendingApply | null>(null);
+  // The assistant's latest answer and pending apply, each with the reservation
+  // it belongs to. The modal stays mounted while closed, and a turn can end
+  // after its dialog closed: both are dropped when the open reservation changes
+  // or the dialog closes, and are shown only while their own reservation is open.
+  const [assistantAnswer, setAssistantAnswer] = useState<AssistantOwned<string> | null>(null);
+  const [pendingApply, setPendingApply] = useState<AssistantOwned<PendingApply> | null>(null);
+  const [assistantOwnerId, setAssistantOwnerId] = useState<string | null>(
+    snapshot?.id ?? null,
+  );
+  if (assistantOwnerId !== (snapshot?.id ?? null)) {
+    setAssistantOwnerId(snapshot?.id ?? null);
+    setAssistantAnswer(null);
+    setPendingApply(null);
+  }
   const cancel = useCancelReservation();
   const release = useReleaseReservation();
   const { data: aiStatus } = useAIStatus();
@@ -424,8 +441,13 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
             <AIAssistantTab
               key={reservation.id}
               reservationId={reservation.id}
-              setAnswer={setAssistantAnswer}
-              setPendingApply={setPendingApply}
+              active={activeTab === "assistant"}
+              setAnswer={(text) =>
+                setAssistantAnswer({ reservationId: reservation.id, value: text })
+              }
+              setPendingApply={(p) =>
+                setPendingApply(p && { reservationId: reservation.id, value: p })
+              }
             />
           </div>
         )}
@@ -440,10 +462,12 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         />
       )}
 
-      {pendingApply && (
+      {pendingApply && pendingApply.reservationId === reservation.id && (
         <AIApplyConfirmModal
-          pendingApply={pendingApply}
-          planText={assistantAnswer}
+          pendingApply={pendingApply.value}
+          planText={
+            assistantAnswer?.reservationId === reservation.id ? assistantAnswer.value : ""
+          }
           onClose={() => setPendingApply(null)}
         />
       )}
