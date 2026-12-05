@@ -73,6 +73,10 @@ jobs:
       # workspace lets the failure upload below carry them. Without this they land
       # in the runner's temp dir and are lost with the job.
       HERD_E2E_ARTIFACT_DIR: ${{ github.workspace }}/e2e-artifacts
+      # Where both locust runs (the OIDC sign-in load and `make test-load`) write
+      # their --csv stats and test-load its p95 budget verdict (issue #1305); the
+      # "Upload load test stats" step keeps the directory on every run, green or red.
+      HERD_LOAD_RESULTS_DIR: ${{ github.workspace }}/load-results
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -197,8 +201,25 @@ jobs:
           make nos-up
           make nos-test-feature
 
+      # Fails on a request error and, since issue #1305, on a row of
+      # tests/load/p95_budgets.json whose p95 is over its budget or that recorded no
+      # requests.
       - name: Load test (locust, headless)
         run: HERD_BASE_URL=https://localhost make test-load
+
+      # The locust stats of both load runs (issue #1305), kept on EVERY run, green or
+      # red, so a slow run has history to be compared with and the budgets can be
+      # derived again from the artifact (tests/load/p95_budgets.py reads its
+      # load_stats.csv). `if: always()` runs it after a failed step too; a run that
+      # failed before either load run wrote anything uploads nothing and only warns.
+      - name: Upload load test stats
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-load-stats
+          path: load-results/
+          if-no-files-found: warn
+          retention-days: 30
 
       # Save and Restart through the real restart path (issue #1326, ADR 0017): the
       # config page asks the restarter, which restarts every service that reads
