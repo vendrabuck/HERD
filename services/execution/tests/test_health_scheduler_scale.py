@@ -11,8 +11,6 @@ wall-clock sleeps.
 
 import asyncio
 import logging
-import os
-import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -36,11 +34,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 # concurrency tests here run genuinely overlapping sessions, and aiosqlite
 # :memory: shares one connection (StaticPool) across sessions, which cannot
 # host two interleaved transactions. A file gives each session its own
-# connection, matching the concurrent-poller shape under test.
-_db_fd, _db_path = tempfile.mkstemp(prefix="herd_health_scale_", suffix=".sqlite")
-os.close(_db_fd)
-engine = create_async_engine(f"sqlite+aiosqlite:///{_db_path}", echo=False)
-TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+# connection, matching the concurrent-poller shape under test. The file lives in
+# a directory pytest owns, made by `_file_backed_engine` when this module's first
+# test starts (not at import, which would leave a file in the system temp root
+# whenever the module is collected and none of its tests run).
+engine = None
+TestSessionLocal = None
 
 
 @asynccontextmanager
@@ -61,10 +60,11 @@ def _noop_get_db_session():
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _cleanup_db_file():
-    yield
-    if os.path.exists(_db_path):
-        os.unlink(_db_path)
+def _file_backed_engine(tmp_path_factory):
+    global engine, TestSessionLocal
+    db_path = tmp_path_factory.mktemp("herd_health_scale") / "health_scale.sqlite"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", echo=False)
+    TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
 @pytest.fixture(autouse=True)
