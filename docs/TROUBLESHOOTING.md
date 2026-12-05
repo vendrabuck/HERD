@@ -1036,20 +1036,45 @@ its key; to replace a key, delete the webhook and register it again.
 
 A webhook registration stored its signing key, and then its subscription row could not
 be written, or whether it was written could not be read. The key was kept. The log line
-names the subscription id, the key's secret id and name, and the command that removes
-it. The admin delete refuses the key with the managed 409 above; only the internal
-delete removes it.
+names the subscription id, the key's secret id and name, and the internal route that
+removes it, and points here. The admin delete refuses the key with the managed 409
+above; only the internal delete removes it.
 
 1. As an admin, check the subscription: `GET /api/v1/webhooks/<subscription id>`. If it
    exists, keep the key: removing it fails every delivery to that subscription.
-2. If the answer is 404, remove the key with the internal token (`INTERNAL_API_TOKEN`
-   from `.env`), through the gateway (`GW` is the address users browse to):
+2. If the answer is 404, remove the key on the HERD host, inside the secrets container:
+   the command below calls the service's internal delete,
+   `DELETE /internal/secrets/<secret id>?managed_by=integration`, on the container's own
+   port 8000, with the internal token the service itself reads (its settings, so a
+   token saved on the config page counts as well as `INTERNAL_API_TOKEN`). Run it from
+   the directory that holds the stack's `docker-compose.yml`, with the secret id from
+   the log line in place of the placeholder:
 
    ```bash
-   curl -sS -X DELETE "$GW/api/secrets/internal/secrets/<secret id>?managed_by=integration" -H "X-Internal-Token: $INTERNAL_API_TOKEN"
+   KEY_ID='<secret id from the log line>'
+   docker compose exec -T secrets python - "$KEY_ID" <<'EOF'
+   import sys
+
+   import httpx
+   from app.config import settings
+
+   answer = httpx.delete(
+       f"http://localhost:8000/internal/secrets/{sys.argv[1]}",
+       params={"managed_by": "integration"},
+       headers={"X-Internal-Token": settings.internal_api_token},
+   )
+   print(answer.status_code, answer.text)
+   EOF
    ```
 
-   A 204 removed it; a 404 `Secret not found` means it was already gone.
+   It prints the status and the body. `204` removed the key: confirm that the secret
+   named in the log line is gone from `GET /api/secrets/secrets` (as an admin).
+   `404 {"detail":"Secret not found"}` means it was already gone. A 409 names its
+   reason: `This secret is not managed by the calling service` is a key not marked as
+   managed by integration, which the admin delete removes
+   (`DELETE /api/secrets/secrets/<secret id>`); `secret_in_use` names the hypervisors
+   that use the key, which keep it until they are pointed at another secret. A 503
+   means inventory could not be asked whether a hypervisor uses the key; run it again.
 
 A line from a release before the key was managed names only the secret; find its id by
 name in `GET /api/secrets/secrets`, which lists managed secrets with their names and

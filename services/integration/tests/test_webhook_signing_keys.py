@@ -759,7 +759,8 @@ async def test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_n
         "Webhook registration failed after its signing key was stored, and the key could "
         "not be removed (unreachable, ConnectError); remove it with DELETE "
         f"/internal/secrets/{key_id}?managed_by=integration and the internal token (the "
-        f"secret named webhook-signing-key-{subscription_id})"
+        f"secret named webhook-signing-key-{subscription_id}); docs/TROUBLESHOOTING.md, "
+        "log action webhook_signing_key_orphaned, has the command"
     )
     assert KEY not in JSONFormatter("integration").format(record)
 
@@ -791,7 +792,8 @@ async def test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key(fake_s
         "subscription was written could not be read (ConnectionResetError); the key is "
         f"kept. If no subscription {subscription_id} exists, remove the key with DELETE "
         f"/internal/secrets/{key_id}?managed_by=integration and the internal token (the "
-        f"secret named webhook-signing-key-{subscription_id})"
+        f"secret named webhook-signing-key-{subscription_id}); docs/TROUBLESHOOTING.md, "
+        "log action webhook_signing_key_orphaned, has the command"
     )
     assert KEY not in JSONFormatter("integration").format(record)
 

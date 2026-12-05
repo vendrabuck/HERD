@@ -410,7 +410,9 @@ and read each one's delivery history.
   `webhook_signing_key_orphaned` line names the key's secret id and name and the one way
   to remove it, `DELETE /internal/secrets/<id>?managed_by=integration` with the internal
   token (OPS-SECRET-23): the key is a managed secret, so the admin delete refuses it
-  (OPS-SECRET-21). `docs/TROUBLESHOOTING.md` has the command. \
+  (OPS-SECRET-21). The line ends by pointing at `docs/TROUBLESHOOTING.md`, whose section
+  for the log action has the command, which runs on the HERD host inside the secrets
+  container. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_run_to_completion`, `_settle_unwritten_registration`, `_remove_orphaned_key`); `services/integration/app/services/signing_keys.py` (`store_signing_key`, `delete_signing_key`, `signing_key_name`, `SIGNING_KEY_FIELD`, `MANAGED_BY`) \
   Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_registration_stores_the_key_in_secrets_and_only_its_id_in_the_row`, `test_no_table_of_the_integration_schema_holds_the_key`, `test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_stored`, `test_a_row_that_cannot_be_written_removes_the_stored_key`, `test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_name`, `test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key`, `test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key`, `test_a_request_cancelled_at_the_commit_still_removes_the_stored_key`, `test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_and_propagates`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_store_without_an_internal_token_stores_nothing_and_sends_nothing`, `test_store_refuses_every_answer_but_a_201_with_an_id`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
 - **INTEG-HOOK-25.** A delete removes the subscription's signing key from the secrets

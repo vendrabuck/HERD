@@ -180,7 +180,8 @@ async def _settle_unwritten_registration(
             "Webhook registration failed after its signing key was stored, and whether "
             "the subscription was written could not be read (%s); the key is kept. If no "
             "subscription %s exists, remove the key with DELETE /internal/secrets/%s"
-            "?managed_by=integration and the internal token (the secret named %s)",
+            "?managed_by=integration and the internal token (the secret named %s); "
+            "docs/TROUBLESHOOTING.md, log action webhook_signing_key_orphaned, has the command",
             type(exc).__name__,
             subscription_id,
             key_id,
@@ -207,7 +208,8 @@ async def _remove_orphaned_key(subscription_id: uuid.UUID, key_id: uuid.UUID):
         logger.error(
             "Webhook registration failed after its signing key was stored, and the key "
             "could not be removed (%s); remove it with DELETE /internal/secrets/%s"
-            "?managed_by=integration and the internal token (the secret named %s)",
+            "?managed_by=integration and the internal token (the secret named %s); "
+            "docs/TROUBLESHOOTING.md, log action webhook_signing_key_orphaned, has the command",
             exc.reason,
             key_id,
             signing_key_name(subscription_id),
