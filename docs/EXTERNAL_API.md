@@ -73,6 +73,10 @@ never the raw value or its hash) and revoke one with
 `DELETE /api/auth/tokens/{id}` (idempotent: revoking a missing or already-revoked
 token is a no-op).
 
+The web UI does the same three things on **Administration, API Tokens**
+(`/admin/api-tokens`, admin and superadmin only): the create dialog shows the raw
+token once, with a copy button, and discards it when the dialog closes.
+
 ### 2. A machine exchanges the token for an access JWT
 
 `POST /api/auth/tokens/exchange` (public, no authentication required).

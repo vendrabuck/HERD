@@ -170,6 +170,7 @@ ROUTES: tuple[SmokeRoute, ...] = (
     SmokeRoute("/admin/hypervisors", _heading("Hypervisors")),
     SmokeRoute("/admin/ldap-sync", _heading("LDAP Directory Sync")),
     SmokeRoute("/admin/purpose-review", _heading("Purpose Review")),
+    SmokeRoute("/admin/api-tokens", _heading("API Tokens")),
     SmokeRoute("/admin/about", _heading("About")),
     SmokeRoute("/config", _heading("HERD Configuration"), in_layout=False),
     SmokeRoute("/register", Landmark("button", "Create account"), in_layout=False, signed_out=True),

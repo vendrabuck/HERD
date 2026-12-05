@@ -900,8 +900,21 @@ test-contract:  ## Run OpenAPI contract snapshot tests (needs a running stack)
 # default carries one, while nightly.yml passes the bare `https://localhost`.
 LOAD_HOST = $(patsubst %/api,%,$(patsubst %/,%,$(HERD_BASE_URL)))
 
-test-load:  ## Run headless locust load test (needs a running stack)
-	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST) --headless -u 20 -r 5 --run-time 1m
+# Where the load runs leave their stats, kept whether the run passes or fails
+# (issue #1305): `make test-load` writes locust's `--csv` files with the prefix
+# `load` (load_stats.csv, load_failures.csv, load_exceptions.csv,
+# load_stats_history.csv) and the p95 budget verdict, load_p95_budgets.txt; the
+# OIDC sign-in load in _gate-oidc-stack-tests writes the same CSV files with the
+# prefix `oidc`. Each run overwrites its own files. An absolute path; nightly.yml
+# points it into the workspace and uploads the directory on every run.
+HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results
+
+# test-load judges every row of tests/load/p95_budgets.json against the run's p95
+# (`--p95-budgets`, see the locustfile): a row over its budget, or a budgeted row
+# with no requests, fails the run like a request error does. The run shape (20
+# users, 5 a second, one minute) is the one the budgets were derived from.
+test-load:  ## Run headless locust load test, judged against the p95 budgets (needs a running stack)
+	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST) --headless -u 20 -r 5 --run-time 1m --csv "$(HERD_LOAD_RESULTS_DIR)/load" --p95-budgets p95_budgets.json; rc=$$?; echo "Load stats and the p95 budget verdict: $(HERD_LOAD_RESULTS_DIR)/load_stats.csv, $(HERD_LOAD_RESULTS_DIR)/load_p95_budgets.txt"; exit $$rc
 
 test-load-ui:  ## Run locust with its web UI (needs a running stack)
 	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST)
@@ -1784,7 +1797,7 @@ _gate-oidc-stack-tests:
 			HERD_TEST_OIDC_HOST=$(HERD_TEST_OIDC_HOST) \
 			HERD_TEST_OIDC_PORT=$(HERD_TEST_OIDC_PORT) \
 			uv run locust -f locustfile.py OidcLoginUser --host $(LOAD_HOST) \
-				--headless -u 5 -r 5 --run-time 30s); \
+				--headless -u 5 -r 5 --run-time 30s --csv "$(HERD_LOAD_RESULTS_DIR)/oidc"); \
 	else \
 		echo "" && echo "=== Skipping the OIDC sign-in load (OIDC_STACK_LOAD=$(OIDC_STACK_LOAD)) ==="; \
 	fi && \

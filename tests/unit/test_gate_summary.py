@@ -17,8 +17,9 @@ copy, so a format change fails here instead of the summary quietly reading `not
 found`: the seeded e2e blocks from tests/e2e/conftest.py, pytest's summary line from
 an inner pytest run (and a failing test's captured output from an inner run whose
 test runs a pytest session of its own, or prints the gate's headers or a make
-error line), and locust's tables from locust's own formatters (in a subprocess, so
-gevent's monkey patching never touches this process).
+error line), locust's tables from locust's own formatters (in a subprocess, so
+gevent's monkey patching never touches this process), and the p95 budget summary
+line from tests/load/p95_budgets.py, which the locustfile logs it with.
 
 Functional tests run the real CLI as a subprocess over a fake gate (passthrough
 bytes, exit status, signal forwarding, environment and stdin, a summary that
@@ -441,6 +442,64 @@ def test_a_final_table_the_parser_does_not_recognise_reads_load_figures_not_foun
     text = summary(lines)
     assert "Load: load figures not found (locust 2.47.0)" in text.splitlines()
     assert OIDC_LOAD_LINE in text.splitlines()
+
+
+def _budget_summary() -> str:
+    """A summary line from its producer, tests/load/p95_budgets.py (stdlib only)."""
+    spec = importlib.util.spec_from_file_location(
+        "p95_budgets", _REPO_ROOT / "tests" / "load" / "p95_budgets.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    table = {
+        "budgets": {"GET /a": {"budget_ms": 150}, "GET /b": {"budget_ms": 150}},
+        "too_few_requests": {},
+    }
+    rows = {
+        "GET /a": module.Row(80, 2100),
+        "GET /b": module.Row(30, 20),
+        "GET /c": module.Row(3, 9),
+    }
+    return module.evaluate(table, rows).summary()
+
+
+BUDGET_LINE = _budget_summary()
+BUDGETS = BUDGET_LINE.removeprefix("p95 budgets: ")
+
+
+def _with_budget_line(text: str) -> list[str]:
+    """GREEN with `text` logged by the locustfile right before the load run's
+    `Shutting down` line (the OIDC run's comes first in the fixture)."""
+    shutdown = [i for i, line in enumerate(GREEN) if "Shutting down (exit code 0)" in line][-1]
+    logged = f"[2026-12-01 23:39:14,854] host/INFO/locustfile: {text}"
+    return GREEN[:shutdown] + [logged] + GREEN[shutdown:]
+
+
+def test_the_load_line_carries_the_p95_budget_summary_the_locustfile_logged():
+    assert BUDGETS.startswith("2 budgeted, 1 within, 1 over, 0 without requests;"), BUDGETS
+    lines = _with_budget_line(BUDGET_LINE)
+    text = summary(lines).splitlines()
+    assert f"{LOAD_LINE}; p95 budgets: {BUDGETS}" in text
+    assert OIDC_LOAD_LINE in text
+
+
+@pytest.mark.parametrize(
+    "logged",
+    [
+        "p95 over budget: GET /api/inventory/devices: p95 2100 ms, budget 150 ms (83 requests)",
+        "p95 budgets: cannot read the table p95_budgets.json: no such file",
+    ],
+)
+def test_other_p95_lines_leave_the_load_line_as_it_was(logged):
+    assert LOAD_LINE in summary(_with_budget_line(logged)).splitlines()
+
+
+def test_a_budget_line_after_the_shutdown_line_is_not_read():
+    shutdown = [i for i, line in enumerate(GREEN) if "Shutting down (exit code 0)" in line][-1]
+    late = f"[2026-12-01 23:39:14,856] host/INFO/locustfile: {BUDGET_LINE}"
+    lines = GREEN[: shutdown + 1] + [late] + GREEN[shutdown + 1 :]
+    assert LOAD_LINE in summary(lines).splitlines()
 
 
 def test_a_missing_percentile_table_keeps_the_request_figures():
@@ -3243,6 +3302,7 @@ HERD_TEST_OIDC_PORT := 5556
 OIDC_STACK_LOAD ?= 0
 OIDC_STACK_REDIRECT_URI := https://gate.invalid/api/auth/oidc/callback
 LOAD_HOST := https://gate.invalid
+HERD_LOAD_RESULTS_DIR := /tmp/herd-load-results-stub
 lab_start_failed = echo "$(1) did not start"
 """
 
