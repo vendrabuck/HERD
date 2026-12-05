@@ -158,7 +158,7 @@ def _patches(execute_fn, *, load=None, template=TEMPLATE_DATA, devices=None):
         return devices.get(str(device_id))
 
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(
@@ -536,7 +536,7 @@ async def test_a_reservation_whose_wiring_is_not_frozen_is_refused(frozen):
     device = AsyncMock(side_effect=AssertionError("no inventory read"))
     with ExitStack() as stack:
         _enter(stack, _patches(execute_fn))
-        stack.enter_context(patch("app.services.nats_consumer._fetch_device", new=device))
+        stack.enter_context(patch("app.services.wiring.upstream._fetch_device", new=device))
         with pytest.raises(WiringReservationNotFrozen):
             await redrive_pinned_releases(RES_ID, _db_session_factory())
 
@@ -667,7 +667,7 @@ async def test_a_second_call_inside_the_first_ones_drive_reports_in_progress(lay
     device = AsyncMock(side_effect=_device_read)
     with ExitStack() as stack:
         _enter(stack, _patches(execute_fn))
-        stack.enter_context(patch("app.services.nats_consumer._fetch_device", new=device))
+        stack.enter_context(patch("app.services.wiring.upstream._fetch_device", new=device))
         first = asyncio.create_task(redrive_pinned_releases(RES_ID, _db_session_factory()))
         try:
             assert await asyncio.to_thread(entered.wait, 30), "the first call never drove"
@@ -786,7 +786,7 @@ async def test_the_route_answers_503_when_an_inventory_read_fails():
 
     with ExitStack() as stack:
         _enter(stack, _patches(execute_fn))
-        stack.enter_context(patch("app.services.nats_consumer._fetch_device", new=failing))
+        stack.enter_context(patch("app.services.wiring.upstream._fetch_device", new=failing))
         stack.enter_context(
             patch.object(ex_router, "make_session_ctx_factory", _db_session_factory)
         )

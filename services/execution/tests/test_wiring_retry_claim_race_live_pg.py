@@ -349,7 +349,7 @@ def _patches(execute_fn, reservation_id: uuid.UUID):
         }
 
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device)),
+        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
         patch(
             "app.services.nats_consumer._fetch_template",
             new=AsyncMock(return_value=TEMPLATE_DATA),
@@ -872,7 +872,7 @@ async def test_a_load_failure_from_an_early_pass_must_not_rewrite_a_held_row(ses
 
         # Pass B: the switch is gone for it (only B fetches from here on; A fetched
         # before it entered the drive).
-        with patch("app.services.nats_consumer._fetch_device", new=AsyncMock(return_value=None)):
+        with patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(return_value=None)):
             await _reattempt_rows(
                 [early_row], _session_ctx(session_factory), WiringRowClaims(), set()
             )
