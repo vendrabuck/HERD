@@ -1884,8 +1884,22 @@ def _wrapper_rule() -> str:
     return rule + "\n" + "".join(f"\t{line}\n" for line in recipe)
 
 
+def _stack_trap() -> str:
+    """The real `everything` stack line's start, verbatim through its last `trap`
+    command, with the teardown sub-make renamed to the fake's `_down`: the tests below
+    run the gate's own traps, so a change to them is a change here."""
+    (line,) = [
+        line for line in recipe_lines(_MAKEFILE.read_text(), "everything") if " trap '" in line
+    ]
+    pieces = line.split("\n")
+    last = max(i for i, piece in enumerate(pieces) if " trap '" in f" {piece.lstrip(chr(9))}")
+    start = "\\\n\t".join(pieces[: last + 1])
+    assert "$(MAKE) _master-stack-down" in start, start
+    return start.replace("$(MAKE) _master-stack-down", "$(MAKE) _down")
+
+
 # The gate's shape: phase headers echoed by separate recipe lines and inside one stack
-# line whose trap (EXIT INT TERM, as the real one) runs a teardown sub-make, with
+# line whose traps (the real ones, read from the Makefile) run a teardown sub-make, with
 # `$(MAKE)` phases chained by `&&`. `ttyuser` changes the terminal's modes when stdin
 # is a terminal, as locust's headless run does; `slow` stands for a long phase.
 _FAKE_EVERYTHING = """
@@ -1903,7 +1917,7 @@ everything:
 \t@echo "=== Checking uv.lock is in sync (fails instead of rewriting it) ==="
 \t@echo ""
 \t@echo "=== Starting ephemeral stack for integration + e2e + load ==="
-\t@ok=0; trap 'if [ "$$ok" != 1 ]; then $(MAKE) _down; fi' EXIT INT TERM; \\
+\t{stack_trap} \\
 \t\techo "" && echo "=== Contract tests ===" && \\
 \t\t$(MAKE) ttyuser && \\
 \t\t$(MAKE) slow && \\
@@ -1952,7 +1966,9 @@ def make_dir(tmp_path, processes) -> Path:
     directory = tmp_path / "gate"
     (directory / "scripts").mkdir(parents=True)
     shutil.copy2(_SCRIPT_PATH, directory / "scripts" / "gate_summary.py")
-    (directory / "Makefile").write_text(_FAKE_EVERYTHING.format(wrapper=_wrapper_rule()))
+    (directory / "Makefile").write_text(
+        _FAKE_EVERYTHING.format(wrapper=_wrapper_rule(), stack_trap=_stack_trap())
+    )
     processes.env["TTYUSER"] = _TTYUSER
     return directory
 
@@ -2019,9 +2035,34 @@ def test_a_dry_run_of_the_real_recipe_prints_the_command_and_starts_nothing(make
     assert not (make_dir / "ran.marker").exists()
 
 
+def _running(token: str, *argv: str) -> bool:
+    """Whether a process of this test runs exactly `argv` (it has exec'd it)."""
+    wanted = b"".join(arg.encode() + b"\0" for arg in argv)
+    for pid in _marked_processes(token):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as cmdline:
+                if cmdline.read() == wanted:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _wait_for_the_slow_phase(processes: Processes, wait_for_output) -> None:
+    """Waits for `slow start`, then for the `sleep 300` that follows it. The recipe
+    shell prints `slow start` before it starts the sleep, and a signal sent in between
+    reaches no sleep: a SIGINT, which a `sh -c` shell catches, then stops nothing
+    until the sleep ends, and after any other signal the orphaned sleep holds the
+    output pipe open."""
+    wait_for_output("slow start")
+    wait_until(lambda: _running(processes.token, "sleep", "300"), "the slow phase's sleep")
+
+
 def _assert_stopped_at_once_with_its_teardown(text: str, head: str) -> None:
     # The long phase was cut short, the `&&` chain went no further, and the trap's
-    # teardown ran to its end (twice: the TERM or INT trap, then the EXIT trap).
+    # teardown ran to its end twice, once from the INT or TERM trap and once from the
+    # EXIT trap, and no third time (on a SIGTERM, make sends the stack line's shell a
+    # second one).
     assert "slow start" in text and "slow end" not in text
     assert "=== Integration tests ===" not in text
     assert text.count("teardown start") == text.count("teardown done") == 2, text
@@ -2035,15 +2076,17 @@ def _assert_stopped_at_once_with_its_teardown(text: str, head: str) -> None:
     assert rows["Integration tests"] == "not run"
 
 
+# A signal to the runner alone, the gate's exit status it ends with, and the head of
+# its summary.
+_RUNNER_SIGNALS = [
+    (signal.SIGTERM, 143, "signal 15, SIGTERM"),
+    (signal.SIGINT, 130, "signal 2, SIGINT"),
+    (signal.SIGHUP, 143, "signal 1, SIGHUP, sent to the gate as SIGTERM"),
+]
+
+
 @_needs_make
-@pytest.mark.parametrize(
-    ("signum", "status", "head"),
-    [
-        (signal.SIGTERM, 143, "signal 15, SIGTERM"),
-        (signal.SIGINT, 130, "signal 2, SIGINT"),
-        (signal.SIGHUP, 143, "signal 1, SIGHUP, sent to the gate as SIGTERM"),
-    ],
-)
+@pytest.mark.parametrize(("signum", "status", "head"), _RUNNER_SIGNALS)
 def test_a_signal_to_the_runner_alone_stops_the_whole_gate_at_once(
     processes, make_dir, signum, status, head
 ):
@@ -2052,8 +2095,46 @@ def test_a_signal_to_the_runner_alone_stops_the_whole_gate_at_once(
     # phase at once. The stack line traps INT and TERM, not HUP, so a hangup is sent
     # on as SIGTERM.
     run = processes.start(_runner("run", "--", *_make(make_dir, "everything", "SLOW=300")))
-    run.wait_for("slow start")
+    _wait_for_the_slow_phase(processes, run.wait_for)
     run.proc.send_signal(signum)
+    assert run.wait() == status
+    _assert_stopped_at_once_with_its_teardown(run.text(), head)
+
+
+def _parent(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            # The command name in parentheses may hold spaces; the parent pid is the
+            # second field after it.
+            return int(stat.read().rpartition(")")[2].split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+@_needs_make
+@pytest.mark.parametrize(("signum", "status", "head"), _RUNNER_SIGNALS)
+def test_a_late_second_sigterm_from_the_gate_s_make_runs_no_third_teardown(
+    processes, make_dir, signum, status, head
+):
+    # GNU make sends a SIGTERM it gets on to its running recipe's shell, so a SIGTERM
+    # to the gate's group reaches the stack line's shell twice: from the runner and
+    # from the gate's make. Mostly both land before the shell runs its trap and count
+    # as one; on a starved core make's can land after the shell has begun its trap,
+    # and a TERM trap that ran the teardown on each delivery then ran it a third time
+    # (once in CI). Holding the gate's make stopped until the teardown has started
+    # lands make's SIGTERM there every time (make sends SIGINT on to no child, so the
+    # SIGINT case runs the same steps with no second signal).
+    run = processes.start(
+        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=1"))
+    )
+    _wait_for_the_slow_phase(processes, run.wait_for)
+    (gate_make,) = [p for p in _marked_processes(processes.token) if _parent(p) == run.proc.pid]
+    os.kill(gate_make, signal.SIGSTOP)
+    try:
+        run.proc.send_signal(signum)
+        run.wait_for("teardown start")
+    finally:
+        os.kill(gate_make, signal.SIGCONT)
     assert run.wait() == status
     _assert_stopped_at_once_with_its_teardown(run.text(), head)
 
@@ -2079,7 +2160,7 @@ def test_sigquit_to_the_runner_alone_ends_the_gate_as_a_group_sigquit_ends_a_pla
         stderr=subprocess.STDOUT,
         preexec_fn=_no_core_files,
     )
-    plain.wait_for("slow start")
+    _wait_for_the_slow_phase(processes, plain.wait_for)
     os.killpg(plain.proc.pid, signal.SIGQUIT)
     plain_status = plain.wait()
     assert plain_status > 0
@@ -2096,7 +2177,7 @@ def test_sigquit_to_the_runner_alone_ends_the_gate_as_a_group_sigquit_ends_a_pla
         _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=0")),
         preexec_fn=_no_core_files,
     )
-    run.wait_for("slow start")
+    _wait_for_the_slow_phase(processes, run.wait_for)
     run.proc.send_signal(signal.SIGQUIT)
     assert run.wait() == plain_status
     text = run.text()
@@ -2120,7 +2201,7 @@ def test_the_documented_group_stop_of_a_detached_run_stops_the_gate_once_with_it
     run = processes.start(
         _make(make_dir, "everything-withsummary", "SLOW=300"), stderr=subprocess.STDOUT
     )
-    run.wait_for("slow start")
+    _wait_for_the_slow_phase(processes, run.wait_for)
     os.killpg(run.proc.pid, signal.SIGTERM)
     assert run.wait() == -signal.SIGTERM
     text = run.text()
@@ -2151,7 +2232,7 @@ def test_a_wrapper_log_is_summarized_from_the_gate_s_line_not_the_outer_make_s(
         stderr=subprocess.STDOUT,
         preexec_fn=_no_core_files,
     )
-    run.wait_for("slow start")
+    _wait_for_the_slow_phase(processes, run.wait_for)
     os.killpg(run.proc.pid, first)
     if len(signals) > 1:
         run.wait_for("teardown start")
@@ -2160,6 +2241,12 @@ def test_a_wrapper_log_is_summarized_from_the_gate_s_line_not_the_outer_make_s(
     text = run.text()
     expected = f"=== Gate summary: everything INTERRUPTED (signal {first}, {first.name}) during "
     assert _summary_of(text).startswith(expected), text
+    if len(signals) > 1:
+        # The SIGTERM cut the SIGINT trap's teardown short, and the TERM and EXIT
+        # traps ran it again to its end, once each: the second SIGTERM, from the
+        # gate's make, runs the TERM trap no second time.
+        assert text.count("teardown start") == 3 and text.count("teardown done") == 2, text
+        assert text.count("teardown start\nteardown done\n") == 2, text
     # The outer make's line names another signal or none, so reading it would differ.
     outer = re.findall(r"^make: \*\*\* \[Makefile:\d+: everything-withsummary\] (.+)$", text, re.M)
     assert len(outer) == 1, text
@@ -2173,7 +2260,7 @@ def test_a_repeated_signal_is_not_sent_on_so_it_cannot_cut_the_teardown_short(pr
     run = processes.start(
         _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=3"))
     )
-    run.wait_for("slow start")
+    _wait_for_the_slow_phase(processes, run.wait_for)
     run.proc.send_signal(signal.SIGTERM)
     run.wait_for("teardown start")
     run.proc.send_signal(signal.SIGTERM)
@@ -2233,8 +2320,12 @@ def test_ctrl_c_in_a_terminal_stops_a_foreground_run_and_the_gate_may_use_the_te
 
         # The gate ran `ttyuser` (it changed the terminal's modes and was not stopped
         # for it), then reached the long phase.
-        wait_until(lambda: "slow start" in text() or run.proc.poll() is not None, "slow start")
-        assert "tty modes set and restored" in text() and "slow start" in text(), text()
+        def wait_for_text(needle: str) -> None:
+            wait_until(lambda: needle in text() or run.proc.poll() is not None, repr(needle))
+            assert needle in text(), text()
+
+        _wait_for_the_slow_phase(processes, wait_for_text)
+        assert "tty modes set and restored" in text(), text()
         os.write(master, b"\x03")  # Ctrl-C: the terminal signals its foreground group
         assert run.wait() == -signal.SIGINT
         reader.join(DEADLINE)

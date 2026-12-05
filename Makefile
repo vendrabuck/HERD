@@ -362,7 +362,14 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 #     freshly-validated stack at the gateway URL, `make gateway-url`); `make gate-down` stops
 #     it, and the next gate run's gate-clean purges it anyway, so every gate
 #     is still born fresh. On failure the stack is torn down as before.
-# Everything stops on first failure; failure teardown is trapped.
+# Everything stops on first failure; failure teardown is trapped. On a SIGINT or a
+# SIGTERM the stack line tears down twice, once from that signal's trap and once from
+# its EXIT trap. The TERM trap tears down at most once (`term_seen`): a SIGTERM to
+# the gate's process group reaches the stack line's shell twice, from the signal and
+# from make, which sends a SIGTERM it gets on to its running recipe line (a SIGINT it
+# sends on to none), and when make's copy landed after the shell had begun its trap,
+# the TERM trap ran again and the stack was torn down a third time. The tests in
+# tests/unit/test_gate_summary.py run these traps.
 
 # Set EVERYTHING_LOAD=0 (or use everything-noload) to skip the locust load
 # test. The seed still runs (the stack left behind should be usable either
@@ -423,7 +430,8 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-image-lock
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e + load ==="
-	@ok=0; trap 'if [ "$$ok" != 1 ]; then $(MAKE) _master-stack-down; fi' EXIT INT TERM; \
+	@ok=0; trap 'if [ "$$ok" != 1 ]; then $(MAKE) _master-stack-down; fi' EXIT INT; \
+		trap 'if [ "$$ok" != 1 ] && [ "$$term_seen" != 1 ]; then term_seen=1; $(MAKE) _master-stack-down; fi' TERM; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		$(MAKE) _master-stack-up && \
 		$(MAKE) _master-wait-healthy && \
