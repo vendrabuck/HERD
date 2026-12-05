@@ -33,9 +33,9 @@ from herd_common.jetstream import (
     stop_durable_consumer,
 )
 
-# A backstop for a mutation that makes a task ignore its cancellation: the
-# loop's teardown would wait on it forever.
-pytestmark = pytest.mark.timeout(60)
+# A backstop for a task that ignores its cancellation, which the loop's teardown
+# would wait on forever: the thread method ends the run with a stack dump.
+pytestmark = pytest.mark.timeout(60, method="thread")
 
 _LOG = logging.getLogger("test.durable_consumer")
 _URL = "nats://herd-user:tok3n-value@broker:4222"
@@ -157,17 +157,21 @@ class _Connector:
 
 
 class _Sleeps:
-    """The injected retry sleep: records each wait and returns at once, or, from
-    call `block_from` on, blocks on an event the test never sets."""
+    """The injected retry sleep: records each wait and returns at once, or, at call
+    `block_at`, blocks on an event the test never sets. A call after that one
+    means the retry went on after the stop cancelled it, and raises, so that ends
+    the retry with an error the test sees instead of a hang."""
 
-    def __init__(self, block_from: int | None = None):
+    def __init__(self, block_at: int | None = None):
         self.waits: list[float] = []
-        self._block_from = block_from
+        self._block_at = block_at
         self.blocked = asyncio.Event()
 
     async def __call__(self, seconds):
         self.waits.append(seconds)
-        if self._block_from is not None and len(self.waits) >= self._block_from:
+        if self._block_at is not None and len(self.waits) > self._block_at:
+            raise AssertionError("the retry waited again after it was cancelled")
+        if self._block_at is not None and len(self.waits) == self._block_at:
             self.blocked.set()
             await asyncio.Event().wait()
         await asyncio.sleep(0)
@@ -677,7 +681,7 @@ async def test_an_attempt_that_makes_progress_restarts_the_backoff(monkeypatch):
 
 async def test_stop_during_a_retry_wait_returns_and_nothing_connects_after(monkeypatch):
     connector = _Connector(_Connection(_JetStream()), failures=[OSError()])
-    sleeps = _Sleeps(block_from=1)
+    sleeps = _Sleeps(block_at=1)
     app = _app()
 
     await _start(app, connector, monkeypatch, sleeps=sleeps)
@@ -687,6 +691,7 @@ async def test_stop_during_a_retry_wait_returns_and_nothing_connects_after(monke
     await _hang_guard(stop_durable_consumer(app, subscriptions=SUBSCRIPTIONS, log=_LOG))
 
     assert retry.cancelled()
+    assert sleeps.waits == [1]
     await asyncio.sleep(0)
     assert connector.urls == [_URL]
     assert not hasattr(app.state, "nats")
