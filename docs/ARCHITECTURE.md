@@ -54,7 +54,7 @@ See [ROLES.md](ROLES.md) for the endpoint-level matrix and [USER_GUIDE.md](USER_
 Two auth modes, picked per call site based on whether per-user RBAC needs to apply downstream:
 
 - **Forwarded user JWT** (`Authorization: Bearer {token}`): the downstream re-decodes and enforces RBAC / visibility. Example: inventory forwards the caller JWT to auth to resolve group memberships.
-- **Internal token** (`X-Internal-Token: {INTERNAL_API_TOKEN}`): shared secret, used for service-to-service calls with no user in the flow or for follow-up writes where the originating service already authenticated the user. Example: reservations flips device status in inventory via `POST /devices/{id}/status`.
+- **Internal token** (`X-Internal-Token: {INTERNAL_API_TOKEN}`): shared secret, used for service-to-service calls with no user in the flow or for follow-up writes where the originating service already authenticated the user. Example: reservations flips device status in inventory via `POST /devices/status/batch`, one all-or-nothing call per transition.
 
 Endpoints that accept internal tokens are named with suffixes like `/internal` or `/internal-download` so the mode is obvious at the call site.
 
@@ -66,7 +66,7 @@ Three patterns are in active use:
 2. **Fail-open (return None, callers treat as "don't restrict"):** visibility filters where blocking on an outage is worse than allowing through. Sites: `reservations._fetch_visible_device_ids` (the create and PATCH visibility pre-check only, where inventory's own batch device read already refuses an invisible device; the calendar no longer uses it, see Strict above) and `reservations.expiration` (which resolves exclusive device IDs via the best-effort `_fetch_devices_best_effort` and filters inline). `acl.auth_client.fetch_user_groups` is NOT in this set despite the similar shape: it returns `[]` on any non-200 or transport error, and every ACL check then evaluates against that empty group set, so an auth outage DENIES rather than allows (closed by default, the same posture as `herd_common.acl`).
 3. **Best-effort (log + swallow):** side-effect writes where the local state already moved forward. Sites: `reservations._update_device_statuses` (default), also called by `reservations.expiration`.
 
-A fourth opt-in **retry+raise** mode uses `herd_common.retry.retry_with_backoff`. Currently wrapped around `_update_device_statuses` on the reservation create path so a failed reservation lands in `FAILED` instead of silently drifting.
+A fourth opt-in **retry+raise** mode uses `herd_common.retry.retry_with_backoff`. Currently wrapped around `_reserve_attempt` (one `_update_device_statuses` call) on the reservation create path, so a failed reservation lands in `FAILED` instead of silently drifting, and on the PATCH hold of added devices; the scheduled activation and the release paths wrap `_update_device_statuses` directly. Each attempt is one all-or-nothing inventory batch, so a retry resends the same list and a failure never leaves part of it applied (#1351); whether any attempt may have applied it decides whether the `FAILED` row releases the devices (RES-HOLD-11).
 
 ## Event-driven flows (NATS JetStream)
 
