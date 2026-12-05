@@ -20,7 +20,11 @@ from app.schemas.topology import (
     TopologyUpdate,
     TopologyValidationResponse,
 )
-from app.services.canvas_nodes import redact_invisible_device_nodes, strip_device_nodes
+from app.services.canvas_nodes import (
+    canvas_save_projection,
+    redact_invisible_device_nodes,
+    strip_device_nodes,
+)
 from app.services.canvas_shape import require_readable_canvas
 from app.services.reservation_guard import assert_topology_deletable, find_blocking_reservations
 from app.services.topology_validation import run_full_topology_validation
@@ -204,9 +208,15 @@ async def update_topology(
     stripped_canvas_data = (
         None if body.canvas_data is None else strip_device_nodes(body.canvas_data)
     )
-    canvas_changed = (
-        stripped_canvas_data is not None and stripped_canvas_data != topology.canvas_data
-    )
+    # "Changed" is judged on the save projection (issue #1658): a canvas that
+    # differs from the stored one only in what the editor derives on load (a
+    # device's name and status from inventory, a line's path status, React
+    # Flow's view state, the layer tool) appends no version and never consults
+    # the edit lock. It is still written below, so the stored names and
+    # statuses stay current.
+    canvas_changed = stripped_canvas_data is not None and canvas_save_projection(
+        stripped_canvas_data
+    ) != canvas_save_projection(topology.canvas_data)
 
     # Reservation-scoped lock: a topology with a live reservation may only have
     # its wiring changed by the reservation owner (or an admin). This is what

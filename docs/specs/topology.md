@@ -145,11 +145,15 @@ writer's row lock.
   lock is a no-op. \
   Enforced in: `services/cabling/app/routes/forks.py` (`_load_fork`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_fork_mutating_routes_load_the_fork_row_for_update`); `services/cabling/tests/test_fork_restore_save_race_live_pg.py` (`test_save_holds_lock_so_a_racing_restore_waits_and_wins_last`, `test_restore_holds_lock_so_a_racing_save_consumes_the_fresh_marker`, `test_save_route_consumes_restore_committed_in_the_gap_live_pg`)
-- **TOPO-TVER-1.** A topology PUT whose stripped canvas differs from the stored one
-  appends a topology version (`name`, optional `description`, author id and name); a PUT
-  with the same canvas, with no canvas, or with only a name appends none. \
+- **TOPO-TVER-1.** A topology PUT whose canvas changed (TOPO-STRIP-4) appends a topology
+  version (`name`, optional `description`, author id and name) holding the stripped canvas
+  as sent, what the editor derived on load included; a PUT with the same canvas, with a
+  canvas that differs only in what TOPO-STRIP-4 leaves out, with no canvas, or with only a
+  name appends none. The version diff compares whole stored nodes and lines, so a node
+  whose device name or status moved between two versions is listed as modified
+  (TOPO-VER-3). \
   Enforced in: `services/cabling/app/routes/topologies.py` (`update_topology`) \
-  Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_first_save_creates_version_one`, `test_second_distinct_save_creates_version_two`, `test_identical_save_is_deduped`, `test_name_only_save_does_not_create_version`)
+  Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_first_save_creates_version_one`, `test_second_distinct_save_creates_version_two`, `test_identical_save_is_deduped`, `test_name_only_save_does_not_create_version`, `test_a_save_differing_only_in_load_derived_fields_appends_no_version`, `test_a_save_with_a_real_change_appends_a_version_holding_the_body`, `test_a_status_only_save_then_a_real_change_diffs_unprojected`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_save_after_a_device_rename_in_inventory_appends_no_version`)
 - **TOPO-TVER-2.** `POST /topologies` writes no version; clone, template instantiate, and
   an import that creates a topology each write version 1 with a fixed description
   (`Cloned from <name>`, `Instantiated from template <name>`, `Imported via bulk import`). \
@@ -530,13 +534,13 @@ anyone but that reservation's owner or an admin.
 - **TOPO-EDIT-3.** Every update sets `modified_by` to the caller and keeps `owner_name`. \
   Enforced in: `services/cabling/app/routes/topologies.py` (`update_topology`) \
   Pinned by: `services/cabling/tests/test_topologies.py` (`test_topology_modified_by_set_on_update`, `test_owner_name_preserved_on_update`)
-- **TOPO-EDIT-4.** When the canvas changes and the caller is not an admin, cabling asks
+- **TOPO-EDIT-4.** When the canvas changes (TOPO-STRIP-4) and the caller is not an admin, cabling asks
   reservations for every reservation on the topology; any `PENDING`,
   `PENDING_PROVISION`, or `ACTIVE` one owned by another user refuses the update with 409
   `{message, reservations: [{id, status, end_time}]}`. The caller's own reservations
   never block. \
   Enforced in: `services/cabling/app/routes/topologies.py` (`update_topology`); `services/cabling/app/services/reservation_guard.py` (`find_blocking_reservations`, `_BLOCKING_STATUSES`) \
-  Pinned by: `services/cabling/tests/test_topologies.py` (`test_update_topology_canvas_blocked_by_other_users_reservation`, `test_update_topology_canvas_allowed_for_reservation_owner`); `services/cabling/tests/test_route_handlers_direct.py` (`test_reservation_guard_filters_blocking_status`)
+  Pinned by: `services/cabling/tests/test_topologies.py` (`test_update_topology_canvas_blocked_by_other_users_reservation`, `test_update_topology_canvas_allowed_for_reservation_owner`, `test_a_load_derived_only_save_skips_the_lock_under_another_users_reservation`); `services/cabling/tests/test_route_handlers_direct.py` (`test_reservation_guard_filters_blocking_status`); `tests/integration/test_topology_delete_guard.py` (`test_owner_no_op_save_under_another_users_reservation_is_not_locked`)
 - **TOPO-EDIT-5.** Admins skip the lock, and a name-only or description-only update never
   consults it. \
   Enforced in: `services/cabling/app/routes/topologies.py` (`update_topology`) \
@@ -670,11 +674,27 @@ needs.
   rewritten. CSV export applies no strip but writes only names, ports, and layer. \
   Enforced in: `services/cabling/app/routes/topologies.py` (`get_topology`); `services/cabling/app/routes/versions.py` (`get_version`, `diff_versions`); `services/cabling/app/routes/forks.py` (`get_fork_internal`, `get_fork_version_internal`); `services/cabling/app/routes/templates.py` (`get_template`); `services/cabling/app/services/bulk_service.py` (`topology_to_record`) \
   Pinned by: `services/cabling/tests/test_device_node_field_data_scrub_http.py` (`test_topology_get_strips_a_dirty_row_without_rewriting_it`, `test_topology_version_get_strips_a_dirty_row_without_rewriting_it`, `test_topology_version_diff_strips_dirty_rows_on_both_sides`, `test_fork_get_strips_a_dirty_row_without_rewriting_it`, `test_fork_version_get_strips_a_dirty_row_without_rewriting_it`, `test_template_get_strips_a_dirty_row_without_rewriting_it`, `test_topology_export_json_and_csv_scrub_field_data`)
-- **TOPO-STRIP-4.** A topology PUT judges "the canvas changed" on the stripped canvas, so
-  a PUT that differs only in a device key outside the allowlist appends no version and
-  never consults the edit lock. \
-  Enforced in: `services/cabling/app/routes/topologies.py` (`update_topology`) \
-  Pinned by: none
+- **TOPO-STRIP-4.** A topology PUT and an import update judge "the canvas changed" by
+  comparing the save projection of the stripped canvas sent with that of the stored one
+  (issue #1658), so a canvas that differs only in a device key outside the allowlist, or
+  only in what the editor writes from inventory, the path check, React Flow, or its
+  layer tool, appends no version and never consults the edit lock, and is still stored
+  as sent. The projection drops the top-level `selectedEdgeLayer` and `viewport`;
+  `selected`, `dragging`, `resizing`, `measured`, `width`, and `height` on every node,
+  and `selected`, `animated`, `style`, and `zIndex` on every line; `pathValid` and
+  `pathHopCount` from a line's `data`; and, on a node the editor's load hydrates (a device
+  node whose `data.device.id` is a non-empty string), `name`, `topology_type`,
+  `connection_type`, `status`, `template_name`, and `template_icon` from `data.device`,
+  `label` and `topologyType` from `data`, and a `type` that is absent, null, or
+  `deviceNode`. Everything else counts: a node added, removed, reordered, or moved by any
+  amount, its id, `data.device.id` and `role`, `data.l3`, `isProposal`, any other `type`,
+  a network element's `data.element`, a line added or removed, and its id, endpoints,
+  handles, `type`, layer, port ids and names, `portsCabled`, and `isProposal`. A node the
+  load does not hydrate keeps every field. A repository-root test holds each dropped list
+  equal to the frontend code that writes it (`PERSISTABLE_DEVICE_KEYS`, `hydrateCanvasNodes`,
+  `updateEdgePathStatuses`, `NODE_VIEW_FIELDS`, `EDGE_VIEW_FIELDS`, `persistableCanvasOf`). \
+  Enforced in: `services/cabling/app/services/canvas_nodes.py` (`canvas_save_projection`, `LOAD_DERIVED_DEVICE_KEYS`, `LOAD_DERIVED_DEVICE_NODE_DATA_KEYS`, `LOAD_DERIVED_DEVICE_NODE_TYPE`, `PATH_CHECK_EDGE_DATA_KEYS`, `NODE_VIEW_KEYS`, `EDGE_VIEW_KEYS`, `EDITOR_VIEW_CANVAS_KEYS`); `services/cabling/app/routes/topologies.py` (`update_topology`); `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
+  Pinned by: `services/cabling/tests/test_canvas_save_projection.py` (`test_a_dropped_field_alone_leaves_the_projection_equal`, `test_every_dropped_field_together_leaves_the_projection_equal`, `test_a_kept_field_alone_makes_the_projection_differ`, `test_a_kept_field_with_every_dropped_field_still_differs`, `test_each_dropped_field_with_a_real_change_still_differs`, `test_key_order_does_not_count`, `test_drops_exactly_the_listed_fields_and_keeps_the_rest`, `test_load_derived_device_keys_are_the_allowlist_but_id_and_role`, `test_a_node_the_load_does_not_hydrate_keeps_every_field`, `test_a_device_node_with_no_type_is_hydrated_and_compares_equal_to_a_typed_one`, `test_a_canvas_of_any_shape_projects_without_raising_and_is_kept`, `test_does_not_mutate_input`, `test_idempotent`); `tests/unit/test_canvas_save_projection_parity.py` (`test_device_keys_dropped_are_the_keys_a_save_sends_but_id`, `test_node_type_and_data_keys_dropped_are_what_hydration_writes`, `test_edge_data_keys_dropped_are_what_the_path_check_writes`, `test_view_keys_dropped_are_the_view_fields_a_save_strips`, `test_top_level_keys_a_save_sends_beside_nodes_and_edges_are_dropped`); `frontend/src/test/api/inventory.test.tsx` (`hydration writes type on the node and device, label, and topologyType on its data, and nothing else (issue #1658)`); `frontend/src/test/stores/topologyStore.test.ts` (`updateEdgePathStatuses writes pathValid and pathHopCount on the line's data and nothing else (issue #1658)`); `services/cabling/tests/test_topology_versions.py` (`test_a_save_differing_only_in_load_derived_fields_appends_no_version`)
 - **TOPO-STRIP-5.** Migration 0013 scrubs every stored canvas in the five canvas tables
   with a frozen copy of the allowlist, which a test holds equal to the live set. \
   Enforced in: `services/cabling/migrations/versions/0013_scrub_device_node_field_data.py` (`upgrade`) \
@@ -1303,15 +1323,16 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_NOT_OWNED_TOPOLOGY_REASON`) \
   Pinned by: `services/cabling/tests/test_bulk.py` (`test_cross_owner_update_rejected_for_nonadmin`, `test_cross_owner_update_succeeds_for_admin`, `test_self_update_succeeds_for_nonadmin`, `test_ownership_gate_precedes_reservation_lock`, `test_dry_run_reports_cross_owner_rejection_identically`)
 - **TOPO-BULK-16.** An update whose canvas equals the stored one is reported `update`
-  with no write and no version; a changed canvas is written with a version described
-  `Updated via bulk import`. \
+  with no write and no version; one that differs only in what TOPO-STRIP-4 leaves out is
+  reported `update` and written with no version and no lock lookup; a changed canvas
+  (TOPO-STRIP-4) is written with a version described `Updated via bulk import`. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_reimport_identical_is_noop_update`, `test_reimport_changed_canvas_updates_in_place`)
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_reimport_identical_is_noop_update`, `test_reimport_changed_canvas_updates_in_place`, `test_reimport_differing_only_in_load_derived_fields_skips_version_and_lock`, `test_reimport_with_a_real_change_beside_load_derived_fields_appends_a_version`)
 - **TOPO-BULK-17.** A non-admin's changed canvas on a topology another user's live
   reservation references is rejected with the pinned lock reason; the caller's own
   reservation does not block, admins skip the check, and the lookup fails open. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_LOCKED_TOPOLOGY_REASON`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_update_blocked_by_other_users_active_reservation`, `test_update_allowed_when_reservation_is_own`, `test_admin_bypasses_reservation_lock`)
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_update_blocked_by_other_users_active_reservation`, `test_update_allowed_when_reservation_is_own`, `test_admin_bypasses_reservation_lock`, `test_reimport_with_a_real_change_beside_load_derived_fields_is_still_locked`)
 - **TOPO-BULK-18.** Each row commits on its own; any other error rejects only that row,
   rolled back, and the batch continues; the report counts `created`, `updated`,
   `skipped`, and `rejected`. A row whose handling raised something other than an
@@ -1593,17 +1614,15 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   differ only in view state are sent byte-equal, so a Save after only selecting, a drag
   that ends exactly where it began, or a re-measure sends what the Save before it sent
   (unless the path check answered differently in between), and cabling appends no version
-  for it (TOPO-TVER-1). A Save that changed nothing on the canvas appends no version only
-  when what it sends equals the stored canvas. It sends each device's fields as inventory
-  answered the load that put the canvas on screen (its name and status among them) and
-  each line's path status as the path check last answered, so a Save after a device was
-  renamed or changed status, or after a line's path status changed, since the stored save
-  appends a version. A stored canvas this editor did not write (an API create, an import,
-  a raw PUT) can differ from what the editor sends, which never carries a `viewport` key
-  and always carries `selectedEdgeLayer`, so its first Save from the editor can append one.
-  A topology last saved from the editor before this rule holds React Flow's `measured` on
-  its rendered nodes, so its next Save differs from the stored canvas and appends one
-  version even when nothing else changed (issue #1655). \
+  for it (TOPO-TVER-1). A Save sends each device's fields as inventory answered the load
+  that put the canvas on screen (its name and status among them) and each line's path
+  status as the path check last answered; cabling leaves those, the layer tool, a
+  `viewport`, a `type` the load gave a device node, and React Flow's view state out when it
+  judges whether the canvas changed (TOPO-STRIP-4, issue #1658). So a Save that changed
+  nothing on the canvas appends no version and takes no edit lock, also after a device was
+  renamed or changed status in inventory, after a line's path status changed, on a canvas
+  an API create, an import, or a raw PUT wrote, and on one saved from the editor before
+  this rule with `measured` on its nodes; the stored canvas then takes the fields it sent. \
   Enforced in: `frontend/src/lib/canvasPersist.ts` (`persistableCanvasOf`, `stripTransientNodeFields`, `stripTransientEdgeFields`, `NODE_VIEW_FIELDS`, `EDGE_VIEW_FIELDS`); `frontend/src/pages/TopologyEditorPage.tsx` (`persistableCanvas`, `strippedEdges`) \
   Pinned by: `frontend/src/test/lib/canvasPersist.test.ts` (`stripTransientNodeFields (issue #1655)`, `stripTransientEdgeFields`, `persistableCanvasOf: the canvas a Save sends (issue #1655)`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a Save sends no React Flow view field on any node or line, and the saved canvas reads clean when opened again (issue #1655)`, `a Save after only selecting, dragging a node back, and a re-measure sends the same canvas as the Save before it (issue #1655)`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`the fork autosave and the fork save send no React Flow view field on a node or a line (issue #1655)`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_save_that_only_follows_a_selection_appends_no_version`); `tests/e2e/test_topology_keyboard_building_playwright.py` (`test_keyboard_only_add_two_devices_connect_and_save`)
 - **TOPO-UI-8.** After a save, when the canvas carries routing intent, the editor
@@ -2516,6 +2535,4 @@ None at present.
 - TOPO-CONN-11: deleting a connection that a live fork's wiring uses.
 - TOPO-VAL-14: `l3=0` on the internal validate skipping the routing pass (reservations
   pins that it sends `l3=0`; nothing in cabling pins the skip).
-- TOPO-STRIP-4: a PUT differing only in a non-allowlisted device key appending no
-  version.
 - TOPO-TMPL-9: instantiate not checking assigned device ids.

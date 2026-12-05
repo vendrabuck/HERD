@@ -542,6 +542,86 @@ async def test_reimport_identical_is_noop_update(admin_client):
     assert await _count_versions() == 1
 
 
+def _canvas_with_names_as_loaded():
+    """`_canvas_with_names` with everything the editor derives on load changed
+    (issue #1658): a device status and type from inventory, a label, a line's path
+    status, view state, the layer tool, and a viewport. Nothing a user edits."""
+    canvas = _canvas_with_names()
+    first = canvas["nodes"][0]
+    first["type"] = "deviceNode"
+    first["measured"] = {"width": 120, "height": 60}
+    first["data"]["device"]["status"] = "RESERVED"
+    first["data"]["label"] = "switch-a (renamed label)"
+    first["data"]["topologyType"] = "PHYSICAL"
+    canvas["edges"][0]["data"].update(pathValid=False, pathHopCount=2)
+    canvas["selectedEdgeLayer"] = "L3"
+    canvas["viewport"] = {"x": 0, "y": 0, "zoom": 1}
+    return canvas
+
+
+@pytest.mark.asyncio
+async def test_reimport_differing_only_in_load_derived_fields_skips_version_and_lock(user_client):
+    """TOPO-BULK-16, issue #1658: a non-admin re-import whose canvas differs from
+    the stored one only in load-derived fields is an `update` with no version and
+    no lock lookup, even while another user's live reservation holds the topology,
+    and the import's canvas is stored (option 1a)."""
+    await _seed_connection()
+    loaded = _canvas_with_names_as_loaded()
+    other = {"id": str(uuid.uuid4()), "status": "ACTIVE", "user_id": str(uuid.uuid4())}
+    with _resolver({"switch-a": DEV_A, "switch-b": DEV_B}):
+        await _import_json(user_client, [{"name": "RT", "canvas": _canvas_with_names()}])
+        with _blocking([other]) as lookup:
+            resp = await _import_json(user_client, [{"name": "RT", "canvas": loaded}])
+            lookup.assert_not_called()
+    report = resp.json()
+    assert (report["updated"], report["rejected"], report["created"]) == (1, 0, 0)
+    assert await _count_versions() == 1
+    listing = (await user_client.get("/topologies")).json()["items"]
+    tid = next(t["id"] for t in listing if t["name"] == "RT")
+    stored = (await user_client.get(f"/topologies/{tid}")).json()["canvas_data"]
+    assert stored["nodes"][0]["data"]["device"] == {
+        "name": "switch-a",
+        "status": "RESERVED",
+        "id": DEV_A,
+    }
+    assert stored["edges"][0]["data"]["pathValid"] is False
+    assert stored["selectedEdgeLayer"] == "L3"
+
+
+@pytest.mark.asyncio
+async def test_reimport_with_a_real_change_beside_load_derived_fields_is_still_locked(
+    user_client,
+):
+    """The same re-import with one line removed rewires the topology, so the lock
+    is consulted and another user's live reservation rejects it (TOPO-BULK-17)."""
+    await _seed_connection()
+    loaded = _canvas_with_names_as_loaded()
+    loaded["edges"] = []
+    other = {"id": str(uuid.uuid4()), "status": "ACTIVE", "user_id": str(uuid.uuid4())}
+    with _resolver({"switch-a": DEV_A, "switch-b": DEV_B}):
+        await _import_json(user_client, [{"name": "RT", "canvas": _canvas_with_names()}])
+        with _blocking([other]) as lookup:
+            resp = await _import_json(user_client, [{"name": "RT", "canvas": loaded}])
+            lookup.assert_awaited_once()
+    report = resp.json()
+    assert (report["updated"], report["rejected"]) == (0, 1)
+    assert await _count_versions() == 1
+
+
+@pytest.mark.asyncio
+async def test_reimport_with_a_real_change_beside_load_derived_fields_appends_a_version(
+    admin_client,
+):
+    await _seed_connection()
+    loaded = _canvas_with_names_as_loaded()
+    loaded["nodes"][1]["position"] = {"x": 5, "y": 5}
+    with _resolver({"switch-a": DEV_A, "switch-b": DEV_B}):
+        await _import_json(admin_client, [{"name": "RT", "canvas": _canvas_with_names()}])
+        resp = await _import_json(admin_client, [{"name": "RT", "canvas": loaded}])
+    assert resp.json()["updated"] == 1
+    assert await _count_versions() == 2
+
+
 @pytest.mark.asyncio
 async def test_dry_run_update_writes_nothing(admin_client):
     await _seed_connection()

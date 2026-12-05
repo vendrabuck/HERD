@@ -15,6 +15,10 @@ so cabling's `update_topology` finds it unchanged, TOPO-TVER-1), and the stored
 canvas holds no view field. Each Save is anchored on its own PUT response, then
 the version list is read back through the API.
 
+Save after an inventory rename (#1658): the second Save sends the device's new
+name, which cabling's save projection does not count as a change, so it appends
+no version and the stored canvas carries the new name.
+
 An inventory batch that never answers (#1659): every inventory batch call is
 held with `page.route` and never answered. The editor aborts it at its own bound
 (`HYDRATION_TIMEOUT_MS`, 15 s) and goes on with the stored data, so the first
@@ -176,6 +180,46 @@ def test_a_save_that_only_follows_a_selection_appends_no_version(pw_page, device
         for node in stored["nodes"]:
             leaked = sorted(NODE_VIEW_FIELDS & set(node))
             assert not leaked, (node["id"], leaked)
+    finally:
+        cleanup.close()
+
+
+def test_a_save_after_a_device_rename_in_inventory_appends_no_version(pw_page, device_pair):
+    """Issue #1658: Save, rename device A in inventory, open the topology again, and
+    Save without touching the canvas. The second Save sends A's new name (the load
+    refreshed it), which cabling's save projection does not count as a change: no
+    version is appended (TOPO-TVER-1), and the new name is stored (TOPO-STRIP-4)."""
+    api = device_pair.api
+    a, b = device_pair.a, device_pair.b
+    canvas = {"nodes": [device_node("n-a", a, 0, 0), device_node("n-b", b, 400, 0)], "edges": []}
+
+    cleanup = Cleanup(api)
+    try:
+        topology_id = cleanup.topology(
+            f"e2e-pw-rename-save-{int(time.time() * 1000)}", canvas=canvas
+        )
+        pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+        wait_canvas_ready(pw_page)
+        expect(pw_page.get_by_role("group", name=f"Device {a.name}", exact=True)).to_be_visible(
+            timeout=WAIT_MS
+        )
+        _save(pw_page, topology_id)
+        baseline = [v["version_number"] for v in _versions(api, topology_id)]
+
+        new_name = f"{a.name}-renamed"
+        api.call("PUT", f"/inventory/devices/{a.id}", json={"name": new_name})
+        pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+        wait_canvas_ready(pw_page)
+        expect(pw_page.get_by_role("group", name=f"Device {new_name}", exact=True)).to_be_visible(
+            timeout=WAIT_MS
+        )
+        _save(pw_page, topology_id)
+
+        assert [v["version_number"] for v in _versions(api, topology_id)] == baseline
+        stored = api.call("GET", f"/cabling/topologies/{topology_id}").json()["canvas_data"]
+        stored_a = next(n for n in stored["nodes"] if n["id"] == "n-a")
+        assert stored_a["data"]["device"]["name"] == new_name, stored_a
+        assert stored_a["data"]["label"] == new_name, stored_a
     finally:
         cleanup.close()
 

@@ -8,6 +8,11 @@ reservation does not block, and the 403 for a non-owner comes before the
 lookup. The fail-closed 503 needs reservations down, so it is pinned by the
 cabling unit suite (tests/test_topology_delete_guard.py) rather than here.
 
+The same live reservation drives the canvas edit lock (TOPO-EDIT-4, issue #1658): a
+non-admin owner's Save that differs from the stored canvas only in what the editor
+derives on load (the device status the booking set, a line's path status) is not a
+canvas change, so it is not locked and appends no version; a moved node still is.
+
 Requires a running HERD stack. Self-seeds via the conftest fixtures; every
 reservation is cancelled and every topology deleted in try/finally.
 """
@@ -147,6 +152,108 @@ async def test_non_owner_gets_403_not_the_reservation_ids(admin_client, user_cli
         resp = await user_client.delete(f"/cabling/topologies/{topology_id}")
         assert resp.status_code == 403, f"expected 403, got {resp.status_code}: {resp.text}"
         assert reservation_id not in resp.text
+    finally:
+        if reservation_id:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        await delete_topology_checked(admin_client, topology_id)
+
+
+RESERVED_POLL_SECONDS = 20
+
+
+async def _wait_device_status(client, device_id: str, wanted: str) -> str:
+    deadline = time.monotonic() + RESERVED_POLL_SECONDS
+    status = None
+    while time.monotonic() < deadline:
+        resp = await client.get(f"/inventory/devices/{device_id}")
+        resp.raise_for_status()
+        status = resp.json()["status"]
+        if status == wanted:
+            return status
+        await asyncio.sleep(0.5)
+    return status
+
+
+def _editor_canvas(device: dict, *, x: int = 0, path_valid: bool = True) -> dict:
+    """The canvas the editor saves for one device node and one line, carrying the
+    device's fields as inventory answered and the line's path status."""
+    return {
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "deviceNode",
+                "position": {"x": x, "y": 0},
+                "data": {
+                    "device": {
+                        "id": device["id"],
+                        "name": device["name"],
+                        "topology_type": device["topology_type"],
+                        "status": device["status"],
+                    },
+                    "label": device["name"],
+                    "topologyType": device["topology_type"],
+                },
+            },
+            {"id": "n2", "position": {"x": 300, "y": 0}, "data": {}},
+        ],
+        "edges": [
+            {
+                "id": "e1",
+                "source": "n1",
+                "target": "n2",
+                "data": {"layer": "L1", "pathValid": path_valid, "pathHopCount": 1},
+            }
+        ],
+        "selectedEdgeLayer": "L2",
+    }
+
+
+async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
+    admin_client, user_client, fresh_device
+):
+    """Issue #1658 (TOPO-EDIT-4, TOPO-TVER-1): a non-admin owner saved a topology;
+    another user's live reservation then set its device RESERVED in inventory. The
+    owner's Save with the fresh status and a new path status, and nothing else
+    changed, is 200 with no new version; a Save that moves a node is still 409."""
+    create = await user_client.post(
+        "/cabling/topologies", json={"name": f"int-topo-noop-{uuid.uuid4().hex[:8]}"}
+    )
+    create.raise_for_status()
+    topology_id = create.json()["id"]
+    reservation_id = None
+    try:
+        first = await user_client.put(
+            f"/cabling/topologies/{topology_id}",
+            json={"canvas_data": _editor_canvas(fresh_device)},
+        )
+        assert first.status_code == 200, first.text
+
+        reservation = await _reserve(
+            admin_client, fresh_device["id"], topology_id, starts_in=timedelta(0)
+        )
+        reservation_id = reservation["id"]
+        assert await _wait_active(admin_client, reservation_id) == "ACTIVE"
+        assert await _wait_device_status(admin_client, fresh_device["id"], "RESERVED") == "RESERVED"
+        fresh = (await admin_client.get(f"/inventory/devices/{fresh_device['id']}")).json()
+
+        no_op = _editor_canvas(fresh, path_valid=False)
+        resp = await user_client.put(
+            f"/cabling/topologies/{topology_id}", json={"canvas_data": no_op}
+        )
+        assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
+        assert resp.json()["canvas_data"] == no_op
+        versions = await user_client.get(f"/cabling/topologies/{topology_id}/versions")
+        versions.raise_for_status()
+        assert versions.json()["total"] == 1
+
+        moved = await user_client.put(
+            f"/cabling/topologies/{topology_id}",
+            json={"canvas_data": _editor_canvas(fresh, x=40, path_valid=False)},
+        )
+        assert moved.status_code == 409, f"expected 409, got {moved.status_code}: {moved.text}"
+        assert [r["id"] for r in moved.json()["detail"]["reservations"]] == [reservation_id]
+        versions = await user_client.get(f"/cabling/topologies/{topology_id}/versions")
+        assert versions.json()["total"] == 1
     finally:
         if reservation_id:
             await admin_client.delete(f"/reservations/{reservation_id}")

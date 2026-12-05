@@ -69,7 +69,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.topology import Topology, TopologyVersion
 from app.schemas._types import NAME_MAX_LENGTH
 from app.schemas.bulk import BulkImportReport, RowResult
-from app.services.canvas_nodes import redact_invisible_device_nodes, strip_device_nodes
+from app.services.canvas_nodes import (
+    canvas_save_projection,
+    redact_invisible_device_nodes,
+    strip_device_nodes,
+)
 from app.services.canvas_shape import canvas_problem, stored_canvas_readable
 from app.services.device_resolver import resolve_device_names
 from app.services.reservation_guard import find_blocking_reservations
@@ -727,8 +731,15 @@ async def _import_topology_rows(
             # Update path. Only a canvas that actually differs rewires the
             # topology, so a byte-identical re-import is a no-op update (no new
             # version row, no lock check needed), and the reservation-lock guard
-            # only runs when the wiring would change.
-            canvas_changed = rewritten != (existing.canvas_data or {"nodes": [], "edges": []})
+            # only runs when the wiring would change. "Differs" is judged on the
+            # save projection, as the topology PUT judges it (issue #1658): a
+            # canvas that differs only in what the editor derives on load (a
+            # device's name and status, a line's path status, view state) is
+            # written below with no version and no lock check.
+            stored_canvas = existing.canvas_data or {"nodes": [], "edges": []}
+            canvas_changed = canvas_save_projection(rewritten) != canvas_save_projection(
+                stored_canvas
+            )
             if canvas_changed and not is_admin:
                 # Reservation-scoped lock, mirroring PUT /topologies/{id}: a
                 # topology held by another user's active reservation must not be
@@ -761,6 +772,10 @@ async def _import_topology_rows(
                 # constraint; commit_with_new_version serializes concurrent
                 # writers rather than risking a raw IntegrityError 500.
                 await commit_with_new_version(db, existing, snapshot)
+            elif rewritten != stored_canvas:
+                existing.canvas_data = rewritten
+                existing.modified_by = actor_id
+                await db.commit()
             report.rows.append(RowResult(row=index, action="update", identity=name))
         except HTTPException as exc:
             await db.rollback()

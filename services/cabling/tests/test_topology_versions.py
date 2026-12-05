@@ -601,3 +601,217 @@ async def test_commit_with_new_version_exhausts_retries_and_raises(user_client):
                 await commit_with_new_version(session, topology, snapshot)
 
         assert attempts["n"] == vs._MAX_ALLOCATE_RETRIES
+
+
+# Issue #1658: a save is judged on the save projection (TOPO-TVER-1, TOPO-STRIP-4).
+# A second PUT that differs from the first only in what the editor derives on load
+# appends no version and is still stored; one that differs anywhere else appends one.
+
+_DEV_A = "11111111-1111-1111-1111-111111111111"
+_DEV_B = "22222222-2222-2222-2222-222222222222"
+
+
+def _editor_canvas() -> dict:
+    """A canvas as the editor's Save sends it: two hydrated device nodes, a
+    network element, a line with its path status, and the layer tool."""
+    return {
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "deviceNode",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "device": {
+                        "id": _DEV_A,
+                        "name": "leaf-a",
+                        "topology_type": "PHYSICAL",
+                        "connection_type": "Layer 3 Switch",
+                        "status": "AVAILABLE",
+                        "template_name": "Generic Switch",
+                        "template_icon": "switch.svg",
+                    },
+                    "label": "leaf-a",
+                    "topologyType": "PHYSICAL",
+                },
+            },
+            {
+                "id": "n2",
+                "type": "deviceNode",
+                "position": {"x": 300, "y": 0},
+                "data": {
+                    "device": {"id": _DEV_B, "name": "leaf-b", "status": "AVAILABLE"},
+                    "label": "leaf-b",
+                    "topologyType": "PHYSICAL",
+                },
+            },
+            {
+                "id": "el",
+                "type": "networkElementNode",
+                "position": {"x": 150, "y": 200},
+                "data": {"element": {"id": "el-1", "element_type": "vlan_segment", "label": "V10"}},
+            },
+        ],
+        "edges": [
+            {
+                "id": "e1",
+                "source": "n1",
+                "target": "n2",
+                "data": {
+                    "layer": "L1",
+                    "source_port_name": "eth1",
+                    "target_port_name": "eth2",
+                    "pathValid": True,
+                    "pathHopCount": 1,
+                },
+            }
+        ],
+        "selectedEdgeLayer": "L2",
+    }
+
+
+def _n1(canvas: dict) -> dict:
+    return canvas["nodes"][0]
+
+
+def _e1(canvas: dict) -> dict:
+    return canvas["edges"][0]
+
+
+_LOAD_DERIVED_EDITS = {
+    "device name (a rename in inventory)": lambda c: _n1(c)["data"]["device"].update(
+        name="leaf-a-renamed"
+    ),
+    "device status": lambda c: _n1(c)["data"]["device"].update(status="RESERVED"),
+    "device topology_type": lambda c: _n1(c)["data"]["device"].update(topology_type="CLOUD"),
+    "device connection_type": lambda c: _n1(c)["data"]["device"].update(connection_type="L2"),
+    "device template_name": lambda c: _n1(c)["data"]["device"].update(template_name="Other"),
+    "device template_icon": lambda c: _n1(c)["data"]["device"].update(template_icon="x.svg"),
+    "node label": lambda c: _n1(c)["data"].update(label="leaf-a-renamed"),
+    "node topologyType": lambda c: _n1(c)["data"].update(topologyType="CLOUD"),
+    "node type on a stored node that had none": lambda c: _n1(c).pop("type"),
+    "line pathValid": lambda c: _e1(c)["data"].update(pathValid=False),
+    "line pathHopCount": lambda c: _e1(c)["data"].update(pathHopCount=3),
+    "node view state (measured)": lambda c: _n1(c).update(measured={"width": 1, "height": 2}),
+    "line view state (selected)": lambda c: _e1(c).update(selected=True),
+    "selected layer": lambda c: c.update(selectedEdgeLayer="L3"),
+    "viewport": lambda c: c.update(viewport={"x": 1, "y": 2, "zoom": 1.5}),
+}
+
+
+def _all_load_derived(canvas: dict) -> None:
+    for edit in _LOAD_DERIVED_EDITS.values():
+        edit(canvas)
+
+
+_REAL_EDITS = {
+    "node moved": lambda c: _n1(c).update(position={"x": 0, "y": 50}),
+    "node added": lambda c: c["nodes"].append(
+        {"id": "n3", "position": {"x": 9, "y": 9}, "data": {"device": {"id": _DEV_B}}}
+    ),
+    "node removed": lambda c: c["nodes"].pop(1),
+    "edge removed": lambda c: c["edges"].pop(0),
+    "port changed": lambda c: _e1(c)["data"].update(source_port_name="eth9"),
+    "layer changed": lambda c: _e1(c)["data"].update(layer="L2"),
+    "device swapped": lambda c: _n1(c)["data"]["device"].update(id=_DEV_B),
+    "element renamed by the user": lambda c: c["nodes"][2]["data"]["element"].update(label="V20"),
+    "route added": lambda c: _n1(c)["data"].update(
+        l3={"routes": [{"destination": "10.0.0.0/24", "interface": "eth1"}]}
+    ),
+}
+
+
+def _edited(*edits) -> dict:
+    canvas = _editor_canvas()
+    for edit in edits:
+        edit(canvas)
+    return canvas
+
+
+_ONLY_LOAD_DERIVED = [
+    *[(label, (edit,)) for label, edit in _LOAD_DERIVED_EDITS.items()],
+    ("every load-derived field together", (_all_load_derived,)),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "edits"), _ONLY_LOAD_DERIVED, ids=[label for label, _ in _ONLY_LOAD_DERIVED]
+)
+async def test_a_save_differing_only_in_load_derived_fields_appends_no_version(
+    user_client, label, edits
+):
+    topology_id = await _make_topology(user_client)
+    await _save_canvas(user_client, topology_id, _editor_canvas())
+    second = _edited(*edits)
+    assert second != _editor_canvas()
+
+    answered = await _save_canvas(user_client, topology_id, second)
+
+    assert await _count_versions(topology_id) == 1
+    # Option 1a: the body is still stored (and answered), so fresh names and
+    # statuses land in the stored canvas without a version.
+    assert answered["canvas_data"] == second
+    stored = (await user_client.get(f"/topologies/{topology_id}")).json()["canvas_data"]
+    assert stored == second
+    # The one version keeps the first body: nothing rewrote it.
+    listing = (await user_client.get(f"/topologies/{topology_id}/versions")).json()
+    version_id = listing["items"][0]["id"]
+    v1 = (await user_client.get(f"/topologies/{topology_id}/versions/{version_id}")).json()
+    assert v1["canvas_data"] == _editor_canvas()
+
+
+_REAL_CASES = [
+    *[(label, (edit,)) for label, edit in _REAL_EDITS.items()],
+    *[
+        (f"{label} with every load-derived field", (_all_load_derived, edit))
+        for label, edit in _REAL_EDITS.items()
+    ],
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("label", "edits"), _REAL_CASES, ids=[label for label, _ in _REAL_CASES])
+async def test_a_save_with_a_real_change_appends_a_version_holding_the_body(
+    user_client, label, edits
+):
+    topology_id = await _make_topology(user_client)
+    await _save_canvas(user_client, topology_id, _editor_canvas())
+    second = _edited(*edits)
+
+    await _save_canvas(user_client, topology_id, second, description="real")
+
+    assert await _count_versions(topology_id) == 2
+    listing = (await user_client.get(f"/topologies/{topology_id}/versions")).json()
+    newest = listing["items"][0]
+    assert newest["version_number"] == 2
+    assert newest["description"] == "real"
+    v2 = (await user_client.get(f"/topologies/{topology_id}/versions/{newest['id']}")).json()
+    # The snapshot is the body as sent, load-derived fields included (unprojected).
+    assert v2["canvas_data"] == second
+
+
+@pytest.mark.asyncio
+async def test_a_status_only_save_then_a_real_change_diffs_unprojected(user_client):
+    """The version diff stays unprojected (issue #1658, option 1a): after a
+    status-only save on n1 and then a move of n2, the diff of v1 and v2 lists n1's
+    status drift beside n2's move."""
+    topology_id = await _make_topology(user_client)
+    await _save_canvas(user_client, topology_id, _editor_canvas())
+    n1_reserved = _LOAD_DERIVED_EDITS["device status"]
+    await _save_canvas(user_client, topology_id, _edited(n1_reserved))
+
+    def n2_moved(canvas: dict) -> None:
+        canvas["nodes"][1]["position"] = {"x": 300, "y": 80}
+
+    await _save_canvas(user_client, topology_id, _edited(n1_reserved, n2_moved))
+
+    listing = (await user_client.get(f"/topologies/{topology_id}/versions")).json()
+    assert [item["version_number"] for item in listing["items"]] == [2, 1]
+    v2, v1 = (item["id"] for item in listing["items"])
+    diff = (
+        await user_client.get(f"/topologies/{topology_id}/versions/diff", params={"a": v1, "b": v2})
+    ).json()
+    modified = {m["id"]: m for m in diff["nodes_modified"]}
+    assert set(modified) == {"n1", "n2"}
+    assert modified["n1"]["before"]["data"]["device"]["status"] == "AVAILABLE"
+    assert modified["n1"]["after"]["data"]["device"]["status"] == "RESERVED"

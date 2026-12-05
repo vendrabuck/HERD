@@ -394,6 +394,102 @@ async def test_update_topology_canvas_allowed_for_reservation_owner(user_client)
     assert resp.json()["canvas_data"] == new_canvas
 
 
+def _reserved_device_canvas(status: str, x: int = 0) -> dict:
+    """One hydrated device node and one line, as the editor saves them, with the
+    device's status as inventory answered the load (issue #1658)."""
+    return {
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "deviceNode",
+                "position": {"x": x, "y": 0},
+                "data": {
+                    "device": {
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "name": "leaf-a",
+                        "status": status,
+                    },
+                    "label": "leaf-a",
+                },
+            },
+            {"id": "n2", "position": {"x": 300, "y": 0}, "data": {}},
+        ],
+        "edges": [
+            {
+                "id": "e1",
+                "source": "n1",
+                "target": "n2",
+                "data": {"layer": "L1", "pathValid": status == "AVAILABLE"},
+            }
+        ],
+        "selectedEdgeLayer": "L2",
+    }
+
+
+async def _version_count(topology_id: str) -> int:
+    from app.models.topology import TopologyVersion
+    from sqlalchemy import func, select
+
+    async with TestSessionLocal() as session:
+        return (
+            await session.execute(
+                select(func.count())
+                .select_from(TopologyVersion)
+                .where(TopologyVersion.topology_id == uuid.UUID(topology_id))
+            )
+        ).scalar_one()
+
+
+@pytest.mark.asyncio
+async def test_a_load_derived_only_save_skips_the_lock_under_another_users_reservation(
+    user_client,
+):
+    """Issue #1658 (TOPO-EDIT-4): the non-admin owner saves after another user's
+    live reservation set the device RESERVED and the path check answered again;
+    nothing on the canvas changed, so the save is 200 with no version and the
+    reservation lookup is never made. A move in the same state is still 409."""
+    create_resp = await user_client.post("/topologies", json={"name": "Reserved Lab"})
+    topology_id = create_resp.json()["id"]
+    first = await user_client.put(
+        f"/topologies/{topology_id}",
+        json={"canvas_data": _reserved_device_canvas("AVAILABLE")},
+    )
+    assert first.status_code == 200
+    blocking = [
+        {
+            "id": "r1",
+            "user_id": OTHER_USER_ID,
+            "status": "ACTIVE",
+            "end_time": "2026-12-01T00:00:00Z",
+        }
+    ]
+    reserved = _reserved_device_canvas("RESERVED")
+    with patch(
+        "app.routes.topologies.find_blocking_reservations",
+        AsyncMock(return_value=blocking),
+    ) as lookup:
+        resp = await user_client.put(
+            f"/topologies/{topology_id}",
+            json={"canvas_data": reserved},
+            headers={"Authorization": "Bearer faketoken"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["canvas_data"] == reserved
+        lookup.assert_not_called()
+
+        moved = await user_client.put(
+            f"/topologies/{topology_id}",
+            json={"canvas_data": _reserved_device_canvas("RESERVED", x=40)},
+            headers={"Authorization": "Bearer faketoken"},
+        )
+        assert moved.status_code == 409
+        assert moved.json()["detail"]["reservations"][0]["id"] == "r1"
+        lookup.assert_awaited_once()
+    assert await _version_count(topology_id) == 1
+    stored = (await user_client.get(f"/topologies/{topology_id}")).json()["canvas_data"]
+    assert stored == reserved
+
+
 @pytest.mark.asyncio
 async def test_update_topology_canvas_admin_bypasses_reservation_lock(user_client):
     """An admin may edit a reserved topology's wiring regardless of owner; the
