@@ -1,5 +1,8 @@
-// index.css comes FIRST, before App pulls in the topology page and its
-// "@xyflow/react/dist/style.css". Since @xyflow/react 13 that stylesheet sits
+// index.css comes FIRST, before any other module. The topology editor page
+// imports "@xyflow/react/dist/style.css" and loads lazily (issue #1340), so
+// that stylesheet arrives later, with the editor's chunks; keep this import
+// first anyway, in case the entry ever imports it directly. Since
+// @xyflow/react 13 that stylesheet sits
 // in `@layer xyflow`, and cascade layers rank by the order they are first
 // declared: Tailwind's layers (theme, base, components, utilities) must be
 // declared before xyflow's, or Tailwind's preflight (`margin: 0`, `padding: 0`,

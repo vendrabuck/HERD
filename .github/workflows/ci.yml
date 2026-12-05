@@ -109,7 +109,13 @@ jobs:
       # same lock export the Dockerfile itself runs. The only tolerated
       # differences are the two editable workspace packages
       # (herd-ai-orchestrator, herd-common) and the pip bootstrap package;
-      # anything else, in either direction, fails the job.
+      # anything else, in either direction, fails the job. The lock's environment
+      # markers are evaluated against the image's own marker environment (the
+      # `environment` object of `pip inspect` run in the image), so where the
+      # lock pins one package at two versions under different markers the image
+      # must hold the one pinned for it. `uv run --frozen` because the script
+      # imports `packaging` (a root dev dependency); --frozen so uv never
+      # rewrites uv.lock, which an older uv can do on a bare `uv run`.
       - name: Build representative image (ai-orchestrator)
         if: steps.scope.outputs.mode != 'docs-only'
         run: docker build -t herd-ci-image-check:ai-orchestrator -f services/ai-orchestrator/Dockerfile .
@@ -122,8 +128,11 @@ jobs:
             > /tmp/lock-export.txt
           docker run --rm herd-ci-image-check:ai-orchestrator \
             pip list --format=freeze > /tmp/image-installed.txt
-          python3 scripts/check_image_matches_lock.py \
+          docker run --rm herd-ci-image-check:ai-orchestrator \
+            pip inspect > /tmp/image-inspect.json
+          uv run --frozen python scripts/check_image_matches_lock.py \
             /tmp/lock-export.txt /tmp/image-installed.txt \
+            --image-inspect /tmp/image-inspect.json \
             --allow herd-ai-orchestrator --allow herd-common --allow pip
 
       - name: Remove image-check image

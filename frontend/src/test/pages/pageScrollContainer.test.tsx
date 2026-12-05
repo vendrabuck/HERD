@@ -14,8 +14,11 @@
  * 1. Which pages render under AppLayout is read from the route table itself
  *    (`appRouteElements` through `createRoutesFromElements`, no render), by
  *    walking each route's element subtree for the AppLayout type and naming
- *    every function component found in it. A page file is matched to its
- *    route by name: `src/pages/<dir>/<Name>.tsx` exports `<Name>`.
+ *    every function component found in it, and every lazy page by its
+ *    `displayName` (issue #1340: `lazyPage` in `lib/lazyPage.ts` sets it to the
+ *    page's export name, which its type ties to the module). A page file is
+ *    matched to its route by name: `src/pages/<dir>/<Name>.tsx` exports
+ *    `<Name>`.
  * 2. Each page file is parsed with the TypeScript compiler API (TSX), not a
  *    regular expression, so comments, strings, JSX text, sub-components
  *    declared above the page component, and nested callbacks cannot confuse
@@ -87,13 +90,25 @@ function pageName(path: string): string {
 
 // --- the route table: which page components render under AppLayout ---
 
+const REACT_LAZY_TYPE = Symbol.for("react.lazy");
+
+function componentName(type: unknown): string | undefined {
+  if (typeof type === "function" && type.name) return type.name;
+  if (typeof type === "object" && type !== null) {
+    const lazyType = type as { $$typeof?: symbol; displayName?: string };
+    if (lazyType.$$typeof === REACT_LAZY_TYPE) return lazyType.displayName;
+  }
+  return undefined;
+}
+
 function componentNames(node: ReactNode, into: Set<string>): void {
   if (Array.isArray(node)) {
     node.forEach((child) => componentNames(child, into));
     return;
   }
   if (!isValidElement(node)) return;
-  if (typeof node.type === "function" && node.type.name) into.add(node.type.name);
+  const name = componentName(node.type);
+  if (name) into.add(name);
   componentNames((node.props as { children?: ReactNode }).children, into);
 }
 

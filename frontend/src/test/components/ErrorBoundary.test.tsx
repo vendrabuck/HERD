@@ -48,4 +48,20 @@ describe("ErrorBoundary", () => {
     expect(screen.queryByText("Something went wrong")).not.toBeInTheDocument();
     consoleSpy.mockRestore();
   });
+
+  it("hands a function fallback the thrown value (issue #1340)", () => {
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fallback = vi.fn((error: unknown) => (
+      <p>fallback for {error instanceof Error ? error.message : "a non-error"}</p>
+    ));
+    render(
+      <ErrorBoundary fallback={fallback}>
+        <ThrowError message="the thrown value" />
+      </ErrorBoundary>
+    );
+    expect(screen.getByText("fallback for the thrown value")).toBeInTheDocument();
+    expect(fallback).toHaveBeenCalledWith(expect.objectContaining({ message: "the thrown value" }));
+    expect(screen.queryByText("Something went wrong")).not.toBeInTheDocument();
+    consoleSpy.mockRestore();
+  });
 });
