@@ -8,6 +8,7 @@ import bcrypt
 
 from app.auth_rules import auth_setting_errors
 from app.config_schema import CONFIG_SCHEMA, REQUIRED_KEYS
+from app.oidc_rules import oidc_setting_errors
 
 logger = logging.getLogger(__name__)
 
@@ -401,7 +402,8 @@ def save_config(values: dict) -> list[str]:
     Nothing is written when any error is returned. AUTH_SECRET_KEY and
     AUTH_ALGORITHM are judged by app.auth_rules (the services' startup rules), so
     a blank or placeholder secret reports that rule's message rather than the
-    generic "is required".
+    generic "is required"; AUTH_METHOD and the OIDC_* settings by app.oidc_rules,
+    on the values auth would run with once this file outranks the environment.
     """
     errors = []
     for key in REQUIRED_KEYS:
@@ -411,6 +413,7 @@ def save_config(values: dict) -> list[str]:
         if val is None or (isinstance(val, str) and val.strip() == ""):
             errors.append(f"{key} is required")
     errors += auth_setting_errors(values)
+    errors += oidc_setting_errors(values, os.environ)
     if errors:
         return errors
 
@@ -442,9 +445,12 @@ def bootstrap_from_env() -> bool:
 
     Idempotent: returns False if config.json already exists. Reads every
     CONFIG_SCHEMA key from os.environ and writes a config file when every
-    REQUIRED_KEYS entry is present and non-empty and the access-token settings
+    REQUIRED_KEYS entry is present and non-empty, the access-token settings
     pass app.auth_rules (so a placeholder secret is never copied into a file
-    that outranks a later .env fix once the UI saves). When required values are
+    that outranks a later .env fix once the UI saves), and AUTH_METHOD and the
+    OIDC_* settings hold no value auth refuses to start with (app.oidc_rules
+    without its single sign-on check: auth starts with an incomplete OIDC
+    configuration, and the copy ranks below the environment). When required values are
     missing or refused the user still reaches the config UI as before.
 
     The admin password file is left untouched so the config page keeps its
@@ -463,7 +469,7 @@ def bootstrap_from_env() -> bool:
         )
         return False
 
-    refused = auth_setting_errors(values)
+    refused = auth_setting_errors(values) + oidc_setting_errors(values, os.environ, usability=False)
     if refused:
         logger.warning("Config auto-bootstrap skipped; %s", " ".join(refused))
         return False

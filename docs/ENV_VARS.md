@@ -33,7 +33,7 @@ The config page's own login password is set by `CONFIG_ADMIN_PASSWORD`. When you
 
 The wrench-icon config editor shows every schema field that is present in the config container's environment even when `config.json` is missing the key; secrets sourced from env are still rendered as `********`. If a field is set both in `config.json` and in the environment, the file value wins in the editor (it represents an explicit save), and the services resolve it the same way at runtime, so what the editor shows is what the stack runs with.
 
-For the config service to see these env vars, `docker-compose.yml` maps them into the container via the `environment:` block (see the `POSTGRES_*`, `AUTH_*`, `SUPERADMIN_*`, `INTERNAL_API_TOKEN`, `CORS_ORIGINS`, `NATS_URL`, `AI_API_KEY`, `LOG_LEVEL` passthroughs).
+For the config service to see these env vars, `docker-compose.yml` maps them into the container via the `environment:` block with one `${KEY}` or `${KEY:-default}` line for every schema field (the `POSTGRES_*`, `AUTH_*`, `LDAP_*`, `OIDC_*`, `SUPERADMIN_*`, `INTERNAL_API_TOKEN`, `CORS_ORIGINS`, `NATS_URL`, `AI_*`, `ANTHROPIC_API_KEY`, and `LOG_LEVEL` passthroughs), each default equal to the schema's; `services/config/tests/test_oidc_settings.py` pins the pairing.
 
 ## Required
 
@@ -100,7 +100,7 @@ Read once at startup to create the seeded superadmin. Ignored on subsequent rest
 | `AUTH_LOGIN_MAX_ATTEMPTS` | `60` | Password attempts one source address may make at once: `POST /login` in every mode, and `POST /register` without an admin's access token. Successes count as attempts. The allowance refills evenly over `AUTH_LOGIN_WINDOW_SECONDS` (the defaults: a burst of 60, then one a second); past it the answer is 429 `Too many attempts; try again later` with `Retry-After`, before any password check. The source is the address Traefik saw (the last `X-Forwarded-For` entry). Counts live in the auth process only, so a restart clears them, and several workers or replicas each count separately. A value below 1 falls back to the default with a warning (`services/auth/app/services/login_limits.py`, IAM-LOGIN-7). |
 | `AUTH_LOGIN_WINDOW_SECONDS` | `60` | The seconds over which a source's whole `AUTH_LOGIN_MAX_ATTEMPTS` allowance refills. A value below 1 falls back to the default with a warning. |
 | `AUTH_PASSWORD_HASH_THREADS` | `0` | Worker threads that run bcrypt for logins and registrations, off the event loop; at most this many checks run at once, and a request waits at most 5 seconds for one before it is answered 503 `Too many password checks in progress; try again shortly` with `Retry-After: 5` (`services/auth/app/services/passwords.py`, IAM-HASH-7). `0` means half the CPUs the auth process can use, at least 1 and at most 4, where the CPUs are its affinity mask lowered to a cgroup CPU quota rounded up (cgroup v2 `cpu.max`, or v1 `cpu.cfs_quota_us` over `cpu.cfs_period_us`; a quota that cannot be read counts as none). A value above those CPUs is lowered to them, with one WARNING (action `password_hash_threads_lowered`) when the pool is first used (the first login or registration, or the startup seed): more bcrypt threads than CPUs add no throughput and crowd the event loop off the CPU. A container under a CPU quota that auth cannot read may set the value explicitly. Each thread takes up to one core while it hashes. |
-| `AUTH_METHOD` | `local` | Authentication backend. `local` uses bcrypt-hashed passwords in the HERD database; `ldap` binds against the directory server configured below. Only one is active at a time. Auth also accepts `oidc` (OpenID Connect single sign-on, below), which is not yet supported for operators: the config page's dropdown does not offer it, though the config service does not check the value, so its bootstrap copies an `oidc` from the environment into `config.json` and a save writes whatever value it is sent. |
+| `AUTH_METHOD` | `local` | Authentication backend. `local` uses bcrypt-hashed passwords in the HERD database; `ldap` binds against the directory server configured below; `oidc` signs people in through the OpenID Connect provider configured below. Only one is active at a time. Any other value stops auth at startup; the config page's save and first-boot bootstrap refuse it with `AUTH_METHOD must be one of local, ldap, oidc`. |
 
 ## LDAP / Active Directory
 
@@ -161,13 +161,10 @@ LDAP_USE_TLS=true
 
 ## OpenID Connect single sign-on
 
-Not supported for operators yet. These settings belong to OpenID Connect single
-sign-on (ADR 0016, `docs/design/0016-oidc-single-sign-on.md`, issue #37), which is
-being built in phases. Auth accepts `AUTH_METHOD=oidc` (since ADR 0016 phase 5b, so the
-gates and nightly can run the stack in that mode), from the environment or from
-`config.json`; the config service does not check the value against its dropdown, which
-offers only `local` and `ldap`, and the handbook does not describe the mode until phase
-6; in any other mode, setting these to well-formed values changes
+These settings belong to OpenID Connect single sign-on (ADR 0016,
+`docs/design/0016-oidc-single-sign-on.md`, issue #37), active when `AUTH_METHOD=oidc`.
+Set them here or in the config page's OIDC group; `docs/ADMIN_HANDBOOK.md` walks through
+registering HERD at the provider. In any other mode, setting these to well-formed values changes
 nothing. One carve-out applies in every mode: three of them are validated
 when auth loads its settings, and a refused value stops auth from starting, as a
 refused `AUTH_ALGORITHM` does. They are `OIDC_ID_TOKEN_ALGORITHM` with a value
@@ -176,7 +173,14 @@ outside the list below, and `OIDC_REQUIRE_HTTPS` or
 are consulted only when `AUTH_METHOD=oidc`, and incomplete
 or invalid values of them in that mode never stop auth from booting: auth logs one
 startup warning naming the variables (never their values), and single sign-on
-answers unavailable until they are fixed. Fixed in code, not settings: discovery
+answers unavailable until they are fixed. The config page judges them the same way
+before it writes them: in every mode it refuses the three values that stop auth
+(and any value that is not text), and in OIDC mode a save that would leave single
+sign-on unavailable, naming each setting, except that it cannot check
+`OIDC_CA_CERT`, a path in the auth container; its first-boot bootstrap copies an
+incomplete OIDC configuration, which auth starts with. Once a save through the page has
+made `config.json` outrank the environment, an `OIDC_*` value changed here takes effect
+only for a setting saved blank. Fixed in code, not settings: discovery
 and JWKS cached for 3600 s, a JWKS refetch for an unknown signing key at most once
 per 60 s, HTTP timeouts of 5 s to connect and 10 s for each read or write, an
 overall deadline of 10 s on each request to the identity provider, and a 60 s

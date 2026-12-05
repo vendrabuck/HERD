@@ -606,7 +606,7 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
     expect(screen.getByRole("button", { name: "Save and Restart" })).toBeEnabled();
   });
 
-  it("fails without an apply when the save is refused, and leaves the earlier run's labelled panel", async () => {
+  it("fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel", async () => {
     const opened = stack({
       lasts: [OLD_DONE],
       apply: () => HttpResponse.json(GOOD),
@@ -615,10 +615,22 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
     });
     await waitFor(() => expect(panelHeading()).toBe(lastHeading(OLD_FINISHED)));
     await clickSaveAndRestart(opened.calls);
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to save or restart"));
+    // The refusal names the setting, as Save shows it (OPS-CONFIG-35).
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("LOG_LEVEL is required"));
     expect(opened.calls.apply).toBe(0);
     // Nothing was applied, so the panel still says which earlier run it is.
     expect(panelHeading()).toBe(lastHeading(OLD_FINISHED));
+  });
+
+  it("fails with the generic text, and no apply, when the save fails without a refusal list", async () => {
+    const opened = stack({
+      lasts: [NO_RUN],
+      apply: () => HttpResponse.json(GOOD),
+      save: () => HttpResponse.json({ detail: "Internal Server Error" }, { status: 500 }),
+    });
+    await clickSaveAndRestart(opened.calls);
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to save or restart"));
+    expect(opened.calls.apply).toBe(0);
   });
 
   it("says the restart did not start, sends no apply, and clears the panel when the record cannot be read first", async () => {

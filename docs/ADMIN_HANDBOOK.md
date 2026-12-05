@@ -325,6 +325,21 @@ Bootstrap gotcha: the seeded `SUPERADMIN_*` account is always `auth_source='loca
 
 Without either, switch `AUTH_METHOD` back to `local` in the config editor, make the role change as the local superadmin, and switch back to `ldap`; LDAP accounts cannot log in while local mode is on.
 
+## Wiring up OpenID Connect single sign-on
+
+HERD can send people to an external identity provider (Keycloak, Entra ID, Okta, Dex, or any OpenID Connect provider) instead of checking passwords itself (ADR 0016). Only one method is active at a time: in single sign-on mode no local or LDAP account signs in with a password, except the break-glass login below.
+
+1. At the provider, register HERD as a confidential client using the authorization-code flow. Register exactly one redirect URI, the address users browse to followed by `/api/auth/oidc/callback` (for example `https://herd.example.com/api/auth/oidc/callback`). HERD sends the client secret with HTTP Basic authentication (`client_secret_basic`), sends PKCE, and asks for the scopes `openid email profile` by default. The ID token must be signed with an asymmetric algorithm (RS, PS, or ES family) and carry the email and username claims you name below.
+2. In the config editor (wrench icon), set `AUTH_METHOD=oidc` and fill in the `OIDC` group: the issuer URL (copy the `issuer` value from the provider's `<issuer>/.well-known/openid-configuration` exactly, trailing slash included if it has one), the client id and secret, and the redirect URI from step 1. The other fields have working defaults. Every setting, with its rule: [ENV_VARS.md](ENV_VARS.md#openid-connect-single-sign-on).
+3. Click **Save and Restart**. A save that auth would refuse is refused with one line per setting (an issuer that is not https, a redirect URI whose path does not end in `/oidc/callback`, scopes without `openid`, a missing client id or secret); nothing is written until all of them pass. The page cannot see files in the auth container, so a wrong `OIDC_CA_CERT` path shows only in auth's startup warning, `OIDC settings missing or invalid`.
+4. Open the login page: it shows a "Sign in with" button (its text is `OIDC_PROVIDER_NAME`) and no password form or Register link. A person's first sign-in creates their HERD account as a `user` with `auth_source='oidc'`; it is refused when its email or username already belongs to an account, since HERD never links by email. Role and group membership stay in HERD: promote admins by hand as in the LDAP section.
+
+Break-glass: the seeded `SUPERADMIN_*` account is local, so in single sign-on mode no one gets a superadmin session by default. Set `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN=true` (OIDC group) to let `POST /api/auth/login` admit an active local superadmin with the right password and refuse every other account; auth logs a warning at startup and at each such login. Turn it off again once the superadmin work is done. A superadmin API token minted beforehand works too, as in LDAP mode.
+
+Rolling back: set `AUTH_METHOD` back to `local` (or `ldap`) and Save and Restart. Single sign-on accounts have no password, so they cannot sign in until you switch back. Before changing `OIDC_ISSUER` on a live deployment, read "Changing the OIDC issuer" in [OPERATIONS.md](OPERATIONS.md): every linked account is keyed by that exact string.
+
+Saved values outrank `.env`: once you save the config page, a later `.env` change to an `OIDC_*` setting takes effect only for a setting saved blank.
+
 ## Things you cannot do from the admin UI today
 
 - Password reset for a locked-out user. You'd need to update the auth DB directly or delete and re-register the user.

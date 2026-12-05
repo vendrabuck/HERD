@@ -344,8 +344,7 @@ feature.
 
 ## Single sign-on recovery
 
-Applies when `AUTH_METHOD=oidc` (ADR 0016; not yet supported for operators until its
-phase 6). Every single sign-on account is linked to exactly one identity, the pair of
+Applies when `AUTH_METHOD=oidc` (ADR 0016). Every single sign-on account is linked to exactly one identity, the pair of
 the ID token's `iss` (the issuer) and `sub` (the provider's id for the person), compared
 as exact strings. HERD never links a sign-in to an account by email: a sign-in whose
 pair is unknown is a first sign-in, and it is refused when its email or username
@@ -359,8 +358,9 @@ IAM-OIDC-39 in [identity-and-access.md](specs/identity-and-access.md).
 The commands below run from any machine that reaches the gateway. Set `GW` to the
 address users browse to (for example `GW=https://herd.example.com`); add curl's
 `--cacert <file>` when the client does not trust the gateway's certificate. They
-use `jq`. The config page does not offer the `OIDC_*` settings until ADR 0016 phase 6,
-so change them in `.env` and recreate auth with `docker compose up -d auth` (a restart
+use `jq`. Change an `OIDC_*` setting where the deployment keeps it: on the config page
+(Save and Restart) once a save there has made `config.json` outrank the environment,
+otherwise in `.env`, then recreate auth with `docker compose up -d auth` (a restart
 does not re-read `.env`).
 
 ### Getting a superadmin session in OIDC mode

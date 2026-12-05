@@ -4,10 +4,10 @@ import toast from "react-hot-toast";
 import { TOAST_CLEARANCE_CLASS } from "@/lib/toastClearance";
 import {
   configChangePasswordErrorText,
+  configSaveRefusalText,
   errorDetail,
   loginRetryAfterSeconds,
   loginRetryAfterText,
-  structuredDetail,
 } from "@/lib/errors";
 import { ArrowLeft, Eye, EyeOff, ChevronDown, ChevronRight } from "lucide-react";
 import { AuthorCredit } from "@/components/layout/AuthorCredit";
@@ -425,15 +425,7 @@ function ConfigEditor() {
       toast.success("Configuration saved");
     } catch (err: unknown) {
       // The config service refuses an invalid value with 422 {errors: [string]}.
-      const invalid = structuredDetail<{ errors: unknown[] }>(err, 422, (d) =>
-        Array.isArray(d.errors),
-      );
-      const first = invalid?.errors[0];
-      const msg =
-        typeof first === "string" && first
-          ? first
-          : errorDetail(err, "Failed to save configuration");
-      toast.error(msg);
+      toast.error(configSaveRefusalText(err) ?? errorDetail(err, "Failed to save configuration"));
     }
   };
 
@@ -447,8 +439,9 @@ function ConfigEditor() {
     clickStarted.current = true;
     try {
       await saveSettings.mutateAsync(values);
-    } catch {
-      toast.error("Failed to save or restart");
+    } catch (err: unknown) {
+      // A refused save names the settings, as Save does; nothing is restarted.
+      toast.error(configSaveRefusalText(err) ?? "Failed to save or restart");
       return;
     }
     // From here on any panel would read as this click's result: an earlier run's

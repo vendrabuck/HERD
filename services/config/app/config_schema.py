@@ -76,11 +76,12 @@ CONFIG_SCHEMA = [
         "group": "Authentication",
         "secret": False,
         "default": "local",
-        "options": ["local", "ldap"],
+        "options": ["local", "ldap", "oidc"],
         "description": (
             "Where user credentials are checked: 'local' uses bcrypt-hashed "
             "passwords in the HERD database; 'ldap' binds against the configured "
-            "directory server. Only one method is active at a time."
+            "directory server; 'oidc' sends users to the OpenID Connect provider "
+            "configured in the OIDC group. Only one method is active at a time."
         ),
     },
     # LDAP / Active Directory (used when AUTH_METHOD=ldap)
@@ -346,6 +347,163 @@ CONFIG_SCHEMA = [
             "Circuit-breaker count floor, strictly exceeded together with the "
             "percent term. Keeps small deployments functional: one leaver in a "
             "four-user shop is 25 percent but under the floor, so it deactivates."
+        ),
+    },
+    # OpenID Connect single sign-on (used when AUTH_METHOD=oidc; ADR 0016). Every
+    # OIDC_* field of auth's Settings, with its default; app/oidc_rules.py judges
+    # the values the way auth does (OPS-CONFIG-35, IAM-OIDC-41).
+    {
+        "key": "OIDC_ISSUER",
+        "label": "Issuer URL",
+        "type": "string",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "description": (
+            "Issuer URL, exactly the 'issuer' value of the provider's discovery "
+            "document, trailing slash included if it has one, e.g. "
+            "https://idp.example.com/realms/herd. Every linked account is keyed by "
+            "this string: read 'Changing the OIDC issuer' in docs/OPERATIONS.md "
+            "before changing it."
+        ),
+    },
+    {
+        "key": "OIDC_CLIENT_ID",
+        "label": "Client ID",
+        "type": "string",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "description": "Client id registered for HERD at the identity provider",
+    },
+    {
+        "key": "OIDC_CLIENT_SECRET",
+        "label": "Client Secret",
+        "type": "password",
+        "required": False,
+        "group": "OIDC",
+        "secret": True,
+        "description": (
+            "Confidential-client secret, sent to the provider's token endpoint "
+            "with HTTP Basic authentication"
+        ),
+    },
+    {
+        "key": "OIDC_REDIRECT_URI",
+        "label": "Redirect URI",
+        "type": "string",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "description": (
+            "The public callback URL registered at the provider, normally "
+            "https://<HERD address>/api/auth/oidc/callback; its path must end in "
+            "/oidc/callback"
+        ),
+    },
+    {
+        "key": "OIDC_SCOPES",
+        "label": "Scopes",
+        "type": "string",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "default": "openid email profile",
+        "description": "Requested scopes, space separated; must include openid",
+    },
+    {
+        "key": "OIDC_ID_TOKEN_ALGORITHM",
+        "label": "ID Token Algorithm",
+        "type": "dropdown",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "default": "RS256",
+        "options": [
+            "RS256",
+            "RS384",
+            "RS512",
+            "PS256",
+            "PS384",
+            "PS512",
+            "ES256",
+            "ES384",
+            "ES512",
+        ],
+        "description": "The one ID-token signing algorithm accepted from the provider",
+    },
+    {
+        "key": "OIDC_USERNAME_CLAIM",
+        "label": "Username Claim",
+        "type": "string",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "default": "preferred_username",
+        "description": "ID-token claim used as the HERD username on a person's first sign-in",
+    },
+    {
+        "key": "OIDC_EMAIL_CLAIM",
+        "label": "Email Claim",
+        "type": "string",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "default": "email",
+        "description": "ID-token claim used as the HERD email on a person's first sign-in",
+    },
+    {
+        "key": "OIDC_PROVIDER_NAME",
+        "label": "Provider Name",
+        "type": "string",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "default": "single sign-on",
+        "description": "Shown on the login button as 'Sign in with' followed by this name",
+    },
+    {
+        "key": "OIDC_REQUIRE_HTTPS",
+        "label": "Require HTTPS",
+        "type": "dropdown",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "default": "true",
+        "options": ["true", "false"],
+        "description": (
+            "Refuse a non-https issuer, discovery endpoint, or redirect URI. Set "
+            "false only for a lab provider served over plain HTTP; auth logs a "
+            "startup warning."
+        ),
+    },
+    {
+        "key": "OIDC_CA_CERT",
+        "label": "CA Certificate Path",
+        "type": "string",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "description": (
+            "Path inside the auth container to a CA bundle for a provider with a "
+            "private CA; blank uses the system trust store. This page cannot see "
+            "the auth container's files: a path that is not a file there is "
+            "reported in auth's startup warning."
+        ),
+    },
+    {
+        "key": "OIDC_BREAK_GLASS_LOCAL_SUPERADMIN",
+        "label": "Break-Glass Local Superadmin Login",
+        "type": "dropdown",
+        "required": False,
+        "group": "OIDC",
+        "secret": False,
+        "default": "false",
+        "options": ["true", "false"],
+        "description": (
+            "When true, the password login in OIDC mode admits an active local "
+            "superadmin and refuses every other account; auth logs a startup "
+            "warning. When false, every password login in OIDC mode is refused."
         ),
     },
     # Superadmin
