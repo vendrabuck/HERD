@@ -50,6 +50,7 @@ class _Counting:
     decompress: every byte read, every byte a forward seek passed, and for a backward
     seek every byte from the start to its target, which a gzip stream decompresses
     again. For a walk that only moves forward the two are equal.
+    ``work_after_backward_seeks`` holds ``work`` as each backward seek left it.
     """
 
     def __init__(self, prefix: bytes, length: int | None = None, fill: bytes = b"\0") -> None:
@@ -60,6 +61,7 @@ class _Counting:
         self.high_water = 0
         self.work = 0
         self.backward_seeks = 0
+        self.work_after_backward_seeks: list[int] = []
 
     def _byte_slice(self, start: int, end: int) -> bytes:
         out = bytearray()
@@ -87,6 +89,7 @@ class _Counting:
         if offset < self._pos:
             self.backward_seeks += 1
             self.work += target
+            self.work_after_backward_seeks.append(self.work)
         else:
             self.work += target - min(self._pos, self._length)
         self._pos = offset
@@ -302,6 +305,22 @@ def test_the_stream_seeks_from_the_start_only():
                 stream.seek(0, whence)
 
 
+def test_a_seek_before_the_start_is_refused_before_it_is_counted():
+    """A negative target would otherwise be counted as a negative rewind, lowering the
+    count, before the stream below saw it."""
+    raw = _Counting(_two_members())
+    with BoundedTarWalk(raw, SMALL) as walk:
+        ceiling_stream = walk.tar.fileobj._raw
+        work, position = ceiling_stream._work, raw.tell()
+        assert work > 0
+        for offset in (-1, -(10**9)):
+            with pytest.raises(io.UnsupportedOperation):
+                walk.tar.fileobj.seek(offset)
+        assert ceiling_stream._work == work
+        assert raw.tell() == position
+        assert raw.backward_seeks == 0
+
+
 # --- Extended headers in front of one member ---------------------------------------------
 
 
@@ -463,12 +482,27 @@ def test_a_flood_of_global_headers_is_refused_after_the_ceiling():
     assert flood.high_water == 8 * 1024 + 512
 
 
-def test_a_global_size_record_is_refused():
+# Global size values: tarfile reads a size with int(), which takes a sign, underscores,
+# and surrounding spaces, and gives the member size 0 for a value it cannot read. The
+# member after the record is refused whatever its value, so no member is walked with
+# any of these sizes.
+_GLOBAL_SIZES = {
+    "digits": b"140000",
+    "plus-sign": b"+140000",
+    "underscore": b"140_000",
+    "leading-space": b" 140000",
+    "not-a-number": b"abc",
+    "empty": b"",
+}
+
+
+@pytest.mark.parametrize("value", _GLOBAL_SIZES.values(), ids=_GLOBAL_SIZES)
+def test_a_global_size_record_is_refused(value):
     """tarfile finds the next header from the size in a member's own header block, then
     applies the global records, so a global ``size`` would give every later member a
     size its header block did not use. The member after it is refused at its header
     block, before any of its data is read."""
-    size_record = _global(_pax_record(b"size", b"140000"))
+    size_record = _global(_pax_record(b"size", value))
     raw = _Counting(
         _member("before.txt", b"ok")
         + size_record
@@ -494,39 +528,70 @@ def test_a_global_record_that_does_not_set_a_size_walks():
     assert members == [("a.txt", 7, 5), ("b.txt", 7, 1)]
 
 
-def test_a_backward_seek_is_charged_as_a_rewind(monkeypatch):
-    """With the global-size refusal taken out, the global ``size`` makes each member's
-    data read end past the next header, and tarfile seeks back to it. A gzip stream
-    does that by decompressing again from the start, so the stream ceiling counts the
-    seek as every byte up to its target: under a 1 MiB ceiling, with a 600 KiB member
-    in front, the first seek back is refused, although the stream's position never
-    passes 640 KiB."""
-    monkeypatch.setattr(_CeilingTarInfo, "_proc_builtin", tarfile.TarInfo._proc_builtin)
-    filler = 600 * 1024
-    raw = _Counting(
+_FILLER = 600 * 1024
+
+
+def _rewinding_archive() -> bytes:
+    """A global ``size`` of 4096, a 600 KiB member, then three members whose header
+    blocks declare no data."""
+    return (
         _global(_pax_record(b"size", b"4096"))
-        + _header("filler.bin", filler)
-        + b"f" * filler
+        + _header("filler.bin", _FILLER)
+        + b"f" * _FILLER
         + _header("m0")
         + _header("m1")
         + _header("m2")
         + b"\0" * 8192
         + END
     )
-    ceilings = TarCeilings(10, 1024 * 1024, 2048, 1024)
+
+
+def _read_each_m(raw, ceilings: TarCeilings) -> None:
+    with BoundedTarWalk(raw, ceilings) as walk:
+        for member in walk:
+            if member.name.startswith("m"):
+                extracted = walk.tar.extractfile(member)
+                assert extracted is not None
+                extracted.read(member.size)
+
+
+def test_a_backward_seek_is_charged_as_a_rewind(monkeypatch):
+    """With the global-size refusal taken out, the global ``size`` makes m0's data read
+    end past the next header, and tarfile seeks back to it. A gzip stream does that by
+    decompressing again from the start, so the stream ceiling counts the seek as every
+    byte up to its target. The count at that seek is exact: a ceiling one byte under it
+    refuses the seek, and a ceiling at it lets the seek pass (the one-byte read tarfile
+    makes after it is then refused). The stream's position never passes 640 KiB."""
+    monkeypatch.setattr(_CeilingTarInfo, "_proc_builtin", tarfile.TarInfo._proc_builtin)
+    # The global header and its record, filler.bin's header, its data (passed over by a
+    # forward seek), m0's header, and the 4096 bytes of m0 the caller reads.
+    before_seek = 1024 + 512 + _FILLER + 512 + 4096
+    # tarfile seeks to the byte before m1's header and reads it, to see that data is
+    # there; a rewind to that byte decompresses every byte in front of it.
+    m1_header = 1024 + 512 + _FILLER + 512
+    at_the_seek = before_seek + (m1_header - 1)
+
+    measured = _Counting(_rewinding_archive())
+    _read_each_m(measured, UNBOUNDED)
+    assert measured.work_after_backward_seeks[0] == at_the_seek
+
+    under = _Counting(_rewinding_archive())
     with pytest.raises(TarCeilingError) as exc:
-        with BoundedTarWalk(raw, ceilings) as walk:
-            for member in walk:
-                if member.name.startswith("m"):
-                    extracted = walk.tar.extractfile(member)
-                    assert extracted is not None
-                    extracted.read(member.size)
+        _read_each_m(under, TarCeilings(10, at_the_seek - 1, 2048, 1024))
     assert exc.value.ceiling == "stream-bytes"
-    # Refused before the seek: what a gzip layer did is under the ceiling, and the
-    # position alone would never have reached it.
-    assert raw.backward_seeks == 0
-    assert raw.work <= 1024 * 1024
-    assert raw.high_water < 640 * 1024
+    # Refused before the seek: the stream never moved back.
+    assert under.backward_seeks == 0
+    assert under.work == before_seek
+    assert under.high_water < 640 * 1024
+
+    at = _Counting(_rewinding_archive())
+    with pytest.raises(TarCeilingError) as exc:
+        _read_each_m(at, TarCeilings(10, at_the_seek, 2048, 1024))
+    assert exc.value.ceiling == "stream-bytes"
+    # The seek passed, and the read after it was refused.
+    assert at.backward_seeks == 1
+    assert at.work == at_the_seek
+    assert at.high_water < 640 * 1024
 
 
 def test_git_archive_global_header_walks_under_the_driver_ceilings():
@@ -673,8 +738,9 @@ def test_the_walk_holds_one_member_at_a_time(monkeypatch):
 
 def test_members_tarfile_reads_ahead_are_walked_once_in_order_and_counted():
     """A caller that makes tarfile load the rest of the archive mid-walk (extractall
-    does, looking up a hard link's target): the walk yields what tarfile read, once,
-    in order, counts it against the entry ceiling, and keeps none in the list."""
+    does, in a link lookup for a hard or symbolic link that cannot be made on disk):
+    the walk yields what tarfile read, once, in order, counts it against the entry
+    ceiling, and keeps none in the list."""
     archive = b"".join(_member(f"f{i}") for i in range(6)) + END
     seen = []
     with BoundedTarWalk(_Counting(archive), TarCeilings(6, 10**6, 2048, 1024)) as walk:

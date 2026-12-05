@@ -297,7 +297,8 @@ class _CeilingStream:
     byte from the start of the stream to its target, because a gzip stream seeks
     backward by decompressing again from its start (counted so even when the gzip
     layer could serve the seek from its buffer). A read or a seek that would take the
-    count past the ceiling is refused before the stream moves.
+    count past the ceiling is refused before the stream moves; a seek that is not from
+    the start, or to a position before it, is refused before it is counted.
 
     A walk that only moves forward, and asks for nothing past the end of the stream,
     counts each byte once, so its count is its position. tarfile seeks backward when a
@@ -325,10 +326,13 @@ class _CeilingStream:
         return self._raw.read(size)
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        # tarfile seeks from the start only. Any other seek is refused, as an OSError
-        # (io.UnsupportedOperation), so no seek goes unchecked.
+        # tarfile seeks from the start only, to a position at or after it. Any other seek
+        # is refused, as an OSError (io.UnsupportedOperation), before anything is
+        # counted, so no seek goes unchecked and none lowers the count.
         if whence != io.SEEK_SET:
             raise io.UnsupportedOperation("the tar stream seeks from the start only")
+        if offset < 0:
+            raise io.UnsupportedOperation("the tar stream seeks to the start or after it")
         here = self._raw.tell()
         self._charge(offset - here if offset >= here else offset)
         return self._raw.seek(offset)
@@ -440,15 +444,17 @@ class BoundedTarWalk:
 
     tarfile appends every member it reads to ``TarFile.members``; the walk empties that
     list at each step, so it holds one member at a time, except in one case. When the
-    caller makes tarfile read ahead during a step (``extractall`` looking up the target
-    of a hard link that cannot be made on disk loads the rest of the archive into that
-    list), the members read ahead are taken out of the list and yielded in order,
-    counted the same way; tarfile read them together, so the walk holds them until each
-    is yielded, and the stream and header ceilings bound that read as they bound the
-    walk. The entry ceiling counts them only as they are yielded, so a caller that can
-    make tarfile read ahead walks an archive it has already walked once, as execution's
-    check pass does. ``extractall`` also keeps the directory members it extracted until
-    it sets their attributes at the end, at most the entry ceiling of them.
+    caller makes tarfile read ahead during a step (``extractall``, in a link lookup for
+    a hard or symbolic link that cannot be made on disk, loads the rest of the archive
+    into that list), the members read ahead are taken out of the list and yielded in
+    order, counted the same way; tarfile read them together, so the walk holds them
+    until each is yielded, and the stream and header ceilings bound that read as they
+    bound the walk. Reading the data of a member read ahead seeks back to it, which the
+    stream ceiling counts as reading again from the start. The entry ceiling counts
+    them only as they are yielded, so a caller that can make tarfile read ahead walks
+    an archive it has already walked once, as execution's check pass does.
+    ``extractall`` also keeps the directory members it extracted until it sets their
+    attributes at the end, at most the entry ceiling of them.
 
     Errors other than the ceilings propagate unchanged: ``TarReadLimitError``, tarfile's
     own errors, and whatever the stream below raises (a gzip stream's ``BadGzipFile``,
