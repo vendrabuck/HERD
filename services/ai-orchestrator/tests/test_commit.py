@@ -102,6 +102,82 @@ async def test_commit_rejects_end_before_start(async_client):
     assert resp.status_code == 422
 
 
+# (start form, end form): a naive time against an aware one in both directions, both
+# naive, and a non-UTC offset against a naive time. A naive time names UTC.
+_PAIRS = [("naive", "Z"), ("Z", "naive"), ("naive", "naive"), ("+05:30", "naive")]
+_TZ = {"naive": None, "Z": timezone.utc, "+05:30": timezone(timedelta(hours=5, minutes=30))}
+
+
+def _written(instant: datetime, form: str) -> str:
+    tz = _TZ[form]
+    if tz is None:
+        return instant.replace(tzinfo=None).isoformat()
+    text = instant.astimezone(tz).isoformat()
+    return text.replace("+00:00", "Z") if form == "Z" else text
+
+
+@pytest.mark.parametrize(("start_form", "end_form"), _PAIRS)
+@pytest.mark.parametrize("gap", [timedelta(0), -timedelta(microseconds=1)], ids=["equal", "before"])
+async def test_commit_compares_the_instants_whatever_the_forms(
+    async_client, start_form, end_form, gap
+):
+    """An end at or before the start is refused for every pair of forms, never a 500."""
+    start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+    body = _commit_body(
+        start_time=_written(start, start_form), end_time=_written(start + gap, end_form)
+    )
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/commit", json=body, headers=headers)
+    assert resp.status_code == 422, resp.text
+    assert [e["msg"] for e in resp.json()["detail"]] == [
+        "Value error, end_time must be after start_time"
+    ]
+
+
+@pytest.mark.parametrize(("start_form", "end_form"), _PAIRS)
+async def test_commit_forwards_the_times_as_written_whatever_the_forms(
+    async_client, start_form, end_form
+):
+    """An end one microsecond after the start passes, and reservations receives each
+    time as the caller wrote it (a naive one still naive): reservations converts them."""
+    start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+    texts = (_written(start, start_form), _written(start + timedelta(microseconds=1), end_form))
+    captured: dict = {}
+
+    def _capture_reservation(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        captured.update(_json.loads(request.content))
+        return httpx.Response(201, json={"id": RESERVATION_ID})
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(f"{CABLING_URL}/topologies").respond(
+            201, json={"id": TOPOLOGY_ID, "name": "AI proposal test"}
+        )
+        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(
+            200, json={"id": TOPOLOGY_ID, "canvas_data": {}}
+        )
+        _mock_valid_validate(mock)
+        mock.post(f"{RESERVATIONS_URL}/").mock(side_effect=_capture_reservation)
+
+        headers = {"Authorization": f"Bearer {_user_token()}"}
+        body = _commit_body(start_time=texts[0], end_time=texts[1])
+        async with async_client as client:
+            resp = await client.post("/commit", json=body, headers=headers)
+
+    assert resp.status_code == 200, resp.text
+    assert (captured["start_time"], captured["end_time"]) == tuple(
+        datetime.fromisoformat(t).isoformat() for t in texts
+    )
+    assert [
+        datetime.fromisoformat(captured[k]).tzinfo is None for k in ("start_time", "end_time")
+    ] == [
+        start_form == "naive",
+        end_form == "naive",
+    ]
+
+
 async def test_commit_happy_path_creates_topology_and_reservation(async_client):
     captured_canvas: dict = {}
 

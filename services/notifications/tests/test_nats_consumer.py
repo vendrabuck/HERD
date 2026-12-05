@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import herd_common.consumer_schema_gate as gate_module
+import herd_common.jetstream as jetstream
 import pytest
 from app import main as main_module
 from app.database import Base
@@ -17,6 +18,7 @@ from app.schemas.preferences import NotificationPreferences
 from app.services import nats_consumer
 from app.services.dispatchers.base import DispatchMessage
 from app.services.preferences_client import PreferencesClient, set_preferences_client
+from herd_common.jetstream import DurableSubscription
 from herd_common.outbox import event_dedupe_key
 from herd_common.schema_init import SchemaInitOutcome, SchemaInitResult
 from sqlalchemy import select
@@ -692,7 +694,7 @@ async def test_start_nats_consumer_wires_both_subscriptions(monkeypatch):
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
 
     app = _FakeApp()
     await nats_consumer.start_nats_consumer(app)
@@ -767,7 +769,7 @@ async def test_start_nats_consumer_loop_processes_a_message(monkeypatch):
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
 
     # The session factory built inside start_nats_consumer imports
     # AsyncSessionLocal from app.database; point it at this suite's in-memory
@@ -833,7 +835,7 @@ async def test_start_nats_consumer_loop_fetches_one_message_at_a_time(monkeypatc
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
 
     import app.database as app_db
 
@@ -870,7 +872,7 @@ async def test_start_nats_consumer_loop_swallows_unexpected_errors(monkeypatch):
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
 
     async def _boom(*args, **kwargs):
         raise RuntimeError("unexpected")
@@ -902,7 +904,7 @@ async def test_start_nats_consumer_tolerates_add_stream_failure(monkeypatch, cap
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
 
     app = _FakeApp()
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
@@ -958,10 +960,13 @@ def _setup_failure_line(durable, stream, not_running, running):
     return (
         f"NATS consumer setup failed for durable {durable} on stream {stream} "
         f"(RuntimeError); not running: {not_running}; still running: {running}. The "
-        "connection is kept, but nothing retries the setup, so a consumer that is not "
-        "running starts only when the service is restarted; events published to its "
-        "stream meanwhile wait there, kept up to the stream's max age, and are "
-        "processed after that restart"
+        "connection is kept, and the setup of each consumer not running is retried in "
+        "this process at intervals that start at 1s and double up to 60s, until it "
+        "succeeds or the service stops; a later attempt that fails the same way is not "
+        "logged again, but while the start keeps failing a reminder is logged at the "
+        "first failed attempt 300s or more after the first failure or the last reminder; "
+        "events published to their streams meanwhile wait there, kept up to each "
+        "stream's max age, and are processed once these consumers start"
     )
 
 
@@ -972,7 +977,7 @@ async def _start_with(monkeypatch, caplog, js):
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
     app = _FakeApp()
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await nats_consumer.start_nats_consumer(app)
@@ -1008,6 +1013,8 @@ async def test_reservations_setup_failure_is_not_called_a_connect_failure(monkey
     assert not hasattr(app.state, "nats_consumer_task")
     assert not hasattr(app.state, "nats_health_consumer_task")
     assert js.subscribe_calls == []
+    # The failed start left the background retry (issue #1350); stop it.
+    await nats_consumer.stop_nats_consumer(app)
 
 
 @pytest.mark.asyncio
@@ -1027,7 +1034,7 @@ async def test_a_cancelled_start_propagates_the_cancellation(monkeypatch, caplog
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
     app = _FakeApp()
     with caplog.at_level(logging.WARNING, logger=_LOGGER), pytest.raises(asyncio.CancelledError):
         await nats_consumer.start_nats_consumer(app)
@@ -1073,12 +1080,14 @@ async def test_start_nats_consumer_swallows_connect_failure(monkeypatch):
         raise RuntimeError("connection refused")
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
 
     app = _FakeApp()
     # Must not raise: notifications degrades to no event-driven delivery.
     await nats_consumer.start_nats_consumer(app)
     assert not hasattr(app.state, "nats_consumer_task")
+    # The failed start left the background retry (issue #1350); stop it.
+    await nats_consumer.stop_nats_consumer(app)
 
 
 @pytest.mark.asyncio
@@ -1103,10 +1112,10 @@ async def test_stop_nats_consumer_swallows_close_failure():
 
 @pytest.mark.asyncio
 async def test_started_consumer_loop_heartbeats_a_slow_handler(monkeypatch):
-    """Issue #911, wired end to end: a message fetched by the real
-    `_consumer_loop` whose handler outlasts several heartbeat intervals gets
-    `in_progress` before it is acked. Fails if a loop is ever wired straight
-    to `process_message` without the heartbeat."""
+    """Issue #911, wired end to end: a message fetched by the real consumer
+    loop (the shared runtime's, issue #1350) whose handler outlasts several
+    heartbeat intervals gets `in_progress` before it is acked. Fails if a loop
+    is ever wired straight to `process_message` without the heartbeat."""
     msg = _FakeMsg(
         json.dumps({"event": "reservation.created", "user_id": str(uuid.uuid4())}).encode(),
         stream_seq=7,
@@ -1124,9 +1133,10 @@ async def test_started_consumer_loop_heartbeats_a_slow_handler(monkeypatch):
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
     monkeypatch.setattr(nats_consumer, "handle_event", _slow_handler)
-    monkeypatch.setattr(nats_consumer, "NATS_HEARTBEAT_SECONDS", 0.01)
+    # The runtime heartbeats at half of the ack_wait it is handed: 0.01 s.
+    monkeypatch.setattr(nats_consumer, "NATS_ACK_WAIT_SECONDS", 0.02)
 
     import app.database as app_db
 
@@ -1143,6 +1153,39 @@ async def test_started_consumer_loop_heartbeats_a_slow_handler(monkeypatch):
         assert msg.in_progress.await_count >= 3
     finally:
         await nats_consumer.stop_nats_consumer(app)
+
+
+@pytest.mark.asyncio
+async def test_consumer_loop_passes_health_dlq_subject_for_health_subscription(monkeypatch):
+    """The health subscription's loop hands process_message
+    dlq_subject=HEALTH_DLQ_SUBJECT, not the reservations one, so a poison health
+    message routes to herd.health.dlq.notifications (the mirror of integration's
+    test of the same name)."""
+    health_msg = _FakeMsg(b"not-json", stream_seq=3, stream=nats_consumer.HEALTH_STREAM)
+    js = _FakeJetStream(
+        subs_by_subject={nats_consumer.HEALTH_SUBJECT_PATTERN: _FakeSubscription([health_msg])}
+    )
+    conn = _FakeNatsConn(js)
+
+    async def _connect(url, **kwargs):
+        return conn
+
+    _install_fake_nats(monkeypatch, _connect)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
+
+    app = _FakeApp()
+    await nats_consumer.start_nats_consumer(app)
+    try:
+        for _ in range(100):
+            if health_msg.ack.await_count:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await nats_consumer.stop_nats_consumer(app)
+
+    assert js.published == [(nats_consumer.HEALTH_DLQ_SUBJECT, b"not-json")]
+    health_msg.ack.assert_awaited_once()
+    health_msg.nak.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1185,7 +1228,7 @@ async def test_start_nats_consumer_reports_whether_both_consumers_run(monkeypatc
         return conn
 
     _install_fake_nats(monkeypatch, _connect)
-    monkeypatch.setattr(nats_consumer, "ensure_stream_exists", _fake_ensure_stream_exists)
+    monkeypatch.setattr(jetstream, "ensure_stream_exists", _fake_ensure_stream_exists)
     app = _FakeApp()
     try:
         started = await nats_consumer.start_nats_consumer(app)
@@ -1229,3 +1272,60 @@ async def test_shutdown_after_a_deferred_start_that_raised_still_stops_the_consu
         assert isinstance(gate_task.exception(), RuntimeError)
 
     stop.assert_awaited_once_with(app)
+
+
+def test_the_durables_keep_their_server_side_names_and_settings():
+    """Issue #1350: the move onto the shared runtime renames nothing the broker
+    knows. A durable is found by its name and filter subject, so a renamed one
+    would replay its stream or orphan its backlog on a live deployment; the
+    dead-letter subjects are what operators inspect. The literals are the point."""
+    assert nats_consumer.SUBSCRIPTIONS == (
+        DurableSubscription(
+            stream="HERD_RESERVATIONS",
+            subject="herd.reservations.*",
+            durable="notifications-consumer",
+            dlq_subject="herd.reservations.dlq.notifications",
+            task_attr="nats_consumer_task",
+        ),
+        DurableSubscription(
+            stream="HERD_HEALTH",
+            subject="herd.health.*",
+            durable="notifications-health-consumer",
+            dlq_subject="herd.health.dlq.notifications",
+            task_attr="nats_health_consumer_task",
+        ),
+    )
+    assert (nats_consumer.NATS_MAX_DELIVER, nats_consumer.NATS_FETCH_TIMEOUT_SECONDS) == (5, 5)
+
+
+@pytest.mark.asyncio
+async def test_start_hands_the_runtime_the_service_settings(monkeypatch):
+    """start_nats_consumer hands the shared runtime this service's URL, durables,
+    max_deliver, ack_wait, and fetch timeout, each read when it starts (the fetch
+    timeout and ack_wait set to distinctive values here to show they are the
+    module's constants, not literals)."""
+    handed: dict = {}
+
+    async def _runtime(app, **kwargs):
+        handed.update(kwargs)
+        return True
+
+    monkeypatch.setattr(nats_consumer, "run_durable_consumer", _runtime)
+    monkeypatch.setattr(nats_consumer, "NATS_FETCH_TIMEOUT_SECONDS", 0.37)
+    monkeypatch.setattr(nats_consumer, "NATS_ACK_WAIT_SECONDS", 11)
+
+    assert await nats_consumer.start_nats_consumer(SimpleNamespace(state=SimpleNamespace()))
+
+    assert (
+        handed["url"],
+        handed["subscriptions"],
+        handed["max_deliver"],
+        handed["ack_wait"],
+        handed["fetch_timeout"],
+    ) == (
+        nats_consumer.settings.nats_url,
+        nats_consumer.SUBSCRIPTIONS,
+        nats_consumer.NATS_MAX_DELIVER,
+        11,
+        0.37,
+    )

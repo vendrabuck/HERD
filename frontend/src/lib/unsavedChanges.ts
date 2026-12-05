@@ -12,6 +12,12 @@ export const UNSAVED_TOPOLOGY_TEXT =
   "This topology has changes that are not saved. If you leave, they are lost.";
 export const UNSAVED_TEMPLATE_TEXT =
   "This template has changes that are not saved. If you leave, they are lost.";
+/** The API Tokens page while a create request is out (IAM-APITOK-13). */
+export const UNSAVED_API_TOKEN_CREATING_TEXT =
+  "An API token is being created. If you leave now, it is created but never shown, and you will have to revoke it.";
+/** The API Tokens page while a new token is on screen (IAM-APITOK-13). */
+export const UNSAVED_API_TOKEN_SHOWN_TEXT =
+  "This API token is shown only once. If you leave, you will not see it again.";
 /** The confirm button: go where the user was going, dropping the edits. */
 export const LEAVE_LABEL = "Leave";
 /** The cancel button: stay on the page with every edit intact. */
