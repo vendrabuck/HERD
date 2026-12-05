@@ -35,7 +35,16 @@ TERM, verbatim, over stubbed steps (a scratch Makefile's match-anything rule, an
 handles while any one of its steps runs starts no later step and fails the recipe, and
 that a signal handled between any two commands of the `everything` line's last
 statement tears the stack down and fails the run, unless it comes after the last
-check, where it tears nothing down and the run passes.
+check, where it tears nothing down and the run passes. The three lab recipes run again
+with the `docker` stub reporting their lab up: green, each step failing, and each step
+signalled start no bring-up and no teardown.
+
+The gate's parallel backend phase (`_gate-backend-coverage`) runs from the real
+Makefile in the repository, with a stub `uv` first on PATH standing in for every suite
+and the real scripts/run_bounded.py starting each: the same suites with the same
+arguments as `make coverage`, a failing suite named with every other suite's output
+whole, a hung suite stopped at its bound, and a SIGTERM or SIGINT, to make alone or to
+the group, leaving no process running once make has exited.
 
 After a signal, GNU make can stop with `wait: No child processes` lines and status 2
 instead of dying by the signal (see `_lost_its_child`). Which endings run on every
@@ -3168,7 +3177,9 @@ def test_the_fake_everything_used_above_prints_only_table_headers():
 # named in STEP_HOLD, or the step that starts STEP_HOLD_AT-th, appends `hold <n> <step>`
 # and waits for the file `release-<n>` or `release-all`, so a test signals a recipe
 # while that step certainly runs. The steps of one run start one after another, so
-# their order numbers are the same on every run of a recipe.
+# their order numbers are the same on every run of a recipe. `docker ps --format ...`
+# prints the container names in STEP_RUNNING (none by default), so a lab recipe can
+# find its lab already up.
 
 _STEP = r"""
 import os, signal, sys, time
@@ -3208,6 +3219,10 @@ log("start " + step)
 if name == "docker":
     if args[-3:] == ["ps", "-q", "auth"]:
         print("stub-auth", flush=True)
+    elif args[:2] == ["ps", "--format"] and os.environ.get("STEP_RUNNING"):
+        # One write: `grep -q` stops reading at its first match, and a second write
+        # could then fail with EPIPE and end the stub before its hold.
+        print("\n".join(os.environ["STEP_RUNNING"].split()), flush=True)
     elif args[:1] == ["inspect"] and "{{.State.Health.Status}}" in args:
         print("healthy", flush=True)
 if listed("STEP_HOLD") or os.environ.get("STEP_HOLD_AT") == str(ordinal):
@@ -3344,7 +3359,9 @@ class _StubbedRecipe:
     steps `hold` names or the `hold_at`-th step to start; with `wrap`, under the
     summary's runner. With `signal_after_traps`, the recipe's shell sends itself a
     SIGTERM right after the command that sets its INT and TERM trap, so the trap runs
-    before any later step can start: the one insertion into the recipe's text."""
+    before any later step can start: the one insertion into the recipe's text. With
+    `running`, `docker ps` reports those containers up; with `fail`, the steps that
+    start with it exit 1."""
 
     def __init__(
         self,
@@ -3356,6 +3373,8 @@ class _StubbedRecipe:
         hold_at: int | None = None,
         wrap: bool = False,
         signal_after_traps: bool = False,
+        running: str = "",
+        fail: str = "",
     ):
         self.processes = processes
         self.target = target
@@ -3378,6 +3397,8 @@ class _StubbedRecipe:
             STEP_DIR=str(self.dir),
             STEP_HOLD=hold,
             STEP_HOLD_AT="" if hold_at is None else str(hold_at),
+            STEP_RUNNING=running,
+            STEP_FAIL=fail,
         )
         make = ["make", "--no-print-directory", "-C", str(self.dir), target.name]
         command = [*make, f"SHELL={shell}", *args]
@@ -3758,3 +3779,379 @@ def test_the_runner_reads_a_run_its_stack_line_shell_stopped_alone_as_failed_nev
     plain = summary(text[: text.index("\n=== Gate summary")].splitlines()).splitlines()
     assert plain[1].startswith('=== Gate summary: everything FAILED in "Contract tests" '), plain
     assert _EVERYTHING_DONE not in text
+
+
+# The three lab recipes boot their lab only when it is not already up, and then must
+# leave it as they found it: up, with no bring-up and no teardown. On this host the
+# baseline NOS lab is up and detached, so a teardown there would take it down after
+# every gate. The tests above never report a lab as up (`running` empty), so they
+# reach only the bring-up branch; these report it up.
+_LAB_UP = {
+    "_gate-ldap-tests": ("ldap-test", "LDAP test server already running; leaving it up afterward."),
+    "_gate-oidc-tests": (
+        "oidc-test",
+        "OIDC test provider already running; leaving it up afterward.",
+    ),
+    "nos-test-dialect": (
+        "nos-test-srl nos-test-frr",
+        "NOS test lab already running; leaving it up afterward.",
+    ),
+}
+
+
+def _lab_steps(target: _Target) -> tuple[str, str]:
+    """The recipe's bring-up and teardown sub-makes."""
+    return target.due_from, target.teardown
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("name", list(_LAB_UP))
+def test_a_lab_already_up_is_never_brought_up_or_torn_down_green_failing_or_signalled(
+    processes, name, shell
+):
+    # A green run with the lab up; then one run per step but the probe with that step
+    # failing, and one per step with the recipe's shell sent SIGTERM while the step is
+    # held. In every run no bring-up and no teardown starts; the green run passes and
+    # prints that it leaves the lab up, every other run fails with the recipe's own
+    # error line (`Error 1` after a signal, the failing sub-make's status otherwise).
+    target = _TARGETS[name]
+    running, message = _LAB_UP[name]
+    up, down = _lab_steps(target)
+    green = _StubbedRecipe(processes, target, shell, running=running)
+    status, text, steps = green.finish()
+    assert status == 0, text
+    assert message in text, text
+    main = _started(steps)
+    assert main and not any(s.startswith((up, down)) for s in main), main
+    runs = {}
+    for i, step in enumerate(main):
+        # The probe's failure is not a step's: docker fails with no output, which reads as
+        # the lab not running, the case the tests above cover.
+        if not step.startswith("docker ps "):
+            runs[f"step {i + 1} ({step}) failing"] = _StubbedRecipe(
+                processes, target, shell, running=running, fail=step
+            )
+        held = _StubbedRecipe(processes, target, shell, hold_at=i + 1, running=running)
+        held.wait_for_hold(1, step)
+        os.kill(held.shell_pid(), signal.SIGTERM)
+        held.release()
+        runs[f"step {i + 1} ({step}) signalled"] = held
+    problems = []
+    for where, run in runs.items():
+        status, text, steps = run.finish()
+        started = _started(steps)
+        wrong = []
+        if status != 2:
+            wrong.append(f"make exited {status}")
+        if not _error_line(target, "Error [12]").search(text):
+            wrong.append("no error line for the recipe")
+        if any(s.startswith((up, down)) for s in started):
+            wrong.append(f"a bring-up or teardown started: {started}")
+        if wrong:
+            problems.append(f"{where}: {'; '.join(wrong)}\n{text}")
+    assert not problems, "\n".join(problems)
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("name", list(_LAB_UP))
+def test_a_signal_before_the_probe_never_says_the_lab_is_up(processes, name, shell):
+    # The shell takes a SIGTERM right after it sets its traps, before it asks docker
+    # whether the lab runs: the recipe has not looked, so it must not say the lab is
+    # already running (nos-test-dialect did, as its probe loop starts from `running=1`).
+    target = _TARGETS[name]
+    running, message = _LAB_UP[name]
+    run = _StubbedRecipe(processes, target, shell, signal_after_traps=True, running=running)
+    status, text, steps = run.finish()
+    assert status == 2, text
+    assert message not in text, text
+    assert not any(s.startswith(_lab_steps(target)) for s in _started(steps)), steps
+
+
+# --- The release gate's parallel backend phase --------------------------------------
+#
+# `everything` runs its backend suites through `_gate-backend-coverage`: every suite
+# `coverage` runs, at once (`make -jN -Otarget coverage-parallel`), each started through
+# scripts/run_bounded.py with a wall-clock bound. The tests below run that phase from the
+# real Makefile, in the repository: the `everything` recipe's own line for the phase,
+# verbatim, as the recipe of a one-line outer Makefile run with `-C` the repository, so
+# the makes nest as in the gate (the gate's make, the phase target's, the parallel one).
+# No suite runs: `uv` is a stub first on PATH, so every recipe's `uv run pytest ...`
+# reaches the stub, which logs the suite (its directory under the repository) and its
+# arguments, prints a pytest-shaped session in three lines named after the suite, and
+# holds, fails, or exits as the test asks, and which ends half a second after a SIGTERM
+# or SIGINT (so a make that did not wait for its recipes would be seen to have left
+# them); `docker` is the `phase` stub, which logs any call. The real run_bounded.py
+# starts each stub. Nothing is written in the repository.
+
+_SUITE_STUB = r"""
+import os, signal, sys, time
+
+directory = os.environ["STEP_DIR"]
+suite = os.path.relpath(os.getcwd(), os.environ["STEP_REPO"])
+
+
+def stop(signum, frame):
+    # Like pytest finishing its teardown, a suite takes a moment to end of a signal; a
+    # make that does not wait for its recipes has exited by then.
+    time.sleep(0.5)
+    log(f"stopped {suite}")
+    os._exit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+
+
+def log(line):
+    fd = os.open(os.path.join(directory, "steps"), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    try:
+        os.write(fd, (line + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+log("start " + suite + " " + " ".join(sys.argv[1:]))
+print("=" * 20 + " test session starts " + "=" * 20, flush=True)
+for n in range(3):
+    print(f"{suite} line {n}", flush=True)
+    time.sleep(0.01)
+held = os.environ.get("SUITE_HOLD", "").split()
+if "all" in held or suite in held:
+    log("hold " + suite)
+    end = time.monotonic() + 300
+    while not os.path.exists(os.path.join(directory, "release-all")) and time.monotonic() < end:
+        time.sleep(0.02)
+failing = suite in os.environ.get("SUITE_FAIL", "").split()
+result = "1 failed, 2 passed" if failing else "3 passed"
+print("=" * 10 + f" {result} in 0.03s " + "=" * 10, flush=True)
+log("end " + suite)
+sys.exit(1 if failing else 0)
+"""
+
+_BACKEND = "Backend tests with coverage (13 services)"
+_SERVICES = re.search(r"^SERVICES := (.+)$", _MAKEFILE.read_text(), re.M)[1].split()
+# Every suite `coverage` runs, by the directory it runs in: test-root, the restarter,
+# the AI mock, and one per SERVICES entry.
+_SUITES = {".", "infra/restarter", "infra/ai-mock", *(f"services/{s}" for s in _SERVICES)}
+
+
+def _phase_line() -> str:
+    """The `everything` recipe's command right after the backend phase's header."""
+    lines = recipe_lines(_MAKEFILE.read_text(), "everything")
+    at = next(i for i, line in enumerate(lines) if "=== Backend tests with coverage (" in line)
+    return lines[at + 1]
+
+
+class _GatePhase:
+    """Real make running the gate's backend phase over the stub suites, under `shell`,
+    with every suite allowed to start at once (GATE_JOBS=16), or running `target` of
+    the real Makefile the same way."""
+
+    def __init__(
+        self,
+        processes: Processes,
+        shell: str,
+        *args: str,
+        hold: str = "",
+        fail: str = "",
+        target: str | None = None,
+    ):
+        self.processes = processes
+        self.dir = processes.tmp_path / f"phase-{len(processes.popens)}"
+        bin_dir = self.dir / "bin"
+        bin_dir.mkdir(parents=True)
+        for stub, text in (("uv", _SUITE_STUB), ("docker", _STEP)):
+            path = bin_dir / stub
+            path.write_text(f"#!{sys.executable} -I\n{text}")
+            path.chmod(0o755)
+        outer = self.dir / "outer.mk"
+        outer.write_text(f"everything:\n\t{_phase_line()}\n")
+        environ = dict(processes.env)
+        environ.update(
+            PATH=f"{bin_dir}{os.pathsep}{environ.get('PATH', '')}",
+            STEP_DIR=str(self.dir),
+            STEP_REPO=str(_REPO_ROOT),
+            SUITE_HOLD=hold,
+            SUITE_FAIL=fail,
+        )
+        make = ["make", "-C", str(_REPO_ROOT)]
+        make += [target] if target else ["-f", str(outer), "everything"]
+        self.run = processes.start(
+            [*make, f"SHELL={shell}", "GATE_JOBS=16", *args],
+            stderr=subprocess.STDOUT,
+            env=environ,
+        )
+
+    def steps(self) -> list[str]:
+        try:
+            return (self.dir / "steps").read_text().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def suites(self, kind: str) -> list[str]:
+        return [s.split(" ", 2)[1] for s in self.steps() if s.startswith(kind + " ")]
+
+    def commands(self) -> list[str]:
+        """Each suite's directory and the arguments `uv` got, as one line, sorted."""
+        return sorted(s[len("start ") :] for s in self.steps() if s.startswith("start "))
+
+    def wait_held(self, count: int) -> None:
+        wait_until(
+            lambda: len(self.suites("hold")) == count or self.run.proc.poll() is not None,
+            f"{count} suites to hold",
+        )
+        assert len(self.suites("hold")) == count, (self.steps(), self.run.text())
+
+    def release(self) -> None:
+        (self.dir / "release-all").touch()
+
+
+def _described(pids: list[int]) -> list[str]:
+    """Each process with its command line, for a failure message."""
+    described = []
+    for pid in pids:
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+        except OSError:
+            cmdline = b"(gone)"
+        described.append(f"{pid} {cmdline.decode(errors='replace')}")
+    return described
+
+
+def _assert_each_suite_printed_whole(text: str, suites) -> None:
+    """Every suite's three lines are in the output, one after another."""
+    lines = text.splitlines()
+    for suite in suites:
+        at = [i for i, line in enumerate(lines) if line.startswith(f"{suite} line ")]
+        assert len(at) == 3 and at == list(range(at[0], at[0] + 3)), (suite, text)
+
+
+def _phase_summary(text: str, status_line: str | None = None) -> str:
+    lines = [header(_BACKEND), *text.splitlines()]
+    return summary(lines + ([status_line] if status_line else []))
+
+
+def test_the_gate_runs_its_backend_phase_through_the_parallel_target():
+    assert _phase_line() == "$(MAKE) _gate-backend-coverage"
+    (line,) = recipe_lines(_MAKEFILE.read_text(), "_gate-backend-coverage")
+    assert line.split() == [
+        *"exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ --".split(),
+        *"$(MAKE) -j$(GATE_JOBS) -Otarget coverage-parallel COV_HTML=0".split(),
+        "SUITE_SECONDS=$(GATE_SUITE_SECONDS)",
+    ]
+
+
+@_needs_make
+def test_the_gate_phase_runs_every_suite_coverage_runs_with_the_same_command(processes):
+    # `make coverage` (the loop the gate ran before) and the gate's phase start the same
+    # sixteen suites, each in the same directory with the same arguments, and the
+    # summary reads both logs' phase alike: sixteen sessions, the same counts.
+    serial = _GatePhase(processes, "/bin/sh", target="coverage")
+    assert serial.run.wait() == 0, serial.run.text()
+    parallel = _GatePhase(processes, "/bin/sh")
+    assert parallel.run.wait() == 0, parallel.run.text()
+    assert set(serial.suites("start")) == _SUITES
+    assert len(serial.commands()) == len(_SUITES)
+    assert parallel.commands() == serial.commands()
+    assert sorted(parallel.suites("end")) == sorted(_SUITES)
+    _assert_each_suite_printed_whole(parallel.run.text(), _SUITES)
+    expected = f"{3 * len(_SUITES)} 0 0 0 {len(_SUITES)} pytest sessions"
+    for run in (serial, parallel):
+        # The log ends inside the phase, so its time reads `not recorded`.
+        cells = counts_and_notes(_phase_summary(run.run.text()), _BACKEND)
+        assert cells == f"not recorded {expected}", cells
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_a_failing_suite_fails_the_phase_by_name_and_loses_no_other_suite_s_output(
+    processes, shell
+):
+    run = _GatePhase(processes, shell, fail="services/auth")
+    status, text = run.run.wait(), run.run.text()
+    assert status == 2, text
+    assert re.search(r"^make\[2\]: \*\*\* \[Makefile:\d+: coverage-auth\] Error 1$", text, re.M)
+    assert re.search(r"^make: \*\*\* \[\S*outer\.mk:2: everything\] Error 2$", text, re.M), text
+    assert sorted(run.suites("end")) == sorted(_SUITES)
+    _assert_each_suite_printed_whole(text, _SUITES)
+    lines = _phase_summary(text).splitlines()
+    assert lines[1].startswith(f'=== Gate summary: everything FAILED in "{_BACKEND}" '), lines
+    assert re.fullmatch(
+        r"Failing target: coverage-auth \(Makefile:\d+, Error 1\), called from "
+        r"_gate-backend-coverage \(Makefile:\d+, Error 2\)",
+        lines[2],
+    ), lines
+    expected = f"not recorded {3 * len(_SUITES) - 1} 1 0 0 {len(_SUITES)} pytest sessions"
+    assert counts_and_notes("\n".join(lines), _BACKEND) == expected
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_a_hung_suite_fails_the_phase_by_name_at_its_bound(processes, shell):
+    # One suite never ends; with the bound at one second the script stops it, names it,
+    # and its target fails with 124 while the others finish and print.
+    run = _GatePhase(processes, shell, "GATE_SUITE_SECONDS=1", hold="services/execution")
+    status, text = run.run.wait(), run.run.text()
+    assert status == 2, text
+    assert "run_bounded: coverage-execution still running after 1 s; stopping it" in text
+    assert re.search(
+        r"^make\[2\]: \*\*\* \[Makefile:\d+: coverage-execution\] Error 124$", text, re.M
+    )
+    assert sorted(run.suites("end")) == sorted(_SUITES - {"services/execution"})
+    assert not _marked_processes(processes.token)
+    lines = _phase_summary(text).splitlines()
+    assert lines[2].startswith("Failing target: coverage-execution (Makefile:"), lines
+    assert "1 pytest session(s) with no result line" in counts_and_notes("\n".join(lines), _BACKEND)
+
+
+_PHASE_SIGNALS = {
+    "SIGTERM to make": (signal.SIGTERM, False),
+    "SIGTERM to the group": (signal.SIGTERM, True),
+    "SIGINT to the group": (signal.SIGINT, True),
+}
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("how", list(_PHASE_SIGNALS))
+def test_a_signal_during_the_phase_stops_every_suite_and_fails_the_gate(processes, how, shell):
+    # Every suite runs (held) when the signal comes. A SIGTERM to the gate's make alone
+    # reaches the suites through each make sending it on to its recipe and the bound
+    # script sending it on to its suite; a group signal reaches the scripts directly.
+    # Either way no suite ends normally, none runs on once make has exited, make fails,
+    # and nothing starts a stack (no docker call): this phase runs before the stack.
+    # Whether the parallel make waits for its recipes is a race no test here can force
+    # (it seldom fails to); that the outer script waits for every suite's script is
+    # pinned by test_run_bounded.py's test of the wait after a signal.
+    signum, group = _PHASE_SIGNALS[how]
+    run = _GatePhase(processes, shell, hold="all")
+    run.wait_held(len(_SUITES))
+    if group:
+        os.killpg(run.run.proc.pid, signum)
+    else:
+        os.kill(run.run.proc.pid, signum)
+    status = run.run.wait()
+    left = _described(_marked_processes(processes.token))
+    run.release()
+    assert status in (-signum, 2), (status, run.run.text())
+    assert not left, left
+    assert run.suites("end") == [], run.steps()
+    assert sorted(run.suites("stopped")) == sorted(_SUITES), run.steps()
+    assert not [s for s in run.steps() if s.startswith("start docker")], run.steps()
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_a_sigint_to_make_alone_lets_every_suite_end_then_fails(processes, shell):
+    # GNU make sends a SIGINT on to no child, so the suites run to their end; make waits
+    # for them, then dies by it, as for the gate's other phases.
+    run = _GatePhase(processes, shell, hold="all")
+    run.wait_held(len(_SUITES))
+    os.kill(run.run.proc.pid, signal.SIGINT)
+    run.release()
+    status = run.run.wait()
+    assert status in (-signal.SIGINT, 2), (status, run.run.text())
+    assert sorted(run.suites("end")) == sorted(_SUITES)
+    assert not _marked_processes(processes.token)

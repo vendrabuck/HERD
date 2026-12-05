@@ -34,7 +34,10 @@ What it pins:
   that no step carries fails too (stale).
 - The backend docs-only step runs exactly `make test-root`, and `coverage-parallel`
   (the full-mode step) depends on `test-root`, so the repo-root guards run with the
-  same command in both modes.
+  same command in both modes. The recipe's pytest command may start with
+  `$(SUITE_BOUND)`, the release gate's per-suite time bound, only while SUITE_BOUND
+  is a `$(if $(SUITE_SECONDS),...)` and SUITE_SECONDS is empty by default: neither CI
+  step sets it, so there the word expands to nothing.
 - The composite action: one bash step `classify` whose output is the action's
   `mode`; its environment is exactly the event, the pull request head, and the job
   (it maps no push payload field: a push to main always runs in full, which
@@ -584,8 +587,18 @@ def test_the_docs_only_step_runs_the_guards_coverage_parallel_runs():
     assert runs == ["make test-root"], runs
     prerequisites = re.search(r"^coverage-parallel:([^#\n]*)", MAKEFILE_PATH.read_text(), re.M)
     assert prerequisites is not None and "test-root" in prerequisites.group(1).split()
-    commands = [c.words for c in recipe_commands(MAKEFILE_PATH.read_text(), "test-root")]
-    assert [w for w in commands if "pytest" in w] == [("uv", "run", "pytest", "tests/unit/", "-v")]
+    text = MAKEFILE_PATH.read_text()
+    commands = [c.words for c in recipe_commands(text, "test-root")]
+    pytest = [w for w in commands if "pytest" in w]
+    if pytest and pytest[0][:1] == ("${SUITE_BOUND}",):
+        # The gate's bound (Makefile, _gate-backend-coverage): empty unless SUITE_SECONDS
+        # is set, and CI's `make test-root` and `make ... coverage-parallel` set nothing.
+        assert re.findall(r"^SUITE_SECONDS\b.*$", text, re.M) == ["SUITE_SECONDS ?="]
+        assert re.findall(r"^SUITE_BOUND\b.*$", text, re.M)[0].startswith(
+            "SUITE_BOUND = $(if $(SUITE_SECONDS),"
+        )
+        pytest = [pytest[0][1:], *pytest[1:]]
+    assert pytest == [("uv", "run", "pytest", "tests/unit/", "-v")]
 
 
 def test_the_change_scope_action_runs_the_base_commits_classifier():

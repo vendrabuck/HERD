@@ -18,7 +18,7 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py scripts/init_env.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -130,7 +130,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix migrate-,$(DB_SERVICES)) \
 	$(addprefix shell-,$(DB_SERVICES)) \
 	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
-	test-root test-restarter test-ai-mock coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend \
+	test-root test-restarter test-ai-mock coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend _gate-backend-coverage \
 	install frontend-install frontend-dev manual-index lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos \
 	ldap-up ldap-down ldap-status ldap-logs ldap-reset _gate-ldap-tests \
 	oidc-up oidc-down oidc-status _gate-oidc-tests \
@@ -349,7 +349,8 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 #
 # Differences from `master`:
 #   - `ruff format --check` instead of `ruff format` (no source mutation).
-#   - Runs backend and frontend tests under coverage (master skips coverage).
+#   - Runs backend and frontend tests under coverage (master skips coverage); the
+#     backend suites run at once (_gate-backend-coverage, under Coverage below).
 #   - Runs the ci.yml checks master does not (tests/unit/test_gate_ci_parity_wiring.py
 #     pins each one): `uv lock --check` before `uv sync` (master-quick has that
 #     one too), a second frontend run under TZ=America/Los_Angeles
@@ -447,7 +448,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	cd frontend && npx eslint src tooling --max-warnings 0
 	@echo ""
 	@echo "=== Backend tests with coverage ($(words $(SERVICES)) services) ==="
-	$(MAKE) coverage
+	$(MAKE) _gate-backend-coverage
 	@echo ""
 	@echo "=== Live LDAP auth tests ==="
 	$(MAKE) _gate-ldap-tests
@@ -816,7 +817,7 @@ check-herd-common-closure:  ## Import every herd_common module with only herd-co
 # the per-service loops never reach them; both `test` and `coverage` depend on
 # this target so they cannot be silently skipped locally or in CI.
 test-root:  ## Run the repo-root unit tests (tests/unit, no stack needed)
-	uv run pytest tests/unit/ -v
+	$(SUITE_BOUND) uv run pytest tests/unit/ -v
 
 # The restarter (infra/restarter/, issue #1326) is not a service under services/,
 # so the per-service loops never reach its suite either: test depends on this
@@ -1297,7 +1298,8 @@ SUBMAKE := $(MAKE)
 # them can never silently no-op), then tear down only what this run started.
 # The trap covers the failure path, so a red run cannot strand a
 # target-started lab. Same shape as _gate-ldap-tests above, `sig` and the traps
-# armed before the probe included.
+# armed before the probe included. A signal that stops the probe loop leaves `running`
+# at 1 untested, so the lab is said to be running only when no signal came first.
 nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not already up)
 	@started=0; running=1; sig=0; \
 	trap 'if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' EXIT; \
@@ -1306,7 +1308,7 @@ nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not
 		[ "$$sig" = 0 ] || break; \
 		docker ps --format '{{.Names}}' | grep -qx "$$c" || running=0; \
 	done; \
-	if [ "$$running" = 1 ]; then \
+	if [ "$$sig" = 0 ] && [ "$$running" = 1 ]; then \
 		echo "NOS test lab already running; leaving it up afterward."; \
 	else \
 		[ "$$sig" = 0 ] && started=1 && $(SUBMAKE) nos-up; \
@@ -1797,22 +1799,63 @@ coverage-parallel: test-root coverage-restarter coverage-ai-mock $(addprefix cov
 # Per-service coverage. Default emits an html report for local browsing;
 # COV_XML=1 swaps it for the xml report CI uploads (coverage-<svc>.xml at the
 # repo root), keeping coverage-parallel and coverage byte-identical artifacts.
+# COV_HTML=0 drops the html report and nothing else, so the command is the one the
+# `coverage` loop runs for that service (the release gate sets it).
+COV_HTML ?= 1
 $(addprefix coverage-,$(SERVICES)):
-	cd services/$(@:coverage-%=%) && uv run pytest tests/ -v \
+	cd services/$(@:coverage-%=%) && $(SUITE_BOUND) uv run pytest tests/ -v \
 		--cov=$(call cov_pkg,$(@:coverage-%=%)) --cov-report=term \
-		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-$(@:coverage-%=%).xml,--cov-report=html)
+		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-$(@:coverage-%=%).xml,$(if $(filter 0,$(COV_HTML)),,--cov-report=html))
 
 # The restarter's suite under coverage of its one module, the way coverage-<svc>
 # runs a service: html by default, coverage-restarter.xml at the repo root with
 # COV_XML=1 (CI's coverage artifact picks it up with the others).
 coverage-restarter:  ## Run the restarter's suite under coverage (COV_XML=1 emits xml)
-	cd infra/restarter && uv run pytest tests/ -v --cov=restarter --cov-report=term \
+	cd infra/restarter && $(SUITE_BOUND) uv run pytest tests/ -v --cov=restarter --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-restarter.xml,--cov-report=html)
 
 # The AI mock's suite under coverage of its one module, the same way.
 coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xml)
-	cd infra/ai-mock && uv run pytest tests/ -v --cov=ai_mock --cov-report=term \
+	cd infra/ai-mock && $(SUITE_BOUND) uv run pytest tests/ -v --cov=ai_mock --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-ai-mock.xml,--cov-report=html)
+
+# The release gate's backend phase: the suites `coverage` runs one after another,
+# run at once. `coverage-parallel` names the same targets (test-root, the restarter,
+# the AI mock, then one per SERVICES entry), and COV_HTML=0 gives each service suite
+# the command the `coverage` loop gives it; the restarter and the AI mock run as they
+# do under `coverage`, where they are prerequisites too. `-Otarget` holds each suite's
+# output until the suite ends and then prints it whole, so suites never interleave,
+# and make's `*** [Makefile:LINE: coverage-<svc>] Error N` line names a failing one.
+# Without -k, as with the loop, a failure starts no suite not started yet; with
+# GATE_JOBS at the number of suites every suite has started by then.
+#
+# GATE_JOBS defaults to the host's core count, capped at the number of suites (more
+# jobs start nothing). SUITE_SECONDS, set here to GATE_SUITE_SECONDS, makes every
+# recipe of the phase start its suite through scripts/run_bounded.py (SUITE_BOUND):
+# a suite still running after that many seconds is stopped, a line naming it is
+# printed, and its target fails with `Error 124`, so a hung suite fails the phase
+# instead of stalling it silently behind -Otarget. 1800 s is about four times the
+# slowest suite (execution, about 7 minutes). The script also sends a SIGINT, SIGTERM,
+# SIGHUP, or SIGQUIT it gets on to its suite's process group and ends what the suite
+# left in that group (`exec` puts the script where the recipe's shell was, which is
+# where make sends a SIGTERM on to). With SUITE_SECONDS empty, the default, every
+# recipe runs its suite as it always has.
+#
+# The parallel make itself runs through the same script, with no bound. A parallel GNU
+# make that a SIGINT or SIGTERM ends does not always wait for all its running recipes
+# (on this host one exited with 12 of the 16 suites' scripts still running), so they
+# could still be stopping their suites after the gate's make had exited. The
+# outer script sends the signal on to that make's whole process group, the suites'
+# scripts included, and waits (up to its 60 s grace, twice theirs) until every one of
+# them has ended before it ends, so no suite runs on once the gate's make has exited.
+SUITE_PARALLEL_TARGETS = test-root coverage-restarter coverage-ai-mock $(addprefix coverage-,$(SERVICES))
+GATE_JOBS ?= $(shell n=$$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); m=$(words $(SUITE_PARALLEL_TARGETS)); if [ "$$n" -lt "$$m" ]; then echo "$$n"; else echo "$$m"; fi)
+GATE_SUITE_SECONDS ?= 1800
+SUITE_SECONDS ?=
+SUITE_BOUND = $(if $(SUITE_SECONDS),exec python3 -I $(CURDIR)/scripts/run_bounded.py --seconds $(SUITE_SECONDS) --name $@ --)
+_gate-backend-coverage:
+	exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ -- \
+		$(MAKE) -j$(GATE_JOBS) -Otarget coverage-parallel COV_HTML=0 SUITE_SECONDS=$(GATE_SUITE_SECONDS)
 
 coverage-frontend:  ## Run the frontend suite under coverage
 	cd frontend && npx vitest run --coverage

@@ -1607,11 +1607,10 @@ def _cleanup(record_path: str) -> None:
 
 
 @pytest.fixture
-def group_run(monkeypatch, tmp_path):
-    """(driver dir, context for a mode, record path); cleans up after the test."""
-    # The drivers fork; RLIMIT_NPROC counts every process and thread of this
-    # host's user, which is not what these tests are about.
-    monkeypatch.setattr(driver_sandbox.settings, "driver_rlimit_nproc", 0)
+def group_run(tmp_path):
+    """(driver dir, context for a mode, record path); cleans up after the test. The
+    drivers fork: conftest's `_sandbox_nproc_unlimited` keeps the host-wide RLIMIT_NPROC
+    count out of these tests."""
     driver_dir = _make_driver_dir(GROUP_DRIVER)
     record_path = str(tmp_path / "record.json")
 
@@ -1978,7 +1977,6 @@ def test_no_descriptor_or_thread_is_left_after_any_ending(monkeypatch, tmp_path)
     ends of the exit pipe) and leaves no thread behind. One round of every ending
     warms up whatever opens a descriptor once; two more rounds must leave the
     counts where they were."""
-    monkeypatch.setattr(driver_sandbox.settings, "driver_rlimit_nproc", 0)
     driver_dir = _make_driver_dir(GROUP_DRIVER)
     records: list[str] = []
     endings = [("return", 20), ("hold_pipes", 20), ("raise", 20), ("die", 20), ("hang", 1)]
