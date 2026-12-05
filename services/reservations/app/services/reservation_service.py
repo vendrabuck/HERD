@@ -2135,8 +2135,11 @@ async def _revert_flipped_devices_best_effort(
     another booking may have taken one since. The holder check and the write are
     not one transaction, so a device another booking reserves between them, or a
     status an admin writes in that window, is overwritten (a limit by decision,
-    reservations.md section 13). One attempt; a failure is logged with `log_action`
-    and the reservation id, never raised.
+    reservations.md section 13). After an unknown outcome that in fact wrote
+    nothing the devices still read AVAILABLE, so a second booking alone can land
+    in that window; the row conflict check still prevents a double booking. One
+    attempt; a failure is logged with `log_action` and the reservation id, never
+    raised.
     """
     releasable = await release_devices_not_held_by_others(reservation_id, device_ids, db=db)
     if not releasable:

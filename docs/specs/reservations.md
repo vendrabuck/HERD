@@ -1797,8 +1797,14 @@ None.
   Since issue #1351 a path that tried to reserve and then holds nothing releases only
   when its write applied or may have applied (RES-HOLD-11; the scheduled activation's
   flip failure excepted, which releases as before), so after a known refusal there is
-  no release and no window; after an unknown outcome the window remains, as it does for
-  a write that applied. Recorded in the docstring of
+  no release and no window. After an unknown outcome the window remains and is wider
+  than after a write that applied: when the attempts in fact wrote nothing (a 5xx, the
+  fault seam's 503, a timeout whose transaction rolled back), the devices still read
+  `AVAILABLE`, so a second booking alone can reserve one between the lookup and the
+  release, with no third writer needed; before issue #1351 such a failure sent no
+  release. The row conflict check still prevents a double booking; inventory shows the
+  device `AVAILABLE` until that booking's row changes state. A 3xx answer counts as an
+  unknown outcome too; the call follows no redirect. Recorded in the docstring of
   `_revert_flipped_devices_best_effort`.
 
 ### Rules with no test
