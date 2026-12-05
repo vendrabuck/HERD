@@ -149,11 +149,22 @@ def _service_records(caplog) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == "app" or r.name.startswith("app.")]
 
 
+# The record field that holds the absolute path of the source file that logged. It is
+# not text an operator or a log sink receives from the service, and it varies with where
+# the repository is checked out (a directory named "tmpleak" holds the fragment "mple"
+# of ".example").
+_CHECKOUT_PATH_FIELDS = frozenset({"pathname"})
+
+
 def _record_texts(record: logging.LogRecord) -> list[str]:
     """Everything a captured record could carry to an operator: its message, the
     line the service's JSON formatter renders (every `extra` included), and repr
-    of the whole record, which keeps non-ASCII characters the JSON form escapes."""
-    return [record.getMessage(), JSONFormatter("auth").format(record), repr(record.__dict__)]
+    of the whole record (arguments, exception, every extra), which keeps non-ASCII
+    characters the JSON form escapes. The record's `pathname` is left out of the
+    repr: it names the checkout, not anything the service logged, so a scan must
+    not depend on where the repository lives."""
+    fields = {k: v for k, v in record.__dict__.items() if k not in _CHECKOUT_PATH_FIELDS}
+    return [record.getMessage(), JSONFormatter("auth").format(record), repr(fields)]
 
 
 def _carries_none_of(value: str, record: logging.LogRecord, stored: str | None = None) -> None:
@@ -338,8 +349,10 @@ async def test_a_value_registration_refuses_creates_nothing_and_logs_one_error(k
     ids=["not-an-email", "reserved-domain-trailing-dot", "cyrillic-letter", "punycode-domain"],
 )
 async def test_the_error_carries_no_run_of_the_value(value, caplog):
-    """Values built from "zqxj", so no run of 4 or more of their characters can
-    appear in a log line by chance: none does, in any record the seed leaves."""
+    """Values built from "zqxj", so no run of 4 or more of their characters appears
+    in the service's own fixed log text: none appears in anything any record the
+    seed leaves carries (`_record_texts`: not the source path of the checkout, which
+    the repository's location decides)."""
     with caplog.at_level(logging.DEBUG):
         await _seed(value)
     fragments = {value[i : i + 4] for i in range(len(value) - 3)}
