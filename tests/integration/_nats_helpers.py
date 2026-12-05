@@ -11,10 +11,22 @@ leaves the messages in place.
 import asyncio
 import json
 import os
+from urllib.parse import urlsplit
 
 import nats
 
 NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
+
+
+def _nats_host_port(url: str) -> tuple[str, int]:
+    """The host and port a NATS URL names (default port 4222), for a socket
+    probe: a module that asks "is the stack up" must ask the broker it then
+    connects to (NATS_URL_HOST), never a fixed 4222 that another stack on this
+    host may hold (docs/specs/TESTING.md, "Running stack suites against an
+    extra stack")."""
+    parts = urlsplit(url)
+    return parts.hostname or "localhost", parts.port or 4222
+
 
 _RESERVATIONS_STREAM = "HERD_RESERVATIONS"
 _RESERVATIONS_SUBJECTS = ["herd.reservations.*"]
