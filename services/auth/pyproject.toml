@@ -10,7 +10,7 @@ dependencies = [
     "asyncpg>=0.29.0",
     "alembic>=1.13.0",
     "pyjwt[crypto]>=2.15.1",
-    "bcrypt>=5.0.0",
+    "bcrypt>=5.1.0",
     "pydantic-settings>=2.3.0",
     "pydantic[email]>=2.14.4",
     # Imported directly by app/schemas/auth.py (the startup seed's fallback,
