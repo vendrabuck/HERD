@@ -243,7 +243,7 @@ make frontend-dev    # Run frontend dev server
 - Standalone driver entities with name, description, connection_type, and file metadata
 - connection_type classifies devices: "Management" = DUT (visible to all users), "Layer 1/2/3 Switch" = infrastructure (admin-only)
 - Stored on local filesystem by default (`/data/drivers`); MinIO (S3-compatible) used when configured
-- Upload validation: .zip or .tar.gz, max 10 MB
+- Upload validation: .zip or .tar.gz, max 10 MB; a `.tar.gz` is also held to fixed ceilings on entries, decompressed size, and tar header bytes, and a sparse member is refused (see [docs/DRIVERS.md](docs/DRIVERS.md))
 
 ### Device groups and visibility
 - Device groups control which devices non-admin users can see and reserve
@@ -491,7 +491,9 @@ introduces a new data-key version and re-encrypts every stored secret, and every
 replica picks the new version up without a restart; `SECRETS_KEK_PREVIOUS` supports a KEK
 rotation window where old and new keys are both present. Reveal
 (`GET /secrets/{id}/value`) requires a `manage` grant on the secret; a `view` grant sees
-metadata only. Hypervisors (dynamic-resources, ADR 0004) reference a secret by id rather
+metadata only. A secret a service manages, such as a webhook signing key, is listed with its
+`managed_by`, but its reveal, update, and delete answer 409 to every caller, and a hypervisor
+refuses it as a credential. Hypervisors (dynamic-resources, ADR 0004) reference a secret by id rather
 than accepting credentials inline, and the execution service resolves the plaintext only
 at the point of use via secrets' internal, `X-Internal-Token`-gated endpoint.
 

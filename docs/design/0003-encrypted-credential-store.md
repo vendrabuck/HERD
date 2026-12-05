@@ -197,7 +197,8 @@ decision 2026-11-28). The integration service keeps each outbound webhook's HMAC
 signing key here instead of in its own schema, where it used to be stored as given.
 
 - A registration stores the key through `POST /secrets` with the registering admin's own
-  token (no internal write route was added), named `webhook-signing-key-<subscription
+  token (no internal write route was added; issue #1650 replaced this registration and
+  delete path with internal routes, see the next section), named `webhook-signing-key-<subscription
   id>` with the data `{"hmac_key": <key>}`; the subscription row keeps only the secret's
   id. A delete removes it through `DELETE /secrets/{id}` with the deleting admin's token
   before it deletes the row.
