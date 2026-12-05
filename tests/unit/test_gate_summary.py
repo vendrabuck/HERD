@@ -27,7 +27,11 @@ raises, a gate that leaves its output pipe open), and run the Makefile's real
 stack line starts with the `everything` recipe's own traps, read from the Makefile.
 The traps' teardown counts run over the same stand-in: a green run starts no
 teardown, and a signal that cuts the EXIT trap's teardown short starts it again even
-when an earlier teardown had already run to its end.
+when an earlier teardown had already run to its end. Then whole recipes run, verbatim
+and under both /bin/sh and /bin/bash: the `everything` and `master` stack lines and the
+six other recipes whose shell traps INT and TERM, over stubbed steps (a scratch
+Makefile's match-anything rule, and `docker` and `uv` stubs first on PATH), pinning that
+a signal the recipe's shell handles starts no later step and fails the recipe.
 
 After a signal, GNU make can stop with `wait: No child processes` lines and status 2
 instead of dying by the signal (see `_lost_its_child`). Which endings run on every
@@ -3146,3 +3150,439 @@ def test_the_fake_everything_used_above_prints_only_table_headers():
         assert any(p.fullmatch(expanded) for p in PATTERNS) or title.startswith("Tearing down"), (
             title
         )
+
+
+# --- Whole gate recipes over stubbed steps --------------------------------------------
+#
+# The stand-in above runs the `everything` stack line's traps over a chain of its own.
+# The tests below run whole recipe lines from the Makefile, verbatim: the `everything`
+# and `master` stack lines (from the line that sets the traps to the end of the recipe)
+# and the six other recipes whose shell traps INT and TERM. Every step they start is a
+# stub: a sub-make runs the scratch Makefile's match-anything rule (the `phase` stub),
+# and `docker` and `uv` are stubs found first on PATH. No container starts and no real
+# phase runs. Each stub appends `start <step>` and `end <step>` to a log, and a step
+# named in STEP_HOLD appends `hold <n> <step>` and waits for the file `release-<n>` or
+# `release-all`, so a test signals a recipe while that step certainly runs.
+
+_STEP = r"""
+import os, signal, sys, time
+
+if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+name = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+step = " ".join([name, *args])
+directory = os.environ["STEP_DIR"]
+
+
+def log(line):
+    fd = os.open(os.path.join(directory, "steps"), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    try:
+        os.write(fd, (line + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def listed(variable):
+    return any(step.startswith(p) for p in os.environ.get(variable, "").split("\n") if p)
+
+
+log("start " + step)
+if name == "docker":
+    if args[-3:] == ["ps", "-q", "auth"]:
+        print("stub-auth", flush=True)
+    elif args[:1] == ["inspect"] and "{{.State.Health.Status}}" in args:
+        print("healthy", flush=True)
+if listed("STEP_HOLD"):
+    number = 1
+    while True:
+        try:
+            os.close(os.open(os.path.join(directory, f"hold-{number}"), os.O_CREAT | os.O_EXCL))
+            break
+        except FileExistsError:
+            number += 1
+    log(f"hold {number} {step}")
+    releases = [os.path.join(directory, f) for f in (f"release-{number}", "release-all")]
+    end = time.monotonic() + 300
+    while not any(os.path.exists(r) for r in releases) and time.monotonic() < end:
+        time.sleep(0.02)
+log("end " + step)
+sys.exit(1 if listed("STEP_FAIL") else 0)
+"""
+
+# The make variables the recipes below read, with harmless values; a recipe that reads
+# one not listed here fails `_recipe_makefile`, so a new variable is a decision here.
+_STUB_VARIABLES = """\
+SUBMAKE := $(MAKE)
+GATE_PROJECT := herd-gate-stub
+TEST_STACK_COMPOSE_FILE := docker-compose.yml
+EVERYTHING_LOAD ?= 1
+GATEWAY_URL := https://gate.invalid
+GATEWAY_BIND := 192.0.2.1
+DEV_PROJECT := herd-dev-stub
+LDAP_COMPOSE := docker compose -p herd-ldap-stub
+OIDC_COMPOSE := docker compose -p herd-oidc-stub
+NOS_LAB_CONTAINERS := nos-test-srl nos-test-frr
+NOS_DIALECT_TESTS := tests/nos_lab/dialect_stub.py
+NOS_FEATURE_TESTS := tests/nos_lab/feature_stub.py
+HERD_TEST_LDAP_HOST := 192.0.2.1
+HERD_TEST_LDAP_PORT := 3389
+HERD_TEST_OIDC_HOST := 192.0.2.1
+HERD_TEST_OIDC_PORT := 5556
+OIDC_STACK_LOAD ?= 0
+OIDC_STACK_REDIRECT_URI := https://gate.invalid/api/auth/oidc/callback
+LOAD_HOST := https://gate.invalid
+lab_start_failed = echo "$(1) did not start"
+"""
+
+
+def _recipe_makefile(target: str) -> str:
+    """A scratch Makefile whose `target` runs the Makefile's own recipe for it, verbatim
+    (for `everything` and `master`, from the stack line to the end of the recipe), and
+    whose every other target is the `phase` stub."""
+    lines = recipe_lines(_MAKEFILE.read_text(), target)
+    if target in ("everything", "master"):
+        lines = lines[next(i for i, line in enumerate(lines) if " trap '" in line) :]
+    recipe = "".join("\t" + "\\\n\t".join(line.split("\n")) + "\n" for line in lines)
+    defined = set(re.findall(r"^(\w+) [:?]?=", _STUB_VARIABLES, re.M)) | {"MAKE"}
+    unknown = set(re.findall(r"\$\((\w+)\)", recipe)) - defined
+    assert not unknown, f"{target} reads make variables the stub does not set: {unknown}"
+    return f"{_STUB_VARIABLES}\n{target}:\n{recipe}\nMakefile: ;\n\n%:\n\t@phase $@\n"
+
+
+@dataclass(frozen=True)
+class _Recipe:
+    """A recipe under test: the step a signal lands in (`hold`), the step that must not
+    start after it (`later`, None when `hold` is the recipe's last step), the step its
+    trap tears down with (`teardown`), the trap's first step when that is another one
+    (`trap_first`), the prefixes of every step its traps start (`trap_steps`, by default
+    `teardown` alone), and the text a green run ends with (`done`)."""
+
+    target: str
+    hold: str
+    later: str | None
+    teardown: str
+    done: str | None = None
+    trap_first: str | None = None
+    trap_steps: tuple[str, ...] = ()
+
+
+_STACK_DOWN = "phase _master-stack-down"
+_EVERYTHING_DONE = "=== everything complete: gate stack left running and seeded at "
+_MASTER_DONE = "=== master complete: gate stack torn down"
+_RECREATE = "docker compose up -d --no-deps --force-recreate auth"
+# `restore` runs only `docker` commands; the steps it must never reach run `uv`.
+_LAB_RESTORE = {
+    "teardown": "docker network disconnect",
+    "trap_first": _RECREATE,
+    "trap_steps": ("docker ",),
+}
+_RECIPES = {
+    "everything-first-phase": _Recipe(
+        "everything",
+        "phase _master-stack-up",
+        "phase _master-wait-healthy",
+        _STACK_DOWN,
+        _EVERYTHING_DONE,
+    ),
+    "everything-middle-phase": _Recipe(
+        "everything",
+        "phase test-contract",
+        "phase test-integration",
+        _STACK_DOWN,
+        _EVERYTHING_DONE,
+    ),
+    "everything-last-phase": _Recipe(
+        "everything", "phase _gate-ai-mock-off", None, _STACK_DOWN, _EVERYTHING_DONE
+    ),
+    "master-middle-phase": _Recipe(
+        "master", "phase test-contract", "phase test-integration", _STACK_DOWN, _MASTER_DONE
+    ),
+    "master-last-phase": _Recipe(
+        "master", "phase _gate-pg-live-tests", None, _STACK_DOWN, _MASTER_DONE
+    ),
+    "_gate-ldap-tests": _Recipe(
+        "_gate-ldap-tests", "phase test-auth-ldap", None, "phase ldap-down"
+    ),
+    "_gate-oidc-tests": _Recipe(
+        "_gate-oidc-tests", "phase test-auth-oidc", None, "phase oidc-down"
+    ),
+    "nos-test-dialect": _Recipe("nos-test-dialect", "uv run pytest", None, "phase nos-down"),
+    "nos-test-feature": _Recipe(
+        "nos-test-feature", "phase nos-attach", "phase seed-nos", "phase nos-detach"
+    ),
+    "_gate-ldap-stack-tests": _Recipe("_gate-ldap-stack-tests", _RECREATE, "uv ", **_LAB_RESTORE),
+    "_gate-oidc-stack-tests": _Recipe("_gate-oidc-stack-tests", _RECREATE, "uv ", **_LAB_RESTORE),
+}
+_SHELLS = ["/bin/sh", "/bin/bash"]
+
+
+class _StubbedRecipe:
+    """Real make running one real recipe over the stubs, under `shell`; with `wrap`,
+    under the summary's runner."""
+
+    def __init__(
+        self, processes: Processes, recipe: _Recipe, shell: str, *args: str, wrap=False, **env
+    ):
+        self.processes = processes
+        self.recipe = recipe
+        self.shell = shell
+        self.dir = processes.tmp_path / f"recipe-{len(processes.popens)}"
+        bin_dir = self.dir / "bin"
+        bin_dir.mkdir(parents=True)
+        for stub in ("phase", "docker", "uv"):
+            path = bin_dir / stub
+            path.write_text(f"#!{sys.executable} -I\n{_STEP}")
+            path.chmod(0o755)
+        (self.dir / "Makefile").write_text(_recipe_makefile(recipe.target))
+        environ = dict(processes.env)
+        environ.update(
+            PATH=f"{bin_dir}{os.pathsep}{environ.get('PATH', '')}",
+            STEP_DIR=str(self.dir),
+            STEP_HOLD=env.pop("hold", recipe.hold),
+        )
+        environ.update(env)
+        make = ["make", "--no-print-directory", "-C", str(self.dir), recipe.target]
+        command = [*make, f"SHELL={shell}", *args]
+        self.wrapped = wrap
+        self.run = processes.start(
+            _runner("run", "--", *command) if wrap else command,
+            stderr=subprocess.STDOUT,
+            env=environ,
+        )
+
+    def steps(self) -> list[str]:
+        try:
+            return (self.dir / "steps").read_text().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def wait_for_hold(self, number: int, step: str) -> None:
+        prefix = f"hold {number} "
+        wait_until(
+            lambda: (
+                any(s.startswith(prefix) for s in self.steps()) or self.run.proc.poll() is not None
+            ),
+            f"hold {number} ({step})",
+        )
+        held = [s for s in self.steps() if s.startswith(prefix)]
+        assert held and held[0][len(prefix) :].startswith(step), (self.steps(), self.run.text())
+
+    def release(self, number: int | None = None) -> None:
+        (self.dir / (f"release-{number}" if number else "release-all")).touch()
+
+    def shell_pid(self) -> int:
+        """The recipe line's shell: the child of make that runs `<shell> -c`."""
+        make = self.run.proc.pid
+        if self.wrapped:
+            (make,) = [p for p in _marked_processes(self.processes.token) if _parent(p) == make]
+        wanted = self.shell.encode() + b"\0-c\0"
+        (pid,) = [
+            p
+            for p in _marked_processes(self.processes.token)
+            if _parent(p) == make and Path(f"/proc/{p}/cmdline").read_bytes().startswith(wanted)
+        ]
+        return pid
+
+    def finish(self) -> tuple[int, str, list[str]]:
+        self.release()
+        status = self.run.wait()
+        wait_until(lambda: not _marked_processes(self.processes.token), "the recipe to end")
+        return status, self.run.text(), self.steps()
+
+
+def _started(steps: list[str]) -> list[str]:
+    return [s[len("start ") :] for s in steps if s.startswith("start ")]
+
+
+def _after_hold(steps: list[str], number: int = 1) -> list[str]:
+    """The steps that started after hold `number` was taken."""
+    at = next(i for i, s in enumerate(steps) if s.startswith(f"hold {number} "))
+    return _started(steps[at:])
+
+
+def _assert_stopped_at_the_phase_boundary(recipe: _Recipe, text: str, steps: list[str]) -> None:
+    """No step but a teardown started after the signal's step, a teardown did, and the
+    last teardown started ran to its end."""
+    after = _after_hold(steps)
+    assert after and all(s.startswith(recipe.trap_steps or recipe.teardown) for s in after), steps
+    if recipe.later is not None:
+        assert not any(s.startswith(recipe.later) for s in after), steps
+    downs = [s for s in steps if s.split(" ", 1)[1].startswith(recipe.teardown)]
+    assert downs and downs[-1].startswith("end "), steps
+    if recipe.done is not None:
+        assert recipe.done not in text, text
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("name", list(_RECIPES))
+def test_a_signal_to_a_recipe_s_shell_alone_stops_it_at_the_next_step_and_fails_it(
+    processes, name, signum, shell
+):
+    # The shell runs its trap only once the step it waits on has ended (here, once the
+    # test releases it), then goes on with its `&&` chain. A trap that only tore down
+    # let the chain run its next steps against what it had torn down, and, after the
+    # last step, end with status 0: `everything` then printed that it left the stack
+    # running over a stack the trap had torn down.
+    recipe = _RECIPES[name]
+    run = _StubbedRecipe(processes, recipe, shell)
+    run.wait_for_hold(1, recipe.hold)
+    os.kill(run.shell_pid(), signum)
+    status, text, steps = run.finish()
+    assert status == 2, (status, text)
+    assert re.search(
+        rf"^make: \*\*\* \[Makefile:\d+: {re.escape(recipe.target)}\] Error 1$", text, re.M
+    ), text
+    _assert_stopped_at_the_phase_boundary(recipe, text, steps)
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("name", list(_RECIPES))
+def test_a_sigterm_to_make_alone_stops_the_recipe_at_the_next_step(processes, name, shell):
+    # GNU make sends a SIGTERM it gets on to its running recipe's shell alone, waits for
+    # it, then dies by the signal.
+    recipe = _RECIPES[name]
+    run = _StubbedRecipe(processes, recipe, shell)
+    run.wait_for_hold(1, recipe.hold)
+    os.kill(run.run.proc.pid, signal.SIGTERM)
+    status, text, steps = run.finish()
+    assert status in (-signal.SIGTERM, 2), (status, text)
+    _assert_stopped_at_the_phase_boundary(recipe, text, steps)
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("name", [n for n in _RECIPES if n.startswith(("everything", "master"))])
+def test_a_group_signal_stops_the_stack_line_at_once_and_fails_it(processes, name, signum, shell):
+    recipe = _RECIPES[name]
+    run = _StubbedRecipe(processes, recipe, shell)
+    run.wait_for_hold(1, recipe.hold)
+    os.killpg(run.run.proc.pid, signum)
+    status, text, steps = run.finish()
+    assert status in (-signum, 2), (status, text)
+    # The held step died by the signal, so it never ended.
+    assert f"end {recipe.hold}" not in steps, steps
+    _assert_stopped_at_the_phase_boundary(recipe, text, steps)
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("name", [n for n in _RECIPES if n.startswith(("everything", "master"))])
+def test_a_sigint_to_make_alone_reaches_no_shell_so_the_line_runs_to_its_end(
+    processes, name, shell
+):
+    # GNU make sends SIGINT on to no child: the stack line never learns of it, runs every
+    # phase, and leaves its stack as a green run does; make then dies by the signal, so
+    # the run fails and prints no closing line.
+    recipe = _RECIPES[name]
+    run = _StubbedRecipe(processes, recipe, shell)
+    run.wait_for_hold(1, recipe.hold)
+    os.kill(run.run.proc.pid, signal.SIGINT)
+    status, text, steps = run.finish()
+    assert status in (-signal.SIGINT, 2), (status, text)
+    if recipe.later is not None:
+        assert recipe.later in _after_hold(steps), steps
+    if recipe.target == "everything":
+        assert recipe.teardown not in _started(steps), steps
+    assert recipe.done not in text, text
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("name", list(_RECIPES))
+def test_a_signal_landing_again_during_the_trap_s_teardown_still_fails_the_recipe(
+    processes, name, shell
+):
+    # Two SIGTERMs to the shell alone, one during a step and one during the teardown its
+    # trap starts: the second starts no step either, and the recipe still fails.
+    recipe = _RECIPES[name]
+    first = recipe.trap_first or recipe.teardown
+    hold = f"{recipe.hold}\n{first}"
+    run = _StubbedRecipe(processes, recipe, shell, hold=hold)
+    run.wait_for_hold(1, recipe.hold)
+    shell_pid = run.shell_pid()
+    os.kill(shell_pid, signal.SIGTERM)
+    run.release(1)
+    run.wait_for_hold(2, first)
+    os.kill(shell_pid, signal.SIGTERM)
+    status, text, steps = run.finish()
+    assert status == 2, (status, text)
+    _assert_stopped_at_the_phase_boundary(recipe, text, steps)
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("name", list(_RECIPES))
+def test_a_green_run_with_sig_set_on_the_command_line_runs_every_step_and_passes(
+    processes, name, shell
+):
+    # Make puts a command-line variable in its recipes' environment; each line sets its
+    # own `sig=0` first, so `sig=1` there switches no step off.
+    recipe = _RECIPES[name]
+    run = _StubbedRecipe(processes, recipe, shell, "sig=1", hold="")
+    status, text, steps = run.finish()
+    assert status == 0, text
+    started = _started(steps)
+    assert recipe.hold in " | ".join(started), steps
+    if recipe.later is not None:
+        assert any(s.startswith(recipe.later) for s in started), steps
+    if recipe.target == "everything":
+        assert _STACK_DOWN not in started, steps
+    if recipe.done is not None:
+        assert recipe.done in text, text
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_a_signal_after_ok_is_set_tears_nothing_down_and_the_gate_passes(
+    processes, shell, tmp_path
+):
+    # `ok=1` is the line's last word: from then on the stack is a green run's, and a
+    # signal the shell handles before it exits leaves it up. The real traps, read from
+    # the Makefile, run in a line that sends its own shell a SIGTERM right after `ok=1`.
+    directory = tmp_path / "after-ok"
+    directory.mkdir()
+    (directory / "Makefile").write_text(
+        "everything:\n"
+        f"\t{_stack_trap()} \\\n"
+        '\t\t[ "$$sig" = 0 ] && ok=1; kill -s TERM $$$$; echo "signalled after ok=1"\n'
+        '\t@echo "=== everything complete ==="\n'
+        "_down:\n\t@echo teardown start; echo teardown done\n"
+    )
+    run = processes.start(
+        ["make", "--no-print-directory", "-C", str(directory), "everything", f"SHELL={shell}"],
+        stderr=subprocess.STDOUT,
+    )
+    assert run.wait() == 0, run.text()
+    assert "signalled after ok=1" in run.text()
+    assert "=== everything complete ===" in run.text()
+    assert "teardown start" not in run.text(), run.text()
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_the_runner_reads_a_run_its_stack_line_shell_stopped_alone_as_failed_never_passed(
+    processes, shell
+):
+    # The runner sent no signal here, so its reading comes from the gate's status: make's
+    # 2 after the stack line ended with 1. Read as a plain log, the gate's own line names
+    # the gate's recipe failing. Neither reading is `passed`.
+    recipe = _RECIPES["everything-middle-phase"]
+    run = _StubbedRecipe(processes, recipe, shell, wrap=True)
+    run.wait_for_hold(1, recipe.hold)
+    os.kill(run.shell_pid(), signal.SIGTERM)
+    run.release()
+    wrapped = run.run
+    assert wrapped.wait() == 2, wrapped.text()
+    text = wrapped.text()
+    lines = _summary_of(text).splitlines()
+    assert lines[0].startswith('=== Gate summary: everything FAILED in "Contract tests" '), lines[0]
+    assert lines[0].endswith("(exit 2) ===")
+    assert re.fullmatch(r"Failing target: everything \(Makefile:\d+, Error 1\)", lines[1]), lines
+    plain = summary(text[: text.index("\n=== Gate summary")].splitlines()).splitlines()
+    assert plain[1].startswith('=== Gate summary: everything FAILED in "Contract tests" '), plain
+    assert _EVERYTHING_DONE not in text
