@@ -143,14 +143,18 @@ class SandboxRecorder:
     `fail` and `raises` each name the actions whose calls answer a sandbox failure or
     raise `SandboxCallRaised`, or are predicates over the bound arguments. `transcript` is
     added to every successful result. With `empty_output`, a success answers the
-    output None.
+    output None. `outputs` maps an action to the output its successful calls answer
+    in place of the default.
     """
 
-    def __init__(self, fail=None, transcript=None, *, raises=None, empty_output=False):
+    def __init__(
+        self, fail=None, transcript=None, *, raises=None, empty_output=False, outputs=None
+    ):
         self._fail = _matcher(fail)
         self._raises = _matcher(raises)
         self._transcript = transcript
         self._empty_output = empty_output
+        self._outputs = dict(outputs or {})
         self.calls: list[SandboxCall] = []
 
     def __call__(self, *args, **kwargs):
@@ -177,6 +181,8 @@ class SandboxRecorder:
                 "error": None,
                 "duration_ms": 100 + n,
             }
+            if action in self._outputs:
+                result["output"] = copy.deepcopy(self._outputs[action])
             if self._transcript is not None:
                 result["transcript"] = copy.deepcopy(self._transcript)
         self.calls.append(SandboxCall(recorded, result, at))
