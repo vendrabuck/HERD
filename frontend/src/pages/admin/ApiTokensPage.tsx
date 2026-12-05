@@ -37,10 +37,7 @@ export function ApiTokensPage() {
   const tokens = tokensQuery.data ?? [];
 
   const usersQuery = useAllUsers();
-  const principalName = (id: string) => {
-    const match = usersQuery.data?.find((u) => u.id === id);
-    return match ? match.username : id.slice(0, 8) + "...";
-  };
+  const principalOf = (id: string) => usersQuery.data?.find((u) => u.id === id);
 
   const revoke = useRevokeApiToken();
   const [showCreate, setShowCreate] = useState(false);
@@ -114,11 +111,17 @@ export function ApiTokensPage() {
                   {tokens.map((token) => {
                     const status = apiTokenStatus(token, now);
                     const badge = STATUS_BADGE[status];
+                    const principal = principalOf(token.principal_id);
                     return (
                       <tr key={token.id} className="hover:bg-gray-50">
                         <td className="px-4 py-3 font-medium text-gray-900 break-all">{token.name}</td>
                         <td className="px-4 py-3 text-gray-600" title={token.principal_id}>
-                          {principalName(token.principal_id)}
+                          <span>{principal ? principal.username : token.principal_id.slice(0, 8) + "..."}</span>
+                          {/* The exchange refuses a token whose account is
+                              inactive (IAM-APITOK-8), whatever its own status. */}
+                          {principal && !principal.is_active && (
+                            <span className="ml-1 text-xs text-amber-700">(account inactive)</span>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-gray-600">{token.role}</td>
                         <td className="px-4 py-3">

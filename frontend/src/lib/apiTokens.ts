@@ -55,11 +55,15 @@ export function mintableRoles(
 export type ApiTokenStatus = "active" | "expired" | "revoked";
 
 /**
- * A token's state as the exchange would judge it at `now` (IAM-APITOK-8):
- * `revoked` when `is_active` is false (revocation is terminal, so it wins
- * over an expiry), else `expired` when `expires_at` is at or before `now`,
- * else `active`. An `expires_at` that does not parse reads as `active`: the
- * row still shows its raw value, and only the server decides.
+ * The token's own state at `now`, by the token checks of the exchange
+ * (IAM-APITOK-8): `revoked` when `is_active` is false (revocation is
+ * terminal, so it wins over an expiry), else `expired` when `expires_at` is
+ * at or before `now`, else `active`. An `expires_at` that does not parse
+ * reads as `active`: the row still shows its raw value, and only the server
+ * decides. It does not look at the principal: the exchange also refuses an
+ * `active` token whose principal account is missing or inactive; the page
+ * marks the principal cell when the account list shows the account inactive
+ * (IAM-APITOK-12).
  */
 export function apiTokenStatus(
   token: Pick<ApiToken, "is_active" | "expires_at">,

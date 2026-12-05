@@ -1,13 +1,16 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { useAllUsers } from "@/api/admin";
 import { useCreateApiToken } from "@/api/apiTokens";
 import { Modal } from "@/components/ui/Modal";
 import { LoadError } from "@/components/ui/LoadError";
 import { OneTimeSecretPanel } from "@/components/admin/OneTimeSecretPanel";
+import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
+import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { canMintForPrincipal, expiryChoice, mintableRoles } from "@/lib/apiTokens";
 import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
+import { UNSAVED_API_TOKEN_CREATING_TEXT, UNSAVED_API_TOKEN_SHOWN_TEXT } from "@/lib/unsavedChanges";
 import type { ApiTokenCreate, ApiTokenCreated, ApiTokenRole } from "@/types/apiToken.types";
 import type { User } from "@/types/auth.types";
 
@@ -22,9 +25,18 @@ const FIELD_CLASS =
  * while the dialog is open and unmounted when it closes, so closing the dialog
  * (Done, the close button, or Escape) drops the token; reopening starts an
  * empty form. The Modal itself stays mounted, so the browser's native dialog
- * returns focus to the control that opened it. While the create request is in
- * flight the dialog does not close, so an answer cannot land in a flow that
- * is gone, minting a token nobody saw.
+ * returns focus to the control that opened it.
+ *
+ * While the create request is in flight the dialog's own close paths do
+ * nothing. That does not keep the flow mounted: anything that unmounts the
+ * page (Back, a sign-out, a reload) still drops it, and the server may mint
+ * the token anyway. So, while a request is in flight or a token is on screen,
+ * the page asks before an in-app navigation leaves it and the browser asks
+ * before a reload or a tab close (`useUnsavedChangesGuard`); and an answer
+ * that lands after the flow unmounted is never reported as a success: the
+ * admin gets an error saying the token was created but not shown, to revoke
+ * it. A navigation the guard cannot hold (the signed-out redirect, a closed
+ * tab) can still leave such a token, which the list then shows as Active.
  */
 export function CreateApiTokenDialog({
   open,
@@ -37,31 +49,57 @@ export function CreateApiTokenDialog({
   callerRole: string | null | undefined;
 }) {
   const { create, isPending } = useCreateApiToken();
-  const [revealed, setRevealed] = useState(false);
+  const [stage, setStage] = useState<CreateStage>("form");
 
   const close = () => {
     if (isPending) return;
-    setRevealed(false);
+    setStage("form");
     onClose();
   };
 
   return (
-    <Modal
-      open={open}
-      onClose={close}
-      title={revealed ? "API token created" : "Create API token"}
-      className="max-w-lg"
-    >
-      {open && (
-        <CreateApiTokenFlow
-          callerRole={callerRole}
-          create={create}
-          isPending={isPending}
-          onRevealed={() => setRevealed(true)}
-          onClose={close}
-        />
-      )}
-    </Modal>
+    <>
+      <Modal
+        open={open}
+        onClose={close}
+        title={stage === "shown" ? "API token created" : "Create API token"}
+        className="max-w-lg"
+      >
+        {open && (
+          <CreateApiTokenFlow
+            callerRole={callerRole}
+            create={create}
+            isPending={isPending}
+            onStage={setStage}
+            onClose={close}
+          />
+        )}
+      </Modal>
+      {open && <LeaveGuard stage={stage} />}
+    </>
+  );
+}
+
+/**
+ * What a navigation away would lose: nothing on the form, a token the server
+ * may be minting while the request is out, or the token on screen.
+ */
+type CreateStage = "form" | "creating" | "shown";
+
+/**
+ * The leave question while something is at stake (see the dialog's
+ * docstring). Mounted only while the dialog is open, so the page holds no
+ * blocker otherwise.
+ */
+function LeaveGuard({ stage }: { stage: CreateStage }) {
+  const guard = useUnsavedChangesGuard(stage !== "form");
+  return (
+    <UnsavedChangesDialog
+      blocker={guard.blocker}
+      description={
+        stage === "creating" ? UNSAVED_API_TOKEN_CREATING_TEXT : UNSAVED_API_TOKEN_SHOWN_TEXT
+      }
+    />
   );
 }
 
@@ -73,13 +111,18 @@ function CreateApiTokenFlow({
   callerRole,
   create,
   isPending,
-  onRevealed,
+  onStage,
   onClose,
 }: {
   callerRole: string | null | undefined;
   create: (body: ApiTokenCreate) => Promise<ApiTokenCreated>;
   isPending: boolean;
-  onRevealed: () => void;
+  /**
+   * Tells the dialog what is at stake. Each call sits in the same synchronous
+   * block as the state change it reports, so the two land in one render and
+   * the leave guard never reads a render with a token on screen as clean.
+   */
+  onStage: (stage: CreateStage) => void;
   onClose: () => void;
 }) {
   const usersQuery = useAllUsers();
@@ -101,6 +144,16 @@ function CreateApiTokenFlow({
   const [expiry, setExpiry] = useState("");
   const expiryRef = useRef<HTMLInputElement>(null);
   const [created, setCreated] = useState<ApiTokenCreated | null>(null);
+
+  // False once this flow has unmounted: an answer that lands after that has
+  // nowhere to be shown.
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const principal = principals.find((u) => u.id === principalId) ?? null;
   const roles = mintableRoles(callerRole, principal?.role);
@@ -129,12 +182,22 @@ function CreateApiTokenFlow({
     }
     const body: ApiTokenCreate = { name, principal_id: principal.id, role };
     if (choice.kind === "at") body.expires_at = choice.iso;
+    onStage("creating");
     try {
       const answer = await create(body);
+      if (!mounted.current) {
+        // The page went away while the request was out: the token exists but
+        // nobody saw it. Say so, without the token, instead of a success.
+        toast.error(
+          `API token "${answer.name}" was created but could not be shown. Revoke it and create another.`,
+        );
+        return;
+      }
       setCreated(answer);
-      onRevealed();
+      onStage("shown");
       toast.success("API token created");
     } catch (err: unknown) {
+      onStage("form");
       toast.error(errorDetail(err, "Failed to create API token"));
     }
   };

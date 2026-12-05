@@ -30,6 +30,8 @@ describe("OneTimeSecretPanel (IAM-APITOK-13)", () => {
     const field = screen.getByRole("textbox", { name: "API token" });
     expect(field).toHaveValue(SECRET);
     expect(field).toHaveAttribute("readonly");
+    // Kept out of the form state a browser saves for autofill and session restore.
+    expect(field).toHaveAttribute("autocomplete", "off");
     expect(field).toHaveAccessibleDescription(
       "Copy this API token now. You will not see it again: no page or request shows it later, and closing this dialog discards it.",
     );

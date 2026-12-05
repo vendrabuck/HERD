@@ -1093,30 +1093,40 @@ and `frontend/src/lib/apiTokens.ts`; the exchange has no user interface.
   with the principal's username (the first 8 characters of its id when the account list
   does not hold it), role, a status, expiry, last use, and creation date. The
   status is Revoked when `is_active` is false, else Expired when `expires_at` is at or
-  before the moment the page renders, else Active. Every row that is not Revoked has a
-  Revoke action, which asks in a confirm dialog before it sends the delete. \
+  before the moment the page renders, else Active. The status is the token's own: the
+  exchange also refuses an Active token whose principal is inactive (IAM-APITOK-8), so
+  the principal cell adds "(account inactive)" when the account list shows the account
+  inactive, whatever the status. Every row that is not Revoked has a Revoke action,
+  which asks in a confirm dialog before it sends the delete. \
   Enforced in: `frontend/src/routes.tsx` (`ApiTokensPage`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/apiTokens.ts` (`apiTokenStatus`); `frontend/src/pages/admin/ApiTokensPage.tsx` (`ApiTokensPage`) \
-  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/lib/apiTokens.test.ts` (`is expired exactly at now and before it, as the exchange judges (expires_at <= now)`, `is revoked whenever is_active is false, expired or not`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`renders one row per token with principal, role, and status, and Revoke only on rows not revoked`, `asks first, and Cancel sends nothing`, `Revoke revokes that token, toasts, and the row turns Revoked with no action`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
+  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/lib/apiTokens.test.ts` (`is expired exactly at now and before it, as the exchange judges (expires_at <= now)`, `is revoked whenever is_active is false, expired or not`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`renders one row per token with principal, role, and status, and Revoke only on rows not revoked`, `marks the principal of a token whose account is inactive, which the exchange refuses whatever the status`, `asks first, and Cancel sends nothing`, `Revoke revokes that token, toasts, and the row turns Revoked with no action`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
 - **IAM-APITOK-13.** The page shows the raw token from the create answer once, in the
   create dialog, read-only, with a copy action and a note that it will not be shown
   again. It is held only in the state of the dialog's inner flow, which unmounts when the
   dialog closes (Done, the close button, or Escape), so closing drops it; the dialog
-  does not close while the create request is in flight. Create is not a TanStack
-  mutation, so the token never enters the query or mutation cache, and the page puts it
-  in no store, web storage, URL, toast, or console line. \
-  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`) \
-  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
+  does not close while the create request is in flight, and its Create button is
+  disabled then. While the request is in flight or the token is shown, the page asks
+  before an in-app navigation leaves it and the browser asks before a reload or a tab
+  close (`useUnsavedChangesGuard`). An answer that lands after the flow unmounted (Leave,
+  a sign-out) is never shown and never toasted as a success: an error toast names the
+  token as created but not shown, to be revoked; the list is still refetched. Create
+  is not a TanStack mutation, so the token never enters the query or mutation cache,
+  and the page puts it in no store, web storage, history state, cookie, URL, toast, or
+  console line. \
+  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`, `LeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`) \
+  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`, `an answer that lands after the page unmounted is reported as created but not shown, never as a success`, `asks while the request is out and while the token is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as created but not shown`, `does not ask %s`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
 - **IAM-APITOK-14.** The create form offers exactly what the server accepts: as
   principals, every account (active or not) whose role is not above the viewer's
   (IAM-APITOK-2); as roles, those above neither the viewer's nor the chosen principal's
   (IAM-APITOK-2, IAM-APITOK-3); nothing for an unknown role. Changing the principal
   keeps the chosen role while the new principal allows it, else falls back to `user`.
-  An empty name or no principal is refused in a toast before any request, as is an
+  An empty name or no principal is refused in a toast before any request (a name of
+  spaces is sent: the client is never stricter than the server's `min_length=1`), as is an
   expiry the browser reports as half typed (it would otherwise read as no expiry); an
   expiry is sent as the instant the local date and time name. A refusal from the server
   (400, 403, 404, 422) is shown through `errorDetail` in a toast and the form stays. \
   Enforced in: `frontend/src/lib/apiTokens.ts` (`canMintForPrincipal`, `mintableRoles`, `expiryChoice`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenFlow`) \
-  Pinned by: `frontend/src/test/lib/apiTokens.test.ts` (`offers a principal and role pair exactly when the server would accept it, over all 27 triples`, `fails closed on an unknown caller or principal role`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`an admin is offered no superadmin principal and no superadmin role`, `a superadmin is offered every account, and roles up to the principal's`, `the role waits for a principal, and falls back to user when the new principal cannot carry it`, `sends the role the select shows after the principal changes, never a role the new principal cannot carry`, `a half-typed expiry is refused, never sent as a token that never expires`, `sends the expiry as the instant the local field names`)
+  Pinned by: `frontend/src/test/lib/apiTokens.test.ts` (`offers a principal and role pair exactly when the server would accept it, over all 27 triples`, `fails closed on an unknown caller or principal role`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`an admin is offered no superadmin principal and no superadmin role`, `a superadmin is offered every account, and roles up to the principal's`, `the role waits for a principal, and falls back to user when the new principal cannot carry it`, `sends the role the select shows after the principal changes, never a role the new principal cannot carry`, `a name of spaces is sent, since the server's rule is only min_length=1`, `a half-typed expiry is refused, never sent as a token that never expires`, `sends the expiry as the instant the local field names`)
 
 **Out of scope.** The `/api/v1` facade's use of exchanged tokens is in `integration.md`.
 
