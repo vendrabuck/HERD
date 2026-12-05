@@ -3,7 +3,7 @@ import uuid
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -440,3 +440,45 @@ async def set_device_status(
     await db.commit()
     await db.refresh(device)
     return device
+
+
+async def set_device_statuses(
+    db: AsyncSession, device_ids: list[uuid.UUID], status: DeviceStatus
+) -> list[uuid.UUID]:
+    """Set every device in `device_ids` to `status` in one transaction, all or nothing
+    (issue #1351, INV-STATUS-10).
+
+    Returns the ids no device row has, in request order. When that list is not empty
+    nothing was written; when it is empty every listed device is at `status`.
+
+    Two statements whatever the batch size: one SELECT of the listed rows FOR UPDATE,
+    in id order, so a concurrent delete or status write of one of them waits for this
+    transaction and two overlapping batches lock their common rows in the same order;
+    then one UPDATE of the rows whose status differs. A row already at `status` is not
+    written, so its `updated_at` stays as it was. An error in either statement or in
+    the commit leaves the transaction uncommitted, and closing the session rolls it
+    back, so no row is changed.
+    """
+    rows = (
+        await db.execute(
+            select(Device.id, Device.status)
+            .where(Device.id.in_(device_ids))
+            .order_by(Device.id)
+            .with_for_update()
+        )
+    ).all()
+    current = {row.id: row.status for row in rows}
+    missing = [d for d in device_ids if d not in current]
+    if missing:
+        await db.rollback()
+        return missing
+    changing = [d for d, was in current.items() if was != status]
+    if changing:
+        await db.execute(
+            update(Device)
+            .where(Device.id.in_(changing))
+            .values(status=status)
+            .execution_options(synchronize_session=False)
+        )
+    await db.commit()
+    return []
