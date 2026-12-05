@@ -345,6 +345,55 @@ its output the same way rather than assuming silence means success.
 
 ---
 
+## The `status` contract (every connection type)
+
+Every driver, whatever its connection type, Management included, answers `status()`
+with a dict that carries a top-level `reachable` key: `True` when the device answered
+the check, `False` when it did not. Add any diagnostic keys you need (`error`,
+`version`, `simulated`). A Management driver may also carry its usual `success`,
+`output`, and `error` keys beside `reachable`. Return `{"reachable": False, ...}` when
+the check fails rather than raising; `reachable` should be a real `bool`.
+
+```python
+def status(self) -> dict:
+    try:
+        version = self._show_version()
+    except Exception as e:
+        return {"reachable": False, "error": type(e).__name__}
+    return {"reachable": "MyOS" in version, "version": version}
+```
+
+What the execution service does with the answer:
+
+- The run. A `status` answer with no `success` key is bare data to the run-level rule
+  (see "A driver must report a device rejection as a failure" above), so the run is
+  `SUCCESS` whenever the driver answered without raising, whatever `reachable` says. A
+  present falsy `success` key, or a raise, fails the run as it does for any method. A
+  manual `status` run through `POST /api/execution/execute` reports the run as it is:
+  `SUCCESS`, with your `{"reachable": false, ...}` as its output.
+- The health poll. The scheduled health poll (`login`, `status`, `logout`, which sets the
+  device's health badge) reads the stored answer after a `SUCCESS` run. When the answer
+  is a dict whose `reachable` key is present and falsy (`False`, `0`, an empty string,
+  `None`, an empty list or dict), the device is marked `DEGRADED` and the poll counts as
+  failed, so the failure backoff and the health notification behave as for any failed
+  `status`. The poller reads `reachable` in one more place: inside a dict under the key
+  `output`, so a Management driver that answers
+  `{"success": True, "output": {"reachable": False}}` is judged the same way. An answer
+  with neither key, or one that is not a dict, is judged by the run alone: `HEALTHY`
+  when the run is `SUCCESS`. A string such as `"false"` is not falsy, so it reads as
+  reachable.
+
+A driver must not write to stdout, from any method: no `print`, and no logging handler
+bound to `sys.stdout`. The sandbox reads the method's answer from the child's stdout as
+one JSON document, so any other text there makes it unparsable and the run stores
+`{"raw_output": <everything on stdout>}` instead (CFG-SBX-7). Neither the run-level rule
+nor the health poll can then read your `success` or `reachable`: a `{"success": False}`
+answer runs `SUCCESS` and a `{"reachable": False}` answer reads `HEALTHY`. Send
+diagnostics to stderr (where Python's `logging` writes by default) or through
+`record_command`.
+
+---
+
 ## Golden-transcript regression tests
 
 A small mock-Cisco-IOS fixture driver lives at
@@ -642,8 +691,10 @@ value as JSON and stores it in the execution run record for audit purposes.
 The `success` key is load-bearing: a method that returns `{"success": False, ...}`
 without raising is recorded as a FAILED execution run (with the returned dict
 preserved as the run output), exactly as if it had raised. A returned dict with no
-`success` key is treated as bare diagnostic data and does not fail the run, so
-methods like `status` that report reachability rather than success are unaffected.
+`success` key is treated as bare diagnostic data and does not fail the run, so a
+`status` that reports reachability rather than success runs `SUCCESS`; the health
+poll then reads its `reachable` key itself, and `reachable: False` marks the device
+`DEGRADED` (see "The `status` contract" above).
 
 A device that rejects `connect_ports`/`disconnect_ports` is a failure, not a
 success: see "A driver must report a device rejection as a failure" above.
@@ -656,7 +707,7 @@ Minimum required keys per method:
 | logout | `{"success": bool}` |
 | connect_ports | `{"success": bool}` |
 | disconnect_ports | `{"success": bool}` |
-| status | `{"reachable": bool}` |
+| status | `{"reachable": bool}`; `False` marks the device `DEGRADED` on a health poll (see "The `status` contract") |
 
 You may include additional keys for diagnostics, error messages, or device-specific
 data. Example:
@@ -915,7 +966,7 @@ to the driver.
 | add_to_vlan | `{"success": bool}` |
 | remove_from_vlan | `{"success": bool}` |
 | delete_vlan | `{"success": bool}` |
-| status | `{"reachable": bool}` |
+| status | `{"reachable": bool}`; `False` marks the device `DEGRADED` on a health poll (see "The `status` contract") |
 
 A device that rejects any of the mutating calls above is a failure, not a
 success: see "A driver must report a device rejection as a failure" above.
@@ -1181,7 +1232,7 @@ what the driver class happens to define.
 | logout | `{"success": bool}` |
 | configure_route | `{"success": bool}` |
 | remove_route | `{"success": bool}` |
-| status | `{"reachable": bool}` |
+| status | `{"reachable": bool}`; `False` marks the device `DEGRADED` on a health poll (see "The `status` contract") |
 
 A device that rejects `configure_route`/`remove_route` is a failure, not a
 success: see "A driver must report a device rejection as a failure" above,
@@ -1292,7 +1343,9 @@ class Driver:
 
 A device that rejects `configure` (or a `backup` read) is a failure, not a
 success: see "A driver must report a device rejection as a failure" above.
-`drivers/frr_mgmt/driver.py` is the worked example (issue #771).
+`drivers/frr_mgmt/driver.py` is the worked example (issue #771). `status` reports a
+top-level `reachable` like every other connection type's (see "The `status` contract"
+above); `drivers/frr_mgmt` answers `{"reachable": bool, ...}` in every branch.
 
 ### AI-generated configs are allowlisted (B8)
 
@@ -1533,7 +1586,7 @@ waiting on a remote hypervisor API is wall-clock time, not CPU time.
 | logout | `{"success": bool}` |
 | create_instance | `{"success": bool, "instance_ref": str, "field_data": dict}`; `success` must be present and true (a missing key is a failure here, unlike the physical contracts), and `instance_ref` must be a non-empty string, else the create counts as failed |
 | destroy_instance | `{"success": bool}`; `success` must be present and true, as for create; with `instance_ref=None`, success means the request-id-named instance was destroyed or does not exist |
-| status | `{"reachable": bool}` |
+| status | `{"reachable": bool}`; `False` marks the device `DEGRADED` on a health poll (see "The `status` contract") |
 
 ### Credentials in returned field_data
 
@@ -1647,10 +1700,10 @@ class Driver:
         return {"success": True, "output": {"backup_ref": "snap-1"}}
 
     def status(self) -> dict:
-        return {"success": True, "output": {"reachable": True}}
+        return {"success": True, "reachable": True}
 ```
 
-For a Management driver, every method must return a dict shaped `{success: bool, output: dict | None, error: str | None}`. (Layer 1 and Layer 2 drivers follow their own return-value contracts: see the L1 and L2 return-value tables earlier in this document, where `status` returns `{reachable: bool}` and the action methods return `{success: bool}`.) A raised exception is caught by the sandbox and surfaced as `success: False` with a sanitized `error` (issue #840): only `driver raised <ExceptionClassName>`, never the raw exception text, since that text can carry hosts, paths, or credential-adjacent detail. A failure the driver itself RETURNS (rather than raises) keeps whatever message the driver put in `error`.
+For a Management driver, every method other than `status` must return a dict shaped `{success: bool, output: dict | None, error: str | None}`. `status` follows the contract every connection type shares (see "The `status` contract" above): a top-level `reachable: bool`, with `success`, `output`, and `error` allowed beside it; `reachable: False` marks the device `DEGRADED` on a health poll. (Layer 1 and Layer 2 drivers follow their own return-value contracts: see the L1 and L2 return-value tables earlier in this document, where `status` returns `{reachable: bool}` and the action methods return `{success: bool}`.) A raised exception is caught by the sandbox and surfaced as `success: False` with a sanitized `error` (issue #840): only `driver raised <ExceptionClassName>`, never the raw exception text, since that text can carry hosts, paths, or credential-adjacent detail. A failure the driver itself RETURNS (rather than raises) keeps whatever message the driver put in `error`.
 
 ### 3. Package it
 
@@ -1700,7 +1753,7 @@ curl -sS -X POST "https://<host>/api/execution/execute" \
   }'
 ```
 
-You should get back a run record with `status: SUCCESS` and your `{reachable: true}` output. Find it later via `GET /api/execution/runs/<run-id>`.
+You should get back a run record with `status: SUCCESS` and your `{"success": true, "reachable": true}` output. Find it later via `GET /api/execution/runs/<run-id>`.
 
 ### 8. Iterate
 
