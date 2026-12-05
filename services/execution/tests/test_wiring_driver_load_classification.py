@@ -169,9 +169,15 @@ def _patches(execute_fn, *, load=None, download_fails=False, fork_wires=None):
     makes only the package download raise (the transient case end to end); `load`
     replaces load_driver outright (an AsyncMock), else load_driver returns a path."""
     ps = [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(

@@ -356,12 +356,12 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
 - **RES-CREATE-4.** A `start_time` more than `RESERVATION_START_GRACE_SECONDS` (default
   300) before now is refused. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_past_start`)
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_past_start`); `services/reservations/tests/test_start_ahead_bound.py` (`test_the_past_and_duration_refusals_keep_their_wording`)
 - **RES-CREATE-5.** A window longer than `RESERVATION_MAX_DURATION_SECONDS` (default 30
   days) is refused; 0 disables the cap. A window of exactly the cap passes. PATCH applies
   the same check (RES-PATCH-5). \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`, `check_max_duration`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_overlong_duration`)
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_overlong_duration`); `services/reservations/tests/test_start_ahead_bound.py` (`test_the_past_and_duration_refusals_keep_their_wording`)
 - **RES-CREATE-6.** `purpose` is at most 2000 characters. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`) \
   Pinned by: `services/reservations/tests/test_schema_bounds.py` (`test_purpose_over_cap_rejected`)
@@ -404,6 +404,24 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   and never refreshed. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`create_new_reservation`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_owner_name_in_list`)
+- **RES-CREATE-19.** A `start_time` later than now plus
+  `RESERVATION_MAX_START_AHEAD_SECONDS` (default 31536000, 365 days) is refused with 422, a
+  validation list whose message is `Value error, start_time is too far in the future (more
+  than <bound> after now)`: the bound in days when it is a whole number of days
+  (`365 days`, `1 day`), otherwise in seconds (`90000s`). A start of exactly now plus the
+  bound passes; one microsecond later is refused. The start is judged by the instant it
+  names (an offset converted, a naive value taken as UTC) against the same `now` as
+  RES-CREATE-4, and the check runs after RES-CREATE-4 and before RES-CREATE-5, so a
+  window both too far ahead and too long gets this message. `0` disables the bound; a
+  negative or non-integer value stops the service at startup; any positive value is
+  honored as written, so a bound shorter than the grace leaves only near-immediate
+  starts. Only create is judged: PATCH cannot change `start_time` (a `start_time` in a
+  PATCH body is ignored), so a reservation that already starts beyond the bound stays
+  readable, editable, and cancellable. The v1 facade and the AI commit create through
+  `POST /` and get the same refusal. The bound is server-side only: the create form sets
+  no date-picker maximum (issue #1556). \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`, `start_ahead_text`); `services/reservations/app/config.py` (`Settings`) \
+  Pinned by: `services/reservations/tests/test_start_ahead_bound.py` (`test_the_bound_accepts_exactly_now_plus_the_bound_and_refuses_anything_later`, `test_the_default_bound_is_365_days`, `test_the_boundary_is_judged_by_the_instant_in_every_written_form`, `test_zero_disables_the_bound_up_to_the_end_of_the_calendar`, `test_a_bound_larger_than_a_timedelta_can_hold_refuses_nothing`, `test_validation_reads_the_clock_once_for_both_start_checks`, `test_a_bound_shorter_than_the_grace_still_allows_a_start_now`, `test_the_refusal_names_whole_days_in_days_and_anything_else_in_seconds`, `test_a_start_past_the_bound_in_an_over_long_window_gets_the_future_wording`, `test_a_negative_or_non_integer_setting_stops_startup`, `test_zero_and_positive_integers_are_taken_as_written`, `test_create_at_the_bound_is_201_and_one_second_past_is_422_storing_nothing`, `test_create_names_a_configured_bound_and_zero_disables_it`, `test_a_reservation_already_beyond_the_bound_stays_readable_editable_cancellable`); `tests/integration/test_reservation_start_ahead.py` (`test_a_start_past_the_bound_is_refused_and_one_inside_is_booked`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live
@@ -1646,6 +1664,7 @@ sweep, and event delivery never return an error to a caller.
 | 409 | `Wiring retry requires a provisioned reservation` | wiring retry on `PENDING` or `PENDING_PROVISION` | RES-FORK-18 |
 | relayed 4xx | cabling's or execution's `detail`, unwrapped | the upstream refused a forwarded fork or wiring call | RES-FORK-10, RES-FORK-18 |
 | 422 | validation list | create schema violation: device cap, empty booking, window, past start, duration, purpose length, more than 50 dynamic requests | RES-CREATE-1 to RES-CREATE-6, RES-DYN-2 |
+| 422 | validation list whose message is `Value error, start_time is too far in the future (more than <bound> after now)` | create, the v1 facade included, with a start later than now plus `RESERVATION_MAX_START_AHEAD_SECONDS` | RES-CREATE-19 |
 | 422 | validation list | PATCH with an empty or over-cap `device_ids` | RES-PATCH-6 |
 | 422 | validation list whose message is `end_time must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | PATCH `end_time` whose instant has no UTC equivalent (an offset near year 1 or year 9999) | RES-PATCH-3 |
 | 422 | validation list | list: unknown sort field or direction, unknown status, naive or bad timestamp, search over 200 characters | RES-LIST-3, RES-LIST-6, RES-LIST-8 |
@@ -1728,6 +1747,7 @@ the full list.
 | `EXPIRATION_INTERVAL_SECONDS` | `60` | Expiration loop period (the dev and test override pins `5`) |
 | `RESERVATION_START_GRACE_SECONDS` | `300` | Past-start tolerance, and the scheduled versus immediate boundary |
 | `RESERVATION_MAX_DURATION_SECONDS` | `2592000` | Longest window at create; `0` disables |
+| `RESERVATION_MAX_START_AHEAD_SECONDS` | `31536000` | Latest start at create, as seconds after now (365 days); `0` disables; a negative or non-integer value stops startup |
 | `PROVISION_TIMEOUT_SECONDS` | `900` | Deadline for both provisioning backstops; `0` disables both |
 | `EXPIRY_REMINDER_LEAD_SECONDS` | `3600` | Reminder lead window; `0` disables |
 | `CALENDAR_MAX_SPAN_DAYS` | `366` | Widest calendar window; `0` disables |
@@ -1749,8 +1769,8 @@ before the missing-fork backstop gives up; 20 pending prunes per tick.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/reservations/tests/` (in-memory SQLite); `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts` | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
-| Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py` (httpx against the app), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py`, `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
-| Integration (running stack) | `tests/integration/test_reservation_lifecycle.py`, `test_reservation_patch.py`, `test_reservation_list_filters.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_dynamic_resources.py`, `test_reservation_fork_flow.py`, `test_device_set_patch_wiring.py`, `test_purpose_category_flow.py`, `test_purpose_review_flow.py` | `test_overlapping_reservation_is_rejected` accepts 409 or 422; the purpose review flow needs an AI provider and never runs in CI |
+| Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py` (httpx against the app), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py`, `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
+| Integration (running stack) | `tests/integration/test_reservation_lifecycle.py`, `test_reservation_patch.py`, `test_reservation_start_ahead.py`, `test_reservation_list_filters.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_dynamic_resources.py`, `test_reservation_fork_flow.py`, `test_device_set_patch_wiring.py`, `test_purpose_category_flow.py`, `test_purpose_review_flow.py` | `test_overlapping_reservation_is_rejected` accepts 409 or 422; the purpose review flow needs an AI provider and never runs in CI |
 | Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, create, release, and a three-device create and release, `create_and_release_several`) | Create contention on one device is intended; no load test covers the sweep, PATCH, or the fork routes |
 | Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_live_edit_reservation_topology.py` | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
 

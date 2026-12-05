@@ -144,8 +144,11 @@ def _l2_recorder(fail=None):
 
 def _patches(execute_fn, fork_wires, device_fetch=_device_fetch, template=TEMPLATE_DATA):
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
+        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(
@@ -187,7 +190,7 @@ async def _active_memberships():
 async def test_derive_dut_to_l2_joins_switch_port():
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l2_memberships([_wire(DUT1, "eth0", SW_L2, "0/0/1")], ctx)
     assert m == {(SW_L2, "0/0/1")}
@@ -196,7 +199,7 @@ async def test_derive_dut_to_l2_joins_switch_port():
 async def test_derive_l2_to_l2_trunk_contributes_nothing():
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l2_memberships([_wire(SW_L2, "0/0/9", SW_L2_B, "0/0/9")], ctx)
     assert m == set(), "an inter-switch trunk is assumed provisioned, no membership"
@@ -207,7 +210,7 @@ async def test_derive_through_l1_joins_only_l2_side():
     wires = [_wire(DUT1, "eth0", SW_L1, "1/0/1"), _wire(SW_L1, "1/0/2", SW_L2, "0/0/1")]
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l2_memberships(wires, ctx)
     assert m == {(SW_L2, "0/0/1")}
@@ -219,7 +222,7 @@ async def test_derive_dedups_shared_membership():
     wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1"), _wire(DUT2, "eth1", SW_L2, "0/0/1")]
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l2_memberships(wires, ctx)
     assert m == {(SW_L2, "0/0/1")}
@@ -647,9 +650,15 @@ async def test_apply_l2_memberships_switch_not_found_parks_adds_and_removes_fail
     execute_fn, calls = _l2_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -698,8 +707,11 @@ async def test_reconcile_template_not_found_parks_add_failed():
 
     execute_fn, calls = _l2_recorder()
     patches = [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=None)),
+        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=None)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(
@@ -735,9 +747,15 @@ async def test_reconcile_driver_load_raises_parks_add_failed_no_driver_call():
 
     execute_fn, calls = _l2_recorder()
     patches = [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch(
             "app.services.driver_loader.load_driver",
@@ -815,9 +833,15 @@ async def test_reconcile_no_allocation_for_fabric_parks_add_failed_no_driver_cal
 
     execute_fn, calls = _l2_recorder()
     patches = [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -890,9 +914,15 @@ async def test_apply_l2_memberships_add_already_active_is_skipped_no_driver_call
     execute_fn, calls = _l2_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -961,9 +991,15 @@ async def test_apply_l2_memberships_remove_not_live_is_skipped_no_driver_call():
     execute_fn, calls = _l2_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),

@@ -18,7 +18,7 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/gate_summary.py scripts/init_env.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/gate_summary.py scripts/init_env.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -122,7 +122,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 # Self-documenting help is the default goal: a bare `make` prints the target list.
 .DEFAULT_GOAL := help
 
-.PHONY: help version gateway-url change-scope init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
+.PHONY: help version gateway-url change-scope changelog changelog-release init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
 	up dev prod down build logs restart \
 	migrate test coverage \
 	$(addprefix test-,$(SERVICES)) \
@@ -189,6 +189,19 @@ change-scope:  ## Print docs-only or full for BASE=<ref> to HEAD: committed chan
 	@if ! status=$$(git status --porcelain); then echo "full: could not read the working tree's status"; \
 	elif [ -n "$$status" ]; then echo "full: the working tree has uncommitted or untracked changes"; \
 	else python3 -I scripts/change_scope.py --base "$(BASE)"; fi
+
+# Changelog fragments: each change adds one file under the fragment directory
+# instead of a line under Unreleased (docs/specs/DEVELOPMENT.md, "Branch
+# protection and releases"). `changelog` prints the Unreleased section as a release
+# would assemble it and writes nothing; `changelog-release` is the release pull
+# request's step that writes the fragments under the new version heading and
+# deletes them. Both refuse a malformed fragment, naming its file.
+changelog:  ## Print the Unreleased changelog section assembled from the fragments (writes nothing)
+	@python3 -I scripts/changelog_fragments.py preview
+
+changelog-release:  ## Release step: move the fragments under VERSION=X.Y.Z (DATE=YYYY-MM-DD, default today)
+	@if [ -z "$(VERSION)" ]; then echo "usage: make changelog-release VERSION=X.Y.Z [DATE=YYYY-MM-DD]" >&2; exit 2; fi
+	python3 -I scripts/changelog_fragments.py release --version "$(VERSION)" $(if $(DATE),--date "$(DATE)")
 
 # -- Audit (dependency / security) --------------------------------------------
 #

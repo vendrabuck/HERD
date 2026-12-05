@@ -721,9 +721,12 @@ for an operator.
   setup then fails with WIRE-CONSUME-4's setup warning. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/common/herd_common/jetstream.py` (`ensure_stream_exists`) \
   Pinned by: `services/execution/tests/test_nats_consumer_full.py` (`test_start_nats_consumer_stream_create_failure`); `services/common/tests/test_jetstream.py` (`test_ensure_stream_exists_existing_stream_never_calls_add_stream`, `test_ensure_stream_exists_not_found_triggers_one_add_stream_with_no_max_age`)
-- **WIRE-CONSUME-4.** A failed consumer start is logged in the `integration.md`
-  INTEG-CONSUME-3 wording (the same `herd_common.jetstream` helpers, issue #1418), with
-  the exception class name only (plus a JetStream API error's integer `err_code` on the
+- **WIRE-CONSUME-4.** A failed consumer start is logged through the
+  `herd_common.jetstream` startup helpers that say nothing retries
+  (`log_consumer_connect_failure`, `log_consumer_setup_failure`, and
+  `log_consumer_stream_check_failure`, issue #1418; notifications and integration
+  moved to the shared runtime, which retries and words its lines so, `integration.md`
+  INTEG-CONSUME-3), with the exception class name only (plus a JetStream API error's integer `err_code` on the
   setup and stream-check lines), and the service runs without the consumer until it is
   restarted; nothing retries the connect or the setup in that process, and reservation
   events wait on `HERD_RESERVATIONS` and are processed after a restart that comes while
@@ -760,7 +763,7 @@ for an operator.
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_process_message_poison_json_routes_to_dlq_and_acks`, `test_process_message_non_object_json_routes_to_dlq_and_acks`); `tests/integration/test_dlq_and_idempotency.py` (`test_poison_reservation_event_is_retained_in_dlq`, `test_non_object_json_event_is_dead_lettered_by_each_consumer`)
 - **WIRE-CONSUME-9.** A `PermanentEventError` from the handler dead-letters the message on
   its first delivery and acks it, logged `nats_dlq_permanent`. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`process_reservation_message`, `PermanentEventError`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`process_reservation_message`); `services/execution/app/services/wiring/upstream.py` (`PermanentEventError`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_process_message_permanent_error_dlqs_on_first_delivery`)
 - **WIRE-CONSUME-10.** Any other exception before the fifth delivery naks the message with
   a delay taken from `NATS_NAK_BACKOFF_SECONDS`: delivery n gets entry n, clamped to the
@@ -834,7 +837,7 @@ support.
   the handler never runs on it, and the event is never acked unrun). A cancellation
   from outside the read, an outer deadline that expires first included, propagates as
   itself and is never turned into `TransientUpstreamError`. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`, `_internal_record_found`, `_verify_reservation_event`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_verify_reservation_event`); `services/execution/app/services/wiring/upstream.py` (`_get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`, `_internal_record_found`) \
   Pinned by: `services/execution/tests/test_nats_consumer_event_verification.py` (`test_5xx_raises_transient_upstream_error`, `test_transport_error_raises_transient_upstream_error`, `test_gate_transport_failure_naks_like_any_other_transient_error`, `test_verifier_raises_transient_on_every_status_but_200_and_404`, `test_gate_auth_error_naks_and_never_runs_or_drops_the_event`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_cancelled_event_whose_check_is_refused_naks_then_tears_down`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_get_internal_drip_is_cut_at_the_total_deadline`, `test_get_internal_under_the_deadline_returns_the_response`, `test_a_stalled_corroboration_read_naks_the_message`, `test_cancelling_an_internal_read_propagates_and_is_not_transient`, `test_an_outer_timeout_shorter_than_the_read_deadline_is_the_outer_one`)
 - **WIRE-GATE-4.** An event with no table entry, or with no `reservation_id`, makes no
   call and goes straight to its handler. \
@@ -925,12 +928,12 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   intended set, so the apply converges everything to released; any other non-200, a 5xx,
   or a transport error raises `TransientUpstreamError`, the message is nacked, and
   nothing is stamped. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_fork_intended_wires`) \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`)
 - **WIRE-ORDER-7.** Only connections whose `layer` is `L1` or absent are used as hops;
   the fork's `l3_routes` are grouped by switch id, and a missing `l3_routes` key means no
   routing intent. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_fork_intended_wires`, `ForkIntent`) \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`, `ForkIntent`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_fork_intended_wires_200_filters_to_l1_and_defaults_layer`)
 - **WIRE-ORDER-8.** The L2 and L3 passes always reconcile against the full intended set
   read in WIRE-ORDER-6, on delta, heal, and gap alike; only the L1 pass uses a carried
@@ -962,7 +965,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   (#1001), and the release-direction retry tick finishes it. The read of a switch or its
   template for an allocation's `delete_vlan` is the other exception: it stops only that
   allocation's deletes and is not re-raised (WIRE-VLAN-12). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_device`, `_fetch_template`, `_inventory_record_or_none`, `_get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`) \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_device`, `_fetch_template`, `_inventory_record_or_none`, `_get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_returns_the_body_on_200`, `test_inventory_read_returns_none_only_on_404`, `test_inventory_read_raises_transient_on_every_other_status`, `test_inventory_read_raises_transient_on_a_malformed_200_body`, `test_inventory_read_raises_transient_on_transport_error`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_inventory_auth_error_naks_and_never_pins`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_inventory_auth_error_on_switch_read_raises_and_pins_nothing`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_switch_device_read_deadline_is_the_transient_error_not_absent`, `test_wiring_retry_with_a_stalled_switch_read_answers_503`)
 - **WIRE-ORDER-12.** Within one fetch context each device, each switch's latest config,
   and each template read through `get_template` is fetched at most once when the read
@@ -971,7 +974,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   by the context: the next read of that record, in the same context or another,
   requests it again. The one place a failed read is remembered is a single allocation
   release pass (WIRE-VLAN-12). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_FetchContext`) \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_FetchContext`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_context_memoizes_device_and_config_fetches`, `test_fetch_context_caches_answers_and_never_remembers_a_failure`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_a_blip_in_one_reservations_apply_does_not_stop_anothers_superseded_delete`)
 - **WIRE-ORDER-13.** A device removed from an ACTIVE reservation reaches execution as a
   `wiring_changed` whose `released` holds cabling's pruned hops and whose `built` is
@@ -985,7 +988,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   decision, since a misread there degrades one switch's routes and not a whole desired
   set (split from WIRE-ORDER-11 by #1203, which moved the device and template lookups
   to 404-only). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_latest_config`, `_raise_if_token_refused`) \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_latest_config`, `_raise_if_token_refused`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_latest_config_returns_json_on_200`, `test_fetch_latest_config_returns_none_on_404`, `test_fetch_latest_config_raises_on_5xx`, `test_sibling_read_raises_transient_on_a_token_refusal`, `test_sibling_read_keeps_reading_other_4xx_as_absent`)
 
 **Out of scope.** When reservations stages the event and the ledger that guarantees it
@@ -1241,7 +1244,7 @@ WIRE-VLAN-4.
   than kept `ACTIVE`, the definition left on those switches is never re-driven, and
   leaving a switch in a known-good state is the L2 driver's responsibility for its
   network ([DRIVERS.md](../DRIVERS.md)). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_release_orphaned_allocations`, `_run_vlan_definition_op`, `_ReleasePassReads`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_release_orphaned_allocations`, `_run_vlan_definition_op`); `services/execution/app/services/wiring/upstream.py` (`_ReleasePassReads`) \
   Pinned by: `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_release_upstream_failure_skips_only_that_allocation`, `test_release_upstream_failure_on_a_later_switch_keeps_what_is_not_proven_deleted`, `test_reconcile_release_tail_upstream_failure_still_stamps_the_version`, `test_release_pass_reads_a_failed_switch_once_however_many_allocations`, `test_release_pass_reads_each_of_two_failing_switches_once`, `test_next_release_pass_reads_the_failed_switch_again`); `services/execution/tests/test_nats_consumer.py` (`test_release_pass_reads_remember_a_failure_for_that_view_only`, `test_release_pass_reads_do_not_remember_other_exceptions`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_a_blip_in_one_reservations_apply_does_not_stop_anothers_superseded_delete`, `test_a_failure_in_one_release_pass_does_not_reach_a_later_pass_in_the_same_tick`, `test_a_failed_intent_read_does_not_stop_the_same_reservations_release_tail`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_release_tail_upstream_failure_releases_every_other_allocation`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_l2_superseded_allocation_release_failure_keeps_the_outcomes`, `test_manual_retry_superseded_release_switch_read_failure_reports_the_outcome`, `test_l2_apply_tail_delete_read_failure_is_not_a_reservation_skip`)
 - **WIRE-VLAN-13.** Only `TransientUpstreamError` is caught that way: any other
   exception from the switch read of an allocation's delete propagates out of the pass,
@@ -1379,7 +1382,7 @@ removes exactly that when the switch is no longer needed.
   build row already parked FAILED intended `RELEASED`, which the retry channels then
   remove. A 404 (or any other non-200 below 500, WIRE-ORDER-14) means the switch has no
   config. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_latest_config`, `_raise_if_token_refused`) \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_latest_config`, `_raise_if_token_refused`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_config_fetch_5xx_raises_transient_for_nak`, `test_config_fetch_404_returns_none`, `test_config_read_auth_error_without_intent_naks_then_installs_routes`, `test_config_read_auth_error_on_intent_gate_naks_not_unconfigured`)
 - **WIRE-L3-19.** A provision of a switch that has a FAILED pin (a save rebuilding a
   switch whose provision or delta failed, or a build or release retry) first drives

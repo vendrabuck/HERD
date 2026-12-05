@@ -228,8 +228,11 @@ def _patches(
         else []
     )
     return [
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
+        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         *metadata_patches,
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -238,7 +241,7 @@ def _patches(
             new=AsyncMock(return_value=wires_return),
         ),
         patch(
-            "app.services.nats_consumer._fetch_latest_config",
+            "app.services.wiring.upstream._fetch_latest_config",
             new=AsyncMock(side_effect=config_fetch),
         ),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
@@ -292,7 +295,7 @@ async def _active_switches():
 async def test_derive_dut_to_l3_joins_switch():
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l3_adjacency([_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")], ctx)
     assert m == {SW_L3}
@@ -301,7 +304,7 @@ async def test_derive_dut_to_l3_joins_switch():
 async def test_derive_l3_to_l3_trunk_contributes_nothing():
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l3_adjacency([_wire(SW_L3, "xe-0/0/9", SW_L3_B, "xe-0/0/9")], ctx)
     assert m == set(), "an inter-switch L3 trunk is assumed provisioned, no adjacency"
@@ -313,7 +316,7 @@ async def test_derive_through_l1_credits_the_l3_side():
     wires = [_wire(DUT1, "eth0", SW_L1, "1/0/1"), _wire(SW_L1, "1/0/2", SW_L3, "ge-0/0/1")]
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l3_adjacency(wires, ctx)
     assert m == {SW_L3}
@@ -324,7 +327,7 @@ async def test_derive_dedups_shared_adjacency():
     wires = [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1"), _wire(DUT2, "eth1", SW_L3, "ge-0/0/2")]
     ctx = _FetchContext(None)
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l3_adjacency(wires, ctx)
     assert m == {SW_L3}
@@ -689,9 +692,15 @@ async def test_apply_l3_adjacency_switch_not_found_parks_provision_failed():
     execute_fn, calls = _l3_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -717,8 +726,11 @@ async def test_apply_l3_adjacency_template_not_found_parks_provision_failed():
     execute_fn, calls = _l3_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=None)),
+        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=None)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):
@@ -747,9 +759,15 @@ async def test_apply_l3_adjacency_driver_load_raises_parks_provision_failed():
     execute_fn, calls = _l3_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch(
             "app.services.driver_loader.load_driver",
@@ -788,9 +806,15 @@ async def test_apply_l3_adjacency_deprovision_switch_not_found_parks_failed():
     execute_fn, calls = _l3_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -1052,9 +1076,15 @@ async def test_apply_l3_adjacency_frozen_reconcile_runs_removes_skips_adds():
     execute_fn, calls = _l3_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -1111,9 +1141,15 @@ async def test_apply_l3_adjacency_frozen_reconcile_only_adds_is_noop():
     execute_fn, calls = _l3_recorder()
     ctx = _FetchContext(None)
     with (
-        patch("app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)),
+        patch(
+            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        ),
         patch(
             "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
+        ),
+        patch(
+            "app.services.wiring.upstream._fetch_template",
+            new=AsyncMock(return_value=TEMPLATE_DATA),
         ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
@@ -1365,7 +1401,7 @@ async def test_derive_l3_to_l3_trunk_with_intent_on_both_ends_is_adjacent():
         SW_L3_B: [_intent_route("10.1.0.0/24", "eth1", next_hop="10.0.0.1", device_id=SW_L3_B)],
     }
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l3_adjacency([_wire(SW_L3, "eth1", SW_L3_B, "eth1")], ctx, intent_map)
     assert m == {SW_L3, SW_L3_B}, "both trunk-skipped ends join adjacency once they carry intent"
@@ -1375,7 +1411,7 @@ async def test_derive_l3_to_l3_trunk_with_intent_on_one_end_only():
     ctx = _FetchContext(None)
     intent_map = {SW_L3: [_intent_route("10.2.0.0/24", "eth1", device_id=SW_L3)]}
     with patch(
-        "app.services.nats_consumer._fetch_device", new=AsyncMock(side_effect=_device_fetch)
+        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
     ):
         m = await _derive_l3_adjacency([_wire(SW_L3, "eth1", SW_L3_B, "eth1")], ctx, intent_map)
     assert m == {SW_L3}, "only the side carrying intent joins; the other stays trunk-skipped"
@@ -2160,7 +2196,7 @@ async def test_gate_passes_an_intent_at_the_limit_counting_a_duplicate_once():
     intent = _limit_intent(MAX_ROUTES_PER_SWITCH)
     intent_with_duplicate = intent + [dict(intent[0])]
     with patch(
-        "app.services.nats_consumer._fetch_latest_config",
+        "app.services.wiring.upstream._fetch_latest_config",
         new=AsyncMock(side_effect=_config_fetch),
     ):
         clean, reason = await _gate_l3_drive_routes(
@@ -2369,8 +2405,9 @@ async def test_the_route_limit_refusal_comes_before_the_residue_read_claim_and_l
     driver_load = AsyncMock(return_value="/tmp/driver")
     with (
         patch("app.services.route_service.possibly_installed_routes", new=residue_read),
-        patch("app.services.nats_consumer._fetch_device", new=device_read),
+        patch("app.services.wiring.upstream._fetch_device", new=device_read),
         patch("app.services.nats_consumer._fetch_template", new=template_read),
+        patch("app.services.wiring.upstream._fetch_template", new=template_read),
         patch("app.services.driver_loader.load_driver", new=driver_load),
     ):
         await _retry_refusal(row_id, claims)
