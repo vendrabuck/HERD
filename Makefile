@@ -541,7 +541,7 @@ check-image-lock:  ## Check the built ai-orchestrator image installs exactly wha
 			> "$$tmp/lock-export.txt" && \
 		docker run --rm "$$img" pip list --format=freeze > "$$tmp/image-installed.txt" && \
 		docker run --rm "$$img" pip inspect > "$$tmp/image-inspect.json" && \
-		uv run python scripts/check_image_matches_lock.py \
+		uv run --frozen python scripts/check_image_matches_lock.py \
 			"$$tmp/lock-export.txt" "$$tmp/image-installed.txt" \
 			--image-inspect "$$tmp/image-inspect.json" \
 			--allow herd-ai-orchestrator --allow herd-common --allow pip

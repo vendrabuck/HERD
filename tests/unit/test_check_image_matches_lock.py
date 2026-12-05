@@ -7,9 +7,11 @@ plain requirements-style text files that the tests write to `tmp_path`, and
 shaped JSON file holding the image's marker environment, plus captured stdout,
 pinning the exact drift messages an image-vs-lock mismatch prints.
 
-The image environments below are written out in full and differ from the host
-running the tests where it matters (Python 3.15, win32), so a pass proves the
-markers were evaluated against the image's environment, not the host's.
+The image environments below are written out in full. `EXOTIC` holds, for each
+of the eleven PEP 508 variables, a value no host running this suite has, and
+`test_main_reads_every_marker_variable_from_the_image` puts a marker on each
+variable that is true only for that value, so a pass proves every variable was
+read from the image's environment, not the host's.
 """
 
 import importlib.util
@@ -138,6 +140,43 @@ LINUX_312 = {
     "python_version": "3.12",
     "sys_platform": "linux",
 }
+
+
+# The eleven PEP 508 marker variables, written out rather than read from
+# packaging, so a variable the script stops reading from the image shows here.
+PEP_508_VARIABLES = (
+    "implementation_name",
+    "implementation_version",
+    "os_name",
+    "platform_machine",
+    "platform_python_implementation",
+    "platform_release",
+    "platform_system",
+    "platform_version",
+    "python_full_version",
+    "python_version",
+    "sys_platform",
+)
+
+# An image environment no host running this suite has, variable by variable.
+EXOTIC = {
+    "implementation_name": "graalpy",
+    "implementation_version": "9.9.9",
+    "os_name": "java",
+    "platform_machine": "riscv64",
+    "platform_python_implementation": "GraalVM",
+    "platform_release": "0.0-exotic",
+    "platform_system": "Haiku",
+    "platform_version": "exotic-build-1",
+    "python_full_version": "3.99.1",
+    "python_version": "3.99",
+    "sys_platform": "haiku",
+}
+
+
+def test_fixture_environments_cover_exactly_the_pep_508_variables():
+    assert set(LINUX_312) == set(EXOTIC) == set(PEP_508_VARIABLES)
+    assert len(PEP_508_VARIABLES) == 11
 
 
 def _py(full_version):
@@ -489,6 +528,62 @@ def test_main_evaluates_markers_against_the_image_not_the_host(
     assert _ok(2, 1) in out
 
 
+@pytest.mark.parametrize("variable", PEP_508_VARIABLES)
+def test_main_reads_every_marker_variable_from_the_image(
+    script, tmp_path, monkeypatch, capsys, variable
+):
+    # The marker is true only for EXOTIC's value of the variable, which no host
+    # has: if the script took this one variable from the host, the pin would not
+    # apply and the installed package would be reported UNEXPECTED.
+    lock = _write(tmp_path, "lock.txt", [f"probe==1.0 ; {variable} == '{EXOTIC[variable]}'"])
+    image = _write(tmp_path, "image.txt", ["probe==1.0"])
+
+    exit_code = _run_main(script, monkeypatch, [str(lock), str(image)], EXOTIC)
+
+    out = capsys.readouterr().out
+    assert exit_code == 0, out
+    assert out.splitlines() == [_ok(1, 1)]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["cffi==2.0.0", "cffi==2.1.1 ; sys_platform == 'linux'"],
+        ["cffi==2.1.1 ; sys_platform == 'linux'", "cffi==2.0.0"],
+    ],
+    ids=["unmarked-first", "marked-first"],
+)
+def test_main_unmarked_pin_beside_a_true_marked_pin_is_ambiguous(
+    script, tmp_path, monkeypatch, capsys, lines
+):
+    lock = _write(tmp_path, "lock.txt", lines)
+    image = _write(tmp_path, "image.txt", ["cffi==2.0.0"])
+
+    exit_code = _run_main(script, monkeypatch, [str(lock), str(image)])
+
+    out = capsys.readouterr().out
+    assert exit_code == 1
+    assert out.splitlines() == [
+        "AMBIGUOUS LOCK PINS (several pinned versions have markers true for the image):",
+        "  cffi: lock=2.0.0,2.1.1",
+    ]
+
+
+def test_main_one_version_under_two_true_markers_is_one_pin(script, tmp_path, monkeypatch, capsys):
+    lock = _write(
+        tmp_path,
+        "lock.txt",
+        ["cffi==2.0.0 ; sys_platform == 'linux'", "cffi==2.0.0 ; os_name == 'posix'"],
+    )
+    image = _write(tmp_path, "image.txt", ["cffi==2.0.0"])
+
+    exit_code = _run_main(script, monkeypatch, [str(lock), str(image)])
+
+    out = capsys.readouterr().out
+    assert exit_code == 0, out
+    assert out.splitlines() == [_ok(1, 1)]
+
+
 def test_main_overlapping_markers_at_two_versions_fail_as_ambiguous(
     script, tmp_path, monkeypatch, capsys
 ):
@@ -511,8 +606,18 @@ def test_main_overlapping_markers_at_two_versions_fail_as_ambiguous(
 
 @pytest.mark.parametrize(
     "marker",
-    ["python_full_version < '3.15' and", "bogus_variable == 'x'", "os_name ~= 'posix'"],
-    ids=["unparsable", "unknown-variable", "undefined-comparison"],
+    [
+        "python_full_version < '3.15' and",
+        "bogus_variable == 'x'",
+        "extras == 'x'",
+        "os_name ~= 'posix'",
+    ],
+    ids=[
+        "unparsable",
+        "unknown-variable-parse-error",
+        "undefined-variable-at-evaluation",
+        "undefined-comparison",
+    ],
 )
 def test_main_invalid_marker_fails_closed_with_a_message(
     script, tmp_path, monkeypatch, capsys, marker
@@ -540,25 +645,8 @@ def test_main_invalid_marker_fails_closed_with_a_message(
         (json.dumps({"installed": []}), "has no `environment` object"),
         (json.dumps(["environment"]), "has no `environment` object"),
         (json.dumps({"environment": "linux"}), "has no `environment` object"),
-        (
-            json.dumps(
-                {"environment": {k: v for k, v in LINUX_312.items() if k != "sys_platform"}}
-            ),
-            "`environment` lacks string values for: sys_platform",
-        ),
-        (
-            json.dumps({"environment": {**LINUX_312, "python_full_version": None}}),
-            "`environment` lacks string values for: python_full_version",
-        ),
     ],
-    ids=[
-        "not-json",
-        "no-environment",
-        "top-level-not-an-object",
-        "environment-not-an-object",
-        "missing-variable",
-        "null-variable",
-    ],
+    ids=["not-json", "no-environment", "top-level-not-an-object", "environment-not-an-object"],
 )
 def test_main_unreadable_image_environment_fails_before_comparing(
     script, tmp_path, monkeypatch, capsys, content, message
@@ -577,6 +665,36 @@ def test_main_unreadable_image_environment_fails_before_comparing(
     out = capsys.readouterr().out
     assert exit_code == 1
     assert out.splitlines() == [f"IMAGE ENVIRONMENT UNREADABLE: {inspect} {message}"]
+
+
+@pytest.mark.parametrize("variable", PEP_508_VARIABLES)
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        ("missing", lambda env, v: {k: x for k, x in env.items() if k != v}),
+        ("null", lambda env, v: {**env, v: None}),
+        ("number", lambda env, v: {**env, v: 3}),
+    ],
+    ids=lambda s: s[0],
+)
+def test_main_environment_missing_or_non_string_variable_fails(
+    script, tmp_path, monkeypatch, capsys, variable, spoil
+):
+    # Each of the eleven: packaging would fill a missing one from the host.
+    lock = _write(tmp_path, "lock.txt", ["httpx==0.28.1"])
+    image = _write(tmp_path, "image.txt", ["httpx==0.28.1"])
+    inspect = tmp_path / "inspect.json"
+    inspect.write_text(json.dumps({"environment": spoil[1](LINUX_312, variable)}))
+
+    exit_code = _run_main(
+        script, monkeypatch, [str(lock), str(image), "--image-inspect", str(inspect)]
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 1
+    assert out.splitlines() == [
+        f"IMAGE ENVIRONMENT UNREADABLE: {inspect} `environment` lacks string values for: {variable}"
+    ]
 
 
 def test_main_requires_the_image_inspect_file(script, tmp_path, monkeypatch, capsys):
