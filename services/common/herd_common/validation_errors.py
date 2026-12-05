@@ -77,6 +77,9 @@ exactly:
   its body (every route with a body parameter) reads it before its dependencies and
   its own validation run, so the refusal comes before authentication, before a role
   gate, and before the schema, as FastAPI's own 422 for a body that is not JSON does.
+  A route whose route class checks a header before the handler reads the body (the
+  secrets service's internal routes, which check the internal token first) answers
+  that check first and reads nothing of the body when it fails.
 - Its whole cost is that scan: linear in the body's length, at most about two copies
   of the body in memory, nothing that grows with the number of elements or escapes.
   It runs on the event loop, like FastAPI's own parse. The measured costs are in

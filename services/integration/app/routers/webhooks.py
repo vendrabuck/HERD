@@ -13,7 +13,6 @@ import uuid
 from collections import OrderedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import make_auth_dependencies
 from herd_common.webhooks import WEBHOOK_SIGNATURE_HEADER
 from sqlalchemy import select
@@ -47,24 +46,19 @@ _get_current_user_payload, require_admin = make_auth_dependencies(
 )
 
 router = APIRouter(prefix="/webhooks", tags=["v1-webhooks"])
-# The admin's own bearer value, forwarded to the secrets service's admin routes
-# when a signing key is stored or removed (issue #1106). require_admin has
-# already validated it.
-bearer_scheme = HTTPBearer()
 
 # Issue #1106: a subscription migration 0003 paused has no signing key, so a
 # resume would only turn every matching event into a `failed` row.
 NO_SIGNING_KEY_DETAIL = "This subscription has no signing key; delete it and register it again"
 # The secrets service refuses to delete a secret a hypervisor references
-# (OPS-SECRET-13); the upstream detail is never relayed.
+# (OPS-SECRET-13); the upstream detail is never relayed. Since issue #1650 a
+# hypervisor can no longer be pointed at a signing key, so this answers only for a
+# reference made before the key was marked managed (or by an inventory still running
+# an older release during the upgrade).
 SIGNING_KEY_IN_USE_DETAIL = (
     "The signing key of this subscription is in use elsewhere in the secrets service; "
     "release it there first, then delete the subscription again"
 )
-
-
-def _forwarded_authorization(credentials: HTTPAuthorizationCredentials) -> str:
-    return f"Bearer {credentials.credentials}"
 
 
 def _principal_id(payload: dict) -> uuid.UUID | None:
@@ -80,7 +74,6 @@ async def create_webhook(
     body: WebhookCreate,
     payload: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
-    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     """Register an outbound webhook. Returns the secret once so the registrant
     can verify signatures; it is never echoed again on list or get.
@@ -89,12 +82,14 @@ async def create_webhook(
     WEBHOOK_ALLOWED_HOSTS (app/services/destination.py); otherwise 422 and
     nothing is stored.
 
-    The signing key is stored in the secrets service first (issue #1106); the
-    subscription row keeps only its id. When the secrets service cannot store
-    it, the answer is 503 and nothing is stored. When the row cannot be written
-    after the key was stored (the commit raised, or the request was cancelled
-    while it ran), _settle_unwritten_registration runs to its end, shielded from
-    cancellation, before the error propagates."""
+    The signing key is stored in the secrets service first (issue #1106), as a
+    secret this service manages, through the internal route with
+    INTERNAL_API_TOKEN (issue #1650); the subscription row keeps only its id.
+    When the secrets service cannot store it, the answer is 503 and nothing is
+    stored. When the row cannot be written after the key was stored (the commit
+    raised, or the request was cancelled while it ran),
+    _settle_unwritten_registration runs to its end, shielded from cancellation,
+    before the error propagates."""
     if not await destination_allowed(body.target_url, settings.webhook_allowed_hosts):
         logger.warning(
             "Webhook registration refused: host %r does not resolve to an allowed address",
@@ -104,9 +99,8 @@ async def create_webhook(
         raise HTTPException(status_code=422, detail=TARGET_NOT_PUBLIC_DETAIL)
     signing_value = body.secret or secrets.token_urlsafe(32)
     subscription_id = uuid.uuid4()
-    authorization = _forwarded_authorization(credentials)
     try:
-        key_id = await store_signing_key(subscription_id, signing_value, authorization)
+        key_id = await store_signing_key(subscription_id, signing_value)
     except SigningKeyStoreError as exc:
         logger.warning(
             "Webhook registration refused: the signing key could not be stored (%s)",
@@ -129,9 +123,7 @@ async def create_webhook(
     try:
         await db.commit()
     except (Exception, asyncio.CancelledError):
-        await _run_to_completion(
-            _settle_unwritten_registration(db, subscription_id, key_id, authorization)
-        )
+        await _run_to_completion(_settle_unwritten_registration(db, subscription_id, key_id))
         raise
     await db.refresh(sub)
     return WebhookCreated(
@@ -164,7 +156,7 @@ async def _run_to_completion(work) -> None:
 
 
 async def _settle_unwritten_registration(
-    db: AsyncSession, subscription_id: uuid.UUID, key_id: uuid.UUID, authorization: str
+    db: AsyncSession, subscription_id: uuid.UUID, key_id: uuid.UUID
 ) -> None:
     """The commit of a new subscription raised or was cancelled after its key was
     stored. Its outcome is not known: a connection lost after the server
@@ -187,9 +179,12 @@ async def _settle_unwritten_registration(
         logger.error(
             "Webhook registration failed after its signing key was stored, and whether "
             "the subscription was written could not be read (%s); the key is kept. If no "
-            "subscription %s exists, delete the secret named %s",
+            "subscription %s exists, remove the key with DELETE /internal/secrets/%s"
+            "?managed_by=integration and the internal token (the secret named %s); "
+            "docs/TROUBLESHOOTING.md, log action webhook_signing_key_orphaned, has the command",
             type(exc).__name__,
             subscription_id,
+            key_id,
             signing_key_name(subscription_id),
             extra={"action": "webhook_signing_key_orphaned", "webhook_id": str(subscription_id)},
         )
@@ -202,18 +197,21 @@ async def _settle_unwritten_registration(
             extra={"action": "webhook_signing_key_kept", "webhook_id": str(subscription_id)},
         )
         return
-    await _remove_orphaned_key(subscription_id, key_id, authorization)
+    await _remove_orphaned_key(subscription_id, key_id)
 
 
-async def _remove_orphaned_key(subscription_id: uuid.UUID, key_id: uuid.UUID, authorization: str):
+async def _remove_orphaned_key(subscription_id: uuid.UUID, key_id: uuid.UUID):
     """Remove a key stored for a subscription whose row was never written."""
     try:
-        await delete_signing_key(key_id, authorization)
+        await delete_signing_key(key_id)
     except SigningKeyStoreError as exc:
         logger.error(
             "Webhook registration failed after its signing key was stored, and the key "
-            "could not be removed (%s); delete the secret named %s",
+            "could not be removed (%s); remove it with DELETE /internal/secrets/%s"
+            "?managed_by=integration and the internal token (the secret named %s); "
+            "docs/TROUBLESHOOTING.md, log action webhook_signing_key_orphaned, has the command",
             exc.reason,
+            key_id,
             signing_key_name(subscription_id),
             extra={"action": "webhook_signing_key_orphaned", "webhook_id": str(subscription_id)},
         )
@@ -299,15 +297,17 @@ async def delete_webhook(
     webhook_id: uuid.UUID,
     _payload: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
-    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     """Delete a subscription, its delivery ledger, and its signing key.
 
-    The key is removed from the secrets service first (issue #1106); a key the
-    secrets service no longer has counts as removed. When the secrets service
-    refuses because a hypervisor references the key (its 409, OPS-SECRET-13), the
-    answer is 409 with fixed wording; when it cannot remove it for any other
-    reason (unreachable, or any answer but 204, 404, or 409), the answer is 503.
+    The key is removed from the secrets service first (issue #1106), through the
+    internal route with INTERNAL_API_TOKEN as the service that manages it (issue
+    #1650); a key the secrets service no longer has (its 404 `Secret not found`, and
+    no other 404) counts as removed. When the
+    secrets service refuses because a hypervisor references the key (its 409
+    `secret_in_use`, OPS-SECRET-13), the answer is 409 with fixed wording; when it
+    cannot remove it for any other reason (unreachable, or any answer but 204, that
+    404, or that 409), the answer is 503.
     Either way nothing is deleted, so a subscription is never deleted while its
     key stays behind. The secrets service's own delete asks inventory whether a
     hypervisor references the secret (OPS-SECRET-14), so an unreachable inventory
@@ -317,7 +317,7 @@ async def delete_webhook(
         raise HTTPException(status_code=404, detail="Webhook not found")
     if sub.signing_key_id is not None:
         try:
-            await delete_signing_key(sub.signing_key_id, _forwarded_authorization(credentials))
+            await delete_signing_key(sub.signing_key_id)
         except SigningKeyInUse:
             logger.warning(
                 "Webhook delete refused: the signing key is in use elsewhere in the secrets "

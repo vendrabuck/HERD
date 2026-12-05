@@ -1236,10 +1236,11 @@ under `/hypervisors`.
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_secrets_transport_error_503`, `test_create_hypervisor_secrets_5xx_503`, `test_create_hypervisor_with_an_unreadable_secret_is_422_not_503`)
 - **INV-HYP-5.** An update changes only the fields it names (an omitted field is kept,
   and an explicit null clears the description or the device group; a null on a NOT NULL
-  field is INV-COL-5) and does not consult the secrets service when `secret_id` is
-  absent or unchanged. \
-  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`) \
-  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_without_secret_change_skips_validation`, `test_update_hypervisor_can_clear_description`)
+  field is INV-COL-5) and does not consult the secrets service when `secret_id`,
+  `endpoint`, and `hypervisor_type` are each absent or equal to the stored value (a
+  field sent with its stored value is not a change). \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`, `CREDENTIAL_DESTINATION_FIELDS`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_without_secret_change_skips_validation`, `test_update_hypervisor_can_clear_description`, `test_an_update_sending_every_field_as_stored_asks_the_secrets_service_nothing`)
 - **INV-HYP-16.** A hypervisor has no creator field. Create records the caller's id as
   `modified_by`, so a new hypervisor names its creator there, where a new device,
   template, driver package, or device group leaves `modified_by` null (INV-DEV-5,
@@ -1247,10 +1248,33 @@ under `/hypervisors`.
   `modified_by`, and an update that changes a stored value advances `updated_at`. \
   Enforced in: `services/inventory/app/routers/hypervisors.py` (`create_new_hypervisor`, `update_hypervisor_by_id`); `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `update_hypervisor`); `services/inventory/app/models/hypervisor.py` (`Hypervisor`) \
   Pinned by: `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`)
-- **INV-HYP-6.** An update that changes `secret_id` validates the new one as INV-HYP-3
-  and INV-HYP-4. \
-  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`) \
-  Pinned by: none
+- **INV-HYP-6.** An update that changes `secret_id`, or a field that decides where the
+  credential is sent (`endpoint` or `hypervisor_type`), validates the resulting secret
+  (the new one, or the stored one when `secret_id` does not change) as INV-HYP-3,
+  INV-HYP-4, and INV-HYP-17, with one request to the secrets service; a refusal changes
+  nothing. So a hypervisor whose stored secret was deleted, or became unreadable or
+  managed, keeps its endpoint and type until another secret is chosen in the same
+  update. Issue #1650. \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`, `CREDENTIAL_DESTINATION_FIELDS`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_changed_secret_revalidates`, `test_update_pointing_a_hypervisor_at_a_managed_secret_is_422_and_changes_nothing`, `test_update_to_a_new_secret_fails_closed_on_an_answer_without_managed_by`, `test_moving_a_hypervisor_validates_its_unmanaged_secret_and_passes`, `test_moving_a_hypervisor_and_choosing_another_secret_validates_the_new_one`, `test_moving_a_hypervisor_that_points_at_a_managed_secret_is_422_and_changes_nothing`, `test_moving_a_hypervisor_fails_closed_on_an_answer_without_managed_by`)
+- **INV-HYP-17.** A secret a service manages on a subscription's behalf (a webhook
+  signing key, OPS-SECRET-20 in `operations-and-observability.md`) is never a hypervisor
+  credential. On the secrets service's 200, only its `managed_by` is read: any value but
+  null, a manager the secrets service does not list included, answers 422 `Secret is
+  managed by a service and cannot be used as a hypervisor credential` and nothing is
+  stored or changed; an answer that is not a JSON object holding `managed_by` cannot say
+  whether the secret is managed and fails closed with 503 `secrets service returned an
+  unreadable answer while validating secret`, logged with a fixed reason code only. These
+  answers apply to a registration and to every update that validates the secret
+  (INV-HYP-6). A hypervisor pointed at a secret before the secret was marked managed
+  keeps it while its credential goes where it went: an update that changes none of
+  `secret_id`, `endpoint`, and `hypervisor_type` asks nothing (INV-HYP-5), and execution
+  keeps reading the credential through the internal reveal; an update that changes the
+  endpoint or the type without choosing another secret is refused with the 422 above and
+  changes nothing. The hypervisors page says so on the edit form of such a hypervisor and
+  shows the 422 as it shows every refused save. Issue #1650. \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`validate_secret_exists`, `update_hypervisor`, `SECRET_MANAGED_DETAIL`, `SECRETS_ANSWER_UNREADABLE_DETAIL`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_with_a_managed_secret_is_422_and_stores_nothing`, `test_update_pointing_a_hypervisor_at_a_managed_secret_is_422_and_changes_nothing`, `test_a_hypervisor_already_pointing_at_a_managed_secret_can_still_be_edited`, `test_create_hypervisor_fails_closed_on_an_answer_without_managed_by`, `test_update_to_a_new_secret_fails_closed_on_an_answer_without_managed_by`, `test_moving_a_hypervisor_that_points_at_a_managed_secret_is_422_and_changes_nothing`, `test_moving_a_hypervisor_fails_closed_on_an_answer_without_managed_by`); `frontend/src/test/pages/HypervisorsPage.test.tsx` (`the note on a managed secret says the endpoint and the type cannot change with it`, `moving a hypervisor that keeps a managed secret toasts inventory's 422`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
 - **INV-HYP-7.** A hypervisor any template references cannot be deleted (409
   `Cannot delete hypervisor: templates still reference it`). \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`) \
@@ -1927,6 +1951,7 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10 |
 | 422 | `driver_metadata.json is larger than 1048576 bytes; nothing was stored`, `Driver package has a tar header record over 1048576 bytes (a pax extended header or GNU long name); nothing was stored` | driver upload or file replace whose metadata entry or tar header record is over 1 MiB | INV-DRV-7 |
 | 422 | `Secret does not exist` | hypervisor with an unknown secret | INV-HYP-3, INV-HYP-6 |
+| 422 | `Secret is managed by a service and cannot be used as a hypervisor credential` | hypervisor with a secret a service manages, or an update that changes the endpoint or the type of a hypervisor whose stored secret a service manages | INV-HYP-17, INV-HYP-6 |
 | 422 | `Invalid JSON: ...`, `JSON import must be a list of records or an object with an 'items' list`, `'items' must be a list` | unparseable JSON import | INV-BULK-4 |
 | 422 | `Invalid JSON: the document is nested too deeply or holds a number too long to read` | a JSON import nested past the parser's depth bound or holding an integer longer than 4,300 digits | INV-BULK-4 |
 | 422 | `Import file must be UTF-8 encoded; re-save it as UTF-8 and retry` | an import file that is not valid UTF-8 | INV-BULK-20 |
@@ -1941,6 +1966,7 @@ other error carries `detail` as a string or as the object shown.
 | 503 | `Could not verify device is not in use` | the delete guard could not ask reservations or cabling | INV-DEL-5 |
 | 503 | `Could not verify port is not cabled` | the port delete or rename guard could not ask cabling | INV-PORT-8, INV-PORT-10 |
 | 503 | `secrets service unreachable while validating secret` or `secrets service returned <status> while validating secret` | hypervisor secret check failed | INV-HYP-4, INV-HYP-6 |
+| 503 | `secrets service returned an unreadable answer while validating secret` | the secrets service answered 200 without a readable `managed_by` | INV-HYP-17, INV-HYP-6 |
 | 503 | `fault injection: simulated inventory status-update failure` | the test seam fired | INV-STATUS-6 |
 
 A rejected import row is not an HTTP error: it is a `reject` entry with a `reason` in a
@@ -1955,7 +1981,7 @@ A rejected import row is not an HTTP error: it is a `reject` entry with a `reaso
 | inventory to reservations | reservations | `GET /internal/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: reservations booking the device | fail closed: 503, a non-JSON 200 included (INV-DEL-5, INV-DEL-6) |
 | inventory to cabling | cabling | `GET /internal/forks/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: fork wiring and connections naming the device | fail closed: 503 (INV-DEL-5) |
 | inventory to cabling | cabling | `GET /connections/internal/by-port?device_id&port_name` (`X-Internal-Token`, 5 s) | port delete and rename guard: connections naming the port | fail closed: 503 (INV-PORT-8) |
-| inventory to secrets | secrets | `GET /internal/secrets/{id}/value` (`X-Internal-Token`, 10 s); only the status code is read | hypervisor secret exists | fail closed: 404 is 422, anything else 503 (INV-HYP-3, INV-HYP-4) |
+| inventory to secrets | secrets | `GET /internal/secrets/{id}/value` (`X-Internal-Token`, 10 s); only the status code and, on a 200, `managed_by` are read | hypervisor secret exists and no service manages it | fail closed: 404 and 409 are 422, a managed secret is 422, a 200 without a readable `managed_by` and anything else 503 (INV-HYP-3, INV-HYP-4, INV-HYP-17) |
 | inventory to storage | local disk or MinIO | put, get, remove object, on the storage threads (INV-DRV-22), each MinIO request bounded by INV-DRV-23 | driver archives | upload or download failure, a MinIO timeout included, is unhandled (500); a delete failure is ignored (INV-DRV-12, INV-DRV-13) |
 | inventory to execution, acl, reservations | | config schema, apply, and fire-time checks | device configuration | specified in `device-configuration.md` |
 
@@ -2049,8 +2075,6 @@ exist); #1025 tracks the corrections.
   duplicate name.
 - INV-DRV-17: a user-role download and the download content type.
 - INV-DRV-18: capability flags and uploader on a file replacement.
-- INV-HYP-6: a changed secret is re-validated (the test of that name does not assert
-  the call).
 - INV-HYP-11: blank hypervisor fields.
 - INV-BULK-3: export content (clear passwords).
 - INV-DEL-8: the guard and the delete are not atomic.

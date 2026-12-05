@@ -270,8 +270,10 @@ Request fields:
 The creation response includes the `secret` exactly once. No other `/api/v1`
 answer carries it, so capture it when you register. HERD keeps it encrypted in
 its secrets service, named `webhook-signing-key-<subscription id>`, and stores only
-a reference to it with the subscription. An admin can also reveal it there through
-the secrets service's own routes. When the secrets service cannot store it,
+a reference to it with the subscription. The key is a secret the integration service
+manages: an admin sees it listed in the secrets service, but cannot reveal, replace,
+or delete it there, and it cannot be used as a hypervisor credential; it is removed
+when the subscription is deleted. When the secrets service cannot store it,
 registration answers `503` with `{"detail": "Secrets service unavailable"}` and
 stores nothing; retry the request.
 
@@ -323,7 +325,9 @@ Other subscription endpoints (all admin):
   again"}` and changes nothing.
 - `DELETE /api/v1/webhooks/{id}`: delete a subscription, its delivery ledger, and
   its signing key. When the secrets service refuses to remove the key because a
-  hypervisor uses it as a credential, the answer is `409` with `{"detail": "The
+  hypervisor uses it as a credential (possible only for a hypervisor pointed at the
+  key before signing keys became service-managed, or while inventory still ran an
+  older release during that upgrade), the answer is `409` with `{"detail": "The
   signing key of this subscription is in use elsewhere in the secrets service;
   release it there first, then delete the subscription again"}`. When the secrets
   service cannot remove the key for any other reason, the answer is `503`

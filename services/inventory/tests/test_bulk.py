@@ -975,6 +975,8 @@ async def test_template_dry_run_duplicate_name_in_file_matches_commit(client):
 # Dynamic templates round-trip through hypervisor_name (issue #1024) ---------
 
 _SECRET_GET = "app.services.hypervisor_service.httpx.AsyncClient.get"
+# The secrets answer for a secret no service manages (issue #1650).
+_UNMANAGED = {"managed_by": None}
 
 
 async def _create_hypervisor(client, name: str) -> str:
@@ -988,7 +990,7 @@ async def _create_hypervisor(client, name: str) -> str:
         "hypervisor_type": "proxmox",
         "secret_id": "00000000-0000-0000-0000-0000000000aa",
     }
-    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200))):
+    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, json=_UNMANAGED))):
         resp = await client.post("/hypervisors", json=payload)
     assert resp.status_code == 201, resp.text
     return resp.json()["id"]

@@ -16,6 +16,8 @@ engine = create_async_engine(TEST_DATABASE_URL, echo=False)
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 _SECRET_GET = "app.services.hypervisor_service.httpx.AsyncClient.get"
+# The secrets answer for a secret no service manages (issue #1650).
+_UNMANAGED = {"managed_by": None}
 _TOKEN = {"X-Internal-Token": "test-token"}
 
 
@@ -88,7 +90,7 @@ async def _create_hypervisor(client) -> str:
         "hypervisor_type": "proxmox",
         "secret_id": str(uuid.uuid4()),
     }
-    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200))):
+    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, json=_UNMANAGED))):
         resp = await client.post("/hypervisors", json=payload)
     assert resp.status_code == 201, resp.text
     return resp.json()["id"]

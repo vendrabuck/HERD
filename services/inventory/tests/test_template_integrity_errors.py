@@ -44,6 +44,8 @@ def _enable_sqlite_fks(dbapi_connection, _connection_record):
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 _SECRET_GET = "app.services.hypervisor_service.httpx.AsyncClient.get"
+# The secrets answer for a secret no service manages (issue #1650).
+_UNMANAGED = {"managed_by": None}
 
 
 async def override_get_db():
@@ -148,7 +150,7 @@ async def test_create_valid_dynamic_after_fk_failure(client):
         "hypervisor_type": "proxmox",
         "secret_id": str(uuid.uuid4()),
     }
-    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200))):
+    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, json=_UNMANAGED))):
         hv_resp = await client.post("/hypervisors", json=hv_payload)
     assert hv_resp.status_code == 201, hv_resp.text
     resp = await client.post(
@@ -177,7 +179,7 @@ async def test_update_fk_violation_without_a_name_is_422_not_a_500(client):
         "hypervisor_type": "proxmox",
         "secret_id": str(uuid.uuid4()),
     }
-    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200))):
+    with patch(_SECRET_GET, new=AsyncMock(return_value=httpx.Response(200, json=_UNMANAGED))):
         hv_resp = await client.post("/hypervisors", json=hv_payload)
     created = await client.post(
         "/templates",

@@ -21,7 +21,6 @@ from app.database import Base
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.routers import webhooks as webhooks_mod
 from fastapi import HTTPException
-from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -41,7 +40,6 @@ async def session_factory():
 
 
 # The admin's bearer value, which create and delete forward to the secrets service.
-_CREDENTIALS = HTTPAuthorizationCredentials(scheme="Bearer", credentials="admin-token")
 
 
 def _payload(role: str = "admin", sub: str | None = None) -> dict:
@@ -78,9 +76,7 @@ async def test_create_webhook_direct_sets_created_by_from_sub(session_factory):
             target_url="https://x.example/hook",
             event_types=["reservation.created"],
         )
-        result = await webhooks_mod.create_webhook(
-            body, _payload(sub=str(admin_id)), db, _CREDENTIALS
-        )
+        result = await webhooks_mod.create_webhook(body, _payload(sub=str(admin_id)), db)
 
     assert result.created_by == admin_id
     assert result.target_url == "https://x.example/hook"
@@ -204,7 +200,7 @@ async def test_delete_webhook_direct_removes_row(session_factory):
         await db.refresh(sub)
         wid = sub.id
 
-        resp = await webhooks_mod.delete_webhook(wid, _payload(), db, _CREDENTIALS)
+        resp = await webhooks_mod.delete_webhook(wid, _payload(), db)
         assert resp.status_code == 204
 
     async with session_factory() as db2:
@@ -214,7 +210,7 @@ async def test_delete_webhook_direct_removes_row(session_factory):
 async def test_delete_webhook_direct_404_raises_http_exception(session_factory):
     async with session_factory() as db:
         with pytest.raises(HTTPException) as exc_info:
-            await webhooks_mod.delete_webhook(uuid.uuid4(), _payload(), db, _CREDENTIALS)
+            await webhooks_mod.delete_webhook(uuid.uuid4(), _payload(), db)
 
     assert exc_info.value.status_code == 404
     assert exc_info.value.detail == "Webhook not found"

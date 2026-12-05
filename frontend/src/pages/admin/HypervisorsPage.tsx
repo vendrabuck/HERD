@@ -168,6 +168,20 @@ export function HypervisorsPage() {
     return secrets ? `Deleted secret ${id.slice(0, 8)}` : id.slice(0, 8) + "...";
   };
 
+  // Issue #1650: a secret a service manages (a webhook signing key) is never a
+  // hypervisor credential, so the picker offers only unmanaged secrets. The
+  // server is the real gate (inventory refuses a managed secret); the picker
+  // only stops offering what it would refuse. A hypervisor pointed at a managed
+  // secret before the secret was marked keeps it: the edit form shows it as the
+  // current, disabled choice, and saving without choosing another keeps it while
+  // the endpoint and the type stay as stored. Inventory refuses a change to either
+  // with a 422 until another secret is chosen (INV-HYP-17); that 422 is toasted
+  // like any other refusal.
+  const pickableSecrets = secrets?.filter((s) => !s.managed_by);
+  const currentManagedSecret = form.secretId
+    ? secrets?.find((s) => s.id === form.secretId && s.managed_by)
+    : undefined;
+
   // Issue #1053: the device group names who may see and book the hypervisor's
   // dynamic templates. A group the list does not contain (deleted, or not yet
   // loaded) keeps a neutral fallback rather than a misleading name.
@@ -244,12 +258,24 @@ export function HypervisorsPage() {
           {form.secretId && secretIsOrphaned(form.secretId) && (
             <option value={form.secretId}>Deleted secret {form.secretId.slice(0, 8)}</option>
           )}
-          {secrets?.map((s) => (
+          {currentManagedSecret && (
+            <option value={currentManagedSecret.id} disabled>
+              {currentManagedSecret.name} (managed by {currentManagedSecret.managed_by})
+            </option>
+          )}
+          {pickableSecrets?.map((s) => (
             <option key={s.id} value={s.id}>
               {s.name} ({s.type})
             </option>
           ))}
         </select>
+        {currentManagedSecret && (
+          <p className="text-xs text-amber-600 mt-1">
+            This hypervisor uses a secret the {currentManagedSecret.managed_by} service manages.
+            Saving keeps it only while the endpoint and the type stay as they are; to change
+            either, select another secret.
+          </p>
+        )}
         {form.secretId && secretIsOrphaned(form.secretId) && (
           <p className="text-xs text-amber-600 mt-1">
             This hypervisor references a secret that no longer exists. Saving keeps the stored
@@ -269,6 +295,12 @@ export function HypervisorsPage() {
           <p className="text-xs text-amber-600 mt-1">
             No secrets exist yet. Create one via the secrets API first, then register the
             hypervisor.
+          </p>
+        )}
+        {secrets && secrets.length > 0 && pickableSecrets?.length === 0 && (
+          <p className="text-xs text-amber-600 mt-1">
+            Every secret is managed by a service. Create a hypervisor credential via the
+            secrets API first, then register the hypervisor.
           </p>
         )}
       </div>

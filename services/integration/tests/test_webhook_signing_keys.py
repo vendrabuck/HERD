@@ -18,10 +18,12 @@ without key material. Every writer and reader is covered here:
   log record of a full create, deliver, and delete cycle, for the key's text.
 """
 
+import ast
 import asyncio
 import json
 import logging
 import uuid
+from pathlib import Path
 
 import httpx
 import jwt
@@ -45,7 +47,6 @@ from app.services.signing_keys import (
     store_signing_key,
 )
 from fastapi import HTTPException
-from fastapi.security import HTTPAuthorizationCredentials
 from herd_common import internal_client
 from herd_common.logging import JSONFormatter
 from herd_common.webhooks import WEBHOOK_SIGNATURE_HEADER, sign_body
@@ -391,18 +392,20 @@ async def test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing(
     assert wire["requests"] == []
 
 
-async def test_store_posts_the_key_as_the_admin_and_returns_the_new_id(wire):
+async def test_store_posts_the_key_over_the_internal_route_as_a_managed_secret(wire):
+    """Issue #1650: the key is stored through `POST /internal/secrets` with the
+    internal token and `managed_by` `integration`; no admin token is sent."""
     subscription_id = uuid.uuid4()
     key_id = uuid.uuid4()
     wire["handler"] = _answer(201, {"id": str(key_id), "name": "n"})
 
-    assert await store_signing_key(subscription_id, KEY, "Bearer admin-token") == key_id
+    assert await store_signing_key(subscription_id, KEY) == key_id
 
     [request] = wire["requests"]
     assert request.method == "POST"
-    assert str(request.url) == f"{settings.secrets_service_url}/secrets"
-    assert request.headers["Authorization"] == "Bearer admin-token"
-    assert "X-Internal-Token" not in request.headers
+    assert str(request.url) == f"{settings.secrets_service_url}/internal/secrets"
+    assert request.headers["X-Internal-Token"] == settings.internal_api_token
+    assert "Authorization" not in request.headers
     assert request.extensions["timeout"] == TEN_SECONDS_EVERY_PHASE
     body = json.loads(request.content)
     assert body == {
@@ -410,10 +413,21 @@ async def test_store_posts_the_key_as_the_admin_and_returns_the_new_id(wire):
         "type": "token",
         "description": (
             f"HMAC signing key of webhook subscription {subscription_id}, managed by the "
-            "integration service; deleting it stops that subscription's deliveries"
+            "integration service; removed when the subscription is deleted"
         ),
         "data": {"hmac_key": KEY},
+        "managed_by": "integration",
     }
+
+
+async def test_store_without_an_internal_token_stores_nothing_and_sends_nothing(wire, monkeypatch):
+    monkeypatch.setattr(settings, "internal_api_token", "")
+    wire["handler"] = _answer(201, {"id": str(uuid.uuid4())})
+    with pytest.raises(SigningKeyStoreError) as caught:
+        await store_signing_key(uuid.uuid4(), KEY)
+    assert caught.value.reason == "internal token not configured"
+    assert caught.value.__context__ is None
+    assert wire["requests"] == []
 
 
 STORE_FAILURES = [
@@ -422,6 +436,11 @@ STORE_FAILURES = [
     ("200-not-created", _answer(200, {"id": str(uuid.UUID(int=1))}), "HTTP 200"),
     ("403", _answer(403), "HTTP 403"),
     ("409-name-taken", _answer(409), "HTTP 409"),
+    # A secrets service without the internal create (an older release) answers the
+    # framework's 404; so does a wrong path. Neither stores anything.
+    ("404-bare", lambda r: httpx.Response(404), "HTTP 404"),
+    ("404-framework", _answer(404, {"detail": "Not Found"}), "HTTP 404"),
+    ("404-secret-not-found", _answer(404, {"detail": "Secret not found"}), "HTTP 404"),
     ("422", _answer(422), "HTTP 422"),
     ("503", _answer(503), "HTTP 503"),
     ("201-not-json", _answer(201, raw=b"oops"), "not_json"),
@@ -439,7 +458,7 @@ STORE_FAILURES = [
 async def test_store_refuses_every_answer_but_a_201_with_an_id(wire, handler, reason):
     wire["handler"] = handler
     with pytest.raises(SigningKeyStoreError) as caught:
-        await store_signing_key(uuid.uuid4(), KEY, "Bearer admin-token")
+        await store_signing_key(uuid.uuid4(), KEY)
     assert caught.value.reason == reason
     assert KEY not in str(caught.value)
     # The transport error's request carries the key: it must not ride along.
@@ -447,29 +466,124 @@ async def test_store_refuses_every_answer_but_a_201_with_an_id(wire, handler, re
     assert caught.value.__context__ is None
 
 
-@pytest.mark.parametrize("code", [204, 404])
-async def test_delete_sends_the_admin_token_and_accepts_204_and_404(wire, code):
+@pytest.mark.parametrize(
+    "handler",
+    [lambda r: httpx.Response(204), _answer(404, {"detail": "Secret not found"})],
+    ids=["204", "404-secret-not-found"],
+)
+async def test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404(
+    wire, handler
+):
+    """A 204, or the secrets service's own 404 for an unknown id (OPS-SECRET-23):
+    the key is gone either way."""
     key_id = uuid.uuid4()
-    wire["handler"] = lambda r: httpx.Response(code)
-    await delete_signing_key(key_id, "Bearer admin-token")
+    wire["handler"] = handler
+    await delete_signing_key(key_id)
     [request] = wire["requests"]
     assert request.method == "DELETE"
-    assert str(request.url) == f"{settings.secrets_service_url}/secrets/{key_id}"
-    assert request.headers["Authorization"] == "Bearer admin-token"
-    assert "X-Internal-Token" not in request.headers
+    assert str(request.url) == (
+        f"{settings.secrets_service_url}/internal/secrets/{key_id}?managed_by=integration"
+    )
+    assert request.headers["X-Internal-Token"] == settings.internal_api_token
+    assert "Authorization" not in request.headers
     assert request.extensions["timeout"] == TEN_SECONDS_EVERY_PHASE
 
 
+def test_the_not_found_detail_is_the_one_the_secrets_internal_delete_answers():
+    """`SECRET_NOT_FOUND_DETAIL` is read from the secrets service's source (its code
+    is not importable here): the detail of the 404 its internal delete raises."""
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "services"
+        / "secrets"
+        / "app"
+        / "routers"
+        / "internal.py"
+    ).read_text()
+    [delete] = [
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "internal_delete_managed"
+    ]
+    details = set()
+    for call in ast.walk(delete):
+        if not (isinstance(call, ast.Call) and getattr(call.func, "id", None) == "HTTPException"):
+            continue
+        keywords = {k.arg: k.value for k in call.keywords}
+        if ast.literal_eval(keywords["status_code"]) == 404:
+            details.add(ast.literal_eval(keywords["detail"]))
+    assert details == {signing_keys.SECRET_NOT_FOUND_DETAIL} == {"Secret not found"}
+
+
+async def test_delete_without_an_internal_token_removes_nothing_and_sends_nothing(
+    wire, monkeypatch
+):
+    monkeypatch.setattr(settings, "internal_api_token", "")
+    wire["handler"] = lambda r: httpx.Response(204)
+    with pytest.raises(SigningKeyStoreError) as caught:
+        await delete_signing_key(uuid.uuid4())
+    assert type(caught.value) is SigningKeyStoreError
+    assert caught.value.reason == "internal token not configured"
+    assert wire["requests"] == []
+
+
+NOT_MANAGED_HERE = "HTTP 409, not managed here"
+NOT_THE_NOT_FOUND = "HTTP 404, not the secrets not-found answer"
 DELETE_FAILURES = [
+    # Only the secrets service's own not-found answer means the key is gone; a
+    # secrets service without the internal delete (an older release) answers the
+    # framework's 404, and that must not delete the subscription.
+    ("404-bare", lambda r: httpx.Response(404), SigningKeyStoreError, NOT_THE_NOT_FOUND),
+    (
+        "404-framework",
+        _answer(404, {"detail": "Not Found"}),
+        SigningKeyStoreError,
+        NOT_THE_NOT_FOUND,
+    ),
+    (
+        "404-not-json",
+        _answer(404, raw=b"Secret not found"),
+        SigningKeyStoreError,
+        NOT_THE_NOT_FOUND,
+    ),
+    ("404-empty-object", _answer(404, {}), SigningKeyStoreError, NOT_THE_NOT_FOUND),
+    (
+        "404-detail-in-a-list",
+        _answer(404, {"detail": ["Secret not found"]}),
+        SigningKeyStoreError,
+        NOT_THE_NOT_FOUND,
+    ),
+    ("404-list", _answer(404, ["Secret not found"]), SigningKeyStoreError, NOT_THE_NOT_FOUND),
     ("connect-error", _raise_connect, SigningKeyStoreError, "unreachable, ConnectError"),
     ("200", _answer(200), SigningKeyStoreError, "HTTP 200"),
     ("401", _answer(401), SigningKeyStoreError, "HTTP 401"),
     ("403", _answer(403), SigningKeyStoreError, "HTTP 403"),
+    ("422", _answer(422), SigningKeyStoreError, "HTTP 422"),
     (
         "409-in-use",
         _answer(409, {"detail": {"error": "secret_in_use", "hypervisor_names": [KEY]}}),
         SigningKeyInUse,
         "HTTP 409",
+    ),
+    (
+        "409-not-managed-here",
+        _answer(409, {"detail": "This secret is not managed by the calling service"}),
+        SigningKeyStoreError,
+        NOT_MANAGED_HERE,
+    ),
+    (
+        "409-other-error-code",
+        _answer(409, {"detail": {"error": "something_else"}}),
+        SigningKeyStoreError,
+        NOT_MANAGED_HERE,
+    ),
+    ("409-not-json", _answer(409, raw=b"<html>"), SigningKeyStoreError, NOT_MANAGED_HERE),
+    ("409-list", _answer(409, ["secret_in_use"]), SigningKeyStoreError, NOT_MANAGED_HERE),
+    (
+        "409-detail-is-the-bare-code",
+        _answer(409, {"detail": "secret_in_use"}),
+        SigningKeyStoreError,
+        NOT_MANAGED_HERE,
     ),
     ("500", _answer(500), SigningKeyStoreError, "HTTP 500"),
     ("503-inventory-guard", _answer(503), SigningKeyStoreError, "HTTP 503"),
@@ -484,7 +598,7 @@ DELETE_FAILURES = [
 async def test_delete_refuses_every_other_answer(wire, handler, expected, reason):
     wire["handler"] = handler
     with pytest.raises(SigningKeyStoreError) as caught:
-        await delete_signing_key(uuid.uuid4(), "Bearer admin-token")
+        await delete_signing_key(uuid.uuid4())
     assert type(caught.value) is expected
     assert caught.value.reason == reason
     assert KEY not in str(caught.value)
@@ -509,8 +623,10 @@ async def test_registration_stores_the_key_in_secrets_and_only_its_id_in_the_row
     assert fake_secrets.data == {sub.signing_key_id: {"hmac_key": KEY}}
     assert fake_secrets.names[sub.signing_key_id] == f"webhook-signing-key-{sub.id}"
     [(method, path, auth)] = fake_secrets.calls
-    assert (method, path) == ("POST", "/secrets")
-    assert auth.authorization == f"Bearer {token}"
+    assert (method, path) == ("POST", "/internal/secrets")
+    # Issue #1650: the internal token, never the admin's own.
+    assert auth.token == settings.internal_api_token
+    assert token not in repr(auth)
 
 
 async def test_no_table_of_the_integration_schema_holds_the_key(session_factory, monkeypatch):
@@ -540,8 +656,14 @@ async def test_no_table_of_the_integration_schema_holds_the_key(session_factory,
 
 @pytest.mark.parametrize(
     "failure",
-    [{"down": "POST"}, {"answer": 503}, {"answer": 403}, {"answer": 500}],
-    ids=["unreachable", "503", "403", "500"],
+    [
+        {"down": "POST"},
+        {"answer": 503},
+        {"answer": 403},
+        {"answer": 500},
+        {"answer": 404, "raw": b'{"detail": "Not Found"}'},
+    ],
+    ids=["unreachable", "503", "403", "500", "404-no-internal-create"],
 )
 async def test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_stored(
     session_factory, fake_secrets, caplog, failure
@@ -549,7 +671,7 @@ async def test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_sto
     if "down" in failure:
         fake_secrets.down.add("POST")
     else:
-        fake_secrets.answer["POST"] = (failure["answer"], None)
+        fake_secrets.answer["POST"] = (failure["answer"], failure.get("raw"))
     caplog.set_level(logging.WARNING, logger="app.routers.webhooks")
 
     async with _client(session_factory) as c:
@@ -596,25 +718,23 @@ class _FailingCommit:
         return _NoRow()
 
 
-_CREDENTIALS = HTTPAuthorizationCredentials(scheme="Bearer", credentials="admin-token")
-
-
 async def test_a_row_that_cannot_be_written_removes_the_stored_key(fake_secrets):
     db = _FailingCommit()
     body = WebhookCreate(
         target_url="https://recv.example/hook", event_types=["reservation.created"], secret=KEY
     )
     with pytest.raises(RuntimeError, match="database went away"):
-        await webhooks_mod.create_webhook(body, {"sub": "x", "role": "admin"}, db, _CREDENTIALS)
+        await webhooks_mod.create_webhook(body, {"sub": "x", "role": "admin"}, db)
 
     assert db.rolled_back
     assert db.reads == 1
     assert fake_secrets.data == {}
     assert [(m, p.split("/")[1]) for m, p, _ in fake_secrets.calls] == [
-        ("POST", "secrets"),
-        ("DELETE", "secrets"),
+        ("POST", "internal"),
+        ("DELETE", "internal"),
     ]
-    assert fake_secrets.calls[1][2].authorization == "Bearer admin-token"
+    assert fake_secrets.calls[1][2].token == settings.internal_api_token
+    assert fake_secrets.params[1] == {"managed_by": "integration"}
 
 
 async def test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_name(
@@ -627,16 +747,20 @@ async def test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_n
         target_url="https://recv.example/hook", event_types=["reservation.created"], secret=KEY
     )
     with pytest.raises(RuntimeError, match="database went away"):
-        await webhooks_mod.create_webhook(body, {"sub": "x", "role": "admin"}, db, _CREDENTIALS)
+        await webhooks_mod.create_webhook(body, {"sub": "x", "role": "admin"}, db)
 
     [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
     subscription_id = db.added[0].id
+    [key_id] = fake_secrets.data
+    assert db.added[0].signing_key_id == key_id
     assert record.action == "webhook_signing_key_orphaned"
     assert record.webhook_id == str(subscription_id)
     assert record.getMessage() == (
         "Webhook registration failed after its signing key was stored, and the key could "
-        "not be removed (unreachable, ConnectError); delete the secret named "
-        f"webhook-signing-key-{subscription_id}"
+        "not be removed (unreachable, ConnectError); remove it with DELETE "
+        f"/internal/secrets/{key_id}?managed_by=integration and the internal token (the "
+        f"secret named webhook-signing-key-{subscription_id}); docs/TROUBLESHOOTING.md, "
+        "log action webhook_signing_key_orphaned, has the command"
     )
     assert KEY not in JSONFormatter("integration").format(record)
 
@@ -654,21 +778,22 @@ async def test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key(fake_s
     caplog.set_level(logging.ERROR, logger="app.routers.webhooks")
     db = _FailingCommit(read_fails=True)
     with pytest.raises(RuntimeError, match="database went away"):
-        await webhooks_mod.create_webhook(
-            _registration_body(), {"sub": "x", "role": "admin"}, db, _CREDENTIALS
-        )
+        await webhooks_mod.create_webhook(_registration_body(), {"sub": "x", "role": "admin"}, db)
 
     subscription_id = db.added[0].id
     assert [m for m, _, _ in fake_secrets.calls] == ["POST"]
     assert list(fake_secrets.data.values()) == [{"hmac_key": KEY}]
+    [key_id] = fake_secrets.data
     [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
     assert record.action == "webhook_signing_key_orphaned"
     assert record.webhook_id == str(subscription_id)
     assert record.getMessage() == (
         "Webhook registration failed after its signing key was stored, and whether the "
         "subscription was written could not be read (ConnectionResetError); the key is "
-        f"kept. If no subscription {subscription_id} exists, delete the secret named "
-        f"webhook-signing-key-{subscription_id}"
+        f"kept. If no subscription {subscription_id} exists, remove the key with DELETE "
+        f"/internal/secrets/{key_id}?managed_by=integration and the internal token (the "
+        f"secret named webhook-signing-key-{subscription_id}); docs/TROUBLESHOOTING.md, "
+        "log action webhook_signing_key_orphaned, has the command"
     )
     assert KEY not in JSONFormatter("integration").format(record)
 
@@ -689,7 +814,7 @@ async def test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key(
         db.commit = _commit_then_lose_the_answer
         with pytest.raises(ConnectionResetError):
             await webhooks_mod.create_webhook(
-                _registration_body(), {"sub": "x", "role": "admin"}, db, _CREDENTIALS
+                _registration_body(), {"sub": "x", "role": "admin"}, db
             )
 
     [sub] = await _subscriptions(session_factory)
@@ -731,9 +856,7 @@ async def test_a_request_cancelled_at_the_commit_still_removes_the_stored_key(
     monkeypatch.setattr(signing_keys, "call_service", _slow_delete)
     db = _HangingCommit()
     task = asyncio.create_task(
-        webhooks_mod.create_webhook(
-            _registration_body(), {"sub": "x", "role": "admin"}, db, _CREDENTIALS
-        )
+        webhooks_mod.create_webhook(_registration_body(), {"sub": "x", "role": "admin"}, db)
     )
     await asyncio.wait_for(db.committing.wait(), timeout=5)
     task.cancel()
@@ -766,7 +889,7 @@ async def test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_
     monkeypatch.setattr(signing_keys, "call_service", _slow_delete)
     task = asyncio.create_task(
         webhooks_mod.create_webhook(
-            _registration_body(), {"sub": "x", "role": "admin"}, _FailingCommit(), _CREDENTIALS
+            _registration_body(), {"sub": "x", "role": "admin"}, _FailingCommit()
         )
     )
     await asyncio.wait_for(deleting.wait(), timeout=5)
@@ -794,8 +917,9 @@ async def test_delete_removes_the_key_then_the_row(session_factory, fake_secrets
     assert await _subscriptions(session_factory) == []
     assert fake_secrets.data == {}
     method, path, auth = fake_secrets.calls[-1]
-    assert (method, path) == ("DELETE", f"/secrets/{sub.signing_key_id}")
-    assert auth.authorization == f"Bearer {token}"
+    assert (method, path) == ("DELETE", f"/internal/secrets/{sub.signing_key_id}")
+    assert auth.token == settings.internal_api_token
+    assert fake_secrets.params[-1] == {"managed_by": "integration"}
 
 
 async def test_delete_of_a_key_already_gone_still_deletes_the_row(session_factory, fake_secrets):
@@ -811,8 +935,17 @@ async def test_delete_of_a_key_already_gone_still_deletes_the_row(session_factor
 
 @pytest.mark.parametrize(
     "failure",
-    [{"down": "DELETE"}, {"answer": 503}, {"answer": 500}, {"answer": 401}, {"answer": 403}],
-    ids=["unreachable", "503", "500", "401", "403"],
+    [
+        {"down": "DELETE"},
+        {"answer": 503},
+        {"answer": 500},
+        {"answer": 401},
+        {"answer": 403},
+        # A secrets service without the internal delete (an older release): its
+        # framework 404 is not "the key is gone", so the subscription is kept.
+        {"answer": 404, "raw": b'{"detail": "Not Found"}'},
+    ],
+    ids=["unreachable", "503", "500", "401", "403", "404-no-internal-delete"],
 )
 async def test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed(
     session_factory, fake_secrets, caplog, failure
@@ -823,7 +956,7 @@ async def test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed(
         if "down" in failure:
             fake_secrets.down.add("DELETE")
         else:
-            fake_secrets.answer["DELETE"] = (failure["answer"], None)
+            fake_secrets.answer["DELETE"] = (failure["answer"], failure.get("raw"))
         caplog.set_level(logging.WARNING, logger="app.routers.webhooks")
         resp = await c.delete(
             f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {_admin_token()}"}
@@ -876,6 +1009,41 @@ async def test_delete_of_a_key_in_use_is_409_and_deletes_nothing(
     assert await _subscriptions(session_factory) == []
 
 
+async def test_delete_of_a_key_not_managed_here_is_503_and_deletes_nothing(
+    session_factory, fake_secrets, caplog
+):
+    """Issue #1650: the secrets service removes a secret only for the service that
+    manages it. A key id that names a secret not managed by integration is refused
+    there with a 409 that is not `secret_in_use`; that is not a hypervisor
+    reference, so the answer is the 503 of INTEG-HOOK-25 and both rows are kept."""
+    token = _admin_token()
+    async with _client(session_factory) as c:
+        created = (await _register(c, token, secret=KEY)).json()
+        [sub] = await _subscriptions(session_factory)
+        fake_secrets.unmanaged.add(sub.signing_key_id)
+        caplog.set_level(logging.WARNING, logger="app.routers.webhooks")
+        refused = await c.delete(
+            f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {token}"}
+        )
+    assert refused.status_code == 503
+    assert refused.json() == {"detail": UNAVAILABLE}
+    assert [s.id for s in await _subscriptions(session_factory)] == [sub.id]
+    assert fake_secrets.data == {sub.signing_key_id: {"hmac_key": KEY}}
+    [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
+    assert record.action == "webhook_signing_key_delete_failed"
+
+    # The recovery: an admin deletes the unmanaged secret through the secrets
+    # service's admin delete, and the webhook delete then reads the secrets
+    # service's not-found answer as "already removed".
+    fake_secrets.data.pop(sub.signing_key_id)
+    async with _client(session_factory) as c:
+        deleted = await c.delete(
+            f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {token}"}
+        )
+    assert deleted.status_code == 204
+    assert await _subscriptions(session_factory) == []
+
+
 async def test_delete_of_a_row_without_a_key_id_calls_no_secrets_route(
     session_factory, fake_secrets
 ):
@@ -887,7 +1055,7 @@ async def test_delete_of_a_row_without_a_key_id_calls_no_secrets_route(
         s.add(sub)
         await s.commit()
     async with session_factory() as db:
-        resp = await webhooks_mod.delete_webhook(sub.id, {"role": "admin"}, db, _CREDENTIALS)
+        resp = await webhooks_mod.delete_webhook(sub.id, {"role": "admin"}, db)
     assert resp.status_code == 204
     assert fake_secrets.calls == []
     assert await _subscriptions(session_factory) == []
@@ -898,7 +1066,7 @@ async def test_delete_direct_503_raises_with_the_fixed_detail(session_factory, f
     fake_secrets.answer["DELETE"] = (503, None)
     async with session_factory() as db:
         with pytest.raises(HTTPException) as caught:
-            await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db, _CREDENTIALS)
+            await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
     assert caught.value.status_code == 503
     assert caught.value.detail == UNAVAILABLE
 

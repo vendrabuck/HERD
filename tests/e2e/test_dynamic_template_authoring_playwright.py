@@ -239,6 +239,61 @@ def test_hypervisor_registration_and_dynamic_template_authoring(pw_page):
             _api(pw_page, "DELETE", f"/secrets/secrets/{secret_id}", allow_errors=True)
 
 
+# The integration service's in-network echo sink: the one webhook target the test
+# stack admits (docker-compose.override.yml names `integration` in
+# WEBHOOK_ALLOWED_HOSTS).
+ECHO_TARGET = "http://integration:8000/webhooks/echo"
+
+
+def test_hypervisor_secret_picker_never_offers_a_webhook_signing_key(pw_page):
+    """Issue #1650: a registered webhook's signing key is a secret the integration
+    service manages. The secrets list carries it with `managed_by`, and the
+    hypervisor form's `#hv-secret` select offers the test's own credential but never
+    the key, nor any other managed secret."""
+    pw_login(pw_page)
+    suffix = int(time.time() * 1000)
+    secret_id = None
+    webhook_id = None
+    try:
+        secret_id = _create_secret(pw_page, f"e2e-pw-hv-secret-1650-{suffix}")["id"]
+        webhook = _api(
+            pw_page,
+            "POST",
+            "/v1/webhooks",
+            json={
+                "target_url": ECHO_TARGET,
+                "event_types": ["device.health_transition"],
+                "description": "transient e2e webhook for the secret picker",
+            },
+        ).json()
+        webhook_id = webhook["id"]
+
+        listed = _api(pw_page, "GET", "/secrets/secrets").json()
+        key = next(s for s in listed if s["name"] == f"webhook-signing-key-{webhook_id}")
+        assert key["managed_by"] == "integration"
+        managed_ids = {s["id"] for s in listed if s["managed_by"]}
+
+        pw_page.goto(f"{HOST_BASE_URL}/admin/hypervisors")
+        pw_page.get_by_role("button", name="Register Hypervisor").click()
+        dialog = pw_page.locator("dialog[open]")
+        expect(dialog).to_have_accessible_name("Register Hypervisor")
+        picker = pw_page.locator("#hv-secret")
+        # The list has loaded once the test's own credential is offered.
+        expect(picker.locator(f'option[value="{secret_id}"]')).to_have_count(1)
+        expect(picker.locator(f'option[value="{key["id"]}"]')).to_have_count(0)
+        offered = picker.locator("option").evaluate_all("els => els.map(e => e.value)")
+        assert not managed_ids & set(offered)
+        dialog.get_by_role("button", name="Cancel", exact=True).click()
+        expect(pw_page.locator("dialog[open]")).to_have_count(0)
+    finally:
+        # The webhook delete removes its signing key (INTEG-HOOK-25); the
+        # credential is the test's own, deleted after.
+        if webhook_id:
+            _api(pw_page, "DELETE", f"/v1/webhooks/{webhook_id}", allow_errors=True)
+        if secret_id:
+            _api(pw_page, "DELETE", f"/secrets/secrets/{secret_id}", allow_errors=True)
+
+
 def test_device_template_creation_still_works_with_dynamic_option_present(pw_page):
     """Regression guard for the widened type union: the device flow (the
     common case, unaffected by #398) must remain byte-identical in behavior
