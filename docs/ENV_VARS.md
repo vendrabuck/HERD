@@ -37,7 +37,7 @@ For the config service to see these env vars, `docker-compose.yml` maps them int
 
 ## Required
 
-These must be set before the stack will run. The config service first-run flow will force-prompt for any that aren't already set via `.env`.
+These must be set before the stack will run. The config service first-run flow will force-prompt for any that aren't already set via `.env`. `make init` (issue #1310, [FRESH_SETUP.md](../FRESH_SETUP.md) step 2) creates `.env` from `.env.example` and generates them in the formats below: `POSTGRES_USER` and `POSTGRES_DB` are `herd`, `POSTGRES_PASSWORD`, `AUTH_SECRET_KEY`, and `INTERNAL_API_TOKEN` are 64 hex digits, `SECRETS_KEK` is base64 of 32 bytes (in a `.env` it creates, or in place of a placeholder), and the superadmin seed is `admin@localhost`, `admin`, and a random 24-character password (in place of the template's placeholders). It never changes a value that is set.
 
 | Variable | Example / format | Used by | Purpose |
 |---|---|---|---|

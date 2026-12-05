@@ -261,6 +261,24 @@ describe("topologyStore", () => {
     expect(e2?.data?.pathHopCount).toBeUndefined();
   });
 
+  // Issue #1658: cabling's save projection drops exactly these keys from a line
+  // (PATH_CHECK_EDGE_DATA_KEYS in services/cabling/app/services/canvas_nodes.py);
+  // a new key the path check writes must be added there too.
+  it("updateEdgePathStatuses writes pathValid and pathHopCount on the line's data and nothing else (issue #1658)", () => {
+    const line = makeEdge("e1", "a", "b");
+    useTopologyStore.getState().loadCanvas({
+      nodes: [makeNode("a"), makeNode("b")],
+      edges: [line],
+      selectedEdgeLayer: "L2",
+    });
+    useTopologyStore.getState().updateEdgePathStatuses(new Map([["e1", { pathValid: false, hopCount: 3 }]]));
+    const after = useTopologyStore.getState().edges[0];
+    const { data: afterData, ...afterRest } = after;
+    const { data: beforeData, ...beforeRest } = line;
+    expect(afterRest).toEqual(beforeRest);
+    expect(afterData).toEqual({ ...beforeData, pathValid: false, pathHopCount: 3 });
+  });
+
   it("updateEdgePathStatuses is a no-op for an empty update map", () => {
     useTopologyStore.getState().loadCanvas({
       nodes: [makeNode("a"), makeNode("b")],
