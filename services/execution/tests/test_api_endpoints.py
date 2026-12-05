@@ -1,5 +1,8 @@
 """Tests for execution API endpoints with mocked driver execution."""
 
+import json
+import os
+import tempfile
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -473,6 +476,102 @@ async def test_device_check_login_failure(internal_client):
     data = resp.json()
     assert data["status"] == "FAILED"
     assert data["error"] is not None
+
+
+# --- a driver that writes to stdout, through the API with a real sandbox (issue #1701) ---
+
+# Writes to stdout every common way (at import, in the method, through descriptor 1,
+# from a child process) and to stderr, then answers. Only the device and template
+# fetches and the driver load are replaced; the sandbox runs this package for real.
+PRINTING_DRIVER = """
+import os, subprocess, sys
+
+print("STRAY-import")
+
+class Driver:
+    def __init__(self, context):
+        print("STRAY-init")
+
+    def _chatter(self):
+        print("STRAY-method")
+        os.write(1, b"STRAY-fd-1\\n")
+        subprocess.run([sys.executable, "-c", "print('STRAY-child')"], check=True)
+        sys.stderr.write("STRAY-stderr\\n")
+
+    def login(self):
+        self._chatter()
+        return LOGIN_ANSWER
+
+    def status(self):
+        self._chatter()
+        return {"reachable": True, "version": "9.1", "ports": ["eth1", "eth2"]}
+
+    def logout(self):
+        self._chatter()
+        return {"success": True}
+"""
+
+
+def _printing_driver_dir(login_answer: dict) -> str:
+    driver_dir = tempfile.mkdtemp(prefix="herd_test_driver_")
+    with open(os.path.join(driver_dir, "driver.py"), "w") as f:
+        f.write(PRINTING_DRIVER.replace("LOGIN_ANSWER", repr(login_answer)))
+    return driver_dir
+
+
+def _real_sandbox_patches(driver_dir: str):
+    return (
+        patch("app.routers.executions.fetch_device", side_effect=_mock_fetch_device(MOCK_DEVICE)),
+        patch(
+            "app.routers.executions.fetch_template",
+            side_effect=_mock_fetch_template(MOCK_TEMPLATE),
+        ),
+        patch(
+            "app.services.execution_service.load_driver",
+            new_callable=AsyncMock,
+            return_value=driver_dir,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_execute_a_printing_driver_that_answers_failure_is_failed(admin_client):
+    """POST /execute, action login: the driver writes to stdout and returns
+    {"success": false}; the run answers FAILED with the driver's own error and
+    its answer as the output, and no stray text is in the answer."""
+    answer = {"success": False, "error": "device refused"}
+    device_patch, template_patch, load_patch = _real_sandbox_patches(_printing_driver_dir(answer))
+    with device_patch, template_patch, load_patch:
+        resp = await admin_client.post(
+            "/execute",
+            json={"device_id": DEVICE_ID, "action": "login", "user_id": USER_ID},
+        )
+    assert resp.status_code == 201, resp.text
+    data = resp.json()
+    assert (data["status"], data["error"]) == ("FAILED", "device refused")
+    assert json.loads(data["output"]) == answer
+    assert "STRAY" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_device_check_returns_the_real_answer_of_a_printing_status(internal_client):
+    """POST /device-check: login, status, and logout all write to stdout; the
+    check answers SUCCESS with the status method's own return value."""
+    driver_dir = _printing_driver_dir({"success": True})
+    device_patch, template_patch, load_patch = _real_sandbox_patches(driver_dir)
+    with device_patch, template_patch, load_patch:
+        resp = await internal_client.post(
+            "/device-check", json={"device_id": DEVICE_ID, "user_id": USER_ID}
+        )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert (data["status"], data["error"]) == ("SUCCESS", None)
+    assert json.loads(data["output"]) == {
+        "reachable": True,
+        "version": "9.1",
+        "ports": ["eth1", "eth2"],
+    }
+    assert "STRAY" not in resp.text
 
 
 # --- POST /runs/{id}/retry ---

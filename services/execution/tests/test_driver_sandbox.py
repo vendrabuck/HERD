@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -14,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from app.services import driver_sandbox
 from app.services.driver_sandbox import context_to_env_vars, execute_driver_method
+
+from tests._stray_output_cases import FIND_ANSWER_FD, STRAY_CASES, driver_source
 
 # Every test here runs real children; a defect that leaves the parent waiting on a
 # child (a kill dropped, a wait with no deadline) fails within this bound instead
@@ -471,28 +474,160 @@ class Driver:
 
 
 def test_execute_non_json_stdout():
-    """Driver that prints non-JSON stdout returns raw_output wrapper."""
+    """A driver that prints non-JSON text to stdout and returns a string, not a
+    dict: the answer is the string, exactly, and the printed text is on the
+    child's stderr, not in the answer (issue #1701)."""
     non_json_driver = """
 class Driver:
     def __init__(self, context):
         pass
     def login(self):
-        import sys
-        # Print non-JSON to stdout, then return (but _runner prints json.dumps of the return)
+        print("this is not json {")
         return "not-a-dict"
-    def logout(self):
-        return {}
-    def connect_ports(self, a, b):
-        return {}
-    def disconnect_ports(self, a, b):
-        return {}
-    def status(self):
-        return {}
 """
     driver_dir = _make_driver_dir(non_json_driver)
     result = execute_driver_method(driver_dir, "login", {}, timeout=10)
-    # The return value is json.dumps("not-a-dict") which is valid JSON string
     assert result["success"] is True
+    assert result["error"] is None
+    assert result["output"] == "not-a-dict"
+    assert result["stderr"] == "this is not json {\n"
+
+
+# -- The answer channel: stray output never replaces the answer (issue #1701) --
+#
+# Every case of tests/_stray_output_cases.py through the real sandbox: the runner,
+# the group kill, the parent's parse. The answer is rich on purpose (falsy keys,
+# nesting, every JSON type), so "equal" means the driver's own value.
+
+ANSWER = {
+    "success": False,
+    "reachable": False,
+    "error": "device refused",
+    "instance_ref": "inst-1",
+    "items": [1, "two", None, 3.5, {"nested": True}],
+}
+
+
+@pytest.mark.parametrize("case", STRAY_CASES, ids=lambda c: c.name)
+def test_stray_output_never_replaces_the_sandbox_answer(case):
+    """The parsed output is the method's return value, whatever the driver, a
+    library, a thread, or a process it starts wrote; the stray text is on the
+    `stderr` key and nowhere in the output."""
+    driver_dir = _make_driver_dir(driver_source(case, {"login": ANSWER}))
+    result = execute_driver_method(driver_dir, "login", {}, timeout=60)
+    assert result["success"] is True, result
+    assert result["error"] is None
+    assert result["output"] == ANSWER
+    assert case.marker not in json.dumps(result["output"])
+    assert case.marker in result["stderr"]
+
+
+@pytest.mark.parametrize("case", STRAY_CASES, ids=lambda c: c.name)
+def test_stray_output_then_a_raise_still_reports_the_class_name(case):
+    """A driver that writes stray text and then raises fails with
+    `driver raised ValueError`: the stray text, now on stderr, never pushes the
+    runner's line off the end."""
+    driver_dir = _make_driver_dir(driver_source(case, {}, raises=("login",)))
+    result = execute_driver_method(driver_dir, "login", {}, timeout=60)
+    assert result["success"] is False
+    assert result["output"] is None
+    assert result["error"] == "driver raised ValueError"
+    assert result["exception_class"] == "ValueError"
+    assert result["exception_message"] == "raised after stray output"
+
+
+_EXITS_EARLY = {
+    "sys_exit_0": "sys.exit(0)",
+    "os_exit_0_after_printing": 'print("STRAY-before-exit", flush=True)\n        os._exit(0)',
+}
+
+
+@pytest.mark.parametrize("exit_code", list(_EXITS_EARLY.values()), ids=list(_EXITS_EARLY))
+def test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run(exit_code):
+    """Exit 0 with nothing on the answer channel is a failed run with the fixed
+    ANSWER_MISSING_ERROR, no output, and the child's stderr on the `stderr` key
+    for the caller to log. Before issue #1701 it was a success whose output
+    was `{"raw_output": ""}`."""
+    driver = f"""
+import os, sys
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        {exit_code}
+"""
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=20)
+    result.pop("duration_ms")
+    expected_stderr = "STRAY-before-exit\n" if "STRAY" in exit_code else None
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": driver_sandbox.ANSWER_MISSING_ERROR,
+        "stderr": expected_stderr,
+        "transcript": [],
+    }
+    assert driver_sandbox.ANSWER_MISSING_ERROR == "driver process exited 0 without an answer"
+
+
+_FOREIGN_ANSWERS = {
+    # (what the driver writes to the answer channel itself, how its method ends)
+    "garbage_then_the_runners_answer": ('b"FOREIGN-not-json"', "return {'ok': True}"),
+    "a_document_then_the_runners_answer": ("b'{\"FOREIGN\": 1}'", "return {'ok': True}"),
+    "garbage_then_exit_0": ('b"FOREIGN-not-json\\n"', "os._exit(0)"),
+}
+
+
+@pytest.mark.parametrize(
+    "written, ending", list(_FOREIGN_ANSWERS.values()), ids=list(_FOREIGN_ANSWERS)
+)
+def test_an_answer_that_is_not_one_json_document_is_a_failed_run(written, ending, caplog):
+    """Something other than the runner wrote to the answer channel, so stdout is
+    not one JSON document: a failed run with the fixed ANSWER_UNPARSABLE_ERROR.
+    The answer text is in one log line's message and nowhere in the result."""
+    driver = (
+        FIND_ANSWER_FD
+        + f"""
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        os.write(_find_answer_fd(), {written})
+        {ending}
+"""
+    )
+    with caplog.at_level(logging.ERROR, logger="app.services.driver_sandbox"):
+        result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=20)
+    assert result["success"] is False
+    assert result["output"] is None
+    assert result["error"] == driver_sandbox.ANSWER_UNPARSABLE_ERROR
+    assert result["error"] == "driver process exited 0 with an answer that is not JSON"
+    assert "FOREIGN" not in repr(result)
+    logged = [r for r in caplog.records if r.name == "app.services.driver_sandbox"]
+    assert len(logged) == 1
+    assert "FOREIGN" in logged[0].getMessage()
+
+
+def test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer():
+    """The parent cannot tell who wrote one whole JSON document, and does not
+    try: a driver that writes one to the answer channel itself and exits 0
+    before the runner answers has stated its own answer, as returning it would."""
+    driver = (
+        FIND_ANSWER_FD
+        + """
+import json
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        os.write(_find_answer_fd(), json.dumps({"written": "by the driver"}).encode())
+        os._exit(0)
+"""
+    )
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=20)
+    assert result["success"] is True
+    assert result["output"] == {"written": "by the driver"}
 
 
 # -- context_to_env_vars unit tests --
@@ -1061,26 +1196,29 @@ def test_an_honest_driver_gets_the_same_result_as_before():
     }
 
 
-INVALID_TEXT_DRIVER = """
-import sys
-
+INVALID_TEXT_DRIVER = (
+    FIND_ANSWER_FD
+    + """
 class Driver:
     def __init__(self, context):
         self.context = context
 
     def login(self):
-        sys.stdout.buffer.write(b"\\xff\\n")
-        sys.stdout.buffer.flush()
-        return {"success": True}
+        os.write(_find_answer_fd(), b"\\xff\\n")
+        os._exit(0)
 """
+)
 
 
 def test_output_that_is_not_valid_text_raises_as_subprocess_run_did():
-    """A driver whose stdout is not valid in the locale's encoding makes
+    """An answer channel whose bytes are not valid in the locale's encoding makes
     `execute_driver_method` raise UnicodeDecodeError, the error
-    subprocess.run(text=True) raised for the same byte. The sandbox maps nothing
-    here, as before; on the run path `run_driver_action` records it as
-    `execution failed: UnicodeDecodeError` (`_fail_run_unexpected`)."""
+    subprocess.run(text=True) raised for the same byte: stdout is decoded
+    strictly. Only something other than the runner can put such a byte there
+    (the runner's JSON is ASCII); this driver writes it to the channel itself.
+    The sandbox maps nothing here, as before; on the run path
+    `run_driver_action` records it as `execution failed: UnicodeDecodeError`
+    (`_fail_run_unexpected`)."""
     with pytest.raises(UnicodeDecodeError) as reference:
         _reference_run("stdout", b"\xff\n")
     driver_dir = _make_driver_dir(INVALID_TEXT_DRIVER)
@@ -1090,6 +1228,36 @@ def test_output_that_is_not_valid_text_raises_as_subprocess_run_did():
     assert (ours.encoding, ours.reason) == (theirs.encoding, theirs.reason)
     assert ours.object[ours.start : ours.end] == theirs.object[theirs.start : theirs.end]
     assert ours.object[ours.start : ours.end] == b"\xff"
+
+
+INVALID_STRAY_BYTES_DRIVER = """
+import os, subprocess, sys
+
+class Driver:
+    def __init__(self, context):
+        self.context = context
+
+    def login(self):
+        sys.stdout.buffer.write(b"out \\xff\\n")
+        sys.stdout.buffer.flush()
+        os.write(2, b"err \\xfe\\n")
+        subprocess.run(
+            [sys.executable, "-c", "import os; os.write(1, b'helper \\\\xfd\\\\n')"],
+            check=True,
+        )
+        return {"success": False, "reachable": False}
+"""
+
+
+def test_stray_bytes_that_are_not_valid_text_never_fail_the_call():
+    """Bytes that are not valid text on stderr (written there, or to stdout, by
+    the driver or a process it starts) are replaced with U+FFFD in the `stderr`
+    key; the call still answers the method's return value (issue #1701)."""
+    driver_dir = _make_driver_dir(INVALID_STRAY_BYTES_DRIVER)
+    result = execute_driver_method(driver_dir, "login", {}, timeout=20)
+    assert result["success"] is True
+    assert result["output"] == {"success": False, "reachable": False}
+    assert result["stderr"] == "out \ufffd\nerr \ufffd\nhelper \ufffd\n"
 
 
 def test_child_spawn_starts_a_new_session_without_preexec_fn(monkeypatch):

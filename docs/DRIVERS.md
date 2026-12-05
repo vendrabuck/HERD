@@ -396,14 +396,15 @@ What the execution service does with the answer:
   when the run is `SUCCESS`. A string such as `"false"` is not falsy, so it reads as
   reachable.
 
-A driver must not write to stdout, from any method: no `print`, and no logging handler
-bound to `sys.stdout`. The sandbox reads the method's answer from the child's stdout as
-one JSON document, so any other text there makes it unparsable and the run stores
-`{"raw_output": <everything on stdout>}` instead (CFG-SBX-7). Neither the run-level rule
-nor the health poll can then read your `success` or `reachable`: a `{"success": False}`
-answer runs `SUCCESS` and a `{"reachable": False}` answer reads `HEALTHY`. Send
-diagnostics to stderr (where Python's `logging` writes by default) or through
-`record_command`.
+What happens to text your driver prints: the sandbox points the driver child's stdout at
+its stderr before your driver loads, so a `print`, a logging handler bound to
+`sys.stdout`, a library that prints, a thread, or a process your driver starts all write
+to stderr, and the value your method returns reaches the service exactly (CFG-SBX-6,
+CFG-SBX-7). That stderr is never stored on a run, and the service logs it, at most, for a
+run that fails without your driver raising. Anything a user should see goes in your
+return value or through `record_command`. A driver that ends its own process with status
+0 (`sys.exit(0)`, `os._exit(0)`) before its method returns has no answer, and the run
+fails with `driver process exited 0 without an answer`.
 
 ---
 
