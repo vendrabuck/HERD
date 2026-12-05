@@ -41,9 +41,20 @@ DEPS_INSTALL_FAILED = "failed"
 ANSWER_MISSING_ERROR = "driver process exited 0 without an answer"
 ANSWER_UNPARSABLE_ERROR = "driver process exited 0 with an answer that is not JSON"
 
+# The stored error of a driver call that raised an exception whose class name is not
+# recorded (CFG-SBX-7): fixed text, in place of `driver raised <ClassName>`.
+UNRECORDED_CLASS_NAME_ERROR = "driver raised an exception whose class name is not recorded"
+
+# The longest class name a run records (CFG-SBX-7).
+RECORDED_CLASS_NAME_MAX_CHARS = 128
+
 # The first bytes of the runner's failure answer (`_runner.FAILURE_ANSWER_MARKER`,
 # the same text): no JSON text starts with `#`, so no encoded return value does.
 FAILURE_ANSWER_MARKER = "#driver-raised "
+
+# The whitespace JSON allows around a value (RFC 8259): space, tab, line feed,
+# carriage return. The only whitespace the answer channel's reader skips.
+_JSON_WHITESPACE = " \t\n\r"
 
 # How much of an unparsable answer the log line keeps.
 _LOGGED_ANSWER_CHARS = 1000
@@ -448,14 +459,16 @@ def execute_driver_method(
         (f"driver raised {exception_class}"); exception_message is for the
         caller to LOG ONLY, since it can carry hosts, paths, or
         credential-adjacent text, and must never be stored on a row or
-        returned to an API caller. `output` on success is the value the
+        returned to an API caller. A raise whose class name
+        `is_recordable_class_name` refuses fails with UNRECORDED_CLASS_NAME_ERROR
+        and carries neither extra key. `output` on success is the value the
         driver method returned, decoded from the child's stdout, which carries
         nothing else (issue #1701). A `stderr` key, when present, holds the
         child's stderr, where any text the driver wrote to stdout or stderr
         lands; it is for the caller to LOG (on a run, never stored or
         returned; the package validator's report on a failed call is the one
         reader that shows it, `package_validator._validation_error_text`).
-        An exit 0 with an empty stdout fails with
+        An exit 0 whose stdout is empty or only JSON whitespace fails with
         ANSWER_MISSING_ERROR, one whose stdout is not one JSON document with
         ANSWER_UNPARSABLE_ERROR.
 
@@ -594,7 +607,11 @@ def execute_driver_method(
             # success. Surface only the exception CLASS as 'error' (what a
             # caller may store or return); the full exception_message rides
             # along for the caller to LOG, never to persist or return, since it
-            # can carry hosts, paths, or credential-adjacent text. Any other
+            # can carry hosts, paths, or credential-adjacent text. A class name
+            # that is not an ASCII Python identifier of at most
+            # RECORDED_CLASS_NAME_MAX_CHARS characters is not recorded: the
+            # error is UNRECORDED_CLASS_NAME_ERROR, and neither the name nor the
+            # message is returned, so no caller stores or logs them. Any other
             # status, or a stdout that is not one whole failure answer, is
             # judged below.
             parsed_exception = (
@@ -602,6 +619,14 @@ def execute_driver_method(
             )
             if parsed_exception is not None:
                 exception_class, exception_message = parsed_exception
+                if not is_recordable_class_name(exception_class):
+                    return {
+                        "success": False,
+                        "output": None,
+                        "error": UNRECORDED_CLASS_NAME_ERROR,
+                        "duration_ms": elapsed_ms,
+                        "transcript": transcript,
+                    }
                 return {
                     "success": False,
                     "output": None,
@@ -624,7 +649,7 @@ def execute_driver_method(
                 # the 'stderr' key for the caller to log, as on the unstructured
                 # failure below.
                 answer_error = None
-                if not result.stdout.strip():
+                if not result.stdout.strip(_JSON_WHITESPACE):
                     answer_error = ANSWER_MISSING_ERROR
                 else:
                     try:
@@ -740,6 +765,17 @@ def driver_raised_text(exception_class: str) -> str:
     return f"driver raised {exception_class}"
 
 
+def is_recordable_class_name(name: str) -> bool:
+    """Whether a run records `name` as the class of the exception a driver raised.
+
+    True only for an ASCII Python identifier (letters, digits, and underscores, not
+    starting with a digit) of at most RECORDED_CLASS_NAME_MAX_CHARS characters. A
+    non-ASCII identifier, which Python accepts, is not recorded. Any other text
+    the failure answer names (CFG-SBX-7) is recorded as UNRECORDED_CLASS_NAME_ERROR.
+    """
+    return len(name) <= RECORDED_CLASS_NAME_MAX_CHARS and name.isascii() and name.isidentifier()
+
+
 def _parse_driver_exception(stdout: str | None) -> tuple[str, str] | None:
     """Parse _runner.py's failure answer (issue #840).
 
@@ -747,10 +783,13 @@ def _parse_driver_exception(stdout: str | None) -> tuple[str, str] | None:
     channel, the child's stdout, and exits 1 (`_runner._entry`):
     FAILURE_ANSWER_MARKER, then one JSON object
     `{"exception_class": ..., "message": ...}`, then a newline. Returns
-    (exception_class, message) when the whole of `stdout`, whitespace around it
-    allowed, is the marker followed by one JSON object whose `exception_class`
-    and `message` are strings; returns None for anything else (empty, no
-    marker, not JSON after it, more than one document, any other value).
+    (exception_class, message) when the whole of `stdout`, JSON whitespace (space,
+    tab, carriage return, newline) around it allowed, is the marker followed by
+    one JSON object whose `exception_class` and `message` are strings; returns
+    None for anything else (empty, no marker, not JSON after it, more than one
+    document, any other value, any other whitespace character around it). The
+    class name is returned as written; `execute_driver_method` records it only
+    when `is_recordable_class_name` accepts it.
 
     The marker is what sets a failure answer apart from an answer: an answer is
     one JSON document, and no JSON text starts with the marker, so no value a
@@ -761,7 +800,7 @@ def _parse_driver_exception(stdout: str | None) -> tuple[str, str] | None:
     """
     if not stdout:
         return None
-    text = stdout.strip()
+    text = stdout.strip(_JSON_WHITESPACE)
     if not text.startswith(FAILURE_ANSWER_MARKER):
         return None
     try:

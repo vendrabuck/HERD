@@ -13,8 +13,10 @@ nothing else. Before any driver code loads, `_claim_answer_channel` keeps the
 real stdout on a descriptor of its own and points descriptor 1, and
 `sys.stdout`, at stderr. Whatever the driver, a library it calls, a thread it
 starts, or a process it starts writes to stdout therefore lands on stderr, and
-the one JSON document on stdout is the value the method returned, or, when the
-method raised, the runner's failure answer (`_failure_answer`). Stderr is shared
+stdout carries one of two things: the value the method returned, as one JSON
+document, or, when the method raised, the runner's failure answer
+(`_failure_answer`), the marker followed by one JSON object, which is never
+itself a JSON document. Stderr is shared
 with the driver, its threads, and every process it starts, so nothing the
 parent decides on travels there. Every ending leaves the same way (`_entry`):
 the threading exit hooks and the exit callbacks run once, one garbage collection
@@ -232,7 +234,9 @@ def _failure_answer(exc: BaseException) -> bytes:
     `FAILURE_ANSWER_MARKER`, then one JSON object,
     `{"exception_class": ..., "message": ...}`, then a newline, written to the
     answer channel in place of an answer (`_entry`). The class is the
-    exception's `__name__`, and the JSON escapes every character outside ASCII,
+    exception's `__name__` as written; the parent decides whether a run records
+    it (`driver_sandbox.is_recordable_class_name`), and does not depend on the
+    runner for that. The JSON escapes every character outside ASCII,
     so a message holding text UTF-8 cannot encode (a lone surrogate) still
     leaves a failure answer.
     Structured, not plain text: the parent (driver_sandbox.py) needs to tell
