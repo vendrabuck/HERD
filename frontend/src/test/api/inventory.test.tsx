@@ -381,6 +381,70 @@ describe("hydrateCanvasNodes", () => {
     expect(hydrated.nodes[0].type).toBe("deviceNode");
   });
 
+  // Issue #1658: cabling judges whether a Save changed the canvas without what the
+  // load writes (canvas_save_projection, HYDRATED_DEVICE_KEPT_KEYS,
+  // LOAD_DERIVED_DEVICE_NODE_KEYS, and LOAD_DERIVED_DEVICE_NODE_DATA_KEYS in
+  // services/cabling/app/services/canvas_nodes.py;
+  // tests/unit/test_canvas_save_projection_parity.py reads this function's source
+  // against them). This pins what hydration writes when it runs, on every branch: a
+  // new key written here must be added to cabling's projection too.
+  describe("what hydration writes (issue #1658)", () => {
+    const changedKeys = (before: Record<string, unknown>, after: Record<string, unknown>) =>
+      [...new Set([...Object.keys(before), ...Object.keys(after)])]
+        .filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]))
+        .sort();
+
+    // A stored type other than deviceNode: the load types the node deviceNode
+    // whatever it held, which is why cabling drops a hydrated node's type.
+    const storedNode = () => ({
+      id: "n0",
+      type: "default",
+      position: { x: 5, y: 6 },
+      extra: "kept",
+      data: {
+        device: { id: "dev-1", name: "stale", status: "AVAILABLE", role: "generic-switch-1" },
+        label: "stale",
+        topologyType: "PHYSICAL",
+        l3: { routes: [] },
+        isProposal: false,
+        note: "kept",
+      },
+    });
+
+    it("hydration writes type on the node and device, label, and topologyType on its data, and nothing else (issue #1658)", async () => {
+      const cases = [
+        ["answers", ["data", "type"], ["device", "label", "topologyType"]],
+        ["omits the device", ["type"], []],
+        ["fails", ["type"], []],
+      ] as const;
+      for (const [mode, nodeKeys, dataKeys] of cases) {
+        if (mode === "fails") {
+          server.use(http.post("/api/inventory/devices/batch", () => new HttpResponse(null, { status: 500 })));
+        } else {
+          mockBatch(
+            mode === "answers"
+              ? [device({ id: "dev-1", name: "fresh", topology_type: "CLOUD", status: "RESERVED" })]
+              : [],
+          );
+        }
+        const stored = storedNode();
+        const hydrated = await hydrateCanvasNodes({ nodes: [stored], edges: [] } as unknown as CanvasData);
+        const node = hydrated.nodes[0] as unknown as Record<string, unknown>;
+
+        expect({ mode, keys: changedKeys(stored, node) }).toEqual({ mode, keys: nodeKeys });
+        expect({ mode, keys: changedKeys(stored.data, node.data as Record<string, unknown>) }).toEqual({
+          mode,
+          keys: dataKeys,
+        });
+        expect(node.type).toBe("deviceNode");
+        if (mode === "answers") {
+          // The stored device is replaced whole: its template role is gone.
+          expect((node.data as { device: Record<string, unknown> }).device).not.toHaveProperty("role");
+        }
+      }
+    });
+  });
+
   it("sets type 'deviceNode' on a typeless device node so it renders, not as a blank box", async () => {
     mockBatch([device({ id: "dev-1", name: "Repaired" })]);
 
