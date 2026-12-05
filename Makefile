@@ -1388,8 +1388,10 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # INV-STATUS-11) needs the migrated inventory schema. It calls the real route with
 # the request session on that database, commits its own template and devices under a
 # random tag plus a seeded foreign template and two devices, creates and drops
-# triggers that fire only for its own rows, asserts every device it does not own
-# unchanged, and deletes its own and its seeded rows in a finally each.
+# triggers that fire on every UPDATE of inventory.devices and raise only for its own
+# rows, holds row locks of its own devices from a second session while a batch
+# waits, asserts every device it does not own unchanged, and deletes its own and its
+# seeded rows in a finally each.
 # The secrets suite added for issue #1703 (the internal read by name for a name
 # no create could store) needs the migrated secrets schema and writes nothing: it
 # sends only lookups by name, each carrying a random tag, and one select that

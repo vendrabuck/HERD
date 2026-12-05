@@ -113,19 +113,20 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_exclusive_enqueues_created_event_in_txn`)
 - **RES-CREATE-15.** When the inventory flip exhausts its attempts, the reservation
   moves to `FAILED` with `reservation.failed` and the purpose marker in that
-  transaction, the whole batch is sent `AVAILABLE` once through the holder check
-  (RES-HOLD-3, RES-HOLD-11), and the caller gets 503. A refused batch changed nothing;
-  an attempt whose answer was lost after inventory committed reserved every device, and
-  that release frees them, so no device is left `RESERVED`. No fork archive is
-  requested (the row never had a fork). \
+  transaction, and the caller gets 503. When an attempt may have applied the batch (an
+  answer lost after inventory committed, a 5xx), the whole batch is sent `AVAILABLE`
+  once through the holder check (RES-HOLD-3, RES-HOLD-11), so no device is left
+  `RESERVED`; when every attempt was a known refusal (a 4xx, or no connection made)
+  nothing was written and nothing is released. No fork archive is requested (the row
+  never had a fork). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`create_reservation`, `_revert_flipped_devices_best_effort`) \
-  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_fails_when_inventory_exhausts_retries`, `test_create_reservation_flip_failure_releases_the_whole_batch`); `services/reservations/tests/test_device_status_batch_client.py` (`test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_device_gone_before_the_flip_fails_the_whole_batch`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_create_flip_failure_stamps_marker`, `test_create_flip_failure_revert_skips_a_device_another_live_row_holds`)
+  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_fails_when_inventory_exhausts_retries`, `test_create_reservation_flip_failure_releases_the_whole_batch`); `services/reservations/tests/test_device_status_batch_client.py` (`test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_device_gone_before_the_flip_fails_the_whole_batch`, `test_a_path_that_holds_nothing_releases_only_what_its_write_may_have_applied`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_create_flip_failure_stamps_marker`, `test_create_flip_failure_revert_skips_a_device_another_live_row_holds`)
 - **RES-CREATE-16.** A create whose status compare-and-swap loses to a concurrent
   cancel during the flip stages no event, creates no fork, sends the whole batch it
-  tried to reserve `AVAILABLE` (holder-aware, RES-HOLD-11), and returns the row as the
-  cancel left it. \
+  tried to reserve `AVAILABLE` (holder-aware) unless every attempt of its flip was a
+  known refusal (RES-HOLD-11), and returns the row as the cancel left it. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_lost_activation_race`, `_revert_flipped_devices_best_effort`) \
-  Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_create_loses_to_cancel_during_flip_stays_cancelled`, `test_lost_create_revert_skips_a_device_a_newer_booking_holds`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_create_versus_cancel_mid_flip_never_leaves_a_zombie_active`); `services/reservations/tests/test_device_status_batch_client.py` (`test_a_create_that_loses_to_a_cancel_mid_flip_releases_every_device`)
+  Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_create_loses_to_cancel_during_flip_stays_cancelled`, `test_lost_create_revert_skips_a_device_a_newer_booking_holds`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_create_versus_cancel_mid_flip_never_leaves_a_zombie_active`); `services/reservations/tests/test_device_status_batch_client.py` (`test_a_create_that_loses_to_a_cancel_mid_flip_releases_every_device`, `test_a_path_that_holds_nothing_releases_only_what_its_write_may_have_applied`)
 - **RES-DYN-4.** A booking with dynamic requests that starts now never goes straight to
   `ACTIVE`: it stays `PENDING_PROVISION`, stages `reservation.provision_requested`
   (after the exclusive-device flip when there is one, else in the create transaction),
@@ -237,8 +238,11 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_release_win_completes_stages_one_event_and_releases`, `test_release_loses_to_a_concurrent_cancel_is_a_noop`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_auto_complete_versus_release_stages_exactly_one_terminal_event`)
 - **RES-STATUS-1.** A status write is a conditional `UPDATE ... WHERE id = :id AND
   status IN (:expected)` that matches only the statuses its caller expects to leave and
-  reports whether it won; only the winner stages an event, writes inventory, or calls
-  cabling, and the loser performs no side effect. \
+  reports whether it won; only the winner stages an event, calls cabling, or writes
+  inventory for the transition it claimed. The loser stages no event and calls no
+  cabling. A create or scheduled activation that tried to reserve devices before it
+  lost releases them under RES-HOLD-11 (RES-CREATE-16, RES-STATUS-2); no other loser
+  writes inventory. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_status_transition`, `_claim_provision_transition`) \
   Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_claim_status_transition_matches_only_expected_statuses`, `test_claim_provision_transition_is_the_pending_provision_wrapper`); `services/reservations/tests/test_dynamic_requests.py` (`test_claim_provision_transition_is_single_winner`)
 - **RES-STATUS-2.** A scheduled activation that loses to a cancel during its flip
@@ -617,14 +621,25 @@ runs after the commit.
   nothing (the create's flip failure, RES-CREATE-15; a create or scheduled activation
   that lost its compare-and-swap, RES-CREATE-16; the scheduled activation's flip
   failure; a PATCH whose row left `ACTIVE` during the hold, RES-PATCH-10) sends the
-  WHOLE set it tried to reserve `AVAILABLE` once, holder-aware (RES-HOLD-3), whether or
-  not its flip succeeded: an attempt whose answer was lost may have reserved them all,
-  and an `AVAILABLE` device sent `AVAILABLE` does not change. A failure of that release
-  is logged with the path's action (`reservation_provision_revert_failed`,
+  WHOLE set it tried to reserve `AVAILABLE` once, holder-aware (RES-HOLD-3), when its
+  `RESERVED` write applied or may have applied, and sends nothing when it is known not
+  to have applied. Known not applied: every attempt ended in a 4xx answer (the batch is
+  all or nothing, INV-STATUS-10) or failed to connect (`ConnectError`,
+  `ConnectTimeout`: the request was never sent). May have applied: any attempt
+  succeeded, timed out, failed with a read or protocol error after the request was sent,
+  or answered 5xx (the test-only fault seam's 503 included, INV-STATUS-6, since the
+  caller cannot tell it from any other 503); one such attempt among refusals is enough,
+  since its write may have landed before a later refusal. Releasing after a known
+  refusal could free a device another booking reserved since, or overwrite a status an
+  admin set, while nothing of this call's needed undoing. The scheduled activation's
+  flip failure is the exception: it releases the whole set whatever its attempts
+  answered, as before issue #1351, because a same-tick predecessor's release skipped
+  those devices while this row held them (issue #898). A failure of that release is
+  logged with the path's action (`reservation_provision_revert_failed`,
   `reservation_lost_activation_revert_failed`, `reservation_update_hold_revert_failed`)
   and never raised. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_revert_flipped_devices_best_effort`, `_lost_activation_race`, `create_reservation`, `_hold_added_devices_after_edit`); `services/reservations/app/tasks/expiration.py` (`_activate_pending_reservation`) \
-  Pinned by: `services/reservations/tests/test_device_status_batch_client.py` (`test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_create_that_loses_to_a_cancel_mid_flip_releases_every_device`, `test_a_scheduled_activation_whose_flip_fails_releases_every_device`, `test_a_hold_the_row_no_longer_holds_is_released_whole`, `test_a_failed_hold_on_a_row_still_active_releases_nothing`, `test_a_failed_release_is_logged_with_the_paths_action`); `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_flip_failure_releases_the_whole_batch`)
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`StatusBatchNotApplied`, `_batch_not_applied`, `_ReserveOutcome`, `_reserve_attempt`, `_revert_flipped_devices_best_effort`, `_lost_activation_race`, `create_reservation`, `_hold_added_devices_after_edit`); `services/reservations/app/tasks/expiration.py` (`_activate_pending_reservation`) \
+  Pinned by: `services/reservations/tests/test_device_status_batch_client.py` (`test_a_path_that_holds_nothing_releases_only_what_its_write_may_have_applied`, `test_a_refused_write_leaves_an_admins_maintenance_status_alone`, `test_a_refused_write_never_frees_a_device_another_booking_then_holds`, `test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_create_that_loses_to_a_cancel_mid_flip_releases_every_device`, `test_a_scheduled_activation_whose_flip_fails_releases_every_device`, `test_a_hold_the_row_no_longer_holds_is_released_whole`, `test_a_failed_hold_on_a_row_still_active_releases_nothing`, `test_a_failed_release_is_logged_with_the_paths_action`); `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_flip_failure_releases_the_whole_batch`)
 
 **Out of scope.** Wiring teardown on the hardware is execution's
 (`provisioning-and-wiring.md`).
@@ -821,9 +836,9 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   `Reservation changed status during the update (<read> to <now>); nothing was changed`
   (log action `reservation_update_lost_race`). Inventory is written only after the
   commit and only on an `ACTIVE` row: added exclusive devices are set `RESERVED` with
-  three attempts, then the status is read again, whether or not the write succeeded, and,
-  if the row has left `ACTIVE` meanwhile, every added device is put back to `AVAILABLE`
-  holder-aware (`reservation_update_hold_reverted`, RES-HOLD-11); removed devices go through the shared release
+  three attempts, then, unless every attempt was a known refusal (RES-HOLD-11), the
+  status is read again, and, if the row has left `ACTIVE` meanwhile, every added device
+  is put back to `AVAILABLE` holder-aware (`reservation_update_hold_reverted`); removed devices go through the shared release
   helper (RES-HOLD-3, RES-HOLD-5) with three attempts. A write that still fails is logged
   (`reservation_update_hold_failed`, `reservation_update_release_failed`) and the
   committed edit stands, by decision: no double booking follows, because the conflict
@@ -1689,7 +1704,7 @@ the row's other failures unless the row says otherwise.
 | Out | inventory | `GET /templates/{id}` (caller's JWT) | dynamic template check | Fail closed: 503, a 200 that cannot be read included (RES-DYN-1) |
 | Out | inventory | `GET /hypervisors/{id}/internal` (internal token) | the hypervisor of a dynamic template | 404: the booking is refused with 422. Anything else that is not a usable 200, a 200 that cannot be read included: fail closed, 503 (RES-DYN-10) |
 | Out | inventory | `GET /devices/{id}/internal` (internal token) | exclusivity on release and scheduled activation | Fail toward exclusive: an unreadable device, a 200 that cannot be read included, is treated as exclusive; a 404 drops it from a release, except on auto-complete (RES-HOLD-5, RES-HOLD-9) |
-| Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition (RES-HOLD-10) | set `RESERVED` or `AVAILABLE` | Create path: three attempts then `FAILED`, the whole batch released, and 503 (RES-CREATE-15). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: logged, terminal status stands; a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). PATCH: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
+| Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition (RES-HOLD-10) | set `RESERVED` or `AVAILABLE` | Create path: three attempts then `FAILED`, the whole batch released unless every attempt was a known refusal (a 4xx, or no connection made), and 503 (RES-CREATE-15, RES-HOLD-11). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: logged, terminal status stands; a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). PATCH: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
 | Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5). Other error, transport, or a 200 that cannot be read: fail closed, 503 (RES-TOPO-6) |
 | Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation and sweep: three attempts, logged, reservation stays `ACTIVE`; 409 or 422 final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2). Lazy read: 503 to the caller |
 | Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse 503, any parsed 2xx relayed (RES-FORK-10) |
@@ -1776,6 +1791,15 @@ None.
 - A definitive cabling refusal of a lazy fork create (409) reaches the user as 503
   (RES-FORK-5). Recorded in the docstring of `_lazy_create_reservation_fork`, which
   keeps the generic error mapping on purpose.
+- A release is a holder lookup followed by an `AVAILABLE` batch, not one transaction
+  (RES-HOLD-3): a device another booking reserves between the two, or a status an admin
+  sets in that window, is overwritten with `AVAILABLE`. Every release has this window.
+  Since issue #1351 a path that tried to reserve and then holds nothing releases only
+  when its write applied or may have applied (RES-HOLD-11; the scheduled activation's
+  flip failure excepted, which releases as before), so after a known refusal there is
+  no release and no window; after an unknown outcome the window remains, as it does for
+  a write that applied. Recorded in the docstring of
+  `_revert_flipped_devices_best_effort`.
 
 ### Rules with no test
 

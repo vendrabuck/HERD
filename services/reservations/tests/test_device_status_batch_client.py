@@ -4,10 +4,14 @@ RES-HOLD-6, RES-HOLD-10, RES-HOLD-11, RES-CREATE-15).
 Nothing between the route (or the service function) and the network is patched:
 respx answers under httpx with `Inventory`, a fake of inventory's device table that
 applies `POST /devices/status/batch` the way the real route does (every listed device
-or none, 404 naming every unknown id) and can be told to refuse, to fail before
-writing, or to write and then lose the answer (the unknown outcome: a timeout after
-inventory committed). Each test asserts the fake's table, so "zero devices flipped"
-is a fact about the devices, not about which calls were made.
+or none, 404 naming every unknown id) and can be told to refuse with a 4xx or a 5xx,
+to fail before connecting, or to write and then lose the answer (the unknown outcome:
+a timeout after inventory committed). Each test asserts the fake's table, so "zero
+devices flipped" is a fact about the devices, not about which calls were made.
+
+A path that tried to reserve and then holds nothing releases what its write may have
+applied (RES-HOLD-11): the whole set after an unknown outcome or a success, nothing
+after a write every attempt of which was a known refusal (a 4xx, or no connection).
 """
 
 import json
@@ -80,8 +84,10 @@ class Inventory:
     read, and the status batch, applied all or nothing.
 
     `mode` decides each status batch: "ok" applies it; "refuse" answers 503 and writes
-    nothing; "unreachable" raises ConnectError and writes nothing; "lost" writes the
-    whole batch and then raises ReadTimeout (the answer is lost after the commit).
+    nothing (an outcome the caller cannot know); "reject" answers 422 and writes
+    nothing (a known refusal); "unreachable" raises ConnectError and "connect-timeout"
+    ConnectTimeout, both writing nothing (the request was never sent); "lost" writes
+    the whole batch and then raises ReadTimeout (the answer is lost after the commit).
     `modes`, when set, is consumed one entry per call before `mode` applies. `on_call`
     runs (awaited) before each status batch is judged.
     """
@@ -123,8 +129,12 @@ class Inventory:
         mode = self.modes.pop(0) if self.modes else self.mode
         if mode == "refuse":
             return httpx.Response(503, json={"detail": "refused"})
+        if mode == "reject":
+            return httpx.Response(422, json={"detail": "rejected"})
         if mode == "unreachable":
             raise httpx.ConnectError("unreachable", request=request)
+        if mode == "connect-timeout":
+            raise httpx.ConnectTimeout("no connection", request=request)
         missing = sorted(str(i) for i in ids if i not in self.devices)
         if missing:
             return httpx.Response(
@@ -166,11 +176,11 @@ async def _override_get_db():
         yield session
 
 
-def _client() -> AsyncClient:
+def _client(user: uuid.UUID = OWNER) -> AsyncClient:
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_current_user_payload] = lambda: {
-        "sub": str(OWNER),
-        "username": "owner",
+        "sub": str(user),
+        "username": "owner" if user == OWNER else "other",
         "role": "admin",
     }
     app.dependency_overrides[bearer_scheme] = lambda: HTTPAuthorizationCredentials(
@@ -250,12 +260,16 @@ async def test_a_booking_that_mixes_physical_and_cloud_writes_no_status(network)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["refuse", "unreachable", "lost"])
-async def test_a_failed_flip_leaves_zero_devices_reserved(network, mode):
+@pytest.mark.parametrize(
+    ("mode", "released"),
+    [("refuse", True), ("lost", True), ("reject", False), ("unreachable", False)],
+)
+async def test_a_failed_flip_leaves_zero_devices_reserved(network, mode, released):
     """The issue's acceptance: three attempts that all fail land the row FAILED, answer
-    503, and leave every device AVAILABLE. For a refusal and an unreachable inventory
-    nothing was ever written; for an answer lost after inventory committed, every
-    device WAS reserved, and the one release of the whole batch puts them back."""
+    503, and leave every device AVAILABLE. For an answer lost after inventory
+    committed every device WAS reserved, and the one release of the whole batch puts
+    them back; a 503 may have applied too, so it is released the same way. A 4xx and
+    an unreachable inventory wrote nothing, and nothing is released (RES-HOLD-11)."""
     inv, ids = _inventory(network, 5)
     inv.modes = [mode, mode, mode]
     async with _client() as ac:
@@ -264,16 +278,18 @@ async def test_a_failed_flip_leaves_zero_devices_reserved(network, mode):
     assert resp.json() == {"detail": INVENTORY_RESERVE_FAILED}
     (row,) = await _rows()
     assert row.status == ReservationStatus.FAILED
-    assert [status for _, status in inv.calls] == ["RESERVED"] * 3 + ["AVAILABLE"]
-    assert all(sent == [str(i) for i in ids] for sent, _ in inv.calls)
+    expected = [([str(i) for i in ids], "RESERVED")] * 3
+    if released:
+        expected.append(([str(i) for i in ids], "AVAILABLE"))
+    assert inv.calls == expected
     assert inv.statuses() == {"AVAILABLE"}
 
 
 @pytest.mark.asyncio
 async def test_a_device_gone_before_the_flip_fails_the_whole_batch(network):
     """A device inventory deleted between the create's read and its flip: the RESERVED
-    batch is refused whole (a 404 on RESERVED is a failure, RES-HOLD-6), so no other
-    device is reserved; the release drops the gone id and frees the rest."""
+    batch is refused whole with a 404 (a failure on RESERVED, RES-HOLD-6), so no device
+    is reserved, and since a 404 wrote nothing no release follows."""
     inv, ids = _inventory(network, 3)
     gone = ids[1]
 
@@ -285,8 +301,7 @@ async def test_a_device_gone_before_the_flip_fails_the_whole_batch(network):
         resp = await ac.post("/", json=_booking(ids))
     assert resp.status_code == 503
     assert inv.statuses() == {"AVAILABLE"}
-    assert [status for _, status in inv.calls] == ["RESERVED"] * 3 + ["AVAILABLE"] * 2
-    assert inv.calls[-1] == ([str(ids[0]), str(ids[2])], "AVAILABLE")
+    assert inv.calls == [([str(i) for i in ids], "RESERVED")] * 3
 
 
 @pytest.mark.asyncio
@@ -336,11 +351,13 @@ async def test_a_create_that_loses_to_a_cancel_mid_flip_releases_every_device(ne
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["refuse", "lost"])
+@pytest.mark.parametrize("mode", ["refuse", "lost", "reject"])
 async def test_a_scheduled_activation_whose_flip_fails_releases_every_device(network, mode):
     """The scheduled path's flip failure reverts the claim to PENDING, which holds
     nothing, and releases the whole batch: after an answer lost three times every
-    device WAS reserved, and only that release frees them (RES-HOLD-11)."""
+    device WAS reserved, and only that release frees them. It releases after a 4xx
+    too, as before issue #1351: a same-tick predecessor's release skipped these
+    devices because this row held them (RES-HOLD-11)."""
     inv, ids = _inventory(network, 3)
     rid = await _insert(ReservationStatus.PENDING_PROVISION, ids)
     inv.mode = mode
@@ -351,6 +368,160 @@ async def test_a_scheduled_activation_whose_flip_fails_releases_every_device(net
     assert sorted(inv.calls[-1][0]) == sorted(str(i) for i in ids)
     # In "lost" the release, too, writes and then loses its answer.
     assert inv.statuses() == {"AVAILABLE"}
+
+
+# --- what a path that holds nothing releases: the attempts decide (RES-HOLD-11) ----------
+
+OTHER = uuid.uuid4()
+
+# Each entry: the fake's answers to the write's attempts, and whether that write may have
+# applied. A 4xx or a failure to connect proves nothing was written; a lost answer, a
+# 5xx, or a success may have written (or did write) the whole batch, and one such
+# attempt among refusals is enough.
+ATTEMPTS = {
+    "4xx-4xx-4xx": (["reject"] * 3, False),
+    "connect-error-x3": (["unreachable"] * 3, False),
+    "connect-timeout-x3": (["connect-timeout"] * 3, False),
+    "connect-error-4xx-connect-timeout": (["unreachable", "reject", "connect-timeout"], False),
+    "timeout-then-4xx": (["lost", "reject", "reject"], True),
+    "4xx-then-timeout": (["reject", "reject", "lost"], True),
+    "4xx-timeout-4xx": (["reject", "lost", "reject"], True),
+    "5xx-x3": (["refuse"] * 3, True),
+    "5xx-then-4xx": (["refuse", "reject", "reject"], True),
+    "success-then-lost-race": (["ok"], True),
+}
+
+# create: the flip fails and the row lands FAILED. create-lost-to-cancel and
+# patch-on-cancelled-row: a cancel commits during the write's first call. scheduled:
+# the sweep's activation of a claimed row, with the same cancel; it releases its whole
+# set after any failed flip, as before issue #1351 (a same-tick predecessor skipped it).
+PATHS = ["create", "create-lost-to-cancel", "patch-on-cancelled-row", "scheduled"]
+
+
+async def _cancel(rid: uuid.UUID) -> None:
+    """A cancel that commits and releases nothing itself (a bare status write), so
+    every AVAILABLE call the fake sees is the path's own release."""
+    async with Session() as s:
+        row = await s.get(Reservation, rid)
+        row.status = ReservationStatus.CANCELLED
+        await s.commit()
+
+
+async def _drive(path: str, inv: Inventory, ids, modes, *, during=None, after=None):
+    """Run `path` with `ids`; its RESERVED write's attempts are answered by `modes`
+    (setup calls, such as the booking a PATCH edits, by "ok"). During the
+    write's first call the row is cancelled (all but "create"), then `during` is
+    awaited; `after`, when given, then judges every later call. Returns the devices
+    the write targets and the calls from the write's first one on."""
+    rid = None
+    target = list(ids)
+    if path == "patch-on-cancelled-row":
+        async with _client() as ac:
+            created = await ac.post("/", json=_booking(ids[:1]))
+        assert created.json()["status"] == "ACTIVE", created.text
+        rid = uuid.UUID(created.json()["id"])
+        target = list(ids[1:])
+    elif path == "scheduled":
+        rid = await _insert(ReservationStatus.PENDING_PROVISION, ids)
+    start = len(inv.calls)
+    inv.modes = list(modes)
+
+    async def first_call():
+        inv.on_call = after
+        if path != "create":
+            await _cancel(rid or await _only_row_id())
+        if during is not None:
+            await during()
+
+    inv.on_call = first_call
+    if path in ("create", "create-lost-to-cancel"):
+        async with _client() as ac:
+            resp = await ac.post("/", json=_booking(ids))
+        assert resp.status_code == (503 if path == "create" else 201), resp.text
+    elif path == "patch-on-cancelled-row":
+        async with _client() as ac:
+            resp = await ac.patch(f"/{rid}", json={"device_ids": [str(i) for i in ids]})
+        assert resp.status_code == 200, resp.text
+    else:
+        await _activate_pending_reservation(rid)
+    inv.on_call = None
+    return target, inv.calls[start:]
+
+
+def _outcome_cases():
+    for path in PATHS:
+        for name, (modes, may_have_applied) in ATTEMPTS.items():
+            if path == "create" and modes == ["ok"]:
+                continue  # a create with nothing in its way activates
+            released = may_have_applied or path == "scheduled"
+            yield pytest.param(path, modes, released, id=f"{path}:{name}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "modes", "released"), list(_outcome_cases()))
+async def test_a_path_that_holds_nothing_releases_only_what_its_write_may_have_applied(
+    network, path, modes, released
+):
+    """The exact inventory calls after each sequence of attempt answers, on each path
+    that reserves: the attempts, then one AVAILABLE batch of the whole set when the
+    write may have applied (and always on the scheduled path), else none."""
+    inv, ids = _inventory(network, 3)
+    target, calls = await _drive(path, inv, ids, modes)
+    sent = sorted(str(i) for i in target)
+    expected = [(sent, "RESERVED")] * len(modes) + ([(sent, "AVAILABLE")] if released else [])
+    assert [(sorted(c), status) for c, status in calls] == expected
+    assert {inv.status(i) for i in target} == {"AVAILABLE"}
+
+
+SEQUENCE_PATHS = ["create", "create-lost-to-cancel", "patch-on-cancelled-row"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", SEQUENCE_PATHS)
+async def test_a_refused_write_leaves_an_admins_maintenance_status_alone(network, path):
+    """The path reads the devices AVAILABLE; an admin sets one to MAINTENANCE while
+    the write is in flight; inventory refuses every attempt with a 4xx. Nothing was
+    written, so nothing is released, and the MAINTENANCE status stands."""
+    inv, ids = _inventory(network, 3)
+    maintenance = ids[-1]
+
+    async def admin_sets_maintenance():
+        inv.devices[maintenance]["status"] = "MAINTENANCE"
+
+    _, calls = await _drive(path, inv, ids, ["reject"] * 3, during=admin_sets_maintenance)
+    assert [status for _, status in calls] == ["RESERVED"] * 3
+    assert inv.status(maintenance) == "MAINTENANCE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", SEQUENCE_PATHS)
+async def test_a_refused_write_never_frees_a_device_another_booking_then_holds(network, path):
+    """User A's write is refused three times with a 4xx and A's row holds nothing.
+    User B books device D. Were A to release, B's booking would be made between A's
+    holder lookup and A's AVAILABLE batch (the hook books B when that batch arrives),
+    and D would read AVAILABLE under B's ACTIVE row. A releases nothing, so B books
+    after A finished, and D stays RESERVED for B."""
+    inv, ids = _inventory(network, 2)
+    device = ids[-1]
+    booked = {}
+
+    async def book_b():
+        booked["b"] = True
+        async with _client(OTHER) as bc:
+            resp = await bc.post("/", json=_booking([device]))
+        assert resp.status_code == 201, resp.text
+
+    async def b_books_when_a_release_arrives():
+        if inv.calls[-1][1] == "AVAILABLE" and "b" not in booked:
+            await book_b()
+
+    _, calls = await _drive(path, inv, ids, ["reject"] * 3, after=b_books_when_a_release_arrives)
+    if "b" not in booked:
+        await book_b()
+    rows = {r.user_id: r.status for r in await _rows()}
+    assert rows[OTHER] == ReservationStatus.ACTIVE
+    assert inv.status(device) == "RESERVED"
+    assert "AVAILABLE" not in [status for _, status in calls]
 
 
 # --- release: a device inventory no longer has counts as released (RES-HOLD-6) ----------
@@ -410,6 +581,21 @@ async def test_a_404_that_is_not_the_routes_own_refusal_is_a_failure(network, an
     after one call, so the release is retried and logged like any other failure."""
     route = network.post(STATUS_URL).mock(return_value=answer)
     ids = [uuid.uuid4(), uuid.uuid4()]
+    with pytest.raises(RuntimeError, match="inventory status update failed for 2 device"):
+        await _update_device_statuses(ids, "AVAILABLE", raise_on_failure=True)
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_404_with_another_error_code_fails_closed_even_naming_sent_ids(network):
+    """Only the route's own `devices_not_found` refusal drops ids: a 404 whose detail
+    names ids this call sent under any other error code is a failure after one call."""
+    ids = [uuid.uuid4(), uuid.uuid4()]
+    route = network.post(STATUS_URL).mock(
+        return_value=httpx.Response(
+            404, json={"detail": {"error": "not_the_route", "device_ids": [str(ids[0])]}}
+        )
+    )
     with pytest.raises(RuntimeError, match="inventory status update failed for 2 device"):
         await _update_device_statuses(ids, "AVAILABLE", raise_on_failure=True)
     assert route.call_count == 1

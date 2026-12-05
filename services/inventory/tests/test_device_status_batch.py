@@ -4,9 +4,10 @@
 Through the real route on the in-memory SQLite engine the other device tests use. The
 invariant is that after any answer either every listed device is at the requested
 status or none changed, and that a device no batch lists is never touched; each test
-seeds a bystander device and asserts it unchanged. The Postgres-only parts (the row
-locks, a database refusal on the last row, `updated_at`) are proven by
-`test_device_status_batch_live_pg.py`.
+seeds a bystander device and asserts it unchanged. SQLite takes no row locks, so the
+Postgres-only parts are in `test_device_status_batch_live_pg.py`: the row locks (two
+overlapping batches both commit; a delete committed while a batch waits is seen),
+a database refusal on the last row, and `updated_at`.
 """
 
 import uuid

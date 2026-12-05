@@ -150,13 +150,17 @@ in the same order (INV-STATUS-11).
   Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_every_listed_device_takes_the_status_and_no_other_device_moves`, `test_a_device_listed_twice_is_written_once_and_answered_once`, `test_the_same_batch_sent_again_answers_the_same_and_changes_nothing`, `test_an_unknown_id_anywhere_writes_nothing_and_is_named`, `test_every_unknown_id_is_named_sorted_once`); `services/inventory/tests/test_device_status_batch_live_pg.py` (`test_an_unknown_id_writes_nothing_on_a_used_table`, `test_a_refusal_on_the_last_row_leaves_every_row_as_it_was`); `tests/integration/test_device_status_batch.py` (`test_the_internal_token_sets_the_whole_batch_or_nothing`)
 - **INV-STATUS-11.** The batch runs two statements whatever its size: one SELECT of the
   listed rows `FOR UPDATE` in id order, then one UPDATE of the rows whose status
-  differs; a row already at the status is not written and keeps its `updated_at`. \
+  differs; a row already at the status is not written and keeps its `updated_at`. So two
+  overlapping batches lock their common rows in the same order and both commit, and a
+  device delete that commits while a batch waits for its row is seen by the batch, which
+  then writes nothing and answers 404 naming it (INV-STATUS-10). \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`set_device_statuses`) \
-  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_one_select_and_one_update_whatever_the_batch_size`, `test_rows_already_at_the_status_are_not_written`); `services/inventory/tests/test_device_status_batch_live_pg.py` (`test_every_listed_row_takes_the_status_and_only_changed_rows_are_written`)
+  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_one_select_and_one_update_whatever_the_batch_size`, `test_rows_already_at_the_status_are_not_written`); `services/inventory/tests/test_device_status_batch_live_pg.py` (`test_every_listed_row_takes_the_status_and_only_changed_rows_are_written`, `test_overlapping_batches_lock_in_id_order_and_both_commit`, `test_a_delete_committed_while_the_batch_waits_writes_nothing_and_is_named`)
 - **INV-STATUS-12.** The batch takes the internal token exactly as the per-device route
   does (INV-INT-1): a wrong or empty token, or none configured, answers 403
-  `Invalid internal token`, a missing header 422, and either writes nothing; a user's
-  bearer token alone does not reach it, through the gateway or not. \
+  `Invalid internal token`, a missing header 422, and either writes nothing. The gateway
+  routes it to any caller, as it does every path under `/api/inventory`; the
+  internal-token check is what refuses a caller who holds only a user's bearer token. \
   Enforced in: `services/inventory/app/routers/devices.py` (`update_device_statuses_batch_internal`); `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
   Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_without_the_internal_token_nothing_is_written`, `test_an_unconfigured_token_refuses_every_caller`); `services/inventory/tests/test_refusal_wording.py` (`test_a_wrong_internal_token_answers_403_invalid_internal_token`); `tests/integration/test_device_status_batch.py` (`test_an_admin_without_the_internal_token_writes_nothing`)
 - **INV-STATUS-13.** A batch lists between 1 and 500 ids (the read batches' cap, counted

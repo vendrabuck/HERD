@@ -248,11 +248,15 @@ class ReservationUser(HerdUser):
 
     @task(1)
     def create_and_release_several(self):
-        """Book and release three devices at once (issue #1351): every hold and
-        release is one all-or-nothing inventory batch, so concurrent users whose
-        device sets overlap make overlapping batches lock the same rows. Inventory
-        locks them in id order, so a deadlock would surface here as an unexpected
-        status (a 503 from the create once the batch failed), not as contention."""
+        """Book and release three devices at once (issue #1351): the create's hold
+        and the release are each one all-or-nothing inventory batch of three
+        devices, so this puts many-device batches, and the row locks they take, under
+        the load of concurrent users whose device sets overlap (most of their
+        competing creates answer 409 or 422). It does not detect a deadlock between
+        batches: inventory would answer 500 to the batch Postgres aborted, reservations
+        would retry it, and the create would still answer 201. The live suite
+        `services/inventory/tests/test_device_status_batch_live_pg.py` pins the id-order
+        locking."""
         if len(self._device_ids) < 3:
             return
         device_ids = random.sample(self._device_ids, 3)

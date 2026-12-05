@@ -11,7 +11,15 @@ table:
   AFTER UPDATE trigger, and one raised at COMMIT, by a deferred constraint trigger,
   each on the batch's last row in id order, leaves every row of the batch as it was:
   the answer is 500 and no row moved, the rows the statement wrote before the
-  refusal included.
+  refusal included;
+- the row locks (INV-STATUS-11): two overlapping batches whose scans meet the rows in
+  opposite orders (one steered to the primary key index, one to a sequential scan of
+  rows stored against id order) both commit, because each locks in id order; and a
+  device delete that commits while a batch naming it waits for the row is seen by
+  the batch, which writes nothing and names the device, instead of writing the rest
+  and answering 200. Each waits on a row lock another session holds, and the test
+  goes on only once Postgres reports the backend waiting (`pg_stat_activity`), so no
+  step depends on timing.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED). Used-ledger scoping (docs/specs/TESTING.md, issue #819): every
@@ -19,12 +27,14 @@ row this suite writes carries a random tag in its name; a foreign template and t
 foreign devices (one AVAILABLE, one RESERVED) are seeded under another tag; every
 device it does not own is snapshotted (name, status, `updated_at`) before and after
 each test and must be unchanged; its own and its seeded rows are deleted in a finally
-each. The triggers are created and dropped by their own test and refuse only a row
-whose name holds that test's tag.
+each. The triggers are created and dropped by their own test; they fire on every
+UPDATE of `inventory.devices` and raise only for a row whose name holds that test's
+tag.
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import httpx
@@ -34,6 +44,7 @@ from app.database import get_db
 from app.main import app
 from app.models.device import Device, DeviceStatus
 from app.models.template import DeviceTemplate
+from app.services.inventory_service import set_device_statuses
 from herd_common.enums import TopologyType
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import delete, select, text
@@ -266,3 +277,170 @@ async def test_a_refusal_on_the_last_row_leaves_every_row_as_it_was(
     assert "pg-live refusal" not in resp.text
     assert await _rows(session_factory, lab) == before
     assert refusing_trigger in before
+
+
+# --- the row locks (INV-STATUS-11) -------------------------------------------------------
+
+# Plan settings that steer the batch's SELECT: one engine whose sessions can only use
+# the primary key index, one whose sessions can only scan the table in storage order.
+_BY_INDEX = {"enable_seqscan": "off", "enable_bitmapscan": "off"}
+_BY_STORAGE = {"enable_indexscan": "off", "enable_indexonlyscan": "off", "enable_bitmapscan": "off"}
+
+
+@pytest.fixture
+async def steered():
+    """Two session factories on their own engines, steered by `_BY_INDEX` and
+    `_BY_STORAGE`, disposed after the test."""
+    engines = [
+        create_async_engine(
+            PG_DSN, connect_args={"server_settings": {"search_path": "inventory", **plan}}
+        )
+        for plan in (_BY_INDEX, _BY_STORAGE)
+    ]
+    yield [async_sessionmaker(e, expire_on_commit=False) for e in engines]
+    for e in engines:
+        await e.dispose()
+
+
+async def _backend_pid(s) -> int:
+    return (await s.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+
+
+async def _wait_until_blocked(session_factory, pid: int) -> None:
+    """Return once backend `pid` waits on a lock. Each read is its own transaction, since
+    a transaction keeps the first `pg_stat_activity` it reads."""
+    for _ in range(2000):
+        async with session_factory() as s:
+            waiting = (
+                await s.execute(
+                    text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+                    {"pid": pid},
+                )
+            ).scalar_one_or_none()
+        if waiting == "Lock":
+            return
+        await asyncio.sleep(0.005)
+    pytest.fail(f"backend {pid} never waited on a lock")
+
+
+async def _three_rows_stored_against_id_order(session_factory, tag: str) -> list[uuid.UUID]:
+    """Three own AVAILABLE devices stored in descending id order, so a sequential scan
+    meets them last id first while the index meets them first id first; returned in
+    ascending id order. They are inserted largest id first, one flush each; a layout the
+    heap did not keep (the insert went to free space elsewhere) is deleted and tried
+    again, at most ten times."""
+    async with session_factory() as s:
+        template = DeviceTemplate(
+            name=f"pg-live-tpl-order-{tag}", vendor="V", model="M", sections=[]
+        )
+        s.add(template)
+        await s.commit()
+        template_id = template.id
+    for attempt in range(10):
+        ids = sorted((uuid.uuid4() for _ in range(3)), reverse=True)
+        async with session_factory() as s:
+            for n, device_id in enumerate(ids):
+                s.add(
+                    Device(
+                        id=device_id,
+                        name=f"pg-live-order-{attempt}-{n}-{tag}",
+                        template_id=template_id,
+                        topology_type=TopologyType.PHYSICAL,
+                        status=DeviceStatus.AVAILABLE,
+                        field_data={},
+                    )
+                )
+                await s.flush()
+            await s.commit()
+        async with session_factory() as s:
+            stored = (
+                await s.execute(
+                    text("SELECT id FROM inventory.devices WHERE id = ANY(:ids) ORDER BY ctid"),
+                    {"ids": ids},
+                )
+            ).scalars()
+            if list(stored) == ids:
+                return sorted(ids)
+            await s.execute(delete(Device).where(Device.id.in_(ids)))
+            await s.commit()
+    pytest.fail("could not store three rows against id order")
+
+
+async def _plan(session_factory, ids) -> str:
+    async with session_factory() as s:
+        rows = await s.execute(
+            text("EXPLAIN SELECT id FROM inventory.devices WHERE id = ANY(:ids) FOR UPDATE"),
+            {"ids": ids},
+        )
+        return "\n".join(rows.scalars())
+
+
+async def test_overlapping_batches_lock_in_id_order_and_both_commit(
+    session_factory, steered, lab, tag
+):
+    """A third session holds the middle row. Batch A, on the index, locks the first
+    row and waits for the middle one; batch B, scanning in storage order (last id
+    first), starts once A waits. Locking in id order, B waits for the first row, which
+    A holds, so when the middle row is let go A finishes and then B does. Locking in
+    scan order, B would take the last row and wait for the middle one, A would then
+    wait for B's last row, and Postgres would abort one batch as a deadlock."""
+    by_index, by_storage = steered
+    first, middle, last = await _three_rows_stored_against_id_order(session_factory, tag)
+    batch = [first, middle, last]
+    assert "Index Scan" in await _plan(by_index, batch)
+    assert "Seq Scan" in await _plan(by_storage, batch)
+
+    async def run(factory, status, pid_box: asyncio.Future):
+        async with factory() as s:
+            pid_box.set_result(await _backend_pid(s))
+            return await set_device_statuses(s, batch, status)
+
+    loop = asyncio.get_running_loop()
+    async with session_factory() as holder:
+        await holder.execute(select(Device.id).where(Device.id == middle).with_for_update())
+        a_pid, b_pid = loop.create_future(), loop.create_future()
+        a = asyncio.create_task(run(by_index, DeviceStatus.RESERVED, a_pid))
+        await _wait_until_blocked(session_factory, await a_pid)
+        b = asyncio.create_task(run(by_storage, DeviceStatus.MAINTENANCE, b_pid))
+        await _wait_until_blocked(session_factory, await b_pid)
+        await holder.rollback()
+    assert await asyncio.gather(a, b) == [[], []]
+    rows = await _rows(session_factory, batch)
+    assert {status for status, _ in rows.values()} == {DeviceStatus.MAINTENANCE}
+
+
+async def test_a_delete_committed_while_the_batch_waits_writes_nothing_and_is_named(
+    client, session_factory, lab
+):
+    """A second session deletes device b and holds its transaction open; the batch
+    [a, b] starts and waits for b's row. When the delete commits, the batch's locking
+    read finds b gone, so it writes nothing and answers 404 naming b. Read without the
+    lock, the batch would see b, its UPDATE would wait for b, skip the deleted row,
+    write a alone, and answer 200 for both."""
+    a, b = lab[0], lab[1]
+    before = await _rows(session_factory, [a])
+    async with session_factory() as deleter:
+        deleter_pid = await _backend_pid(deleter)
+        await deleter.execute(delete(Device).where(Device.id == b))
+        request = asyncio.create_task(_post(client, [a, b]))
+        for _ in range(2000):
+            async with session_factory() as s:
+                blocked = (
+                    await s.execute(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity"
+                            " WHERE :pid = ANY(pg_blocking_pids(pid))"
+                        ),
+                        {"pid": deleter_pid},
+                    )
+                ).scalar_one()
+            if blocked:
+                break
+            await asyncio.sleep(0.005)
+        else:
+            pytest.fail("the batch never waited for the deleted row")
+        await deleter.commit()
+    resp = await request
+    assert resp.status_code == 404, resp.text
+    assert resp.json() == {"detail": {"error": "devices_not_found", "device_ids": [str(b)]}}
+    assert await _rows(session_factory, [a, b]) == before

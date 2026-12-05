@@ -45,8 +45,9 @@ async def test_provisioning_failure_lands_failed_and_flips_no_device(admin_clien
 
     Device X carries the fault sentinel, so every status batch holding it is refused;
     device Y is normal. The create sends X and Y in one batch, so neither is ever
-    reserved. The release that follows the FAILED transition is a batch holding X too,
-    so it is refused as well: Y ending AVAILABLE therefore proves the RESERVED batch
+    reserved. A 503 leaves the write's outcome unknown to reservations, so a release
+    follows the FAILED transition (RES-HOLD-11); it is a batch holding X too, so it is
+    refused as well: Y ending AVAILABLE therefore proves the RESERVED batch
     never reached Y (all or nothing, issue #1351), not that a revert put it back.
     """
     suffix = uuid.uuid4().hex[:8]
