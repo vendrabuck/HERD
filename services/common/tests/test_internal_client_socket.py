@@ -11,6 +11,9 @@ the part:
 - a connection the sibling closed while it sat idle (its keep-alive timeout, a
   restart) is replaced, so the next call succeeds, and a call to a sibling that is
   down fails with the error a per-call client gets;
+- the keep-alive expiry, below the sibling's keep-alive timeout in the product's
+  ratio, keeps a call sent just as the sibling closes an idle connection from
+  failing, where an expiry above it lets some of those calls fail;
 - a request whose connection dies after the sibling received it fails and is never
   sent again;
 - the pool holds `MAX_CONNECTIONS` connections: one call past it waits, and fails
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import socket
 from collections.abc import AsyncIterator
 from typing import Any
@@ -29,7 +33,9 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
+from herd_common import internal_client
 from herd_common.internal_client import (
+    INTERNAL_CLIENT_LIMITS,
     MAX_CONNECTIONS,
     InternalTokenAuth,
     call_service,
@@ -54,6 +60,8 @@ class _Sibling:
         self.ports.append(scope["client"][1])
         self.paths.append(scope["path"])
         self.hosts.append(dict(scope["headers"]).get(b"host", b"").decode())
+        while (await receive()).get("more_body"):
+            pass
         if scope["path"] == "/block":
             await self.release.wait()
         await send(
@@ -147,6 +155,78 @@ async def test_a_connection_the_sibling_closed_while_idle_is_replaced():
             )
             assert (await _get(url)).status_code == 200
     assert len(sibling.ports) == 2 and len(set(sibling.ports)) == 2
+
+
+# The sibling's keep-alive timeout in this test, and how many calls each half sends.
+_KEEP_ALIVE = 0.1
+_BOUNDARY_CALLS = 50
+# uvicorn's default keep-alive timeout, which every HERD service runs with.
+_UVICORN_KEEP_ALIVE = (
+    inspect.signature(uvicorn.Config.__init__).parameters["timeout_keep_alive"].default
+)
+
+
+async def _post_at_the_boundary(url: str, expiry: float, monkeypatch) -> list[Exception]:
+    """POST once, then `_BOUNDARY_CALLS` more, each after an idle pause from 98.5 to
+    100 percent of the sibling's keep-alive timeout, where the sibling's close and
+    the next request cross. Returns the transport errors the calls raised."""
+    monkeypatch.setattr(
+        internal_client,
+        "INTERNAL_CLIENT_LIMITS",
+        httpx.Limits(
+            max_connections=INTERNAL_CLIENT_LIMITS.max_connections,
+            max_keepalive_connections=INTERNAL_CLIENT_LIMITS.max_keepalive_connections,
+            keepalive_expiry=expiry,
+        ),
+    )
+    errors: list[Exception] = []
+    async with internal_client_lifespan():
+        await call_service(url, "POST", "/p", json_body={"n": 0}, timeout=10, auth=_AUTH)
+        for i in range(_BOUNDARY_CALLS):
+            await asyncio.sleep(_KEEP_ALIVE * (0.985 + 0.015 * i / (_BOUNDARY_CALLS - 1)))
+            try:
+                await call_service(
+                    url, "POST", "/p", json_body={"n": i + 1}, timeout=10, auth=_AUTH
+                )
+            except httpx.TransportError as exc:
+                errors.append(exc)
+    return errors
+
+
+async def test_the_keepalive_expiry_drops_a_connection_before_the_sibling_closes_it(
+    monkeypatch,
+):
+    """The product keeps an idle connection for the expiry of
+    `INTERNAL_CLIENT_LIMITS` (`KEEPALIVE_EXPIRY_SECONDS`, 4 s) against uvicorn's
+    default keep-alive of 5 s. Scaled down to a sibling keep-alive of
+    0.1 s with the same ratio (an expiry of 0.08 s), POSTs sent just as the sibling
+    would close the idle connection all succeed, each on a new connection, because
+    this side dropped the old one first. With an expiry above the keep-alive
+    (0.2 s), the client reuses the connection the sibling is closing, and at least
+    one of the same calls fails with a transport error.
+
+    `make_internal_client` takes no expiry (a parameter for a test would be reachable
+    from production code), so the test replaces `INTERNAL_CLIENT_LIMITS`, which the
+    real factory reads, with a copy whose only change is the expiry; the real
+    lifespan, factory, and `call_service` run. The sibling runs in this event loop,
+    so the crossing does not depend on the number of cores; how many of the
+    contrast's calls fail does depend on timing (from 10 to 17 of 50 in ten runs on
+    one host, pinned to one core and not), so the contrast asserts at least one.
+    """
+    assert _UVICORN_KEEP_ALIVE == 5
+    expiry = _KEEP_ALIVE * INTERNAL_CLIENT_LIMITS.keepalive_expiry / _UVICORN_KEEP_ALIVE
+
+    sibling = _Sibling()
+    async with _serving(sibling, keep_alive=_KEEP_ALIVE) as (url, _server):
+        below = await _post_at_the_boundary(url, expiry, monkeypatch)
+    assert below == []
+    assert len(sibling.paths) == _BOUNDARY_CALLS + 1
+    assert len(set(sibling.ports)) == _BOUNDARY_CALLS + 1
+
+    contrast = _Sibling()
+    async with _serving(contrast, keep_alive=_KEEP_ALIVE) as (url, _server):
+        above = await _post_at_the_boundary(url, 2 * _KEEP_ALIVE, monkeypatch)
+    assert above, "an expiry above the keep-alive never crossed the sibling's close"
 
 
 async def test_a_call_after_the_sibling_restarted_succeeds_on_a_new_connection():

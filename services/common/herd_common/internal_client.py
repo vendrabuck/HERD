@@ -1,10 +1,16 @@
 """Client-side transport for one HERD service calling a sibling service.
 
-Every call a HERD service makes to a sibling HERD service goes through
-`call_service`: it builds the call, attaches the auth header, applies the
-caller's timeout, and sends it on THE pooled client of the process (issue
-#1346). It does not interpret the response, because the callers map failures
-differently on purpose (reservations raises `RuntimeError`, inventory raises
+`call_service` is THE way a converted service calls a sibling HERD service: it
+builds the call, attaches the auth header, applies the caller's timeout, and
+sends it on THE pooled client of the process (issue #1346). The converted
+services are the `CONVERTED` set of `tests/unit/test_internal_client_wiring.py`,
+which holds them to it. The other services call through `call_service` at some
+sites and still build an httpx client per call at others until their
+conversion; their lifespans install no pooled client, so their `call_service`
+calls each open a client of their own as well.
+
+`call_service` does not interpret the response, because the callers map
+failures differently on purpose (reservations raises `RuntimeError`, inventory raises
 `HTTPException` directly, the ACL helpers return `False` closed-by-default).
 Interpretation stays at the call site.
 

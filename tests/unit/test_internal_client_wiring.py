@@ -11,15 +11,23 @@ Two checks, pure AST, no imports of the scanned code:
 
 1. Client construction. Every `*.py` under `services/<svc>/app/` of each converted
    service, and under `services/common/herd_common/`, is scanned for a call that
-   builds an httpx client or sends a one-off request:
+   builds an httpx client or transport or sends a one-off request:
 
-   - `AsyncClient(...)` or `Client(...)` of the httpx module, through a name an
-     `import httpx` or `import httpx as h` binds (`httpx.AsyncClient(...)`,
-     `h.Client(...)`);
+   - `AsyncClient(...)` or `Client(...)`, or the transport classes
+     `AsyncHTTPTransport(...)` or `HTTPTransport(...)` (a transport sends a request
+     with no client around it), of the httpx module or any of its submodules,
+     through a name an import binds: `import httpx` or `import httpx as h`
+     (`httpx.AsyncClient(...)`, `h.Client(...)`), `import httpx._client as c`
+     (`c.AsyncClient(...)`), or a chain of attributes from such a name
+     (`httpx._client.AsyncClient(...)`);
    - one of httpx's module-level request functions (`request`, `get`, `post`,
      `put`, `patch`, `delete`, `head`, `options`, `stream`) called the same way;
-   - any of those names imported with `from httpx import ...` (aliases included)
+   - any of those names imported with `from httpx import ...` or from an httpx
+     submodule (`from httpx._client import AsyncClient as _AC`), aliases included,
      and called by the name the import binds.
+
+   A call is reported by the name httpx gives what it calls (`httpx.AsyncClient`
+   for `_AC()` above), whatever module it was imported from.
 
    Each call is keyed by its file, the qualified name of the function it is in
    (`Class.method.inner`, `<module>` at the top level), and what it calls, never by
@@ -43,13 +51,18 @@ Limits. The scan reads the source; it does not run it:
 - not seen: a client constructor or request function reached another way
   (`getattr(httpx, "AsyncClient")`, `importlib.import_module("httpx")`, a name
   bound by assignment such as `factory = httpx.AsyncClient` and called later, a
-  star import, `functools.partial(httpx.AsyncClient, ...)`), a client class of
-  another library (`requests`, `aiohttp`, `urllib`), and a subclass of an httpx
-  client defined in the service;
+  star import, `functools.partial(httpx.AsyncClient, ...)`, a relative import such
+  as `from . import httpx`), a client or transport class of another library
+  (`requests`, `aiohttp`, `urllib`, `httpcore`), and a subclass of an httpx client
+  or transport defined in the service;
 - not judged: whether an exempted function calls a HERD service after all, or
   whether a call to `call_service` targets one (both are read by a reviewer, not
   the scan); reference to a client class that builds nothing, such as an
   annotation `client: httpx.AsyncClient`, is never flagged;
+- names are resolved per file, not per scope: a name an httpx import binds anywhere
+  in the file counts as httpx's wherever it is called, even where another binding
+  shadows it, and any attribute chain from an httpx module name that ends in one of
+  the names above counts; both err toward a failure a reviewer reads;
 - the lifespan check reads only `app/main.py` and only a function named
   `lifespan`; it does not follow a helper the lifespan calls, and it does not see
   `call_service` called through another name (`from ... import call_service as
@@ -73,6 +86,11 @@ HERD_COMMON = SERVICES / "common" / "herd_common"
 CONVERTED = ("acl", "auth", "integration", "notifications", "secrets", "user-profile")
 
 CLIENT_CLASSES = {"AsyncClient", "Client"}
+# A transport sends a request by itself (`handle_async_request`), so building one is
+# a client by another name. None of the scanned code builds one today: the pooled
+# client's factory passes on the transport its caller hands it (a test's
+# `httpx.MockTransport`) and builds none, and each EXEMPT site builds only a client.
+TRANSPORT_CLASSES = {"AsyncHTTPTransport", "HTTPTransport"}
 REQUEST_FUNCTIONS = {
     "request",
     "get",
@@ -84,7 +102,7 @@ REQUEST_FUNCTIONS = {
     "options",
     "stream",
 }
-CONSTRUCTORS = CLIENT_CLASSES | REQUEST_FUNCTIONS
+CONSTRUCTORS = CLIENT_CLASSES | TRANSPORT_CLASSES | REQUEST_FUNCTIONS
 
 EXEMPT: dict[tuple[str, str, str], str] = {
     (
@@ -120,18 +138,31 @@ EXEMPT: dict[tuple[str, str, str], str] = {
 }
 
 
+def _is_httpx(module: str | None) -> bool:
+    return module == "httpx" or (module or "").startswith("httpx.")
+
+
+def _chain_root(node: ast.expr) -> str | None:
+    """The name at the root of `a` or `a.b.c`, or None for any other expression."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
 def client_constructions(source: str) -> list[tuple[str, str]]:
     """(qualified name of the enclosing function, what is called) for every call in
-    `source` that builds an httpx client or sends a one-off httpx request."""
+    `source` that builds an httpx client or transport or sends a one-off httpx
+    request."""
     tree = ast.parse(source)
     modules: set[str] = set()
     imported: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "httpx":
-                    modules.add(alias.asname or "httpx")
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "httpx":
+                if _is_httpx(alias.name):
+                    # `import httpx._client` binds `httpx`; `... as c` binds `c`.
+                    modules.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and _is_httpx(node.module):
             for alias in node.names:
                 if alias.name in CONSTRUCTORS:
                     imported[alias.asname or alias.name] = alias.name
@@ -149,8 +180,7 @@ def client_constructions(source: str) -> list[tuple[str, str]]:
             if (
                 isinstance(func, ast.Attribute)
                 and func.attr in CONSTRUCTORS
-                and isinstance(func.value, ast.Name)
-                and func.value.id in modules
+                and _chain_root(func.value) in modules
             ):
                 name = func.attr
             elif isinstance(func, ast.Name) and func.id in imported:
@@ -284,6 +314,21 @@ def test_the_construction_scan_finds_each_form_and_passes_the_rest():
         "from httpx import AsyncClient as AC\nAC(timeout=1)": [("<module>", "httpx.AsyncClient")],
         "from httpx import get\nget(u)": [("<module>", "httpx.get")],
         "import httpx\nhttpx.stream('GET', u)": [("<module>", "httpx.stream")],
+        # A client class from a private httpx module, and a submodule import.
+        "from httpx._client import AsyncClient as _AC\n_AC()": [("<module>", "httpx.AsyncClient")],
+        "import httpx._client as c\ndef f():\n    c.Client()": [("f", "httpx.Client")],
+        "def f():\n    from httpx._client import AsyncClient\n    AsyncClient()": [
+            ("f", "httpx.AsyncClient")
+        ],
+        "import httpx._client\nhttpx._client.AsyncClient()": [("<module>", "httpx.AsyncClient")],
+        # A transport sends a request with no client around it.
+        "import httpx\nhttpx.AsyncHTTPTransport(retries=1)": [
+            ("<module>", "httpx.AsyncHTTPTransport")
+        ],
+        "from httpx import HTTPTransport\nHTTPTransport()": [("<module>", "httpx.HTTPTransport")],
+        "from httpx._transports.default import AsyncHTTPTransport as T\nT()": [
+            ("<module>", "httpx.AsyncHTTPTransport")
+        ],
     }
     for source, expected in flagged.items():
         assert client_constructions(source) == expected, source
@@ -295,6 +340,8 @@ def test_the_construction_scan_finds_each_form_and_passes_the_rest():
         "from httpx import *\nAsyncClient()",
         "import functools, httpx\nfunctools.partial(httpx.AsyncClient)",
         "import requests\nrequests.get(u)",
+        "from . import httpx\nhttpx.AsyncClient()",
+        "import httpcore\nhttpcore.AsyncConnectionPool()",
     ]
     for source in missed:
         assert client_constructions(source) == [], source
@@ -306,6 +353,9 @@ def test_the_construction_scan_finds_each_form_and_passes_the_rest():
         "AsyncClient()",
         "import other\nother.AsyncClient()",
         "from .httpx import AsyncClient\nAsyncClient()",
+        "from httpxtra import AsyncClient\nAsyncClient()",
+        "import httpxtra\nhttpxtra.AsyncHTTPTransport()",
+        "import httpx\nhttpx.Headers(h).get('x')",
         "await call_service(u, 'GET', '/p', timeout=5.0, auth=a)",
     ]
     for source in clean:
