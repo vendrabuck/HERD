@@ -941,6 +941,49 @@ async def test_fire_poll_status_output_that_does_not_decode_stays_healthy(
 
 
 @pytest.mark.asyncio
+async def test_fire_poll_reads_reachability_on_the_status_run_only(monkeypatch):
+    """A `login` or `logout` answer that says unreachable is not read (issue #1702).
+
+    Both runs exit cleanly, so they are SUCCESS; the poll judges the `status`
+    answer alone, which says reachable.
+    """
+    device = _device_data()
+    device_id = uuid.UUID(device["id"])
+    await _existing_row(device_id, datetime.now(timezone.utc))
+    monkeypatch.setattr(health_scheduler, "fetch_device", AsyncMock(return_value=device))
+    monkeypatch.setattr(
+        health_scheduler, "fetch_template", AsyncMock(return_value=_template_data())
+    )
+    monkeypatch.setattr(ex_service, "load_driver", AsyncMock(return_value="/tmp/driver"))
+    monkeypatch.setattr(ex_service, "get_driver_metadata", AsyncMock(return_value={}))
+
+    def _run(**kwargs):
+        reachable = kwargs["action"] == "status"
+        return {"success": True, "output": {"reachable": reachable}, "duration_ms": 1}
+
+    monkeypatch.setattr(ex_service, "execute_driver_method", MagicMock(side_effect=_run))
+
+    await fire_poll(TestSessionLocal, device_id, 60)
+
+    (status_run,) = await _status_runs(device_id)
+    async with TestSessionLocal() as db:
+        runs = (
+            (await db.execute(select(ExecutionRun).where(ExecutionRun.device_id == device_id)))
+            .scalars()
+            .all()
+        )
+        assert sorted((r.action, r.status) for r in runs) == [
+            ("login", "SUCCESS"),
+            ("logout", "SUCCESS"),
+            ("status", "SUCCESS"),
+        ]
+        row = await db.get(DeviceHealthStatus, device_id)
+        assert row.last_status == "HEALTHY"
+        assert row.consecutive_failures == 0
+        assert row.last_run_id == status_run.id
+
+
+@pytest.mark.asyncio
 async def test_fire_poll_status_reachable_false_stages_bad_news_then_recovery(monkeypatch):
     """At threshold - 1, an unreachable answer crosses the threshold (bad_news,
     OPS-POLL-11); a later reachable answer resets the count (recovery)."""

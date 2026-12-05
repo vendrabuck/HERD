@@ -1282,8 +1282,8 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	$(SUBMAKE) seed-nos && \
 	HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-five today,
-# in auth, common, cabling, execution, reservations, and inventory), each run
+# Postgres-live suites: every services/*/tests/*_live_pg.py (twenty-seven today,
+# in auth, common, cabling, execution, reservations, inventory, and secrets), each run
 # from its own service directory. They prove what the SQLite engine every unit
 # suite uses cannot: advisory locks, row locks and SKIP LOCKED, native enum and
 # uuid columns, collation, VARCHAR width. It began (issue #572) as the ADR 0011
@@ -1371,6 +1371,10 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # health poll picks them up), creates and drops a trigger that fires only for its
 # own rows, asserts every row of those tables it does not own unchanged, and
 # deletes its own and its seeded rows in a finally each.
+# The secrets suite added for issue #1703 (the internal read by name for a name
+# no create could store) needs the migrated secrets schema and writes nothing: it
+# sends only lookups by name, each carrying a random tag, and one select that
+# PostgreSQL refuses.
 # The common suite added for issue #1348 (migration chain versus model parity)
 # writes nothing to the gate's database: for each service with an Alembic chain
 # it creates two databases of its own on the same server
@@ -1438,7 +1442,9 @@ _gate-pg-live-tests:
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly)
+		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly) && \
+	(cd services/secrets && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_secret_names_live_pg.py -v -p no:randomly)
 
 # Gate phase used by master and everything, run after test-e2e (issue #572):
 # proves the STACK, not just the directory, can authenticate against LDAP.

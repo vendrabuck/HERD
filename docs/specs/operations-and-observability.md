@@ -1289,9 +1289,12 @@ INV-POLL-3); the event in section 6.
   `output` (#1694). The run itself stays `SUCCESS` with that output (CFG-RUNSTATE-4). No
   stored output, text that is not JSON, JSON that is not an object, and an object with
   no `reachable` key in either place keep the run's verdict, so a driver that never
-  reports reachability is judged by the run alone. \
-  Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`, `_status_output_says_unreachable`, `SYSTEM_POLL_USER_ID`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_fire_poll_login_failure_marks_unreachable`, `test_fire_poll_status_success_marks_healthy`, `test_fire_poll_status_non_success_marks_degraded`, `test_fire_poll_logout_failure_does_not_mask_outcome`, `test_fire_poll_fetch_device_failure_marks_unreachable`, `test_fire_poll_driver_result_status_failure_marks_degraded`, `test_fire_poll_driver_result_login_failure_marks_unreachable`, `test_fire_poll_status_reachable_false_marks_degraded`, `test_fire_poll_status_falsy_reachable_fails_poll`, `test_fire_poll_status_without_falsy_reachable_stays_healthy`, `test_fire_poll_status_output_that_does_not_decode_stays_healthy`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
+  reports reachability is judged by the run alone. Only the `status` answer is read: a
+  `login` or `logout` answer holding a falsy `reachable` changes nothing. The reading is
+  one public predicate, `status_output_says_unreachable`, which the device check
+  applies too (OPS-HEALTH-9, #1702). \
+  Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`, `SYSTEM_POLL_USER_ID`); `services/execution/app/services/execution_service.py` (`status_output_says_unreachable`) \
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_status_output_says_unreachable_table`); `services/execution/tests/test_health_scheduler.py` (`test_fire_poll_login_failure_marks_unreachable`, `test_fire_poll_status_success_marks_healthy`, `test_fire_poll_status_non_success_marks_degraded`, `test_fire_poll_logout_failure_does_not_mask_outcome`, `test_fire_poll_fetch_device_failure_marks_unreachable`, `test_fire_poll_driver_result_status_failure_marks_degraded`, `test_fire_poll_driver_result_login_failure_marks_unreachable`, `test_fire_poll_status_reachable_false_marks_degraded`, `test_fire_poll_status_falsy_reachable_fails_poll`, `test_fire_poll_status_without_falsy_reachable_stays_healthy`, `test_fire_poll_status_output_that_does_not_decode_stays_healthy`, `test_fire_poll_reads_reachability_on_the_status_run_only`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
 - **OPS-POLL-8.** A failed poll adds one to `consecutive_failures` and a successful one
   resets it to zero; the row records the status, the last run id, and the poll time, and
   a missing row is created. \
@@ -1424,17 +1427,29 @@ check one device now, through the same login, status, and logout sequence a poll
   answers 200 with `status` `FAILED`, the login run's id, and the login run's `error`,
   and runs neither `status` nor `logout`. \
   Enforced in: `services/execution/app/routers/executions.py` (`device_check`) \
-  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_login_failure`); `services/execution/tests/test_router_direct.py` (`test_device_check_login_failure_short_circuits`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_login_failure_short_circuits`)
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_login_failure`, `test_device_check_login_failure_short_circuits_before_status`, `test_device_check_login_that_raises_short_circuits`); `services/execution/tests/test_router_direct.py` (`test_device_check_login_failure_short_circuits`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_login_failure_short_circuits`)
 - **OPS-HEALTH-9.** After a successful login the check runs `status` and then `logout`
-  and answers 200 with the status run's id, `status`, `output`, and `error`; the logout
-  run's outcome is not reported. \
-  Enforced in: `services/execution/app/routers/executions.py` (`device_check`) \
-  Pinned by: `services/execution/tests/test_router_direct.py` (`test_device_check_status_success_path`); `services/execution/tests/test_api_endpoints.py` (`test_device_check_success`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_success`)
+  and answers 200 with the status run's id and `output`, and a `status` and `error` that
+  are the check's verdict on the device; the logout run's outcome is not reported. The
+  verdict is the status run's own `status` and `error`, except when that run ended
+  `SUCCESS` and its stored output says the device is unreachable by the poll's reading
+  (OPS-POLL-7, the one predicate `status_output_says_unreachable`): then the answer is
+  `status` `FAILED` with the fixed `error` `device reported unreachable`, never the
+  driver's own text, while the run row stays `SUCCESS` with no error (#1702). A status
+  run that ended `FAILED` or `TIMEOUT` answers its own status and error even when its
+  output also says unreachable. A `POST /execute` or a retry of a `status` run reports
+  the run, not this verdict (CFG-RUNSTATE-4). The answer is taken from the status run
+  before `logout` runs, so no logout outcome changes it: a logout run that ends
+  `FAILED` or `TIMEOUT`, or whose sandbox call raises inside the service (finished as
+  `execution failed: <ClassName>`), leaves the same 200 answer. \
+  Enforced in: `services/execution/app/routers/executions.py` (`device_check`); `services/execution/app/services/execution_service.py` (`status_output_says_unreachable`, `STATUS_UNREACHABLE_ERROR`) \
+  Pinned by: `services/execution/tests/test_router_direct.py` (`test_device_check_status_success_path`, `test_device_check_unreachable_output_verdict`); `services/execution/tests/test_api_endpoints.py` (`test_device_check_success`, `test_device_check_verdict_follows_the_shared_predicate`, `test_device_check_status_run_that_failed_keeps_its_own_verdict`, `test_device_check_reads_reachability_on_the_status_run_only`, `test_device_check_answer_does_not_depend_on_logout`); `services/execution/tests/test_router_endpoints.py` (`test_device_check_success`); `tests/integration/test_device_check_internal_fetch.py` (`test_device_check_answers_failed_when_status_says_unreachable`)
 - **OPS-HEALTH-10.** The check writes only execution run rows, one per action it ran,
-  with no reservation; it neither reads nor writes the device's health status row, so
-  the badge and the poll schedule do not change, and it stages no event. \
+  with no reservation; it writes nothing to the device's health status row, so the
+  badge and the poll schedule do not change, and it stages no event; a `FAILED`
+  verdict from an unreachable answer (OPS-HEALTH-9) is not a failed poll. \
   Enforced in: `services/execution/app/routers/executions.py` (`device_check`) \
-  Pinned by: none
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_device_check_writes_no_health_row_and_stages_no_event`)
 
 **Out of scope.** Health history: each poll's driver runs are the history
 (`device-configuration.md`).
@@ -1465,13 +1480,21 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   accepted one, and every reveal of the stored secret then answered 500 (a value) or
   returned a changed key (U+FFFD in place of the surrogate). Other non-ASCII text, a
   character outside the BMP, and a NUL in a value are stored and returned unchanged. A
-  `name` holding a NUL character, which a PostgreSQL text column does not store, is
-  refused with the shared 422, one `value_error` item at `["body", "name"]` with the
-  message `Value error, name must not contain a NUL character`, and nothing is stored;
-  by decision every other character of a name, another control character included, is
-  stored. \
-  Enforced in: `services/secrets/app/routers/secrets.py` (`create_secret`); `services/secrets/app/schemas/secret.py` (`SecretCreate`, `SecretResponse`, `NAME_NUL_REFUSAL`); `services/common/herd_common/validation_errors.py` (`RefuseLoneSurrogates`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_admin_create_returns_metadata_only`, `test_empty_data_is_422`, `test_non_admin_cannot_create`, `test_admin_create_refuses_a_nul_in_the_name_and_stores_nothing`, `test_admin_create_stores_a_name_with_another_control_character`); `services/secrets/tests/test_unencodable_data.py` (`test_a_create_holding_a_lone_surrogate_is_422_and_stores_nothing`, `test_honest_data_sent_escaped_round_trips_exactly`); `tests/integration/test_secrets_flow.py` (`test_a_lone_surrogate_in_data_is_refused_and_nothing_is_stored`)
+  `name` holding a control character, Unicode category `Cc` (U+0000 to U+001F, U+007F,
+  U+0080 to U+009F: NUL, tab, LF, CR, ESC, DEL, and the C1 characters among them), or
+  the line or paragraph separator U+2028 or U+2029 (categories `Zl` and `Zp`), anywhere
+  in the name, is refused with the shared 422, one `value_error` item at `["body",
+  "name"]` with the message `Value error, name must not contain a control character`,
+  which never carries the name, and nothing is stored. One rule, `name_problem`, decides
+  this for both creates, before the reserved prefix (OPS-SECRET-20) and the managed
+  shape (OPS-SECRET-22) are judged. Format characters (`Cf`, such as U+200B and U+FEFF),
+  U+0020, U+00A0, U+2027, U+202A, and characters outside the BMP are stored. By
+  decision (issue #1703): before it only NUL was refused, which a PostgreSQL text column
+  does not store. A row stored before the rule may hold such a name (never a NUL); it is
+  listed, read, revealed, updated, and deleted by id as before, since no response shape
+  applies the rule, and the internal read by name does not find it (OPS-SECRET-9). \
+  Enforced in: `services/secrets/app/routers/secrets.py` (`create_secret`); `services/secrets/app/schemas/secret.py` (`SecretCreate`, `SecretResponse`, `name_problem`, `REFUSED_NAME_CATEGORIES`, `NAME_CONTROL_CHARACTER_REFUSAL`, `NAME_MAX_LENGTH`); `services/common/herd_common/validation_errors.py` (`RefuseLoneSurrogates`) \
+  Pinned by: `services/secrets/tests/test_api.py` (`test_admin_create_returns_metadata_only`, `test_empty_data_is_422`, `test_non_admin_cannot_create`); `services/secrets/tests/test_secret_names.py` (`test_the_rule_refuses_exactly_the_control_characters_and_the_two_separators`, `test_the_rule_finds_a_refused_character_anywhere_in_a_name`, `test_the_rule_allows_the_neighbors_format_characters_and_wide_characters`, `test_the_name_limit_is_the_columns_width`, `test_the_admin_create_refuses_a_control_character_and_stores_nothing`, `test_the_admin_create_refuses_a_name_that_is_only_a_refused_character`, `test_the_admin_create_refuses_a_control_character_before_the_reserved_prefix`, `test_both_creates_store_an_allowed_character_and_the_name_is_found`, `test_a_stored_name_the_rule_now_refuses_works_on_every_admin_route_by_id`, `test_a_managed_stored_name_the_rule_now_refuses_works_on_the_internal_routes`); `services/secrets/tests/test_unencodable_data.py` (`test_a_create_holding_a_lone_surrogate_is_422_and_stores_nothing`, `test_honest_data_sent_escaped_round_trips_exactly`); `tests/integration/test_secrets_flow.py` (`test_a_lone_surrogate_in_data_is_refused_and_nothing_is_stored`, `test_a_name_with_a_control_character_is_refused_and_nothing_is_stored`)
 - **OPS-SECRET-2.** A taken name is 409 `A secret with this name already exists`. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`create_secret`) \
   Pinned by: `services/secrets/tests/test_api.py` (`test_duplicate_name_is_409`); `services/secrets/tests/test_routers_direct.py` (`test_create_secret_direct_duplicate_name_is_409`)
@@ -1502,9 +1525,25 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   Enforced in: `services/secrets/app/routers/secrets.py` (`reveal_secret`) \
   Pinned by: `services/secrets/tests/test_api.py` (`test_view_grant_sees_metadata_but_reveal_is_403`); `services/secrets/tests/test_routers_direct.py` (`test_reveal_secret_direct_no_grant_is_404`, `test_reveal_secret_direct_view_only_is_403`)
 - **OPS-SECRET-9.** The internal reveal by id or by exact name answers the plaintext to a
-  caller with the internal token, and 404 `Secret not found` for an unknown one. \
-  Enforced in: `services/secrets/app/routers/internal.py` (`internal_reveal_by_id`, `internal_reveal_by_name`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_internal_reveal_by_id`, `test_internal_reveal_by_name`, `test_internal_unknown_secret_is_404`); `tests/integration/test_secrets_flow.py` (`test_internal_token_retrieval`)
+  caller with the internal token, and 404 `Secret not found` for an unknown one. The
+  read by name answers that 404 without a query for every name no create could have
+  stored (`could_be_stored`): one the rule of OPS-SECRET-1 refuses, one longer than 255
+  characters (the column's width), or one holding a lone surrogate (which the shared
+  body check refuses in every create; the server decodes a path's bytes with
+  replacement characters, so one arrives only through a direct call). The one exception
+  is the empty name: `/internal/secrets/by-name//value` has no segment for the name, so
+  it matches no route and the framework answers its own 404 `{"detail": "Not Found"}`
+  before the token is checked. The name is the
+  path segment after the ASGI server percent-decodes it, so `%00` is a NUL. Before
+  issue #1703 a NUL reached PostgreSQL, which refuses it in a bound text value
+  (SQLSTATE 22021), and the read answered 500. By decision (issue #1703), a row stored
+  before the rule of OPS-SECRET-1 whose name that rule now refuses is not found by name;
+  it is read by id. A stored name that holds `/` does not match the route either (the
+  name is one path segment, however the slash is written), and the framework answers its
+  own 404 `{"detail": "Not Found"}`, so such a row is reached by id only. The token is
+  still checked first (OPS-SECRET-24) wherever the route matches. \
+  Enforced in: `services/secrets/app/routers/internal.py` (`internal_reveal_by_id`, `internal_reveal_by_name`); `services/secrets/app/schemas/secret.py` (`could_be_stored`, `name_problem`, `NAME_MAX_LENGTH`) \
+  Pinned by: `services/secrets/tests/test_api.py` (`test_internal_reveal_by_id`, `test_internal_reveal_by_name`, `test_internal_unknown_secret_is_404`); `services/secrets/tests/test_secret_names.py` (`test_could_be_stored_holds_the_field_bounds_and_the_body_check`, `test_the_read_by_name_answers_404_for_a_control_character_without_a_query`, `test_the_read_by_name_answers_404_for_a_name_that_is_only_a_refused_character`, `test_the_empty_name_matches_no_by_name_route_and_is_404_before_the_token`, `test_a_stored_name_holding_a_slash_is_not_found_by_name_and_is_read_by_id`, `test_the_read_by_name_answers_404_for_a_name_past_the_limit_without_a_query`, `test_the_read_by_name_finds_a_stored_name_up_to_the_limit`, `test_the_read_by_name_queries_for_an_unknown_name_it_could_store`, `test_the_read_by_name_without_the_token_is_403_for_an_unstorable_name`, `test_the_read_by_name_handler_never_queries_for_an_unstorable_name`, `test_a_stored_name_the_rule_now_refuses_is_not_found_by_name`); `services/secrets/tests/test_secret_names_live_pg.py` (`test_a_refused_character_is_the_ordinary_404_with_no_query`, `test_a_name_past_the_column_is_the_ordinary_404_with_no_query`, `test_a_storable_unknown_name_is_the_ordinary_404_from_a_query`, `test_postgres_refuses_a_nul_in_the_routes_select`); `tests/integration/test_secrets_flow.py` (`test_internal_token_retrieval`, `test_the_read_by_name_answers_404_for_a_name_no_create_could_store`)
 - **OPS-SECRET-10.** A missing, empty, or wrong internal token is 403 `Invalid internal
   token`, checked before any lookup. \
   Enforced in: `services/secrets/app/routers/internal.py` (`_check_internal_token`) \
@@ -1622,8 +1661,9 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   The secret must have its manager's shape, one row per manager: for `integration` a
   name that starts with `webhook-signing-key-` (exactly and case sensitively; the prefix
   alone is accepted), the type `token`, and `data` with exactly the one key `hmac_key`.
-  A name holding a NUL character is refused as on the admin create (OPS-SECRET-1),
-  before the shape is judged. A mismatch is the shared 422, one `value_error` item at `["body"]` whose message is
+  A name holding a character the rule of OPS-SECRET-1 refuses is refused as on the
+  admin create, before the shape is judged: the one item at `["body", "name"]`, even
+  after a valid prefix, and alone when the character also breaks the prefix. A mismatch is the shared 422, one `value_error` item at `["body"]` whose message is
   fixed text naming the first part that differs (`Value error, name does not start with
   the prefix of the managing service's secrets`, `Value error, type is not the type of
   the managing service's secrets`, or `Value error, data does not hold exactly the keys
@@ -1633,7 +1673,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   existing row, managed or not, keeps its data and its manager: nothing is overwritten
   or adopted. Issue #1650. \
   Enforced in: `services/secrets/app/routers/internal.py` (`internal_create_managed`); `services/secrets/app/schemas/secret.py` (`InternalSecretCreate`); `services/secrets/app/services/managed.py` (`MANAGED_SECRET_SHAPES`, `shape_refusal`) \
-  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_stores_a_managed_secret`, `test_internal_create_accepts_only_a_listed_manager_and_never_echoes_it`, `test_internal_create_without_a_manager_is_422`, `test_internal_create_on_a_taken_name_is_409_and_neither_overwrites_nor_adopts`, `test_internal_create_accepts_a_name_that_starts_with_the_managers_prefix`, `test_internal_create_refuses_a_name_without_the_managers_prefix`, `test_internal_create_refuses_any_type_but_the_managers`, `test_internal_create_refuses_data_without_exactly_the_managers_keys`, `test_internal_create_refuses_a_nul_in_the_name`); `services/secrets/tests/test_managed_by_migration.py` (`test_the_prefix_is_the_one_the_integration_service_names_its_keys_with`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_create_managed_direct_records_the_manager`, `test_internal_create_managed_direct_taken_name_is_409`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`)
+  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_stores_a_managed_secret`, `test_internal_create_accepts_only_a_listed_manager_and_never_echoes_it`, `test_internal_create_without_a_manager_is_422`, `test_internal_create_on_a_taken_name_is_409_and_neither_overwrites_nor_adopts`, `test_internal_create_accepts_a_name_that_starts_with_the_managers_prefix`, `test_internal_create_refuses_a_name_without_the_managers_prefix`, `test_internal_create_refuses_any_type_but_the_managers`, `test_internal_create_refuses_data_without_exactly_the_managers_keys`); `services/secrets/tests/test_secret_names.py` (`test_the_internal_create_refuses_a_control_character_before_the_shape`, `test_both_creates_store_an_allowed_character_and_the_name_is_found`); `services/secrets/tests/test_managed_by_migration.py` (`test_the_prefix_is_the_one_the_integration_service_names_its_keys_with`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_create_managed_direct_records_the_manager`, `test_internal_create_managed_direct_taken_name_is_409`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`)
 - **OPS-SECRET-23.** `DELETE /internal/secrets/{secret_id}?managed_by=<name>` removes a
   secret for the service that manages it: a missing or unlisted `managed_by` is the
   shared 422; an unknown id is 404 `Secret not found`; a secret that is unmanaged, or
@@ -2438,10 +2478,11 @@ IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 | 503 | `Failed to fetch device: <reason>`, `Failed to fetch template: <reason>` (HERD-authored reason: an upstream status, `unreachable (<ClassName>)`, a malformed body, or a class name) | a device check when inventory cannot answer, or answers a body that is not a JSON object | OPS-HEALTH-7 |
 | 409 | `{"error": "device_has_no_driver", "message"}` | a device check on a device with no driver | OPS-HEALTH-7 |
 | 422 | validation list | a secret body outside the schema, an empty `data`, a lone surrogate in a `data` key or value | OPS-SECRET-1, OPS-SECRET-11 |
+| 422 | validation list, `Value error, name must not contain a control character` | a secret create whose name holds a `Cc` character, U+2028, or U+2029 | OPS-SECRET-1, OPS-SECRET-22 |
 | 422 | validation list, `Value error, name starts with a prefix reserved for service-managed secrets` | an admin create whose name starts with a managing service's prefix | OPS-SECRET-20 |
 | 422 | validation list, one fixed `value_error` message | an internal create whose name, type, or `data` keys are not its manager's | OPS-SECRET-22 |
 | 409 | `A secret with this name already exists` | a taken secret name | OPS-SECRET-2 |
-| 404 | `Secret not found` | an unknown secret id or name, or a non-admin with no grant | OPS-SECRET-6, OPS-SECRET-8, OPS-SECRET-9, OPS-SECRET-12 |
+| 404 | `Secret not found` | an unknown secret id or name (a name no create could store included, answered without a query), or a non-admin with no grant | OPS-SECRET-6, OPS-SECRET-8, OPS-SECRET-9, OPS-SECRET-12 |
 | 403 | `manage permission required` | reveal by a holder of `view` only | OPS-SECRET-8 |
 | 403 | `Invalid internal token` | a secrets internal route without the right token | OPS-SECRET-10 |
 | 409 | `{"error": "secret_in_use", "hypervisor_ids", "hypervisor_names"}` | deleting a secret a hypervisor references, through the admin or the internal delete | OPS-SECRET-13, OPS-SECRET-23 |
@@ -2675,5 +2716,4 @@ None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REP
 - OPS-SET-9: settings read once at import.
 - OPS-OUTBOX-14: the relay does not republish an acknowledged event.
 - OPS-NATS-13: JetStream store durability under `make prod`.
-- OPS-HEALTH-10: the device check writes no health status row and stages no event.
 - OPS-NATS-15: reservations' declaration of `HERD_RESERVATIONS`.
