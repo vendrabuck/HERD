@@ -934,8 +934,8 @@ async def test_fetch_context_memoizes_device_and_config_fetches():
     boom = AsyncMock(side_effect=TransientUpstreamError("503"))
 
     with (
-        patch("app.services.nats_consumer._fetch_device", new=fetch_device),
-        patch("app.services.nats_consumer._fetch_latest_config", new=fetch_config),
+        patch("app.services.wiring.upstream._fetch_device", new=fetch_device),
+        patch("app.services.wiring.upstream._fetch_latest_config", new=fetch_config),
     ):
         ctx = _FetchContext(None)
         assert await ctx.get_device("dev-1") == device
@@ -947,7 +947,7 @@ async def test_fetch_context_memoizes_device_and_config_fetches():
         await ctx.get_latest_config("dev-1")
         assert fetch_config.await_count == 1
 
-    with patch("app.services.nats_consumer._fetch_device", new=boom):
+    with patch("app.services.wiring.upstream._fetch_device", new=boom):
         ctx = _FetchContext(None)
         with pytest.raises(TransientUpstreamError):
             await ctx.get_device("dev-3")
@@ -981,7 +981,7 @@ async def test_fetch_context_caches_answers_and_never_remembers_a_failure(getter
             raise TransientUpstreamError(f"{fetcher} {key}: upstream 503")
         return record
 
-    with patch(f"app.services.nats_consumer.{fetcher}", new=AsyncMock(side_effect=_fetch)):
+    with patch(f"app.services.wiring.upstream.{fetcher}", new=AsyncMock(side_effect=_fetch)):
         ctx = _FetchContext(None)
         with pytest.raises(TransientUpstreamError):
             await getattr(ctx, getter)("k")
@@ -1012,7 +1012,7 @@ async def test_release_pass_reads_remember_a_failure_for_that_view_only(getter, 
             raise TransientUpstreamError(f"{fetcher} {key}: upstream 503")
         return record
 
-    with patch(f"app.services.nats_consumer.{fetcher}", new=AsyncMock(side_effect=_fetch)):
+    with patch(f"app.services.wiring.upstream.{fetcher}", new=AsyncMock(side_effect=_fetch)):
         ctx = _FetchContext(None)
         view = _ReleasePassReads(ctx)
         with pytest.raises(TransientUpstreamError) as first:
@@ -1044,7 +1044,7 @@ async def test_release_pass_reads_do_not_remember_other_exceptions():
     from app.services.nats_consumer import _FetchContext, _ReleasePassReads
 
     fetch = AsyncMock(side_effect=[RuntimeError("not an upstream outage"), {"id": "d"}])
-    with patch("app.services.nats_consumer._fetch_device", new=fetch):
+    with patch("app.services.wiring.upstream._fetch_device", new=fetch):
         view = _ReleasePassReads(_FetchContext(None))
         with pytest.raises(RuntimeError):
             await view.get_device("d")

@@ -89,6 +89,10 @@
       "/devices/resolve-by-name"
     ],
     [
+      "POST",
+      "/devices/status/batch"
+    ],
+    [
       "DELETE",
       "/devices/{device_id}"
     ],
@@ -722,6 +726,28 @@
       "properties": {},
       "required": [],
       "type": "string"
+    },
+    "DeviceStatusBatchRequest": {
+      "properties": {
+        "device_ids": "array",
+        "status": "#/components/schemas/DeviceStatus"
+      },
+      "required": [
+        "device_ids",
+        "status"
+      ],
+      "type": "object"
+    },
+    "DeviceStatusBatchResponse": {
+      "properties": {
+        "device_ids": "array",
+        "status": "#/components/schemas/DeviceStatus"
+      },
+      "required": [
+        "device_ids",
+        "status"
+      ],
+      "type": "object"
     },
     "DeviceStatusUpdate": {
       "properties": {

@@ -36,6 +36,7 @@ from app.services.inventory_service import (
     get_devices_by_ids,
     list_devices,
     set_device_status,
+    set_device_statuses,
     update_device,
 )
 
@@ -107,6 +108,28 @@ class InternalDeviceBatchRequest(BaseModel):
     """
 
     device_ids: list[uuid.UUID] = Field(max_length=DEVICE_BATCH_MAX_IDS)
+
+
+class DeviceStatusBatchRequest(BaseModel):
+    """Body for POST /devices/status/batch (issue #1351).
+
+    The cap is the read batches' DEVICE_BATCH_MAX_IDS (500). The largest set the one
+    caller sends is a reservation's device set: at most 200 booked devices
+    (reservations' `ReservationCreate.device_ids`) plus one instance device for each
+    of at most 50 dynamic requests, so 250; sharing the read cap means the write never
+    refuses a set the read batch accepts. A longer raw list answers 422 before
+    deduplication, so the bound is deterministic for the caller.
+    """
+
+    device_ids: list[uuid.UUID] = Field(min_length=1, max_length=DEVICE_BATCH_MAX_IDS)
+    status: DeviceStatus
+
+
+class DeviceStatusBatchResponse(BaseModel):
+    """The distinct ids now at `status`, sorted."""
+
+    status: DeviceStatus
+    device_ids: list[uuid.UUID]
 
 
 class InternalDeviceBatchEntry(BaseModel):
@@ -577,7 +600,14 @@ async def update_device_status_internal(
     db: AsyncSession = Depends(get_db),
     x_internal_token: str = Header(...),
 ):
-    """Update device status. Internal service-to-service endpoint, guarded by token."""
+    """Update one device's status. Internal service-to-service endpoint, guarded by token.
+
+    No HERD service of this release calls it: reservations writes every hold through
+    `POST /devices/status/batch` (issue #1351). It is kept for one release so a
+    reservations of the previous release keeps working against this inventory while
+    an upgrade recreates the two services one after the other, and is to be removed in
+    the release after this one (INV-STATUS-5).
+    """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
     # Test-only fault-injection seam (issue #214). Double-gated: active only when
@@ -596,3 +626,41 @@ async def update_device_status_internal(
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
     return _device_to_response(device)
+
+
+@router.post("/devices/status/batch", response_model=DeviceStatusBatchResponse)
+async def update_device_statuses_batch_internal(
+    body: DeviceStatusBatchRequest,
+    db: AsyncSession = Depends(get_db),
+    x_internal_token: str = Header(...),
+):
+    """Set many devices' status in one transaction, all or nothing (issue #1351).
+    Internal service-to-service endpoint, guarded by token like the per-device route
+    (INV-INT-1).
+
+    Reservations writes every device hold with it, one call per transition. Ids are
+    deduplicated. If any listed id has no device, nothing is written and the answer
+    is 404 with `{"error": "devices_not_found", "device_ids": [...]}` naming every
+    such id, so a caller releasing devices can drop them and send the rest. The same
+    status sent again changes nothing, so a retry after an unknown outcome is safe.
+    """
+    if not internal_token_matches(x_internal_token, settings.internal_api_token):
+        raise HTTPException(status_code=403, detail="Invalid internal token")
+    ids = list(dict.fromkeys(body.device_ids))
+    # The per-device route's test-only fault seam (issue #214, INV-STATUS-6), for the
+    # batch as a whole: a batch holding a sentinel-named device is refused with 503
+    # and writes nothing. The name read runs only while HERD_FAULT_INJECTION is on.
+    if _fault_injection_enabled():
+        names = (await db.execute(select(Device.name).where(Device.id.in_(ids)))).scalars()
+        if any(_FAULT_STATUS_SENTINEL in (name or "") for name in names):
+            raise HTTPException(
+                status_code=503,
+                detail="fault injection: simulated inventory status-update failure",
+            )
+    missing = await set_device_statuses(db, ids, body.status)
+    if missing:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "devices_not_found", "device_ids": sorted(str(d) for d in missing)},
+        )
+    return DeviceStatusBatchResponse(status=body.status, device_ids=sorted(ids, key=str))
