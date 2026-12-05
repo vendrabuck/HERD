@@ -3,11 +3,13 @@
 Covers the resource-limit policy (parent-side pair building from settings, the
 child-side apply with its 0-means-unlimited skip and setrlimit failure swallow,
 and the env var that carries the policy to the child), the pip-install exception
-branch, the non-JSON-stdout-on-success fallback, and _read_transcript (missing
+branch, an exit 0 whose answer is empty or not JSON (a failed run since issue
+#1701), and _read_transcript (missing
 file, malformed line skip, OSError on read).
 """
 
 import json
+import logging
 import os
 import tempfile
 
@@ -165,22 +167,96 @@ def test_pip_install_exception_swallowed(monkeypatch):
     assert result["success"] is True
 
 
-# --- non-JSON stdout on returncode 0 (lines 243-244) ---
+# --- an exit 0 without one JSON document is a failed run (issue #1701) ---
 
 
-def test_success_with_non_json_stdout_wraps_raw_output(monkeypatch):
-    """A returncode-0 child whose stdout is not JSON yields {'raw_output': ...}."""
-    driver_dir = _make_driver_dir(VALID_DRIVER)
-
+def _exit_zero(stdout: str, stderr: str):
     class _Done:
         returncode = 0
-        stdout = "this is not json"
-        stderr = ""
 
-    monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: _Done())
+    _Done.stdout = stdout
+    _Done.stderr = stderr
+    return _Done()
+
+
+def test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run(monkeypatch, caplog):
+    """A returncode-0 child whose stdout is not one JSON document is a failed run
+    with the fixed ANSWER_UNPARSABLE_ERROR and no output; the answer text is in
+    one log line's message only, and the child's stderr rides on the `stderr`
+    key for the caller to log. Before issue #1701 this was a success whose
+    output was {"raw_output": <stdout>}."""
+    driver_dir = _make_driver_dir(VALID_DRIVER)
+    done = _exit_zero("this is not json from 10.9.9.9", "a warning\n")
+    monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: done)
+    with caplog.at_level(logging.ERROR, logger="app.services.driver_sandbox"):
+        result = execute_driver_method(driver_dir, "login", {}, timeout=10)
+    result.pop("duration_ms")
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": "driver process exited 0 with an answer that is not JSON",
+        "stderr": "a warning\n",
+        "transcript": [],
+    }
+    messages = [r.getMessage() for r in caplog.records if r.name == "app.services.driver_sandbox"]
+    assert messages == [
+        "Driver child exited 0 with an answer that is not JSON: 'this is not json from 10.9.9.9'"
+    ]
+
+
+def test_the_logged_answer_is_cut_at_a_thousand_characters(monkeypatch, caplog):
+    """The log line keeps the first 1,000 characters of the answer."""
+    driver_dir = _make_driver_dir(VALID_DRIVER)
+    done = _exit_zero("x" * 999 + "yz", "")
+    monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: done)
+    with caplog.at_level(logging.ERROR, logger="app.services.driver_sandbox"):
+        result = execute_driver_method(driver_dir, "login", {}, timeout=10)
+    assert result["error"] == driver_sandbox.ANSWER_UNPARSABLE_ERROR
+    assert result["stderr"] is None
+    (record,) = [r for r in caplog.records if r.name == "app.services.driver_sandbox"]
+    assert record.getMessage().endswith(repr("x" * 999 + "y"))
+
+
+@pytest.mark.parametrize("stdout", ["", "  \n\n"], ids=["empty", "whitespace_only"])
+def test_exit_zero_with_no_answer_is_a_failed_run(monkeypatch, caplog, stdout):
+    """A returncode-0 child with nothing but whitespace on stdout is a failed run
+    with the fixed ANSWER_MISSING_ERROR and no output; nothing is logged here,
+    and the child's stderr rides on the `stderr` key."""
+    driver_dir = _make_driver_dir(VALID_DRIVER)
+    done = _exit_zero(stdout, "Traceback-free exit\n")
+    monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: done)
+    with caplog.at_level(logging.DEBUG, logger="app.services.driver_sandbox"):
+        result = execute_driver_method(driver_dir, "login", {}, timeout=10)
+    result.pop("duration_ms")
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": "driver process exited 0 without an answer",
+        "stderr": "Traceback-free exit\n",
+        "transcript": [],
+    }
+    assert [r for r in caplog.records if r.name == "app.services.driver_sandbox"] == []
+
+
+@pytest.mark.parametrize(
+    "stdout, output",
+    [
+        ('{"success": false}\n', {"success": False}),
+        ('"a string"\n', "a string"),
+        ("null\n", None),
+        ("[1, 2]\n", [1, 2]),
+    ],
+    ids=["object", "string", "null", "list"],
+)
+def test_exit_zero_with_one_json_document_of_any_type_is_its_answer(monkeypatch, stdout, output):
+    """Any one JSON document is the answer, whatever its type; judging its shape
+    is the readers' business (`driver_result_failed` and the rest)."""
+    driver_dir = _make_driver_dir(VALID_DRIVER)
+    monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: _exit_zero(stdout, ""))
     result = execute_driver_method(driver_dir, "login", {}, timeout=10)
     assert result["success"] is True
-    assert result["output"] == {"raw_output": "this is not json"}
+    assert result["error"] is None
+    assert result["output"] == output
 
 
 # --- stderr no longer conflated with error on a clean exit (issue #394) ---

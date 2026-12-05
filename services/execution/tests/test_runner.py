@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from tests._stray_output_cases import RUNNER_CASES, driver_source
+
 RUNNER_PATH = str(Path(__file__).resolve().parent.parent / "app" / "services" / "_runner.py")
+
+# Every test here makes its temporary files in a root of its own, which must hold no
+# leftovers when it ends (conftest.py).
+pytestmark = pytest.mark.usefixtures("private_temp_root")
 
 
 def _make_driver_dir(driver_code: str) -> tempfile.TemporaryDirectory:
@@ -207,80 +213,54 @@ def test_runner_main_insufficient_args():
     assert exc_info.value.code == 1
 
 
-def test_runner_main_login():
-    """main() loads the driver, calls login, and prints JSON output."""
+def _run_main(argv: list[str]):
+    """Call main() in process with argv and return its answer, the value the
+    child would write to the answer channel. Nothing is claimed or redirected:
+    main() itself writes nothing to stdout (issue #1701)."""
     from app.services._runner import main
 
+    old_argv = sys.argv
+    sys.argv = argv
+    try:
+        return main()
+    finally:
+        sys.argv = old_argv
+
+
+def test_runner_main_login(capsys):
+    """main() loads the driver, calls login, and returns its answer without
+    writing anything to stdout itself."""
     tmpdir = _make_driver_dir(BASIC_DRIVER)
     with tmpdir:
         ctx_file = Path(tmpdir.name) / "context.json"
         ctx_file.write_text(json.dumps({"device_id": "d1"}))
-        sys.argv = ["_runner.py", tmpdir.name, "login", str(ctx_file)]
-        # Capture stdout
-        import io
-
-        captured = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = captured
-        try:
-            main()
-        finally:
-            sys.stdout = old_stdout
-        output = json.loads(captured.getvalue())
-        assert output["success"] is True
-        assert output["message"] == "logged in"
+        answer = _run_main(["_runner.py", tmpdir.name, "login", str(ctx_file)])
+    assert answer == {"success": True, "message": "logged in"}
+    assert capsys.readouterr().out == ""
 
 
 def test_runner_main_connect_ports():
     """main() passes method_kwargs to connect_ports."""
-    from app.services._runner import main
-
     tmpdir = _make_driver_dir(BASIC_DRIVER)
     with tmpdir:
         ctx_file = Path(tmpdir.name) / "context.json"
         ctx_file.write_text(json.dumps({}))
         kwargs_file = Path(tmpdir.name) / "kwargs.json"
         kwargs_file.write_text(json.dumps({"port_a": "0/1/1", "port_b": "0/1/2"}))
-        sys.argv = [
-            "_runner.py",
-            tmpdir.name,
-            "connect_ports",
-            str(ctx_file),
-            str(kwargs_file),
-        ]
-        import io
-
-        captured = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = captured
-        try:
-            main()
-        finally:
-            sys.stdout = old_stdout
-        output = json.loads(captured.getvalue())
-        assert output["connected"] == ["0/1/1", "0/1/2"]
+        answer = _run_main(
+            ["_runner.py", tmpdir.name, "connect_ports", str(ctx_file), str(kwargs_file)]
+        )
+    assert answer == {"connected": ["0/1/1", "0/1/2"]}
 
 
 def test_runner_main_status_no_ports():
     """main() calls status without port args."""
-    from app.services._runner import main
-
     tmpdir = _make_driver_dir(BASIC_DRIVER)
     with tmpdir:
         ctx_file = Path(tmpdir.name) / "context.json"
         ctx_file.write_text(json.dumps({}))
-        sys.argv = ["_runner.py", tmpdir.name, "status", str(ctx_file)]
-        import io
-
-        captured = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = captured
-        try:
-            main()
-        finally:
-            sys.stdout = old_stdout
-        output = json.loads(captured.getvalue())
-        assert output["reachable"] is True
+        answer = _run_main(["_runner.py", tmpdir.name, "status", str(ctx_file)])
+    assert answer == {"reachable": True}
 
 
 def test_runner_main_l2_add_to_vlan():
@@ -292,50 +272,19 @@ class Driver:
     def add_to_vlan(self, port, vlan_id, tag="tagged"):
         return {"port": port, "vlan_id": vlan_id, "tag": tag}
 """
-    from app.services._runner import main
-
     tmpdir = _make_driver_dir(l2_driver)
     with tmpdir:
         ctx_file = Path(tmpdir.name) / "context.json"
         ctx_file.write_text(json.dumps({}))
         kwargs_file = Path(tmpdir.name) / "kwargs.json"
         kwargs_file.write_text(json.dumps({"port": "eth1", "vlan_id": 100, "tag": "tagged"}))
-        sys.argv = ["_runner.py", tmpdir.name, "add_to_vlan", str(ctx_file), str(kwargs_file)]
-        import io
-
-        captured = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = captured
-        try:
-            main()
-        finally:
-            sys.stdout = old_stdout
-        output = json.loads(captured.getvalue())
-        assert output["port"] == "eth1"
-        assert output["vlan_id"] == 100
-        assert output["tag"] == "tagged"
+        answer = _run_main(
+            ["_runner.py", tmpdir.name, "add_to_vlan", str(ctx_file), str(kwargs_file)]
+        )
+    assert answer == {"port": "eth1", "vlan_id": 100, "tag": "tagged"}
 
 
 # --- __config_schema__ sentinel (_runner.py 58-65) ---
-
-
-def _run_main_capture_stdout(argv: list[str]) -> str:
-    """Call main() with argv, returning captured stdout."""
-    import io
-
-    from app.services._runner import main
-
-    captured = io.StringIO()
-    old_stdout = sys.stdout
-    old_argv = sys.argv
-    sys.stdout = captured
-    sys.argv = argv
-    try:
-        main()
-    finally:
-        sys.stdout = old_stdout
-        sys.argv = old_argv
-    return captured.getvalue()
 
 
 def test_runner_config_schema_returns_published_schema():
@@ -354,10 +303,7 @@ class Driver:
     with tmpdir:
         ctx_file = Path(tmpdir.name) / "context.json"
         ctx_file.write_text(json.dumps({}))
-        out = _run_main_capture_stdout(
-            ["_runner.py", tmpdir.name, "__config_schema__", str(ctx_file)]
-        )
-    result = json.loads(out)
+        result = _run_main(["_runner.py", tmpdir.name, "__config_schema__", str(ctx_file)])
     assert result["has_schema"] is True
     assert result["schema"]["properties"]["commands"]["type"] == "array"
 
@@ -369,34 +315,501 @@ def test_runner_config_schema_absent_returns_no_schema():
     with tmpdir:
         ctx_file = Path(tmpdir.name) / "context.json"
         ctx_file.write_text(json.dumps({}))
-        out = _run_main_capture_stdout(
-            ["_runner.py", tmpdir.name, "__config_schema__", str(ctx_file)]
-        )
-    result = json.loads(out)
+        result = _run_main(["_runner.py", tmpdir.name, "__config_schema__", str(ctx_file)])
     assert result["has_schema"] is False
     assert result["schema"] is None
 
 
-# --- __main__ guard error handling (_runner.py 82-86) ---
+# --- the answer channel and the failure line, in a real child (issue #1701) ---
+
+# A rich answer, so "equal" means equal: nested, falsy values, every JSON type.
+ANSWER = {
+    "success": False,
+    "reachable": False,
+    "error": "device refused",
+    "instance_ref": "inst-1",
+    "items": [1, "two", None, 3.5, {"nested": True}],
+}
 
 
-def test_runner_main_guard_prints_error_and_exits_one(capsys):
-    """Executing the module as __main__ with a driver that raises sends the error
-    text to stderr and exits 1. Run via runpy so the in-process coverage run
-    credits the if __name__ == '__main__' try/except block."""
-    import runpy
-
-    tmpdir = _make_driver_dir(FAILING_DRIVER)
+def _run_driver(driver_code: str, action: str, timeout: int = 60):
+    """Run `action` of `driver_code` through the runner in a real child."""
+    tmpdir = _make_driver_dir(driver_code)
     with tmpdir:
         ctx_file = Path(tmpdir.name) / "context.json"
-        ctx_file.write_text(json.dumps({}))
-        old_argv = sys.argv
-        sys.argv = ["_runner.py", tmpdir.name, "login", str(ctx_file)]
+        ctx_file.write_text("{}")
+        return _run_runner([tmpdir.name, action, str(ctx_file)], timeout=timeout)
+
+
+def _failure_line(stderr: str):
+    """What the parent reads from a failed child's stderr."""
+    from app.services.driver_sandbox import _parse_driver_exception
+
+    return _parse_driver_exception(stderr)
+
+
+def test_runner_main_guard_prints_error_and_exits_one():
+    """Run as the sandbox runs it, a driver that raises makes the child exit 1
+    with nothing on stdout and one JSON line {exception_class, message} as the
+    last non-empty line of stderr."""
+    result = _run_driver(FAILING_DRIVER, "login")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    last_line = result.stderr.strip().splitlines()[-1]
+    assert json.loads(last_line) == {"exception_class": "ValueError", "message": "Init failed"}
+
+
+@pytest.mark.parametrize("case", RUNNER_CASES, ids=lambda c: c.name)
+def test_stray_output_never_reaches_the_answer(case):
+    """Whatever the driver, a library, a thread, or a process it starts writes,
+    stdout holds exactly the encoded answer and nothing else, and the stray
+    text is on stderr exactly when the case keeps it (`StrayCase.kept`)."""
+    result = _run_driver(driver_source(case, {"login": ANSWER}), "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout == json.dumps(ANSWER) + "\n"
+    assert json.loads(result.stdout) == ANSWER
+    assert case.marker not in result.stdout
+    assert (case.marker in result.stderr) is case.kept
+
+
+@pytest.mark.parametrize("case", RUNNER_CASES, ids=lambda c: c.name)
+def test_stray_output_then_a_raise_leaves_the_failure_line_last(case):
+    """A driver that writes stray text and then raises: the child exits 1, stdout
+    is empty, and the parent's last-line parse still finds the runner's line.
+    This holds for a thread that would write once the main thread is done and
+    for text left without a newline, because the failure line starts on a line
+    of its own and the process ends right after it. Text still in a Python
+    stream's buffer is flushed ahead of the line, so the log keeps it; the text
+    a case keeps is the same as when its method returns."""
+    result = _run_driver(driver_source(case, {}, raises=("login",)), "login")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert _failure_line(result.stderr) == ("ValueError", "raised after stray output")
+    assert (case.marker in result.stderr) is case.kept
+
+
+ATEXIT_PRINTING_DRIVER = """
+import atexit
+atexit.register(lambda: print("STRAY-atexit"))
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        return {"ok": True}
+    def logout(self):
+        raise ValueError("raised after registering a handler")
+"""
+
+
+def test_an_exit_callback_that_prints_comes_before_the_failure_line():
+    """The runner runs the exit callbacks, then writes the failure line, then
+    ends: a handler the driver registered with atexit runs once, and its text
+    is on stderr ahead of the line, never after it."""
+    result = _run_driver(ATEXIT_PRINTING_DRIVER, "logout")
+    assert result.returncode == 1
+    assert _failure_line(result.stderr) == ("ValueError", "raised after registering a handler")
+    assert result.stderr.count("STRAY-atexit") == 1
+    assert result.stderr.index("STRAY-atexit") < result.stderr.index('{"exception_class"')
+
+
+def test_an_exit_callback_runs_once_when_the_method_returns():
+    """On the success path the exit callbacks run too, once: their text is on
+    stderr and the answer is untouched."""
+    result = _run_driver(ATEXIT_PRINTING_DRIVER, "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout == '{"ok": true}\n'
+    assert result.stderr == "STRAY-atexit\n"
+
+
+def test_an_exit_callback_cannot_lose_the_answer():
+    """The answer is written, whole, before the exit callbacks run: a callback
+    that closes every descriptor above stderr (the answer descriptor among them)
+    cannot take it away."""
+    driver = """
+import atexit, os
+atexit.register(lambda: os.closerange(3, 65536))
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        return {"ok": True}
+"""
+    result = _run_driver(driver, "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout == '{"ok": true}\n'
+
+
+class _Escapes(BaseException):
+    """Raised by a stand-in step; a `BaseException`, so no `except Exception`
+    catches it."""
+
+
+def test_wind_down_runs_its_steps_in_order_whatever_each_raises(monkeypatch):
+    """`_wind_down` runs the exit callbacks, then one garbage collection, then
+    flushes the streams. Should anything escape the callbacks or the collection
+    (a `BaseException` included), it is suppressed and the next step still runs,
+    so the runner goes on to its failure line and its exit. Every step is a
+    stand-in: the test process's own exit hooks and garbage are left alone."""
+    import gc
+
+    from app.services import _runner
+
+    steps = []
+
+    class _Recorder:
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            steps.append("flush")
+
+    def _step(name):
+        def _run():
+            steps.append(name)
+            raise _Escapes
+
+        return _run
+
+    monkeypatch.setattr(_runner, "_run_exit_callbacks", _step("exit callbacks"))
+    monkeypatch.setattr(gc, "collect", _step("collection"))
+    monkeypatch.setattr(sys, "stdout", _Recorder())
+    _runner._wind_down()
+    assert steps == ["exit callbacks", "collection", "flush"]
+
+
+def test_run_exit_callbacks_runs_the_threading_hooks_newest_first_then_the_atexit_handlers(
+    monkeypatch,
+):
+    """The threading exit hooks run newest first, as `threading._shutdown` runs
+    them, and all of them before the `atexit` handlers; a hook that raises (a
+    `BaseException` included) is skipped and the rest still run, and whatever
+    escapes the `atexit` runner is suppressed. Both lists are stand-ins, so the
+    test process's own executors and exit handlers are left alone."""
+    from app.services import _runner
+
+    ran = []
+
+    def _hook(name, raises=False):
+        def _run():
+            ran.append(name)
+            if raises:
+                raise _Escapes
+
+        return _run
+
+    def _atexit_handlers():
+        ran.append("atexit handlers")
+        raise _Escapes
+
+    monkeypatch.setattr(
+        _runner,
+        "_threading_exit_hooks",
+        [_hook("first registered"), _hook("second registered", raises=True), _hook("newest")],
+    )
+    monkeypatch.setattr(_runner, "_run_atexit_callbacks", _atexit_handlers)
+    _runner._run_exit_callbacks()
+    assert ran == ["newest", "second registered", "first registered", "atexit handlers"]
+
+
+def test_the_runner_binds_the_two_lists_of_exit_callbacks_interpreter_shutdown_runs():
+    """The names the runner binds at import are the standard library's own
+    objects, not copies, so a hook or handler registered after the runner loaded
+    (by the driver) is in them."""
+    import atexit
+    import threading
+
+    from app.services import _runner
+
+    assert _runner._threading_exit_hooks is threading._threading_atexits
+    assert _runner._run_atexit_callbacks is atexit._run_exitfuncs
+
+
+# Text an exit callback and a finalizer write without a newline: line-buffered
+# stderr holds it until a flush, so only a flush after both steps puts it out.
+_UNTERMINATED_TEXT_DRIVER = """
+import atexit, sys
+
+atexit.register(lambda: sys.stderr.write("STRAY-callback"))
+
+class _Session:
+    def __del__(self):
+        sys.stderr.write("STRAY-finalizer")
+
+_SESSION = _Session()
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        return {"ok": True}
+    def logout(self):
+        raise ValueError("raised with text left unterminated")
+"""
+
+
+def test_text_the_wind_down_leaves_without_a_newline_still_arrives_when_the_method_returns():
+    """The streams are flushed after the exit callbacks and the collection, so
+    text either one writes without a newline is on stderr, callback first."""
+    result = _run_driver(_UNTERMINATED_TEXT_DRIVER, "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout == '{"ok": true}\n'
+    assert result.stderr == "STRAY-callbackSTRAY-finalizer"
+
+
+def test_text_the_wind_down_leaves_without_a_newline_comes_before_the_failure_line():
+    """On a raise the same text is on stderr ahead of the failure line, which
+    still starts a line of its own and is the line the parent reads."""
+    result = _run_driver(_UNTERMINATED_TEXT_DRIVER, "logout")
+    assert result.returncode == 1
+    assert result.stderr.startswith("STRAY-callbackSTRAY-finalizer\n{")
+    assert _failure_line(result.stderr) == ("ValueError", "raised with text left unterminated")
+
+
+# The ways a driver can close or break the Python streams the runner flushes on
+# its way out (issue #1701). A stream that is closed, or whose flush raises, is
+# skipped: the runner still answers, or still writes the failure line.
+_BROKEN_STREAMS = {
+    "closed_sys_stdout": "sys.stdout.close()",
+    "closed_sys_stderr": "sys.stderr.close()",
+    "sys_stdout_flush_raises": "sys.stdout = _FlushRaises()",
+}
+
+_BROKEN_STREAM_DRIVER = """
+import sys
+
+class _FlushRaises:
+    def write(self, text):
+        return len(text)
+    def flush(self):
+        raise OSError("flush refused")
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        print("STRAY-before-the-break")
+        BREAK
+        return {"ok": True, "items": [1, None]}
+    def logout(self):
+        print("STRAY-before-the-break")
+        BREAK
+        raise ValueError("raised with a broken stream")
+"""
+
+
+@pytest.mark.parametrize("breaks", list(_BROKEN_STREAMS.values()), ids=list(_BROKEN_STREAMS))
+def test_a_broken_stream_never_costs_the_answer(breaks):
+    """A method that closes or breaks a stream and returns: the answer arrives
+    whole and the child exits 0."""
+    result = _run_driver(_BROKEN_STREAM_DRIVER.replace("BREAK", breaks), "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert json.loads(result.stdout) == {"ok": True, "items": [1, None]}
+
+
+@pytest.mark.parametrize("breaks", list(_BROKEN_STREAMS.values()), ids=list(_BROKEN_STREAMS))
+def test_a_broken_stream_never_costs_the_failure_line(breaks):
+    """A method that closes or breaks a stream and raises: the parent still reads
+    the class name from the runner's line."""
+    result = _run_driver(_BROKEN_STREAM_DRIVER.replace("BREAK", breaks), "logout")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert _failure_line(result.stderr) == ("ValueError", "raised with a broken stream")
+
+
+def test_a_driver_that_rebinds_sys_stderr_cannot_divert_the_failure_line():
+    """The failure line is written to descriptor 2 itself, not through whatever
+    object `sys.stderr` names when the driver raises."""
+    driver = """
+import io, sys
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        sys.stderr = io.StringIO()
+        raise ValueError("raised with stderr rebound")
+"""
+    result = _run_driver(driver, "login")
+    assert result.returncode == 1
+    assert _failure_line(result.stderr) == ("ValueError", "raised with stderr rebound")
+
+
+@pytest.mark.parametrize("raised", ["RuntimeError", "KeyboardInterrupt"])
+def test_an_exception_whose_text_raises_is_reported_with_an_empty_message(raised):
+    """str() of the exception raising, a `BaseException` included, must not cost
+    the structured line."""
+    driver = f"""
+class Unprintable(Exception):
+    def __str__(self):
+        raise {raised}("no text")
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        raise Unprintable()
+"""
+    result = _run_driver(driver, "login")
+    assert result.returncode == 1
+    assert _failure_line(result.stderr) == ("Unprintable", "")
+
+
+def test_an_answer_json_cannot_encode_is_a_failure_and_never_half_an_answer():
+    """A return value json.dumps rejects (a circular reference) is reported as
+    the runner's failure line, with nothing written to stdout."""
+    driver = """
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        loop = {}
+        loop["self"] = loop
+        return loop
+"""
+    result = _run_driver(driver, "login")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert _failure_line(result.stderr) == ("ValueError", "Circular reference detected")
+
+
+def test_stray_stdout_and_stderr_text_keep_the_order_written():
+    """sys.stdout is the sys.stderr object in the child, so text written through
+    either reaches stderr in the order the driver wrote it."""
+    driver = """
+import sys
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        print("first")
+        sys.stderr.write("second\\n")
+        print("third", end="")
+        sys.stderr.write("|fourth\\n")
+        return {"ok": True}
+"""
+    result = _run_driver(driver, "login")
+    assert result.returncode == 0
+    assert result.stdout == '{"ok": true}\n'
+    assert result.stderr == "first\nsecond\nthird|fourth\n"
+
+
+def test_the_answer_descriptor_is_held_once_and_never_inherited():
+    """Inside the driver, descriptor 1 is the stderr pipe, the real stdout is held
+    on exactly one other descriptor, that descriptor is not inheritable, and a
+    program the driver starts with close_fds=False (which passes on every
+    inheritable descriptor) does not receive it."""
+    driver = r"""
+import os, stat, subprocess, sys
+
+PROBE = '''
+import os, stat, sys
+ino = int(sys.argv[1])
+found = []
+for fd in range(3, 1024):
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        continue
+    if stat.S_ISFIFO(st.st_mode) and st.st_ino == ino:
+        found.append(fd)
+print(len(found))
+'''
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        err = os.fstat(2)
+        others = []
+        for fd in range(3, 1024):
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                continue
+            if stat.S_ISFIFO(st.st_mode) and st.st_ino != err.st_ino:
+                others.append((fd, st.st_ino))
+        (answer_fd, answer_ino), = others
+        probe = subprocess.run(
+            [sys.executable, "-I", "-c", PROBE, str(answer_ino)],
+            close_fds=False,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return {
+            "fd_1_is_stderr": os.fstat(1).st_ino == err.st_ino,
+            "answer_fd_inheritable": os.get_inheritable(answer_fd),
+            "copies_in_child_program": int(probe.stdout),
+        }
+"""
+    result = _run_driver(driver, "login")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert json.loads(result.stdout) == {
+        "fd_1_is_stderr": True,
+        "answer_fd_inheritable": False,
+        "copies_in_child_program": 0,
+    }
+
+
+def test_a_driver_that_prints_at_import_still_publishes_its_config_schema():
+    """The __config_schema__ answer travels on the same channel: printing at
+    import does not touch it."""
+    schema = {"type": "object", "properties": {"commands": {"type": "array"}}}
+    case = next(c for c in RUNNER_CASES if c.name == "print_at_import")
+    result = _run_driver(driver_source(case, {}, config_schema=schema), "__config_schema__")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert json.loads(result.stdout) == {"has_schema": True, "schema": schema}
+    assert case.marker in result.stderr
+
+
+def test_write_answer_writes_every_byte_in_order_when_writes_are_short(monkeypatch):
+    """`os.write` may write fewer bytes than asked. With every write to the answer
+    descriptor cut to a few bytes, `_write_answer` still delivers every byte in
+    order, and closes the descriptor afterwards, which ends the reader's read."""
+    import os
+    import threading
+
+    from app.services import _runner
+
+    answer = {"blob": "".join(chr(0x41 + i % 26) for i in range(100_000)), "n": [1, None]}
+    data = _runner._encode_answer(answer)
+    read_fd, write_fd = os.pipe()
+    real_write = os.write
+    calls = []
+
+    def _short_write(fd, view):
+        if fd != write_fd:
+            return real_write(fd, view)
+        calls.append(len(view))
+        return real_write(fd, view[:7])
+
+    chunks: list[bytes] = []
+
+    def _drain():
+        while chunk := os.read(read_fd, 65536):
+            chunks.append(chunk)
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(_runner.os, "write", _short_write)
+            _runner._write_answer(write_fd, data)
+    finally:
         try:
-            with pytest.raises(SystemExit) as exc_info:
-                runpy.run_path(RUNNER_PATH, run_name="__main__")
-        finally:
-            sys.argv = old_argv
-    assert exc_info.value.code == 1
-    captured = capsys.readouterr()
-    assert "Init failed" in captured.err
+            os.fstat(write_fd)
+        except OSError:
+            left_open = False
+        else:
+            left_open = True
+            os.close(write_fd)  # lets the reader end, so a failure does not hang
+        reader.join(timeout=30)
+        os.close(read_fd)
+    assert not left_open, "the answer descriptor was closed"
+    assert not reader.is_alive()
+    assert len(calls) == -(-len(data) // 7)
+    assert b"".join(chunks) == data
+    assert json.loads(b"".join(chunks)) == answer

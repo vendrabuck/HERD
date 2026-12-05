@@ -36,6 +36,14 @@ DEPS_INSTALL_DISABLED = "disabled"
 DEPS_INSTALLED = "installed"
 DEPS_INSTALL_FAILED = "failed"
 
+# The stored errors of a child that exited 0 without a whole answer on stdout (issue
+# #1701): fixed text, so nothing the driver wrote reaches a row or an API answer.
+ANSWER_MISSING_ERROR = "driver process exited 0 without an answer"
+ANSWER_UNPARSABLE_ERROR = "driver process exited 0 with an answer that is not JSON"
+
+# How much of an unparsable answer the log line keeps.
+_LOGGED_ANSWER_CHARS = 1000
+
 
 def _kill_group(pgid: int) -> None:
     """SIGKILL every process in the sandbox child's process group (issue #1407).
@@ -112,14 +120,24 @@ def _collect(
     return b"".join(chunks[out_fd]), b"".join(chunks[err_fd])
 
 
-def _decode(data: bytes, stream) -> str:
+def _decode(data: bytes, stream, errors: str | None = None) -> str:
     """Decode a pipe's bytes exactly as `subprocess.run(text=True)` does: the
-    pipe's own encoding and error handler, then universal newlines."""
-    return data.decode(stream.encoding, stream.errors).replace("\r\n", "\n").replace("\r", "\n")
+    pipe's own encoding and error handler, then universal newlines. `errors`,
+    when given, replaces the pipe's error handler."""
+    return (
+        data.decode(stream.encoding, errors or stream.errors)
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+    )
 
 
 def _run_child(
-    cmd: list[str], *, env: dict[str, str], timeout: float, text: bool
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout: float,
+    text: bool,
+    stderr_errors: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Run `cmd` with its stdout and stderr captured; nothing it started outlives it.
 
@@ -128,7 +146,9 @@ def _run_child(
     result (a CompletedProcess whose stdout and stderr are decoded as `text=True`
     decodes them, or bytes), the same `subprocess.TimeoutExpired` when the child
     has not exited, or its stdout or stderr is still open, `timeout` seconds after
-    it started, and the same OSError when it cannot be started.
+    it started, and the same OSError when it cannot be started. With `text`,
+    `stderr_errors` names another error handler for decoding stderr alone (the
+    driver child passes "replace", issue #1701); stdout keeps the pipe's own.
 
     The invariant: however the call ends (the child exits with any status or is
     killed by a signal, the timeout passes, or an exception is raised in this
@@ -207,7 +227,7 @@ def _run_child(
         stdout, stderr = collected
         if text:
             stdout = _decode(stdout, proc.stdout)
-            stderr = _decode(stderr, proc.stderr)
+            stderr = _decode(stderr, proc.stderr, stderr_errors)
     finally:
         _kill_group(pgid)
         # The child itself, whatever became of the group kill: it is not reaped
@@ -424,7 +444,16 @@ def execute_driver_method(
         (f"driver raised {exception_class}"); exception_message is for the
         caller to LOG ONLY, since it can carry hosts, paths, or
         credential-adjacent text, and must never be stored on a row or
-        returned to an API caller.
+        returned to an API caller. `output` on success is the value the
+        driver method returned, decoded from the child's stdout, which carries
+        nothing else (issue #1701). A `stderr` key, when present, holds the
+        child's stderr, where any text the driver wrote to stdout or stderr
+        lands; it is for the caller to LOG (on a run, never stored or
+        returned; the package validator's report on a failed call is the one
+        reader that shows it, `package_validator._validation_error_text`).
+        An exit 0 with an empty stdout fails with
+        ANSWER_MISSING_ERROR, one whose stdout is not one JSON document with
+        ANSWER_UNPARSABLE_ERROR.
 
     Raises:
         DryRunRefused for a dry run the driver does not support. A failure of the
@@ -541,15 +570,46 @@ def execute_driver_method(
         try:
             # The child and every process it starts that stays in its process
             # group end with the call, however it ends (issue #1407, _run_child).
-            result = _run_child(cmd, env=env, timeout=timeout, text=True)
+            # stderr carries whatever the driver and the processes it starts
+            # wrote (issue #1701), so a byte that is not valid text there is
+            # replaced rather than failing the call; stdout, the answer, is
+            # decoded strictly.
+            result = _run_child(cmd, env=env, timeout=timeout, text=True, stderr_errors="replace")
             elapsed_ms = int((time.monotonic() - start) * 1000)
 
             transcript = _read_transcript(transcript_file)
             if result.returncode == 0:
-                try:
-                    output = json.loads(result.stdout)
-                except json.JSONDecodeError:
-                    output = {"raw_output": result.stdout}
+                # stdout is the answer channel and carries only the runner's
+                # one JSON document (issue #1701): stray driver output went to
+                # stderr in the child (_runner._claim_answer_channel). An exit 0
+                # whose stdout is empty (a driver that called sys.exit(0) or
+                # os._exit(0) before the runner answered) or is not one JSON
+                # document (something other than the runner wrote to the answer
+                # channel) is a failed run with a fixed error. The answer text
+                # goes to this log line only, and the child's stderr rides on
+                # the 'stderr' key for the caller to log, as on the unstructured
+                # failure below.
+                answer_error = None
+                if not result.stdout.strip():
+                    answer_error = ANSWER_MISSING_ERROR
+                else:
+                    try:
+                        output = json.loads(result.stdout)
+                    except json.JSONDecodeError:
+                        answer_error = ANSWER_UNPARSABLE_ERROR
+                        logger.error(
+                            "Driver child exited 0 with an answer that is not JSON: %r",
+                            result.stdout[:_LOGGED_ANSWER_CHARS],
+                        )
+                if answer_error is not None:
+                    return {
+                        "success": False,
+                        "output": None,
+                        "error": answer_error,
+                        "stderr": result.stderr or None,
+                        "duration_ms": elapsed_ms,
+                        "transcript": transcript,
+                    }
                 return {
                     "success": True,
                     "output": output,

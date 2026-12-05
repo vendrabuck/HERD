@@ -399,14 +399,33 @@ What the execution service does with the answer:
   when the run is `SUCCESS`. A string such as `"false"` is not falsy, so it reads as
   reachable.
 
-A driver must not write to stdout, from any method: no `print`, and no logging handler
-bound to `sys.stdout`. The sandbox reads the method's answer from the child's stdout as
-one JSON document, so any other text there makes it unparsable and the run stores
-`{"raw_output": <everything on stdout>}` instead (CFG-SBX-7). Neither the run-level rule
-nor the health poll can then read your `success` or `reachable`: a `{"success": False}`
-answer runs `SUCCESS` and a `{"reachable": False}` answer reads `HEALTHY`. Send
-diagnostics to stderr (where Python's `logging` writes by default) or through
-`record_command`.
+What happens to text your driver prints: the sandbox points the driver child's stdout at
+its stderr before your driver loads, so a `print`, a logging handler bound to
+`sys.stdout`, a library that prints, a thread, or a process your driver starts all write
+to stderr, and the value your method returns reaches the service exactly (CFG-SBX-6,
+CFG-SBX-7). That stderr is never stored on a run, and the service logs it, at most, for a
+run that fails without your driver raising; the one place it is shown is a package
+validation report, after the error of a step that failed without raising (CFG-VAL-8).
+Anything a user should see goes in your return value or through `record_command`. A
+driver that ends its own process with status 0 (`sys.exit(0)`, `os._exit(0)`) before its
+method returns has no answer, and the run fails with
+`driver process exited 0 without an answer`.
+
+When your method returns or raises, the child winds down and then ends at once
+(CFG-SBX-6). It does not wait for a thread you started yourself: one still running when
+your method returns or raises is cut off where it is, so its `record_command` rows, file
+writes, and device commands never happen. Join your threads, and shut down your
+executors (a `with` block does it), before you return. An executor you leave open is shut down for you: its queued
+tasks still run to the end, and its workers, threads or processes, are joined, so a task
+that never finishes holds the run until its timeout. Then your `atexit` handlers run once
+(and so your `weakref.finalize` and `TemporaryDirectory` cleanups), then one garbage
+collection, which frees your driver module's own objects and runs their cleanups (a
+module-level `NamedTemporaryFile` is removed, a `__del__` runs). An object held by a
+module you import (a helper module of your package, a library) or by a thread still
+running is not freed, so a cleanup that runs only in its `__del__` never runs. Text C
+code left in its own stdio buffer is lost. A handler, executor task, or `__del__` that
+never returns holds the run until its timeout, and one that ends the process itself
+decides the run's status.
 
 ---
 

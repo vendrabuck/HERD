@@ -341,7 +341,7 @@ Slices 1-3 are non-behavioral and safe to merge ahead of 4.
 
 ## As built (2026-10-08)
 
-Three points where the shipped code differs from the text above; the decisions stand.
+Four points where the shipped code differs from the text above; the decisions stand.
 
 - The proxy route `GET /api/inventory/drivers/{id}/config-schema` admits any signed-in
   user, not only admins (section 2.3 and slice 3 said admin-readable): it drives the
@@ -360,3 +360,8 @@ Three points where the shipped code differs from the text above; the decisions s
   line, and `_runner.py` reads it from there; the run row stores the arguments masked
   through `herd_common.config_redaction.redact_config`. The current rules are CFG-SBX-1
   and CFG-EXEC-8 in `docs/specs/device-configuration.md`.
+- Sections 1.2 and 2.2, where the runner prints the answer to stdout, predate issue
+  #1701: the child points its stdout at stderr before any driver code loads and writes
+  the answer, the `__config_schema__` one included, only to a descriptor of its own, so
+  a driver that prints still publishes its schema. The current rules are CFG-SBX-6 and
+  CFG-SBX-7 in `docs/specs/device-configuration.md`.
