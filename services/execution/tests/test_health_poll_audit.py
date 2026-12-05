@@ -80,6 +80,10 @@ async def setup_db():
         ({}, ["login", "status", "logout"]),
         ({"empty_output": True}, ["login", "status", "logout"]),
         ({"fail": ("status",)}, ["login", "status", "logout"]),
+        (
+            {"outputs": {"status": {"reachable": False, "error": "connection refused"}}},
+            ["login", "status", "logout"],
+        ),
         ({"fail": ("login",)}, ["login"]),
         ({"raises": ("status",)}, ["login", "status", "logout"]),
         ({"raises": ("login",)}, ["login"]),
@@ -89,6 +93,7 @@ async def setup_db():
         "healthy",
         "healthy_empty_output",
         "status_fails",
+        "status_unreachable",
         "login_fails",
         "status_raises",
         "login_raises",
@@ -99,7 +104,9 @@ async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, recorder_kwarg
     """OPS-POLL-7: each poll action writes one run matching its sandbox answer (no
     output for an empty one), owned by the nil user with no reservation, and the
     sandbox gets exactly the keywords run_driver_action passes, the nil user in the
-    context; a failed login ends the poll with no status or logout call. A sandbox
+    context; a failed login ends the poll with no status or logout call, and a status
+    that answers reachable false (a SUCCESS run, a failed poll) is still followed by
+    logout. A sandbox
     call that raises ends its run FAILED with `execution failed: SandboxCallRaised`,
     and the exception's message is in no row, the health row and the transition event
     the poll stages included (the notify path is on, crossing at one failure)."""
@@ -152,9 +159,11 @@ async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, recorder_kwarg
             password_keys={"HERD_password"},
             install_dependencies=True,
         )
-    poll_failed = "fail" in recorder_kwargs or recorder_kwargs.get("raises") in (
-        ("login",),
-        ("status",),
+    status_unreachable = recorder_kwargs.get("outputs", {}).get("status", {}).get("reachable")
+    poll_failed = (
+        "fail" in recorder_kwargs
+        or recorder_kwargs.get("raises") in (("login",), ("status",))
+        or status_unreachable is False
     )
     async with TestSessionLocal() as db:
         events = (await db.execute(select(OutboxEvent))).scalars().all()
