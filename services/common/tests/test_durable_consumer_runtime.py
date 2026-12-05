@@ -33,6 +33,10 @@ from herd_common.jetstream import (
     stop_durable_consumer,
 )
 
+# A backstop for a mutation that makes a task ignore its cancellation: the
+# loop's teardown would wait on it forever.
+pytestmark = pytest.mark.timeout(60)
+
 _LOG = logging.getLogger("test.durable_consumer")
 _URL = "nats://herd-user:tok3n-value@broker:4222"
 _EXC_TEXT = f"{_URL} replied with an error"
@@ -170,9 +174,14 @@ class _Sleeps:
 
 
 async def _hang_guard(awaitable):
-    # Fails a test that would otherwise hang; never a timing assertion.
-    async with asyncio.timeout(10):
-        return await awaitable
+    """Fail, instead of hanging, when `awaitable` does not finish; never a timing
+    assertion. `asyncio.wait` does not cancel what it waits for, so a stop that
+    swallows its own cancellation is reported here rather than waited on forever
+    (the module's timeout mark is the backstop for the loop's teardown)."""
+    task = asyncio.ensure_future(awaitable)
+    done, _ = await asyncio.wait({task}, timeout=10)
+    assert task in done, "did not finish: it would hang"
+    return task.result()
 
 
 async def _start(app, connector, monkeypatch, *, sleeps=None, process=None, **kwargs):
