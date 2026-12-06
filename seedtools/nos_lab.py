@@ -6,8 +6,9 @@ import os
 
 import httpx
 
+from .cabling import CREATED, EXISTED, ensure_connection
 from .catalog import PORT_SECTIONS, SECTIONS
-from .client import BASE, REPO_ROOT
+from .client import REPO_ROOT
 from .drivers import _make_driver_zip_from_dir, get_or_create_driver
 from .inventory import (
     create_ports,
@@ -157,24 +158,16 @@ def seed_nos_lab(client: httpx.Client) -> None:
 def _seed_nos_lab_connection(
     client: httpx.Client, dut_id: str, switch_id: str, switch_port: str
 ) -> None:
-    """Cable dut_id:eth1 to switch_id:switch_port. Idempotent: skips if the
-    DUT already has any connection."""
-    existing = client.get(f"{BASE}/cabling/connections", params={"device_id": dut_id, "limit": 1})
-    if existing.status_code == 200:
-        data = existing.json()
-        if data.get("total", len(data.get("items", []))) > 0:
-            print(f"  Exists NOS lab cabling: {dut_id} already connected")
-            return
-    resp = client.post(
-        f"{BASE}/cabling/connections",
-        json={
-            "device_a_id": dut_id,
-            "port_a": "eth1",
-            "device_b_id": switch_id,
-            "port_b": switch_port,
-        },
-    )
-    if resp.status_code == 201:
-        print(f"  Created NOS lab cabling: {dut_id}:eth1 -- {switch_id}:{switch_port}")
+    """Cable dut_id:eth1 to switch_id:switch_port. Idempotent: creates it only
+    when this connection is absent, cabling's device-group boundary allows it, and
+    neither port carries another connection (ensure_connection; one the seed does
+    not send prints a WARNING); a failed request raises
+    SeedRequestError (issue #1753)."""
+    cable = f"{dut_id}:eth1 to {switch_id}:{switch_port}"
+    outcome = ensure_connection(client, dut_id, "eth1", switch_id, switch_port)
+    if outcome == CREATED:
+        print(f"  Created NOS lab cabling: {cable}")
+    elif outcome == EXISTED:
+        print(f"  Exists NOS lab cabling: {cable}")
     else:
-        print(f"  WARNING: NOS lab cabling not created ({resp.status_code}): {resp.text}")
+        print(f"  WARNING: NOS lab cabling {cable} not sent: {outcome}")

@@ -7,7 +7,14 @@ import httpx
 from .catalog import SEED_USERS
 from .client import BASE
 from .groups import get_user_id
-from .pool import USER_POOL_SIZE, SeedRequestError, run_bounded, send_with_retry
+from .pool import (
+    USER_POOL_SIZE,
+    SeedRequestError,
+    expect,
+    not_listed,
+    run_bounded,
+    send_with_retry,
+)
 
 CREATED = "created"
 EXISTED = "existed"
@@ -72,10 +79,10 @@ ACCOUNTS_PAGE = 500
 def _all_accounts(client: httpx.Client, stop: threading.Event | None = None) -> list[dict]:
     """Every account auth lists, page by page.
 
-    Unlike `fetch_all_items`, which prints and returns what it has on a failed
-    page, a page answered with anything but 200 (after a 429 or 503 was waited
-    out) raises SeedRequestError naming the route and the status: a partial list
-    would leave an admin it missed without its role, and the run would not say so.
+    A page answered with anything but 200 (after a 429 or 503 was waited out)
+    raises SeedRequestError naming the route and the status, as `fetch_all_items`
+    does without the wait: a partial list would leave an admin it missed without
+    its role, and the run would not say so.
     """
     accounts: list[dict] = []
     skip = 0
@@ -167,8 +174,16 @@ def create_users(
     return {**counts, "roles_restored": restored}
 
 
-def register_acl_user(client: httpx.Client, spec: dict) -> str | None:
-    """Idempotently register one user; set admin role if requested. Returns user id."""
+def register_acl_user(client: httpx.Client, spec: dict) -> str:
+    """Idempotently register one user, give it the admin role if `spec` asks; its id.
+
+    A 201 is a new account and a 409 one that exists, looked up by username. Any
+    other answer to the registration, a 409 whose account the listing does not
+    hold, and any answer but 200 to the role write raise SeedRequestError (issue
+    #1753), so a run cannot leave the account absent or the admin a plain user
+    and still finish. The role is written on every run, so a rerun also restores
+    it.
+    """
     resp = client.post(
         f"{BASE}/auth/register",
         json={
@@ -177,17 +192,16 @@ def register_acl_user(client: httpx.Client, spec: dict) -> str | None:
             "password": spec["password"],
         },
     )
-    if resp.status_code == 201:
+    if expect(resp, {201, 409}).status_code == 201:
         uid = resp.json()["id"]
         print(f"  Created user: {spec['username']} ({uid})")
-    elif resp.status_code == 409:
-        uid = get_user_id(client, spec["username"])
-        print(f"  Exists user: {spec['username']} ({uid})")
     else:
-        print(f"  Failed to register {spec['username']}: {resp.status_code} {resp.text}")
-        return None
-    if spec["role"] == "admin" and uid:
-        client.put(f"{BASE}/auth/users/{uid}/role", json={"role": "admin"})
+        uid = get_user_id(client, spec["username"])
+        if uid is None:
+            raise not_listed(resp, f"account named {spec['username']!r}")
+        print(f"  Exists user: {spec['username']} ({uid})")
+    if spec["role"] == "admin":
+        expect(client.put(f"{BASE}/auth/users/{uid}/role", json={"role": "admin"}), {200})
     return uid
 
 

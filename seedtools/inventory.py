@@ -1,11 +1,13 @@
 """Inventory writes: templates, devices, ports, and the DUT-template picker."""
 
-import sys
-
 import httpx
 
 from .catalog import L1_PORTS_PER_SLOT, L1_SLOTS
 from .client import BASE, fetch_all_items
+from .pool import expect, not_listed
+
+# The bulk port route's cap on instances per request (BulkPortCreate).
+PORTS_BULK_MAX = 200
 
 
 def get_or_create_template(
@@ -39,24 +41,22 @@ def get_or_create_template(
         body["part_number"] = part_number
     if poll_interval_seconds is not None:
         body["poll_interval_seconds"] = poll_interval_seconds
-    resp = client.post(f"{BASE}/inventory/templates", json=body)
+    resp = expect(client.post(f"{BASE}/inventory/templates", json=body), {201, 409})
     if resp.status_code == 201:
         tid = resp.json()["id"]
         print(f"  Created template: {name} ({tid})")
         return tid
 
-    # Already exists; look it up
+    # Already exists (409); look it up
     listing = client.get(
         f"{BASE}/inventory/templates",
         params={"template_type": template_type, "limit": 500},
     )
-    for t in listing.json()["items"]:
+    for t in expect(listing, {200}).json()["items"]:
         if t["name"] == name:
             print(f"  Exists template: {name} ({t['id']})")
             return t["id"]
-
-    print(f"  Failed to create or find template {name}: {resp.text}")
-    sys.exit(1)
+    raise not_listed(resp, f"{template_type} template named {name!r}")
 
 
 def get_or_create_device(
@@ -79,23 +79,74 @@ def get_or_create_device(
     }
     if poll_interval_seconds is not None:
         body["poll_interval_seconds"] = poll_interval_seconds
-    resp = client.post(
-        f"{BASE}/inventory/devices",
-        json=body,
-    )
+    resp = expect(client.post(f"{BASE}/inventory/devices", json=body), {201, 409})
     if resp.status_code == 201:
-        did = resp.json()["id"]
-        return did
+        return resp.json()["id"]
+    return _listed_device_id(client, resp, name)
 
-    if resp.status_code == 409:
-        # Already exists; look it up
-        all_devices = fetch_all_items(client, f"{BASE}/inventory/devices")
-        for d in all_devices:
-            if d["name"] == name:
-                return d["id"]
 
-    print(f"  Failed to create or find device {name}: {resp.text}")
-    sys.exit(1)
+def _listed_device_id(client: httpx.Client, resp: httpx.Response, name: str) -> str:
+    """The id of the device named `name`, after its create answered 409."""
+    for d in fetch_all_items(client, f"{BASE}/inventory/devices"):
+        if d["name"] == name:
+            return d["id"]
+    raise not_listed(resp, f"device named {name!r}")
+
+
+def ensure_ports(
+    client: httpx.Client,
+    device_id: str,
+    port_template_id: str,
+    runs: list[tuple[str, int]],
+) -> int:
+    """Make every port `runs` names exist on the device; returns how many it created.
+
+    A run `(prefix, count)` names the ports `<prefix>1` to `<prefix><count>`. The
+    phase is complete when every one of those names exists on the device: one
+    read of the device's ports finds the names already there, and only the
+    missing ones are created, each unbroken stretch of missing indices through
+    the bulk route, at most PORTS_BULK_MAX a request (issue #1753). So a device
+    a stopped run left with some of its ports gets the rest on the next run, and
+    a device with every port gets no write. A fresh device costs what it always
+    did: one read, then one create per PORTS_BULK_MAX ports of each run. Any
+    answer but 200 to the read or 201 to a create raises SeedRequestError.
+    Ports the device has beyond the named ones are left alone.
+    """
+    route = f"{BASE}/inventory/devices/{device_id}/ports"
+    present = {port["name"] for port in expect(client.get(route), {200}).json()}
+    created = 0
+    for prefix, count in runs:
+        missing = [i for i in range(1, count + 1) if f"{prefix}{i}" not in present]
+        for first, instances in _stretches(missing):
+            expect(
+                client.post(
+                    f"{route}/bulk",
+                    json={
+                        "name_prefix": prefix,
+                        "starting_index": first,
+                        "instances": instances,
+                        "template_id": port_template_id,
+                        "field_data": {},
+                    },
+                ),
+                {201},
+            )
+            created += instances
+    return created
+
+
+def _stretches(indices: list[int]) -> list[tuple[int, int]]:
+    """`(first, length)` for each unbroken stretch of ascending `indices`, each cut
+    to at most PORTS_BULK_MAX long."""
+    stretches: list[tuple[int, int]] = []
+    for index in indices:
+        if stretches:
+            first, length = stretches[-1]
+            if index == first + length and length < PORTS_BULK_MAX:
+                stretches[-1] = (first, length + 1)
+                continue
+        stretches.append((index, 1))
+    return stretches
 
 
 def create_ports(
@@ -104,26 +155,9 @@ def create_ports(
     port_template_id: str,
     count: int = 32,
     prefix: str = "eth",
-) -> None:
-    existing = client.get(f"{BASE}/inventory/devices/{device_id}/ports")
-    if existing.status_code == 200 and len(existing.json()) > 0:
-        return
-
-    # Bulk create endpoint accepts max 200 per call
-    created = 0
-    while created < count:
-        batch = min(200, count - created)
-        client.post(
-            f"{BASE}/inventory/devices/{device_id}/ports/bulk",
-            json={
-                "name_prefix": prefix,
-                "starting_index": created + 1,
-                "instances": batch,
-                "template_id": port_template_id,
-                "field_data": {},
-            },
-        )
-        created += batch
+) -> int:
+    """Make ports `<prefix>1` to `<prefix><count>` exist; see `ensure_ports`."""
+    return ensure_ports(client, device_id, port_template_id, [(prefix, count)])
 
 
 def get_or_create_management_device(
@@ -147,38 +181,24 @@ def get_or_create_management_device(
         "topology_type": "PHYSICAL",
         "field_data": field_data,
     }
-    resp = client.post(f"{BASE}/inventory/devices", json=body)
+    resp = expect(client.post(f"{BASE}/inventory/devices", json=body), {201, 409})
     if resp.status_code == 201:
         return resp.json()["id"]
-    if resp.status_code == 409:
-        for d in fetch_all_items(client, f"{BASE}/inventory/devices"):
-            if d["name"] == name:
-                return d["id"]
-    print(f"  Failed to create or find device {name}: {resp.text}")
-    sys.exit(1)
+    return _listed_device_id(client, resp, name)
+
+
+def l1_switch_port_runs() -> list[tuple[str, int]]:
+    """An L1 switch's ports by backplane name: `0/<slot>/1` to `0/<slot>/32` per slot."""
+    return [(f"0/{slot}/", L1_PORTS_PER_SLOT) for slot in range(L1_SLOTS)]
 
 
 def create_l1_switch_ports(
     client: httpx.Client,
     device_id: str,
     port_template_id: str,
-) -> None:
-    """Create 256 ports on an L1 switch using backplane naming: 0/slot/port."""
-    existing = client.get(f"{BASE}/inventory/devices/{device_id}/ports")
-    if existing.status_code == 200 and len(existing.json()) > 0:
-        return
-
-    for slot in range(L1_SLOTS):
-        client.post(
-            f"{BASE}/inventory/devices/{device_id}/ports/bulk",
-            json={
-                "name_prefix": f"0/{slot}/",
-                "starting_index": 1,
-                "instances": L1_PORTS_PER_SLOT,
-                "template_id": port_template_id,
-                "field_data": {},
-            },
-        )
+) -> int:
+    """Make an L1 switch's 256 backplane ports exist (0/slot/port); see `ensure_ports`."""
+    return ensure_ports(client, device_id, port_template_id, l1_switch_port_runs())
 
 
 # The field keys get_or_create_device always sends in field_data. A template that does
@@ -219,14 +239,17 @@ def pick_dut_template(client: httpx.Client) -> str | None:
     to the first usable template; returns None when no template is usable (issue
     #781, the worked example is #775), never a template guaranteed to fail
     validation. The caller, seed_acl_test_fixtures, handles None by skipping.
+    Either listing answered with anything but 200 raises SeedRequestError (issue
+    #1753): an empty list read from a failed answer would skip the fixtures.
     """
-    drivers = client.get(f"{BASE}/inventory/drivers", params={"limit": 500}).json().get("items", [])
+    drivers = client.get(f"{BASE}/inventory/drivers", params={"limit": 500})
+    drivers = expect(drivers, {200}).json().get("items", [])
     mgmt_driver_ids = {d["id"] for d in drivers if d.get("connection_type") == "Management"}
     listing = client.get(
         f"{BASE}/inventory/templates",
         params={"template_type": "device", "limit": 500},
     )
-    items = listing.json().get("items", [])
+    items = expect(listing, {200}).json().get("items", [])
     usable = [t for t in items if template_declares_seed_fields(t)]
     for t in usable:
         if t.get("driver_id") in mgmt_driver_ids:
