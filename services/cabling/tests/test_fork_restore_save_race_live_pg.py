@@ -48,7 +48,7 @@ from app.routes.forks import _load_fork
 from app.services.fork_save_service import resolve_canvas_wiring
 from app.services.fork_save_service import save_fork as _real_save_fork
 from app.services.l3_intent import parse_l3_intent
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -101,6 +101,7 @@ _CONNECT_ARGS = {"server_settings": {"search_path": CABLING_SCHEMA}}
 @pytest.fixture
 async def pg_engine():
     engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, CABLING_SCHEMA)
     yield engine
     await engine.dispose()
 

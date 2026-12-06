@@ -44,7 +44,7 @@ from pathlib import Path
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -80,6 +80,7 @@ def _fail_when_pg_live_cannot_run():
 @pytest.fixture
 async def pg_engine():
     engine = _make_engine()
+    await assert_connected_schema(engine, "reservations")
     yield engine
     await engine.dispose()
 

@@ -40,6 +40,14 @@ a user, a password, or a query string.
 A strict mode, where a named database that does not answer is an error even when not
 required, was considered for #1401 and left for the owner to turn on: tooling outside
 the repository sets a dead address on purpose to make these suites skip.
+
+Which schema a suite's connections reach (#1743). A suite that reads a service schema
+sets `search_path` on its own engine
+(`connect_args={"server_settings": {"search_path": "<schema>"}}`) and calls
+`await assert_connected_schema(engine, "<schema>")` once in the fixture that builds the
+engine, before it yields. Without the connect argument the database's own search_path
+decides, and a same-named table in a schema it names first (`public`) takes every read
+and write while the suite still passes.
 """
 
 from __future__ import annotations
@@ -179,3 +187,33 @@ def pg_live_target(
         ),
         failure=None,
     )
+
+
+SCHEMA_MISMATCH = (
+    "this live-Postgres suite's connections resolve unqualified table names in schema "
+    "{current!r}, not {expected!r}; the engine's search_path is {search_path!r}. Build "
+    "the engine with "
+    'connect_args={{"server_settings": {{"search_path": "{expected}"}}}} '
+    "(docs/specs/TESTING.md, pg-live suites)."
+)
+
+
+async def assert_connected_schema(engine, schema: str) -> None:
+    """Raise AssertionError unless a connection from `engine` resolves unqualified
+    names in `schema`, that is, unless `SELECT current_schema()` returns `schema`.
+
+    Opens one connection, reads `current_schema()` and `SHOW search_path`, and returns
+    the connection to the engine's pool. On a mismatch it disposes the engine before
+    raising, so a fixture that calls it before its `yield` leaves no pooled connection
+    behind; the message (`SCHEMA_MISMATCH`) names the schema found and the search
+    path."""
+    from sqlalchemy import text
+
+    async with engine.connect() as conn:
+        current = (await conn.execute(text("SELECT current_schema()"))).scalar()
+        search_path = (await conn.execute(text("SHOW search_path"))).scalar()
+    if current != schema:
+        await engine.dispose()
+        raise AssertionError(
+            SCHEMA_MISMATCH.format(current=current, expected=schema, search_path=search_path)
+        )

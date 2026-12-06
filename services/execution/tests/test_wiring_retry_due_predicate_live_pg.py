@@ -67,7 +67,7 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.services import frozen_wiring, nats_consumer, wiring_due, wiring_retry_service
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError
@@ -132,6 +132,7 @@ async def pg_engine():
             "server_settings": {"search_path": EXECUTION_SCHEMA, "lock_timeout": LOCK_TIMEOUT}
         },
     )
+    await assert_connected_schema(engine, EXECUTION_SCHEMA)
     yield engine
     await engine.dispose()
 

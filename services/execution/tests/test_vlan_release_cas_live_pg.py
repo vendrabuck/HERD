@@ -67,7 +67,7 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
 from app.services.nats_consumer import _release_orphaned_allocations
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -99,6 +99,7 @@ async def pg_engine():
             "server_settings": {"search_path": EXECUTION_SCHEMA, "lock_timeout": LOCK_TIMEOUT}
         },
     )
+    await assert_connected_schema(engine, EXECUTION_SCHEMA)
     yield engine
     await engine.dispose()
 

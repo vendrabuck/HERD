@@ -72,7 +72,7 @@ from app.services.federated_identity_service import (
     relink_identity,
     rewrite_issuer,
 )
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -106,6 +106,7 @@ def _fail_when_pg_live_cannot_run():
 @pytest.fixture
 async def pg_engine():
     engine = _make_engine()
+    await assert_connected_schema(engine, "auth")
     async with engine.connect() as conn:
         present = (
             await conn.execute(text("SELECT to_regclass('auth.federated_identities')"))

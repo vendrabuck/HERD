@@ -107,7 +107,7 @@ from app.services.l1_assignment_service import due_failed_rows as _real_due_fail
 from app.services.l2_membership_service import due_failed_l2_rows as _real_due_failed_l2_rows
 from app.services.route_service import due_failed_route_rows as _real_due_failed_route_rows
 from app.services.wiring_retry_service import reattempt_reservation, run_wiring_retry_tick
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -140,6 +140,7 @@ _CONNECT_ARGS = {"server_settings": {"search_path": EXECUTION_SCHEMA}}
 @pytest.fixture
 async def pg_engine():
     engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, EXECUTION_SCHEMA)
     yield engine
     await engine.dispose()
 
