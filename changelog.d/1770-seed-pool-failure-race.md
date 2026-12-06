@@ -1,0 +1,1 @@
+- Tests: the seeder test that a failed user pool stops the run at the next phase states its order explicitly: registrations wait until the drivers phase has sent its first create, and that create waits until the pool thread has been joined (on a loaded CI runner the pool failed before the drivers phase started, and the test failed although the seeder had stopped correctly).

@@ -1,1 +1,0 @@
-- Tests: the seeder test that a failed user pool stops the run at the next phase no longer depends on thread timing: registrations wait until the drivers phase has sent its first create, so the pool cannot fail before that phase starts (it did once on a loaded CI runner, and the test failed although the seeder had stopped correctly).

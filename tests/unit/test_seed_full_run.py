@@ -179,9 +179,11 @@ def test_a_failed_user_pool_stops_the_run_at_the_next_phase():
     waits for the users.
 
     Registrations are held until the drivers phase has sent its first create,
-    so the pool cannot fail before that phase starts: on a loaded host it did,
-    the run stopped at the drivers phase itself, and the assertion that the
-    drivers phase ran failed although the seeder had done the right thing."""
+    and that create is held until the pool's thread has been joined, so the pool
+    cannot fail before that phase starts or be seen alive after it. On a loaded
+    host it failed first, the run stopped at the drivers phase itself, and the
+    assertion that the drivers phase ran failed although the seeder had done
+    the right thing."""
     stack = FakeStack()
     stack.fail_on = ("POST", "/auth/register", 3, 500)
     drivers_under_way = threading.Event()
@@ -191,11 +193,15 @@ def test_a_failed_user_pool_stops_the_run_at_the_next_phase():
         if path.endswith("/auth/register"):
             drivers_under_way.wait(30)
         elif path.endswith("/inventory/drivers") and request.method == "POST":
-            drivers_under_way.set()
-            for _ in range(3000):
-                if "seed-users" not in _seed_threads():
-                    break
-                threading.Event().wait(0.01)
+            if not drivers_under_way.is_set():
+                # Take the thread before releasing the registrations, then join
+                # it: join waits for the same state the seeder's own check
+                # reads (is_alive), where leaving threading.enumerate() comes a
+                # moment earlier.
+                users = [t for t in threading.enumerate() if t.name == "seed-users"]
+                drivers_under_way.set()
+                for thread in users:
+                    thread.join(30)
         return None
 
     stack.on_request = hold_each_side_for_the_other
