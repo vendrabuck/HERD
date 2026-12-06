@@ -22,7 +22,11 @@ concurrency:
 jobs:
   backend:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The job's sixteen suites take about 13 minutes on a typical runner and
+    # reached 19 to 20 on a slow one (2026-12-06: two runs were cancelled at the
+    # old limit of 20 with every suite but one finished and none hung). The
+    # limit bounds a hang; it must sit clear of the slowest honest run.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
