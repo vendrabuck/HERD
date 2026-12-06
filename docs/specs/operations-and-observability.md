@@ -2137,7 +2137,8 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   double click sends one request. The list is refetched whatever the outcome. A delete
   refused because hypervisors reference the secret (OPS-SECRET-13) keeps the row and
   says, in a toast that stays until dismissed, which hypervisors use it, each name
-  isolated, and to point each at another secret or delete it first; any other refusal
+  isolated, and to point it (one hypervisor) or each of them (several) at another secret,
+  or delete it, first (issue #1788); any other refusal
   (the 503 of OPS-SECRET-14) shows the service's text and keeps the row; a 404 (another
   admin deleted it) shows the text, and the refetched list drops the stale row. A delete
   with no usable answer (no answer, an unreadable one, a 500, a gateway 502 or 504) says,

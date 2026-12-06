@@ -58,13 +58,16 @@ DELETE_PENDING_DETAIL = (
     "delete it again"
 )
 # The secrets service refuses to delete a secret a hypervisor references
-# (OPS-SECRET-13); the upstream detail is never relayed. Since issue #1650 a
+# (OPS-SECRET-13), and a hypervisor is the only holder its check can report, so the
+# answer names that holder and the step that releases the key (issue #1788); the
+# upstream detail, with its hypervisor names, is never relayed. Since issue #1650 a
 # hypervisor can no longer be pointed at a signing key, so this answers only for a
 # reference made before the key was marked managed (or by an inventory still running
 # an older release during the upgrade).
 SIGNING_KEY_IN_USE_DETAIL = (
-    "The signing key of this subscription is in use elsewhere in the secrets service; "
-    "release it there first, then delete the subscription again"
+    "The signing key of this subscription is the credential of at least one hypervisor "
+    "in inventory; point each such hypervisor at another secret or delete it, then "
+    "delete the subscription again"
 )
 
 
@@ -366,8 +369,7 @@ async def delete_webhook(
             await delete_signing_key(key_id)
         except SigningKeyInUse:
             logger.warning(
-                "Webhook delete refused: the signing key is in use elsewhere in the secrets "
-                "service",
+                "Webhook delete refused: the signing key is the credential of a hypervisor",
                 extra={"action": "webhook_signing_key_in_use", "webhook_id": str(sub.id)},
             )
             raise HTTPException(status_code=409, detail=SIGNING_KEY_IN_USE_DETAIL) from None

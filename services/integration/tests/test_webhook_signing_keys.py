@@ -61,8 +61,9 @@ KEY = "k3y-that-must-never-leak-1106"
 SUBSCRIPTION_ID = uuid.UUID("00000000-0000-4000-8000-000000001106")
 UNAVAILABLE = "Secrets service unavailable"
 IN_USE = (
-    "The signing key of this subscription is in use elsewhere in the secrets service; "
-    "release it there first, then delete the subscription again"
+    "The signing key of this subscription is the credential of at least one hypervisor "
+    "in inventory; point each such hypervisor at another secret or delete it, then "
+    "delete the subscription again"
 )
 NO_KEY = "This subscription has no signing key; delete it and register it again"
 
@@ -1035,6 +1036,44 @@ async def test_delete_of_a_key_in_use_is_409_and_deletes_nothing(
     assert record.webhook_id == created["id"]
     assert deleted.status_code == 204
     assert await _subscriptions(session_factory) == []
+
+
+@pytest.mark.parametrize(
+    "hypervisors",
+    [
+        pytest.param([("h-1", "pve-01")], id="one-hypervisor"),
+        pytest.param([("h-1", "pve-01"), ("h-2", "lab-02"), ("h-3", "lab-03")], id="several"),
+    ],
+)
+async def test_the_in_use_refusal_names_the_hypervisor_as_holder_for_every_count(
+    session_factory, fake_secrets, caplog, hypervisors
+):
+    """Issue #1788: a hypervisor is the only holder the secrets service's reference
+    check can report (OPS-SECRET-13), so the 409 names that holder and the step that
+    releases the key, in the same words whether one hypervisor or several hold it.
+    The hypervisor ids and names the upstream detail carries reach neither the
+    answer nor the log line."""
+    token = _admin_token()
+    fake_secrets.in_use_hypervisors = hypervisors
+    async with _client(session_factory) as c:
+        created = (await _register(c, token, secret=KEY)).json()
+        [sub] = await _subscriptions(session_factory)
+        fake_secrets.in_use.add(sub.signing_key_id)
+        caplog.set_level(logging.DEBUG, logger="app.routers.webhooks")
+        refused = await c.delete(
+            f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {token}"}
+        )
+    assert refused.status_code == 409
+    assert refused.json() == {"detail": IN_USE}
+    [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
+    assert record.action == "webhook_signing_key_in_use"
+    assert record.getMessage() == (
+        "Webhook delete refused: the signing key is the credential of a hypervisor"
+    )
+    logged = JSONFormatter("integration").format(record)
+    for h_id, name in hypervisors:
+        assert h_id not in refused.text and name not in refused.text
+        assert h_id not in logged and name not in logged
 
 
 async def test_delete_of_a_key_not_managed_here_is_503_and_deletes_nothing(
