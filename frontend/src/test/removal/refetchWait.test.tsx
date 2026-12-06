@@ -14,9 +14,15 @@ import { server } from "../mocks/server";
 import { useApiTokens, useRevokeApiToken } from "@/api/apiTokens";
 import { useDeleteSecret, useRotateSecretKeys, useSecrets } from "@/api/secrets";
 import { useDeleteTopologyTemplate, useTopologyTemplates } from "@/api/topologyTemplates";
-import { useBulkReservationAction, useClassifyPurpose, usePaginatedReservations } from "@/api/reservations";
-import { useBulkDeleteTopologies, useCreateTopology, usePaginatedTopologies } from "@/api/topologies";
-import { useBulkDeleteDevices, usePaginatedDevices } from "@/api/inventory";
+import {
+  useBulkReservationAction,
+  useCancelReservation,
+  useClassifyPurpose,
+  usePaginatedReservations,
+  useReleaseReservation,
+} from "@/api/reservations";
+import { useBulkDeleteTopologies, useCreateTopology, useDeleteTopology, usePaginatedTopologies } from "@/api/topologies";
+import { useBulkDeleteDevices, useDeleteDevice, usePaginatedDevices } from "@/api/inventory";
 import { useCreateGrant, useDeleteGrant, useGrants } from "@/api/acl";
 import { usePaginatedUsers, useSetUserRole } from "@/api/admin";
 import { useDeleteWebhook, useWebhooks } from "@/api/webhooks";
@@ -27,9 +33,11 @@ import { useDeleteWebhook, useWebhooks } from "@/api/webhooks";
 // the read is still out, and a success leaves `isPending` (and resolves
 // `mutateAsync`) while the read is still out. The classes: the single
 // removals that read again whatever the outcome (the seven hooks the issue
-// named, by their single and bulk shapes, and the webhook delete); the bulk
-// removals, whose per-row failures arrive on their success path; and the
-// creates and updates that read again on success.
+// named, by their single and bulk shapes, the webhook delete, and the four
+// whose onError shows the failure itself: the device page's delete, the
+// Topologies page's single delete, and the Reservations cancel and release);
+// the bulk removals, whose per-row failures arrive on their success path; and
+// the creates and updates that read again on success.
 
 type Row = {
   name: string;
@@ -120,6 +128,60 @@ const ROWS: Row[] = [
     request: { method: "delete", path: "/api/v1/webhooks/:id" },
     ok: noContent,
     variables: "hook-1",
+  },
+  {
+    // INV-DEL-10: a failed delete reads the device lists again.
+    name: "useDeleteDevice",
+    useList: () => usePaginatedDevices(),
+    useAction: useDeleteDevice as Row["useAction"],
+    listPath: "/api/inventory/devices",
+    listAnswer: empty,
+    request: { method: "delete", path: "/api/inventory/devices/:id" },
+    ok: noContent,
+    variables: "dev-1",
+  },
+  {
+    name: "useDeleteTopology",
+    useList: () => usePaginatedTopologies(),
+    useAction: useDeleteTopology as Row["useAction"],
+    listPath: "/api/cabling/topologies",
+    listAnswer: empty,
+    request: { method: "delete", path: "/api/cabling/topologies/:id" },
+    ok: noContent,
+    variables: "topo-1",
+  },
+  {
+    name: "useCancelReservation",
+    useList: () => usePaginatedReservations(),
+    useAction: useCancelReservation as Row["useAction"],
+    listPath: "/api/reservations/",
+    listAnswer: empty,
+    request: { method: "delete", path: "/api/reservations/:id" },
+    ok: noContent,
+    variables: "res-1",
+  },
+  {
+    name: "useReleaseReservation",
+    useList: () => usePaginatedReservations(),
+    useAction: useReleaseReservation as Row["useAction"],
+    listPath: "/api/reservations/",
+    listAnswer: empty,
+    request: { method: "put", path: "/api/reservations/:id/release" },
+    ok: () =>
+      HttpResponse.json({
+        id: "res-1",
+        user_id: "user-1",
+        device_ids: [],
+        topology_id: null,
+        topology_type: "physical",
+        status: "COMPLETED",
+        purpose: null,
+        start_time: NOW,
+        end_time: NOW,
+        created_at: NOW,
+        updated_at: NOW,
+      }),
+    variables: "res-1",
   },
   {
     name: "useBulkReservationAction",
