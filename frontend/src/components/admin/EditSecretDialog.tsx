@@ -10,17 +10,16 @@ import { SecretName } from "@/components/admin/SecretName";
 import { errorDetail } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import {
-  DEFAULT_SECRET_TYPE,
   SECRET_DESCRIPTION_MAX,
-  SECRET_TYPES,
   emptyEntry,
+  isSecretType,
   secretEditProblem,
   secretUpdateBody,
   type SecretEntryDraft,
 } from "@/lib/secrets";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { UNSAVED_SECRET_SAVING_TEXT } from "@/lib/unsavedChanges";
-import type { SecretSummary, SecretType, SecretUpdate } from "@/types/secret.types";
+import type { SecretSummary, SecretUpdate } from "@/types/secret.types";
 
 /** The edit request failed without a refusal from the server: the change may have been saved. */
 const EDIT_ANSWER_LOST_TEXT =
@@ -29,9 +28,8 @@ const EDIT_ANSWER_LOST_TEXT =
 const FIELD_CLASS =
   "w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400";
 
-function knownType(type: string): SecretType {
-  return SECRET_TYPES.find((t) => t.value === type)?.value ?? DEFAULT_SECRET_TYPE;
-}
+/** Save with no field changed: the page sends nothing (OPS-SECRET-26). */
+const NOTHING_CHANGED_TEXT = "No changes to save";
 
 /**
  * The Edit secret dialog (OPS-SECRET-26, OPS-SECRET-27): the type and the
@@ -44,6 +42,10 @@ function knownType(type: string): SecretType {
  * the same close, leave, late-answer, and lost-answer rules. The list is
  * refetched whatever the outcome, so a 404 (another admin deleted the
  * secret) takes the stale row away.
+ *
+ * Every field starts as the secret's own, a type the page does not know
+ * included, and the request carries only the fields the admin changed; with
+ * none changed, Save sends no request and closes the dialog.
  */
 export function EditSecretDialog({ secret, onClose }: { secret: SecretSummary | null; onClose: () => void }) {
   const { update, isPending } = useUpdateSecret();
@@ -101,7 +103,7 @@ function EditSecretFlow({
   onCancel: () => void;
   onSaved: () => void;
 }) {
-  const [type, setType] = useState<SecretType>(() => knownType(secret.type));
+  const [type, setType] = useState(secret.type);
   const [description, setDescription] = useState(secret.description ?? "");
   const [replaceValue, setReplaceValue] = useState(false);
   const [entries, setEntries] = useState<SecretEntryDraft[]>(() => [emptyEntry()]);
@@ -116,13 +118,19 @@ function EditSecretFlow({
 
   const submit = async () => {
     const form = { type, description, replaceValue, entries };
-    const problem = secretEditProblem(form);
+    const problem = secretEditProblem(form, secret);
     if (problem) {
       toast.error(problem);
       return;
     }
+    const body = secretUpdateBody(form, secret);
+    if (Object.keys(body).length === 0) {
+      toast.success(NOTHING_CHANGED_TEXT);
+      onSaved();
+      return;
+    }
     try {
-      const answer = await update({ id: secret.id, body: secretUpdateBody(form, secret) });
+      const answer = await update({ id: secret.id, body });
       if (!mounted.current) {
         toastErrorUntilDismissed(
           `The change to secret "${isolated(answer.name)}" was saved after the page was left, so this page never confirmed it. Check the list.`,
@@ -140,7 +148,13 @@ function EditSecretFlow({
 
   return (
     <div className="space-y-4">
-      <SecretTypeField id="secret-edit-type" value={type} onChange={setType} disabled={isPending} />
+      <SecretTypeField
+        id="secret-edit-type"
+        value={type}
+        onChange={setType}
+        disabled={isPending}
+        storedType={isSecretType(secret.type) ? undefined : secret.type}
+      />
 
       <div>
         <label htmlFor="secret-edit-description" className="block text-sm font-medium text-gray-700 mb-1">

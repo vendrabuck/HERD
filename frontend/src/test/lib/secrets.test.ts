@@ -68,7 +68,7 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
   it.each(EDIT_CASES.map((c) => [c.case, c] as const))(
     "edit, %s: refused by the form exactly when the service refuses it",
     (_name, c) => {
-      expect(secretEditProblem(c.form) === null).toBe(c.accepted);
+      expect(secretEditProblem(c.form, CURRENT) === null).toBe(c.accepted);
     },
   );
 
@@ -103,12 +103,41 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
       ],
     };
     expect(secretFormProblem(form)).toBe("Entries 1 and 3 have the same key");
-    expect(secretEditProblem({ type: "generic", description: "", replaceValue: true, entries: form.entries })).toBe(
+    expect(secretEditProblem({ type: "generic", description: "", replaceValue: true, entries: form.entries }, CURRENT)).toBe(
       "Entries 1 and 3 have the same key",
     );
     // Turned off, the entries are not sent, so they are not judged.
-    expect(secretEditProblem({ type: "generic", description: "", replaceValue: false, entries: form.entries })).toBe(
+    expect(secretEditProblem({ type: "generic", description: "", replaceValue: false, entries: form.entries }, CURRENT)).toBe(
       null,
+    );
+  });
+
+  it("an untouched field is neither sent nor judged, a type the page does not know included", () => {
+    const stored = { type: "some_old_type", description: "x".repeat(1100) };
+    const untouched: SecretEditForm = {
+      type: stored.type,
+      description: stored.description,
+      replaceValue: false,
+      entries: [{ key: "", value: "" }],
+    };
+    expect(secretUpdateBody(untouched, stored)).toEqual({});
+    expect(secretEditProblem(untouched, stored)).toBe(null);
+  });
+
+  it("each changed field alone is the only field in the body", () => {
+    const stored = { type: "some_old_type", description: "old" };
+    const untouched: SecretEditForm = { type: stored.type, description: "old", replaceValue: false, entries: [] };
+    expect(secretUpdateBody({ ...untouched, type: "token" }, stored)).toEqual({ type: "token" });
+    expect(secretUpdateBody({ ...untouched, description: "new" }, stored)).toEqual({ description: "new" });
+    expect(secretUpdateBody({ ...untouched, description: "" }, stored)).toEqual({ description: "" });
+    const entries = [{ key: "password", value: "v" }];
+    expect(secretUpdateBody({ ...untouched, replaceValue: true, entries }, stored)).toEqual({ data: { password: "v" } });
+    // A type the service does not accept is never sent, and refused when it is not the stored one.
+    expect(secretUpdateBody({ ...untouched, type: "other_old_type" }, stored)).toEqual({});
+    expect(secretEditProblem({ ...untouched, type: "other_old_type" }, stored)).toBe("Pick one of the listed types");
+    // Changed to a description the service refuses: judged, since it would be sent.
+    expect(secretEditProblem({ ...untouched, description: "x".repeat(1025) }, stored)).toBe(
+      "Description is at most 1024 characters",
     );
   });
 

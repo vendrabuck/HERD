@@ -59,13 +59,20 @@ export interface SecretForm {
 
 /**
  * The edit form as typed: the type and description always, and the entries
- * only when `replaceValue` is on; with it off the stored value is kept.
+ * only when `replaceValue` is on; with it off the stored value is kept. The
+ * type starts as the secret's own, which may be one the page does not know
+ * (a type stored before the five), so it is a string.
  */
 export interface SecretEditForm {
-  type: SecretType;
+  type: string;
   description: string;
   replaceValue: boolean;
   entries: SecretEntry[];
+}
+
+/** Whether `type` is one of the five types the service accepts. */
+export function isSecretType(type: string): type is SecretType {
+  return SECRET_TYPES.some((t) => t.value === type);
 }
 
 /** The label of a type the page knows, else the type as the server answered it. */
@@ -167,9 +174,21 @@ export function secretFormProblem(form: SecretForm): string | null {
   return secretDescriptionProblem(form.description) ?? secretEntriesProblem(form.entries);
 }
 
-/** The first reason the server would refuse the edit form, or null. */
-export function secretEditProblem(form: SecretEditForm): string | null {
-  return secretDescriptionProblem(form.description) ?? (form.replaceValue ? secretEntriesProblem(form.entries) : null);
+/**
+ * The first reason the server would refuse the edit form's body, or null. A
+ * field is judged only when it is sent, which is when the admin changed it
+ * (`secretUpdateBody`): an untouched type or description is never refused.
+ */
+export function secretEditProblem(
+  form: SecretEditForm,
+  current: Pick<SecretSummary, "type" | "description">,
+): string | null {
+  if (form.type !== current.type && !isSecretType(form.type)) return "Pick one of the listed types";
+  if (form.description !== (current.description ?? "")) {
+    const problem = secretDescriptionProblem(form.description);
+    if (problem) return problem;
+  }
+  return form.replaceValue ? secretEntriesProblem(form.entries) : null;
 }
 
 /**
@@ -202,15 +221,17 @@ export function secretCreateBody(form: SecretForm): SecretCreate {
  * given, and cannot set the description back to null, so an untouched empty
  * description is left out rather than stored as ""), and `data` only when
  * the value is replaced, so without it the stored ciphertext is untouched
- * (OPS-SECRET-11). With nothing changed the body is empty, which the route
- * accepts and which changes nothing but `updated_by` and `updated_at`.
+ * (OPS-SECRET-11). A type the page does not know is sent only if the admin
+ * picked another one, so it is never replaced by a default. With nothing
+ * changed the body is empty; the page then sends no request (`EditSecretFlow`),
+ * since the route would still set `updated_by` and `updated_at`.
  */
 export function secretUpdateBody(
   form: SecretEditForm,
   current: Pick<SecretSummary, "type" | "description">,
 ): SecretUpdate {
   const body: SecretUpdate = {};
-  if (form.type !== current.type) body.type = form.type;
+  if (form.type !== current.type && isSecretType(form.type)) body.type = form.type;
   if (form.description !== (current.description ?? "")) body.description = form.description;
   if (form.replaceValue) body.data = entriesData(form.entries);
   return body;

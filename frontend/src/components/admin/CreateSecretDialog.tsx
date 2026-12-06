@@ -194,17 +194,24 @@ function CreateSecretFlow({
   );
 }
 
-/** The type select, offering the five types the server accepts. */
-export function SecretTypeField({
+/**
+ * The type select, offering the five types the server accepts. The edit form
+ * passes `storedType` when the secret's own type is not one of them: it is
+ * offered first, as the server answered it and isolated, so an untouched
+ * select keeps it.
+ */
+export function SecretTypeField<T extends string>({
   id,
   value,
   onChange,
   disabled,
+  storedType,
 }: {
   id: string;
-  value: SecretType;
-  onChange: (type: SecretType) => void;
+  value: T;
+  onChange: (type: T) => void;
   disabled: boolean;
+  storedType?: string;
 }) {
   return (
     <div>
@@ -214,10 +221,11 @@ export function SecretTypeField({
       <select
         id={id}
         value={value}
-        onChange={(e) => onChange(e.target.value as SecretType)}
+        onChange={(e) => onChange(e.target.value as T)}
         disabled={disabled}
         className={FIELD_CLASS}
       >
+        {storedType !== undefined && <option value={storedType}>{isolated(storedType)}</option>}
         {SECRET_TYPES.map((t) => (
           <option key={t.value} value={t.value}>
             {t.label}

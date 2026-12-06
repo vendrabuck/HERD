@@ -642,6 +642,30 @@ describe("SecretsPage create (OPS-SECRET-26, OPS-SECRET-27)", () => {
   });
 });
 
+// Each edit field changed alone, and the raw JSON text the server must receive: that field only.
+const SINGLE_FIELD_CHANGES = [
+  ["the type", (dialog: HTMLElement) => fireEvent.change(within(dialog).getByLabelText("Type"), { target: { value: "api_key" } }), '{"type":"api_key"}'],
+  [
+    "the description",
+    (dialog: HTMLElement) =>
+      fireEvent.change(within(dialog).getByLabelText("Description (optional)"), { target: { value: "new text" } }),
+    '{"description":"new text"}',
+  ],
+  [
+    "the description, emptied",
+    (dialog: HTMLElement) => fireEvent.change(within(dialog).getByLabelText("Description (optional)"), { target: { value: "" } }),
+    '{"description":""}',
+  ],
+  [
+    "the value",
+    (dialog: HTMLElement) => {
+      fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+      fillEntries(dialog, [["password", VALUE]]);
+    },
+    `{"data":{"password":"${VALUE}"}}`,
+  ],
+] as const;
+
 describe("SecretsPage edit (OPS-SECRET-26, OPS-SECRET-27)", () => {
   async function openEdit(name: string) {
     fireEvent.click(await screen.findByRole("button", { name: `Edit secret ${name}` }));
@@ -701,9 +725,63 @@ describe("SecretsPage edit (OPS-SECRET-26, OPS-SECRET-27)", () => {
     fireEvent.click(replace);
     expect(within(dialog).getByLabelText("Entry 1 value")).toHaveValue("");
     fireEvent.click(replace);
+    // Nothing else changed, so there is nothing to send.
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(puts).toHaveLength(1));
-    expect(JSON.stringify(puts)).not.toContain(VALUE);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("No changes to save"));
+    expect(puts).toEqual([]);
+    expect(placesHoldingValue()).toEqual([]);
+  });
+
+  it("Save with no field changed sends no request and closes the dialog", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", type: "token", description: "lab login" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    expect(within(dialog).getByLabelText("Type")).toHaveValue("token");
+    expect(within(dialog).getByLabelText("Description (optional)")).toHaveValue("lab login");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: 'Edit secret "pve-root"' })).not.toBeInTheDocument());
+    expect(toastSuccess.mock.calls).toEqual([["No changes to save"]]);
+    expect(puts).toEqual([]);
+    expect(putTexts).toEqual([]);
+  });
+
+  it.each(SINGLE_FIELD_CHANGES)("changing only %s sends only that field", async (_name, change, sent) => {
+    secrets = [secret({ id: "s-1", name: "pve-root", type: "token", description: "lab login" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    change(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putTexts).toHaveLength(1));
+    expect(putTexts).toEqual([sent]);
+  });
+
+  it("a secret of a type the page does not know keeps it unless the admin picks another", async () => {
+    secrets = [secret({ id: "s-c", name: "legacy", type: "some_old_type", description: null })];
+    renderPage();
+    const dialog = await openEdit("legacy");
+    const select = within(dialog).getByLabelText("Type");
+    expect(select).toHaveValue("some_old_type");
+    // Offered first, as the server answered it and isolated, then the five types.
+    expect(within(select).getAllByRole("option").map((o) => [o.getAttribute("value"), o.textContent])).toEqual([
+      ["some_old_type", "\u2068some_old_type\u2069"],
+      ["api_key", "API key"],
+      ["ssh_key", "SSH key"],
+      ["password", "Password"],
+      ["token", "Token"],
+      ["generic", "Generic"],
+    ]);
+    fireEvent.change(within(dialog).getByLabelText("Description (optional)"), { target: { value: "kept type" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret updated"));
+    expect(putTexts).toEqual(['{"description":"kept type"}']);
+
+    // Picking another type and back again sends nothing about the type either.
+    const again = await openEdit("legacy");
+    fireEvent.change(within(again).getByLabelText("Type"), { target: { value: "generic" } });
+    fireEvent.change(within(again).getByLabelText("Type"), { target: { value: "some_old_type" } });
+    fireEvent.click(within(again).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("No changes to save"));
+    expect(putTexts).toHaveLength(1);
   });
 
   it("a 404 (another admin deleted it) shows the server's text, and the refetched list drops the row", async () => {
