@@ -94,7 +94,9 @@ export function useDeleteTopologyTemplate() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteTemplate,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["topology-templates"] }),
+    // Whatever the outcome: a 404 means the template is already gone, and a
+    // failure with no usable answer may have deleted it (TOPO-UI-34).
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["topology-templates"] }),
   });
 }
 

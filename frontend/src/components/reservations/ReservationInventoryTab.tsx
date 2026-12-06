@@ -5,6 +5,7 @@ import { usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { ownValue } from "@/lib/ownValue";
 
 interface Props {
   deviceIds: string[];
@@ -173,7 +174,7 @@ function DeviceRow({
         <ChevronIcon expanded={expanded} />
         <span className="text-sm font-medium text-gray-800 flex-1">{name}</span>
         <span className="text-xs text-gray-400">{templateName}</span>
-        <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${statusColor[status] ?? "bg-gray-100 text-gray-600"}`}>
+        <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${ownValue(statusColor, status) ?? "bg-gray-100 text-gray-600"}`}>
           {status}
         </span>
       </button>

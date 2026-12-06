@@ -5,6 +5,7 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { PageCapNotice } from "@/components/ui/PageCapNotice";
 import { errorDetail } from "@/lib/errors";
 import { loadState, noItems } from "@/lib/loadState";
+import { ownValue } from "@/lib/ownValue";
 
 const STATUS_COLORS: Record<string, string> = {
   pending: "text-yellow-700",
@@ -77,7 +78,7 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
                     <td className="py-1 text-gray-700">
                       {new Date(j.scheduled_for).toLocaleString()}
                     </td>
-                    <td className={`py-1 ${STATUS_COLORS[j.status] ?? "text-gray-700"}`}>
+                    <td className={`py-1 ${ownValue(STATUS_COLORS, j.status) ?? "text-gray-700"}`}>
                       {j.status}
                       {j.error && <span className="ml-1 text-gray-500">({j.error})</span>}
                     </td>

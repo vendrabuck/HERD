@@ -8,6 +8,8 @@
  * carries after it was removed from the list.
  */
 
+import { ownValue } from "@/lib/ownValue";
+
 // The literal bucket key the reporting endpoint uses for a null category
 // (GET /reservations/reports/utilization). A reservation's own
 // `purpose_category` field uses null instead; both mean the same thing.
@@ -37,5 +39,5 @@ export function humanizePurposeCategory(value: string): string {
 
 export function purposeCategoryLabel(value: string | null | undefined): string {
   if (isUnclassifiedCategory(value)) return "Unclassified";
-  return DEFAULT_LABELS[value as string] ?? humanizePurposeCategory(value as string);
+  return ownValue(DEFAULT_LABELS, value as string) ?? humanizePurposeCategory(value as string);
 }
