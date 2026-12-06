@@ -8,13 +8,18 @@ import type { SecretCreate, SecretSummary, SecretType, SecretUpdate } from "@/ty
  * `RESERVED_NAME_PREFIXES` in `services/secrets/app/schemas/secret.py` and
  * `services/secrets/app/services/managed.py`, plus the shared body check that
  * refuses a lone surrogate anywhere in a body (OPS-VALID-6). The form refuses
- * exactly what the server refuses, never more, with two recorded kinds of
+ * exactly what the server refuses, never more, with three recorded kinds of
  * exception: a NUL in the description, which the schema accepts and
- * PostgreSQL refuses, and text the page's fields cannot hold as typed (a line
+ * PostgreSQL refuses; text the page's fields cannot hold as typed (a line
  * break in a key or a description, which a one-line field drops, and a
  * carriage return in a value, which a text field turns into a line feed),
  * which the service accepts and the page leaves to the API rather than send
- * changed.
+ * changed; and, by decision, a value of only blank entries (each with an empty
+ * key and an empty value), which the service accepts and stores as one entry
+ * keyed "" and valued "": the form starts with a blank entry, so Save with
+ * nothing typed would otherwise replace a stored credential with it. The API
+ * accepts such a value for a caller who means it. A blank entry beside a
+ * filled one is never sent (`sentEntries`).
  * Lengths count code points (Python `len`), not UTF-16 units. Nothing is
  * trimmed, case-folded, or normalized: a credential's bytes are the admin's.
  * `frontend/src/test/fixtures/secretFormCases.json` holds the cases both sides
@@ -123,20 +128,39 @@ export function holdsRefusedNameCharacter(name: string): boolean {
 }
 
 /**
+ * Whether an entry is blank: its key and its value are both empty, as a new
+ * entry starts. A blank entry is never sent (`sentEntries`).
+ */
+export function isBlankEntry(entry: SecretEntry): boolean {
+  return entry.key === "" && entry.value === "";
+}
+
+/** The refusal of a value whose every entry is blank (the form's one decided exception, OPS-SECRET-26). */
+export const NO_FILLED_ENTRY_TEXT =
+  "A value needs at least one entry with a key or a value; an entry with both empty can be stored through the API";
+
+/**
  * The first reason the entries cannot be sent, or null. At least one entry
- * (`data`'s `min_length=1`); no lone surrogate in a key or a value (the shared
- * body check); no two entries with the same key, since an object holds a key
- * once and the later entry would silently replace the earlier. And what the
- * page's fields cannot hold as typed, which the server accepts: a line break
- * in a key (a one-line field) or a carriage return in a value (a text field
- * turns it into a line feed). An empty key and an empty value are accepted,
- * as the server accepts them, and so is every other character: a NUL, a
- * control character, a line feed in a value, leading or trailing spaces.
+ * (`data`'s `min_length=1`), and at least one that is not blank: a value of
+ * only blank entries is refused although the server accepts it (see the
+ * module's note). Then, for each entry that is not blank (a blank one is not
+ * sent, so it is not judged): no lone surrogate in a key or a value (the
+ * shared body check); no two entries with the same key, since an object holds
+ * a key once and the later entry would silently replace the earlier. And what
+ * the page's fields cannot hold as typed, which the server accepts: a line
+ * break in a key (a one-line field) or a carriage return in a value (a text
+ * field turns it into a line feed). An empty key with a value, and a key with
+ * an empty value, are accepted, as the server accepts them, and so is every
+ * other character: a NUL, a control character, a line feed in a value,
+ * leading or trailing spaces. Entries are numbered as the form shows them,
+ * blank ones counted.
  */
 export function secretEntriesProblem(entries: readonly SecretEntry[]): string | null {
   if (entries.length === 0) return "Add at least one entry";
+  if (entries.every(isBlankEntry)) return NO_FILLED_ENTRY_TEXT;
   const firstWithKey = new Map<string, number>();
   for (const [index, entry] of entries.entries()) {
+    if (isBlankEntry(entry)) continue;
     const number = index + 1;
     if (holdsLoneSurrogate(entry.key)) return `Entry ${number}: the key holds a character that cannot be stored`;
     if (holdsLoneSurrogate(entry.value)) return `Entry ${number}: the value holds a character that cannot be stored`;
@@ -209,13 +233,26 @@ export function secretEditProblem(
 }
 
 /**
- * Every entry as an own property, defined rather than assigned, so a key
- * named `__proto__` is a key like any other instead of setting the object's
- * prototype (an assignment would drop it from the body without a word).
+ * The entries the page sends, in the form's order: every entry that is not
+ * blank, so an entry the admin added and left empty is never stored. A form of
+ * only blank entries is refused (`secretEntriesProblem`) and never sent; for
+ * it the entries are returned as they are, so the body built for it is the
+ * one the API would take (`secretFormCases.json` judges that body).
+ */
+export function sentEntries<E extends SecretEntry>(entries: readonly E[]): readonly E[] {
+  const filled = entries.filter((entry) => !isBlankEntry(entry));
+  return filled.length > 0 ? filled : entries;
+}
+
+/**
+ * Every entry `sentEntries` keeps, as an own property, defined rather than
+ * assigned, so a key named `__proto__` is a key like any other instead of
+ * setting the object's prototype (an assignment would drop it from the body
+ * without a word).
  */
 function entriesData(entries: readonly SecretEntry[]): Record<string, string> {
   const data: Record<string, string> = {};
-  for (const entry of entries) {
+  for (const entry of sentEntries(entries)) {
     Object.defineProperty(data, entry.key, { value: entry.value, enumerable: true, writable: true, configurable: true });
   }
   return data;
@@ -223,7 +260,7 @@ function entriesData(entries: readonly SecretEntry[]): Record<string, string> {
 
 /**
  * The body the create form sends: the name, the type, and every key and value
- * exactly as typed, and no `description` key when the field is empty (the
+ * exactly as typed (a blank entry left out, `sentEntries`), and no `description` key when the field is empty (the
  * server stores null).
  */
 export function secretCreateBody(form: SecretForm): SecretCreate {

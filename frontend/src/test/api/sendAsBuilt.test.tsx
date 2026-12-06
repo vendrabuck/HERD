@@ -1,4 +1,4 @@
-import axios, { type AxiosRequestConfig } from "axios";
+import axios, { type AxiosInstance, type AxiosRequestConfig } from "axios";
 import { http, HttpResponse } from "msw";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -205,12 +205,45 @@ describe("apiClient passes every other body through as before", () => {
     ["an object with toJSON", () => ({ toJSON: () => ({ shown: "yes" }), hidden: "no" }), undefined],
   ];
 
-  it.each(bodies)("%s", async (_name, body, config) => {
-    const seen = captureBodies("post");
-    await reference.post(PATH, body(), config);
-    await apiClient.post(PATH, body(), config);
+  // Every call that carries a body, each through its own wrapper in sendAsBuilt.ts:
+  // the body argument of post, put, patch, and query, and the config's data for
+  // delete and request, which take the content type from that same config.
+  type Send = (client: AxiosInstance, body: unknown, config: AxiosRequestConfig | undefined) => Promise<unknown>;
+  const senders: readonly (readonly [string, Send])[] = [
+    ["post", (client, body, config) => client.post(PATH, body, config)],
+    ["put", (client, body, config) => client.put(PATH, body, config)],
+    ["patch", (client, body, config) => client.patch(PATH, body, config)],
+    ["query", (client, body, config) => client.query(PATH, body, config)],
+    ["delete with the body in its config", (client, body, config) => client.delete(PATH, { ...config, data: body })],
+    ["request", (client, body, config) => client.request({ ...config, url: PATH, method: "post", data: body })],
+  ];
+  const calls = senders.flatMap(([how, send]) => bodies.map(([name, body, config]) => [how, name, send, body, config] as const));
+
+  it.each(calls)("%s: %s", async (_how, _name, send, body, config) => {
+    const seen: { method: string; text: string; contentType: string | null }[] = [];
+    server.use(
+      http.all(URL, async ({ request }) => {
+        seen.push({ method: request.method, text: await request.text(), contentType: request.headers.get("content-type") });
+        return HttpResponse.json({ ok: true });
+      }),
+    );
+    await send(reference, body(), config);
+    await send(apiClient, body(), config);
     expect(seen).toHaveLength(2);
+    expect(seen[1].method).toBe(seen[0].method);
     expect(withoutBoundary(seen[1])).toEqual(withoutBoundary(seen[0]));
+  });
+
+  it("each call above reaches the server with its own method", async () => {
+    const methods: string[] = [];
+    server.use(
+      http.all(URL, ({ request }) => {
+        methods.push(request.method);
+        return HttpResponse.json({ ok: true });
+      }),
+    );
+    for (const [, send] of senders) await send(apiClient, { a: 1 }, undefined);
+    expect(methods).toEqual(["POST", "PUT", "PATCH", "QUERY", "DELETE", "POST"]);
   });
 
   it("the array's objects keep every key, since axios copies only the array", async () => {

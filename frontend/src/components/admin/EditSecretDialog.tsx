@@ -49,7 +49,12 @@ const NOTHING_CHANGED_TEXT = "No changes to save";
  * included, and the request carries only the fields the admin changed; with
  * none changed, Save sends no request and closes the dialog. A stored
  * description holding a line break is shown read-only: the one-line field
- * cannot hold it, so an edit there would drop the line break.
+ * cannot hold it, so an edit there would drop the line break. Replace
+ * description unlocks the field and empties it, so nothing of the old text is
+ * altered: what is typed then is a new description, and an empty field clears
+ * it (the request carries `description: ""`; the route keeps the stored one
+ * when it is given null or nothing). Left alone, the stored description is
+ * kept byte for byte and not sent.
  */
 export function EditSecretDialog({ secret, onClose }: { secret: SecretSummary | null; onClose: () => void }) {
   const { update, isPending } = useUpdateSecret();
@@ -112,7 +117,15 @@ function EditSecretFlow({
   const [replaceValue, setReplaceValue] = useState(false);
   const [entries, setEntries] = useState<SecretEntryDraft[]>(() => [emptyEntry()]);
   const descriptionGuard = useOneLinePasteGuard();
-  const descriptionLocked = holdsLineBreak(secret.description ?? "");
+  const [descriptionReplaced, setDescriptionReplaced] = useState(false);
+  const descriptionLocked = holdsLineBreak(secret.description ?? "") && !descriptionReplaced;
+  const descriptionField = useRef<HTMLInputElement>(null);
+
+  const replaceDescription = () => {
+    setDescriptionReplaced(true);
+    setDescription("");
+    descriptionField.current?.focus();
+  };
 
   const mounted = useRef(false);
   useEffect(() => {
@@ -167,6 +180,7 @@ function EditSecretFlow({
           Description (optional)
         </label>
         <input
+          ref={descriptionField}
           id="secret-edit-description"
           type="text"
           value={description}
@@ -189,9 +203,22 @@ function EditSecretFlow({
         <PasteNotice id="secret-edit-description-notice" notice={descriptionGuard.notice} />
         <p id="secret-edit-description-hint" className="mt-1 text-xs text-gray-500">
           {descriptionLocked
-            ? "This description has a line break, which this one-line field cannot hold, so it is kept as it is. Change it through the API."
-            : `At most ${SECRET_DESCRIPTION_MAX} characters. Shown in the list; never put a credential here.`}
+            ? "This description has a line break, which this one-line field cannot hold, so it is kept as it is. Replace description empties the field for a new description, or none; a description with a line break is set through the API."
+            : descriptionReplaced
+              ? `A new description replaces the stored one; left empty, the description is cleared. At most ${SECRET_DESCRIPTION_MAX} characters. Shown in the list; never put a credential here.`
+              : `At most ${SECRET_DESCRIPTION_MAX} characters. Shown in the list; never put a credential here.`}
         </p>
+        {descriptionLocked && (
+          <button
+            type="button"
+            onClick={replaceDescription}
+            disabled={isPending}
+            aria-describedby="secret-edit-description-hint"
+            className="mt-1 text-sm text-blue-600 hover:text-blue-800 disabled:opacity-50"
+          >
+            Replace description
+          </button>
+        )}
       </div>
 
       <label className="flex items-center gap-2 text-sm text-gray-700">

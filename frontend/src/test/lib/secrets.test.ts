@@ -2,12 +2,14 @@ import { describe, it, expect } from "vitest";
 import {
   CARRIAGE_RETURN_NOTICE,
   LINE_BREAK_NOTICE,
+  NO_FILLED_ENTRY_TEXT,
   ONE_LINE_FIELD_NOTICE,
   RESERVED_SECRET_NAME_PREFIXES,
   SECRET_TYPES,
   adminSecrets,
   holdsLoneSurrogate,
   holdsRefusedNameCharacter,
+  isBlankEntry,
   oneLinePasteRefusal,
   pasteRefusal,
   secretCreateBody,
@@ -26,10 +28,12 @@ import formCases from "../fixtures/secretFormCases.json";
 // services/secrets/tests/test_secret_form_parity.py sends every body to the
 // running app and holds it to that, so the form below is judged against the
 // service. A case marked `known_disagreement` is one the form refuses although
-// the app on SQLite accepts it (PostgreSQL refuses it); a case marked
+// the app on SQLite accepts it: PostgreSQL refuses it (`accepted` false), or the
+// service accepts it and the form refuses it by decision (`accepted` true, a
+// value of only blank entries); a case marked
 // `page_cannot_send` is one the service accepts but the page's fields cannot
 // hold as typed, so the form refuses it rather than send it changed. The form
-// is never laxer than the service.
+// is never laxer than the service, and stricter only in the marked cases.
 type CreateCase = {
   case: string;
   form: SecretForm;
@@ -55,9 +59,9 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
   });
 
   it.each(CREATE_CASES.map((c) => [c.case, c] as const))(
-    "create, %s: refused by the form exactly when the service refuses it or the page cannot send it",
+    "create, %s: refused by the form exactly when the service refuses it, the page cannot send it, or it is a known disagreement",
     (_name, c) => {
-      expect(secretFormProblem(c.form) === null).toBe(c.accepted && !c.page_cannot_send);
+      expect(secretFormProblem(c.form) === null).toBe(c.accepted && !c.page_cannot_send && !c.known_disagreement);
     },
   );
 
@@ -71,9 +75,9 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
   });
 
   it.each(EDIT_CASES.map((c) => [c.case, c] as const))(
-    "edit, %s: refused by the form exactly when the service refuses it or the page cannot send it",
+    "edit, %s: refused by the form exactly when the service refuses it, the page cannot send it, or it is a known disagreement",
     (_name, c) => {
-      expect(secretEditProblem(c.form, CURRENT) === null).toBe(c.accepted && !c.page_cannot_send);
+      expect(secretEditProblem(c.form, CURRENT) === null).toBe(c.accepted && !c.page_cannot_send && !c.known_disagreement);
     },
   );
 
@@ -81,13 +85,57 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
     expect(JSON.stringify(secretUpdateBody(c.form, CURRENT))).toBe(JSON.stringify(c.body));
   });
 
-  it("the only cases the form refuses although the app on SQLite accepts them are a NUL in the description", () => {
-    expect(
-      [...CREATE_CASES, ...EDIT_CASES].filter((c) => c.known_disagreement).map((c) => [c.case, c.accepted]),
-    ).toEqual([
+  it("the only cases the form refuses although the app on SQLite accepts them are a NUL in the description and a value of only blank entries", () => {
+    const marked = [...CREATE_CASES, ...EDIT_CASES].filter((c) => c.known_disagreement);
+    expect(marked.map((c) => [c.case, c.accepted])).toEqual([
       ["a description holding NUL", false],
+      ["an entry with an empty key and an empty value", true],
       ["a description holding NUL", false],
+      ["a replaced value with an empty key and value", true],
     ]);
+    // The blank-value disagreement is refused with its own message, which points to the API.
+    for (const c of marked.filter((m) => m.accepted)) {
+      const problem = "name" in c.form ? secretFormProblem(c.form as SecretForm) : secretEditProblem(c.form, CURRENT);
+      expect(problem).toBe(NO_FILLED_ENTRY_TEXT);
+      expect(c.form.entries.every(isBlankEntry)).toBe(true);
+    }
+  });
+
+  it("a blank entry is never sent or judged, whatever its place, and only a value of nothing but blank entries is refused", () => {
+    const form = (entries: SecretForm["entries"]): SecretForm => ({ name: "x", type: "generic", description: "", entries });
+    const blank = { key: "", value: "" };
+    // Trailing, leading, between, and more than one: each left out of the body.
+    for (const entries of [
+      [{ key: "user", value: "root" }, blank],
+      [blank, { key: "user", value: "root" }],
+      [{ key: "user", value: "root" }, blank, { key: "pass", value: "pw" }],
+      [blank, blank, { key: "user", value: "root" }, blank],
+    ]) {
+      expect(secretFormProblem(form(entries))).toBe(null);
+      expect(JSON.stringify(secretCreateBody(form(entries)).data)).toBe(
+        JSON.stringify(Object.fromEntries(entries.filter((e) => e !== blank).map((e) => [e.key, e.value]))),
+      );
+      const edit: SecretEditForm = { type: "generic", description: "", replaceValue: true, entries };
+      expect(secretEditProblem(edit, CURRENT)).toBe(null);
+      expect(Object.keys(secretUpdateBody(edit, CURRENT).data ?? {})).not.toContain("");
+    }
+    // An entry with only a key, or only a value, is filled: it is sent, an empty key included.
+    expect(secretCreateBody(form([{ key: "user", value: "" }, blank])).data).toEqual({ user: "" });
+    expect(secretCreateBody(form([blank, { key: "", value: "v" }])).data).toEqual({ "": "v" });
+    // Two blank entries never count as two entries with the same key; two filled ones with an empty key do.
+    expect(secretFormProblem(form([blank, { key: "", value: "a" }, blank]))).toBe(null);
+    expect(secretFormProblem(form([{ key: "", value: "a" }, blank, { key: "", value: "b" }]))).toBe(
+      "Entries 1 and 3 have the same key",
+    );
+    // Only blank entries, however many, on create and on a replacement: refused.
+    for (const entries of [[blank], [blank, blank], [blank, blank, blank]]) {
+      expect(secretFormProblem(form(entries))).toBe(NO_FILLED_ENTRY_TEXT);
+      expect(secretEditProblem({ type: "generic", description: "", replaceValue: true, entries }, CURRENT)).toBe(
+        NO_FILLED_ENTRY_TEXT,
+      );
+    }
+    // Turned off, the entries are not sent, so blank ones are not judged either.
+    expect(secretEditProblem({ type: "generic", description: "", replaceValue: false, entries: [blank] }, CURRENT)).toBe(null);
   });
 
   it("the only cases the page cannot send, though the service accepts them, are line breaks in a one-line field and a carriage return in a value", () => {

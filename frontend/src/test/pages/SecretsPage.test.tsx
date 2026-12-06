@@ -1,5 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -24,7 +25,7 @@ import { MemoryDataRouter } from "../dataRouter";
 import { placesHoldingSecret, startLeakWatch, stopLeakWatch, type LeakWatch } from "../secretLeaks";
 import { TEST_TOAST, renderedToast, toastText } from "../toastText";
 import { SecretsPage } from "@/pages/admin/SecretsPage";
-import { CARRIAGE_RETURN_NOTICE, LINE_BREAK_NOTICE, ONE_LINE_FIELD_NOTICE } from "@/lib/secrets";
+import { CARRIAGE_RETURN_NOTICE, LINE_BREAK_NOTICE, NO_FILLED_ENTRY_TEXT, ONE_LINE_FIELD_NOTICE } from "@/lib/secrets";
 
 // The value an admin types. The service never answers it, so the page must
 // hold it in the one field it is typed into and nowhere else.
@@ -247,6 +248,10 @@ const ROTATE_CONFIRMATION_TEXT =
   "This is not the answer to a leaked credential (replace that secret's value) or to a leaked SECRETS_KEK (follow the SECRETS_KEK_PREVIOUS " +
   "steps in docs/OPERATIONS.md, Secrets-service key rotation). With more than one secrets replica, do not run it while the replicas run " +
   "different SECRETS_KEK values.";
+const LOCKED_DESCRIPTION_HINT =
+  "This description has a line break, which this one-line field cannot hold, so it is kept as it is. Replace description empties the field for a new description, or none; a description with a line break is set through the API.";
+const REPLACED_DESCRIPTION_HINT =
+  "A new description replaces the stored one; left empty, the description is cleared. At most 1024 characters. Shown in the list; never put a credential here.";
 const SAVING_TEXT =
   "A secret is being stored. If you leave now, it may be stored anyway, and this page will not confirm it.";
 
@@ -569,6 +574,36 @@ describe("SecretsPage create (OPS-SECRET-26, OPS-SECRET-27)", () => {
     expect(placesHoldingValue()).toEqual([]);
   });
 
+  it("Create with no entry filled is refused before any request; an entry left blank beside a filled one is not sent", async () => {
+    renderPage();
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "pve-root" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add entry" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    expect(toastError.mock.calls).toEqual([[NO_FILLED_ENTRY_TEXT]]);
+    expect(postTexts).toEqual([]);
+    // Fill the second entry only: the first, left blank, is not sent as an entry keyed "".
+    fireEvent.change(within(dialog).getByLabelText("Entry 2 key"), { target: { value: "password" } });
+    fireEvent.change(within(dialog).getByLabelText("Entry 2 value"), { target: { value: VALUE } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add entry" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret created"));
+    expect(postTexts).toEqual([`{"name":"pve-root","type":"generic","data":{"password":"${VALUE}"}}`]);
+  });
+
+  it("an entry with only a key or only a value is filled, and is sent, an empty key included", async () => {
+    renderPage();
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "pve-root" });
+    fillEntries(dialog, [
+      ["user", ""],
+      ["", VALUE],
+    ]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(postTexts).toHaveLength(1));
+    expect(postTexts).toEqual([`{"name":"pve-root","type":"generic","data":{"user":"","":"${VALUE}"}}`]);
+  });
+
   it.each([
     ["a taken name (409)", 409, { detail: "A secret with this name already exists" }, "A secret with this name already exists"],
     [
@@ -782,6 +817,30 @@ describe("SecretsPage edit (OPS-SECRET-26, OPS-SECRET-27)", () => {
     expect(putTexts).toEqual([`{"data":${OBJECT_NAMED_DATA_TEXT}}`]);
   });
 
+  it("Replace with nothing typed is refused before any request, so the stored value is kept", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(toastError.mock.calls).toEqual([[NO_FILLED_ENTRY_TEXT]]);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(puts).toEqual([]);
+    expect(screen.getByRole("dialog", { name: 'Edit secret "pve-root"' })).toBe(dialog);
+  });
+
+  it("Replace sends only the entries filled: one added and left blank is not stored", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+    fillEntries(dialog, [["password", VALUE]]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add entry" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret value replaced"));
+    expect(putTexts).toEqual([`{"data":{"password":"${VALUE}"}}`]);
+  });
+
   it("turning Replace off drops what was typed, and the save sends no value", async () => {
     secrets = [secret({ id: "s-1", name: "pve-root" })];
     renderPage();
@@ -806,13 +865,70 @@ describe("SecretsPage edit (OPS-SECRET-26, OPS-SECRET-27)", () => {
     const dialog = await openEdit("pve-root");
     const field = within(dialog).getByLabelText("Description (optional)");
     expect(field).toHaveAttribute("readonly");
-    expect(field).toHaveAccessibleDescription(
-      "This description has a line break, which this one-line field cannot hold, so it is kept as it is. Change it through the API.",
+    expect(field).toHaveAccessibleDescription(LOCKED_DESCRIPTION_HINT);
+    expect(within(dialog).getByRole("button", { name: "Replace description" })).toHaveAccessibleDescription(
+      LOCKED_DESCRIPTION_HINT,
     );
     fireEvent.change(within(dialog).getByLabelText("Type"), { target: { value: "api_key" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(putTexts).toHaveLength(1));
     expect(putTexts).toEqual(['{"type":"api_key"}']);
+  });
+
+  it("Replace description empties the field, and what is typed then is sent as the new description", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", type: "token", description: "line one\nline two" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Replace description" }));
+    const field = within(dialog).getByLabelText("Description (optional)");
+    expect(field).not.toHaveAttribute("readonly");
+    expect(field).toHaveValue("");
+    expect(field).toHaveAccessibleDescription(REPLACED_DESCRIPTION_HINT);
+    expect(within(dialog).queryByRole("button", { name: "Replace description" })).not.toBeInTheDocument();
+    fireEvent.change(field, { target: { value: "one line now" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret updated"));
+    expect(putTexts).toEqual(['{"description":"one line now"}']);
+    expect(await screen.findByRole("cell", { name: "one line now" })).toBeInTheDocument();
+  });
+
+  it("Replace description with the field left empty clears it, sending an empty description", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", type: "token", description: "line one\nline two" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Replace description" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret updated"));
+    // The route keeps the stored description when given null, so an empty one is what clears it.
+    expect(putTexts).toEqual(['{"description":""}']);
+    await waitFor(() => expect(secrets[0].description).toBe(""));
+  });
+
+  it("Replace description is reached and pressed from the keyboard, and moves focus to the emptied field", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", type: "token", description: "line one\nline two" })];
+    const user = userEvent.setup();
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    const field = within(dialog).getByLabelText("Description (optional)");
+    const replace = within(dialog).getByRole("button", { name: "Replace description" });
+    field.focus();
+    await user.tab();
+    expect(replace).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("");
+    await user.keyboard("typed by keyboard");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putTexts).toHaveLength(1));
+    expect(putTexts).toEqual(['{"description":"typed by keyboard"}']);
+  });
+
+  it("a stored description without a line break offers no Replace description control", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", description: "one line" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    expect(within(dialog).getByLabelText("Description (optional)")).not.toHaveAttribute("readonly");
+    expect(within(dialog).queryByRole("button", { name: "Replace description" })).not.toBeInTheDocument();
   });
 
   it("the edit description refuses a pasted line break with a notice, and its fields opt out of password managers", async () => {

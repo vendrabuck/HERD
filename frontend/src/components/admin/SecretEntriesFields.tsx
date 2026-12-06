@@ -35,7 +35,8 @@ export function PasteNotice({ id, notice }: { id: string; notice: string | null 
  * line break into a key or the one-line value (which drop it) and a carriage
  * return into the textarea (which turns it into a line feed). Multi-line value
  * cannot be turned off while the value holds a line break, for the same
- * reason. Nothing is trimmed.
+ * reason. Nothing is trimmed. An entry left blank (no key, no value) is not
+ * sent (`sentEntries`).
  */
 export function SecretEntriesFields({
   entries,
@@ -67,7 +68,8 @@ export function SecretEntriesFields({
       <legend className="block text-sm font-medium text-gray-700 mb-1">Value</legend>
       <p className="text-xs text-gray-500">
         One or more entries, each a key and a value, stored encrypted as one value. Every character is kept as
-        typed, spaces included. The value is never shown again: to change it, replace it.
+        typed, spaces included; an entry with no key and no value is left out. The value is never shown again: to
+        change it, replace it.
       </p>
       {entries.map((entry, index) => {
         const number = index + 1;

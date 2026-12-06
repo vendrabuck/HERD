@@ -22,9 +22,29 @@ import { AxiosHeaders, type AxiosInstance, type AxiosRequestConfig } from "axios
  * `URLSearchParams`, an `ArrayBuffer` or typed array, a string, an array (axios
  * copies only the array itself, never the objects in it), `undefined`, and a
  * plain object sent under a content type that is not JSON (axios form-encodes
- * that one, and does it from the object). The token-refresh replay calls the
- * client with a config whose body axios already turned into text, so it sends
- * the same body again.
+ * that one, and does it from the object).
+ *
+ * What it covers, and what it does not. `sendBodiesAsBuilt` wraps `post`,
+ * `put`, `patch`, and `query` (the body argument), and `delete` and `request`
+ * (the config's `data`). It does NOT cover:
+ * - calling the client as a function (`apiClient(config)`), which goes
+ *   straight to axios's own `request`. The only such call is the token-refresh
+ *   replay in `client.ts`, which sends the config of the failed attempt, whose
+ *   body is what that attempt sent: JSON text for a JSON body (this wrapper or
+ *   axios wrote it), the same `FormData` for an upload;
+ * - `postForm`, `putForm`, and `patchForm`;
+ * - `get`, `head`, and `options` given a body in their config;
+ * - a client derived from a wrapped one with `.create()`, which is a new,
+ *   unwrapped axios instance.
+ * The content-type test reads only the request's own config and matches
+ * `application/json` case-sensitively, anywhere in the value: a body sent
+ * under another JSON media type (`application/merge-patch+json`) or a
+ * differently cased one (`Application/JSON`) is left to axios as before. A
+ * caller that needs one of those forms with a body keyed by user input must
+ * write the body to JSON text itself. No repository check enforces any of
+ * this, and none guards against axios used directly: the only direct requests
+ * are the refresh and logout calls in `client.ts`, through axios's default
+ * instance, each with a body of the one fixed key `refresh_token`.
  */
 
 /**
