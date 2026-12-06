@@ -28,6 +28,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._upstream_stub import StubUpstreamReader, always
+
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
     echo=False,
@@ -160,21 +162,16 @@ def _patches(execute_fn, fork_wires=None, l3_routes=None, driver_metadata=None, 
     )
 
     stack = ExitStack()
+    # The upstream reads: `with _patches(...) as up` hands `up.reader` to the code.
+    stack.reader = StubUpstreamReader(
+        devices=_device,
+        templates=always(TEMPLATE_DATA),
+        latest_configs=config_side_effect,
+        fork_intents=always(wires_return),
+    )
     for p in [
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_latest_config",
-            new=AsyncMock(side_effect=config_side_effect),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=wires_return),
-        ),
         # ADR 0014 addendum X-G (issue #755): the driver's cached capability
         # claim. Left unpatched, the real function finds no DriverCache row here
         # and answers DEFAULT_DRIVER_METADATA (supports_vrf False).
@@ -249,8 +246,8 @@ async def _l3_row(row_id):
 async def test_build_direction_retry_reconfigures_pinned_set_and_ends_active():
     rid = await _seed_l3_failed("ACTIVE")
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     dests = {d for a, d in calls if a == "configure_route"}
     assert dests == {"10.0.0.0/24", "10.1.0.0/24"}, "the PINNED set, not the edited config"
     assert not any(d == "203.0.113.0/24" for _a, d in calls), "never re-derives from config"
@@ -266,8 +263,8 @@ async def test_build_direction_retry_reconfigures_pinned_set_and_ends_active():
 async def test_release_direction_retry_removes_pinned_set_and_ends_released():
     rid = await _seed_l3_failed("RELEASED")
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     dests = {d for a, d in calls if a == "remove_route"}
     assert dests == {"10.0.0.0/24", "10.1.0.0/24"}
     row = await _l3_row(rid)
@@ -278,8 +275,8 @@ async def test_release_direction_retry_removes_pinned_set_and_ends_released():
 async def test_build_retry_repeat_failure_accumulates_attempts():
     rid = await _seed_l3_failed("ACTIVE", attempts=3)
     execute_fn, _calls = _recorder(fail={"configure_route"})
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     row = await _l3_row(rid)
     assert row.status == "FAILED"
     assert row.intended == "ACTIVE"
@@ -292,8 +289,8 @@ async def test_retry_non_retryable_pinned_reason_makes_no_driver_call():
     driver call (issue #564, mirroring the L1 coverage in test_wiring_retry_service.py)."""
     rid = await _seed_l3_failed("ACTIVE", attempts=0, err=WIRING_UNRESOLVABLE_REASON)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert calls == [], "no driver call for a non-retryable intent"
     row = await _l3_row(rid)
     assert row.status == "FAILED"
@@ -318,9 +315,9 @@ async def test_frozen_pure_build_l3_raises():
     await _seed_l3_failed("ACTIVE")
     await _seed_state(frozen=True)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
+    with _patches(execute_fn) as up:
         with pytest.raises(WiringReservationFrozen):
-            await reattempt_reservation(RES_ID, _db_session_factory())
+            await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert calls == [], "no driver call for a frozen pure-build L3 retry"
 
 
@@ -331,8 +328,8 @@ async def test_frozen_processes_release_reports_build_frozen():
     release_id = await _seed_l3_failed("RELEASED", device_id=SW_L3_B)
     await _seed_state(frozen=True)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     outcomes = {r["id"]: r["outcome"] for r in result["results"]}
     assert outcomes[str(build_id)] == "frozen"
     assert outcomes[str(release_id)] == "released"
@@ -361,8 +358,8 @@ async def test_l3_release_is_not_superseded_by_another_reservation_on_same_switc
         await s.commit()
     rid = await _seed_l3_failed("RELEASED")
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert any(a == "remove_route" for a, _d in calls), "the release must still fire its driver"
     assert result["results"][0]["outcome"] == "released"
     row = await _l3_row(rid)
@@ -392,8 +389,8 @@ async def test_tick_labels_layers_and_counts_l3(monkeypatch):
         await s.commit()
 
     execute_fn, _calls = _recorder()
-    with _patches(execute_fn):
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _patches(execute_fn) as up:
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     assert stats["rows_due"] == 2
     assert stats["l1_rows_retried"] == 1
@@ -410,8 +407,8 @@ async def test_l3_build_intent_gone_parks_and_makes_no_driver_call():
 
     rid = await _seed_l3_failed("ACTIVE", attempts=3)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, fork_wires=[]):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, fork_wires=[]) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     assert calls == [], "no driver call for a provision whose adjacency is gone"
     row = await _l3_row(rid)
@@ -428,10 +425,10 @@ async def test_l3_parked_stale_provision_settles_through_remove_on_next_pass():
     remove_route for the PINNED set verbatim and the row converges RELEASED."""
     rid = await _seed_l3_failed("ACTIVE", attempts=3)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, fork_wires=[]):
-        await reattempt_reservation(RES_ID, _db_session_factory())
-    with _patches(execute_fn, fork_wires=[]):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, fork_wires=[]) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
+    with _patches(execute_fn, fork_wires=[]) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     removed = {d for a, d in calls if a == "remove_route"}
     assert removed == {"10.0.0.0/24", "10.1.0.0/24"}, "the PINNED set, never re-derived"
@@ -446,12 +443,9 @@ async def test_l3_fetch_failure_leaves_build_row_untouched():
 
     rid = await _seed_l3_failed("ACTIVE", attempts=3)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        with patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(side_effect=TransientUpstreamError("cabling down")),
-        ):
-            result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        reader = up.reader.replace(fork_intents=always(TransientUpstreamError("cabling down")))
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=reader)
 
     assert calls == [], "unverifiable intent never drives hardware"
     row = await _l3_row(rid)
@@ -482,8 +476,8 @@ async def test_reattempt_l3_rows_skips_id_deleted_before_refresh():
         await s.commit()
 
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        outcomes = await _reattempt_l3_rows(rows, _db_session_factory())
+    with _patches(execute_fn) as up:
+        outcomes = await _reattempt_l3_rows(rows, _db_session_factory(), ctx=up.reader.fresh())
 
     assert outcomes == [], "a row missing on refresh contributes no outcome, not an error"
     # Issue #817 changed this deliberately: the per-row drive claim is a
@@ -506,8 +500,8 @@ async def test_l3_build_retry_with_current_intent_drives_intent_not_stale_pin():
     rid = await _seed_l3_failed("ACTIVE", routes=PINNED)
     new_intent = [_intent_route("10.77.0.0/24", "eth7")]
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, l3_routes={SW_L3: new_intent}):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, l3_routes={SW_L3: new_intent}) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     dests = {d for a, d in calls if a == "configure_route"}
     assert dests == {"10.77.0.0/24"}, "the CURRENT intent drove, not the stale row.routes (PINNED)"
@@ -523,8 +517,8 @@ async def test_l3_build_retry_without_intent_drives_row_routes_verbatim():
     unchanged from before phase 3 (addendum X4's "keep the applied set")."""
     rid = await _seed_l3_failed("ACTIVE", routes=PINNED)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     dests = {d for a, d in calls if a == "configure_route"}
     assert dests == {"10.0.0.0/24", "10.1.0.0/24"}
     row = await _l3_row(rid)
@@ -537,8 +531,8 @@ async def test_l3_build_retry_with_intent_gate_failure_makes_no_driver_call():
     rid = await _seed_l3_failed("ACTIVE", routes=PINNED, attempts=1)
     bad_intent = [_intent_route("10.80.0.0/24", "eth1", virtual_router="red")]
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, l3_routes={SW_L3: bad_intent}):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, l3_routes={SW_L3: bad_intent}) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert calls == [], "no driver call once the gate refuses the intent"
     row = await _l3_row(rid)
     assert row.status == "FAILED"
@@ -563,8 +557,8 @@ async def test_l3_build_retry_with_vrf_intent_drives_when_the_driver_declares_su
         execute_fn,
         l3_routes={SW_L3: vrf_intent},
         driver_metadata={"supports_vrf": True},
-    ):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    ) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     configure = [kw for action, kw in seen if action == "configure_route"]
     assert len(configure) == 1, f"expected one configure_route, got {seen!r}"
@@ -582,8 +576,8 @@ async def test_l3_build_retry_trunk_skipped_switch_still_retried_when_intent_pre
     trunk_wire = _fork_wire(SW_L3, "eth1", SW_L3_B, "eth1")
     intent = [_intent_route("10.90.0.0/24", "eth1", device_id=SW_L3)]
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, fork_wires=[trunk_wire], l3_routes={SW_L3: intent}):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, fork_wires=[trunk_wire], l3_routes={SW_L3: intent}) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert {d for a, d in calls if a == "configure_route"} == {"10.90.0.0/24"}
     row = await _l3_row(rid)
     assert row.status == "ACTIVE"
@@ -617,8 +611,10 @@ async def test_l3_build_retry_gate_refuses_intent_on_an_unwired_interface():
     rid = await _seed_l3_failed("ACTIVE", routes=PINNED, attempts=1)
     intent = [_intent_route("10.80.0.0/24", "eth9", validated_config_version_id=None)]
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, l3_routes={SW_L3: intent}, config_fetch=_config_with_interfaces):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(
+        execute_fn, l3_routes={SW_L3: intent}, config_fetch=_config_with_interfaces
+    ) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert calls == [], "no driver call for a route on an unwired interface"
     row = await _l3_row(rid)
     assert row.status == "FAILED"
@@ -633,8 +629,10 @@ async def test_l3_build_retry_drives_intent_on_the_interface_that_is_wired():
     rid = await _seed_l3_failed("ACTIVE", routes=PINNED, attempts=1)
     intent = [_intent_route("10.81.0.0/24", "eth1", validated_config_version_id=None)]
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, l3_routes={SW_L3: intent}, config_fetch=_config_with_interfaces):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(
+        execute_fn, l3_routes={SW_L3: intent}, config_fetch=_config_with_interfaces
+    ) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert {d for a, d in calls if a == "configure_route"} == {"10.81.0.0/24"}
     row = await _l3_row(rid)
     assert row.status == "ACTIVE"
@@ -683,25 +681,17 @@ async def test_l3_build_retry_gate_transient_failure_isolated_per_row(monkeypatc
         return {"id": str(device_id), "name": "dut", "connection_type": "Server", "field_data": {}}
 
     execute_fn, calls = _recorder()
+    reader = StubUpstreamReader(
+        devices=_device,
+        templates=always(TEMPLATE_DATA),
+        latest_configs=_config_raising_for_sw_l3,
+        fork_intents=always(ForkIntent(fork_wires, {SW_L3: intent_a, SW_L3_B: intent_b})),
+    )
     with (
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_latest_config",
-            new=AsyncMock(side_effect=_config_raising_for_sw_l3),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(
-                return_value=ForkIntent(fork_wires, {SW_L3: intent_a, SW_L3_B: intent_b})
-            ),
-        ),
     ):
-        await run_wiring_retry_tick(_db_session_factory())
+        await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     # RES_B's row was still driven despite RES_A's gate failure.
     assert {d for a, d in calls if a == "configure_route"} == {"10.96.0.0/24"}

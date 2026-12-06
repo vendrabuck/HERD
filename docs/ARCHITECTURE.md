@@ -59,6 +59,8 @@ Two auth modes, picked per call site based on whether per-user RBAC needs to app
 
 Endpoints that accept internal tokens are named with suffixes like `/internal` or `/internal-download` so the mode is obvious at the call site.
 
+In the services converted so far (acl, notifications, integration, and secrets; issue #1346, the others follow in later changes), every call to a sibling goes through `herd_common.internal_client.call_service`, which sets the auth header of the chosen mode per call and sends on one pooled HTTP client per service process, opened by the service's lifespan and closed on shutdown, so consecutive calls to the same sibling reuse a connection; the pool holds at most 100 connections and carries no cookie or default header from one call to the next. Reservations, cabling, inventory, ai-orchestrator, and execution use `call_service` at some sites and still build an HTTP client per call at others, and in them `call_service` also opens a client per call. Each call in a converted service keeps its own timeout: the calls that waited 10 seconds take it from a `<UPSTREAM>_TIMEOUT_SECONDS` setting ([ENV_VARS.md](ENV_VARS.md#service-to-service-timeouts)), and the 5-second calls keep a named constant beside the call. Calls to destinations outside HERD (webhook subscribers, the chat and outbound notification webhooks, the OIDC provider, the AI provider) use clients of their own and never share that pool.
+
 ### Failure-handling policy
 
 Three patterns are in active use:

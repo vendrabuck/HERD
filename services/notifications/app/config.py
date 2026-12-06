@@ -1,5 +1,6 @@
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
+from herd_common.internal_client import UpstreamTimeoutSeconds
 from herd_common.jetstream import parse_nak_backoff_schedule, validate_ack_wait_seconds
 from pydantic import field_validator
 
@@ -38,6 +39,9 @@ class Settings(HerdBaseSettings):
         return validate_ack_wait_seconds(v)
 
     user_profile_service_url: str = "http://user-profile:8000"
+    # Seconds each user-profile call that forwards the caller's JWT may take, per
+    # phase (issue #1346); the internal preferences read keeps its own 5.
+    user_profile_timeout_seconds: UpstreamTimeoutSeconds = 10.0
     auth_service_url: str = "http://auth:8000"
     reservations_service_url: str = "http://reservations:8000"
     internal_api_token: str = ""

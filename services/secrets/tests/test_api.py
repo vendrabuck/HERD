@@ -8,7 +8,6 @@ responses or logs.
 """
 
 import logging
-import types
 import uuid
 
 import httpx
@@ -21,6 +20,7 @@ from app.main import app
 from app.models import Secret
 from app.services.keyring import Keyring, RotationConflictError, bootstrap_keyring
 from fastapi import HTTPException
+from herd_common.internal_client import internal_client_lifespan
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -291,24 +291,18 @@ async def test_delete_fails_closed_on_malformed_inventory_200(client, monkeypatc
         inventory_guard.find_hypervisors_referencing_secret,
     )
 
-    class _InventoryClient:
-        # Stands in for httpx.AsyncClient inside the guard module only; the
-        # test client itself is a real httpx.AsyncClient and stays unpatched.
-        def __init__(self, *args, **kwargs):
-            pass
+    monkeypatch.setattr(settings, "internal_api_token", "test-internal-token")
+    asked: list[str] = []
 
-        async def __aenter__(self):
-            return self
+    def _inventory(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return response
 
-        async def __aexit__(self, *exc):
-            return False
-
-        async def get(self, url, headers=None):
-            return response
-
-    fake_httpx = types.SimpleNamespace(AsyncClient=_InventoryClient, HTTPError=httpx.HTTPError)
-    monkeypatch.setattr(inventory_guard, "httpx", fake_httpx)
-    resp = await client.delete(f"/secrets/{body['id']}", headers=_auth(_token("admin")))
+    # Inventory answers through the service's pooled client (issue #1346); the
+    # test client is a client of its own and is not routed through it.
+    async with internal_client_lifespan(transport=httpx.MockTransport(_inventory)):
+        resp = await client.delete(f"/secrets/{body['id']}", headers=_auth(_token("admin")))
+    assert asked == [f"/hypervisors/by-secret/{body['id']}/internal"]
     assert resp.status_code == 503
     assert resp.json()["detail"] == (
         "inventory service returned an error while checking secret references"

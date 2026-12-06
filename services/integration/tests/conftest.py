@@ -52,7 +52,8 @@ class FakeSecretsService:
     409 `secret_in_use`, as the real service does while a hypervisor references
     the secret (OPS-SECRET-13); `unmanaged` names key ids the real service would
     hold as not managed by integration. `calls` records each call as (method, path,
-    auth), and `params` the query parameters of each, in the same order.
+    auth), and `params` the query parameters and `timeouts` the timeout of each, in
+    the same order.
     `put(value, subscription_id)` stores a key under that subscription's key name
     (the name a registration gives it, which every read checks) and returns its id.
     """
@@ -67,6 +68,7 @@ class FakeSecretsService:
         self.in_use: set[uuid.UUID] = set()
         self.unmanaged: set[uuid.UUID] = set()
         self.params: list[dict | None] = []
+        self.timeouts: list[float] = []
 
     def put(self, value: str, subscription_id: uuid.UUID, *, name: str | None = None) -> uuid.UUID:
         key_id = uuid.uuid4()
@@ -78,6 +80,7 @@ class FakeSecretsService:
         assert base_url == settings.secrets_service_url
         self.calls.append((method, path, auth))
         self.params.append(params)
+        self.timeouts.append(timeout)
         request = httpx.Request(method, f"{base_url}{path}")
         if method in self.down:
             raise httpx.ConnectError("connection refused", request=request)

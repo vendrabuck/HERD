@@ -31,6 +31,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._upstream_stub import StubUpstreamReader, always
+
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
     echo=False,
@@ -124,7 +126,8 @@ FORK_WIRES = [
 
 
 def _patches(driver_side_effect):
-    """Patch the fetches, the driver load, and the bounded driver call itself.
+    """Patch the driver load and the bounded driver call itself; the reads are the stub
+    reader the stack carries (`with _patches(...) as up`, then `up.reader`).
 
     `_run_driver_with_retry` is the seam the concurrent writers hook into: it is the
     only await between the channel's row load and its failure write, which is exactly
@@ -142,19 +145,14 @@ def _patches(driver_side_effect):
         return {"id": "cfg-1", "config": {"routes": PINNED}}
 
     stack = ExitStack()
+    stack.reader = StubUpstreamReader(
+        devices=_device,
+        templates=always(TEMPLATE_DATA),
+        latest_configs=_config,
+        fork_intents=always(FORK_WIRES),
+    )
     for p in [
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_latest_config", new=AsyncMock(side_effect=_config)
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=FORK_WIRES),
-        ),
         patch(
             "app.services.nats_consumer._run_driver_with_retry",
             new=AsyncMock(side_effect=driver_side_effect),
@@ -334,8 +332,8 @@ async def test_l2_tick_failure_write_never_resurrects_rows_released_mid_flight()
     seeded = {await _seed_l2_failed(PORTS[0], va), await _seed_l2_failed(PORTS[1], va)}
 
     driver = _driver({"add_to_vlan"}, on_first_fail=_l2_flip_then_release(PORTS, va))
-    with _patches(driver):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _patches(driver) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l2_rows()
     assert len(rows) == 2, f"expected the two seeded rows, got {[(r.port, r.status) for r in rows]}"
@@ -349,8 +347,8 @@ async def test_l2_tick_failure_write_applies_while_the_row_is_still_failed():
     va = await _seed_alloc()
     rid = await _seed_l2_failed(PORTS[0], va, attempts=2)
 
-    with _patches(_driver({"add_to_vlan"})):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _patches(_driver({"add_to_vlan"})) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l2_rows()
     assert len(rows) == 1 and rows[0].id == rid
@@ -368,8 +366,8 @@ async def test_l2_tick_failure_write_no_ops_when_the_row_went_active(caplog):
     driver = _driver(
         {"add_to_vlan"}, on_first_fail=_l2_flip_then_release([PORTS[0]], va, release=False)
     )
-    with caplog.at_level(logging.WARNING), _patches(driver):
-        await run_wiring_retry_tick(_db_session_factory())
+    with caplog.at_level(logging.WARNING), _patches(driver) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l2_rows()
     assert len(rows) == 1 and rows[0].id == rid
@@ -385,8 +383,8 @@ async def test_l1_tick_failure_write_never_resurrects_a_row_released_mid_flight(
     seeded = await _seed_l1_failed()
 
     driver = _driver({"connect_ports"}, on_first_fail=_l1_flip_then_release())
-    with _patches(driver):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _patches(driver) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l1_rows()
     assert len(rows) == 1 and rows[0].id == seeded, "no new row was inserted"
@@ -396,8 +394,8 @@ async def test_l1_tick_failure_write_never_resurrects_a_row_released_mid_flight(
 async def test_l1_tick_failure_write_applies_while_the_row_is_still_failed():
     seeded = await _seed_l1_failed(attempts=2)
 
-    with _patches(_driver({"connect_ports"})):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _patches(_driver({"connect_ports"})) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l1_rows()
     assert len(rows) == 1 and rows[0].id == seeded
@@ -409,8 +407,8 @@ async def test_l1_tick_failure_write_no_ops_when_the_row_went_active():
     seeded = await _seed_l1_failed(attempts=2)
 
     driver = _driver({"connect_ports"}, on_first_fail=_l1_flip_then_release(release=False))
-    with _patches(driver):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _patches(driver) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l1_rows()
     assert len(rows) == 1 and rows[0].id == seeded
@@ -425,8 +423,8 @@ async def test_l3_tick_failure_write_never_resurrects_a_pin_released_mid_flight(
     seeded = await _seed_l3_failed()
 
     driver = _driver({"configure_route"}, on_first_fail=_l3_flip_then_release())
-    with _patches(driver):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _patches(driver) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l3_rows()
     assert len(rows) == 1 and rows[0].id == seeded, "no new row was inserted"
@@ -436,8 +434,8 @@ async def test_l3_tick_failure_write_never_resurrects_a_pin_released_mid_flight(
 async def test_l3_tick_failure_write_applies_while_the_row_is_still_failed():
     seeded = await _seed_l3_failed(attempts=2)
 
-    with _patches(_driver({"configure_route"})):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _patches(_driver({"configure_route"})) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l3_rows()
     assert len(rows) == 1 and rows[0].id == seeded
@@ -449,8 +447,8 @@ async def test_l3_tick_failure_write_no_ops_when_the_row_went_active():
     seeded = await _seed_l3_failed(attempts=2)
 
     driver = _driver({"configure_route"}, on_first_fail=_l3_flip_then_release(release=False))
-    with _patches(driver):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _patches(driver) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     rows = await _l3_rows()
     assert len(rows) == 1 and rows[0].id == seeded

@@ -10,6 +10,11 @@ from app.schemas.preferences import NotificationPreferences
 
 logger = logging.getLogger(__name__)
 
+# Seconds the internal preferences read may take, per phase; kept at its own value
+# rather than USER_PROFILE_TIMEOUT_SECONDS (issue #1346: only the calls that took 10
+# seconds read the setting).
+PREFERENCES_FETCH_TIMEOUT_SECONDS = 5.0
+
 
 class PreferencesClient:
     """Reads `extras.notifications` from user-profile via the internal endpoint.
@@ -52,7 +57,7 @@ class PreferencesClient:
                 "GET",
                 "/preferences/internal",
                 params={"user_id": str(user_id)},
-                timeout=5.0,
+                timeout=PREFERENCES_FETCH_TIMEOUT_SECONDS,
                 auth=InternalTokenAuth(token=self._token),
             )
         except httpx.HTTPError:
