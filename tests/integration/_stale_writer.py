@@ -22,9 +22,17 @@ send, clock reading, and sleep as arguments. All of it is pinned stack-free in
   documented "another channel holds the row, try again" answer (WIRE-RETRY-11), so the
   winner is re-fired while it gets that answer, inside `WINNER_REFIRE_WINDOW`, and
   never once the row has been seen ACTIVE or the winner answered anything else.
-- `retry_answer_text`, `answer_row`, `format_runs`, `Timeline`: the text the failure
-  messages carry, so the next failure can be read from the job log alone.
+- `canary_holds`: whether the stale writer step 2 proved was still inside that login,
+  before its claim decision, when the winner's last call answered.
+- `stale_writer_report` (built by `build_report` from `task_answer_text`,
+  `response_text`, `format_runs`, `Timeline`, `wiring_row`): the failure report,
+  which never raises, so the next failure can be read from the job log alone.
+
+The retry-answer rows are read with THE reader of the retry pollers,
+`_wiring_retry.matching_retry_rows`, selected by row id.
 """
+
+from ._wiring_retry import matching_retry_rows
 
 # The text `retry_answer_text` gives for a call that drove nothing because another
 # channel held the row's claim (issue #817).
@@ -49,6 +57,11 @@ STALE_REFIRE_WINDOW = 10.0
 # held the row with the fast context when the winner landed.
 WINNER_REFIRE_WINDOW = 10.0
 
+# Issue #1754: how long the test's teardown waits for a retry it cut off on the client
+# side to finish driving on the server: an armed pass is a 4 s login, three 4 s connect
+# attempts, and a 4 s logout, about 20 s.
+TEARDOWN_DRIVE_WAIT = 25.0
+
 # What `LoginWatch.observe` says about one poll.
 NO_LOGIN = "none"
 UNPROVEN_LOGIN = "unproven"
@@ -64,27 +77,70 @@ GIVE_UP = "give_up"
 DONE = "done"
 
 
-def matching_rows(status_code: int, body, row_id: str) -> list[dict]:
-    """The result rows of a wiring retry answer whose id is `row_id`; empty unless a
-    200 whose body is an object."""
-    if status_code != 200 or not isinstance(body, dict):
-        return []
-    return [row for row in body.get("results", []) if str(row.get("id")) == str(row_id)]
+def _is_row(row_id: str):
+    return lambda row: str(row.get("id")) == str(row_id)
 
 
 def retry_answer_text(status_code: int, body, row_id: str) -> str:
     """One retry call's answer for one ledger row, as short text: the HTTP status and
     the outcomes the answer reports for the row with id `row_id`, comma-joined, or "-"
-    when the answer does not name the row (any non-200 answer included)."""
-    outcomes = ",".join(str(row.get("outcome")) for row in matching_rows(status_code, body, row_id))
+    when the answer does not name the row (any non-200 answer included). The rows
+    are read with THE retry-answer reader, `_wiring_retry.matching_retry_rows`."""
+    rows = matching_retry_rows(status_code, body, _is_row(row_id))
+    outcomes = ",".join(str(row.get("outcome")) for row in rows)
     return f"{status_code} {outcomes or '-'}"
 
 
 def answer_row(status_code: int, body, row_id: str) -> dict | None:
     """The row with id `row_id` in a retry answer, or None; its `attempts` and
     `last_error` go into the failure message."""
-    rows = matching_rows(status_code, body, row_id)
+    rows = matching_retry_rows(status_code, body, _is_row(row_id))
     return rows[0] if rows else None
+
+
+def response_body(resp) -> tuple[object, str | None]:
+    """A retry response's body and, when a 200 body cannot be parsed, the text naming
+    that: `(body, None)` for a 200 that parses, `(None, None)` for any other status
+    (its body is never read), `(None, "unreadable body (<class>)")` for a 200 whose
+    body does not parse. Never raises."""
+    if getattr(resp, "status_code", None) != 200:
+        return None, None
+    try:
+        return resp.json(), None
+    except Exception as exc:
+        return None, f"unreadable body ({type(exc).__name__})"
+
+
+def response_text(resp, row_id: str, *, detail: bool = False) -> str:
+    """`retry_answer_text` (or, with `detail`, `answer_detail`) of a response, or
+    "<status> unreadable body (<class>)" when its 200 body does not parse; never
+    raises."""
+    try:
+        body, unreadable = response_body(resp)
+        if unreadable is not None:
+            return f"{resp.status_code} {unreadable}"
+        describe = answer_detail if detail else retry_answer_text
+        return describe(resp.status_code, body, row_id)
+    except Exception as exc:
+        return f"unreadable answer ({type(exc).__name__})"
+
+
+def task_answer_text(task, row_id: str) -> str:
+    """One unawaited retry call's answer for one row, as short text: "pending" while
+    it has not answered, "cancelled", "raised <class>", or `response_text`. Never
+    raises, so neither the re-fire decision nor a failure report can trip on an
+    answer it cannot read."""
+    try:
+        if not task.done():
+            return "pending"
+        if task.cancelled():
+            return "cancelled"
+        exc = task.exception()
+        if exc is not None:
+            return f"raised {type(exc).__name__}"
+        return response_text(task.result(), row_id)
+    except Exception as exc:
+        return f"unreadable answer ({type(exc).__name__})"
 
 
 def answer_detail(status_code: int, body, row_id: str) -> str:
@@ -284,20 +340,126 @@ async def run_winner(
 
     `call_winner()` (awaited) sends one winner retry and returns its HTTP response;
     `read_row_status()` (awaited) returns the row's status on wiring-status, or None.
-    Each answer goes into `answers` (`answer_detail`) and onto `timeline`. Returns
+    Each answer goes into `answers` (`response_text` with detail) and onto `timeline`;
+    a 200 whose body does not parse is an answer like any other ("200 unreadable
+    body (<class>)"), so it ends the loop as DONE rather than raising. Returns
     `(step, response)`: DONE or GIVE_UP, and the last call's response.
     """
     deadline = clock() + window
     while True:
         timeline.mark(clock(), f"winner call {len(answers) + 1} sent")
         resp = await call_winner()
-        body = resp.json() if resp.status_code == 200 else None
-        answers.append(answer_detail(resp.status_code, body, row_id))
+        answers.append(response_text(resp, row_id, detail=True))
         timeline.mark(clock(), f"winner call {len(answers)} answered: {answers[-1]}")
         row_status = await read_row_status()
         timeline.mark(clock(), f"row reads {row_status}")
-        answer = retry_answer_text(resp.status_code, body, row_id)
-        step = winner_step(answer, row_status, clock(), deadline=deadline)
+        step = winner_step(response_text(resp, row_id), row_status, clock(), deadline=deadline)
         if step != REFIRE:
             return step, resp
+        await sleep(interval)
+
+
+def canary_holds(proven_run_id: str, in_flight_runs: list[dict]) -> bool:
+    """Whether the login run step 2 proved is still among the in-flight runs read
+    after the winner's last call answered.
+
+    Exactly "the stale writer was still before its claim decision when the winner
+    drove": the claim is taken per row after the per-switch login, so a writer still
+    inside the proven login decides whether to drive only after the winner's write.
+    Any other in-flight run proves less. Its own later `connect_ports` means it
+    claimed the row before the winner drove (it would then have held the winner off).
+    Its `logout`, which the armed knob also makes sleep 4 s, comes after a decision it
+    already made. Another writer's run is not the writer step 2 proved armed.
+    """
+    return any(str(run.get("id")) == str(proven_run_id) for run in in_flight_runs)
+
+
+async def build_report(reason: str, parts) -> str:
+    """The failure message: `reason` first, then one section per `(label, read)` in
+    `parts`. `read()` returns the section's text, or an awaitable of it; a read that
+    raises becomes "<label>: unreadable (<class>)". Never raises, so the report can
+    never hide the failure it reports."""
+    lines = [str(reason)]
+    for label, read in parts:
+        try:
+            text = read()
+            if hasattr(text, "__await__"):
+                text = await text
+            lines.append(f"{label}:\n{text}")
+        except Exception as exc:
+            lines.append(f"{label}: unreadable ({type(exc).__name__})")
+    return "\n".join(lines)
+
+
+async def wiring_row(client, reservation_id: str, row_id: str) -> dict | None:
+    """The wiring-status row with id `row_id`, or None (absent, or a non-200)."""
+    resp = await client.get(f"/reservations/{reservation_id}/wiring-status")
+    if resp.status_code != 200:
+        return None
+    for conn in resp.json().get("connections", []):
+        if str(conn.get("id")) == str(row_id):
+            return conn
+    return None
+
+
+async def stale_writer_report(
+    reason: str,
+    client,
+    reservation_id: str,
+    switch_id: str,
+    row_id: str,
+    timeline: Timeline,
+    stale_writers: list,
+    winner_answers: list[str],
+) -> str:
+    """The stale-writer test's failure message (issue #1754): `reason` first, then the
+    step timeline, every retry-1 and winner answer in firing order, the row as
+    wiring-status shows it now, and the switch's runs for the reservation, oldest
+    first. Runs do not record their channel, so a tick and a manual retry are told
+    apart by timing. Built by `build_report`, so a part that cannot be read is named
+    unreadable with the exception's class and the message is always returned."""
+
+    async def row_now() -> str:
+        return str(await wiring_row(client, reservation_id, row_id))
+
+    async def switch_runs() -> str:
+        resp = await client.get(
+            "/execution/runs",
+            params={"reservation_id": reservation_id, "device_id": switch_id, "limit": 50},
+        )
+        if resp.status_code != 200:
+            return f"the runs read answered {resp.status_code}"
+        return format_runs(resp.json().get("items", []))
+
+    return await build_report(
+        reason,
+        [
+            ("timeline (loop clock)", timeline.render),
+            (
+                f"retry-1 answers for row {row_id} in firing order",
+                lambda: str([task_answer_text(task, row_id) for task in stale_writers]),
+            ),
+            ("winner answers in firing order", lambda: str(winner_answers)),
+            ("row now", row_now),
+            ("switch runs, oldest first", switch_runs),
+        ],
+    )
+
+
+async def wait_until_no_run_in_flight(
+    list_runs, *, clock, sleep, budget: float = TEARDOWN_DRIVE_WAIT, interval: float = 0.5
+) -> bool:
+    """Wait until `list_runs()` (awaited: the switch's in-flight runs for the
+    reservation) is empty, polling every `interval` for at most `budget` seconds;
+    True when none is left, False when the budget ran out. For a teardown, so it
+    never raises: a read that raises counts as a run still in flight."""
+    deadline = clock() + budget
+    while True:
+        try:
+            if not await list_runs():
+                return True
+        except Exception:
+            pass
+        if clock() >= deadline:
+            return False
         await sleep(interval)

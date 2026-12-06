@@ -22,6 +22,9 @@ Two timelines come from real runs:
   after it was first seen.
 """
 
+import asyncio
+import json
+
 import pytest
 
 from tests.integration import _stale_writer as sw
@@ -550,3 +553,247 @@ async def test_a_winner_held_off_for_the_whole_window_gives_up():
     # inside the 10 s window and re-fire, and the 36th, at 10.19 s, gives up.
     assert stack.calls == len(answers) == 36
     assert sw.WINNER_REFIRE_WINDOW <= clock.now < sw.WINNER_REFIRE_WINDOW + 0.3
+
+
+# --- the slow poll: the loop judges the proof by each poll's SEND time ----------------
+
+
+class SlowLogins:
+    """A login listed on every poll; each poll takes 0.5 s of the injected clock."""
+
+    def __init__(self, clock: Clock):
+        self.clock = clock
+        self.polls: list[tuple[float, float]] = []
+
+    async def list_logins(self) -> list[dict]:
+        sent = self.clock.now
+        self.clock.now += 0.5
+        self.polls.append((sent, self.clock.now))
+        return [ARMED_LOGIN]
+
+
+async def test_step_2_judges_a_slow_poll_by_when_it_was_sent():
+    """First seen when poll 1 answered (0.5). Poll 2 is sent 0.9 s after that and
+    answers 1.4 s after it: the run may have ended just after the poll was sent, so
+    it is not proven. Poll 3, sent 2.3 s after, proves it."""
+    clock = Clock(0.0)
+    stack = SlowLogins(clock)
+    refires: list[float] = []
+    run = await sw.watch_for_armed_login(
+        stack.list_logins,
+        lambda: "pending",
+        lambda: refires.append(clock.now),
+        clock=clock.time,
+        sleep=clock.sleep,
+        timeline=sw.Timeline(),
+        interval=0.9,
+    )
+    assert run == ARMED_LOGIN
+    assert stack.polls == [(0.0, 0.5), (1.4, 1.9), (2.8, 3.3)]
+    assert refires == []
+
+
+# --- answers that cannot be read never raise ----------------------------------------
+
+
+class JsonResp:
+    """An httpx-like response: `json()` parses `text`, raising as httpx does."""
+
+    def __init__(self, status_code: int, text: str):
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        return json.loads(self.text)
+
+
+NOT_JSON_200 = JsonResp(200, "<html>bad gateway</html>")
+
+
+async def _done_task(result=None, exc=None, cancel=False):
+    async def call():
+        if cancel:
+            await asyncio.sleep(10)
+        if exc is not None:
+            raise exc
+        return result
+
+    task = asyncio.ensure_future(call())
+    if cancel:
+        await asyncio.sleep(0)
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    return task
+
+
+async def test_task_answer_text_reads_every_kind_of_answer():
+    in_progress = JsonResp(200, json.dumps(body(l1("in_progress"))))
+    assert sw.task_answer_text(await _done_task(in_progress), ROW) == IN_PROGRESS
+    assert (
+        sw.task_answer_text(await _done_task(NOT_JSON_200), ROW)
+        == "200 unreadable body (JSONDecodeError)"
+    )
+    assert sw.task_answer_text(await _done_task(JsonResp(503, "not json")), ROW) == "503 -"
+    assert sw.task_answer_text(await _done_task(cancel=True), ROW) == "cancelled"
+    assert (
+        sw.task_answer_text(await _done_task(exc=ConnectionError("x")), ROW)
+        == "raised ConnectionError"
+    )
+    pending = asyncio.ensure_future(asyncio.sleep(10))
+    try:
+        assert sw.task_answer_text(pending, ROW) == "pending"
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+    # Something that is not a response at all is named, not raised.
+    assert sw.task_answer_text(await _done_task(object()), ROW).startswith("unreadable answer")
+
+
+async def test_a_winner_answer_that_does_not_parse_ends_the_loop_as_an_answer():
+    clock = Clock(0.0)
+    stack = WinnerStack(clock, [NOT_JSON_200], ["FAILED"])
+    answers: list[str] = []
+    step, resp = await _winner(stack, clock, answers)
+    assert (step, resp, answers) == (
+        sw.DONE,
+        NOT_JSON_200,
+        ["200 unreadable body (JSONDecodeError)"],
+    )
+
+
+async def test_build_report_puts_the_failure_first_and_never_raises():
+    async def read_raises():
+        raise ConnectionError("refused")
+
+    def parse_raises():
+        return NOT_JSON_200.json()
+
+    report = await sw.build_report(
+        "the original failure",
+        [
+            ("sync part", lambda: "fine"),
+            ("async part that raises", read_raises),
+            ("parse that raises", parse_raises),
+            ("async part", lambda: asyncio.sleep(0, result="also fine")),
+        ],
+    )
+    assert report.splitlines() == [
+        "the original failure",
+        "sync part:",
+        "fine",
+        "async part that raises: unreadable (ConnectionError)",
+        "parse that raises: unreadable (JSONDecodeError)",
+        "async part:",
+        "also fine",
+    ]
+
+
+class ReportClient:
+    """What the integration report reads: wiring-status answers a body that does not
+    parse, the runs read raises."""
+
+    async def get(self, url, params=None):
+        if url.endswith("/wiring-status"):
+            return JsonResp(200, "not json")
+        raise ConnectionError("runs read refused")
+
+
+async def test_the_integration_report_survives_every_unreadable_part():
+    """The report the stale-writer test fails with: a non-JSON 200 retry answer, a
+    non-200 answer, a cancelled call, a wiring-status body that does not parse, and a
+    runs read that raises. The failure text is first, every part is named."""
+    tasks = [
+        await _done_task(NOT_JSON_200),
+        await _done_task(JsonResp(409, "{}")),
+        await _done_task(cancel=True),
+    ]
+    timeline = sw.Timeline()
+    timeline.mark(1.0, "arming PUT answered")
+    report = await sw.stale_writer_report(
+        "the original failure",
+        ReportClient(),
+        "r1",
+        "sw1",
+        ROW,
+        timeline,
+        tasks,
+        ["200 in_progress"],
+    )
+    lines = report.splitlines()
+    assert lines[0] == "the original failure"
+    assert lines[1:3] == ["timeline (loop clock):", "+  0.000s arming PUT answered"]
+    assert (
+        f"retry-1 answers for row {ROW} in firing order:\n"
+        "['200 unreadable body (JSONDecodeError)', '409 -', 'cancelled']"
+    ) in report
+    assert "winner answers in firing order:\n['200 in_progress']" in report
+    assert "row now: unreadable (JSONDecodeError)" in lines
+    assert "switch runs, oldest first: unreadable (ConnectionError)" in lines
+
+
+# --- the canary ---------------------------------------------------------------------
+
+PROVEN = "armed-login"
+
+
+@pytest.mark.parametrize(
+    ("in_flight", "holds"),
+    [
+        # The proven writer is still inside its login: it decides after the winner.
+        ([{"id": PROVEN, "action": "login"}], True),
+        ([{"id": "x", "action": "logout"}, {"id": PROVEN, "action": "login"}], True),
+        # Only its armed logout is left: its decision was made before the winner
+        # drove, so the race was not run.
+        ([{"id": "its-logout", "action": "logout"}], False),
+        # Its connect_ports: it claimed the row before the winner drove.
+        ([{"id": "its-connect", "action": "connect_ports"}], False),
+        # Another writer's login is not the writer step 2 proved armed.
+        ([{"id": "another-login", "action": "login"}], False),
+        ([], False),
+    ],
+    ids=[
+        "proven-login",
+        "proven-login-and-a-logout",
+        "logout-only-collapsed",
+        "own-connect-ports",
+        "another-writers-login",
+        "nothing",
+    ],
+)
+def test_canary_holds_only_while_the_proven_login_is_in_flight(in_flight, holds):
+    assert sw.canary_holds(PROVEN, in_flight) is holds
+
+
+# --- the teardown wait --------------------------------------------------------------
+
+
+def _runs_script(*answers):
+    """Each call returns (or raises) the next answer; the last one repeats."""
+    calls = []
+
+    async def list_runs():
+        answer = answers[min(len(calls), len(answers) - 1)]
+        calls.append(answer)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return list_runs, calls
+
+
+async def test_teardown_wait_ends_as_soon_as_no_run_is_in_flight():
+    clock = Clock(0.0)
+    in_flight = [{"id": "armed-login", "action": "login"}]
+    list_runs, calls = _runs_script(in_flight, ConnectionError("x"), in_flight, [])
+    assert await sw.wait_until_no_run_in_flight(list_runs, clock=clock.time, sleep=clock.sleep)
+    # A read that raised counted as still in flight, not as done.
+    assert len(calls) == 4 and clock.slept == [0.5, 0.5, 0.5]
+
+
+async def test_teardown_wait_gives_up_at_its_budget_and_never_raises():
+    clock = Clock(0.0)
+    list_runs, calls = _runs_script(ConnectionError("x"))
+    assert sw.TEARDOWN_DRIVE_WAIT == 25.0
+    done = await sw.wait_until_no_run_in_flight(list_runs, clock=clock.time, sleep=clock.sleep)
+    assert done is False
+    assert clock.now == sw.TEARDOWN_DRIVE_WAIT and len(calls) == 51
