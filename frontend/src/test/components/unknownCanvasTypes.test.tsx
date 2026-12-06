@@ -622,6 +622,57 @@ describe("what each node and line type draws with no data or a null name (issue 
   });
 });
 
+// Issue #1784: a placeholder's count and template name are parts of `data`
+// cabling does not judge, so each can hold any JSON value, and a store written
+// by code can hold NaN or an infinity. Exact drawn values, so each fallback is
+// pinned: the count input shows only a finite number, the name shows text, a
+// finite number, or a boolean as its text, and drawing writes nothing back.
+describe("what a placeholder draws for each stored count and template name (issue #1784)", () => {
+  it.each<[string, string, unknown]>([
+    ["a whole number", "3", 3],
+    ["zero", "0", 0],
+    ["a fraction", "2.5", 2.5],
+    ["a numeric string", "", "3"],
+    ["an empty string", "", ""],
+    ["NaN", "", Number.NaN],
+    ["Infinity", "", Number.POSITIVE_INFINITY],
+    ["minus Infinity", "", Number.NEGATIVE_INFINITY],
+    ["null", "", null],
+    ["absent", "", MISSING],
+    ["true", "", true],
+    ["false", "", false],
+    ["a list", "", [3]],
+    ["an object", "", { n: 3 }],
+  ])("a count stored as %s draws %j in the input and stays as stored", (_name, shown, count) => {
+    const stored = shapedNode("dynamicPlaceholderNode", withPart(PLACEHOLDER_DATA, ["count"], count)) as Node<CanvasNodeData>;
+    useTopologyStore.setState({ nodes: [stored], edges: [] });
+    const { container } = draw([stored]);
+    expect((drawnNode(container, "a").querySelector("input") as HTMLInputElement).value).toBe(shown);
+    const [kept] = useTopologyStore.getState().nodes;
+    expect(kept).toBe(stored);
+    expect(Object.is((kept.data as { count?: unknown }).count, count === MISSING ? undefined : count)).toBe(true);
+    // A save leaves every placeholder out (TOPO-UI-7), so no stored count reaches the request.
+    expect(persistableCanvasOf([kept], [], "L2").nodes).toEqual([]);
+  });
+
+  it.each<[string, string, unknown]>([
+    ["text", "Ubuntu VM", "Ubuntu VM"],
+    ["an empty string", "", ""],
+    ["a number", "7", 7],
+    ["false", "false", false],
+    ["NaN", UNKNOWN_TEMPLATE_LABEL, Number.NaN],
+    ["null", UNKNOWN_TEMPLATE_LABEL, null],
+    ["absent", UNKNOWN_TEMPLATE_LABEL, MISSING],
+    ["a list", UNKNOWN_TEMPLATE_LABEL, ["Ubuntu VM"]],
+    ["an object", UNKNOWN_TEMPLATE_LABEL, { name: "Ubuntu VM" }],
+  ])("a template name stored as %s draws %j", (_name, shown, templateName) => {
+    const { container } = draw([shapedNode("dynamicPlaceholderNode", withPart(PLACEHOLDER_DATA, ["templateName"], templateName))]);
+    const drawn = drawnNode(container, "a");
+    expect(drawn.textContent).toBe(`DYNAMIC${shown}InstancesCreated at activation`);
+    expect(drawn.querySelector("input")?.getAttribute("aria-label")).toBe(`Instance count for ${shown}`);
+  });
+});
+
 describe("renaming a network element (issue #1784)", () => {
   function seedAndDraw(data: unknown) {
     const stored = shapedNode("networkElementNode", data) as Node<CanvasNodeData>;
