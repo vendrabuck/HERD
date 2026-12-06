@@ -23,6 +23,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from herd_common.acl import user_has_grant
 from herd_common.auth import make_auth_dependencies
+from herd_common.internal_client import ForwardedAuth, call_service
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -86,12 +87,16 @@ async def _granted_secret_ids(user_id: str, permission: str, authorization: str)
 
     Closed-by-default like herd_common.acl: any failure returns the empty set.
     """
-    url = f"{settings.acl_service_url.rstrip('/')}/resources"
     params = {"user_id": user_id, "resource_type": "secret", "permission": permission}
-    headers = {"Authorization": authorization}
     try:
-        async with httpx.AsyncClient(timeout=_ACL_HTTP_TIMEOUT_SECONDS) as client:
-            resp = await client.get(url, params=params, headers=headers)
+        resp = await call_service(
+            settings.acl_service_url.rstrip("/"),
+            "GET",
+            "/resources",
+            params=params,
+            timeout=_ACL_HTTP_TIMEOUT_SECONDS,
+            auth=ForwardedAuth(authorization=authorization),
+        )
     except httpx.HTTPError as exc:
         logger.info("acl_resources_unreachable", extra={"error": str(exc)})
         return set()

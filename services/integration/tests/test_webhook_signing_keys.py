@@ -256,6 +256,31 @@ async def test_fetch_reads_the_internal_route_with_the_internal_token_only(wire)
 TEN_SECONDS_EVERY_PHASE = {"connect": 10.0, "read": 10.0, "write": 10.0, "pool": 10.0}
 
 
+async def test_every_secrets_call_takes_its_timeout_from_secrets_timeout_seconds(wire, monkeypatch):
+    """Issue #1346: SECRETS_TIMEOUT_SECONDS (default 10, INTEG-HOOK-27's bound)
+    bounds every phase of the read, the store, and the delete."""
+    assert type(settings).model_fields["secrets_timeout_seconds"].default == 10.0
+    monkeypatch.setattr(settings, "secrets_timeout_seconds", 2.5)
+    key_id = uuid.uuid4()
+    answers = {
+        "GET": httpx.Response(
+            200, json={"name": f"webhook-signing-key-{SUBSCRIPTION_ID}", "data": {"hmac_key": KEY}}
+        ),
+        "POST": httpx.Response(201, json={"id": str(key_id)}),
+        "DELETE": httpx.Response(204),
+    }
+    wire["handler"] = lambda r: answers[r.method]
+
+    assert await fetch_signing_key(key_id, SUBSCRIPTION_ID) == KEY
+    assert await store_signing_key(SUBSCRIPTION_ID, KEY) == key_id
+    await delete_signing_key(key_id)
+
+    assert [r.method for r in wire["requests"]] == ["GET", "POST", "DELETE"]
+    assert [r.extensions["timeout"] for r in wire["requests"]] == [
+        dict.fromkeys(("connect", "read", "write", "pool"), 2.5)
+    ] * 3
+
+
 def _raise_connect(request):
     raise httpx.ConnectError("connection refused", request=request)
 

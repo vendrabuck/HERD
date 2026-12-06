@@ -1,8 +1,9 @@
 import base64
+import contextlib
 import json
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
 
 import httpx
 import jwt
@@ -24,6 +25,7 @@ from app.routers.notifications import (
 from app.services import notification_service
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
+from herd_common.internal_client import internal_client_lifespan
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -49,6 +51,44 @@ async def setup_db():
 
 _user_id = uuid.uuid4()
 _other_user_id = uuid.uuid4()
+
+
+@pytest.fixture(autouse=True)
+def _user_profile_url(monkeypatch):
+    monkeypatch.setattr(settings, "user_profile_service_url", "http://user-profile:8000/")
+
+
+@contextlib.asynccontextmanager
+async def _user_profile(get=None, patch=None) -> AsyncIterator[list[httpx.Request]]:
+    """user-profile answering through the service's pooled client (issue #1346) on
+    an httpx.MockTransport, so the real call_service builds each request; yields
+    every request in order."""
+    seen: list[httpx.Request] = []
+    handlers = {"GET": get, "PATCH": patch}
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        handler = handlers.get(request.method)
+        assert handler is not None, f"unexpected {request.method} to user-profile"
+        return handler(request)
+
+    async with internal_client_lifespan(transport=httpx.MockTransport(_handle)):
+        yield seen
+
+
+def _answer(status: int, body: object):
+    return lambda _request: httpx.Response(status, json=body)
+
+
+def _raise(exc: Exception):
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        raise exc
+
+    return _handler
+
+
+def _phases(seconds: float) -> dict[str, float]:
+    return {"connect": seconds, "read": seconds, "write": seconds, "pool": seconds}
 
 
 def _payload_for(user_id: uuid.UUID):
@@ -216,7 +256,6 @@ async def test_delete_foreign_returns_404(user_client):
 # --- Preferences proxy ---
 
 
-@pytest.mark.asyncio
 async def test_get_preferences_proxies_user_profile(user_client):
     upstream = {
         "user_id": str(_user_id),
@@ -225,25 +264,23 @@ async def test_get_preferences_proxies_user_profile(user_client):
         "extras": {"notifications": {"channels": {"in_app": False}, "events": {}}},
         "updated_at": "2026-04-20T00:00:00+00:00",
     }
-    mock_resp = AsyncMock()
-    mock_resp.status_code = 200
-    mock_resp.json = lambda: upstream
-
-    async def _get(*args, **kwargs):
-        return mock_resp
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        inst = MockClient.return_value.__aenter__.return_value
-        inst.get = _get
+    async with _user_profile(get=_answer(200, upstream)) as seen:
         resp = await user_client.get("/notifications/preferences")
 
     assert resp.status_code == 200
     data = resp.json()
     assert data["channels"]["in_app"] is False
     assert data["events"]["reservation.created"] is True
+    # One GET to user-profile's /preferences as the caller, within
+    # USER_PROFILE_TIMEOUT_SECONDS (10 by default) a phase.
+    [request] = seen
+    assert request.method == "GET"
+    assert str(request.url) == "http://user-profile:8000/preferences"
+    assert request.headers["authorization"] == f"Bearer token-{_user_id}"
+    assert "x-internal-token" not in request.headers
+    assert request.extensions["timeout"] == _phases(10.0)
 
 
-@pytest.mark.asyncio
 async def test_put_preferences_writes_merged_payload(user_client):
     upstream_get = {
         "user_id": str(_user_id),
@@ -252,27 +289,7 @@ async def test_put_preferences_writes_merged_payload(user_client):
         "extras": {"notifications": {"channels": {"in_app": True}, "events": {}}},
         "updated_at": "2026-04-20T00:00:00+00:00",
     }
-    get_resp = AsyncMock()
-    get_resp.status_code = 200
-    get_resp.json = lambda: upstream_get
-    patch_resp = AsyncMock()
-    patch_resp.status_code = 200
-    patch_resp.json = lambda: {}
-
-    captured = {}
-
-    async def _get(*args, **kwargs):
-        return get_resp
-
-    async def _patch(url, **kwargs):
-        captured["url"] = url
-        captured["json"] = kwargs.get("json")
-        return patch_resp
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        inst = MockClient.return_value.__aenter__.return_value
-        inst.get = _get
-        inst.patch = _patch
+    async with _user_profile(get=_answer(200, upstream_get), patch=_answer(200, {})) as seen:
         resp = await user_client.put(
             "/notifications/preferences",
             json={"events": {"reservation.completed": False}},
@@ -282,8 +299,13 @@ async def test_put_preferences_writes_merged_payload(user_client):
     data = resp.json()
     assert data["events"]["reservation.completed"] is False
     assert data["events"]["reservation.created"] is True
-    assert "/preferences" in captured["url"]
-    notif = captured["json"]["extras"]["notifications"]
+    get_request, patch_request = seen
+    assert get_request.method == "GET"
+    assert patch_request.method == "PATCH"
+    assert str(patch_request.url) == "http://user-profile:8000/preferences"
+    assert patch_request.headers["authorization"] == f"Bearer token-{_user_id}"
+    assert patch_request.extensions["timeout"] == _phases(10.0)
+    notif = json.loads(patch_request.content)["extras"]["notifications"]
     assert notif["events"]["reservation.completed"] is False
 
 
@@ -299,27 +321,12 @@ def _prefs_upstream(stored: dict) -> dict:
 
 async def _put_prefs_against(user_client, stored: dict, body: dict):
     """PUT body against a user-profile stub holding `stored`; return (resp, written)."""
-    get_resp = AsyncMock()
-    get_resp.status_code = 200
-    get_resp.json = lambda: _prefs_upstream(stored)
-    patch_resp = AsyncMock()
-    patch_resp.status_code = 200
-    patch_resp.json = lambda: {}
-    captured = {}
-
-    async def _get(*args, **kwargs):
-        return get_resp
-
-    async def _patch(url, **kwargs):
-        captured["json"] = kwargs.get("json")
-        return patch_resp
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        inst = MockClient.return_value.__aenter__.return_value
-        inst.get = _get
-        inst.patch = _patch
+    async with _user_profile(
+        get=_answer(200, _prefs_upstream(stored)), patch=_answer(200, {})
+    ) as seen:
         resp = await user_client.put("/notifications/preferences", json=body)
-    return resp, captured["json"]["extras"]["notifications"]
+    [written] = [json.loads(r.content) for r in seen if r.method == "PATCH"]
+    return resp, written["extras"]["notifications"]
 
 
 @pytest.mark.asyncio
@@ -381,18 +388,9 @@ async def test_put_preferences_predating_failed_writes_it_on(user_client):
     assert written["events"]["reservation.completed"] is False
 
 
-@pytest.mark.asyncio
 async def test_get_preferences_predating_failed_reads_it_on(user_client):
     stored = {"channels": {"in_app": True}, "events": {"reservation.created": False}}
-    get_resp = AsyncMock()
-    get_resp.status_code = 200
-    get_resp.json = lambda: _prefs_upstream(stored)
-
-    async def _get(*args, **kwargs):
-        return get_resp
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        MockClient.return_value.__aenter__.return_value.get = _get
+    async with _user_profile(get=_answer(200, _prefs_upstream(stored))):
         resp = await user_client.get("/notifications/preferences")
     assert resp.status_code == 200
     assert resp.json()["events"]["reservation.failed"] is True
@@ -625,107 +623,67 @@ def test_caller_id_rejects_missing_subject():
 # --- Preferences proxy: upstream error branches ---
 
 
-@pytest.mark.asyncio
-async def test_get_preferences_returns_503_on_transport_error(user_client):
-    async def _get(*args, **kwargs):
-        raise httpx.ConnectError("user-profile down")
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        inst = MockClient.return_value.__aenter__.return_value
-        inst.get = _get
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectError("user-profile down"),
+        httpx.ReadTimeout("user-profile slow"),
+        httpx.PoolTimeout("no pooled connection free"),
+    ],
+    ids=["connect-error", "read-timeout", "pool-timeout"],
+)
+async def test_get_preferences_returns_503_on_transport_error(user_client, exc):
+    async with _user_profile(get=_raise(exc)):
         resp = await user_client.get("/notifications/preferences")
     assert resp.status_code == 503
+    assert resp.json() == {"detail": "user-profile unreachable"}
 
 
-@pytest.mark.asyncio
 async def test_get_preferences_returns_503_on_upstream_4xx(user_client):
-    bad = AsyncMock()
-    bad.status_code = 404
-    bad.json = lambda: {}
-
-    async def _get(*args, **kwargs):
-        return bad
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        inst = MockClient.return_value.__aenter__.return_value
-        inst.get = _get
+    async with _user_profile(get=_answer(404, {})):
         resp = await user_client.get("/notifications/preferences")
     assert resp.status_code == 503
+    assert resp.json() == {"detail": "user-profile error: 404"}
 
 
-@pytest.mark.asyncio
-async def test_put_preferences_returns_503_on_transport_error(user_client):
-    get_resp = AsyncMock()
-    get_resp.status_code = 200
-    get_resp.json = lambda: {
-        "extras": {"notifications": {"channels": {"in_app": True}, "events": {}}}
-    }
-
-    async def _get(*args, **kwargs):
-        return get_resp
-
-    async def _patch(*args, **kwargs):
-        raise httpx.ConnectError("user-profile down")
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        inst = MockClient.return_value.__aenter__.return_value
-        inst.get = _get
-        inst.patch = _patch
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectError("user-profile down"),
+        httpx.ReadTimeout("user-profile slow"),
+        httpx.PoolTimeout("no pooled connection free"),
+    ],
+    ids=["connect-error", "read-timeout", "pool-timeout"],
+)
+async def test_put_preferences_returns_503_on_transport_error(user_client, exc):
+    stored = {"extras": {"notifications": {"channels": {"in_app": True}, "events": {}}}}
+    async with _user_profile(get=_answer(200, stored), patch=_raise(exc)):
         resp = await user_client.put(
             "/notifications/preferences", json={"events": {"reservation.completed": False}}
         )
     assert resp.status_code == 503
+    assert resp.json() == {"detail": "user-profile unreachable"}
 
 
-@pytest.mark.asyncio
 async def test_put_preferences_returns_503_on_upstream_4xx(user_client):
-    get_resp = AsyncMock()
-    get_resp.status_code = 200
-    get_resp.json = lambda: {
-        "extras": {"notifications": {"channels": {"in_app": True}, "events": {}}}
-    }
-    patch_resp = AsyncMock()
-    patch_resp.status_code = 500
-    patch_resp.json = lambda: {}
-
-    async def _get(*args, **kwargs):
-        return get_resp
-
-    async def _patch(*args, **kwargs):
-        return patch_resp
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        inst = MockClient.return_value.__aenter__.return_value
-        inst.get = _get
-        inst.patch = _patch
+    stored = {"extras": {"notifications": {"channels": {"in_app": True}, "events": {}}}}
+    async with _user_profile(get=_answer(200, stored), patch=_answer(500, {})):
         resp = await user_client.put(
             "/notifications/preferences", json={"events": {"reservation.completed": False}}
         )
     assert resp.status_code == 503
+    assert resp.json() == {"detail": "user-profile error: 500"}
 
 
-@pytest.mark.asyncio
 async def test_put_preferences_relays_a_user_profile_413_as_413(user_client):
     """Issue #1466: user-profile refusing the merged preferences for their size is the
     client's error, not user-profile being down: the answer is 413, never 503."""
     from app.routers.notifications import PREFERENCES_TOO_LARGE_DETAIL
 
-    get_resp = AsyncMock()
-    get_resp.status_code = 200
-    get_resp.json = lambda: _prefs_upstream({"channels": {"in_app": True}, "events": {}})
-    refused = AsyncMock()
-    refused.status_code = 413
-
-    async def _get(*args, **kwargs):
-        return get_resp
-
-    async def _patch(url, **kwargs):
-        return refused
-
-    with patch("app.routers.notifications.httpx.AsyncClient") as MockClient:
-        inst = MockClient.return_value.__aenter__.return_value
-        inst.get = _get
-        inst.patch = _patch
+    async with _user_profile(
+        get=_answer(200, _prefs_upstream({"channels": {"in_app": True}, "events": {}})),
+        patch=_answer(413, {"detail": "too large"}),
+    ):
         resp = await user_client.put(
             "/notifications/preferences", json={"events": {"reservation.completed": False}}
         )
