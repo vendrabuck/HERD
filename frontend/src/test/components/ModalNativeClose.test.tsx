@@ -1,5 +1,5 @@
 import { Fragment, StrictMode, useState } from "react";
-import { act, fireEvent, render, screen, within, type RenderOptions } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within, type RenderOptions } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -24,9 +24,11 @@ import { BulkImportExport } from "@/components/ui/BulkImportExport";
  * disables itself (the Create button while its request is out) loses focus to
  * the body at the next frame, with a `focusout` whose relatedTarget is null,
  * and the next Escape then targets the body, outside the dialog's keydown
- * handlers. jsdom does the same, but only at its next rendering update (its
- * focus fixup, on a timer about 16 ms later), so the tests stand that in with
- * blur(), which moves focus to the body at once and fires the same `focusout`.
+ * handlers. jsdom does the same, but only in its focus fixup, at the next tick
+ * of its rendering-update timer (a setInterval of 1000/60 ms that runs while a
+ * fixup or an animation frame callback is pending), so the tests stand that in
+ * with blur(), which moves focus to the body at once and fires the same
+ * `focusout`.
  *
  * Every test runs twice, plainly and under <StrictMode> (the app's mode in
  * development), which mounts, unmounts, and mounts each effect again: a
@@ -367,6 +369,25 @@ describe.each(MODES)("useModalDialog through Modal, %s", (_mode, Wrapper) => {
     expect(document.activeElement).toBe(dialog);
     for (let i = 0; i < 3; i += 1) expect(escape(document.activeElement as Element)).toBe(false);
     expect(onClose).toHaveBeenCalledTimes(3);
+    expect(dialog.open).toBe(true);
+  });
+
+  it("focus that falls from a control in the dialog to the body comes back to the dialog every time, not only the first", async () => {
+    // The real case: the Create button is disabled for each request, so a
+    // dialog that survives a failed request and is submitted again loses
+    // focus a second time. Three losses, from more than one control, so a
+    // hook that answers only the first, every other, or once per control
+    // fails here.
+    const { onClose, dialog, field } = openOwner(true);
+    const button = within(dialog).getByRole("button", { name: "Close dialog" });
+    for (const control of [button, field, button]) {
+      control.focus();
+      expect(document.activeElement).toBe(control);
+      control.blur();
+      await waitFor(() => expect(document.activeElement).toBe(dialog));
+    }
+    expect(escape(document.activeElement as Element)).toBe(false);
+    expect(onClose).toHaveBeenCalledTimes(1);
     expect(dialog.open).toBe(true);
   });
 

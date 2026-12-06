@@ -1227,15 +1227,17 @@ uses the key), two reasons are upgrade states:
 
 ### A webhook delete answers 409, the signing key is in use
 
-The toast reads `The signing key of this subscription is in use elsewhere in the secrets
-service; release it there first, then delete the subscription again` (log action
-`webhook_signing_key_in_use`). What holds the key is a hypervisor in inventory whose
-credential secret is the webhook's signing key: the secret named
-`webhook-signing-key-<webhook id>`. A hypervisor can no longer be pointed at a signing
-key, so this is one pointed at it before signing keys became service-managed, or saved
-by an inventory still running an older release during that upgrade. The secrets service
-refuses to remove a secret a hypervisor references, and "release it there" means
-pointing that hypervisor at another secret; no secrets route releases it.
+The toast reads `The signing key of this subscription is the credential of at least one
+hypervisor in inventory; point each such hypervisor at another secret or delete it, then
+delete the subscription again` (log action `webhook_signing_key_in_use`). What holds the
+key is a hypervisor in inventory whose credential secret is the webhook's signing key:
+the secret named `webhook-signing-key-<webhook id>`. A hypervisor can no longer be
+pointed at a signing key, so this is one pointed at it before signing keys became
+service-managed, saved by an inventory still running an older release during that
+upgrade, saved while an older release ran after a downgrade (the secrets downgrade drops
+the mark and the next upgrade sets it again), or a row changed by hand. The secrets service refuses to remove a secret a hypervisor references, and
+no secrets route releases it. The answer says a hypervisor holds the key but names none,
+so find them by the steps below.
 
 The delete has begun, so the webhook stays on the Webhooks page as `Delete unfinished`:
 it receives no event handled after the delete began and cannot be resumed. Deleting it

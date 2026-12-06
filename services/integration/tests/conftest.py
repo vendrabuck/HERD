@@ -49,11 +49,12 @@ class FakeSecretsService:
     `down` names methods that raise `httpx.ConnectError`; `answer` maps a method to
     a status code (and optional raw body) answered instead; `failing_reads` names
     key ids whose read answers 503; `in_use` names key ids whose delete answers
-    409 `secret_in_use`, as the real service does while a hypervisor references
-    the secret (OPS-SECRET-13); `unmanaged` names key ids the real service would
-    hold as not managed by integration. `calls` records each call as (method, path,
-    auth), and `params` the query parameters and `timeouts` the timeout of each, in
-    the same order.
+    409 `secret_in_use` in the real service's shape, with the ids and names of the
+    hypervisors in `in_use_hypervisors` (one by default), as it does while a
+    hypervisor references the secret (OPS-SECRET-13); `unmanaged` names key ids the
+    real service would hold as not managed by integration. `calls` records each
+    call as (method, path, auth), and `params` the query parameters and `timeouts`
+    the timeout of each, in the same order.
     `put(value, subscription_id)` stores a key under that subscription's key name
     (the name a registration gives it, which every read checks) and returns its id.
     """
@@ -66,6 +67,7 @@ class FakeSecretsService:
         self.answer: dict[str, tuple[int, bytes | None]] = {}
         self.failing_reads: set[uuid.UUID] = set()
         self.in_use: set[uuid.UUID] = set()
+        self.in_use_hypervisors: list[tuple[str, str]] = [("h-1", "pve-01")]
         self.unmanaged: set[uuid.UUID] = set()
         self.params: list[dict | None] = []
         self.timeouts: list[float] = []
@@ -136,7 +138,13 @@ class FakeSecretsService:
             if key_id in self.in_use:
                 return httpx.Response(
                     409,
-                    json={"detail": {"error": "secret_in_use", "hypervisor_ids": ["h"]}},
+                    json={
+                        "detail": {
+                            "error": "secret_in_use",
+                            "hypervisor_ids": [h_id for h_id, _ in self.in_use_hypervisors],
+                            "hypervisor_names": [name for _, name in self.in_use_hypervisors],
+                        }
+                    },
                     request=request,
                 )
             self.data.pop(key_id)
