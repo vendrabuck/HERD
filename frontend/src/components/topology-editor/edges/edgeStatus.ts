@@ -2,6 +2,7 @@ import type { EdgeLayerType, LayerEdgeData } from "@/types/topology.types";
 import { LAYER_STYLES } from "./layerStyles";
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
 import { ownValue } from "@/lib/ownValue";
+import { canvasText } from "@/lib/canvasValues";
 
 export const INVALID_STROKE = "#ef4444";
 const VALID_PATH_STROKE = "#22c55e";
@@ -77,7 +78,9 @@ export function resolveEdgeStroke(data: LayerEdgeData | undefined): EdgeStrokeIn
   // above pathValid because a reachable device pair says nothing about the
   // chosen ports: a line on two cabled but unjoined ports passes pathfind
   // and is still one the save will not wire.
-  if (data?.serverInvalidReason) {
+  // Issue #1784: the page writes this as text; a stored canvas can carry the
+  // key with any value, and only text is drawn.
+  if (typeof data?.serverInvalidReason === "string" && data.serverInvalidReason) {
     const text = invalidEdgeReasonText(data.serverInvalidReason);
     return {
       stroke: INVALID_STROKE,
@@ -91,7 +94,8 @@ export function resolveEdgeStroke(data: LayerEdgeData | undefined): EdgeStrokeIn
     return {
       stroke: VALID_PATH_STROKE,
       isInvalid: false,
-      statusLabel: `${data?.pathHopCount ?? 0} hops`,
+      // Issue #1784: a stored hop count that is not text or a number shows as 0.
+      statusLabel: `${canvasText(data?.pathHopCount, "0")} hops`,
       statusTextColor: EDGE_STATUS_TEXT.valid,
     };
   }

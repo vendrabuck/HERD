@@ -628,12 +628,12 @@ dynamic-instance create.
   on the device page and an empty input (or its default, or an unchecked box) in the
   field form used by Add Device, the device page's Edit, and the ports section; a
   stored value shows as itself; and a value entered in the form is sent under that key
-  (issue #1772). One exception is open (issue #1778): a value stored under `__proto__`
-  is dropped from the browser's cached device or port by the first refetch that
-  changes that object's `field_data`, after which the field shows as having no value,
-  and a later Save that changes any field value sends `field_data` without it. \
-  Enforced in: `frontend/src/lib/ownValue.ts` (`ownValue`); `frontend/src/components/devices/DynamicFieldRenderer.tsx` (`DynamicFieldRenderer`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`) \
-  Pinned by: `frontend/src/test/components/DynamicFieldRenderer.test.tsx` (`DynamicFieldRenderer fields keyed like inherited members`); `frontend/src/test/pages/DevicePageInheritedFieldKeys.test.tsx` (`DevicePage fields keyed like inherited members (issue #1772)`); `frontend/src/test/lib/ownValue.test.tsx` (`ownValue`)
+  (issue #1772). The browser's cached device or port keeps every stored value, the
+  one under `__proto__` included, through any number of refetches that change it and
+  through the cache write after a Save, so the field keeps showing it and the device
+  page's next Save that changes any field value sends it back (issue #1778). \
+  Enforced in: `frontend/src/lib/ownValue.ts` (`ownValue`); `frontend/src/components/devices/DynamicFieldRenderer.tsx` (`DynamicFieldRenderer`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`); `frontend/src/lib/createQueryClient.ts` (`shareUnchangedOwnEntries`, `createQueryClient`) \
+  Pinned by: `frontend/src/test/components/DynamicFieldRenderer.test.tsx` (`DynamicFieldRenderer fields keyed like inherited members`); `frontend/src/test/pages/DevicePageInheritedFieldKeys.test.tsx` (`DevicePage fields keyed like inherited members (issue #1772)`, `DevicePage values under keys named like inherited members, across refetches (issue #1778)`); `frontend/src/test/lib/ownValue.test.tsx` (`ownValue`); `frontend/src/test/lib/createQueryClient.test.ts` (`shareUnchangedOwnEntries keeps entries keyed like inherited members`, `no QueryClient escapes createQueryClient`); `frontend/src/test/api/userKeyedQueryResults.test.tsx` (`query results keep user-keyed entries through a refetch (issue #1778)`)
 
 **Out of scope.** Device configuration payloads are validated by
 `device-configuration.md`'s rules, not by template fields.

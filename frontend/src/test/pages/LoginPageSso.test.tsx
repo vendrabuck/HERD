@@ -2,6 +2,7 @@ import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider, focusManager, onlineManager } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from "react-router-dom";
 import { StrictMode, type ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -63,7 +64,7 @@ interface RenderOptions {
 }
 
 function newClient() {
-  return new QueryClient({
+  return createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
 }

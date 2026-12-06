@@ -1,7 +1,9 @@
 import { useState, useRef, useEffect } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { useTopologyStore } from "@/stores/topologyStore";
-import { ELEMENT_ICONS, ELEMENT_LABELS } from "@/lib/networkElements";
+import { elementTypeLabel } from "@/lib/networkElements";
+import { UNNAMED_ELEMENT_LABEL, canvasRecord, canvasText } from "@/lib/canvasValues";
+import { ElementTypeIcon } from "../ElementTypeIcon";
 import type { NetworkElementNode as NetworkElementNodeType } from "@/types/topology.types";
 
 // Dashed NEUTRAL gray, deliberately distinct from DynamicPlaceholderNode's
@@ -10,10 +12,19 @@ import type { NetworkElementNode as NetworkElementNodeType } from "@/types/topol
 // (the placeholder). Gray is also the herd-design neutral, reserving color
 // (blue/purple) for what it already means elsewhere on the canvas.
 export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElementNodeType>) {
-  const { element, isProposal } = data;
+  // Issue #1784: the stored `data` and `data.element` can be null or absent
+  // (canvasRecord): one that is not an object draws as an element of unknown
+  // type, and a label that is not text draws as UNNAMED_ELEMENT_LABEL (a
+  // wrong type at either is a second line behind cabling's check).
+  const nodeData = canvasRecord(data);
+  const element = canvasRecord(nodeData.element);
+  const isProposal = !!nodeData.isProposal;
+  const label = canvasText(element.label, UNNAMED_ELEMENT_LABEL);
+  // The rename input starts from the stored label only when it is text.
+  const storedLabel = canvasText(element.label, "");
   const setNetworkElementLabel = useTopologyStore((s) => s.setNetworkElementLabel);
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(element.label);
+  const [draft, setDraft] = useState(storedLabel);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Enter (commit) and Escape (cancel) both end the edit by unmounting the
@@ -32,19 +43,23 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
     if (editing) inputRef.current?.focus();
   }, [editing]);
 
-  const Icon = ELEMENT_ICONS[element.element_type];
+  // Issue #1784: the stored type can be any string; an unknown one draws a
+  // generic icon and shows the type as its label.
+  const typeLabel = elementTypeLabel(element.element_type);
 
   const commit = () => {
     if (editEndedRef.current) return;
     editEndedRef.current = true;
     const trimmed = draft.trim();
-    setNetworkElementLabel(id, trimmed.length > 0 ? trimmed : element.label);
+    // An empty draft keeps the stored label, whatever it is, and so does a
+    // draft equal to the stored label's text (a stored number stays a number).
+    if (trimmed.length > 0 && trimmed !== storedLabel) setNetworkElementLabel(id, trimmed);
     setEditing(false);
   };
 
   const cancel = () => {
     editEndedRef.current = true;
-    setDraft(element.label);
+    setDraft(storedLabel);
     setEditing(false);
   };
 
@@ -68,10 +83,10 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
 
       <div className="flex flex-col items-center gap-1">
         <span className="inline-flex items-center justify-center w-8 h-8 rounded bg-gray-200 text-gray-600">
-          <Icon className="w-4 h-4" />
+          <ElementTypeIcon type={element.element_type} className="w-4 h-4" />
         </span>
         <span className="text-[10px] uppercase tracking-wide text-gray-500">
-          {ELEMENT_LABELS[element.element_type]}
+          {typeLabel}
         </span>
 
         {editing ? (
@@ -85,22 +100,22 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
               if (e.key === "Enter") commit();
               if (e.key === "Escape") cancel();
             }}
-            aria-label={`Label for ${ELEMENT_LABELS[element.element_type]}`}
+            aria-label={`Label for ${typeLabel}`}
             className="nodrag w-full text-sm font-semibold text-center border border-gray-300 rounded px-1 py-0.5 bg-white text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         ) : (
           <button
             type="button"
             onDoubleClick={() => {
-              setDraft(element.label);
+              setDraft(storedLabel);
               editEndedRef.current = false;
               setEditing(true);
             }}
-            aria-label={`Edit label for ${element.label}`}
+            aria-label={`Edit label for ${label}`}
             title="Double-click to rename"
             className="nodrag text-sm font-semibold text-center leading-tight bg-transparent border-none p-0 cursor-text hover:underline"
           >
-            {element.label}
+            {label}
           </button>
         )}
       </div>

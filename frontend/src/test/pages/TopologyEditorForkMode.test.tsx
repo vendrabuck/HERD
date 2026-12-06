@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { Routes, Route } from "react-router-dom";
 import { MemoryDataRouter } from "../dataRouter";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -75,6 +76,7 @@ import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { NODE_KEYBOARD_HELP_READ_ONLY, nodeKeyboardHelp } from "@/lib/canvasConnect";
 import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
+import { UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
 
 // The real setTimeout, captured before any test fakes the timers (issue #1659).
 const realSetTimeout = globalThis.setTimeout;
@@ -146,7 +148,7 @@ function baseHandlers(fork: Record<string, unknown>, reservation: Record<string,
 }
 
 function renderPage() {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(
@@ -336,6 +338,55 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     expect(parentPutHit).toBe(false);
     // The save result is surfaced as a toast.
     await waitFor(() => expect(toastCustom).toHaveBeenCalled());
+  });
+
+  it("the save toast names each device as the canvas draws it, one stored with no name included (issue #1784)", async () => {
+    const nameless = forkNode("nameless-node", "d-nameless");
+    nameless.data.device.name = null as unknown as string;
+    nameless.data.label = null as unknown as string;
+    server.use(
+      ...baseHandlers(
+        makeFork({
+          canvas_data: { nodes: [forkNode("fork-node", "d-fork"), nameless], edges: [], selectedEdgeLayer: "L2" },
+        }),
+        { ...RESERVATION, device_ids: ["d-fork", "d-nameless"] },
+      ),
+      http.post(`/api/reservations/${RES_ID}/fork/save`, () =>
+        HttpResponse.json({
+          fork_id: "fork-1",
+          version_number: 2,
+          released: [],
+          built: [],
+          unchanged_count: 0,
+          constrained_edges_skipped: [
+            {
+              edge_id: null,
+              source_device_id: "d-fork",
+              source_port_name: "eth0",
+              target_device_id: "d-nameless",
+              target_port_name: "eth1",
+            },
+          ],
+        }),
+      ),
+      http.patch(`/api/reservations/${RES_ID}`, () => HttpResponse.json(RESERVATION)),
+    );
+
+    renderPage();
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("nameless-node"),
+    );
+    await waitForCanvasReady();
+    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+
+    await waitFor(() => expect(toastCustom).toHaveBeenCalled());
+    const renderToast = toastCustom.mock.calls[0][0] as (t: { id: string }) => React.ReactElement<{
+      deviceLabels: Record<string, string>;
+    }>;
+    expect(renderToast({ id: "t" }).props.deviceLabels).toEqual({
+      "d-fork": "d-fork",
+      "d-nameless": UNNAMED_DEVICE_LABEL,
+    });
   });
 
   it("the fork autosave and the fork save send no React Flow view field on a node or a line (issue #1655)", async () => {

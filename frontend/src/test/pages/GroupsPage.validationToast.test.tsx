@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter } from "react-router-dom";
 import toast, { Toaster } from "react-hot-toast";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -70,7 +71,7 @@ describe("GroupsPage delete refusal toast (issue #1314)", () => {
         ),
       ),
     );
-    const client = new QueryClient({
+    const client = createQueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     render(

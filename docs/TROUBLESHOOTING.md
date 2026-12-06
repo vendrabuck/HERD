@@ -8,7 +8,7 @@ Common failure modes and how to diagnose them. Organized by what the user sees.
 
 `config.json` has not been written to the `herd-config` volume, so the login page is gating behind the setup flow. Two fixes:
 
-- Put every required value in `.env` (see `.env.example`) and run `make up` (`make prod` on a production host), which recreates every container whose environment changed. `make restart` is not enough here: it runs `docker compose restart`, which restarts each container with the environment it was created with and never re-reads `.env`. The config service's first-start auto-bootstrap will write `config.json` from the env on boot, and the login form will enable. If it does not, `docker compose logs config` carries a warning beginning `Config auto-bootstrap skipped;` that names the missing var or quotes the refusal of `AUTH_SECRET_KEY` or `AUTH_ALGORITHM` (the success line is logged at INFO, which the config service does not emit).
+- Put every required value in `.env` (see `.env.example`) and run `make up` (`make prod` on a production host), which recreates every container whose environment changed. `make restart` is not enough here: it runs `docker compose restart`, which restarts each container with the environment it was created with and never re-reads `.env`. The config service's first-start auto-bootstrap will write `config.json` from the env on boot, and the login form will enable. If it does not, `docker compose logs config` carries a warning beginning `Config auto-bootstrap skipped;` that names the missing var or quotes the refusal of each value some service cannot start with, such as a placeholder `AUTH_SECRET_KEY`, an `AUTH_ALGORITHM` of `RS256`, or an `AI_GENERATE_MAX_REPAIRS` of `9` (the success line is logged at INFO, which the config service does not emit). A `LOG_LEVEL` the services start with but do not use (`verbose`, which they run at `INFO`) does not stop the bootstrap, since its copy ranks below `.env`; a save on the config page refuses it, so change it there or in `.env` before the first save (OPS-CONFIG-36).
 - Or click the wrench icon on the login page, log in with the config-page password (set `CONFIG_ADMIN_PASSWORD`, or read the generated password from `docker compose logs config`; it stays valid until you change it), fill in required settings, and click **Save and Restart**.
 
 See [OPERATIONS.md](OPERATIONS.md#config-service-first-run).
@@ -88,10 +88,14 @@ the services rename the setting to (`SECRET_KEY` for `AUTH_SECRET_KEY`). The ser
 read a key into the setting of its lower-cased name and the last key of a name wins, so
 such a key can be what a service runs with in place of the value the page would show.
 The config service refuses a second spelling by name, whatever its value, including the
-few no service reads (a case variant of `POSTGRES_USER`, `POSTGRES_PASSWORD`, or
-`POSTGRES_DB`, or of `AUTH_SECRET_KEY` and the other three renamed settings), so the
-file keeps one spelling of each setting (OPS-CONFIG-35 in
-[specs/operations-and-observability.md](specs/operations-and-observability.md)).
+few no service reads (a case variant of `AUTH_SECRET_KEY` and the other three renamed
+settings), so the file keeps one spelling of each setting (OPS-CONFIG-35 in
+[specs/operations-and-observability.md](specs/operations-and-observability.md)). A
+`database_url` key, in any case, is refused the same way, with `DATABASE_URL is in
+config.json as <key>, which the config service refuses: the database connection is set in
+.env only; remove <key> from /data/herd-config/config.json by hand`: the services would
+read it in place of the `DATABASE_URL` compose builds from `.env` (OPS-CONFIG-37). Remove
+it with the command below.
 
 The file is on the `herd-config` volume: `/data/herd-config/config.json` in the config
 container, the path the message names, and read-only at `/etc/herd/config.json` in the

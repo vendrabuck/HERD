@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, beforeEach } from "vitest";
 
@@ -9,7 +10,7 @@ import { useLogin, useLogout, useCurrentUser, useUpdateMyProfile } from "@/api/a
 import { useAuthStore } from "@/stores/authStore";
 
 function wrapper({ children }: { children: ReactNode }) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
@@ -92,7 +93,7 @@ describe("auth api hooks", () => {
   });
 
   it("useUpdateMyProfile PATCHes /auth/me/profile and replaces the cached current user", async () => {
-    const client = new QueryClient({
+    const client = createQueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     client.setQueryData(["currentUser"], { id: "me", full_name: "Old" });

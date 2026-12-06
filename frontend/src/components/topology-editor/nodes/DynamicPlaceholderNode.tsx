@@ -1,5 +1,6 @@
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { useTopologyStore } from "@/stores/topologyStore";
+import { UNKNOWN_TEMPLATE_LABEL, canvasRecord, canvasText } from "@/lib/canvasValues";
 import type { DynamicPlaceholderNode as DynamicPlaceholderNodeType } from "@/types/topology.types";
 
 // Mirrors the backend cap: ReservationCreate.dynamic_requests has max_length=50.
@@ -21,6 +22,15 @@ export function DynamicPlaceholderNode({
   selected,
 }: NodeProps<DynamicPlaceholderNodeType>) {
   const setDynamicPlaceholderCount = useTopologyStore((s) => s.setDynamicPlaceholderCount);
+  // Issue #1784: a stored canvas can carry a node of this type with `data`
+  // null or absent and any JSON value as each field, which cabling does not
+  // judge (canvasRecord, canvasText): an icon that
+  // is not text draws the plain box, a name that is not text draws
+  // UNKNOWN_TEMPLATE_LABEL, and a count that is not a number draws empty.
+  const fields = canvasRecord(data);
+  const templateIcon = typeof fields.templateIcon === "string" ? fields.templateIcon : "";
+  const templateName = canvasText(fields.templateName, UNKNOWN_TEMPLATE_LABEL);
+  const count = typeof fields.count === "number" && Number.isFinite(fields.count) ? fields.count : "";
 
   return (
     <div
@@ -37,20 +47,20 @@ export function DynamicPlaceholderNode({
       <Handle type="source" id="right" position={Position.Right} className="!bg-gray-500" />
 
       <div className="flex flex-col items-center gap-1">
-        {data.templateIcon ? (
-          <img src={data.templateIcon} alt={data.templateName} className="w-8 h-8 object-contain" />
+        {templateIcon ? (
+          <img src={templateIcon} alt={templateName} className="w-8 h-8 object-contain" />
         ) : (
           <span className="inline-block w-8 h-8 bg-gray-300 rounded" />
         )}
-        <span className="text-sm font-semibold text-center leading-tight">{data.templateName}</span>
+        <span className="text-sm font-semibold text-center leading-tight">{templateName}</span>
         <label className="flex items-center gap-1 text-xs text-purple-800">
           Instances
           <input
             type="number"
             min={1}
             max={MAX_DYNAMIC_REQUESTS}
-            value={data.count}
-            aria-label={`Instance count for ${data.templateName}`}
+            value={count}
+            aria-label={`Instance count for ${templateName}`}
             onChange={(e) => setDynamicPlaceholderCount(id, clampCount(e.target.valueAsNumber))}
             className="nodrag w-14 border border-purple-300 rounded px-1 py-0.5 text-xs bg-white text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
