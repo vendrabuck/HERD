@@ -83,6 +83,7 @@ def _row_for_username(page, username: str):
     pytest.fail(f"could not find a row for {username} while paging Admin > Users")
 
 
+@pytest.mark.empty_stack
 def test_superadmin_promotes_then_demotes_user(pw_page):
     pw_login(pw_page, ADMIN_EMAIL, ADMIN_PASSWORD)
     target = _pick_non_admin(pw_page)

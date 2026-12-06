@@ -238,8 +238,8 @@ def test_non_owner_non_admin_gets_no_delete_action_on_someone_elses_topology(
 ):
     """The seeded non-admin user1 sees the admin's topology but cannot delete it.
 
-    user1 comes from `make seed`; the unseeded first e2e pass has no such user
-    and skips, the seeded pass must not. Only user1's preferences are touched,
+    user1 comes from `make seed`; an unseeded stack has no such user and the
+    test skips there, the seeded pass must not. Only user1's preferences are touched,
     reset and restored through the API.
     """
     prefix, created = seeded_topologies

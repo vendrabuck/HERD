@@ -5,10 +5,13 @@
 # lets a reviewer run this on any branch before merging a frontend-heavy PR.
 #
 # The first e2e pass (before the LDAP-mode and Postgres-live phases) runs
-# against an unseeded stack, so every test gated on an available device skips
-# there by design; after "Seed stack for load test" a second pass,
-# `make test-e2e-seeded`, re-runs the same suite against the now-seeded stack
-# and fails if anything still skips (issue #629).
+# against an unseeded stack and, since issue #1307, only the tests marked
+# @pytest.mark.empty_stack, the ones that need an empty stack or take another
+# path on one (`make test-e2e E2E_MARK_EXPR=empty_stack`). After "Seed stack for
+# load test" a second pass, `make test-e2e-seeded`, runs the whole suite against
+# the now-seeded stack and fails if anything still skips (issue #629).
+# tests/unit/test_e2e_pass_selection.py pins that every e2e test is in one of the
+# two passes.
 #
 # Runs the NOS lab feature tier too (issue #785): after the seeded e2e pass,
 # the checked-in emulated-gear lab (infra/nos-test) is attached to this stack
@@ -145,8 +148,8 @@ jobs:
       - name: Install Playwright browser deps
         run: uv run playwright install --with-deps chromium
 
-      - name: E2E tests (Selenium + Playwright)
-        run: make test-e2e
+      - name: E2E tests (Selenium + Playwright, empty_stack tests on the unseeded stack)
+        run: make test-e2e E2E_MARK_EXPR=empty_stack
 
       - name: LDAP-mode stack tests
         run: make _gate-ldap-stack-tests

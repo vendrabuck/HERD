@@ -198,7 +198,7 @@ clients have a suite but stay below 85% lines on error and edge-case branches:
 
 `tests/e2e/` has 74 test files and 232 tests across Selenium and Playwright (the
 three in `test_oidc_login_playwright.py` run only in the OIDC-mode stack phase and
-skip as exempt elsewhere; the 2026-11-12 nightly collected 221 unseeded: 157 passed, 63 skipped, 1 failed; the v0.7.0 release gate ran 206: 148 passed and 58 skipped unseeded, 202 passed and 4 exempt skips seeded; see README.md's Testing section). Remaining UI gaps:
+skip as exempt elsewhere; the 2026-11-12 nightly collected 221 unseeded: 157 passed, 63 skipped, 1 failed; the v0.7.0 release gate ran 206: 148 passed and 58 skipped unseeded, 202 passed and 4 exempt skips seeded; see README.md's Testing section; since issue #1307 the unseeded pass runs only the tests marked `empty_stack` and the seeded pass the whole suite, docs/specs/TESTING.md). Remaining UI gaps:
 
 - [HIGH] AI Generate generate-to-commit flow. `tests/e2e/test_ai_generate_dialog.py`
   covers opening the dialog, the empty-prompt disabled state, and escape-to-close,

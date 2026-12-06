@@ -17,8 +17,8 @@ left unedited, so the unsaved-changes guard (issue #1342) has nothing to ask.
 Self-seeding: two topologies under a per-run prefix, each with one device node
 (two seeded devices from `pw_two_devices_with_ports`). No cable, reservation, or
 port is created, so teardown deletes the two topologies and checks both are gone.
-Device-gated: on the unseeded first e2e pass there is no device and the test
-skips; the seeded pass must not.
+Device-gated: on an unseeded stack there is no device and the test skips;
+the seeded pass, the only one that runs it, must not.
 """
 
 import re

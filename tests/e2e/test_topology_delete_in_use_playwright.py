@@ -13,8 +13,8 @@ no wiring is driven. Cleanup cancels the reservation first and only then deletes
 the topologies (the guard would refuse otherwise), and restores the page's
 saved search and sort preferences (the issue #951 rule).
 
-Device-gated: on the unseeded first e2e pass there is no device and the
-fixture skips; the seeded pass must not.
+Device-gated: on an unseeded stack there is no device and the fixture
+skips; the seeded pass, the only one that runs it, must not.
 """
 
 import random

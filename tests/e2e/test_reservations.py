@@ -1,5 +1,6 @@
 """E2E tests for the reservations page."""
 
+import pytest
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -18,6 +19,7 @@ def test_reservations_page_loads(logged_in_browser, base_url):
     )
 
 
+@pytest.mark.empty_stack
 def test_reservations_shows_content(logged_in_browser, base_url):
     """Reservations page shows table or empty state."""
     logged_in_browser.get(f"{base_url}/reservations")
