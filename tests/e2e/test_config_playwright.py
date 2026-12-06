@@ -376,6 +376,35 @@ def test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_cho
         assert restore.status_code == 200
 
 
+def test_config_refuses_a_number_past_its_bound_and_saves_nothing(
+    pw_page, config_api, preserve_precedence_marker
+):
+    """Issue #1752 (OPS-CONFIG-36): AI_GENERATE_MAX_REPAIRS is 0 to 5 in
+    ai-orchestrator's settings, so a save of 9 would stop it at its next start. The
+    page sends 9, the config service refuses it naming the setting and its range, the
+    page shows that above the Save buttons, and the read-back is the baseline. The
+    finally block puts the exact prior settings back through the API in case the
+    refusal did not happen."""
+    baseline = config_api.get("/api/config/settings").json()["values"]
+    refused = "AI_GENERATE_MAX_REPAIRS must be a whole number from 0 to 5"
+    try:
+        _ui_login(pw_page)
+        _labelled(pw_page, "AI Generate Max Repairs").fill("9")
+        pw_click_for_response(
+            pw_page,
+            pw_page.get_by_role("button", name="Save", exact=True),
+            "PUT",
+            "/api/config/settings",
+            status=422,
+        )
+        expect(pw_page.get_by_test_id("save-refusal")).to_contain_text(refused)
+        after = config_api.get("/api/config/settings").json()["values"]
+        assert after == baseline
+    finally:
+        restore = config_api.put("/api/config/settings", json={"values": baseline})
+        assert restore.status_code == 200
+
+
 @pytest.mark.skipif(
     os.environ.get("HERD_E2E_RESTART") != "1",
     reason="Save and Restart bounces the whole stack; opt in with HERD_E2E_RESTART=1",

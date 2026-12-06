@@ -7,9 +7,9 @@ from app.config_schema import REQUIRED_KEYS
 
 def _set_required_env(monkeypatch, overrides=None):
     values = {
-        "POSTGRES_USER": "herd",
-        "POSTGRES_PASSWORD": "pw",
-        "POSTGRES_DB": "herd",
+        "LDAP_BIND_DN": "herd",
+        "LDAP_BIND_PASSWORD": "pw",
+        "LDAP_USER_BASE_DN": "herd",
         "AUTH_SECRET_KEY": "secret",
         "INTERNAL_API_TOKEN": "token",
     }
@@ -75,11 +75,11 @@ def test_bootstrap_skips_when_file_exists(monkeypatch):
     _set_required_env(monkeypatch)
     os.makedirs(os.path.dirname(config_store.CONFIG_FILE), exist_ok=True)
     with open(config_store.CONFIG_FILE, "w") as f:
-        json.dump({"POSTGRES_USER": "existing"}, f)
+        json.dump({"LDAP_BIND_DN": "existing"}, f)
 
     assert config_store.bootstrap_from_env() is False
     with open(config_store.CONFIG_FILE) as f:
-        assert json.load(f) == {"POSTGRES_USER": "existing"}
+        assert json.load(f) == {"LDAP_BIND_DN": "existing"}
 
 
 async def test_lifespan_invokes_bootstrap(monkeypatch):

@@ -1,32 +1,8 @@
 CONFIG_SCHEMA = [
-    # Database
-    {
-        "key": "POSTGRES_USER",
-        "label": "Database User",
-        "type": "string",
-        "required": True,
-        "group": "Database",
-        "secret": False,
-        "description": "PostgreSQL username",
-    },
-    {
-        "key": "POSTGRES_PASSWORD",
-        "label": "Database Password",
-        "type": "password",
-        "required": True,
-        "group": "Database",
-        "secret": True,
-        "description": "PostgreSQL password",
-    },
-    {
-        "key": "POSTGRES_DB",
-        "label": "Database Name",
-        "type": "string",
-        "required": True,
-        "group": "Database",
-        "secret": False,
-        "description": "PostgreSQL database name",
-    },
+    # The database credentials are not here by decision (issue #1755): every service
+    # connects with the DATABASE_URL compose builds from POSTGRES_USER,
+    # POSTGRES_PASSWORD, and POSTGRES_DB in .env, which also set the postgres
+    # container's own credentials, so a value saved here would change nothing.
     # Authentication
     {
         "key": "AUTH_SECRET_KEY",
@@ -640,6 +616,8 @@ CONFIG_SCHEMA = [
         "group": "AI Integration",
         "secret": False,
         "default": 2,
+        "min": 0,
+        "max": 5,
         "description": (
             "How many times the topology generator re-prompts the model after a "
             "repairable proposal mistake (unknown template, over-count, duplicate "
@@ -656,6 +634,8 @@ CONFIG_SCHEMA = [
         "group": "AI Integration",
         "secret": False,
         "default": 8,
+        "min": 1,
+        "max": 50,
         "description": (
             "How many AVAILABLE devices per proposed template the AI topology "
             "resolver considers when picking devices the cabling graph can "
@@ -672,6 +652,7 @@ CONFIG_SCHEMA = [
         "group": "AI Integration",
         "secret": False,
         "default": 5000,
+        "min": 1,
         "description": (
             "Hard ceiling on candidate trials in the resolver's assignment "
             "search. On exhaustion the proposal is reported unconnectable "

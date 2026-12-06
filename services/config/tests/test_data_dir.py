@@ -25,9 +25,9 @@ from httpx import ASGITransport, AsyncClient
 pytestmark = pytest.mark.skipif(os.geteuid() == 0, reason="root passes every access check")
 
 REQUIRED_ENV = {
-    "POSTGRES_USER": "herd",
-    "POSTGRES_PASSWORD": "secret",
-    "POSTGRES_DB": "herddb",
+    "LDAP_BIND_DN": "herd",
+    "LDAP_BIND_PASSWORD": "secret",
+    "LDAP_USER_BASE_DN": "herddb",
     "AUTH_SECRET_KEY": "a-long-random-test-secret-value-0123456789",
     "INTERNAL_API_TOKEN": "tok123",
 }

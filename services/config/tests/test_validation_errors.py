@@ -91,7 +91,7 @@ _CHANGE = _password_cases("new_password")
 _SETTINGS = {
     "values_is_the_secret": (_raw({"values": PW}), [PW]),
     "values_is_a_list": (_raw({"values": [PW]}), [PW]),
-    "values_missing": (_raw({"valuez": {"POSTGRES_PASSWORD": PW}}), [PW]),
+    "values_missing": (_raw({"valuez": {"LDAP_BIND_PASSWORD": PW}}), [PW]),
     "values_surrogate": (_raw({"values": SUR + PW}), [SUR + PW, PW]),
     "body_is_the_secret": (_raw(PW), [PW]),
 }

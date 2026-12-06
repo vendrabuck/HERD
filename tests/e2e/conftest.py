@@ -1280,10 +1280,8 @@ def _ensure_config_seeded():
                 return
             token = login_resp.json()["token"]
             headers = {"Authorization": f"Bearer {token}"}
+            # The database credentials are not config settings (issue #1755).
             values = {
-                "POSTGRES_USER": os.environ.get("POSTGRES_USER", "herd"),
-                "POSTGRES_PASSWORD": os.environ.get("POSTGRES_PASSWORD", "herdpassword"),
-                "POSTGRES_DB": os.environ.get("POSTGRES_DB", "herd"),
                 "AUTH_SECRET_KEY": os.environ.get(
                     "AUTH_SECRET_KEY", "change-me-in-production-use-a-long-random-string"
                 ),
