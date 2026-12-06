@@ -107,7 +107,7 @@ from app.services.l1_assignment_service import due_failed_rows as _real_due_fail
 from app.services.l2_membership_service import due_failed_l2_rows as _real_due_failed_l2_rows
 from app.services.route_service import due_failed_route_rows as _real_due_failed_route_rows
 from app.services.wiring_retry_service import reattempt_reservation, run_wiring_retry_tick
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -126,39 +126,21 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-_SCHEMA_TABLES = (
-    L1ConnectionAssignment,
-    L2PortAssignment,
-    RouteAssignment,
-    VlanAssignment,
-    ReservationWiringState,
-    ExecutionRun,
-)
-
-
-@pytest.fixture(autouse=True)
-def _use_execution_schema():
-    """Point the ORM Table objects at the real "execution" schema for this file only.
-
-    services/execution/conftest.py forces DB_SCHEMA="" for the SQLite unit suite
-    (Settings is a process-wide singleton fixed at first import), so these mapped
-    Table objects carry schema=None by the time this module runs, while the live
-    database's migrations created them under "execution". Restored in the finally so
-    a combined `pytest tests/` run leaves every other file's SQLite queries alone.
-    """
-    originals = tuple(m.__table__.schema for m in _SCHEMA_TABLES)
-    for m in _SCHEMA_TABLES:
-        m.__table__.schema = "execution"
-    try:
-        yield
-    finally:
-        for m, schema in zip(_SCHEMA_TABLES, originals, strict=True):
-            m.__table__.schema = schema
+# services/execution/conftest.py forces DB_SCHEMA="" for the SQLite unit suite, so the
+# mapped tables carry schema=None, while the live database's migrations created them
+# under "execution". Every connection this suite opens sets its search_path to that
+# one schema, so the unqualified statements resolve to the real tables. The suite never
+# assigns a table's `schema`: the mapper keeps the copy of the table it first built a
+# statement from, so a reassigned schema outlives any restore and breaks later tests
+# in the same process (issue #1743; tests/unit/test_no_table_schema_reassignment.py).
+EXECUTION_SCHEMA = "execution"
+_CONNECT_ARGS = {"server_settings": {"search_path": EXECUTION_SCHEMA}}
 
 
 @pytest.fixture
 async def pg_engine():
-    engine = create_async_engine(PG_DSN)
+    engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, EXECUTION_SCHEMA)
     yield engine
     await engine.dispose()
 

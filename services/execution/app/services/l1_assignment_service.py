@@ -557,8 +557,9 @@ async def due_failed_rows(
     the frozen test's subquery over reservation_wiring_state locks nothing there.
     `of=` is given the Table, not the mapped class: the class resolves through the
     mapper's memoized copy of the table, and where that copy and the live Table
-    differ (the live-Postgres suites flip `__table__.schema` in a process whose
-    SQLite tests already built it) the clause renders as an alias Postgres rejects.
+    differ (as they did while live-Postgres suites reassigned `__table__.schema` in
+    a process whose SQLite tests had already built it, which tests no longer may,
+    issue #1743) the clause renders as an alias Postgres rejects.
     The reconcile's stale-build widening reader
     (failed_assignments_for_reservation) deliberately has none of these predicates,
     see wiring_claim's and wiring_due's module docstrings.

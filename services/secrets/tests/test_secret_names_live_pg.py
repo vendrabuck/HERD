@@ -35,7 +35,7 @@ import pytest
 from app.database import get_db
 from app.main import app
 from app.models import Secret
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
 from sqlalchemy.exc import DBAPIError
@@ -67,6 +67,7 @@ async def live():
     """The ASGI client with the request session on PostgreSQL, and the list of
     statements the engine sent (cleared by `_get`)."""
     engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, "secrets")
     factory = async_sessionmaker(engine, expire_on_commit=False)
     statements: list[str] = []
 

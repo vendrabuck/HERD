@@ -44,7 +44,7 @@ from app.routers.reservations import bearer_scheme
 from app.schemas.reservation import ReservationUpdate
 from app.services.reservation_service import update_reservation
 from fastapi.security import HTTPAuthorizationCredentials
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import and_, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -100,6 +100,7 @@ def render(instant: datetime, form: str) -> str:
 @pytest.fixture
 async def pg_engine():
     engine = _make_engine()
+    await assert_connected_schema(engine, "reservations")
     yield engine
     await engine.dispose()
 

@@ -48,7 +48,7 @@ from app.services.reservation_service import (
     cancel_reservation,
     update_reservation,
 )
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -83,6 +83,7 @@ SLOW_SECONDS = 0.4
 @pytest.fixture
 async def pg_engine():
     engine = _make_engine()
+    await assert_connected_schema(engine, "reservations")
     yield engine
     await engine.dispose()
 

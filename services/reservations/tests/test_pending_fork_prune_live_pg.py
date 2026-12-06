@@ -94,7 +94,7 @@ from app.services.reservation_service import (
     _stamp_pending_prune_attempt,
 )
 from app.tasks.expiration import _pending_prune_stmt, _run_pending_prune_reconcile
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -143,6 +143,7 @@ def _fail_when_pg_live_cannot_run():
 @pytest.fixture
 async def pg_engine():
     engine = _make_engine()
+    await assert_connected_schema(engine, "reservations")
     yield engine
     await engine.dispose()
 

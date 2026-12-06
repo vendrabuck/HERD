@@ -1,0 +1,1 @@
+- CI: the per-PR `backend` job may run for 35 minutes, up from 20. Its suites take about 13 minutes on a typical runner and reached the old limit on a slow one, where two runs were cancelled with every suite but one finished and none hung.

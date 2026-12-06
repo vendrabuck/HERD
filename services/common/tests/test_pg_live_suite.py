@@ -22,8 +22,10 @@ from herd_common.pg_live_suite import (
     DSN_VARIABLE,
     REQUIRED_VARIABLE,
     REQUIRED_WITHOUT_DSN,
+    SCHEMA_MISMATCH,
     SKIP_REASON,
     PgLiveTarget,
+    assert_connected_schema,
     display_url,
     pg_live_target,
     probe_database,
@@ -301,3 +303,90 @@ def test_display_url_shows_only_driver_host_port_and_database(dsn, shown):
     for required in ("0", "1"):
         target = pg_live_target(_environ(dsn, required), probe=RecordingProbe("OSError"))
         assert "SECRETQ" not in (target.failure or target.skip_reason or "")
+
+
+# assert_connected_schema (issue #1743). A fake engine answers the two statements the
+# helper sends; the live half is every suite that calls it in its engine fixture.
+
+CURRENT_SCHEMA = "SELECT current_schema()"
+SHOW_SEARCH_PATH = "SHOW search_path"
+
+
+class _FakeEngine:
+    def __init__(self, current: str | None, search_path: str):
+        self.answers = {CURRENT_SCHEMA: current, SHOW_SEARCH_PATH: search_path}
+        self.statements: list[str] = []
+        self.open_connections = 0
+        self.disposed = False
+
+    def connect(self):
+        return _FakeConnection(self)
+
+    async def dispose(self):
+        self.disposed = True
+
+
+class _FakeConnection:
+    def __init__(self, engine: _FakeEngine):
+        self.engine = engine
+
+    async def __aenter__(self):
+        self.engine.open_connections += 1
+        return self
+
+    async def __aexit__(self, *exc):
+        self.engine.open_connections -= 1
+
+    async def execute(self, clause):
+        statement = str(clause)
+        self.engine.statements.append(statement)
+        return _FakeResult(self.engine.answers[statement])
+
+
+class _FakeResult:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar(self):
+        return self.value
+
+
+async def test_a_connection_in_the_expected_schema_passes_and_keeps_the_engine():
+    engine = _FakeEngine("cabling", "cabling")
+    await assert_connected_schema(engine, "cabling")
+    assert engine.statements == [CURRENT_SCHEMA, SHOW_SEARCH_PATH]
+    assert engine.open_connections == 0
+    assert engine.disposed is False
+
+
+async def test_a_connection_in_another_schema_fails_naming_the_search_path():
+    engine = _FakeEngine("public", "public, auth, cabling")
+    with pytest.raises(AssertionError) as raised:
+        await assert_connected_schema(engine, "cabling")
+    assert str(raised.value) == (
+        "this live-Postgres suite's connections resolve unqualified table names in schema "
+        "'public', not 'cabling'; the engine's search_path is 'public, auth, cabling'. "
+        'Build the engine with connect_args={"server_settings": {"search_path": "cabling"}} '
+        "(docs/specs/TESTING.md, pg-live suites)."
+    )
+    assert engine.open_connections == 0
+    assert engine.disposed is True
+
+
+@pytest.mark.parametrize(
+    ("current", "expected"),
+    [
+        (None, "execution"),  # no schema of the search path exists
+        ("Execution", "execution"),
+        ("execution", "execution_x"),
+        ("cabling", "execution"),
+    ],
+)
+async def test_any_other_current_schema_fails(current, expected):
+    engine = _FakeEngine(current, "whatever")
+    with pytest.raises(AssertionError) as raised:
+        await assert_connected_schema(engine, expected)
+    assert str(raised.value) == SCHEMA_MISMATCH.format(
+        current=current, expected=expected, search_path="whatever"
+    )
+    assert engine.disposed is True
