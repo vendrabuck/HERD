@@ -11,19 +11,24 @@ one 422 item located at the field, of type `text_holds_nul` with the message
 
 - `ColumnText`: a string written to (or compared with) a text column. Compose it with
   a `Field(...)` for the length, as `ColumnText | None = Field(default=None,
-  max_length=2000)`; the shape of the generated JSON schema does not change. A
-  required query or form parameter is written `Annotated[ColumnText, Query()]`:
-  FastAPI drops the validator of `name: ColumnText = Query()`.
-- `refuse_nul_deep`: the validator for a value written to a `jsonb` column (a dict or
-  list of any depth); it refuses a NUL in any string it holds, keys included. A `json`
-  column stores a NUL escape, so it needs no refusal.
+  max_length=2000)`; the shape of the generated JSON schema does not change. A query,
+  path, form, or embedded body parameter is written `Annotated[ColumnText, Query()]`
+  (or `Path()`, `Form()`, `Body()`): FastAPI drops the validator when `ColumnText` is
+  the whole annotation and the default is a parameter object (`name: ColumnText =
+  Query()`, `= Query("abc")`, `= Path()`, `= Form()`, `= Body(embed=True)`), required
+  or not, and keeps it for `ColumnText | None = Query(None)` and a bare
+  `name: ColumnText`.
+- `refuse_nul_deep`: the validator for a value written to a `jsonb` column, or handed
+  to a driver that writes what it makes of it to a text column (a dict or list of any
+  depth); it refuses a NUL in any string it holds, keys included. A `json` column
+  stores a NUL escape, so it needs no refusal of its own.
 
 `request_text_fields(app)` walks every route's request bodies, query parameters, and
-path parameters and returns each string leaf, with whether one of these refusals
-guards it; each service's `test_request_text_nul.py` holds the classification of its
-leaves as data and fails, through `classification_problems`, on a leaf it does not
-list and on a leaf bound for a text or jsonb column that no refusal guards
-(docs/specs/CONVENTIONS.md, shared helpers).
+path parameters, through every dependency, and returns each string leaf, with whether
+one of these refusals guards it; each service's `test_request_text_nul.py` holds the
+classification of its leaves as data and fails, through `classification_problems`, on
+a leaf it does not list and on a leaf of a class that must refuse that no refusal
+guards (docs/specs/CONVENTIONS.md, shared helpers).
 """
 
 from __future__ import annotations
@@ -49,7 +54,19 @@ NUL_TEXT_MESSAGE = "Value holds a NUL character, which no database column takes"
 
 
 def refuse_nul(value: str) -> str:
-    """Return `value`, or raise the `text_holds_nul` error when it holds a NUL."""
+    """Return `value`, or raise the `text_holds_nul` error when it holds a NUL.
+
+    It takes a string and nothing else: handed any other value (a list, a dict, None,
+    as `AfterValidator(refuse_nul)` on a container or an optional would hand it) it
+    raises `TypeError`, a programming error pydantic does not turn into a 422, so the
+    wrong spelling fails the first request that reaches it instead of letting a NUL
+    through (`"\\x00" in a_list` is True only for an element that is exactly
+    `"\\x00"`). A container is refused with `refuse_nul_deep`.
+    """
+    if not isinstance(value, str):
+        raise TypeError(
+            f"refuse_nul takes a str, not {type(value).__name__}; a container takes refuse_nul_deep"
+        )
     if "\x00" in value:
         raise PydanticCustomError(NUL_TEXT_TYPE, NUL_TEXT_MESSAGE)
     return value
@@ -85,7 +102,10 @@ def refuse_nul_deep(value: Any) -> Any:
 # character is refused with one 422 item of type `text_holds_nul`.
 ColumnText = Annotated[str, AfterValidator(refuse_nul)]
 
-REFUSERS: frozenset[Callable[..., Any]] = frozenset({refuse_nul, refuse_nul_deep})
+# The refusers the walk knows: a string refuser counts only on a `str`, a deep one on
+# any type (see `_metadata_refuses`).
+STRING_REFUSERS: frozenset[Callable[..., Any]] = frozenset({refuse_nul})
+DEEP_REFUSERS: frozenset[Callable[..., Any]] = frozenset({refuse_nul_deep})
 
 
 @dataclass(frozen=True)
@@ -133,22 +153,48 @@ _PARSED_TYPES = (
 )
 
 
-def _metadata_refuses(metadata: Iterable[Any], refusers: frozenset[Callable[..., Any]]) -> bool:
-    return any(getattr(item, "func", None) in refusers for item in metadata)
+@dataclass(frozen=True)
+class _Refusers:
+    string: frozenset[Callable[..., Any]]
+    deep: frozenset[Callable[..., Any]]
+
+
+def _metadata_refuses(metadata: Iterable[Any], annotated: Any, refusers: _Refusers) -> bool:
+    """True when an item of `metadata`, the `Annotated` metadata on `annotated`, is a
+    validator that refuses a NUL in every value of that type.
+
+    Only an `AfterValidator` counts: it runs on the value pydantic has already
+    validated as `annotated`, so the refuser sees the type the walk sees. A
+    `BeforeValidator` runs on the raw input, of any type: `refuse_nul` there raises
+    `TypeError` for a JSON number sent to a `str` field (an unhandled error where the
+    type check answers 422), and `refuse_nul_deep` there sees the input before
+    pydantic builds the value. A `PlainValidator` replaces the type check (a number
+    passes `refuse_nul_deep` and becomes the value of a `str` field). Pydantic refuses a
+    one-argument function in a `WrapValidator` when the model is built. A serializer
+    validates nothing. A string refuser counts only when `annotated` is a `str`; a
+    deep refuser counts on any type.
+    """
+    on_str = isinstance(annotated, type) and issubclass(annotated, str)
+    for item in metadata:
+        if not isinstance(item, AfterValidator):
+            continue
+        if item.func in refusers.deep or (on_str and item.func in refusers.string):
+            return True
+    return False
 
 
 def _walk(
     annotation: Any,
     key: str,
     refused: bool,
-    refusers: frozenset[Callable[..., Any]],
+    refusers: _Refusers,
     found: dict[str, tuple[str, bool]],
     seen_models: set[type],
 ) -> None:
     origin = typing.get_origin(annotation)
     args = typing.get_args(annotation)
     if origin is Annotated:
-        meta_refuses = _metadata_refuses(annotation.__metadata__, refusers)
+        meta_refuses = _metadata_refuses(annotation.__metadata__, args[0], refusers)
         _walk(args[0], key, refused or meta_refuses, refusers, found, seen_models)
         return
     if annotation is Any or annotation is object:
@@ -204,8 +250,11 @@ def _walk(
 
 def _record(found: dict[str, tuple[str, bool]], key: str, kind: str, refused: bool) -> None:
     previous = found.get(key)
-    # A leaf reached twice (a union naming str twice) is refused only when every path
-    # to it is.
+    # A leaf reached twice is refused only when every path to it is: a union naming
+    # `str` twice (pydantic takes the value through the member that does not refuse
+    # it), a model two routes share, and a parameter a route and one of its
+    # dependencies both declare (stricter than FastAPI, which refuses the request when
+    # either refuses: the walk then asks for a refusal on both).
     found[key] = (kind, refused if previous is None else (previous[1] and refused))
 
 
@@ -217,7 +266,7 @@ def _field_annotation(field: FieldInfo) -> Any:
 
 def _walk_model(
     model: type[BaseModel],
-    refusers: frozenset[Callable[..., Any]],
+    refusers: _Refusers,
     found: dict[str, tuple[str, bool]],
     seen_models: set[type],
 ) -> None:
@@ -246,9 +295,7 @@ def _dependants(dependant: Any) -> list[Any]:
     return found
 
 
-def _route_leaves(
-    route: Any, label: str, refusers: frozenset[Callable[..., Any]]
-) -> dict[str, tuple[str, bool]]:
+def _route_leaves(route: Any, label: str, refusers: _Refusers) -> dict[str, tuple[str, bool]]:
     found: dict[str, tuple[str, bool]] = {}
     for dependant in _dependants(route.dependant):
         for where, params in (
@@ -269,15 +316,19 @@ def request_text_fields(
     """Every string leaf of `app`'s request bodies, query parameters, and path
     parameters, by key (see `TextField`), over every route the OpenAPI document lists.
 
-    A leaf counts as refused when `refuse_nul`, `refuse_nul_deep`, or one of the
-    extra `refusers` (a service's own copy of the rule) is the `func` of a validator
-    in the `Annotated` metadata of the leaf or of a container above it. A validator
-    written as a `field_validator` or a `model_validator` is not seen. Header and
-    cookie parameters are not walked, nor a body a route reads by hand.
+    A leaf counts as refused when an `AfterValidator` in the `Annotated` metadata of
+    the leaf, or of a container above it, has as its `func` either `refuse_nul` (or
+    one of the extra `refusers`, a service's own copy of that string rule) on a `str`
+    annotation, or `refuse_nul_deep` on an annotation of any type. A string refuser
+    on a container, a refuser in any other validator class or in a serializer, and a
+    validator written as a `field_validator` or a `model_validator` do not count.
+    Header and cookie parameters are not walked, nor a body a route reads by hand.
+    The walk follows every dependency of a route (a `Depends()` function or class
+    declaring query, path, or body parameters).
     """
     from fastapi.routing import APIRoute, iter_route_contexts
 
-    all_refusers = REFUSERS | frozenset(refusers)
+    all_refusers = _Refusers(string=STRING_REFUSERS | frozenset(refusers), deep=DEEP_REFUSERS)
     leaves: dict[str, tuple[str, bool]] = {}
     routes: dict[str, set[str]] = {}
     # The same walk the OpenAPI generator takes: a route of an included router
@@ -296,11 +347,15 @@ def request_text_fields(
     }
 
 
-# What a test may say about a leaf `request_text_fields` found. The first two must be
-# guarded by a NUL refusal; the rest say why the leaf needs none.
+# What a test may say about a leaf `request_text_fields` found. The first three must
+# be guarded by a NUL refusal; the rest say why the leaf needs none.
 TEXT_COLUMN = "text column"
 JSONB_COLUMN = "jsonb column"
-MUST_REFUSE = frozenset({TEXT_COLUMN, JSONB_COLUMN})
+# A value a driver is handed (a run's `method_kwargs`, a configuration a device is
+# sent), stored as `json` but turned by the driver into lines its transcript writes
+# to a text column.
+THROUGH_A_DRIVER = "reaches a text column through a driver"
+MUST_REFUSE = frozenset({TEXT_COLUMN, JSONB_COLUMN, THROUGH_A_DRIVER})
 JSON_COLUMN = "json column"
 ENCRYPTED_OR_HASHED = "encrypted or hashed"
 FIXED_SET = "fixed set"
@@ -310,6 +365,19 @@ CANVAS = "canvas"
 FILE = "file"
 CLASSES = MUST_REFUSE | frozenset(
     {JSON_COLUMN, ENCRYPTED_OR_HASHED, FIXED_SET, OWN_RULE, NOT_STORED, CANVAS, FILE}
+)
+
+
+_CLASS_LIST = "the classes are " + ", ".join(repr(name) for name in sorted(CLASSES))
+_TO_REFUSE = (
+    "a leaf of class "
+    + ", ".join(repr(name) for name in sorted(MUST_REFUSE))
+    + " is refused by the ColumnText type when it is a str, by "
+    "AfterValidator(refuse_nul_deep) when it is any other type"
+)
+_TO_CLASSIFY = (
+    "add it to CLASSIFICATION in the service's tests/test_request_text_nul.py as "
+    f"(class, reason); {_CLASS_LIST}; {_TO_REFUSE}"
 )
 
 
@@ -328,15 +396,17 @@ def classification_problems(
     problems: list[str] = []
     for key, field in fields.items():
         if key not in classification:
-            problems.append(f"unclassified: {key} ({', '.join(field.routes)})")
+            problems.append(f"unclassified: {key} ({', '.join(field.routes)}): {_TO_CLASSIFY}")
             continue
         kind, reason = classification[key]
         if kind not in CLASSES:
-            problems.append(f"unknown class {kind!r}: {key}")
+            problems.append(f"unknown class {kind!r}: {key}: {_CLASS_LIST}")
         elif not reason.strip():
             problems.append(f"no reason given: {key}")
         elif kind in MUST_REFUSE and not field.refused:
-            problems.append(f"no NUL refusal guards {key}, classified {kind!r} ({reason})")
+            problems.append(
+                f"no NUL refusal guards {key}, classified {kind!r} ({reason}): {_TO_REFUSE}"
+            )
     for key in classification:
         if key not in fields:
             problems.append(f"classified but not found: {key}")
