@@ -1,13 +1,28 @@
 """Config's settings-save check costs about one parse, at any depth.
 
 The check for a lone surrogate in a value this service parses itself was a walk that
-built a location tuple for every element, so its memory grew with elements times
-nesting depth: a deep and wide document cost gigabytes and seconds (review of #1456).
-It is now `herd_common.validation_errors.holds_lone_surrogate`, one serialization in
-C. Each test bounds the check by the parse it follows, peak memory and time (here the check
-is one serialization of the parsed values; the bound is 5 times the parse, as for the
-other callers, whose check includes a parse too), which holds pinned to one core, on a
-fast host, and under load.
+built a location tuple for every element, so its memory grew with elements times nesting
+depth (review of #1456). It is now `holds_lone_surrogate` in config's standalone
+`app/validation_errors.py`, one serialization in C. Here the check is one serialization
+of the parsed values, so it costs less than the other callers' checks, which include a
+parse. Each test bounds the check by the parse it follows: its peak memory
+(`tracemalloc`) under 4 times the parse's, and its CPU time under `TIME_BOUND` (10)
+times.
+
+On this input (lists 300 deep, 100,000 numbers wide) the check peaked at 1.5 to 2.3
+times the parse's memory, the same on every run of a build, since a peak counts
+allocations, not time; the old walk, put back as a mutation, peaked at about 250 times
+(255 MB). The check cost 0.53 to 1.41 times the parse's CPU time, the old walk 48.89 to
+89.15 times, so the bound is at least 4.8 times clear of each. Measured on Python 3.12.3
+(Ubuntu), 3.12.12 (python-build-standalone), and 3.14.0 on an AMD Ryzen Threadripper PRO
+5955WX, pinned to one core (`taskset -c 0`) and unpinned, 20 runs of the check and 1 to
+5 of the old walk per build and mode, the first attempt of each run.
+
+The time is the CPU time of this process (`time.process_time`), never wall time: under a
+shared core a check that outlasts a scheduler slice is charged for time it waited, and
+the wall-clock bound of 5 read 5.03 on a CI runner with the code unchanged (#1776). The
+two sides alternate, each keeps its fastest of five calls, and a ratio over the bound is
+measured once more before it fails (`_cpu_ratio`).
 """
 
 from __future__ import annotations
@@ -21,6 +36,7 @@ from app.validation_errors import holds_lone_surrogate
 
 DEPTH = 300
 WIDTH = 100_000
+TIME_BOUND = 10.0
 
 
 def _deep(leaf: bytes) -> bytes:
@@ -37,13 +53,26 @@ def _peak(fn) -> int:
         tracemalloc.stop()
 
 
-def _best_time(fn, runs: int = 3) -> float:
-    best = float("inf")
-    for _ in range(runs):
-        start = time.perf_counter()
-        fn()
-        best = min(best, time.perf_counter() - start)
-    return best
+def _cpu_seconds(fn) -> float:
+    started = time.process_time()
+    fn()
+    return time.process_time() - started
+
+
+def _cpu_ratio(check, parse, *, bound: float, repeats: int = 5) -> float:
+    """The CPU time of `check` over that of `parse`, each its fastest call of `repeats`
+    rounds that call both, alternating; when the ratio reaches `bound`, `repeats` more
+    rounds run and each side keeps its fastest time across both attempts. The rule of
+    `cpu_ratio` in `services/common/tests/_cost.py`, which this suite cannot import
+    (its own `tests` package shadows common's)."""
+    best = [float("inf"), float("inf")]
+    for _attempt in range(2):
+        for _ in range(repeats):
+            best[0] = min(best[0], _cpu_seconds(check))
+            best[1] = min(best[1], _cpu_seconds(parse))
+        if best[0] / best[1] < bound:
+            break
+    return best[0] / best[1]
 
 
 @pytest.mark.parametrize(
@@ -62,4 +91,4 @@ def test_the_save_check_on_deep_and_wide_values_costs_about_one_parse(leaf, expe
         return json.loads(raw)
 
     assert _peak(check) < 4 * _peak(parse)
-    assert _best_time(check) < 5 * _best_time(parse)
+    assert _cpu_ratio(check, parse, bound=TIME_BOUND) < TIME_BOUND
