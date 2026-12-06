@@ -61,8 +61,9 @@ KEY = "k3y-that-must-never-leak-1106"
 SUBSCRIPTION_ID = uuid.UUID("00000000-0000-4000-8000-000000001106")
 UNAVAILABLE = "Secrets service unavailable"
 IN_USE = (
-    "The signing key of this subscription is in use elsewhere in the secrets service; "
-    "release it there first, then delete the subscription again"
+    "The signing key of this subscription is the credential of at least one hypervisor "
+    "in inventory; point each such hypervisor at another secret or delete it, then "
+    "delete the subscription again"
 )
 NO_KEY = "This subscription has no signing key; delete it and register it again"
 
@@ -1035,6 +1036,135 @@ async def test_delete_of_a_key_in_use_is_409_and_deletes_nothing(
     assert record.webhook_id == created["id"]
     assert deleted.status_code == 204
     assert await _subscriptions(session_factory) == []
+
+
+def _upstream_text_in_logs(records: list[logging.LogRecord], marks: list[str]) -> list[str]:
+    """Every mark found in a captured record as the service's JSON formatter writes
+    it: the message, every extra field, and the formatted text of any exception,
+    its chained causes included."""
+    formatter = JSONFormatter("integration")
+    found = []
+    for record in records:
+        logged = formatter.format(record)
+        found.extend(f"{record.name}: {mark}" for mark in marks if mark in logged)
+    return found
+
+
+@pytest.mark.parametrize(
+    "hypervisors",
+    [
+        pytest.param([("hv-id-1788-a", "pve-name-1788-a")], id="one-hypervisor"),
+        pytest.param(
+            [
+                ("hv-id-1788-a", "pve-name-1788-a"),
+                ("hv-id-1788-b", "lab-name-1788-b"),
+                ("hv-id-1788-c", "lab-name-1788-c"),
+            ],
+            id="several",
+        ),
+    ],
+)
+async def test_the_in_use_refusal_says_a_hypervisor_holds_the_key_for_every_count(
+    session_factory, fake_secrets, caplog, hypervisors
+):
+    """Issue #1788: a hypervisor is the only holder the secrets service's reference
+    check can report (OPS-SECRET-13), so the 409 says a hypervisor holds the key and
+    gives the step that releases it, in the same words whether one hypervisor or
+    several hold it. The hypervisor ids and names the upstream detail carries reach
+    neither the answer nor any log record of any logger, exception text included."""
+    token = _admin_token()
+    fake_secrets.in_use_hypervisors = hypervisors
+    caplog.set_level(logging.DEBUG)
+    async with _client(session_factory) as c:
+        created = (await _register(c, token, secret=KEY)).json()
+        [sub] = await _subscriptions(session_factory)
+        fake_secrets.in_use.add(sub.signing_key_id)
+        refused = await c.delete(
+            f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {token}"}
+        )
+    assert refused.status_code == 409
+    assert refused.json() == {"detail": IN_USE}
+    [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
+    assert record.action == "webhook_signing_key_in_use"
+    assert record.getMessage() == (
+        "Webhook delete refused: the signing key is the credential of a hypervisor"
+    )
+    marks = [text for pair in hypervisors for text in pair]
+    assert [mark for mark in marks if mark in refused.text] == []
+    assert _upstream_text_in_logs(caplog.records, marks) == []
+
+
+UPSTREAM_MARK = "upstream-text-1788"
+
+
+def _raise_transport_error_carrying_the_mark(fake):
+    """The secrets service's DELETE never answers, with the mark in the error."""
+
+    async def _call(*args, **kwargs):
+        if args[1] == "DELETE":
+            request = httpx.Request("DELETE", f"{args[0]}{args[2]}")
+            raise httpx.ConnectError(f"refused, {UPSTREAM_MARK}", request=request)
+        return await fake(*args, **kwargs)
+
+    return _call
+
+
+def _body_with_the_mark(status: int):
+    raw = json.dumps({"detail": f"{UPSTREAM_MARK}"}).encode()
+    return lambda f, m: f.answer.__setitem__("DELETE", (status, raw))
+
+
+# (id, arrange(fake, monkeypatch)): every way the secrets service's DELETE can end in
+# the 503 of INTEG-HOOK-25 while carrying text of its own.
+UPSTREAM_TEXT_REFUSALS = [
+    ("200", _body_with_the_mark(200)),
+    ("401", _body_with_the_mark(401)),
+    ("403", _body_with_the_mark(403)),
+    ("404-not-the-secrets-answer", _body_with_the_mark(404)),
+    ("409-not-in-use", _body_with_the_mark(409)),
+    (
+        "409-other-error-code",
+        lambda f, m: f.answer.__setitem__(
+            "DELETE", (409, json.dumps({"detail": {"error": UPSTREAM_MARK}}).encode())
+        ),
+    ),
+    ("422", _body_with_the_mark(422)),
+    ("500", _body_with_the_mark(500)),
+    ("503", _body_with_the_mark(503)),
+    (
+        "transport-error",
+        lambda f, m: m.setattr(
+            signing_keys, "call_service", _raise_transport_error_carrying_the_mark(f)
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "arrange",
+    [case[1] for case in UPSTREAM_TEXT_REFUSALS],
+    ids=[case[0] for case in UPSTREAM_TEXT_REFUSALS],
+)
+async def test_no_secrets_service_text_reaches_the_503_or_any_log_record(
+    session_factory, fake_secrets, caplog, monkeypatch, arrange
+):
+    """Issue #1788: the other refusals the delete relays from the secrets service
+    (the 503 of INTEG-HOOK-25) carry only a fixed reason; text of the secrets
+    service's own, in a body or a transport error, reaches neither the answer nor
+    any log record of any logger, exception text included."""
+    token = _admin_token()
+    caplog.set_level(logging.DEBUG)
+    async with _client(session_factory) as c:
+        created = (await _register(c, token, secret=KEY)).json()
+        arrange(fake_secrets, monkeypatch)
+        refused = await c.delete(
+            f"/webhooks/{created['id']}", headers={"Authorization": f"Bearer {token}"}
+        )
+    assert refused.status_code == 503
+    assert refused.json() == {"detail": UNAVAILABLE}
+    [record] = [r for r in caplog.records if r.name == "app.routers.webhooks"]
+    assert record.action == "webhook_signing_key_delete_failed"
+    assert _upstream_text_in_logs(caplog.records, [UPSTREAM_MARK]) == []
 
 
 async def test_delete_of_a_key_not_managed_here_is_503_and_deletes_nothing(
