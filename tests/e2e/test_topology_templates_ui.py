@@ -54,6 +54,7 @@ def test_topology_templates_page_loads(admin_browser, base_url):
     assert h2.is_displayed()
 
 
+@pytest.mark.empty_stack
 def test_topology_templates_page_shows_list_or_empty(admin_browser, base_url):
     """Either a table is rendered or the empty-state message appears."""
     _open_templates_page(admin_browser, base_url)

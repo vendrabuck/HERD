@@ -37,6 +37,7 @@ markers = [
     "seeded_skip_ok(reason): skip is expected even on a seeded stack (issue #629)",
     "smoke: the Playwright smoke pass over every routed page, run alone by make test-smoke and ci.yml's integration job (issue #1303)",
     "ai_model: asserts a model's own tool-call choices against a live provider; runs only in the separate, no-fail-fast invocation (issue #1270)",
+    "empty_stack: an e2e test that needs an empty stack or takes another path on one; the unseeded e2e pass of nightly.yml and make everything runs only these (issue #1307)",
 ]
 
 [dependency-groups]

@@ -538,6 +538,7 @@ make coverage-frontend   # vitest with coverage
 
 # E2E browser tests (Selenium + Playwright, requires running stack)
 make test-e2e            # starts Selenium container, installs Playwright's Chromium, runs tests
+make test-e2e E2E_MARK_EXPR=empty_stack  # only the empty_stack tests: the unseeded pass of the nightly and make everything
 make test-e2e-seeded     # same suite against a seeded stack; fails the run if anything still skips
 make test-e2e-stop       # stops the Selenium container
 make test-smoke          # the Playwright smoke pass over every routed page (needs a running stack; no Selenium container)

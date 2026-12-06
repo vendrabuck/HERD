@@ -33,7 +33,7 @@ Needs: the editor test creates and deletes its own empty topology and needs no
 seed. The config test logs in to the config UI and skips when the config
 password is unrotated or differs from CONFIG_ADMIN_PASSWORD (the same rule as
 test_config_playwright.py). The inventory test needs at least one device in inventory and skips on
-an empty one (the pre-seed e2e pass); the seeded pass always has devices.
+an empty one (an unseeded stack); the seeded pass always has devices.
 """
 
 import os
@@ -206,7 +206,7 @@ def test_inventory_list_toasts_cover_no_control_at_the_bottom(pw_page):
     pw_login(pw_page)
     before = pw_api(pw_page, "GET", "/inventory/devices", params={"limit": 1}).json()
     if before["total"] == 0:
-        pytest.skip("inventory has no devices to list (pre-seed pass)")
+        pytest.skip("inventory has no devices to list (unseeded stack)")
 
     # Nothing this test does may persist a saved filter or page size.
     pw_page.route("**/api/user-profile/preferences**", _refuse_preference_writes)

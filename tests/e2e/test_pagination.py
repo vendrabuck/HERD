@@ -1,5 +1,6 @@
 """E2E tests for the Pagination component on list pages."""
 
+import pytest
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -18,6 +19,7 @@ def _wait_table_or_empty(driver):
     )
 
 
+@pytest.mark.empty_stack
 def test_users_pagination_hidden_when_under_limit(admin_browser, base_url):
     """With < 50 users, pagination controls are not rendered."""
     admin_browser.get(f"{base_url}/admin/users")

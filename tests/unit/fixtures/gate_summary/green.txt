@@ -93,7 +93,7 @@ docker compose -p herd-gate --profile e2e down -v --remove-orphans
 ============================= test session starts ==============================
 ========== 347 passed, 21 skipped, 3 deselected in 473.85s (0:07:53) ===========
 
-=== E2E tests ===
+=== E2E tests (unseeded, empty_stack only) ===
 ============================= test session starts ==============================
 ================= 319 passed, 64 skipped in 557.85s (0:09:17) ==================
 

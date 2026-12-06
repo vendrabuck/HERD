@@ -17,9 +17,8 @@ useEffect fires on mount before the page component does anything with the
 param), so the redirect fires before an invalid id could matter.
 
 Self-provisions its non-admin account via POST /api/auth/register rather
-than using a `make seed` account: in the make everything gate the
-stack is seeded only AFTER the test phases (the seed exists to leave a demo
-behind), so during e2e no seeded users exist and tests must create what they
+than using a `make seed` account: a plain `make test-e2e` and `make master`
+run against a stack that was never seeded, so tests must create what they
 need (the standing self-seed convention; this file learned that the hard way
 on 2026-08-24). The account is marker-named like the Selenium suite's
 e2e-roles accounts and persists, since auth exposes no user-delete endpoint

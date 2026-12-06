@@ -94,14 +94,14 @@ WAIT_TIMEOUT = 15
 
 # -- Seeded-stack skip gate (issue #629) --------------------------------------
 #
-# make test-e2e runs before the gate stack is seeded (both in the everything
-# recipe and in nightly.yml), so every test gated on an available device
+# On an unseeded stack every test gated on an available device
 # (transient_reservation above, pw_two_devices_with_ports, the fork tests'
-# _pw_create_reserved_topology helper, ...) always skips there by design; that
-# pass exercises the empty-stack UI paths instead. HERD_E2E_REQUIRE_NO_SKIP=1
-# (set by `make test-e2e-seeded`) re-runs the identical suite against a
-# seeded stack and turns any remaining skip into a failure, so a silent skip
-# regression on the seeded pass shows up red instead of a quiet pass.
+# _pw_create_reserved_topology helper, ...) skips by design. The unseeded pass of
+# the everything recipe and nightly.yml (`make test-e2e E2E_MARK_EXPR=empty_stack`)
+# runs only the tests marked empty_stack, the empty-stack UI paths (issue #1307).
+# HERD_E2E_REQUIRE_NO_SKIP=1 (set by `make test-e2e-seeded`) runs the whole suite
+# against a seeded stack and turns any remaining skip into a failure, so a silent
+# skip regression on the seeded pass shows up red instead of a quiet pass.
 HERD_E2E_REQUIRE_NO_SKIP = "HERD_E2E_REQUIRE_NO_SKIP"
 
 # A test carrying @pytest.mark.seeded_skip_ok("reason") is expected to keep
