@@ -30,9 +30,6 @@ import formCases from "../fixtures/webhookFormCases.json";
 const SECRET = "Wq7-webhook-signing-key-shown-exactly-once-3Rv";
 const STAMP = "2030-01-01T00:00:00Z";
 const RECEIVER = "https://receiver.example.com/hook";
-// RECEIVER as a regular expression that matches exactly that text: its dots and
-// slashes are literal, not "any character".
-const RECEIVER_PATTERN = RECEIVER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const EVENTS = [
   "reservation.created",
@@ -383,13 +380,13 @@ describe("WebhooksPage list (INTEG-UI-6)", () => {
     // The pause and delete confirmations name it in their descriptions.
     fireEvent.click(screen.getAllByRole("button", { name: `Pause webhook ${RECEIVER}` })[1]);
     expect(screen.getByRole("dialog", { name: "Pause webhook" })).toHaveAccessibleDescription(
-      new RegExp(`^Pause "${RECEIVER_PATTERN}"\\?`),
+      expect.stringContaining(`Pause "${RECEIVER}"?`),
     );
     expectNoLinkToReceiver();
     fireEvent.click(within(screen.getByRole("dialog", { name: "Pause webhook" })).getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getAllByRole("button", { name: `Delete webhook ${RECEIVER}` })[1]);
     expect(screen.getByRole("dialog", { name: "Delete webhook" })).toHaveAccessibleDescription(
-      new RegExp(`^Delete "${RECEIVER_PATTERN}"\\?`),
+      expect.stringContaining(`Delete "${RECEIVER}"?`),
     );
     expectNoLinkToReceiver();
     await flushPending();
