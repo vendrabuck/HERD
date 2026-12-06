@@ -7,7 +7,8 @@ import stat
 import bcrypt
 
 from app.auth_rules import auth_setting_errors
-from app.config_schema import CONFIG_SCHEMA, REQUIRED_KEYS
+from app.config_schema import CONFIG_SCHEMA, REQUIRED_KEYS, SCHEMA_KEYS
+from app.oidc_rules import oidc_setting_errors
 
 logger = logging.getLogger(__name__)
 
@@ -260,7 +261,7 @@ def load_auth() -> dict:
         _save_auth(auth)
         return auth
     try:
-        with open(AUTH_FILE) as f:
+        with open(AUTH_FILE, encoding="utf-8") as f:
             loaded = json.load(f)
     except (ValueError, RecursionError, OSError) as exc:
         # ValueError covers JSONDecodeError, a byte that is not UTF-8
@@ -271,7 +272,9 @@ def load_auth() -> dict:
         # Fail closed: do NOT regenerate the default here, that would silently
         # reset the admin password. Recovery is operator-driven: remove the
         # corrupt file and the missing-file branch above regenerates the default.
-        logger.error("Corrupt config auth file %s: %s", AUTH_FILE, exc)
+        # Named by class only, as _read_config_object does: the text of a
+        # UnicodeDecodeError quotes a byte of the file.
+        logger.error("Corrupt config auth file %s (%s)", AUTH_FILE, type(exc).__name__)
         raise ConfigAuthError(f"corrupt auth file {AUTH_FILE}") from exc
     if not isinstance(loaded, dict):
         # Valid JSON that is not an object holds no hash and no rotation flag:
@@ -395,14 +398,77 @@ def _file_kind(mode: int) -> str:
     return "other"
 
 
+# -- Second spellings of a schema key (OPS-CONFIG-35) --
+
+# herd_common.config_loader._KEY_MAP, copied (this service imports no herd_common;
+# services/config/tests/test_oidc_settings.py pins the copy equal to it): the
+# config.json keys every other service reads under another settings name.
+SERVICE_KEY_RENAMES = {
+    "AUTH_SECRET_KEY": "SECRET_KEY",
+    "AUTH_ALGORITHM": "ALGORITHM",
+    "AUTH_ACCESS_TOKEN_EXPIRE_MINUTES": "ACCESS_TOKEN_EXPIRE_MINUTES",
+    "AUTH_REFRESH_TOKEN_EXPIRE_DAYS": "REFRESH_TOKEN_EXPIRE_DAYS",
+}
+
+
+def _setting_names(key: str) -> set[str]:
+    """The names `key` is matched by: itself without case, and the settings field
+    the services read it into (herd_common.config_loader.HerdJsonConfigSource
+    renames it through _KEY_MAP, then lowercases it with str.lower)."""
+    return {key.lower(), SERVICE_KEY_RENAMES.get(key, key).lower()}
+
+
+# Each name a schema key is matched by, to that key (no two schema keys share one).
+_SCHEMA_KEY_BY_NAME = {name: f["key"] for f in CONFIG_SCHEMA for name in _setting_names(f["key"])}
+
+
+def spelling_conflicts(values: dict) -> list[str]:
+    """One message for each key of `values` outside the schema that is a second
+    spelling of a schema key, in the file's order; empty when there is none.
+
+    A second spelling is matched by name, whatever its value: a key that equals a
+    schema key without case, or that equals without case the name SERVICE_KEY_RENAMES
+    renames a schema key to. The services rename the exact keys SERVICE_KEY_RENAMES
+    lists, read each key into the settings field of its lower-cased name, and the
+    last key of a name wins; update_settings writes the keys the page sent before the
+    keys it carries over, so a hand-placed `auth_method` would outrank the
+    `AUTH_METHOD` the page showed and judged. Some second spellings are read by no
+    service (a case variant of a POSTGRES_* key, or of a key the services rename,
+    such as `auth_secret_key`); they are refused all the same, by the same rule.
+    Each message starts with the schema key, names the second spelling and this
+    service's path of the file, and never holds a value.
+    """
+    messages = []
+    for key in values:
+        if key in SCHEMA_KEYS:
+            continue
+        for name in sorted(_setting_names(key)):
+            schema_key = _SCHEMA_KEY_BY_NAME.get(name)
+            if schema_key is not None:
+                messages.append(
+                    f"{schema_key} is also in config.json as {key}, a second spelling the "
+                    f"config service refuses; remove {key} from {CONFIG_FILE} by hand"
+                )
+                break
+    return messages
+
+
 def save_config(values: dict) -> list[str]:
     """Save config values. Returns list of validation errors (empty on success).
 
     Nothing is written when any error is returned. AUTH_SECRET_KEY and
     AUTH_ALGORITHM are judged by app.auth_rules (the services' startup rules), so
     a blank or placeholder secret reports that rule's message rather than the
-    generic "is required".
+    generic "is required"; AUTH_METHOD and the OIDC_* settings by app.oidc_rules,
+    on the values auth would run with once this file outranks the environment.
+
+    A key outside the schema that is a second spelling of a schema key
+    (spelling_conflicts) is reported alone: every other check judges the schema
+    key's value, which such a key may replace.
     """
+    conflicts = spelling_conflicts(values)
+    if conflicts:
+        return conflicts
     errors = []
     for key in REQUIRED_KEYS:
         if key == "AUTH_SECRET_KEY":
@@ -411,6 +477,7 @@ def save_config(values: dict) -> list[str]:
         if val is None or (isinstance(val, str) and val.strip() == ""):
             errors.append(f"{key} is required")
     errors += auth_setting_errors(values)
+    errors += oidc_setting_errors(values, os.environ)
     if errors:
         return errors
 
@@ -442,9 +509,12 @@ def bootstrap_from_env() -> bool:
 
     Idempotent: returns False if config.json already exists. Reads every
     CONFIG_SCHEMA key from os.environ and writes a config file when every
-    REQUIRED_KEYS entry is present and non-empty and the access-token settings
+    REQUIRED_KEYS entry is present and non-empty, the access-token settings
     pass app.auth_rules (so a placeholder secret is never copied into a file
-    that outranks a later .env fix once the UI saves). When required values are
+    that outranks a later .env fix once the UI saves), and AUTH_METHOD and the
+    OIDC_* settings hold no value auth refuses to start with (app.oidc_rules
+    without its single sign-on check: auth starts with an incomplete OIDC
+    configuration, and the copy ranks below the environment). When required values are
     missing or refused the user still reaches the config UI as before.
 
     The admin password file is left untouched so the config page keeps its
@@ -463,7 +533,7 @@ def bootstrap_from_env() -> bool:
         )
         return False
 
-    refused = auth_setting_errors(values)
+    refused = auth_setting_errors(values) + oidc_setting_errors(values, os.environ, usability=False)
     if refused:
         logger.warning("Config auto-bootstrap skipped; %s", " ".join(refused))
         return False

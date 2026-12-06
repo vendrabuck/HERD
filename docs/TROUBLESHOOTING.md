@@ -76,6 +76,46 @@ shows only schema keys), so this comes from a script or a hand-built request. Se
 outside the schema, such as `SECRETS_KEK` or a `*_SERVICE_URL`, belong in `.env` or the
 compose environment. See [ENV_VARS.md](ENV_VARS.md#config-service).
 
+### The config page says a setting is also in config.json under another name
+
+The page shows `Could not load the saved configuration.` followed by `<SETTING> is also in
+config.json as <key>, a second spelling the config service refuses; remove <key> from
+/data/herd-config/config.json by hand`, and no form; a save refused for the same reason
+shows the same sentence above the Save buttons. It means `config.json` holds, beside a
+setting the page edits, a key placed there by hand that is a second spelling of it: the
+same name in another case (`auth_method` beside `AUTH_METHOD`), or, in any case, the name
+the services rename the setting to (`SECRET_KEY` for `AUTH_SECRET_KEY`). The services
+read a key into the setting of its lower-cased name and the last key of a name wins, so
+such a key can be what a service runs with in place of the value the page would show.
+The config service refuses a second spelling by name, whatever its value, including the
+few no service reads (a case variant of `POSTGRES_USER`, `POSTGRES_PASSWORD`, or
+`POSTGRES_DB`, or of `AUTH_SECRET_KEY` and the other three renamed settings), so the
+file keeps one spelling of each setting (OPS-CONFIG-35 in
+[specs/operations-and-observability.md](specs/operations-and-observability.md)).
+
+The file is on the `herd-config` volume: `/data/herd-config/config.json` in the config
+container, the path the message names, and read-only at `/etc/herd/config.json` in the
+services that read it. The config image has Python and no editor. From the HERD
+checkout, this removes one named key and writes the file back with its other keys, in
+their order, in the format a save writes:
+
+```bash
+docker compose exec config python -c 'import json, pathlib, sys; p = pathlib.Path("/data/herd-config/config.json"); d = json.loads(p.read_text(encoding="utf-8")); k = sys.argv[1]; print(("removed " if k in d else "not present: ") + k); d.pop(k, None); p.write_text(json.dumps(d, indent=2), encoding="utf-8")' auth_method
+```
+
+Put the key the message names in place of `auth_method`, exactly as written: case
+matters. The command prints `removed <key>`, or `not present: <key>` when the file has
+no such key, in which case the keys stay as they were. Then click **Retry** on the page:
+the config service reads `config.json` on every request, so the page loads without a
+restart once no second spelling is left. The page shows at most the first 1000
+characters of the reason, so when the file holds many second spellings it names only
+the first several: remove those, click **Retry**, and repeat until the form loads.
+
+The other services read `config.json` only when they start. If they started while the
+file held the other key, they still run with what they read then: **Save and Restart**
+on the page, or `docker compose restart` of those services, has them read the file as
+it is now.
+
 ### Services crash-loop on startup
 
 Most common cause: `AUTH_SECRET_KEY` is missing, blank, or still the `.env.example` placeholder, and each service exits at startup with `AUTH_SECRET_KEY is unset, blank, or still a placeholder; set it in .env, or in the config UI if a configuration was saved there, to a random value, for example the output of openssl rand -hex 32`. Put a real value (`openssl rand -hex 32`) in `.env`, or complete the config-service setup. If a configuration was ever saved in the config UI (`config.json` with no `config.bootstrapped` marker beside it), that file outranks `.env`, so fixing `.env` alone does not help: enter the new value in the config UI and save, which refuses a blank or placeholder value. A value shaped like a key (anything containing `-----BEGIN `, so a public key, certificate, or even a lone BEGIN line from a multi-line paste; an `ssh-` or `ecdsa-sha2-` key; or a JSON Web Key, a JSON value with a `kty` member) stops the services with `AUTH_SECRET_KEY cannot be used as an HMAC secret; set it in .env, or in the config UI if a configuration was saved there, to a random value, for example the output of openssl rand -hex 32`; replace it the same way. A service process started outside compose with no `SECRET_KEY` at all reports `secret_key Field required` instead. An `AUTH_ALGORITHM` other than `HS256`, `HS384`, or `HS512` stops the services the same way, with `AUTH_ALGORITHM must be one of HS256, HS384, HS512`.

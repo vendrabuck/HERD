@@ -103,7 +103,7 @@
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
-      <div><span class="ttl">Where accounts come from</span><p>By default HERD keeps its own local username/password accounts. Your deployment may instead be wired to <b>LDAP / Active Directory</b> &mdash; in that case people sign in with their directory credentials and HERD creates their account automatically on first login. That's an install-time setting, not something you toggle here; either way, the roles and groups on this page work the same. The superadmin account always stays local.</p></div>
+      <div><span class="ttl">Where accounts come from</span><p>By default HERD keeps its own local username/password accounts. Your deployment may instead be wired to <b>LDAP / Active Directory</b>; in that case people sign in with their directory credentials and HERD creates their account automatically on first login. It may also use <b>single sign-on</b> through an OpenID Connect provider: people press <b>Sign in with</b> on the login page, sign in at the provider, and HERD creates their account on their first visit. That's an install-time setting, not something you toggle here; either way, the roles and groups on this page work the same. The superadmin account always stays local.</p></div>
     </div>
 
     <h2 class="sec" id="drivers">The chain</h2>

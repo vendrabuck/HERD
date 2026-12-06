@@ -13,7 +13,7 @@ PostgreSQL 16 (a schema per service, no cross-schema joins) and NATS JetStream f
 | Service | Responsibility |
 |---|---|
 | config | Standalone configuration UI, no DB |
-| auth | JWT auth (local or LDAP/AD), RBAC, user/group mgmt |
+| auth | JWT auth (local, LDAP/AD, or OpenID Connect single sign-on), RBAC, user/group mgmt |
 | inventory | Templates, devices, ports, drivers, device groups, hypervisor registry |
 | reservations | Time-window reservations, conflict detection, auto-expire |
 | cabling | Connections, topology persistence, pathfinding |
@@ -46,6 +46,7 @@ Credential verification is pluggable via `AUTH_METHOD` (see [ENV_VARS.md](ENV_VA
 
 - `local` (default): bcrypt-hashed passwords in the `auth.users` table. `/register` is open.
 - `ldap`: the auth service binds against a configured LDAP / Active Directory server on every login. Accounts are provisioned just-in-time (`auth_source='ldap'`, no local hash) on first successful bind; `/register` returns 409. HERD role assignment still happens inside HERD (roles never sync). Directory group sync (ADR 0011, `docs/design/0011-ldap-group-sync.md`) is fully delivered, all 6 phases: admin-managed group mappings, an on-demand fail-closed reconcile (`POST /api/auth/admin/ldap-sync/run`), an opt-in deactivation/reactivation sweep guarded by a circuit breaker, a background interval loop (`LDAP_GROUP_SYNC_ENABLED`, `LDAP_SYNC_INTERVAL_SECONDS`) that runs the same reconcile on a schedule and prunes old `ldap_sync_runs` rows (`LDAP_SYNC_RUNS_RETENTION_DAYS`), and the admin UI (`/admin/ldap-sync`) for mapping CRUD, sync-now, and run history.
+- `oidc`: the login page sends the browser to an external OpenID Connect provider (authorization-code flow with PKCE, ADR 0016, `docs/design/0016-oidc-single-sign-on.md`); auth verifies the ID token and provisions the account just-in-time on the first sign-in (`auth_source='oidc'`, no local hash), keyed by the provider's issuer and subject, never by email. `/register` returns 409 and `POST /login` admits only the opt-in break-glass local superadmin. Roles and groups stay inside HERD. The config page offers the mode and its `OIDC_*` settings and refuses a configuration auth would refuse.
 
 See [ROLES.md](ROLES.md) for the endpoint-level matrix and [USER_GUIDE.md](USER_GUIDE.md) for the user-facing view.
 

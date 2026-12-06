@@ -46,7 +46,7 @@ If any required var is missing, the config service logs a warning listing them a
 2. Click the wrench icon on the login page.
 3. Log in with the config-page password: set `CONFIG_ADMIN_PASSWORD` to choose it, or read the random password the config service generates and logs once, at WARNING, on first boot (`docker compose logs config`).
 4. If you used the generated password, you must change it (min 8, max 32 chars) before the config write and apply actions unlock. Until you change it, the generated password stays a working config login for anyone who can read the config container's log, including any log shipper that collects it: that session can read the merged settings (secret values masked) and change the password, which unlocks save and restart. Either set `CONFIG_ADMIN_PASSWORD` or change the generated password promptly, and treat the config container's log as sensitive until you do.
-5. Fill in the required database, auth, and API-token fields (same required list as above). A blank or `<...>` placeholder `AUTH_SECRET_KEY`, or a set `AUTH_ALGORITHM` other than `HS256`, `HS384`, or `HS512`, is refused with 422 and nothing is written. The superadmin fields are optional; if you skip them, create the first admin account through the UI afterward. The page saves only the settings its schema lists: a save that names any other key is refused with 422 `Unknown settings: <keys>` and writes nothing, and a key placed in `config.json` by hand outside the schema is not shown in the editor and is carried over unchanged by the next save.
+5. Fill in the required database, auth, and API-token fields (same required list as above). A blank or `<...>` placeholder `AUTH_SECRET_KEY`, or a set `AUTH_ALGORITHM` other than `HS256`, `HS384`, or `HS512`, is refused with 422 and nothing is written. The superadmin fields are optional; if you skip them, create the first admin account through the UI afterward. The page saves only the settings its schema lists: a save that names any other key is refused with 422 `Unknown settings: <keys>` and writes nothing, and a key placed in `config.json` by hand outside the schema is not shown in the editor and is carried over unchanged by the next save, except a key that is a second spelling of a schema setting (`auth_method` beside `AUTH_METHOD`, or `SECRET_KEY`, the name the services rename `AUTH_SECRET_KEY` to): while the file holds one, the editor does not load and every save is refused until it is removed by hand (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-config-page-says-a-setting-is-also-in-configjson-under-another-name)).
 6. Click **Save and Restart**. The config service writes `config.json` to the shared Docker volume and asks the `restarter` container to restart the services that read it: the eleven that mount `herd-config:/etc/herd:ro`, in this compose project only (config, traefik, postgres, nats, the frontend, and Selenium are not restarted; other compose projects on the host are never touched). The config service holds no Docker socket; the restarter, reachable only from the config service on the internal `herd-ctl` network, is the one HERD container that does ([ADR 0017](design/0017-config-restart-without-the-docker-socket.md)). If a restart fails, the response's `errors` list names what failed and the exception class only (for example `Cannot connect to Docker: FileNotFoundError` from the restarter, or `Cannot reach the restart service: ConnectionRefusedError` when the restarter is down); the full text is in the restarter's or the config service's log (`docker compose logs restarter config`). A second Save and Restart while one runs answers `A restart is already in progress`.
 7. Once containers come back healthy (`docker compose ps`), the login form re-enables and you can sign in as the superadmin, provided the seed created it: a `SUPERADMIN_EMAIL` the seed refuses (not an ASCII address registration accepts, nor an ASCII address of the narrow shape on a reserved or dotless domain (see [ENV_VARS.md](ENV_VARS.md))) or a `SUPERADMIN_PASSWORD` that breaks the registration password rules (8 to 72 characters, no NUL character) creates no account and auth logs one ERROR naming the rule (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#no-superadmin-account-after-the-first-boot)).
 
@@ -344,8 +344,7 @@ feature.
 
 ## Single sign-on recovery
 
-Applies when `AUTH_METHOD=oidc` (ADR 0016; not yet supported for operators until its
-phase 6). Every single sign-on account is linked to exactly one identity, the pair of
+Applies when `AUTH_METHOD=oidc` (ADR 0016). Every single sign-on account is linked to exactly one identity, the pair of
 the ID token's `iss` (the issuer) and `sub` (the provider's id for the person), compared
 as exact strings. HERD never links a sign-in to an account by email: a sign-in whose
 pair is unknown is a first sign-in, and it is refused when its email or username
@@ -359,8 +358,9 @@ IAM-OIDC-39 in [identity-and-access.md](specs/identity-and-access.md).
 The commands below run from any machine that reaches the gateway. Set `GW` to the
 address users browse to (for example `GW=https://herd.example.com`); add curl's
 `--cacert <file>` when the client does not trust the gateway's certificate. They
-use `jq`. The config page does not offer the `OIDC_*` settings until ADR 0016 phase 6,
-so change them in `.env` and recreate auth with `docker compose up -d auth` (a restart
+use `jq`. Change an `OIDC_*` setting where the deployment keeps it: on the config page
+(Save and Restart) once a save there has made `config.json` outrank the environment,
+otherwise in `.env`, then recreate auth with `docker compose up -d auth` (a restart
 does not re-read `.env`).
 
 ### Getting a superadmin session in OIDC mode
@@ -373,9 +373,14 @@ unless `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN=true`. Use whichever of these you have
 - A superadmin API token minted earlier (`POST /api/auth/tokens` with `"role": "superadmin"`): `TOKEN=$(curl -sS -X POST "$GW/api/auth/tokens/exchange" -H 'Content-Type: application/json' -d '{"token": "<api token>"}' | jq -r .access_token)`
 - A superadmin session that is still signed in (its refresh token works in every mode).
 
-With none of them, set `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN=true` in `.env`, recreate
-auth, and use the first line. Set it back to `false` and recreate auth again when you
-are done; auth logs a WARNING at startup and at every such sign-in while it is on. An
+With none of them, set `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN=true` where the deployment
+keeps its OIDC settings: on the config page (OIDC group, Save and Restart) once a save
+there has made `config.json` outrank the environment, which is the case when the page
+switched the stack to OIDC mode, since the page saves every field it shows; otherwise in
+`.env`, then recreate auth. The config page has its own password, so it works while no
+one can sign in to HERD. Then use the first line. Set it back to `false` the same way
+when you are done; auth logs a WARNING at startup and at every such sign-in while it is
+on. An
 access token lasts `AUTH_ACCESS_TOKEN_EXPIRE_MINUTES` (default 30); fetch a new one the
 same way when it expires.
 

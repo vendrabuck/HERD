@@ -23,6 +23,15 @@ one per area; all ten areas are written.
   a local account, and a local account cannot log in while `AUTH_METHOD=ldap`; see
   the LDAP section of [docs/ADMIN_HANDBOOK.md](docs/ADMIN_HANDBOOK.md) for how role
   changes work in LDAP mode.
+- **OpenID Connect single sign-on** (Shipped): `AUTH_METHOD=oidc` sends people to an
+  external identity provider (authorization-code flow with PKCE) and creates their
+  HERD account on the first sign-in, keyed by the provider's issuer and subject; HERD
+  stays the authority for roles and groups. Chosen and configured on the config page
+  (the `oidc` method and the OIDC group, which refuses a configuration auth would
+  refuse), with an opt-in break-glass password login for a local superadmin and
+  superadmin API routes that repair a changed issuer or subject (ADR 0016,
+  `docs/design/0016-oidc-single-sign-on.md`, issue #37; the OIDC section of
+  [docs/ADMIN_HANDBOOK.md](docs/ADMIN_HANDBOOK.md)).
 - **Directory group sync** (Shipped): admin-managed mappings from directory
   groups to HERD groups, an on-demand or interval-scheduled fail-closed
   reconcile of membership (with pre-provisioning of new users), and an opt-in

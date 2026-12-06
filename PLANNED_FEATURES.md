@@ -12,7 +12,6 @@ Each entry is a few lines and links its issue when one is open.
 
 ## Now
 
-- **OIDC single sign-on, phase 6 (#37).** ADR 0016 phases 1 to 5b are merged and auth accepts `AUTH_METHOD=oidc`, but the config page does not offer it and the handbook does not describe it, so operators cannot use it yet. Phase 6 adds the config option, the handbook walk-through, and the docs. It waits on the response size bounds in #1396.
 
 ## Next
 

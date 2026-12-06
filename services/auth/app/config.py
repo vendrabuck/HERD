@@ -69,9 +69,8 @@ class Settings(HerdBaseSettings):
     # users table; "ldap" binds against the configured directory server instead;
     # "oidc" signs users in through an OpenID Connect provider (ADR 0016). The
     # toggle is global: only one backend is active at a time. "oidc" is
-    # admitted since ADR 0016 phase 5b, so the stack tests can run auth in that
-    # mode; it is not yet supported for operators (absent from the config
-    # page's dropdown and the handbook until phase 6).
+    # admitted since ADR 0016 phase 5b and offered to operators since phase 6
+    # (the config page's dropdown and OIDC group, the administrator handbook).
     auth_method: AuthMethod = "local"
 
     # LDAP / Active Directory settings. Only consulted when auth_method == "ldap".
@@ -133,8 +132,8 @@ class Settings(HerdBaseSettings):
     ldap_ca_cert: str = ""
 
     # OpenID Connect single sign-on (ADR 0016, issue #37). Consulted only when
-    # auth_method == "oidc", which auth admits since ADR 0016 phase 5b but which
-    # is not supported for operators until phase 6. Incomplete settings
+    # auth_method == "oidc", which auth admits since ADR 0016 phase 5b and the
+    # config page offers since phase 6. Incomplete settings
     # never stop auth from booting (the LDAP precedent); see
     # oidc_configuration_problems and log_oidc_startup_warnings below.
     oidc_issuer: str = ""
