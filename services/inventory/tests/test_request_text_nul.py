@@ -18,15 +18,19 @@ import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.models.device_config_version import DeviceConfigVersion
 from app.models.driver_package import DriverPackage
 from app.schemas import column_bounds
+from app.services.driver_service import FILENAME_NUL_DETAIL
 from herd_common.column_text import (
     FILE,
     FIXED_SET,
     JSON_COLUMN,
     NUL_TEXT_MESSAGE,
     NUL_TEXT_TYPE,
+    OWN_RULE,
     TEXT_COLUMN,
+    THROUGH_A_DRIVER,
     classification_problems,
     request_text_fields,
 )
@@ -37,7 +41,16 @@ from sqlalchemy.pool import StaticPool
 
 _JSON = (JSON_COLUMN, "a json column, which stores a NUL escape")
 _FORMAT = (FIXED_SET, "the csv or json pattern")
-_FILE = (FILE, "read by the route, never written as request text")
+_FILE = (FILE, "its content is parsed by the import; its file name is never stored or used")
+# A driver upload's file name is text: it is stored (driver_packages.filename and
+# storage_key) and used as a path. The walk sees one leaf per upload, so the upload is
+# classified by its name's rule: `_validate_filename` refuses a NUL with a 422
+# (INV-DRV-3). The content is the archive, stored as bytes.
+_DRIVER_FILE = (
+    OWN_RULE,
+    "file name: driver_packages.filename and storage_key, _validate_filename refuses a "
+    "NUL (INV-DRV-3); content: the stored archive",
+)
 
 
 def _text(column: str) -> tuple[str, str]:
@@ -84,8 +97,14 @@ CLASSIFICATION = {
     "FieldDefinition.options[]": _JSON,
     "SectionDefinition.name": _JSON,
     "DeviceConfigVersionCreate.description": _text("device_config_versions.description"),
-    "DeviceConfigVersionCreate.config{key}": _JSON,
-    "DeviceConfigVersionCreate.config{value}": _JSON,
+    **{
+        f"DeviceConfigVersionCreate.config{{{part}}}": (
+            THROUGH_A_DRIVER,
+            "device_config_versions.config (json), and sent to the driver as a configure "
+            "run's keyword arguments when the version is applied",
+        )
+        for part in ("key", "value")
+    },
     "DeviceConfigRestoreRequest.description": _text("device_config_versions.description"),
     "DriverUpdate.name": _text("driver_packages.name"),
     "DriverUpdate.description": _text("driver_packages.description"),
@@ -93,8 +112,8 @@ CLASSIFICATION = {
     "POST /drivers body name": _text("driver_packages.name"),
     "POST /drivers body description": _text("driver_packages.description"),
     "POST /drivers body connection_type": (FIXED_SET, "VALID_CONNECTION_TYPES"),
-    "POST /drivers body file": _FILE,
-    "PUT /drivers/{driver_id}/file body file": _FILE,
+    "POST /drivers body file": _DRIVER_FILE,
+    "PUT /drivers/{driver_id}/file body file": _DRIVER_FILE,
     "POST /devices/import body file": _FILE,
     "POST /templates/import body file": _FILE,
     "GET /devices/export query format": _FORMAT,
@@ -204,3 +223,70 @@ async def test_a_write_or_lookup_with_a_nul_is_a_422_naming_it(
 async def test_a_filter_holding_a_nul_is_a_422_naming_it(client, text, path, name):
     resp = await client.get(path, params={name: text})
     assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["query", name], NUL_TEXT_MESSAGE)]
+
+
+def _raw_multipart(filename: str) -> tuple[bytes, str]:
+    """A driver upload whose file name is sent as written: httpx percent-encodes a NUL
+    in a file name, so the body is built by hand."""
+    boundary = "herd-nul-boundary"
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\ndrv\r\n',
+        f'--{boundary}\r\nContent-Disposition: form-data; name="connection_type"\r\n\r\n'
+        "Hypervisor\r\n",
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"'
+        "\r\nContent-Type: application/zip\r\n\r\n",
+    ]
+    body = "".join(parts).encode() + b"PK\x03\x04" + f"\r\n--{boundary}--\r\n".encode()
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+NUL_FILE_NAMES = ["d\x00.zip", "\x00.zip", "driver\x00x.tar.gz"]
+
+
+@pytest.mark.parametrize("filename", NUL_FILE_NAMES)
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("post", "/drivers"), ("put", f"/drivers/{uuid.uuid4()}/file")],
+    ids=["upload", "replace-file"],
+)
+async def test_a_driver_file_name_holding_a_nul_is_a_422_and_stores_nothing(
+    client, session_factory, filename, method, path
+):
+    body, content_type = _raw_multipart(filename)
+    resp = await client.request(method, path, content=body, headers={"content-type": content_type})
+    assert (resp.status_code, resp.json()) == (422, {"detail": FILENAME_NUL_DETAIL})
+    assert FILENAME_NUL_DETAIL == "Invalid file name: a NUL character is not allowed"
+    async with session_factory() as session:
+        assert (await session.execute(select(DriverPackage))).scalars().all() == []
+
+
+async def test_the_hand_built_upload_reaches_the_file_name_check_as_written(client):
+    """The raw body is a real upload: the same body with a traversal name is refused
+    by the neighboring rule of the same check (INV-DRV-3)."""
+    body, content_type = _raw_multipart("a..b.zip")
+    resp = await client.post("/drivers", content=body, headers={"content-type": content_type})
+    assert (resp.status_code, resp.json()) == (
+        422,
+        {"detail": "Invalid file name: path separators and traversal segments are not allowed"},
+    )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"commands": ["hostname a\x00b"]},
+        {"hostname": "\x00"},
+        {"interfaces": {"eth\x00": {"ip": "192.0.2.1/24"}}},
+        {"bgp": [{"neighbors": [{"password": "x\x00"}]}]},
+    ],
+    ids=["list-string", "value", "nested-key", "deep-value"],
+)
+async def test_a_config_version_holding_a_nul_anywhere_is_a_422_and_stores_nothing(
+    client, session_factory, config
+):
+    resp = await client.post(
+        f"/devices/{uuid.uuid4()}/config-versions", json={"config": config}, headers=INTERNAL
+    )
+    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", "config"], NUL_TEXT_MESSAGE)]
+    async with session_factory() as session:
+        assert (await session.execute(select(DeviceConfigVersion))).scalars().all() == []

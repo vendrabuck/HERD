@@ -15,11 +15,11 @@ import pytest
 from app.main import app
 from herd_common.column_text import (
     FIXED_SET,
-    JSON_COLUMN,
     NOT_STORED,
     NUL_TEXT_MESSAGE,
     NUL_TEXT_TYPE,
     TEXT_COLUMN,
+    THROUGH_A_DRIVER,
     classification_problems,
     request_text_fields,
 )
@@ -33,8 +33,9 @@ CLASSIFICATION = {
     "ManualExecuteRequest.port_a": (TEXT_COLUMN, "execution_runs.port_a"),
     "ManualExecuteRequest.port_b": (TEXT_COLUMN, "execution_runs.port_b"),
     "ManualExecuteRequest.method_kwargs": (
-        JSON_COLUMN,
-        "execution_runs.input_params (json), stored masked",
+        THROUGH_A_DRIVER,
+        "execution_runs.input_params (json), stored masked, and the driver's command "
+        "lines built from it, execution_command_log.command",
     ),
     "ValidatePackageRequest.package_b64": (NOT_STORED, "decoded and validated in a sandbox"),
     "ValidatePackageRequest.filename": (NOT_STORED, "its suffix picks the archive format"),
@@ -119,3 +120,39 @@ async def test_a_filter_holding_a_nul_is_a_422_naming_it(text, path, params, nam
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get(path, params=sent, headers=headers())
     assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["query", name], NUL_TEXT_MESSAGE)]
+
+
+@pytest.mark.parametrize(
+    "method_kwargs",
+    [
+        {"commands": ["hostname a\x00b"]},
+        {"hostname": "\x00"},
+        {"interfaces": {"eth\x00": {"ip": "192.0.2.1/24"}}},
+        {"bgp": [{"neighbors": [{"password": "x\x00"}]}]},
+    ],
+    ids=["list-string", "value", "nested-key", "deep-value"],
+)
+@pytest.mark.parametrize(
+    ("path", "headers"),
+    [("/execute", _admin), ("/execute/internal", lambda: INTERNAL)],
+    ids=["execute", "execute-internal"],
+)
+async def test_method_kwargs_holding_a_nul_anywhere_is_a_422_before_any_run(
+    monkeypatch, method_kwargs, path, headers
+):
+    from app.routers import executions as router
+
+    async def _no_run(*args, **kwargs):
+        raise AssertionError("a refused execute reads no device and writes no run")
+
+    monkeypatch.setattr(router, "fetch_device", _no_run)
+    monkeypatch.setattr(router, "run_driver_action", _no_run)
+    body = {
+        "device_id": str(uuid.uuid4()),
+        "user_id": str(uuid.uuid4()),
+        "action": "configure",
+        "method_kwargs": method_kwargs,
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(path, json=body, headers=headers())
+    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", "method_kwargs"], NUL_TEXT_MESSAGE)]

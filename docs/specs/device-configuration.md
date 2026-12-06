@@ -225,7 +225,7 @@ Execution routes:
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-13, CFG-GATE-4 |
+| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-15, CFG-GATE-4 |
 | GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3 |
 | GET | `/runs/{id}` | admin | 200 | CFG-RUN-4 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
@@ -971,9 +971,15 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `driver_result_failed`); `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `driver_raised_text`) \
   Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_raised_exception_stores_class_name_only`, `test_run_driver_action_raised_exception_logs_full_text_with_run_id`, `test_run_driver_action_returned_failure_keeps_driver_message`, `test_run_driver_action_driver_result_failure_without_error_message`)
 - **CFG-EXEC-12.** A failure to store the command transcript is logged and does not
-  change the run's outcome. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_command_log_failure_swallowed`)
+  change the run's outcome. The transcript rows are flushed in a savepoint, so a row
+  the database refuses (a value its column cannot take) takes back the transcript
+  alone and the session still records the run's outcome, never leaving the run
+  `RUNNING`; before issue #1764 the failed flush left the session unusable and the run
+  ended `FAILED` with `execution failed: PendingRollbackError`. The warning names the
+  error's class only (`error_class`), never its text, which can quote a value of the
+  row. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`, `insert_command_log`) \
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_command_log_failure_swallowed`); `services/execution/tests/test_driver_text_nul.py` (`test_a_transcript_the_database_refuses_leaves_the_run_its_own_outcome`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_transcript_row_postgres_refuses_leaves_the_run_success_not_running`)
 - **CFG-EXEC-13.** The start-of-run log line carries the context's key names and the
   keyword arguments' key names, never their values. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`) \
@@ -985,10 +991,27 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   so do the run list's `status` filter and the config-schema read's `sha256`, at
   `["query", "<name>"]`, before any query. Each is written to, or compared with, a
   text column of the run or the driver cache, which PostgreSQL refuses a NUL in
-  (SQLSTATE 22021); before issue #1764 each answered 500. `method_kwargs` is stored in
-  a `json` column, which holds a NUL escape, and needs no such rule. \
-  Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/execution/app/routers/executions.py` (`list_runs`, `get_driver_config_schema_endpoint`); `services/common/herd_common/column_text.py` (`ColumnText`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
-  Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_an_execute_with_a_nul_is_a_422_before_any_run`, `test_a_filter_holding_a_nul_is_a_422_naming_it`)
+  (SQLSTATE 22021); before issue #1764 each answered 500. So does a `method_kwargs`
+  in which any string or key, at any depth, holds a NUL (`loc` `["body",
+  "method_kwargs"]`), before any device read: it is stored in a `json` column, which
+  holds a NUL escape, but the driver turns its arguments into the command lines its
+  transcript stores in `execution_command_log.command`, a text column. The fields
+  forwarded as `method_kwargs` refuse it at their own request: a device configuration
+  version's `config` (INV-COL-6) and a commit device's `config` (AI-TEXT-1). \
+  Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/execution/app/routers/executions.py` (`list_runs`, `get_driver_config_schema_endpoint`); `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul_deep`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
+  Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_an_execute_with_a_nul_is_a_422_before_any_run`, `test_a_filter_holding_a_nul_is_a_422_naming_it`, `test_method_kwargs_holding_a_nul_anywhere_is_a_422_before_any_run`)
+- **CFG-EXEC-15.** Text a driver produces is stored with each NUL character replaced by
+  the six characters `\u0000` (`NUL_MARKER`, the JSON escape of a NUL): each string of
+  a transcript row (its command, response, and exit status), and the `error` a driver
+  returned with a falsy `success`, which a run, a recipe step's run, and a wiring
+  row's `last_error` store. A driver builds that text itself (a command from its
+  arguments, a device's own answer), so no request refusal can stop it, and
+  PostgreSQL refuses a NUL in a text column (SQLSTATE 22021); before issue #1764 such
+  a run ended `FAILED` with `execution failed: <ClassName>` in place of its outcome
+  and its text. The run's `output` is stored as JSON, which escapes a NUL itself. An
+  `instance_ref` holding a NUL is not rewritten: it is an identity (DYN-RESULT-2). \
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`NUL_MARKER`, `storable_driver_text`, `_read_transcript`); `services/execution/app/services/execution_service.py` (`driver_result_failed`) \
+  Pinned by: `services/execution/tests/test_driver_text_nul.py` (`test_the_marker_is_the_json_escape_of_a_nul`, `test_driver_text_has_each_nul_replaced_and_nothing_else`, `test_a_value_that_is_not_text_is_left_as_it_is`, `test_a_transcript_row_is_read_with_each_nul_replaced`, `test_the_error_a_driver_returned_comes_back_with_each_nul_replaced`, `test_a_dry_run_whose_driver_builds_a_nul_ends_success_with_the_marker_stored`, `test_a_failure_whose_driver_error_holds_a_nul_ends_failed_with_the_marker`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_postgres_refuses_a_nul_in_a_transcript_command`, `test_a_dry_run_whose_driver_builds_a_nul_ends_success_with_the_marker_stored`, `test_a_driver_error_holding_a_nul_is_stored_with_the_marker`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device

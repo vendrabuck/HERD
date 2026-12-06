@@ -205,6 +205,10 @@ def _inspect_package(filename: str, file_data: bytes) -> tuple[str, dict]:
     return hashlib.sha256(file_data).hexdigest(), _parse_driver_metadata(filename, file_data)
 
 
+# The 422 detail of an uploaded driver's file name holding a NUL character.
+FILENAME_NUL_DETAIL = "Invalid file name: a NUL character is not allowed"
+
+
 def _validate_filename(filename: str) -> None:
     lower = filename.lower()
     if not any(lower.endswith(ext) for ext in ALLOWED_EXTENSIONS):
@@ -221,6 +225,11 @@ def _validate_filename(filename: str) -> None:
             status_code=422,
             detail="Invalid file name: path separators and traversal segments are not allowed",
         )
+    # The name is stored (driver_packages.filename and storage_key, text columns
+    # PostgreSQL refuses a NUL character in) and used as a path, which the operating
+    # system refuses with one (issue #1764, INV-DRV-3).
+    if "\x00" in filename:
+        raise HTTPException(status_code=422, detail=FILENAME_NUL_DETAIL)
 
 
 async def list_drivers(

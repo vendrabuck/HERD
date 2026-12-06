@@ -1097,9 +1097,14 @@ download, delete); routes under `/drivers`. The package format is in
   Enforced in: `services/inventory/app/services/driver_service.py` (`replace_driver_file`) \
   Pinned by: none
 - **INV-DRV-3.** The file name must end in `.zip` or `.tar.gz` (case-insensitive) and
-  may not contain `/`, `\`, `..`, or start with `~`; otherwise 422. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`_validate_filename`, `ALLOWED_EXTENSIONS`) \
-  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_validate_filename_zip`, `test_validate_filename_tar_gz`, `test_validate_filename_invalid`, `test_validate_filename_rejects_path_traversal`); `services/inventory/tests/test_drivers.py` (`test_create_driver_invalid_extension`); `services/inventory/tests/test_refusal_wording.py` (`test_a_driver_upload_with_a_traversal_file_name_answers_its_fixed_422`)
+  may not contain `/`, `\`, `..`, or start with `~`; otherwise 422. A file name holding
+  a NUL character, on an upload or a file replacement, answers 422 `Invalid file name:
+  a NUL character is not allowed` before anything is stored: the name is stored in
+  `driver_packages.filename` and `storage_key` (text columns PostgreSQL refuses a NUL
+  in) and used as a path, which the operating system refuses with one; before issue
+  #1764 it answered 500. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`_validate_filename`, `ALLOWED_EXTENSIONS`, `FILENAME_NUL_DETAIL`) \
+  Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_validate_filename_zip`, `test_validate_filename_tar_gz`, `test_validate_filename_invalid`, `test_validate_filename_rejects_path_traversal`); `services/inventory/tests/test_drivers.py` (`test_create_driver_invalid_extension`); `services/inventory/tests/test_refusal_wording.py` (`test_a_driver_upload_with_a_traversal_file_name_answers_its_fixed_422`); `services/inventory/tests/test_request_text_nul.py` (`test_a_driver_file_name_holding_a_nul_is_a_422_and_stores_nothing`, `test_the_hand_built_upload_reaches_the_file_name_check_as_written`)
 - **INV-DRV-4.** A file larger than `DRIVER_MAX_SIZE_BYTES` (default 10 MB) answers 422
   `File too large: max <N> bytes`. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`, `replace_driver_file`) \
@@ -1995,14 +2000,19 @@ update routes of section 5, `POST /devices/internal`, and both importers.
   "loc": [..., "<field>"], "msg": "Value holds a NUL character, which no database
   column takes"}`, before the route runs. They are a driver's `name` and `description`
   on upload (form fields) and on update, a device configuration version's
-  `description` on create and on restore, each name of the internal resolve-by-name
+  `description` on create and on restore, its `config` when any string or key in it,
+  at any depth, holds one (`loc` `["body", "config"]`: the configuration is stored in
+  a `json` column, but applying the version sends it to the driver as a `configure`
+  run's keyword arguments, and the driver's transcript stores the lines it builds
+  from them in a text column, CFG-EXEC-14), each name of the internal resolve-by-name
   read (`loc` ends with its index), and the device list's `search` and the template
   list's `template_type` filters (`loc` `["query", "<name>"]`). PostgreSQL refuses a
   NUL in a text column and in a bound value (SQLSTATE 22021); before issue #1764 each
-  answered 500. A driver's `connection_type` is held to a fixed set, and the strings
-  of `field_data`, `config`, and `sections` are stored in `json` columns (INV-COL-2). \
-  Enforced in: `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/routers/drivers.py` (`create_new_driver`); `services/inventory/app/schemas/device_config.py` (`DeviceConfigVersionCreate`, `DeviceConfigRestoreRequest`); `services/inventory/app/routers/devices.py` (`ResolveByNameRequest`, `get_devices`); `services/inventory/app/routers/templates.py` (`get_templates`); `services/common/herd_common/column_text.py` (`ColumnText`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
-  Pinned by: `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_driver_upload_with_a_nul_is_a_422_and_stores_nothing`, `test_a_write_or_lookup_with_a_nul_is_a_422_naming_it`, `test_a_filter_holding_a_nul_is_a_422_naming_it`)
+  answered 500. A driver's `connection_type` is held to a fixed set, the strings of
+  `field_data` and `sections` are stored in `json` columns (INV-COL-2), and an
+  uploaded driver's file name is held by INV-DRV-3. \
+  Enforced in: `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/routers/drivers.py` (`create_new_driver`); `services/inventory/app/schemas/device_config.py` (`DeviceConfigVersionCreate`, `DeviceConfigRestoreRequest`); `services/inventory/app/routers/devices.py` (`ResolveByNameRequest`, `get_devices`); `services/inventory/app/routers/templates.py` (`get_templates`); `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul_deep`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
+  Pinned by: `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_driver_upload_with_a_nul_is_a_422_and_stores_nothing`, `test_a_write_or_lookup_with_a_nul_is_a_422_naming_it`, `test_a_filter_holding_a_nul_is_a_422_naming_it`, `test_a_config_version_holding_a_nul_anywhere_is_a_422_and_stores_nothing`)
 
 **Out of scope.** Driver packages (section 8.10) and device configurations
 (`device-configuration.md`) keep their own bounds. Query parameters of the read
@@ -2052,7 +2062,7 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `Dynamic templates require a Hypervisor-type driver` or `Device templates cannot use a Hypervisor-type driver` | template driver of the wrong connection type, on create or update | INV-TPL-13, INV-TPL-16 |
 | 422 | `Device templates must have a driver`, `Dynamic templates must have a driver`, `Dynamic templates must have a hypervisor`, `hypervisor_id is only valid on dynamic templates`, `driver_id is only valid on device or dynamic templates` | a template update whose merged driver or hypervisor breaks the create-time rules | INV-TPL-16 |
 | 422 | `Referenced hypervisor or driver does not exist` | template create or update with an unknown driver or hypervisor id | INV-TPL-14 |
-| 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10 |
+| 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `Invalid file name: a NUL character is not allowed`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10 |
 | 422 | `driver_metadata.json is larger than 1048576 bytes; nothing was stored`, `Driver package has a tar header record over 1048576 bytes (a pax extended header or GNU long name); nothing was stored` | driver upload or file replace whose metadata entry or tar header record is over 1 MiB | INV-DRV-7 |
 | 422 | `Secret does not exist` | hypervisor with an unknown secret | INV-HYP-3, INV-HYP-6 |
 | 422 | `Secret is managed by a service and cannot be used as a hypervisor credential` | hypervisor with a secret a service manages, or an update that changes the endpoint or the type of a hypervisor whose stored secret a service manages | INV-HYP-17, INV-HYP-6 |

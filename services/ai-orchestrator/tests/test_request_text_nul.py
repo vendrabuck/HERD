@@ -21,12 +21,12 @@ from app.services.ai_client import get_ai_client
 from herd_common.column_text import (
     CANVAS,
     FILE,
-    JSON_COLUMN,
     JSONB_COLUMN,
     NOT_STORED,
     NUL_TEXT_MESSAGE,
     NUL_TEXT_TYPE,
     TEXT_COLUMN,
+    THROUGH_A_DRIVER,
     classification_problems,
     request_text_fields,
 )
@@ -51,12 +51,12 @@ CLASSIFICATION = {
     "CommitDevice.position{key}": _CANVAS,
     "CommitDevice.connection_type": (NOT_STORED, "picks the schema the config is checked by"),
     "CommitDevice.config{key}": (
-        JSON_COLUMN,
-        "forwarded to execution, execution_runs.input_params (json), masked",
+        THROUGH_A_DRIVER,
+        "forwarded to execution as a configure run's method_kwargs",
     ),
     "CommitDevice.config{value}": (
-        JSON_COLUMN,
-        "forwarded to execution, execution_runs.input_params (json), masked",
+        THROUGH_A_DRIVER,
+        "forwarded to execution as a configure run's method_kwargs",
     ),
     "CommitEdge.source_role": _CANVAS,
     "CommitEdge.target_role": _CANVAS,
@@ -145,4 +145,32 @@ async def test_a_request_with_a_nul_is_a_422_naming_the_field(client, text, path
     assert resp.status_code == 422, resp.text
     assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
         (NUL_TEXT_TYPE, ["body", field], NUL_TEXT_MESSAGE)
+    ]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"commands": ["hostname a\x00b"]},
+        {"hostname": "\x00"},
+        {"interfaces": {"eth\x00": {"ip": "192.0.2.1/24"}}},
+        {"bgp": [{"neighbors": [{"password": "x\x00"}]}]},
+    ],
+    ids=["list-string", "value", "nested-key", "deep-value"],
+)
+async def test_a_commit_whose_device_config_holds_a_nul_is_a_422_before_any_commit(
+    client, monkeypatch, config
+):
+    from app.routes import commit as commit_route
+
+    async def _no_commit(*args, **kwargs):
+        raise AssertionError("a refused commit reaches no service")
+
+    monkeypatch.setattr(commit_route, "commit_proposal", _no_commit)
+    body = _commit("purpose", "lab")
+    body["devices"] = [{"role": "r1", "device_id": str(uuid.uuid4()), "config": config}]
+    resp = await client.post("/commit", json=body, headers=_headers())
+    assert resp.status_code == 422, resp.text
+    assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
+        (NUL_TEXT_TYPE, ["body", "devices", 0, "config"], NUL_TEXT_MESSAGE)
     ]

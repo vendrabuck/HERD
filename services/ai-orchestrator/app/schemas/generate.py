@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from herd_common.column_text import ColumnText
-from pydantic import BaseModel, Field, field_validator
+from herd_common.column_text import ColumnText, refuse_nul_deep
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 # The closed v1 element vocabulary (ADR 0012 "Canvas shape"), mirrored from
 # the frontend's NetworkElementType (frontend/src/types/topology.types.ts).
@@ -62,7 +62,10 @@ class CommitDevice(BaseModel):
     role: str
     device_id: str
     position: dict[str, float] | None = None
-    config: dict[str, Any] | None = None
+    # Forwarded to execution as a `configure` run's keyword arguments, which the
+    # driver's transcript turns into lines in a text column: a NUL character in any
+    # string or key is refused before anything is committed (AI-TEXT-1).
+    config: Annotated[dict[str, Any], AfterValidator(refuse_nul_deep)] | None = None
     connection_type: str | None = None
 
 
