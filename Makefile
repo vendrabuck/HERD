@@ -125,8 +125,9 @@ env_port = $(call strip_zeros,$(call env_or_dotenv,$(1)))
 # prod`), or a call no project scopes (`docker image prune`, `docker run`) is not
 # listed, and a target added to this file later is refused until someone adds it.
 # tests/unit/test_extra_stack.py runs every target of this file under STACK with a
-# stub docker and fails on a state-changing call outside the stack's project, and
-# on a compose call whose global options it cannot read.
+# stub docker and fails on a state-changing call outside the stack's project, on
+# a compose call that only reads (`logs`, `ps`) unless it names or inherits the
+# stack's project, and on a compose call whose global options it cannot read.
 # The port variables below are set from the base and exported, as are
 # COMPOSE_PROJECT_NAME and COMPOSE_FILE; a value from the environment, the command
 # line, or an --eval cannot redirect them, nor widen STACK_TARGETS or skip the
@@ -926,19 +927,73 @@ down:  ## Stop the stack (including the e2e Selenium container if it is up)
 build:  ## Build all service images
 	docker compose build
 
-# With no dev container at all but another project on host port 80 or 443 (the
-# gate stack a `make everything` left up), `docker compose logs` prints nothing
-# and waits; the hint says which stack is actually serving. The holders come
-# from the guard script's --list mode, so both use one parser.
-logs:  ## Tail logs for all services
+# `make logs` follows the logs of the stack that is running (issue #1745). On a
+# project with no containers `docker compose logs -f` prints nothing and exits 0,
+# and after a `make everything` the stack serving the gateway is the gate
+# project, not this checkout's own, so:
+# - this checkout's own project (the name compose reports, COMPOSE_OWN_PROJECT_CMD)
+#   has a container, running or stopped: `docker compose logs -f`, as before. So
+#   does a checkout compose cannot name (compose then prints its own error);
+# - it has none, and exactly one holder of this stack's gateway ports
+#   (GATEWAY_HTTP_PORT or GATEWAY_HTTPS_PORT, 80 and 443 by default) is found and
+#   it is a HERD stack, a compose project whose `traefik` service holds the ports
+#   (the gate stack, say): one line names that project and why, then
+#   `docker compose -p <project> logs -f`;
+# - it has none, and no holder, more than one, a compose project that is not a
+#   HERD stack, or a container compose did not start holds those ports: it follows
+#   nothing, prints each holder found, says whether it is a HERD stack, gives the
+#   command that follows it, and fails. The holders come from the guard script's
+#   --list mode, so both use one parser; when Docker cannot be asked it fails with
+#   the script's message.
+# Under STACK it follows the stack's own project or, when that has no container,
+# says so and fails: it never looks for another project (a command line that
+# names STACK acts on that stack or stops).
+# Every line it prints goes to stderr, so stdout carries only the logs it follows.
+# SERVICE=<service>, or several separated by spaces, follows only those compose
+# services in every case; each is letters, digits, `.`, `_`, and `-`, and none
+# starts with `-`, or make stops before the recipe asks Docker anything. So it
+# does on SERVICES given on the command line (a typo for SERVICE), which would
+# replace this file's list of services.
+# The follow is the shell's last command, run with `exec`, so docker's parent is
+# make itself, as when make ran the command directly, and Ctrl-C reaches it the
+# same way.
+LOGS_SERVICE_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z \
+	A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ -
+LOGS_SERVICE_ARGS = $(if $(strip $(SERVICE)), $(strip $(SERVICE)))
+logs:  ## Follow the logs of the stack that is running (SERVICE=<service> for one)
+	$(if $(filter-out file,$(origin SERVICES)),$(error make logs takes SERVICE=<service>; SERVICES (from the $(origin SERVICES)) would replace the Makefile's list of services))
+	$(if $(or $(strip $(call strip_chars,$(SERVICE),$(LOGS_SERVICE_CHARS))),$(filter -%,$(SERVICE))),$(error SERVICE takes compose service names: letters and digits and . _ - only and none starting with -; got '$(SERVICE)'))
 	@own=$$($(COMPOSE_OWN_PROJECT_CMD)); \
-		if [ -n "$$own" ] && [ -z "$$(docker compose ps -aq 2>/dev/null)" ]; then \
-			other=$$(sh scripts/check_gateway_ports_free.sh --list "$$own" 2>/dev/null | sed -n 's/^project //p' | head -n 1); \
-			if [ -n "$$other" ]; then \
-				echo "Note: compose project $$own has no containers; $(GATEWAY_URL) is served by compose project $$other (docker compose -p $$other logs -f)."; \
-			fi; \
-		fi
-	docker compose logs -f
+		if [ -z "$$own" ] || [ -n "$$(docker compose ps -aq 2>/dev/null)" ]; then \
+			exec docker compose logs -f$(LOGS_SERVICE_ARGS); \
+		fi; \
+		if [ -n "$(strip $(STACK))" ]; then \
+			echo "Compose project $$own has no containers; under STACK make logs follows only that project. Start it with: make stack-up STACK=$(STACK) STACK_PORT_BASE=$(STACK_PORT_BASE)" >&2; \
+			exit 1; \
+		fi; \
+		holders=$$(HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh --list "$$own") || exit $$?; \
+		set -- $$holders; \
+		if [ "$$#" -eq 3 ] && [ "$$1" = project ] && [ "$$3" = herd ]; then \
+			echo "Compose project $$own has no containers; following compose project $$2, the one HERD stack holding gateway port $(GATEWAY_HTTP_PORT) or $(GATEWAY_HTTPS_PORT) ($(GATEWAY_URL)): docker compose -p $$2 logs -f$(LOGS_SERVICE_ARGS)" >&2; \
+			exec docker compose -p "$$2" logs -f$(LOGS_SERVICE_ARGS); \
+		fi; \
+		if [ -z "$$holders" ]; then \
+			echo "Compose project $$own has no containers and no other container holds gateway port $(GATEWAY_HTTP_PORT) or $(GATEWAY_HTTPS_PORT) ($(GATEWAY_URL)): no stack to follow. Start this checkout's with 'make up'; 'docker compose ls' lists the projects that are running." >&2; \
+			exit 1; \
+		fi; \
+		{ \
+			echo "Compose project $$own has no containers, and the holders of gateway port $(GATEWAY_HTTP_PORT) or $(GATEWAY_HTTPS_PORT) ($(GATEWAY_URL)) are not exactly one HERD stack (a compose project whose traefik service holds the port), so make logs follows none of them. Follow one with:"; \
+			printf '%s\n' "$$holders" | while read -r kind name herd; do \
+				if [ "$$kind" = container ]; then \
+					echo "  container $$name, which compose did not start: docker logs -f $$name"; \
+				elif [ "$$herd" = herd ]; then \
+					echo "  compose project $$name, a HERD stack: docker compose -p $$name logs -f$(LOGS_SERVICE_ARGS)"; \
+				else \
+					echo "  compose project $$name, not a HERD stack (no traefik service of it holds the port): docker compose -p $$name logs -f$(LOGS_SERVICE_ARGS)"; \
+				fi; \
+			done; \
+		} >&2; \
+		exit 1
 
 # A Traefik container created before PR #1240 bind-mounts
 # infra/traefik/traefik.yml, which no longer exists. RESTARTING it makes Docker
