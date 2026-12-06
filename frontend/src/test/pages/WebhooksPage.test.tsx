@@ -539,8 +539,7 @@ describe("WebhooksPage one-time signing key (INTEG-UI-8)", () => {
     // dialog takes focus back, and Escape then targets it.
     expect(document.activeElement).toBe(registering);
     registering.blur();
-    await flushPending(10);
-    expect(document.activeElement).toBe(dialog);
+    await waitFor(() => expect(document.activeElement).toBe(dialog));
     for (let i = 0; i < 3; i += 1) {
       expect(fireEvent.keyDown(document.activeElement as Element, { key: "Escape" })).toBe(false);
     }
@@ -549,8 +548,7 @@ describe("WebhooksPage one-time signing key (INTEG-UI-8)", () => {
     // the dialog itself, with no cancelable `cancel` first. jsdom has no close
     // watcher, so close() from outside stands in for it.
     dialog.close();
-    await flushPending(10);
-    expect(dialog.open).toBe(true);
+    await waitFor(() => expect(dialog.open).toBe(true));
     expect(screen.getByRole("dialog", { name: "Register webhook" })).toBe(dialog);
 
     await release();
@@ -563,8 +561,7 @@ describe("WebhooksPage one-time signing key (INTEG-UI-8)", () => {
 
     // Done closes it, and Register Webhook opens an empty form again.
     fireEvent.click(within(shown).getByRole("button", { name: "Done" }));
-    await flushPending(10);
-    expect(dialog.open).toBe(false);
+    await waitFor(() => expect(dialog.open).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Register Webhook" }));
     const again = await screen.findByRole("dialog", { name: "Register webhook" });
     expect(again).toBe(dialog);

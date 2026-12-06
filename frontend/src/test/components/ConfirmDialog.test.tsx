@@ -1,4 +1,4 @@
-import { act, render, screen, fireEvent } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -255,8 +255,7 @@ describe("ConfirmDialog while the promise onConfirm returned is out", () => {
     // Chrome moves focus from a focused control that turns disabled to the
     // body; jsdom keeps it, so blur() stands in for that.
     confirm.blur();
-    await flushPending(10);
-    expect(document.activeElement).toBe(dialog);
+    await waitFor(() => expect(document.activeElement).toBe(dialog));
     // The dialog's keydown handler takes the Escape (its default is
     // cancelled, so the browser does not close the dialog), and refuses it.
     expect(fireEvent.keyDown(dialog, { key: "Escape" })).toBe(false);
