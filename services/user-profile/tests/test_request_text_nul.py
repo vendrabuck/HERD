@@ -18,9 +18,8 @@ from app.models.preferences import UserPreferences
 from app.routers.preferences import get_current_user_payload
 from herd_common.column_text import (
     JSONB_COLUMN,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -87,10 +86,7 @@ async def test_a_preference_holding_a_nul_is_a_422_and_stores_nothing(
     client, session_factory, method, field, value
 ):
     resp = await getattr(client, method)("/preferences", json={field: value})
-    assert resp.status_code == 422, resp.text
-    assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
-        (NUL_TEXT_TYPE, ["body", field], NUL_TEXT_MESSAGE)
-    ]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", field))
     async with session_factory() as session:
         assert (await session.execute(select(UserPreferences))).scalars().all() == []
 

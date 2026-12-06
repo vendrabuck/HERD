@@ -32,6 +32,8 @@ import warnings
 import jwt
 from jwt.warnings import InsecureKeyLengthWarning
 
+from app.config_schema import is_unset
+
 ALLOWED_JWT_ALGORITHMS = ("HS256", "HS384", "HS512")
 
 SECRET_KEY_REFUSED_MESSAGE = (
@@ -79,9 +81,7 @@ def secret_key_unusable(value: str) -> bool:
 
 def algorithm_refused(value: object) -> bool:
     """True for a set algorithm outside the three HMAC algorithms."""
-    if value is None or (isinstance(value, str) and value.strip() == ""):
-        return False
-    return value not in ALLOWED_JWT_ALGORITHMS
+    return not is_unset(value) and value not in ALLOWED_JWT_ALGORITHMS
 
 
 def auth_setting_errors(values: dict) -> list[str]:

@@ -2,7 +2,12 @@ import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { MiniMap, Position, ReactFlow, ReactFlowProvider, type Edge, type Node } from "@xyflow/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { CANVAS_EDGE_TYPES, CANVAS_NODE_TYPES } from "@/components/topology-editor/canvasTypes";
+import {
+  CANVAS_EDGE_TYPES,
+  CANVAS_NODE_TYPES,
+  drawableEdge,
+  drawableNode,
+} from "@/components/topology-editor/canvasTypes";
 import {
   EDGE_FIELD_CHECKS,
   NODE_FIELD_CHECKS,
@@ -58,20 +63,17 @@ function elementNode(id: string, elementType: unknown): Node {
 
 /**
  * The canvas as the editor hands it to React Flow (the page's renderNodes and
- * renderEdges): every node through withDrawableType, withDrawableLabel, and
- * withDrawableNodeFields, every line through withDrawableType and
- * withDrawableEdgeFields, with the page's fitView and MiniMap, which read
- * every node's position and size.
+ * renderEdges): every node through drawableNode and every line through
+ * drawableEdge, with the page's fitView and MiniMap, which read every node's
+ * position and size.
  */
 function draw(nodes: Node[], edges: Edge[] = []) {
   return render(
     <div style={{ width: 800, height: 600 }}>
       <ReactFlowProvider>
         <ReactFlow
-          nodes={nodes.map((n) =>
-            withDrawableNodeFields(withDrawableLabel(withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES))),
-          )}
-          edges={edges.map((e) => withDrawableEdgeFields(withDrawableType(e, CANVAS_EDGE_TYPES, REACT_FLOW_EDGE_TYPES)))}
+          nodes={nodes.map(drawableNode)}
+          edges={edges.map(drawableEdge)}
           nodeTypes={CANVAS_NODE_TYPES}
           edgeTypes={CANVAS_EDGE_TYPES}
           fitView
@@ -201,11 +203,11 @@ describe("a network element whose stored type the editor does not know (issue #1
 // at every part it names and any value at the parts it does not judge (a
 // placeholder's template fields, a line's `members`, the editor-only keys); it
 // refuses a wrong type at a part it names, and the cases below draw those too,
-// as the second line behind its check. Each registered node and line type is drawn here through the real
-// React Flow with the editor's tables: its whole `data` as each shape below,
-// and each part it reads as each value below, starting from data that draws
-// normally. Every case draws the item with no console error (afterEach) and
-// no object turned into text.
+// as the second line behind its check. Each registered node and line type is
+// drawn here through the real React Flow with the editor's tables: its whole
+// `data` as each shape below, and each part it reads as each value below,
+// starting from data that draws normally. Every case draws the item with no
+// console error (afterEach) and no object turned into text.
 
 const MISSING = Symbol("missing");
 const DATA_SHAPES: ReadonlyArray<[string, unknown]> = [
@@ -282,8 +284,10 @@ const BUNDLE_DATA = {
   ],
 };
 
-// Each node type, the data it draws from normally, and every part it reads.
-const NODE_CASES: ReadonlyArray<[string, Record<string, unknown>, ReadonlyArray<readonly (string | number)[]>]> = [
+/** Each type, the data it draws from normally, and the path of every part it reads. */
+type ReadsTable = ReadonlyArray<[string, Record<string, unknown>, ReadonlyArray<readonly (string | number)[]>]>;
+
+const NODE_CASES: ReadsTable = [
   [
     "deviceNode",
     DEVICE_DATA,
@@ -315,7 +319,7 @@ const NODE_CASES: ReadonlyArray<[string, Record<string, unknown>, ReadonlyArray<
   ["output", { label: "stored" }, [["label"]]],
 ];
 
-const EDGE_CASES: ReadonlyArray<[string, Record<string, unknown>, ReadonlyArray<readonly (string | number)[]>]> = [
+const EDGE_CASES: ReadsTable = [
   [
     "layerEdge",
     LINE_DATA,
@@ -357,34 +361,35 @@ function shapedNode(type: string, data: unknown): Node {
   return item;
 }
 
-/** The canvas as the editor hands it to React Flow (draw). */
-function drawShaped(nodes: Node[], edges: Edge[] = []) {
-  return draw(nodes, edges);
-}
-
 function expectDrawnAsText(element: HTMLElement) {
   expect(element.textContent ?? "").not.toContain("[object");
   expect(element.textContent ?? "").not.toContain("function");
 }
 
-const nodeShapeCases = NODE_CASES.flatMap(([type]) => DATA_SHAPES.map(([shape, value]) => [type, shape, value] as const));
-const nodePartCases = NODE_CASES.flatMap(([type, base, paths]) =>
-  paths.flatMap((path) =>
-    FIELD_VALUES.map(([kind, value]) => [type, path.join("."), kind, withPart(base, path, value)] as const),
-  ),
-);
-const edgeShapeCases = EDGE_CASES.flatMap(([type]) => DATA_SHAPES.map(([shape, value]) => [type, shape, value] as const));
-const edgePartCases = EDGE_CASES.flatMap(([type, base, paths]) =>
-  paths.flatMap((path) =>
-    FIELD_VALUES.map(([kind, value]) => [type, path.join("."), kind, withPart(base, path, value)] as const),
-  ),
-);
+/** `[type, shape name, data]`: each type's whole `data` as each of DATA_SHAPES. */
+function shapeCases(table: ReadsTable) {
+  return table.flatMap(([type]) => DATA_SHAPES.map(([shape, value]) => [type, shape, value] as const));
+}
 
-/** Draws one line of `type` between two plain nodes, expands a bundle, and returns the line. */
+/** `[type, path, value name, data]`: each type's data with each part it reads set to each of FIELD_VALUES. */
+function partCases(table: ReadsTable) {
+  return table.flatMap(([type, base, paths]) =>
+    paths.flatMap((path) =>
+      FIELD_VALUES.map(([kind, value]) => [type, path.join("."), kind, withPart(base, path, value)] as const),
+    ),
+  );
+}
+
+const nodeShapeCases = shapeCases(NODE_CASES);
+const nodePartCases = partCases(NODE_CASES);
+const edgeShapeCases = shapeCases(EDGE_CASES);
+const edgePartCases = partCases(EDGE_CASES);
+
+/** Draws one line of `type` between two plain nodes, expands a bundle, and returns the drawn canvas. */
 function drawLine(type: string, data: unknown): HTMLElement {
   const edge = { id: "e", source: "a", target: "b", type } as Edge;
   if (data !== MISSING) edge.data = data as Record<string, unknown>;
-  const { container } = drawShaped([node("a", "default"), node("b", "default")], [edge]);
+  const { container } = draw([node("a", "default"), node("b", "default")], [edge]);
   const lines = drawnEdges(container);
   expect(lines).toHaveLength(1);
   const countButton = within(container).queryByRole("button", { name: /connections/ });
@@ -394,17 +399,17 @@ function drawLine(type: string, data: unknown): HTMLElement {
 
 describe("a stored node of any shape draws (issue #1784)", () => {
   it.each(nodeShapeCases)("a %s node whose data is %s", (type, _shape, value) => {
-    const { container } = drawShaped([shapedNode(type, value === MISSING ? undefined : value)]);
+    const { container } = draw([shapedNode(type, value === MISSING ? undefined : value)]);
     expectDrawnAsText(drawnNode(container, "a"));
   });
 
   it.each(nodePartCases)("a %s node whose %s is %s", (type, _path, _kind, data) => {
-    const { container } = drawShaped([shapedNode(type, data)]);
+    const { container } = draw([shapedNode(type, data)]);
     expectDrawnAsText(drawnNode(container, "a"));
   });
 
   it.each([7, { kind: "x" }, ["deviceNode"], true, ""])("a node whose type is %j draws as React Flow's default", (type) => {
-    const { container } = drawShaped([node("a", type)]);
+    const { container } = draw([node("a", type)]);
     const drawn = drawnNode(container, "a");
     expect(drawn.classList).toContain("react-flow__node-default");
     expect(drawn.textContent).toBe("label-a");
@@ -413,7 +418,7 @@ describe("a stored node of any shape draws (issue #1784)", () => {
   it.each(DATA_SHAPES.filter(([, v]) => v === MISSING || typeof v !== "object" || v === null || Array.isArray(v) || Object.keys(v).length === 0))(
     "an element node whose data is %s draws as an element of unknown type with no name",
     (_shape, value) => {
-      const { container } = drawShaped([shapedNode("networkElementNode", value === MISSING ? undefined : value)]);
+      const { container } = draw([shapedNode("networkElementNode", value === MISSING ? undefined : value)]);
       const drawn = drawnNode(container, "a");
       expect(drawn.textContent).toBe(`${UNKNOWN_ELEMENT_LABEL}${UNNAMED_ELEMENT_LABEL}`);
       expect(drawn.querySelector("svg.lucide-shapes")).not.toBeNull();
@@ -421,7 +426,7 @@ describe("a stored node of any shape draws (issue #1784)", () => {
   );
 
   it.each([null, "text", 7, [], ["x"]])("an element node whose element is %j draws as an element of unknown type with no name", (element) => {
-    const { container } = drawShaped([shapedNode("networkElementNode", { element })]);
+    const { container } = draw([shapedNode("networkElementNode", { element })]);
     expect(drawnNode(container, "a").textContent).toBe(`${UNKNOWN_ELEMENT_LABEL}${UNNAMED_ELEMENT_LABEL}`);
   });
 
@@ -434,17 +439,17 @@ describe("a stored node of any shape draws (issue #1784)", () => {
     [false, "false"],
     ["", ""],
   ])("an element label stored as %j draws as %j", (label, shown) => {
-    const { container } = drawShaped([shapedNode("networkElementNode", withPart(ELEMENT_DATA, ["element", "label"], label))]);
+    const { container } = draw([shapedNode("networkElementNode", withPart(ELEMENT_DATA, ["element", "label"], label))]);
     expect(drawnNode(container, "a").textContent).toBe(`Subnet${shown}`);
   });
 
   it.each([MISSING, null, { n: 1 }, ["x"]])("a device name stored as %j draws as the unnamed device", (name) => {
-    const { container } = drawShaped([shapedNode("deviceNode", withPart(DEVICE_DATA, ["device", "name"], name))]);
+    const { container } = draw([shapedNode("deviceNode", withPart(DEVICE_DATA, ["device", "name"], name))]);
     expect(drawnNode(container, "a").textContent).toContain(UNNAMED_DEVICE_LABEL);
   });
 
   it.each([null, "text", 7, [], {}])("a placeholder whose data is %j draws the unknown template with no count", (data) => {
-    const { container } = drawShaped([shapedNode("dynamicPlaceholderNode", data)]);
+    const { container } = draw([shapedNode("dynamicPlaceholderNode", data)]);
     const drawn = drawnNode(container, "a");
     expect(drawn.textContent).toContain(UNKNOWN_TEMPLATE_LABEL);
     expect((drawn.querySelector("input") as HTMLInputElement).value).toBe("");
@@ -453,7 +458,7 @@ describe("a stored node of any shape draws (issue #1784)", () => {
 
   it.each([{ x: 1 }, [{}], {}])("a label React Flow draws itself, stored as %j, draws as no label", (label) => {
     for (const type of ["bogus_kind", ...REACT_FLOW_NODE_TYPES.filter((t) => t !== "group")]) {
-      const { container, unmount } = drawShaped([shapedNode(type, { label })]);
+      const { container, unmount } = draw([shapedNode(type, { label })]);
       expect(drawnNode(container, "a").textContent).toBe("");
       unmount();
     }
@@ -461,7 +466,7 @@ describe("a stored node of any shape draws (issue #1784)", () => {
 
   it("an element whose stored data is not an object can still be renamed", () => {
     useTopologyStore.setState({ nodes: [shapedNode("networkElementNode", null) as Node<CanvasNodeData>], edges: [] });
-    const { container } = drawShaped([shapedNode("networkElementNode", null)]);
+    const { container } = draw([shapedNode("networkElementNode", null)]);
     fireEvent.doubleClick(within(drawnNode(container, "a")).getByRole("button", { name: `Edit label for ${UNNAMED_ELEMENT_LABEL}` }));
     const input = within(drawnNode(container, "a")).getByRole("textbox");
     // The rename starts empty, not from the fallback text.
@@ -501,7 +506,7 @@ describe("a stored line of any shape draws (issue #1784)", () => {
   });
 
   it.each([7, { kind: "x" }, ["layerEdge"], true, ""])("a line whose type is %j draws as React Flow's default", (type) => {
-    const { container } = drawShaped([node("a", "default"), node("b", "default")], [
+    const { container } = draw([node("a", "default"), node("b", "default")], [
       { id: "e", source: "a", target: "b", type: type as string },
     ]);
     expect(drawnEdges(container)[0].classList).toContain("react-flow__edge-default");
@@ -569,7 +574,7 @@ describe("what each node and line type draws with no data or a null name (issue 
     ["output", MISSING, ""],
     ["output", { label: null }, ""],
   ])("a %s node with data %j draws %j", (type, data, shown) => {
-    const { container } = drawShaped([shapedNode(type, data === MISSING ? undefined : data)]);
+    const { container } = draw([shapedNode(type, data === MISSING ? undefined : data)]);
     expect(drawnNode(container, "a").textContent).toBe(shown);
   });
 
@@ -590,14 +595,14 @@ describe("what each node and line type draws with no data or a null name (issue 
   });
 
   it.each([{ i: 1 }, ["/icons/vm.svg"], 7, true])("a placeholder icon stored as %j draws the plain box", (icon) => {
-    const { container } = drawShaped([shapedNode("dynamicPlaceholderNode", { ...PLACEHOLDER_DATA, templateIcon: icon })]);
+    const { container } = draw([shapedNode("dynamicPlaceholderNode", { ...PLACEHOLDER_DATA, templateIcon: icon })]);
     const drawn = drawnNode(container, "a");
     expect(drawn.querySelector("img")).toBeNull();
     expect(drawn.querySelector("span.bg-gray-300")).not.toBeNull();
   });
 
   it("a placeholder icon stored as text draws the icon", () => {
-    const { container } = drawShaped([shapedNode("dynamicPlaceholderNode", PLACEHOLDER_DATA)]);
+    const { container } = draw([shapedNode("dynamicPlaceholderNode", PLACEHOLDER_DATA)]);
     expect(drawnNode(container, "a").querySelector("img")?.getAttribute("src")).toBe("/icons/vm.svg");
   });
 
@@ -617,11 +622,71 @@ describe("what each node and line type draws with no data or a null name (issue 
   });
 });
 
+// Issue #1784: a placeholder's count and template name are parts of `data`
+// cabling does not judge, so each can hold any JSON value, and a store written
+// by code can hold NaN or an infinity. Exact drawn values, so each fallback is
+// pinned: the count input shows only a finite number, the name shows text, a
+// finite number, or a boolean as its text, and drawing writes nothing back.
+//
+// Each count: `[name, what the count input shows, stored count]`.
+const PLACEHOLDER_COUNTS: ReadonlyArray<[string, string, unknown]> = [
+  ["a whole number", "3", 3],
+  ["zero", "0", 0],
+  ["a fraction", "2.5", 2.5],
+  ["a numeric string", "", "3"],
+  ["an empty string", "", ""],
+  ["NaN", "", Number.NaN],
+  ["Infinity", "", Number.POSITIVE_INFINITY],
+  ["minus Infinity", "", Number.NEGATIVE_INFINITY],
+  ["null", "", null],
+  ["absent", "", MISSING],
+  ["true", "", true],
+  ["false", "", false],
+  ["a list", "", [3]],
+  ["an object", "", { n: 3 }],
+];
+
+describe("what a placeholder draws for each stored count and template name (issue #1784)", () => {
+  it.each(PLACEHOLDER_COUNTS)("a count stored as %s draws %j in the input and stays as stored", (_name, shown, count) => {
+    const stored = shapedNode("dynamicPlaceholderNode", withPart(PLACEHOLDER_DATA, ["count"], count)) as Node<CanvasNodeData>;
+    useTopologyStore.setState({ nodes: [stored], edges: [] });
+    const { container } = draw([stored]);
+    expect((drawnNode(container, "a").querySelector("input") as HTMLInputElement).value).toBe(shown);
+    const [kept] = useTopologyStore.getState().nodes;
+    expect(kept).toBe(stored);
+    expect(Object.is((kept.data as { count?: unknown }).count, count === MISSING ? undefined : count)).toBe(true);
+  });
+
+  it("a save leaves a placeholder out, whatever its stored count (TOPO-UI-7)", () => {
+    for (const [, , count] of PLACEHOLDER_COUNTS) {
+      const stored = shapedNode("dynamicPlaceholderNode", withPart(PLACEHOLDER_DATA, ["count"], count)) as Node<CanvasNodeData>;
+      expect(persistableCanvasOf([stored], [], "L2").nodes).toEqual([]);
+    }
+  });
+
+  it.each<[string, string, unknown]>([
+    ["text", "Ubuntu VM", "Ubuntu VM"],
+    ["an empty string", "", ""],
+    ["a number", "7", 7],
+    ["false", "false", false],
+    ["NaN", UNKNOWN_TEMPLATE_LABEL, Number.NaN],
+    ["null", UNKNOWN_TEMPLATE_LABEL, null],
+    ["absent", UNKNOWN_TEMPLATE_LABEL, MISSING],
+    ["a list", UNKNOWN_TEMPLATE_LABEL, ["Ubuntu VM"]],
+    ["an object", UNKNOWN_TEMPLATE_LABEL, { name: "Ubuntu VM" }],
+  ])("a template name stored as %s draws %j", (_name, shown, templateName) => {
+    const { container } = draw([shapedNode("dynamicPlaceholderNode", withPart(PLACEHOLDER_DATA, ["templateName"], templateName))]);
+    const drawn = drawnNode(container, "a");
+    expect(drawn.textContent).toBe(`DYNAMIC${shown}InstancesCreated at activation`);
+    expect(drawn.querySelector("input")?.getAttribute("aria-label")).toBe(`Instance count for ${shown}`);
+  });
+});
+
 describe("renaming a network element (issue #1784)", () => {
   function seedAndDraw(data: unknown) {
     const stored = shapedNode("networkElementNode", data) as Node<CanvasNodeData>;
     useTopologyStore.setState({ nodes: [stored], edges: [] });
-    const { container } = drawShaped([stored]);
+    const { container } = draw([stored]);
     return { stored, container };
   }
 
@@ -908,6 +973,14 @@ describe("withDrawableNodeFields and withDrawableEdgeFields (issue #1784)", () =
     expect(drawable).not.toHaveProperty(key);
     expect({ ...drawable, [key]: value }).toEqual(stored);
     expect(stored).toHaveProperty(key, value);
+  });
+
+  it("keeps the stored key order in the copy, the fixed position in its own place", () => {
+    const fixed = { id: "n", position: null, type: "deviceNode", data: DEVICE_DATA };
+    expect(Object.keys(withDrawableNodeFields(fixed))).toEqual(["id", "position", "type", "data"]);
+    // With an unusable field too: that key is gone, the others keep their order.
+    const both = { id: "n", position: null, style: "x", type: "deviceNode", data: DEVICE_DATA };
+    expect(Object.keys(withDrawableNodeFields(both))).toEqual(["id", "position", "type", "data"]);
   });
 
   it("hands over a node whose position is not usable at the origin, and only that changes", () => {

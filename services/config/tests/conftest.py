@@ -3,6 +3,11 @@ import tempfile
 
 import pytest
 from app.config_schema import CONFIG_SCHEMA
+from app.main import app
+from httpx import ASGITransport, AsyncClient
+
+# The config-page password every test starts with (tmp_config_dir seeds it).
+CFG_PASSWORD = "test-config-pass"
 
 
 @pytest.fixture(autouse=True)
@@ -17,7 +22,7 @@ def tmp_config_dir(monkeypatch):
     # deterministic and the write surface is unlocked (an operator-set
     # CONFIG_ADMIN_PASSWORD counts as rotated, issue #256). Tests that exercise
     # the random-seed / locked branch clear this var themselves.
-    monkeypatch.setenv("CONFIG_ADMIN_PASSWORD", "test-config-pass")
+    monkeypatch.setenv("CONFIG_ADMIN_PASSWORD", CFG_PASSWORD)
 
     # A fresh login limiter per test, so failed logins in one test never make
     # another wait. Tests that need a clock or knobs of their own replace it.
@@ -39,3 +44,12 @@ def tmp_config_dir(monkeypatch):
         monkeypatch.setattr(store, "CONFIG_FILE", os.path.join(tmpdir, "config.json"))
         monkeypatch.setattr(store, "AUTH_FILE", os.path.join(tmpdir, "config_auth.json"))
         yield tmpdir
+
+
+@pytest.fixture
+async def client():
+    """A client of the config app, signed in with the seeded password."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        resp = await c.post("/login", json={"password": CFG_PASSWORD})
+        c.headers["Authorization"] = f"Bearer {resp.json()['token']}"
+        yield c

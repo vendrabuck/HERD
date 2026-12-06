@@ -3,6 +3,7 @@ import uuid
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES, extends_body_limit
 from sqlalchemy import func, select
@@ -12,7 +13,6 @@ from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user_payload
 from app.models.topology import Topology, TopologyVersion
-from app.schemas._types import ColumnText
 from app.schemas.topology import (
     PaginatedTopologyResponse,
     TopologyClone,

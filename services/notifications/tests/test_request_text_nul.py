@@ -19,9 +19,8 @@ from app.main import app
 from app.routers import notifications as notifications_router
 from herd_common.column_text import (
     JSONB_COLUMN,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -56,8 +55,8 @@ async def test_an_event_name_holding_a_nul_is_a_422_before_any_call(monkeypatch,
             json={"events": {key: False}},
             headers={"Authorization": f"Bearer {token}"},
         )
-    assert resp.status_code == 422, resp.text
-    assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
-        (NUL_TEXT_TYPE, ["body", "events", key, "[key]"], NUL_TEXT_MESSAGE)
-    ]
+    assert (resp.status_code, resp.json()) == (
+        422,
+        nul_text_refusal("body", "events", key, "[key]"),
+    )
     assert calls == []

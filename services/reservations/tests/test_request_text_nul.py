@@ -18,10 +18,9 @@ from herd_common.column_text import (
     CANVAS,
     FIXED_SET,
     NOT_STORED,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     TEXT_COLUMN,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from sqlalchemy import select
@@ -59,11 +58,6 @@ ADMIN = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin"}
 NUL_TEXT = ["\x00", "lab\x00", "\x00lab"]
 
 
-def _nul_items(resp) -> list[tuple]:
-    assert resp.status_code == 422, resp.text
-    return [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]]
-
-
 async def _reservation_count() -> int:
     async with TestSessionLocal() as session:
         return len((await session.execute(select(Reservation))).scalars().all())
@@ -82,7 +76,7 @@ async def test_a_create_with_a_nul_purpose_is_a_422_and_stores_nothing(make_clie
                 "purpose": text,
             },
         )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", "purpose"], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "purpose"))
     assert await _reservation_count() == 0
 
 
@@ -90,7 +84,7 @@ async def test_a_create_with_a_nul_purpose_is_a_422_and_stores_nothing(make_clie
 async def test_an_update_with_a_nul_purpose_is_a_422(make_client, text):
     async with make_client(ADMIN) as client:
         resp = await client.patch(f"/{uuid.uuid4()}", json={"purpose": text})
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", "purpose"], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "purpose"))
 
 
 @pytest.mark.parametrize("text", NUL_TEXT)
@@ -98,4 +92,4 @@ async def test_an_update_with_a_nul_purpose_is_a_422(make_client, text):
 async def test_a_filter_holding_a_nul_is_a_422_naming_it(make_client, text, path, name):
     async with make_client(ADMIN) as client:
         resp = await client.get(path, params={name: text})
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["query", name], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("query", name))

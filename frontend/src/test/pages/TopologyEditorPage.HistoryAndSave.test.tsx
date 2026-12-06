@@ -973,6 +973,29 @@ describe("TopologyEditorPage reservation prefill from stored placeholders (issue
     expect(await screen.findByLabelText("Instance count 1")).toHaveValue(2);
     expect(screen.queryByLabelText("Instance count 2")).toBeNull();
   });
+
+  // JSON cannot carry NaN or an infinity, but the store can hold one written by
+  // code; the prefill takes only a finite count.
+  it("leaves out a placeholder whose count is NaN or an infinity", async () => {
+    server.use(...baseHandlers());
+    const odd = (id: string, count: number) =>
+      ({
+        id,
+        type: "dynamicPlaceholderNode",
+        position: { x: 0, y: 0 },
+        data: { templateId: `dt-${id}`, templateName: id, count },
+      }) as unknown as Node<CanvasNodeData>;
+    await renderPageWithCanvas([
+      placeholderNode("n-ph", "dt-1", 2),
+      odd("n-nan", Number.NaN),
+      odd("n-inf", Number.POSITIVE_INFINITY),
+      odd("n-neg-inf", Number.NEGATIVE_INFINITY),
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
+    expect(await screen.findByLabelText("Instance count 1")).toHaveValue(2);
+    expect(screen.queryByLabelText("Instance count 2")).toBeNull();
+  });
 });
 
 describe("TopologyEditorPage isValidConnection branches", () => {

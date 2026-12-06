@@ -188,7 +188,7 @@ def test_each_json_type_in_each_position(path, value, message):
 # decision (topology.md TOPO-SHAPE-10, issue #1784), since an older canvas or a
 # shared template may carry one the editor does not list and the editor draws any
 # string. The names every JavaScript object inherits are listed because the editor
-# once broke on them.
+# looks each kind up in its own tables, where such a name needs an own-key read.
 KIND_POSITIONS = [
     ("nodes", 0, "type"),
     ("nodes", 0, "data", "element", "element_type"),

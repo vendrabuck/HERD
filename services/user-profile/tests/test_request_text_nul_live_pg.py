@@ -26,7 +26,7 @@ from app.database import get_db
 from app.main import app
 from app.models.preferences import UserPreferences
 from app.routers.preferences import get_current_user_payload
-from herd_common.column_text import NUL_TEXT_MESSAGE, NUL_TEXT_TYPE
+from herd_common.column_text import nul_text_refusal
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, update
@@ -86,10 +86,7 @@ async def live():
 async def test_preferences_holding_a_nul_are_a_422_with_no_query(live, method, extras):
     live.statements.clear()
     resp = await getattr(live, method)("/preferences", json={"extras": extras})
-    assert resp.status_code == 422, resp.text
-    assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
-        (NUL_TEXT_TYPE, ["body", "extras"], NUL_TEXT_MESSAGE)
-    ]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "extras"))
     assert live.statements == []
 
 

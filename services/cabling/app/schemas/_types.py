@@ -21,7 +21,6 @@ published OpenAPI contract from what it is today.
 import uuid
 from typing import Annotated
 
-from herd_common import column_text
 from pydantic import PlainSerializer
 
 UUIDStr = Annotated[uuid.UUID, PlainSerializer(str, return_type=str)]
@@ -50,13 +49,3 @@ UUIDStrList = Annotated[
 # The most characters a topology's or a template's name may hold; the import holds
 # a topology name to it too (TOPO-BULK-10).
 NAME_MAX_LENGTH = 100
-
-# The NUL refusal is herd_common's (issue #1764), under the names cabling's schemas
-# and tests have used since TOPO-SHAPE-9, with the same type and message.
-NUL_TEXT_TYPE = column_text.NUL_TEXT_TYPE
-NUL_TEXT_MESSAGE = column_text.NUL_TEXT_MESSAGE
-_refuse_nul = column_text.refuse_nul
-
-# A request string that is written to a text column (a name, a description): one
-# holding a NUL character is refused with one 422 item of type `text_holds_nul`.
-ColumnText = column_text.ColumnText
