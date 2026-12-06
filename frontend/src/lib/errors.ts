@@ -642,6 +642,30 @@ export function configChangePasswordErrorText(err: unknown): string {
 }
 
 /**
+ * The toast for a refused config save: the page lists the refused settings
+ * themselves in its own alert above the Save buttons, where they stay readable
+ * until the next save or edit, so the toast only says that nothing was saved.
+ */
+export const CONFIG_SAVE_REFUSED_TOAST = "Configuration not saved; the reasons are above the Save buttons";
+
+/**
+ * The config service's refusal of a settings save (OPS-CONFIG-12, OPS-CONFIG-23,
+ * OPS-CONFIG-35): a 422 whose detail is `{errors: [string]}`, each entry naming
+ * the setting it is about and never a value. Answers every non-empty string
+ * entry, in order, joined by "; ", so a save refused for several settings names
+ * them all; null for any other failure, or a 422 with no such entry.
+ */
+export function configSaveRefusalText(err: unknown): string | null {
+  const refused = structuredDetail<{ errors: unknown[] }>(err, 422, (d) =>
+    Array.isArray(d.errors),
+  );
+  const entries = (refused?.errors ?? []).filter(
+    (e): e is string => typeof e === "string" && e !== "",
+  );
+  return entries.length > 0 ? entries.join("; ") : null;
+}
+
+/**
  * The text for a failed bulk import (issue #1575). A 413 (the upload is over
  * the import bound) or a 422 (the file is not UTF-8, not readable JSON, or not
  * the expected shape) is the server's refusal of the file itself, in fixed

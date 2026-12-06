@@ -896,6 +896,22 @@ def _snapshot(path: str):
     return "<dir>" if os.path.isdir(path) else Path(path).read_bytes()
 
 
+def test_an_undecodable_auth_file_is_logged_by_class_only(tmp_config_dir, caplog):
+    # The text of a UnicodeDecodeError names the byte and its position; the log line
+    # names the class alone, like the config file's reads (OPS-CONFIG-7).
+    path = os.path.join(tmp_config_dir, "config_auth.json")
+    Path(path).write_bytes(b'{"password_hash": "\xff\xfe", "password_changed": true}')
+    with pytest.raises(ConfigAuthError) as raised:
+        load_auth()
+    assert isinstance(raised.value.__cause__, UnicodeDecodeError)
+    [record] = [r for r in caplog.records if r.name == "app.config_store"]
+    assert record.levelname == "ERROR"
+    assert record.getMessage() == f"Corrupt config auth file {path} (UnicodeDecodeError)"
+    assert str(raised.value.__cause__) not in caplog.text
+    for fragment in ("0xff", "position", "utf-8", "password_hash"):
+        assert fragment not in record.getMessage()
+
+
 @pytest.mark.parametrize("content", _UNREADABLE_CONTENTS.values(), ids=_UNREADABLE_CONTENTS.keys())
 class TestUnreadableFilesFailClosed:
     def test_load_auth_raises_config_auth_error(self, content, tmp_config_dir):
@@ -904,6 +920,17 @@ class TestUnreadableFilesFailClosed:
             load_auth()
         assert verify_password(CFG_PASSWORD) is False
         assert is_password_changed() is False
+
+    def test_load_auth_logs_the_error_class_and_nothing_from_the_file(
+        self, content, tmp_config_dir, caplog
+    ):
+        path = os.path.join(tmp_config_dir, "config_auth.json")
+        _write_unreadable(path, content)
+        with pytest.raises(ConfigAuthError) as raised:
+            load_auth()
+        [record] = [r for r in caplog.records if r.name == "app.config_store"]
+        cause = type(raised.value.__cause__).__name__
+        assert record.getMessage() == f"Corrupt config auth file {path} ({cause})"
 
     def test_load_config_ignores_it(self, content, tmp_config_dir):
         _write_unreadable(os.path.join(tmp_config_dir, "config.json"), content)

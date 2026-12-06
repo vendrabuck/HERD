@@ -3,11 +3,12 @@ import { Link } from "react-router-dom";
 import toast from "react-hot-toast";
 import { TOAST_CLEARANCE_CLASS } from "@/lib/toastClearance";
 import {
+  CONFIG_SAVE_REFUSED_TOAST,
   configChangePasswordErrorText,
+  configSaveRefusalText,
   errorDetail,
   loginRetryAfterSeconds,
   loginRetryAfterText,
-  structuredDetail,
 } from "@/lib/errors";
 import { ArrowLeft, Eye, EyeOff, ChevronDown, ChevronRight } from "lucide-react";
 import { AuthorCredit } from "@/components/layout/AuthorCredit";
@@ -314,6 +315,10 @@ function ConfigEditor() {
   const clearConfigToken = useConfigStore((s) => s.clearConfigToken);
 
   const [values, setValues] = useState<Record<string, string | number | boolean>>({});
+  // The config service's refusal of the last save (OPS-CONFIG-35): every refused
+  // setting's message, joined. Shown above the Save buttons until the next save or
+  // edit; a toast's few seconds are too short for a refusal that names several.
+  const [saveRefusal, setSaveRefusal] = useState<string | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   // The Restart Result panel: this click's own run under RESTART_RESULT_HEADING, or a
   // run the page did not start under a "Last restart, finished ..." heading.
@@ -419,21 +424,23 @@ function ConfigEditor() {
     });
   };
 
+  // True, after showing it, when the save failed with the config service's refusal
+  // list (422 {errors: [string]}).
+  const showSaveRefusal = (err: unknown): boolean => {
+    const refusal = configSaveRefusalText(err);
+    if (refusal === null) return false;
+    setSaveRefusal(refusal);
+    toast.error(CONFIG_SAVE_REFUSED_TOAST);
+    return true;
+  };
+
   const handleSave = async () => {
+    setSaveRefusal(null);
     try {
       await saveSettings.mutateAsync(values);
       toast.success("Configuration saved");
     } catch (err: unknown) {
-      // The config service refuses an invalid value with 422 {errors: [string]}.
-      const invalid = structuredDetail<{ errors: unknown[] }>(err, 422, (d) =>
-        Array.isArray(d.errors),
-      );
-      const first = invalid?.errors[0];
-      const msg =
-        typeof first === "string" && first
-          ? first
-          : errorDetail(err, "Failed to save configuration");
-      toast.error(msg);
+      if (!showSaveRefusal(err)) toast.error(errorDetail(err, "Failed to save configuration"));
     }
   };
 
@@ -445,10 +452,12 @@ function ConfigEditor() {
 
   const handleSaveAndRestart = async () => {
     clickStarted.current = true;
+    setSaveRefusal(null);
     try {
       await saveSettings.mutateAsync(values);
-    } catch {
-      toast.error("Failed to save or restart");
+    } catch (err: unknown) {
+      // A refused save names the settings, as Save does; nothing is restarted.
+      if (!showSaveRefusal(err)) toast.error("Failed to save or restart");
       return;
     }
     // From here on any panel would read as this click's result: an earlier run's
@@ -591,9 +600,10 @@ function ConfigEditor() {
                       <FieldInput
                         field={field}
                         value={values[field.key] ?? ""}
-                        onChange={(val) =>
-                          setValues((prev) => ({ ...prev, [field.key]: val }))
-                        }
+                        onChange={(val) => {
+                          setSaveRefusal(null);
+                          setValues((prev) => ({ ...prev, [field.key]: val }));
+                        }}
                       />
                       <p className="text-xs text-gray-400 mt-1">{field.description}</p>
                     </div>
@@ -623,6 +633,17 @@ function ConfigEditor() {
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {saveRefusal && (
+        <div
+          role="alert"
+          data-testid="save-refusal"
+          className="mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 break-words"
+        >
+          <p className="font-medium">Configuration not saved</p>
+          <p className="mt-1">{saveRefusal}</p>
         </div>
       )}
 

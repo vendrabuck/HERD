@@ -1,13 +1,13 @@
 # Decision: OpenID Connect Single Sign-On, Issue #37
 
-Status: Proposed 2026-11-11. Scope set by the owner: this ADR first, then OIDC only
+Status: Accepted 2026-12-05, as built through phase 6 (proposed 2026-11-11). Scope set by the owner: this ADR first, then OIDC only
 (authorization-code flow with PKCE, just-in-time users, config service, login UI),
 built in the phases below; SAML 2.0 is deferred to a follow-up issue. Thirteen
 decision points are listed under Decision, each marked DECIDED-BY-PRECEDENT (with the
 precedent cited) or DECIDED BY THE OWNER. The five owner decisions (D1, D5, D7, D10,
 D12) were put to the owner as open questions in the first draft and decided by the
 owner on 2026-11-11, each as recommended; "Owner decisions" at the end lists them. The
-status stays Proposed until phase 6 ships and this record is amended as built. No code
+status was Proposed until phase 6 shipped; the phase 6 as-built notes amend this record. No code
 in this doc. Context verified against the HERD-public tree at `d27a9973` on
 2026-11-11.
 
@@ -1463,6 +1463,29 @@ the first draft left recovery outside v1 (D4).
   bootstrap), `docs/USER_GUIDE.md`, `FEATURES.md`, `PLANNED_FEATURES.md` (SSO moves
   to shipped, SAML stays planned), `README.md` if it lists auth methods, this ADR's
   status line to Accepted with as-built amendments.
+- As built (issue #37, 2026-12-05): done as listed. `AUTH_METHOD` offers `oidc` and
+  the `OIDC` group holds the twelve settings, `OIDC_CLIENT_SECRET` a secret password
+  field; the config service's compose block passes every schema key, the three
+  `AI_*` tuning keys it lacked included. One addition beyond the list: the config
+  service now judges the values as auth does, through a standard-library copy,
+  `services/config/app/oidc_rules.py` (OPS-CONFIG-35 in
+  `docs/specs/operations-and-observability.md`). In every mode a save and the first-boot
+  bootstrap refuse an `AUTH_METHOD` outside the three and the `OIDC_*` values auth's
+  Settings refuse to load (so the phase 5b note that the config service does not check
+  the value no longer holds); in OIDC mode a save also refuses what
+  `oidc_configuration_problems` reports, except the `OIDC_CA_CERT` file check, which
+  needs auth's filesystem. `services/config/tests/test_oidc_settings.py` runs auth's own
+  Settings in a subprocess and pins the schema's keys, types, defaults, and secret
+  marking, and the copy's verdict on a table of values, equal to auth's (IAM-OIDC-41).
+  The config page also names the refused settings on Save and Restart, which had shown
+  only `Failed to save or restart` for any refused save, and shows a refusal above the
+  Save buttons until the next edit or save rather than in a toast. A save is also
+  refused, and the editor's read answers 409, while `config.json` holds a hand-placed
+  second spelling of a schema key (a different case, or the name a key is renamed
+  to), since such a key may decide what auth runs with.
+  `docs/ADMIN_HANDBOOK.md`'s walk-through has the operator arrange a superadmin path
+  (break-glass on, or a superadmin API token minted in local mode) before the save
+  that switches to OIDC mode. `README.md` lists the third method.
 
 ### Parallel work
 

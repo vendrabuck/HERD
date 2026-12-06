@@ -18,6 +18,7 @@ import { server } from "../mocks/server";
 import { ConfigPage } from "@/pages/ConfigPage";
 import { useConfigStore } from "@/stores/configStore";
 import { TOAST_CLEARANCE_CLASS } from "@/lib/toastClearance";
+import { CONFIG_SAVE_REFUSED_TOAST } from "@/lib/errors";
 import {
   expectAuthorCredit,
   expectCreditStackedUnderCard,
@@ -606,7 +607,7 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
     expect(screen.getByRole("button", { name: "Save and Restart" })).toBeEnabled();
   });
 
-  it("fails without an apply when the save is refused, and leaves the earlier run's labelled panel", async () => {
+  it("fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel", async () => {
     const opened = stack({
       lasts: [OLD_DONE],
       apply: () => HttpResponse.json(GOOD),
@@ -615,10 +616,27 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
     });
     await waitFor(() => expect(panelHeading()).toBe(lastHeading(OLD_FINISHED)));
     await clickSaveAndRestart(opened.calls);
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to save or restart"));
+    // The refusal names the setting above the buttons, as Save shows it (OPS-CONFIG-35).
+    await waitFor(() =>
+      expect(screen.getByTestId("save-refusal").textContent).toBe(
+        "Configuration not saved" + "LOG_LEVEL is required",
+      ),
+    );
+    expect(toastError).toHaveBeenCalledWith(CONFIG_SAVE_REFUSED_TOAST);
     expect(opened.calls.apply).toBe(0);
     // Nothing was applied, so the panel still says which earlier run it is.
     expect(panelHeading()).toBe(lastHeading(OLD_FINISHED));
+  });
+
+  it("fails with the generic text, and no apply, when the save fails without a refusal list", async () => {
+    const opened = stack({
+      lasts: [NO_RUN],
+      apply: () => HttpResponse.json(GOOD),
+      save: () => HttpResponse.json({ detail: "Internal Server Error" }, { status: 500 }),
+    });
+    await clickSaveAndRestart(opened.calls);
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to save or restart"));
+    expect(opened.calls.apply).toBe(0);
   });
 
   it("says the restart did not start, sends no apply, and clears the panel when the record cannot be read first", async () => {
