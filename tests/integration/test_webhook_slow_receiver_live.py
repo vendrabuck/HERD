@@ -35,7 +35,7 @@ import socket
 import nats
 import pytest
 
-from ._nats_helpers import fetch_reservation_event
+from ._nats_helpers import _nats_host_port, fetch_reservation_event
 from .test_webhooks_flow import _poll_for_status, _register_webhook, _reservation_body
 
 pytestmark = pytest.mark.asyncio
@@ -52,14 +52,14 @@ SINK_TARGET = f"http://integration:8000/webhooks/echo?delay_ms={SINK_DELAY_MS}"
 
 def _nats_reachable() -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", 4222), timeout=2.0):
+        with socket.create_connection(_nats_host_port(NATS_URL_HOST), timeout=2.0):
             return True
     except OSError:
         return False
 
 
 if not _nats_reachable():
-    pytest.skip("NATS not reachable on localhost:4222; stack not up", allow_module_level=True)
+    pytest.skip(f"NATS not reachable at {NATS_URL_HOST}; stack not up", allow_module_level=True)
 
 
 async def _server_side_ack_wait() -> float:
