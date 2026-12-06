@@ -3,6 +3,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES, extends_body_limit
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,7 +12,6 @@ from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user_payload, require_admin
 from app.routes.forks import CONNECTION_ID_SAMPLE_LIMIT
-from app.schemas._types import ColumnText
 from app.schemas.connection import (
     ConnectionBulkCreate,
     ConnectionBulkReport,

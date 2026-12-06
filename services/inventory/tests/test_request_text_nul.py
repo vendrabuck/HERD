@@ -26,12 +26,11 @@ from herd_common.column_text import (
     FILE,
     FIXED_SET,
     JSON_COLUMN,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     OWN_RULE,
     TEXT_COLUMN,
     THROUGH_A_DRIVER,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -162,11 +161,6 @@ async def client(session_factory):
     app.dependency_overrides.clear()
 
 
-def _nul_items(resp) -> list[tuple]:
-    assert resp.status_code == 422, resp.text
-    return [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]]
-
-
 @pytest.mark.parametrize("text", NUL_TEXT)
 @pytest.mark.parametrize("field", ["name", "description"])
 async def test_a_driver_upload_with_a_nul_is_a_422_and_stores_nothing(
@@ -176,7 +170,7 @@ async def test_a_driver_upload_with_a_nul_is_a_422_and_stores_nothing(
     resp = await client.post(
         "/drivers", data=form, files={"file": ("d.zip", io.BytesIO(b"PK"), "application/zip")}
     )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", field], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", field))
     async with session_factory() as session:
         assert (await session.execute(select(DriverPackage))).scalars().all() == []
 
@@ -213,7 +207,7 @@ async def test_a_write_or_lookup_with_a_nul_is_a_422_naming_it(
     client, text, method, path, body, loc
 ):
     resp = await getattr(client, method)(path, json=body(text), headers=INTERNAL)
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, loc, NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal(*loc))
 
 
 @pytest.mark.parametrize("text", NUL_TEXT)
@@ -222,7 +216,7 @@ async def test_a_write_or_lookup_with_a_nul_is_a_422_naming_it(
 )
 async def test_a_filter_holding_a_nul_is_a_422_naming_it(client, text, path, name):
     resp = await client.get(path, params={name: text})
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["query", name], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("query", name))
 
 
 def _raw_multipart(filename: str) -> tuple[bytes, str]:
@@ -287,6 +281,6 @@ async def test_a_config_version_holding_a_nul_anywhere_is_a_422_and_stores_nothi
     resp = await client.post(
         f"/devices/{uuid.uuid4()}/config-versions", json={"config": config}, headers=INTERNAL
     )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", "config"], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "config"))
     async with session_factory() as session:
         assert (await session.execute(select(DeviceConfigVersion))).scalars().all() == []

@@ -29,10 +29,10 @@ import formCases from "../fixtures/secretFormCases.json";
 // running app and holds it to that, so the form below is judged against the
 // service. A case marked `known_disagreement` is one the form refuses although
 // the service accepts it, by decision (`accepted` true, a value of only blank
-// entries); a case marked
-// `page_cannot_send` is one the service accepts but the page's fields cannot
-// hold as typed, so the form refuses it rather than send it changed. The form
-// is never laxer than the service, and stricter only in the marked cases.
+// entries); a case marked `page_cannot_send` is one the service accepts but the
+// page's fields cannot hold as typed, so the form refuses it rather than send it
+// changed. The form is never laxer than the service, and stricter only in the
+// marked cases.
 type CreateCase = {
   case: string;
   form: SecretForm;

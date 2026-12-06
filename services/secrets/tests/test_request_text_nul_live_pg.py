@@ -26,7 +26,7 @@ import pytest
 from app.database import get_db
 from app.main import app
 from app.models import Secret
-from herd_common.column_text import NUL_TEXT_MESSAGE, NUL_TEXT_TYPE
+from herd_common.column_text import nul_text_refusal
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, update
@@ -99,10 +99,7 @@ async def test_a_create_and_an_update_with_a_nul_description_are_a_422_with_no_q
     for send, path, body in sends:
         live.statements.clear()
         resp = await send(path, json=body, headers=_admin())
-        assert resp.status_code == 422, resp.text
-        assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
-            (NUL_TEXT_TYPE, ["body", "description"], NUL_TEXT_MESSAGE)
-        ]
+        assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "description"))
         assert live.statements == []
 
 

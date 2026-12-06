@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import enum
 import uuid
+from collections import deque
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal, Optional, Union
 
 import pytest
@@ -23,6 +25,7 @@ from herd_common.column_text import (
     ColumnText,
     TextField,
     classification_problems,
+    nul_text_refusal,
     refuse_nul,
     refuse_nul_deep,
     request_text_fields,
@@ -62,6 +65,18 @@ def test_a_string_with_no_nul_passes_unchanged(text):
 def test_the_wording_is_cablings_since_topo_shape_9():
     assert NUL_TEXT_TYPE == "text_holds_nul"
     assert NUL_TEXT_MESSAGE == "Value holds a NUL character, which no database column takes"
+
+
+def test_the_refusal_body_is_one_item_of_exactly_type_loc_and_msg():
+    assert nul_text_refusal("body", "items", 0, "name") == {
+        "detail": [
+            {
+                "type": "text_holds_nul",
+                "loc": ["body", "items", 0, "name"],
+                "msg": "Value holds a NUL character, which no database column takes",
+            }
+        ]
+    }
 
 
 @pytest.mark.parametrize(
@@ -211,6 +226,46 @@ def test_an_extra_refuser_counts_as_a_refusal():
 
     assert not request_text_fields(app)["_OwnCopyBody.text"].refused
     assert request_text_fields(app, refusers=[_own_copy])["_OwnCopyBody.text"].refused
+
+
+class _Tuples(BaseModel):
+    names: tuple[ColumnText, ...] = ()
+    pair: tuple[str, int] = ("a", 1)
+
+
+def test_a_tuple_is_the_leaves_of_its_element_types_and_nothing_for_its_ellipsis():
+    app = FastAPI()
+
+    @app.post("/x")
+    def x(body: _Tuples) -> dict:
+        return {}
+
+    assert {key: (f.kind, f.refused) for key, f in request_text_fields(app).items()} == {
+        "_Tuples.names[]": ("str", True),
+        "_Tuples.pair[]": ("str", False),
+    }
+
+
+class _OtherIterables(BaseModel):
+    seq: Sequence[ColumnText, ...] = ()
+    dq: deque[ColumnText, ...] = deque()
+
+
+def test_an_ellipsis_in_an_iterable_that_is_no_list_tuple_or_set_is_an_unguarded_leaf():
+    """Only a list, tuple, set, or frozenset reads its Ellipsis as "the element type
+    repeats". Any other iterable generic written with one keeps the Ellipsis as an
+    argument, which the walk reports as a leaf of another kind that nothing refuses,
+    so the leaf as a whole is unguarded although its named element type refuses."""
+    app = FastAPI()
+
+    @app.post("/x")
+    def x(body: _OtherIterables) -> dict:
+        return {}
+
+    assert {key: (f.kind, f.refused) for key, f in request_text_fields(app).items()} == {
+        "_OtherIterables.seq[]": ("other", False),
+        "_OtherIterables.dq[]": ("other", False),
+    }
 
 
 def test_one_parameter_name_on_two_routes_is_two_leaves_each_with_its_own_guard():
