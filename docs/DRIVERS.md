@@ -917,7 +917,11 @@ class Driver:
         place. A driver that cannot tell MUST NOT answer True: leave "created"
         out (or answer False), and HERD never deletes that VLAN. A driver
         written before the key existed answers neither, so it keeps working
-        and its VLANs are left on the switch at release.
+        and its VLANs are left on the switch at release. A read before the
+        change and the change itself are not atomic unless the device makes
+        them so: a VLAN another actor creates between the two is answered
+        True, and HERD deletes it at release, the one known way this rule
+        fails toward deleting.
 
         Args:
             vlan_id: VLAN ID (range 2-4094)
@@ -1009,7 +1013,11 @@ delete_vlan failure is logged and tolerated.
 A VLAN that was on the switch before HERD's create_vlan (create_vlan answered `created`
 false, or nothing) is left in place at release by design: HERD removes from a switch only
 what HERD put there (issue #1769). The same applies to a VLAN HERD created and left behind
-before: a later reservation that gets the same number finds it present and leaves it too.
+before: a later reservation that gets the same number finds it present and leaves it too,
+and so does HERD's own create_vlan asked again after it landed (an in-line retry after an
+attempt that failed or timed out, a later apply's retry, or a crash before HERD recorded
+the answer): the second answer finds the VLAN present
+([provisioning-and-wiring.md](specs/provisioning-and-wiring.md), WIRE-VLAN-8).
 
 A VLAN definition left on a switch after a failed, unjudged, or upstream-stopped
 delete_vlan is a limit by decision: the allocation is released anyway and HERD never
@@ -1103,6 +1111,9 @@ anyone writing the next real L2 driver against different gear:
   when it does, while the commit answers the same for a create and a re-create. Nothing
   printed is `created: true`; the instance printed is `created: false`; a read that
   raises or prints a rejection marker leaves `created` out. A dry run reads nothing.
+  The read and the commit are separate steps and nothing holds them together, so a
+  network instance another actor creates between them is answered `created: true` and
+  is deleted at release.
 - Config is transactional: netmiko's `nokia_srl` platform enters candidate mode
   automatically, and this driver calls `commit()` (`commit stay`) after every mutating
   batch. A candidate change that is never committed is silently never applied.

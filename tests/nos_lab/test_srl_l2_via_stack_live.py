@@ -697,6 +697,9 @@ async def test_a_network_instance_configured_out_of_band_survives_the_reservatio
         reservation_id = None
         reservation_cancelled = False
         preferred: int | None = None
+        # Set once the precondition has proved the switch holds no vlan<preferred>, so
+        # the cleanup never deletes an instance this test did not create.
+        owns_instance = False
         body_failed = False
         try:
             topology_id = await _create_topology(client, _canvas_no_edges(dut_1_id, dut_2_id))
@@ -712,6 +715,9 @@ async def test_a_network_instance_configured_out_of_band_survives_the_reservatio
             assert _network_instance_info(preferred).strip() == "", (
                 f"vlan{preferred} already exists on the switch before this test"
             )
+            # Set before the configuration, not after it: a commit that lands but
+            # reports a failure still leaves an instance this test made.
+            owns_instance = True
             _configure_instance_out_of_band(preferred)
             assert "type mac-vrf" in _network_instance_info(preferred)
 
@@ -749,9 +755,13 @@ async def test_a_network_instance_configured_out_of_band_survives_the_reservatio
             body_failed = True
             raise
         finally:
-            # Removes the out-of-band instance too, so the lab returns to baseline.
+            # Removes the out-of-band instance too, so the lab returns to baseline, but
+            # only when this test created it: a vlan<preferred> that was on the switch
+            # before the precondition failed is not this test's to delete.
             cleanup_error = (
-                _remove_membership_from_device(preferred, ports) if preferred is not None else None
+                _remove_membership_from_device(preferred, ports)
+                if owns_instance and preferred is not None
+                else None
             )
             await _cleanup(
                 client,

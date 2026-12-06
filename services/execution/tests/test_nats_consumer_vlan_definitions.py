@@ -1991,6 +1991,37 @@ async def test_a_release_with_no_switch_herd_created_asks_cabling_nothing(create
     assert row.defined_switch_ids == ([] if created else [SW_L2])
 
 
+# The allocation was defined on SW_L2 (HERD created the VLAN there) and SW_MID (the
+# VLAN was already there); a cable removed since splits them into components F_CREATED
+# and F_PRESENT. Another ACTIVE allocation holds the same number in the component named
+# by `winner_in`. Supersession is asked about the delete targets only, so a winner that
+# reaches only the switch HERD did not create the VLAN on cannot stop the delete on the
+# switch it did: that winner's definition is not on SW_L2.
+@pytest.mark.parametrize(
+    ("winner_in", "deleted"),
+    [("present", [SW_L2]), ("created", []), ("neither", [SW_L2])],
+    ids=["reaches_only_the_present_switch", "reaches_the_created_switch", "reaches_neither"],
+)
+async def test_supersession_is_judged_on_the_delete_targets_only(winner_in, deleted):
+    f_created, f_present, f_elsewhere = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    winner_fabric = {"present": f_present, "created": f_created, "neither": f_elsewhere}[winner_in]
+    mine = await _seed_allocation(
+        RES_ID, uuid.uuid4(), 100, [SW_L2, SW_MID], [SW_L2, SW_MID], [SW_L2]
+    )
+    await _seed_allocation(OTHER_RES, winner_fabric, 100, [SW_L2_C], [SW_L2_C])
+    fetch = _fabric_map({SW_L2: f_created, SW_MID: f_present, SW_L2_C: winner_fabric})
+
+    calls = await _release([mine], fetch)
+
+    assert [c[1] for c in calls if c[0] == "delete_vlan"] == deleted
+    row = (await _allocations_by_id([mine]))[mine]
+    assert row.status == "RELEASED"
+    if deleted:
+        assert (row.defined_switch_ids, row.created_switch_ids) == ([SW_MID], [])
+    else:
+        assert (row.defined_switch_ids, row.created_switch_ids) == ([SW_L2, SW_MID], [SW_L2])
+
+
 async def test_a_redelivered_define_does_not_turn_already_present_into_created():
     """The first define of SW_L2 found the VLAN present. A later pass over the same
     allocation (a redelivery, a heal, a retry), whose driver would now answer created

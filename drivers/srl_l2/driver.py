@@ -106,8 +106,11 @@ printed a rejection marker, which HERD reads as "cannot tell" and never
 deletes. A dry run reads nothing and reports no created key. This read is the
 one the driver contract allows (docs/DRIVERS.md, "Do not self-verify"): it
 observes the switch BEFORE the change, to say what the call found; it does not
-read back the call's own work. An instance created by someone else between the
-read and the commit is reported as created.
+read back the call's own work. The read and the commit are separate steps and
+nothing here holds them together, so an instance created by someone else between
+the read and the commit is reported as created, and HERD deletes it at release:
+the one known way the rule fails toward deleting (section 13 of
+docs/specs/provisioning-and-wiring.md).
 
 IMPORTANT LIMITATION, stated plainly rather than papered over: all of the
 above is best-effort. The rejection scan only sees what the device chooses
