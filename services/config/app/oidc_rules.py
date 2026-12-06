@@ -32,6 +32,8 @@ from collections.abc import Mapping
 from string import ascii_letters, digits
 from urllib.parse import unquote, urlsplit
 
+from app.config_schema import is_unset
+
 AUTH_METHODS = ("local", "ldap", "oidc")
 ID_TOKEN_ALGORITHMS = (
     "RS256",
@@ -103,17 +105,12 @@ USABILITY_MESSAGES = {
 }
 
 
-def _unset(value: object) -> bool:
-    """True where auth's config loader falls through to the environment."""
-    return value is None or (isinstance(value, str) and value.strip() == "")
-
-
 def effective_values(values: Mapping, env: Mapping[str, str]) -> dict:
     """The value auth runs with for each judged key, once `values` is the saved file."""
     resolved = {}
     for key, default in DEFAULTS.items():
         value = values.get(key)
-        if _unset(value):
+        if is_unset(value):
             value = env[key] if key in env else default
         resolved[key] = value
     return resolved

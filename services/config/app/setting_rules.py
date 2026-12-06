@@ -49,7 +49,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, TypeAdapter, ValidationError
 
-from app.config_schema import CONFIG_SCHEMA
+from app.config_schema import CONFIG_SCHEMA, is_unset
 from app.oidc_rules import DEFAULTS as OIDC_JUDGED
 
 # The settings another module judges.
@@ -130,11 +130,6 @@ def _adapter(rule: Rule) -> TypeAdapter | None:
 _ADAPTERS = {key: _adapter(rule) for key, rule in RULES.items()}
 
 
-def _unset(value: object) -> bool:
-    """True where the services' config loader falls through to the environment."""
-    return value is None or (isinstance(value, str) and value.strip() == "")
-
-
 def _log_level_starts(value: str) -> bool:
     """Whether setup_logging starts with `value`: it hands
     `getattr(logging, value.upper(), logging.INFO)` to `Logger.setLevel`, which raises
@@ -146,7 +141,7 @@ def value_accepted(key: str, value: object, *, at_start: bool = False) -> bool:
     """Whether `value` saved for `key` passes its rule: by default the save's, a value
     every service reading `key` starts with and uses as given; with `at_start`, for a
     rule marked `tolerated_at_start`, only a value every such service starts with."""
-    if _unset(value):
+    if is_unset(value):
         return True
     rule = RULES[key]
     if rule.kind == "log_level":

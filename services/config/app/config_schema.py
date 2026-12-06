@@ -693,3 +693,10 @@ REQUIRED_KEYS = [f["key"] for f in CONFIG_SCHEMA if f["required"]]
 # environment in every service after the first save, so a key outside this set
 # would let a save set a setting the page never offers.
 SCHEMA_KEYS = frozenset(f["key"] for f in CONFIG_SCHEMA)
+
+
+def is_unset(value: object) -> bool:
+    """True for a saved value the services' config loader reads as unset, falling
+    through to the environment: missing or null (None), or a string of white space only
+    (herd_common.config_loader._is_unset, copied: this service imports no herd_common)."""
+    return value is None or (isinstance(value, str) and not value.strip())
