@@ -846,8 +846,10 @@ describe("AIAssistantTab (streaming chat)", () => {
    * Hold the first turn until the returned release is called; it continues the
    * conversation it was sent with, else starts conv-held, as the server does.
    * A later question that starts with "refuse" is refused before the stream
-   * opens (503: an error bubble, no conversation); any other later question
-   * answers at once, continuing its conversation, else starting conv-new.
+   * opens (503: an error bubble, no conversation); one that starts with
+   * "expire" gets the 404 that names the conversation; any other later
+   * question answers at once, continuing its conversation, else starting
+   * conv-new.
    */
   function holdFirstTurnServeRest(bodies: Record<string, unknown>[]) {
     let release!: () => void;
@@ -867,6 +869,9 @@ describe("AIAssistantTab (streaming chat)", () => {
         }
         if (String(body.question).startsWith("refuse")) {
           return HttpResponse.json({ detail: "not configured" }, { status: 503 });
+        }
+        if (String(body.question).startsWith("expire")) {
+          return HttpResponse.json({ detail: "Conversation not found" }, { status: 404 });
         }
         return sseStream([doneFrame({ answer: "own answer", conversation_id: sent ?? "conv-new" })]);
       }),
@@ -903,6 +908,41 @@ describe("AIAssistantTab (streaming chat)", () => {
       { question: "asked before closing" },
       { question: "refuse this one" },
       { question: "after the reset" },
+    ]);
+  });
+
+  it("keeps the reset after an expired conversation when an earlier mount's turn ends after it", async () => {
+    // The 404 that names the conversation resets it through the same path as
+    // Start new conversation, so it marks the reset too.
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnServeRest(bodies);
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    renderWithProviders(<ChatHarness />);
+    ask("asked after reopening");
+    expect(await screen.findByText("own answer")).toBeInTheDocument();
+    expect(sessionStorage.getItem(KEY)).toBe("conv-new");
+    ask("expire this conversation");
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Conversation expired; starting a new one"),
+    );
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("assistant-input")).toBeEnabled());
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+
+    ask("after the expiry");
+    await waitFor(() => expect(bodies).toHaveLength(4));
+    expect(bodies).toEqual([
+      { question: "asked before closing" },
+      { question: "asked after reopening" },
+      { question: "expire this conversation", conversation_id: "conv-new" },
+      { question: "after the expiry" },
     ]);
   });
 
@@ -946,7 +986,7 @@ describe("AIAssistantTab (streaming chat)", () => {
     expect(scope.getByText("New conversation will start on send.")).toBeInTheDocument();
   }
 
-  it("never stores a turn's id after a Start new conversation made since it was sent, whatever was stored and whichever mount is open", async () => {
+  describe("a turn sent before a Start new conversation never stores its id after it, whatever was stored and whichever mount is open", () => {
     // The state machine of a turn sent from one mount and ending later:
     // whether a reset had already run before it was sent, x what was stored
     // at send (an id, or nothing), x what another mount of the same
@@ -998,12 +1038,24 @@ describe("AIAssistantTab (streaming chat)", () => {
       cases.flatMap((c) =>
         opens
           .filter((open) => !(c.between === "nothing" && open === "other"))
-          .map((open) => ({ ...c, priorReset, open })),
+          .map((open) => ({
+            ...c,
+            priorReset,
+            open,
+            label: `${priorReset ? "reset before send" : "no reset before send"}, stored ${c.stored ?? "nothing"}, ${c.between}, ${open} open at the end`,
+          })),
       ),
     );
-    expect(combos).toHaveLength(68);
-    for (const { priorReset, stored, between, storedAfter, otherNext, open } of combos) {
-      const label = `${priorReset ? "reset before send" : "no reset before send"}, stored ${stored ?? "nothing"}, ${between}, ${open} open at the end`;
+
+    it("enumerates all 68 cases", () => {
+      expect(combos).toHaveLength(68);
+      expect(new Set(combos.map((c) => c.label)).size).toBe(68);
+    });
+
+    // A [label, case] pair, so the whole label is the test's name (a "$label"
+    // name is cut at 40 characters).
+    it.each(combos.map((c) => [c.label, c] as const))("%s", async (label, c) => {
+      const { priorReset, stored, between, storedAfter, otherNext, open } = c;
       sessionStorage.clear();
       if (priorReset) {
         // A dialog of the same reservation reset before the held turn was
@@ -1060,10 +1112,8 @@ describe("AIAssistantTab (streaming chat)", () => {
       await askAndSettle(within(later.container), "next in a later dialog", bodies);
       expect(bodies[bodies.length - 1].conversation_id, label).toBe(laterSends ?? undefined);
       later.unmount();
-    }
-    // 68 dialog sequences in one test: far over the 5 s default on a slow or
-    // single-core runner, though each step waits only on the turns it starts.
-  }, 60_000);
+    });
+  });
 
   it("keeps one reservation's Start new conversation from blocking another reservation's turn", async () => {
     const bodies: Record<string, unknown>[] = [];
@@ -1090,7 +1140,12 @@ describe("AIAssistantTab (streaming chat)", () => {
     expect(sessionStorage.getItem("herd.assistant.conversationId.res-2")).toBeNull();
   });
 
-  it("keeps the conversation in memory and a reset reset when sessionStorage throws on read, on write, or on both", async () => {
+  it("keeps the chat working in memory, with no uncaught error, when sessionStorage throws on read, on write, or on both", async () => {
+    // What this pins: every read and write of the id and the reset count is
+    // guarded, so nothing throws, and the conversation continues from the id
+    // the tab holds, with none sent after its reset. It does not exercise the
+    // reset count's compare: in these modes every read gives nothing or no
+    // write lands, so the count never changes what a turn stores.
     const denied = () => {
       throw new DOMException("storage is unavailable", "SecurityError");
     };
