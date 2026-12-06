@@ -354,14 +354,17 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   Enforced in: `services/reservations/app/schemas/reservation.py` (`end_after_start`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_end_equals_start`)
 - **RES-CREATE-4.** A `start_time` more than `RESERVATION_START_GRACE_SECONDS` (default
-  300) before now is refused. \
+  300) before now is refused; with a grace of 0 any start earlier than now is refused and
+  a start of exactly now passes. A negative grace stops the service at startup
+  (RES-CONFIG-1). \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_past_start`); `services/reservations/tests/test_start_ahead_bound.py` (`test_the_past_and_duration_refusals_keep_their_wording`)
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_past_start`); `services/reservations/tests/test_start_ahead_bound.py` (`test_the_past_and_duration_refusals_keep_their_wording`); `services/reservations/tests/test_settings_bounds.py` (`test_a_grace_loaded_as_zero_refuses_a_start_before_now_and_accepts_now`)
 - **RES-CREATE-5.** A window longer than `RESERVATION_MAX_DURATION_SECONDS` (default 30
   days) is refused; 0 disables the cap. A window of exactly the cap passes. PATCH applies
-  the same check (RES-PATCH-5). \
+  the same check (RES-PATCH-5). A negative cap stops the service at startup
+  (RES-CONFIG-1). \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`, `check_max_duration`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_overlong_duration`); `services/reservations/tests/test_start_ahead_bound.py` (`test_the_past_and_duration_refusals_keep_their_wording`)
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_overlong_duration`); `services/reservations/tests/test_start_ahead_bound.py` (`test_the_past_and_duration_refusals_keep_their_wording`); `services/reservations/tests/test_settings_bounds.py` (`test_a_duration_cap_loaded_as_zero_accepts_a_window_of_any_length`, `test_a_duration_cap_loaded_as_one_second_refuses_two_and_accepts_one`)
 - **RES-CREATE-6.** `purpose` is at most 2000 characters. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`) \
   Pinned by: `services/reservations/tests/test_schema_bounds.py` (`test_purpose_over_cap_rejected`)
@@ -1068,7 +1071,7 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_calendar_returns_cross_user_reservations`, `test_calendar_boundary_exclusion`, `test_calendar_visibility_is_the_callers_and_judged_per_row`); `services/reservations/tests/test_reservation_service_unit.py` (`test_calendar_returns_exactly_the_rows_overlapping_the_half_open_window`)
 - **RES-CAL-2.** A window wider than `CALENDAR_MAX_SPAN_DAYS` (default 366) is 422; 0
-  disables the cap. \
+  disables the cap; a negative value stops the service at startup (RES-CONFIG-1). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_calendar_span_over_max_rejected`); `services/reservations/tests/test_reservation_service_unit.py` (`test_list_calendar_span_guard_disabled_when_zero`)
 - **RES-CAL-3.** For a non-admin the calendar keeps only reservations all of whose
@@ -1771,20 +1774,37 @@ the full list.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `EXPIRATION_INTERVAL_SECONDS` | `60` | Expiration loop period (the dev and test override pins `5`) |
-| `RESERVATION_START_GRACE_SECONDS` | `300` | Past-start tolerance, and the scheduled versus immediate boundary |
-| `RESERVATION_MAX_DURATION_SECONDS` | `2592000` | Longest window at create; `0` disables |
+| `EXPIRATION_INTERVAL_SECONDS` | `60` | Expiration loop period (the dev and test override pins `5`); at least `1` |
+| `RESERVATION_START_GRACE_SECONDS` | `300` | Past-start tolerance, and the scheduled versus immediate boundary; `0` allows no grace; a negative value stops startup |
+| `RESERVATION_MAX_DURATION_SECONDS` | `2592000` | Longest window at create and at a PATCH of `end_time`; `0` disables; a negative value stops startup |
 | `RESERVATION_MAX_START_AHEAD_SECONDS` | `31536000` | Latest start at create, as seconds after now (365 days); `0` disables; a negative or non-integer value stops startup |
-| `PROVISION_TIMEOUT_SECONDS` | `900` | Deadline for both provisioning backstops; `0` disables both |
-| `EXPIRY_REMINDER_LEAD_SECONDS` | `3600` | Reminder lead window; `0` disables |
-| `CALENDAR_MAX_SPAN_DAYS` | `366` | Widest calendar window; `0` disables |
+| `PROVISION_TIMEOUT_SECONDS` | `900` | Deadline for both provisioning backstops; `0` disables both; a negative value stops startup |
+| `EXPIRY_REMINDER_LEAD_SECONDS` | `3600` | Reminder lead window; `0` disables; a negative value stops startup |
+| `CALENDAR_MAX_SPAN_DAYS` | `366` | Widest calendar window; `0` disables; a negative value stops startup |
 | `PURPOSE_CATEGORIES` | `qa_regression,support_case_replication,feature_development,customer_demo_poc,training,performance_benchmark,other` | Category list, comma-separated |
-| `PURPOSE_CLASSIFY_INTERVAL_SECONDS` | `60` | Purpose loop period (the dev and test override pins `5`; the AI mock stacks of the gates, CI, and the nightly pin `86400`, issue #1408) |
-| `PURPOSE_CLASSIFY_BATCH_SIZE` | `20` | Rows classified per tick |
-| `PURPOSE_CLASSIFY_MAX_ATTEMPTS` | `3` | Per-row attempt cap for the sweep |
-| `PURPOSE_CLASSIFY_TIMEOUT_SECONDS` | `30.0` | Per-call classifier timeout |
+| `PURPOSE_CLASSIFY_INTERVAL_SECONDS` | `60` | Purpose loop period (the dev and test override pins `5`; the AI mock stacks of the gates, CI, and the nightly pin `86400`, issue #1408); at least `1` |
+| `PURPOSE_CLASSIFY_BATCH_SIZE` | `20` | Rows classified per tick; at least `1` |
+| `PURPOSE_CLASSIFY_MAX_ATTEMPTS` | `3` | Per-row attempt cap for the sweep; at least `1` |
+| `PURPOSE_CLASSIFY_TIMEOUT_SECONDS` | `30.0` | Per-call classifier timeout; finite and above `0` |
 | `NATS_STREAM_MAX_AGE_SECONDS` | `604800` | `HERD_RESERVATIONS` retention; `0` means no cap |
 | `INTERNAL_API_TOKEN` | empty | Service-to-service token; empty disables every inventory status write, fork call, and archive |
+
+- **RES-CONFIG-1.** Each numeric setting the reservations service declares has a lower
+  bound, and a value below it, or one that is not a number of the setting's type, stops
+  the service at startup: loading `Settings` raises, and the error names every refused
+  setting and never the refused value or any other variable of the environment (issue
+  #1736). At least `1`: `EXPIRATION_INTERVAL_SECONDS`,
+  `PURPOSE_CLASSIFY_INTERVAL_SECONDS`, `PURPOSE_CLASSIFY_BATCH_SIZE`,
+  `PURPOSE_CLASSIFY_MAX_ATTEMPTS`. At least `0`, where `0` keeps the meaning the table
+  above gives it: `EXPIRY_REMINDER_LEAD_SECONDS`, `PROVISION_TIMEOUT_SECONDS`,
+  `RESERVATION_START_GRACE_SECONDS`, `RESERVATION_MAX_DURATION_SECONDS`,
+  `RESERVATION_MAX_START_AHEAD_SECONDS`, `CALENDAR_MAX_SPAN_DAYS`, and
+  `UTILIZATION_MAX_SPAN_DAYS` (`operations-and-observability.md`). Finite and above `0`:
+  `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`. No upper bound is checked. `NATS_STREAM_MAX_AGE_SECONDS`,
+  `OUTBOX_RELAY_TICK_SECONDS`, `OUTBOX_BATCH_SIZE`, and `OUTBOX_RETENTION_SECONDS`, which
+  execution reads from the same variables, are not bounded. \
+  Enforced in: `services/reservations/app/config.py` (`Settings`, `UpstreamTimeoutSeconds`); `services/common/herd_common/base_settings.py` (`HerdBaseSettings`) \
+  Pinned by: `services/reservations/tests/test_settings_bounds.py` (`test_every_numeric_setting_is_classified`, `test_a_value_below_the_bound_stops_settings_from_loading`, `test_a_value_at_or_above_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_its_lower_bound`)
 
 Fixed in code, not configurable: three attempts with 0.5 s initial delay doubling to a
 5 s cap for inventory flips, fork create, prune, and archive; 20 s timeout for topology
