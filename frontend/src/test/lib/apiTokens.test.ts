@@ -126,6 +126,13 @@ describe("expiryChoice", () => {
     expect(expiryChoice("", true)).toEqual({ kind: "invalid" });
   });
 
+  it("sends an instant already past: only the server's clock judges it (IAM-APITOK-5)", () => {
+    // The browser's clock is not the server's, so any check here could refuse an
+    // expiry the server accepts; the server refuses a past one and the page shows it.
+    const choice = expiryChoice("2000-01-01T00:00", false);
+    expect(choice).toEqual({ kind: "at", iso: new Date(2000, 0, 1, 0, 0).toISOString() });
+  });
+
   it("is invalid for a value that does not parse", () => {
     expect(expiryChoice("2030-13-45T99:99", false)).toEqual({ kind: "invalid" });
   });

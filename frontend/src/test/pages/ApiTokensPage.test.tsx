@@ -652,6 +652,36 @@ describe("ApiTokensPage create refusals", () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
+  it("a past expiry is sent, and the server's refusal is shown with the form kept", async () => {
+    // The server judges an expiry by its own clock (IAM-APITOK-5); the page never
+    // refuses one first, so it is never stricter than the server.
+    createAnswer = () =>
+      HttpResponse.json(
+        { detail: [{ type: "value_error", loc: ["body", "expires_at"], msg: "expires_at must be in the future" }] },
+        { status: 422 },
+      );
+    renderPage();
+    const dialog = await openCreate();
+    fillForm(dialog, { name: "dead-on-arrival", principal: "u-user" });
+    const expiry = within(dialog).getByLabelText("Expires (optional)");
+    fireEvent.change(expiry, { target: { value: "2000-01-01T00:00" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("expires_at: expires_at must be in the future"));
+    expect(posts).toEqual([
+      {
+        name: "dead-on-arrival",
+        principal_id: "u-user",
+        role: "user",
+        expires_at: new Date(2000, 0, 1, 0, 0).toISOString(),
+      },
+    ]);
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Create API token" })).toBeInTheDocument();
+    expect(expiry).toHaveValue("2000-01-01T00:00");
+    expect(within(dialog).getByLabelText("Name")).toHaveValue("dead-on-arrival");
+  });
+
   it("a half-typed expiry is refused, never sent as a token that never expires", async () => {
     renderPage();
     const dialog = await openCreate();

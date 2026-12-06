@@ -155,3 +155,60 @@ async def test_register_with_a_refused_password_is_422_through_the_gateway(base_
             if msg is not None:
                 assert error["msg"] == msg
             assert "abcdefg" not in resp.text
+
+
+async def test_an_api_token_expiring_in_the_past_is_refused_and_a_future_one_exchanges(
+    admin_client, base_url
+):
+    """Issue #1735 through Traefik (IAM-APITOK-5): a create whose `expires_at` is already
+    past answers 422 at the field and writes no token, while one an hour ahead is created
+    and exchanges. An hour on either side keeps the answer clear of any skew between the
+    test host and the stack."""
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+
+    me = await admin_client.get("/auth/me")
+    assert me.status_code == 200, me.text
+    principal_id = me.json()["id"]
+    name = f"expiry-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(timezone.utc)
+
+    refused = await admin_client.post(
+        "/auth/tokens",
+        json={
+            "name": name,
+            "principal_id": principal_id,
+            "role": "user",
+            "expires_at": (now - timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert refused.status_code == 422, refused.text
+    assert [(e["loc"], e["msg"]) for e in refused.json()["detail"]] == [
+        (["body", "expires_at"], "expires_at must be in the future")
+    ]
+    listed = await admin_client.get("/auth/tokens")
+    assert listed.status_code == 200, listed.text
+    assert [t for t in listed.json() if t["name"] == name] == []
+
+    token_id = None
+    try:
+        created = await admin_client.post(
+            "/auth/tokens",
+            json={
+                "name": name,
+                "principal_id": principal_id,
+                "role": "user",
+                "expires_at": (now + timedelta(hours=1)).isoformat(),
+            },
+        )
+        assert created.status_code == 201, created.text
+        token_id = created.json()["id"]
+        async with httpx.AsyncClient(base_url=base_url, verify=False, timeout=30.0) as anon:
+            exchanged = await anon.post(
+                "/auth/tokens/exchange", json={"token": created.json()["token"]}
+            )
+        assert exchanged.status_code == 200, exchanged.text
+    finally:
+        if token_id:
+            await admin_client.delete(f"/auth/tokens/{token_id}")
