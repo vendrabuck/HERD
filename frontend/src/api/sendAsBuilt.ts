@@ -9,7 +9,7 @@ import { AxiosHeaders, type AxiosInstance, type AxiosRequestConfig } from "axios
  * (once in the method alias, once in `request`), and that copy leaves out every
  * key named `__proto__`, `constructor`, or `prototype` in every plain object it
  * reaches from the body without passing through an array. A body whose keys a
- * user chose (a secret's entries, a template's field data, a device's config)
+ * user chose (a secret's entries, a device's template field data, a device's config)
  * could therefore arrive at the server with entries missing and no error.
  * `sendBodiesAsBuilt` writes such a body to JSON text before axios sees it;
  * axios does not copy a string, and its default request transform sends JSON
