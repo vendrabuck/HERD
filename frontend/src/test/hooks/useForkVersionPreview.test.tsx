@@ -581,4 +581,102 @@ describe("useForkVersionPreview restore that fails", () => {
     expect(result.current.mode).toBe("preview");
     expect(result.current.previewVersion).toEqual(V1);
   });
+
+  // The restore reads the version the preview already holds and never
+  // refetches it: a failed refetch would put the preview's own query in error,
+  // which exits the preview with a second toast.
+  it("a restore of the version on preview uses the canvas the preview holds and fetches nothing", async () => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    let fetches = 0;
+    // The restore's success refetches the fork's queries afterwards; what
+    // counts is that no fetch of the version came before the restore.
+    let fetchesBeforeRestore: number | null = null;
+    answerRestore(() => {
+      fetchesBeforeRestore = fetches;
+      return HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id });
+    });
+    const loadCanvas = vi.fn<LoadCanvas>();
+    const { result } = renderPreview(loadCanvas);
+    act(() => result.current.startPreview(V1));
+    await waitFor(() => expect(loadCanvas).toHaveBeenCalledTimes(1));
+    server.use(
+      http.get(`/api/reservations/${RES_ID}/fork/versions/${V1.id}`, () => {
+        fetches += 1;
+        return HttpResponse.json({ detail: "Version not found" }, { status: 404 });
+      }),
+    );
+
+    await act(async () => {
+      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+    });
+
+    expect(fetchesBeforeRestore).toBe(0);
+    expect(restores).toBe(1);
+    expect(toastError).not.toHaveBeenCalled();
+    expect(result.current.mode).toBe("idle");
+    const loaded = loadCanvas.mock.calls[loadCanvas.mock.calls.length - 1][0] as CanvasData;
+    expect(loaded.nodes.map((n) => [n.id, (n.data as { isProposal?: boolean }).isProposal])).toEqual([["n1", undefined]]);
+  });
+
+  it("a version fetch that fails while another version is on preview shows one toast and keeps that preview", async () => {
+    mockVersionDetail(V2, canvasWithNode("n2"));
+    server.use(
+      http.get(`/api/reservations/${RES_ID}/fork/versions/${V1.id}`, () =>
+        HttpResponse.json({ detail: "Version not found" }, { status: 404 }),
+      ),
+    );
+    answerRestore(() => HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }));
+    const loadCanvas = vi.fn<LoadCanvas>();
+    const { result } = renderPreview(loadCanvas);
+    act(() => result.current.startPreview(V2));
+    await waitFor(() => expect(loadCanvas).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+    });
+
+    await waitFor(() => expect(toastError.mock.calls).toEqual([["Version not found"]]));
+    expect(restores).toBe(0);
+    expect(loadCanvas).toHaveBeenCalledTimes(1);
+    expect(result.current.mode).toBe("preview");
+    expect(result.current.previewVersion).toEqual(V2);
+  });
+
+  it("a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands", async () => {
+    // The first request for the version (the preview's) waits for release
+    // and then answers the canvas; any later one (the restore's) is refused.
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let fetches = 0;
+    server.use(
+      http.get(`/api/reservations/${RES_ID}/fork/versions/${V1.id}`, async () => {
+        fetches += 1;
+        if (fetches > 1) return HttpResponse.json({ detail: "Version not found" }, { status: 404 });
+        await held;
+        return HttpResponse.json({ ...V1, canvas_data: canvasWithNode("n1") });
+      }),
+    );
+    answerRestore(() => HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }));
+    const loadCanvas = vi.fn<LoadCanvas>();
+    const { result } = renderPreview(loadCanvas);
+    act(() => result.current.startPreview(V1));
+    await waitFor(() => expect(fetches).toBe(1));
+
+    await act(async () => {
+      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+    });
+    expect(fetches).toBe(2);
+    expect(toastError.mock.calls).toEqual([["Version not found"]]);
+    expect(restores).toBe(0);
+
+    await act(async () => {
+      release();
+    });
+    await waitFor(() => expect(loadCanvas).toHaveBeenCalledTimes(1));
+    expect(toastError.mock.calls).toEqual([["Version not found"]]);
+    expect(result.current.mode).toBe("preview");
+    expect(result.current.previewVersion).toEqual(V1);
+  });
 });

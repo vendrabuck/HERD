@@ -52,7 +52,7 @@ const UNTIL_DISMISSED = { duration: Infinity };
 let templates: (typeof MINE | typeof OTHER)[] = [];
 let deletes: string[] = [];
 let listReads = 0;
-let deleteAnswer: () => Response;
+let deleteAnswer: () => Response | Promise<Response>;
 let client: QueryClient;
 
 // Every rejection Node reports as unhandled while a test runs.
@@ -95,7 +95,7 @@ beforeEach(() => {
       listReads += 1;
       return HttpResponse.json({ items: templates, total: templates.length, skip: 0, limit: 50 });
     }),
-    http.delete("/api/cabling/templates/:id", ({ params }) => {
+    http.delete("/api/cabling/templates/:id", async ({ params }) => {
       deletes.push(String(params.id));
       return deleteAnswer();
     }),
@@ -140,6 +140,32 @@ describe("TopologyTemplatesPage delete outcome (TOPO-UI-34)", () => {
     await waitFor(() => expect(screen.queryByRole("cell", { name: "Spine Leaf" })).not.toBeInTheDocument());
     expect(screen.queryByRole("dialog", { name: "Delete template?" })).not.toBeInTheDocument();
     expect(toastError).not.toHaveBeenCalled();
+    await noUnhandledRejection();
+  });
+
+  it("the confirmation stays open, its buttons waiting, until the server answers, and closes after", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    deleteAnswer = async () => {
+      await held;
+      return HttpResponse.json({ detail: "Not authorized to delete this template" }, { status: 403 });
+    };
+    renderPage();
+    await confirmDelete();
+    await waitFor(() => expect(deletes).toEqual(["tmpl-mine"]));
+    const dialog = screen.getByRole("dialog", { name: "Delete template?" });
+    expect(within(dialog).getByRole("button", { name: "Delete" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(toastError).not.toHaveBeenCalled();
+
+    await act(async () => {
+      release();
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Delete template?" })).not.toBeInTheDocument());
+    expect(errorToasts()).toEqual([{ text: "Not authorized to delete this template", options: undefined }]);
+    expect(screen.getByRole("cell", { name: "Spine Leaf" })).toBeInTheDocument();
     await noUnhandledRejection();
   });
 
@@ -204,8 +230,13 @@ describe("TopologyTemplatesPage delete outcome (TOPO-UI-34)", () => {
 
   it.each([
     ["a 500", () => new HttpResponse("Internal Server Error", { status: 500 })],
+    ["a gateway 502", () => new HttpResponse("Bad Gateway", { status: 502 })],
     ["a gateway 504", () => new HttpResponse("Gateway Timeout", { status: 504 })],
     ["a network error", () => HttpResponse.error()],
+    [
+      "an unreadable 2xx",
+      () => new HttpResponse("<!doctype html><title>x</title>", { status: 200, headers: { "Content-Type": "text/html" } }),
+    ],
   ])(
     "a delete with no usable answer (%s) says it may have happened, until dismissed, refetches the list, and leaves no unhandled rejection",
     async (_case, answer) => {

@@ -217,18 +217,24 @@ export function useForkVersionPreview({
       if (!reservationId) return;
       // The restore response carries no canvas payload (ForkVersionRestoreResult
       // is ForkCanvasUpdateResponse-shaped); the version's own canvas_data is
-      // immutable, so fetching (or reusing the cached) version detail gives the
+      // immutable, so the cached version detail, or a fetch of it, gives the
       // exact payload the restore just copied onto the draft.
       //
       // A failure is shown here or by the mutation's own `onError`, and never
       // passed on: the caller confirmed and moved on, so a rejection would
       // reach nobody. The draft and the view stay as they were.
+      //
+      // A version the cache does not hold is fetched outside the query cache:
+      // a failure recorded on the version's query would read as the open
+      // preview's or diff's own failed load, which exits the view with a toast
+      // of its own, and a restore clicked while that view's fetch of the same
+      // version is still out would share that fetch and its failure (issue
+      // #1765).
       let detail: ForkVersionDetail;
       try {
-        detail = await queryClient.fetchQuery({
-          queryKey: forkVersionKey(reservationId, version.id),
-          queryFn: () => fetchForkVersion(reservationId, version.id),
-        });
+        detail =
+          queryClient.getQueryData<ForkVersionDetail>(forkVersionKey(reservationId, version.id)) ??
+          (await fetchForkVersion(reservationId, version.id));
       } catch (err: unknown) {
         // The restore was never sent.
         toast.error(errorDetail(err, "Failed to restore version"));
