@@ -26,10 +26,10 @@ export function GroupDetailPage() {
   const { data: group } = groupQuery;
   // A move reads the group again without waiting for that read (issue
   // #1799), so the transfer list shows Loading after a move until that read
-  // lands: a moved user is never shown, or sent again, from the old member
+  // lands or fails (useReadAfterAction): a moved user is never shown, or sent again, from the old member
   // list. Any other read of the group (a window-focus refetch) leaves it as
   // it is.
-  const membersRead = useReadAfterAction(groupQuery);
+  const membersRead = useReadAfterAction(groupQuery, ["groups", id]);
   // Issue #1320: an existing group whose fetch failed renders no form, so a
   // save can never overwrite a group the page never loaded.
   const groupState = isNew ? "loaded" : loadState(groupQuery, undefined, isPlainObject);

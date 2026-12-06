@@ -39,11 +39,11 @@ export function DeviceGroupDetailPage() {
   const { data: group } = groupQuery;
   // A move reads the group again without waiting for that read (issue
   // #1799), so each transfer list shows Loading after its own move until that
-  // read lands: a moved item is never shown, or sent again, from the old
+  // read lands or fails (useReadAfterAction): a moved item is never shown, or sent again, from the old
   // group. Any other read of the group (a window-focus refetch, the other
   // list's move) leaves it as it is.
-  const devicesRead = useReadAfterAction(groupQuery);
-  const permissionsRead = useReadAfterAction(groupQuery);
+  const devicesRead = useReadAfterAction(groupQuery, ["deviceGroups", id], "devices");
+  const permissionsRead = useReadAfterAction(groupQuery, ["deviceGroups", id], "user groups");
   // Issue #1320: an existing device group whose fetch failed renders no form
   // and no Delete, so neither can act on a group the page never loaded.
   const groupState = isNew ? "loaded" : loadState(groupQuery, undefined, isPlainObject);

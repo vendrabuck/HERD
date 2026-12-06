@@ -21,9 +21,10 @@ export function UserManagementTable({ currentUserId, showRoleControls = true }: 
   const state = loadState(usersQuery, noItems);
   const setRole = useSetUserRole();
   // A role change reads the list again without waiting for that read (issue
-  // #1799), so after one the role buttons are held until that read lands: a
-  // role is never sent from the old row.
-  const listRead = useReadAfterAction(usersQuery);
+  // #1799), so after one the role buttons are held until that read lands or
+  // fails, also across leaving the page and coming back (useReadAfterAction):
+  // a role is never sent from the old row.
+  const listRead = useReadAfterAction(usersQuery, ["adminUsers"]);
   // The account whose Edit profile dialog is open (issue #1252), or null.
   const [editing, setEditing] = useState<User | null>(null);
 

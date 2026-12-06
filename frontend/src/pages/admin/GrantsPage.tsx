@@ -43,9 +43,10 @@ export function GrantsPage() {
     limit,
   );
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are held until it lands: a row the server
-  // already took is never acted on again from the old list.
-  const listRead = useReadAfterAction(grantsQuery);
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(grantsQuery, ["grants"]);
   const { data } = grantsQuery;
   const state = loadState(grantsQuery, noItems);
   const grants = data?.items ?? [];

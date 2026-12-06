@@ -1,6 +1,6 @@
 import { useState } from "react";
 import toast from "react-hot-toast";
-import { useDeleteWebhook, useSetWebhookActive, useWebhooks } from "@/api/webhooks";
+import { WEBHOOKS_KEY, useDeleteWebhook, useSetWebhookActive, useWebhooks } from "@/api/webhooks";
 import { RegisterWebhookDialog } from "@/components/admin/RegisterWebhookDialog";
 import { WebhookDeliveriesDialog } from "@/components/admin/WebhookDeliveriesDialog";
 import { WebhookName } from "@/components/admin/WebhookName";
@@ -38,9 +38,10 @@ export function WebhooksPage() {
   const webhooksQuery = useWebhooks();
   // A pause, a resume, or a delete reads the list again without waiting for
   // that read (issue #1799), so the rows' Pause, Resume, and Delete are held
-  // until it lands: a row the server already changed is never acted on again
-  // from the old list.
-  const listRead = useReadAfterAction(webhooksQuery);
+  // until it lands or fails, also across leaving the page and coming back
+  // (useReadAfterAction): a row the server already changed is never acted on
+  // again from the old list.
+  const listRead = useReadAfterAction(webhooksQuery, WEBHOOKS_KEY);
   const state = loadState(webhooksQuery, noEntries);
   const webhooks = webhooksQuery.data ?? [];
 

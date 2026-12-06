@@ -1,7 +1,7 @@
 import { useState } from "react";
 import toast from "react-hot-toast";
 import { useAllUsers } from "@/api/admin";
-import { useApiTokens, useRevokeApiToken } from "@/api/apiTokens";
+import { API_TOKENS_KEY, useApiTokens, useRevokeApiToken } from "@/api/apiTokens";
 import { CreateApiTokenDialog } from "@/components/admin/CreateApiTokenDialog";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -39,9 +39,10 @@ export function ApiTokensPage() {
   const callerRole = useAuthStore((s) => s.user?.role);
   const tokensQuery = useApiTokens();
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are held until it lands: a row the server
-  // already took is never acted on again from the old list.
-  const listRead = useReadAfterAction(tokensQuery);
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(tokensQuery, API_TOKENS_KEY);
   const state = loadState(tokensQuery, noEntries);
   const tokens = tokensQuery.data ?? [];
 

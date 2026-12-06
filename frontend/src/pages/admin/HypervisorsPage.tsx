@@ -48,9 +48,11 @@ export function HypervisorsPage() {
   const limit = 50;
   const hypervisorsQuery = usePaginatedHypervisors(skip, limit);
   // An edit or a delete reads the list again without waiting for that read
-  // (issue #1799), so the rows' Edit and Delete are held until it lands: a
-  // row the server already changed is never acted on again from the old list.
-  const listRead = useReadAfterAction(hypervisorsQuery);
+  // (issue #1799), so the rows' Edit and Delete are held until it lands or
+  // fails, also across leaving the page and coming back (useReadAfterAction):
+  // a row the server already changed is never acted on again from the old
+  // list.
+  const listRead = useReadAfterAction(hypervisorsQuery, ["hypervisors"]);
   const { data } = hypervisorsQuery;
   const state = loadState(hypervisorsQuery, noItems);
   const hypervisors = data?.items ?? [];

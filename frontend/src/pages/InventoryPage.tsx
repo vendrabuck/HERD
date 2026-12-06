@@ -8,6 +8,7 @@ import {
   useBulkDeleteDevices,
   useAllDeviceNames,
   deviceCabledCount,
+  DEVICE_LISTS_KEY,
 } from "@/api/inventory";
 import { BulkImportExport } from "@/components/ui/BulkImportExport";
 import { exportDevices, importDevices } from "@/api/bulk";
@@ -366,9 +367,10 @@ export function InventoryPage() {
   const { data, isLoading } = devicesQuery;
   // A bulk delete reads the list again without waiting for that read (issue
   // #1799), so after one that deleted a device Delete Selected is held until
-  // that read lands: a device the server already took is never sent again
-  // from the old list.
-  const listRead = useReadAfterAction(devicesQuery);
+  // that read lands or fails, also across leaving the page and coming back
+  // (useReadAfterAction): a device the server already took is never sent
+  // again from the old list.
+  const listRead = useReadAfterAction(devicesQuery, DEVICE_LISTS_KEY);
 
   const changeStatus = (value: string) => {
     const next = DEVICE_STATUSES.find((v) => v === value) ?? "";

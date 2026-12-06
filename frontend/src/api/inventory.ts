@@ -33,6 +33,9 @@ const deviceKeys = {
   detail: (id: string) => [...deviceKeys.details(), id] as const,
 };
 
+/** The key every device list is kept under: what a device action reads again (`useReadAfterAction`). */
+export const DEVICE_LISTS_KEY = deviceKeys.lists();
+
 async function fetchPaginatedDevices(
   filters?: DeviceFilters,
   skip = 0,

@@ -40,9 +40,10 @@ export function TopologyTemplatesPage() {
   const limit = 50;
   const templatesQuery = useTopologyTemplates(skip, limit);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are held until it lands: a row the server
-  // already took is never acted on again from the old list.
-  const listRead = useReadAfterAction(templatesQuery);
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(templatesQuery, ["topology-templates"]);
   const { data } = templatesQuery;
   const state = loadState(templatesQuery, noItems);
   const templates = data?.items ?? [];

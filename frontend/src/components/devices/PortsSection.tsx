@@ -27,9 +27,10 @@ const DELETE_ANSWER_LOST_TEXT =
 export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
   const portsQuery = usePorts(deviceId);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are held until it lands: a row the server
-  // already took is never acted on again from the old list.
-  const listRead = useReadAfterAction(portsQuery);
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(portsQuery, ["ports", deviceId]);
   const { data: ports } = portsQuery;
   const portsState = loadState(portsQuery, noEntries);
   const portTemplatesQuery = useTemplates("port");

@@ -70,9 +70,10 @@ export function LdapSyncPage() {
   const [mappingsSkip, setMappingsSkip] = useState(0);
   const mappingsQuery = usePaginatedMappings(mappingsSkip, limit);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are held until it lands: a row the server
-  // already took is never acted on again from the old list.
-  const listRead = useReadAfterAction(mappingsQuery);
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(mappingsQuery, ["ldap-sync", "mappings"]);
   const { data: mappingsPage, isLoading: mappingsLoading } = mappingsQuery;
   const mappingsState = loadState(mappingsQuery, noItems);
   const mappings = mappingsPage?.items ?? [];

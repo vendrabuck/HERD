@@ -2,7 +2,7 @@ import { http, HttpResponse } from "msw";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClientProvider, focusManager, type QueryClient } from "@tanstack/react-query";
-import { RouterProvider, createMemoryRouter } from "react-router-dom";
+import { Link, RouterProvider, createMemoryRouter } from "react-router-dom";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -27,12 +27,14 @@ import { server } from "../mocks/server";
 // The list pages' guard after their own action (issues #1782, #1799),
 // through real pages with their real hooks, only the network scripted:
 // `useReadAfterAction` holds a row's actions from the page's own success
-// until the read that success started has landed, and at no other time. A
-// window-focus refetch, a page change, and an invalidation by another
-// component leave the actions as they are (and focus where it is); the read
-// after a success holds them (aria-disabled, so a held control keeps focus,
-// and its click or Enter does nothing) until it lands; a failed read lets
-// them go and the page shows its load error.
+// until the read that success started has landed or failed, also across
+// leaving the page and coming back, and at no other time. Before any
+// success, a window-focus refetch, a page change, and an invalidation by
+// another component leave the actions as they are (and focus where it is),
+// and so does a page change after the read has landed; the read after a
+// success holds them (aria-disabled, so a held control keeps focus, and its
+// click or Enter does nothing) until it lands; a failed read lets them go,
+// the page shows its load error, and a later read holds nothing.
 
 const NOW = "2026-01-01T00:00:00Z";
 
@@ -291,6 +293,156 @@ describe("a list page holds its row actions only for the read its own success st
     expectFree(within(row("Edge Cluster")).getByRole("button", { name: "Edit" }));
     fireEvent.click(within(row("Edge Cluster")).getByRole("button", { name: "Delete" }));
     expect(await screen.findByRole("dialog", { name: "Delete Hypervisor" })).toBeInTheDocument();
+  });
+
+  it("after the failed read, a later read holds nothing while it is out and replaces the rows when it lands", async () => {
+    await shown();
+    hold();
+    failHeldRead = true;
+    fireEvent.click(within(row("Lab Cluster")).getByRole("button", { name: "Delete" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Delete Hypervisor" })).getByRole("button", { name: "Delete" }),
+    );
+    await waitFor(() => expect(reads).toBe(2));
+    act(() => releaseHeld());
+    expect(await screen.findByText(/Could not refresh hypervisors\./)).toBeInTheDocument();
+    failHeldRead = false;
+    hold();
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await waitFor(() => expect(reads).toBe(3));
+    // The old rows are still shown while that read is out, and nothing holds them.
+    expectFree(within(row("Lab Cluster")).getByRole("button", { name: "Delete" }));
+    expectFree(within(row("Edge Cluster")).getByRole("button", { name: "Edit" }));
+    act(() => releaseHeld());
+    await waitFor(() => expect(screen.queryByText("Lab Cluster")).not.toBeInTheDocument());
+    expect(screen.queryByText(/Could not refresh hypervisors\./)).not.toBeInTheDocument();
+    expectFree(within(row("Edge Cluster")).getByRole("button", { name: "Delete" }));
+    expect(deletes).toEqual(["hv-1"]);
+  });
+
+  /** The page beside a link away, and a page with a link back: a route change unmounts it. */
+  function mountWithElsewhere(): QueryClient {
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/admin/hypervisors",
+          element: (
+            <>
+              <Link to="/elsewhere">Away</Link>
+              <HypervisorsPage />
+            </>
+          ),
+        },
+        { path: "/elsewhere", element: <Link to="/admin/hypervisors">Back</Link> },
+      ],
+      { initialEntries: ["/admin/hypervisors"] },
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    return client;
+  }
+
+  it("leaving the page and coming back before the delete's read lands shows the old rows held: the second DELETE is never sent", async () => {
+    const client = mountWithElsewhere();
+    await screen.findByText("Edge Cluster");
+    hold();
+    fireEvent.click(within(row("Lab Cluster")).getByRole("button", { name: "Delete" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Delete Hypervisor" })).getByRole("button", { name: "Delete" }),
+    );
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Hypervisor deleted"));
+    await waitFor(() => expect(reads).toBe(2));
+    fireEvent.click(screen.getByRole("link", { name: "Away" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Back" }));
+    await screen.findByText("Lab Cluster");
+    // The read the delete started is still out; the remounted page shows the cached rows.
+    expect(client.isFetching()).toBeGreaterThan(0);
+    const stale = within(row("Lab Cluster")).getByRole("button", { name: "Delete" });
+    expectHeld(stale);
+    expectHeld(within(row("Edge Cluster")).getByRole("button", { name: "Edit" }));
+    fireEvent.click(stale);
+    expect(screen.queryByRole("dialog", { name: "Delete Hypervisor" })).not.toBeInTheDocument();
+    act(() => releaseHeld());
+    await waitFor(() => expect(screen.queryByText("Lab Cluster")).not.toBeInTheDocument());
+    expectFree(within(row("Edge Cluster")).getByRole("button", { name: "Delete" }));
+    expect(deletes).toEqual(["hv-1"]);
+  });
+
+  it("leaving the page while the DELETE is out: when it is taken, the page shown again holds the old rows until its read lands", async () => {
+    let answerDelete: () => void = () => {};
+    server.use(
+      http.delete("/api/inventory/hypervisors/:id", ({ params }) => {
+        deletes.push(String(params.id));
+        return new Promise<Response>((resolve) => {
+          answerDelete = () => {
+            stored = stored.filter((h) => h.id !== params.id);
+            resolve(new HttpResponse(null, { status: 204 }));
+          };
+        });
+      }),
+    );
+    const client = mountWithElsewhere();
+    await screen.findByText("Edge Cluster");
+    fireEvent.click(within(row("Lab Cluster")).getByRole("button", { name: "Delete" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Delete Hypervisor" })).getByRole("button", { name: "Delete" }),
+    );
+    await waitFor(() => expect(deletes).toEqual(["hv-1"]));
+    fireEvent.click(screen.getByRole("link", { name: "Away" }));
+    await screen.findByRole("link", { name: "Back" });
+    act(() => answerDelete());
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Hypervisor deleted"));
+    // No list was shown, so nothing was read again.
+    expect(reads).toBe(1);
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    hold();
+    fireEvent.click(screen.getByRole("link", { name: "Back" }));
+    await screen.findByText("Lab Cluster");
+    await waitFor(() => expect(reads).toBe(2));
+    const stale = within(row("Lab Cluster")).getByRole("button", { name: "Delete" });
+    expectHeld(stale);
+    fireEvent.click(stale);
+    expect(screen.queryByRole("dialog", { name: "Delete Hypervisor" })).not.toBeInTheDocument();
+    act(() => releaseHeld());
+    await waitFor(() => expect(screen.queryByText("Lab Cluster")).not.toBeInTheDocument());
+    expectFree(within(row("Edge Cluster")).getByRole("button", { name: "Delete" }));
+    expect(deletes).toEqual(["hv-1"]);
+  });
+
+  it("after the read a delete started has landed, a page change holds nothing while the next page is read", async () => {
+    // 52 hypervisors: two pages, before the delete and after it.
+    stored = Array.from({ length: 52 }, (_, i) => hypervisor(`hv-${i + 1}`, `Cluster ${i + 1}`));
+    server.use(
+      listRead("/api/inventory/hypervisors", (url) =>
+        url.searchParams.get("skip") === "50"
+          ? page(stored.slice(50), stored.length)
+          : page(stored.slice(0, 50), stored.length),
+      ),
+    );
+    const client = mount(<HypervisorsPage />, "/admin/hypervisors");
+    await screen.findByText("Cluster 1");
+    fireEvent.click(within(row("Cluster 2")).getByRole("button", { name: "Delete" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Delete Hypervisor" })).getByRole("button", { name: "Delete" }),
+    );
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Hypervisor deleted"));
+    await waitFor(() => expect(screen.queryByText("Cluster 2")).not.toBeInTheDocument());
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expectFree(within(row("Cluster 1")).getByRole("button", { name: "Delete" }));
+    const before = reads;
+    hold();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await waitFor(() => expect(reads).toBe(before + 1));
+    // The first page is still shown while the next one is read; nothing holds it.
+    expectFree(within(row("Cluster 1")).getByRole("button", { name: "Delete" }));
+    expectFree(within(row("Cluster 1")).getByRole("button", { name: "Edit" }));
   });
 });
 

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import toast from "react-hot-toast";
 import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
-import { useDeleteSecret, useRotateSecretKeys, useSecrets } from "@/api/secrets";
+import { SECRETS_KEY, useDeleteSecret, useRotateSecretKeys, useSecrets } from "@/api/secrets";
 import { CreateSecretDialog } from "@/components/admin/CreateSecretDialog";
 import { EditSecretDialog } from "@/components/admin/EditSecretDialog";
 import { SecretName } from "@/components/admin/SecretName";
@@ -57,9 +57,11 @@ function inUseText(secret: SecretSummary, hypervisors: string[]): string {
 export function SecretsPage() {
   const secretsQuery = useSecrets();
   // An edit or a delete reads the list again without waiting for that read
-  // (issue #1799), so the rows' Edit and Delete are held until it lands: a
-  // row the server already changed is never acted on again from the old list.
-  const listRead = useReadAfterAction(secretsQuery);
+  // (issue #1799), so the rows' Edit and Delete are held until it lands or
+  // fails, also across leaving the page and coming back (useReadAfterAction):
+  // a row the server already changed is never acted on again from the old
+  // list.
+  const listRead = useReadAfterAction(secretsQuery, SECRETS_KEY);
   const state = loadState(secretsQuery, noAdminSecrets);
   const secrets = state === "loaded" ? adminSecrets(secretsQuery.data ?? []) : [];
 

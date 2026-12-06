@@ -105,7 +105,7 @@ function TopologyRow({
   onToggleSelected: () => void;
   /** Set after a bulk delete refused this row: the server's reason, or null when unknown. */
   failure: string | null | undefined;
-  /** Holds Clone and Delete while the list read a delete started is out (`useReadAfterAction`). */
+  /** Holds Clone and Delete after a delete until the list read after it lands or fails (`useReadAfterAction`). */
   hold: ReadAfterAction["hold"];
 }) {
   const navigate = useNavigate();
@@ -266,9 +266,10 @@ export function TopologyPage() {
   const { data } = topologiesQuery;
   // A delete reads the list again without waiting for that read (issue
   // #1799), so after one that deleted a topology the rows' Clone and Delete
-  // and Delete selected are held until that read lands: a topology the server
-  // already took is never acted on again from the old list.
-  const listRead = useReadAfterAction(topologiesQuery);
+  // and Delete selected are held until that read lands or fails, also across
+  // leaving the page and coming back (useReadAfterAction): a topology the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(topologiesQuery, ["topologies"]);
   const state = loadState(topologiesQuery, noItems);
   const topologies = data?.items;
   const total = data?.total ?? 0;

@@ -19,9 +19,10 @@ export function DeviceGroupsPage() {
   const limit = 50;
   const groupsQuery = usePaginatedDeviceGroups(skip, limit);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are held until it lands: a row the server
-  // already took is never acted on again from the old list.
-  const listRead = useReadAfterAction(groupsQuery);
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(groupsQuery, ["deviceGroups"]);
   const { data } = groupsQuery;
   const state = loadState(groupsQuery, noItems);
   const groups = data?.items ?? [];

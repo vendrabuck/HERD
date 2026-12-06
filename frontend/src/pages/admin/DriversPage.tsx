@@ -40,9 +40,10 @@ export function DriversPage() {
   const limit = 50;
   const driversQuery = usePaginatedDrivers(skip, limit);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are held until it lands: a row the server
-  // already took is never acted on again from the old list.
-  const listRead = useReadAfterAction(driversQuery);
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(driversQuery, ["drivers"]);
   const { data } = driversQuery;
   const state = loadState(driversQuery, noItems);
   const drivers = data?.items ?? [];
