@@ -33,7 +33,7 @@ from app.database import Base, get_db
 from app.main import app
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.routers import webhooks as webhooks_mod
-from app.schemas.webhook import WebhookCreate
+from app.schemas.webhook import WebhookCreate, WebhookUpdate
 from app.services import delivery as delivery_mod
 from app.services import nats_consumer, signing_keys
 from app.services.delivery import KEY_UNAVAILABLE, Target, deliver_one
@@ -172,25 +172,28 @@ def _install_fake_post(monkeypatch, status_code=200):
     return calls
 
 
-async def _target_with_key(session_factory, key_id, subscription_id=None) -> Target:
+async def _target_with_key(
+    session_factory, key_id, subscription_id=None, *, is_active=True
+) -> Target:
     async with session_factory() as s:
         sub = WebhookSubscription(
             id=subscription_id or uuid.uuid4(),
             target_url="https://recv.example/hook",
             event_types=["reservation.created"],
             signing_key_id=key_id,
+            is_active=is_active,
         )
         s.add(sub)
         await s.commit()
         return Target(id=sub.id, target_url=sub.target_url, signing_key_id=sub.signing_key_id)
 
 
-async def _keyed_target(session_factory, fake, value: str) -> Target:
+async def _keyed_target(session_factory, fake, value: str, *, is_active=True) -> Target:
     """A subscription whose key `value` is stored in the fake under the
     subscription's own key name, as a registration stores it."""
     subscription_id = uuid.uuid4()
     return await _target_with_key(
-        session_factory, fake.put(value, subscription_id), subscription_id
+        session_factory, fake.put(value, subscription_id), subscription_id, is_active=is_active
     )
 
 
@@ -1265,13 +1268,43 @@ async def _event(session_factory, event_id: str) -> _Msg:
     return msg
 
 
+# Every unfinished-delete case runs from a subscription that was active and from one
+# that was paused: the mark, and the refused resume, must hold for both. A paused row
+# left unmarked by a lost answer would be keyless and resumable, and a resume of it
+# would make it live without a key.
+WAS_ACTIVE = pytest.mark.parametrize("was_active", [True, False], ids=["active", "paused"])
+
+
+async def _resume_is_refused_and_changes_nothing(session_factory, subscription_id, was_active):
+    """A resume of the marked row answers 409 and leaves the row as it was in the
+    database: still marked, and still paused when it was paused."""
+    async with session_factory() as db:
+        with pytest.raises(HTTPException) as caught:
+            await webhooks_mod.update_webhook(
+                subscription_id, WebhookUpdate(is_active=True), {"role": "admin"}, db
+            )
+    assert (caught.value.status_code, caught.value.detail) == (409, DELETE_PENDING)
+    async with session_factory() as s:
+        row = await s.get(WebhookSubscription, subscription_id)
+    assert (row.is_active, row.delete_pending) == (was_active, True)
+
+
+@WAS_ACTIVE
 @pytest.mark.parametrize(
     ("arrange", "status", "detail", "key_kept"),
     [case[1:] for case in UNFINISHED_DELETES],
     ids=[case[0] for case in UNFINISHED_DELETES],
 )
 async def test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes(
-    session_factory, fake_secrets, monkeypatch, caplog, arrange, status, detail, key_kept
+    session_factory,
+    fake_secrets,
+    monkeypatch,
+    caplog,
+    arrange,
+    status,
+    detail,
+    key_kept,
+    was_active,
 ):
     posts = _install_fake_post(monkeypatch)
     token = _admin_token()
@@ -1279,6 +1312,11 @@ async def test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_secon
     async with _client(session_factory) as c:
         created = (await _register(c, token, secret=KEY)).json()
         assert created["delete_pending"] is False
+        if not was_active:
+            paused = await c.patch(
+                f"/webhooks/{created['id']}", json={"is_active": False}, headers=headers
+            )
+            assert (paused.status_code, paused.json()["is_active"]) == (200, False)
         [sub] = await _subscriptions(session_factory)
         arrange(fake_secrets, monkeypatch, sub.signing_key_id)
         caplog.set_level(logging.DEBUG)
@@ -1286,7 +1324,10 @@ async def test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_secon
         refused = await c.delete(f"/webhooks/{sub.id}", headers=headers)
         key_after = sub.signing_key_id in fake_secrets.data
         listed = await c.get("/webhooks", headers=headers)
+        single = await c.get(f"/webhooks/{sub.id}", headers=headers)
         resumed = await c.patch(f"/webhooks/{sub.id}", json={"is_active": True}, headers=headers)
+        async with session_factory() as s:
+            after_resume = await s.get(WebhookSubscription, sub.id)
         fake_secrets.calls.clear()
         await _event(session_factory, "evt-after-the-refused-delete")
         secrets_calls_for_the_event = list(fake_secrets.calls)
@@ -1296,13 +1337,18 @@ async def test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_secon
         again = await c.delete(f"/webhooks/{sub.id}", headers=headers)
 
     assert (refused.status_code, refused.json()) == (status, {"detail": detail})
-    # The row is kept, still active as the admin left it, and marked; the list says so.
+    # The row is kept, active or paused as the admin left it, and marked; the list
+    # and the single read say so.
     [row] = listed.json()
-    assert (row["id"], row["is_active"], row["delete_pending"]) == (str(sub.id), True, True)
+    assert (row["id"], row["is_active"], row["delete_pending"]) == (str(sub.id), was_active, True)
+    assert single.status_code == 200
+    assert (single.json()["is_active"], single.json()["delete_pending"]) == (was_active, True)
     # The key survived exactly when the secrets service did not act on the request.
     assert key_after is key_kept
-    # A resume cannot make it live again while its key may be gone.
+    # A resume cannot make it live again while its key may be gone, and the refusal
+    # changes nothing in the database: a paused row stays paused.
     assert (resumed.status_code, resumed.json()) == (409, {"detail": DELETE_PENDING})
+    assert (after_resume.is_active, after_resume.delete_pending) == (was_active, True)
     # The next event is not delivered to it: no key read, no POST, no ledger row.
     assert posts == []
     assert secrets_calls_for_the_event == []
@@ -1317,14 +1363,16 @@ async def test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_secon
     assert not [r.name for r in caplog.records if "upstream text" in formatter.format(r)]
 
 
+@WAS_ACTIVE
 async def test_a_refusal_after_an_unconfirmed_removal_never_makes_the_row_live_again(
-    session_factory, fake_secrets, monkeypatch
+    session_factory, fake_secrets, monkeypatch, was_active
 ):
     """The mark is forward-only. A first delete removes the key but its answer is
     lost; a second is refused before the secrets service acts (here a 403). Were a
-    refusal to clear the mark, the row would receive events with its key gone."""
+    refusal to clear the mark, the row would receive events with its key gone, or,
+    when paused, could be resumed without its key."""
     posts = _install_fake_post(monkeypatch)
-    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    target = await _keyed_target(session_factory, fake_secrets, KEY, is_active=was_active)
     monkeypatch.setattr(
         signing_keys,
         "call_service",
@@ -1345,6 +1393,7 @@ async def test_a_refusal_after_an_unconfirmed_removal_never_makes_the_row_live_a
 
     [second] = await _subscriptions(session_factory)
     assert second.delete_started_at == first.delete_started_at is not None
+    await _resume_is_refused_and_changes_nothing(session_factory, target.id, was_active)
     await _event(session_factory, "evt-after-two-attempts")
     assert posts == []
     assert await _rows(session_factory, target.id) == []
@@ -1367,13 +1416,15 @@ class _CommitFailsAt:
         await self.real()
 
 
+@WAS_ACTIVE
 async def test_a_mark_that_cannot_be_committed_sends_nothing_and_leaves_the_row_live(
-    session_factory, fake_secrets, monkeypatch
+    session_factory, fake_secrets, monkeypatch, was_active
 ):
     """The first write fails: the key is not touched, so the row stays as it was,
-    live with its key, and delivering to it still works."""
+    live with its key (a paused one can still be resumed), and delivering to it
+    still works."""
     posts = _install_fake_post(monkeypatch)
-    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    target = await _keyed_target(session_factory, fake_secrets, KEY, is_active=was_active)
     async with session_factory() as db:
         _CommitFailsAt(db, 1)
         with pytest.raises(ConnectionResetError):
@@ -1382,19 +1433,26 @@ async def test_a_mark_that_cannot_be_committed_sends_nothing_and_leaves_the_row_
     assert fake_secrets.calls == []
     assert list(fake_secrets.data) == [target.signing_key_id]
     [sub] = await _subscriptions(session_factory)
-    assert sub.delete_pending is False
+    assert (sub.is_active, sub.delete_pending) == (was_active, False)
+    if not was_active:
+        async with session_factory() as db:
+            resumed = await webhooks_mod.update_webhook(
+                target.id, WebhookUpdate(is_active=True), {"role": "admin"}, db
+            )
+        assert resumed.is_active is True
     msg = await _event(session_factory, "evt-after-the-failed-mark")
     assert [p["headers"][WEBHOOK_SIGNATURE_HEADER] for p in posts] == [sign_body(msg.data, KEY)]
 
 
+@WAS_ACTIVE
 async def test_a_row_that_cannot_be_deleted_after_its_key_went_stays_marked_until_deleted_again(
-    session_factory, fake_secrets, monkeypatch
+    session_factory, fake_secrets, monkeypatch, was_active
 ):
     """The third write fails after the key was removed: the row is kept, marked,
-    and receives nothing; the next delete reads the secrets service's not-found as
-    removed and deletes the row."""
+    not resumable, and receives nothing; the next delete reads the secrets
+    service's not-found as removed and deletes the row."""
     posts = _install_fake_post(monkeypatch)
-    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    target = await _keyed_target(session_factory, fake_secrets, KEY, is_active=was_active)
     async with session_factory() as db:
         _CommitFailsAt(db, 2)
         with pytest.raises(ConnectionResetError):
@@ -1403,6 +1461,7 @@ async def test_a_row_that_cannot_be_deleted_after_its_key_went_stays_marked_unti
     assert fake_secrets.data == {}
     [sub] = await _subscriptions(session_factory)
     assert sub.delete_pending is True
+    await _resume_is_refused_and_changes_nothing(session_factory, target.id, was_active)
     await _event(session_factory, "evt-after-the-failed-row-delete")
     assert posts == []
 
@@ -1412,14 +1471,15 @@ async def test_a_row_that_cannot_be_deleted_after_its_key_went_stays_marked_unti
     assert await _subscriptions(session_factory) == []
 
 
+@WAS_ACTIVE
 async def test_a_delete_cancelled_after_the_key_went_stays_marked_until_deleted_again(
-    session_factory, fake_secrets, monkeypatch
+    session_factory, fake_secrets, monkeypatch, was_active
 ):
     """The request stops between the key's removal and the row's (a cancellation
-    stands in for the process stopping): the row is kept, marked, and receives
-    nothing, and the next delete finishes it."""
+    stands in for the process stopping): the row is kept, marked, not resumable,
+    and receives nothing, and the next delete finishes it."""
     posts = _install_fake_post(monkeypatch)
-    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    target = await _keyed_target(session_factory, fake_secrets, KEY, is_active=was_active)
     removed = asyncio.Event()
 
     async def _remove_then_hang(*args, **kwargs):
@@ -1439,6 +1499,7 @@ async def test_a_delete_cancelled_after_the_key_went_stays_marked_until_deleted_
     assert fake_secrets.data == {}
     [sub] = await _subscriptions(session_factory)
     assert sub.delete_pending is True
+    await _resume_is_refused_and_changes_nothing(session_factory, target.id, was_active)
     await _event(session_factory, "evt-after-the-cancelled-delete")
     assert posts == []
 
@@ -1447,6 +1508,124 @@ async def test_a_delete_cancelled_after_the_key_went_stays_marked_until_deleted_
         resp = await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
     assert resp.status_code == 204
     assert await _subscriptions(session_factory) == []
+
+
+IN_FLIGHT_BODY = b'{"event":"reservation.created"}'
+
+
+@pytest.mark.parametrize(
+    ("arrange", "key_kept", "outcome", "ledger", "posts_sent"),
+    [
+        (
+            lambda f, m: m.setattr(
+                signing_keys, "call_service", _after_the_secrets_service_acts(f, httpx.ReadTimeout)
+            ),
+            False,
+            "failed",
+            [("failed", "signing key not found")],
+            0,
+        ),
+        (
+            lambda f, m: f.answer.__setitem__("DELETE", (403, None)),
+            True,
+            "delivered",
+            [("delivered", None)],
+            1,
+        ),
+    ],
+    ids=["key-removed-answer-lost", "key-kept-delete-refused"],
+)
+async def test_a_fan_out_loaded_before_the_mark_finishes_its_delivery_to_the_marked_row(
+    session_factory,
+    fake_secrets,
+    monkeypatch,
+    caplog,
+    arrange,
+    key_kept,
+    outcome,
+    ledger,
+    posts_sent,
+):
+    """INTEG-HOOK-11 and INTEG-HOOK-25: the mark binds when a fan-out loads its
+    targets, as a pause does. A fan-out that loaded the subscription before the
+    delete committed its mark is not interrupted: its delivery finishes without an
+    error, and records `signing key not found` when the delete removed the key
+    first (its answer lost here), or signs and POSTs when the key is still there.
+    A fan-out loaded after the mark leaves the row out. No record holds the key."""
+    posts = _install_fake_post(monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    [loaded] = await delivery_mod.load_matching_targets(session_factory, "reservation.created")
+    assert loaded.id == target.id
+
+    arrange(fake_secrets, monkeypatch)
+    async with session_factory() as db:
+        with pytest.raises(HTTPException) as caught:
+            await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
+    assert caught.value.status_code == 503
+    [sub] = await _subscriptions(session_factory)
+    assert sub.delete_pending is True
+    assert (target.signing_key_id in fake_secrets.data) is key_kept
+    assert await delivery_mod.load_matching_targets(session_factory, "reservation.created") == []
+
+    result = await _deliver(session_factory, loaded, event_id="evt-loaded-before-the-mark")
+
+    assert result == outcome
+    assert [(r.status, r.last_error) for r in await _rows(session_factory, target.id)] == ledger
+    assert [p["headers"][WEBHOOK_SIGNATURE_HEADER] for p in posts] == [
+        sign_body(IN_FLIGHT_BODY, KEY)
+    ] * posts_sent
+    formatter = JSONFormatter("integration")
+    assert not [r.name for r in caplog.records if KEY in formatter.format(r)]
+
+
+async def test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged(
+    session_factory, fake_secrets, monkeypatch, caplog
+):
+    """INTEG-HOOK-6 and INTEG-HOOK-9: pausing a subscription whose delete did not
+    finish is allowed, and its answer, like the single read, carries
+    `delete_pending`; a resume of it is refused with 409, logged with action
+    `webhook_resume_refused`, and leaves it paused."""
+    token = _admin_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    async with _client(session_factory) as c:
+        created = (await _register(c, token, secret=KEY)).json()
+        monkeypatch.setattr(
+            signing_keys,
+            "call_service",
+            _after_the_secrets_service_acts(fake_secrets, httpx.ReadTimeout),
+        )
+        refused = await c.delete(f"/webhooks/{created['id']}", headers=headers)
+        caplog.set_level(logging.DEBUG)
+        caplog.clear()
+        paused = await c.patch(
+            f"/webhooks/{created['id']}", json={"is_active": False}, headers=headers
+        )
+        single = await c.get(f"/webhooks/{created['id']}", headers=headers)
+        resumed = await c.patch(
+            f"/webhooks/{created['id']}", json={"is_active": True}, headers=headers
+        )
+
+    assert refused.status_code == 503
+    assert paused.status_code == 200
+    assert (paused.json()["id"], paused.json()["is_active"], paused.json()["delete_pending"]) == (
+        created["id"],
+        False,
+        True,
+    )
+    assert single.status_code == 200
+    assert (single.json()["is_active"], single.json()["delete_pending"]) == (False, True)
+    assert (resumed.status_code, resumed.json()) == (409, {"detail": DELETE_PENDING})
+    actions = [
+        getattr(r, "action", None) for r in caplog.records if r.name == "app.routers.webhooks"
+    ]
+    assert actions == ["webhook_active_changed", "webhook_resume_refused"]
+    [refusal] = [
+        r for r in caplog.records if getattr(r, "action", None) == "webhook_resume_refused"
+    ]
+    assert (refusal.levelname, refusal.webhook_id) == ("WARNING", created["id"])
+    [row] = await _subscriptions(session_factory)
+    assert (row.is_active, row.delete_pending) == (False, True)
 
 
 async def test_a_live_row_whose_key_is_already_gone_is_recorded_failed_and_deleted_on_request(

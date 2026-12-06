@@ -348,13 +348,17 @@ Other subscription endpoints (all admin):
   key before signing keys became service-managed, or while inventory still ran an
   older release during that upgrade), the answer is `409` with `{"detail": "The
   signing key of this subscription is in use elsewhere in the secrets service;
-  release it there first, then delete the subscription again"}`. When the secrets
-  service cannot remove the key for any other reason, the answer is `503`
-  `Secrets service unavailable`. Either way the subscription is kept with
-  `delete_pending` true: it receives no events from then on and cannot be resumed,
-  and its key may already be gone (a timeout or a lost answer does not say whether
-  the secrets service removed it). Send the `DELETE` again to finish; it is safe to
-  repeat. To stop deliveries but keep the record of what failed, pause it instead.
+  release it there first, then delete the subscription again"}`; the hypervisor
+  keeps it until it is pointed at another secret or deleted (see
+  `docs/TROUBLESHOOTING.md`). When the secrets service cannot remove the key for any
+  other reason, the answer is `503` `Secrets service unavailable`. Either way the subscription is kept with
+  `delete_pending` true: it receives no event handled after the delete began and
+  cannot be resumed, and its key may already be gone (a timeout or a lost answer
+  does not say whether the secrets service removed it). A delivery already under
+  way when the delete began finishes and is recorded, as `failed` with `signing key
+  not found` if the key is gone by then. Send the `DELETE` again to finish; it is
+  safe to repeat. To stop deliveries but keep the record of what failed, pause it
+  instead.
 - `GET /api/v1/webhooks/{id}/deliveries`: the delivery ledger for a subscription
   (see Delivery semantics).
 

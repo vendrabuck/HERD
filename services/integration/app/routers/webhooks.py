@@ -317,12 +317,15 @@ async def delete_webhook(
 
     Three writes, in this order (issue #1771). First the row's
     `delete_started_at` is set and committed, unless an earlier attempt set it:
-    from then on the subscription receives no event and a resume is refused, and
-    nothing clears the mark. Second the key is removed from the secrets service
-    (issue #1106), through the internal route with INTERNAL_API_TOKEN as the
-    service that manages it (issue #1650); a key the secrets service no longer has
-    (its 404 `Secret not found`, and no other 404) counts as removed. Third the row
-    is deleted, its ledger with it.
+    from then on the subscription is left out of every event whose targets are
+    loaded after the commit, a resume is refused, and nothing clears the mark. A
+    fan-out that loaded it earlier is not interrupted: that delivery finishes, and
+    records `signing key not found` if the key is gone when it reads it. Second
+    the key is removed from the secrets service (issue #1106), through the
+    internal route with INTERNAL_API_TOKEN as the service that manages it (issue
+    #1650); a key the secrets service no longer has (its 404 `Secret not found`,
+    and no other 404) counts as removed. Third the row is deleted, its ledger
+    with it.
 
     When the secrets service refuses because a hypervisor references the key (its
     409 `secret_in_use`, OPS-SECRET-13), the answer is 409 with fixed wording; when
@@ -335,20 +338,25 @@ async def delete_webhook(
     the first write, the row is kept with its mark, and its key may or may not
     still exist (a timed-out or lost answer does not say whether the secrets
     service removed it). The row is never deleted while its key may still exist,
-    and a row whose key may be gone never receives an event. Deleting it again
-    repairs it: the key's removal is safe to repeat, since a key already removed
-    answers `Secret not found`, which counts as removed."""
+    and no event whose targets are loaded after the mark is delivered to it.
+    Deleting it again repairs it: the key's removal is safe to repeat, since a
+    key already removed answers `Secret not found`, which counts as removed. When
+    the secrets service keeps refusing with 409 `secret_in_use`, a hypervisor in
+    inventory uses the key as its credential; the row stays marked until that
+    hypervisor is pointed at another secret or deleted (docs/TROUBLESHOOTING.md)."""
     sub = await db.get(WebhookSubscription, webhook_id)
     if sub is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
     key_id = sub.signing_key_id
     if key_id is not None:
         # Write 1 of 3, committed before the key is touched: from here the row
-        # receives no event and cannot be resumed, so whatever happens next (an
-        # answer lost, a refusal, a stop before write 3) never leaves a
-        # subscription that delivers without its key. Forward-only: kept from the
-        # first attempt and never cleared, so no attempt's outcome can make a row
-        # live again while another attempt may have removed its key.
+        # is left out of every fan-out that loads its targets after this commit
+        # and cannot be resumed, so whatever happens next (an answer lost, a
+        # refusal, a stop before write 3) never leaves a subscription that goes
+        # on delivering without its key; a fan-out loaded before it finishes
+        # (INTEG-HOOK-25). Forward-only: kept from the first attempt and never
+        # cleared, so no attempt's outcome can make a row live again while
+        # another attempt may have removed its key.
         if sub.delete_started_at is None:
             sub.delete_started_at = datetime.now(timezone.utc)
             await db.commit()

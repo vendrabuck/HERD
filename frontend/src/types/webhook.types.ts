@@ -12,7 +12,8 @@ export interface Webhook {
   created_at: string;
   /**
    * A delete began and did not finish, so the signing key may be gone: the
-   * webhook receives no event and cannot be resumed, and deleting it again
+   * webhook is left out of every event handled after the mark (one already
+   * being delivered finishes) and cannot be resumed, and deleting it again
    * finishes the delete (INTEG-HOOK-25).
    */
   delete_pending: boolean;

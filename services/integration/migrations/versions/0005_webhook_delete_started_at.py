@@ -4,13 +4,22 @@ The delete route removes the signing key from the secrets service and then the r
 When the key's removal is not confirmed (the answer was lost, or the process stopped
 between the two writes), the key may be gone while the row stays. This revision adds
 the nullable `delete_started_at`, which the route commits before it asks for the
-key's removal; a row with it set receives no event and cannot be resumed, so it is
-never delivered to without its key, and deleting it again finishes the delete.
+key's removal; a row with it set is left out of every event whose targets are loaded
+after the mark commits and cannot be resumed, so no later event is delivered to it
+without its key (a fan-out that loaded it earlier finishes), and deleting it again
+finishes the delete.
 
 The upgrade adds the column, null on every existing row, and changes no row. The
 downgrade pauses every row whose delete had begun (`is_active` false), so the older
 release, which does not read the column, does not deliver to a row whose key may be
 gone, and then drops the column.
+
+A downgrade followed by an upgrade does not restore the mark: the dropped column takes
+it away, so such a row comes back paused with `delete_started_at` null, and a resume
+of it is allowed although its key may be gone. Delete such a row rather than resume
+it. The downgrade keeps the row's `signing_key_id` on purpose: clearing it would make
+the upgraded release refuse the resume, but its delete would then skip the key and
+leave it in the secrets service if it still exists.
 
 Revision ID: 0005
 Revises: 0004

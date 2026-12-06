@@ -7,7 +7,7 @@ import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
  * A failed delete or revoke on an admin list page (the Secrets page's delete,
  * the API Tokens page's revoke, the Webhooks page's delete). The shared
  * outcome rule (`mayHaveBeenCreated`) holds for each of those routes: each
- * answers its 4xx and its 503 with the item still listed (a webhook whose key the
+ * answers its 4xx and its 503 without removing the item (a webhook whose key the
  * secrets service did not confirm removed then shows Delete unfinished until a
  * delete finishes, INTEG-HOOK-25), so a refusal shows the
  * service's text (`fallback` when it has none); any other failure (no answer,
