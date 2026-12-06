@@ -88,10 +88,14 @@ the services rename the setting to (`SECRET_KEY` for `AUTH_SECRET_KEY`). The ser
 read a key into the setting of its lower-cased name and the last key of a name wins, so
 such a key can be what a service runs with in place of the value the page would show.
 The config service refuses a second spelling by name, whatever its value, including the
-few no service reads (a case variant of `POSTGRES_USER`, `POSTGRES_PASSWORD`, or
-`POSTGRES_DB`, or of `AUTH_SECRET_KEY` and the other three renamed settings), so the
-file keeps one spelling of each setting (OPS-CONFIG-35 in
-[specs/operations-and-observability.md](specs/operations-and-observability.md)).
+few no service reads (a case variant of `AUTH_SECRET_KEY` and the other three renamed
+settings), so the file keeps one spelling of each setting (OPS-CONFIG-35 in
+[specs/operations-and-observability.md](specs/operations-and-observability.md)). A
+`database_url` key, in any case, is refused the same way, with `DATABASE_URL is in
+config.json as <key>, which the config service refuses: the database connection is set in
+.env only; remove <key> from /data/herd-config/config.json by hand`: the services would
+read it in place of the `DATABASE_URL` compose builds from `.env` (OPS-CONFIG-37). Remove
+it with the command below.
 
 The file is on the `herd-config` volume: `/data/herd-config/config.json` in the config
 container, the path the message names, and read-only at `/etc/herd/config.json` in the

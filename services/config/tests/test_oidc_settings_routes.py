@@ -20,9 +20,9 @@ CFG_PASSWORD = "test-config-pass"
 CLIENT_SECRET = "oidc-client-secret-7f3a9c"
 
 BASE = {
-    "POSTGRES_USER": "herd",
-    "POSTGRES_PASSWORD": "pg-secret",
-    "POSTGRES_DB": "herddb",
+    "LDAP_BIND_DN": "herd",
+    "LDAP_BIND_PASSWORD": "pg-secret",
+    "LDAP_USER_BASE_DN": "herddb",
     "AUTH_SECRET_KEY": "0123456789abcdef0123456789abcdef0123456789abcdef",
     "INTERNAL_API_TOKEN": "tok123",
 }
@@ -346,7 +346,8 @@ def test_the_name_the_services_rename_a_schema_key_to_is_a_second_spelling(schem
 def test_keys_that_name_no_schema_setting_are_no_second_spelling():
     hand = {
         "MAX_REQUEST_BODY_BYTES": "65536",
-        "database_url": "postgresql://x",
+        "POSTGRES_USER": "herd",
+        "postgres_password": "x",
         "AUTH_METHODS": "oidc",
         "OIDC_ISSUER ": "https://x",
         "oidc-issuer": "https://x",

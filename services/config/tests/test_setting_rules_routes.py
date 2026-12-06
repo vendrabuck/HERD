@@ -17,9 +17,9 @@ from httpx import ASGITransport, AsyncClient
 CFG_PASSWORD = "test-config-pass"
 GOOD_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef"
 BASE = {
-    "POSTGRES_USER": "herd",
-    "POSTGRES_PASSWORD": "pg-secret",
-    "POSTGRES_DB": "herddb",
+    "LDAP_BIND_DN": "herd",
+    "LDAP_BIND_PASSWORD": "pg-secret",
+    "LDAP_USER_BASE_DN": "herddb",
     "AUTH_SECRET_KEY": GOOD_SECRET,
     "INTERNAL_API_TOKEN": "tok123",
 }

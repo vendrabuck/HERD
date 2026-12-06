@@ -439,10 +439,21 @@ def spelling_conflicts(values: dict) -> list[str]:
     such as `auth_secret_key`); they are refused all the same, by the same rule.
     Each message starts with the schema key, names the second spelling and this
     service's path of the file, and never holds a value.
+
+    A `database_url` key in any case is refused the same way (OPS-CONFIG-37): the
+    services read it into their DATABASE_URL in place of the one compose builds
+    from .env, and the database connection is set in .env only.
     """
     messages = []
     for key in values:
         if key in SCHEMA_KEYS:
+            continue
+        if key.lower() == "database_url":
+            messages.append(
+                f"DATABASE_URL is in config.json as {key}, which the config service "
+                f"refuses: the database connection is set in .env only; remove {key} "
+                f"from {CONFIG_FILE} by hand"
+            )
             continue
         for name in sorted(_setting_names(key)):
             schema_key = _SCHEMA_KEY_BY_NAME.get(name)

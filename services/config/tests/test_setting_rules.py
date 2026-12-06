@@ -7,8 +7,7 @@ service on its path and no setting in its environment, the way
 tests/test_oidc_settings.py runs auth, reports:
 
 - for every schema key the service reads (the settings field the config loader maps
-  the key to, or DATABASE_URL for the three POSTGRES_* parts), the field's type,
-  bounds, validators, and default;
+  the key to), the field's type, bounds, validators, and default;
 - for each row of the value table that sets such a key, whether the service starts
   with that config.json: its Settings load, and, where it has LOG_LEVEL, its logging
   setup sets the level the value names (the LOG_LEVEL decision of OPS-CONFIG-36).
@@ -40,15 +39,13 @@ GOOD_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef"
 
 # A config.json every service starts with; each row changes one key of it.
 BASE = {
-    "POSTGRES_USER": "herd",
-    "POSTGRES_PASSWORD": "pg-password",
-    "POSTGRES_DB": "herd",
     "AUTH_SECRET_KEY": GOOD_SECRET,
     "INTERNAL_API_TOKEN": "internal-token",
 }
 
-# The environment of each reader: nothing a setting is read from.
-READER_ENV: dict[str, str] = {}
+# The environment of each reader: the DATABASE_URL compose always sets, and no
+# schema setting.
+READER_ENV: dict[str, str] = {"DATABASE_URL": "postgresql+asyncpg://herd:pw@postgres:5432/herd"}
 
 _READER_SCRIPT = r"""
 import json, logging, os, sys, typing
@@ -67,8 +64,6 @@ from herd_common import config_loader
 from herd_common.logging import setup_logging
 
 def field_name(key):
-    if key in config_loader._DATABASE_URL_KEYS:
-        return "database_url"
     return config_loader._KEY_MAP.get(key, key).lower()
 
 decorators = Settings.__pydantic_decorators__
@@ -186,8 +181,6 @@ def values_for(key: str) -> list:
         values += ["none", "other"]
     elif rule.kind == "log_level":
         values += _LEVELS
-    elif rule.kind == "url_part":
-        values += [12345, 1.5, "p@ss:w/rd#?", float("nan")]
     else:
         values += _TEXT
     return values
@@ -261,8 +254,6 @@ def test_every_schema_key_is_read_by_some_service(readers):
 
 def expected_rule(key: str, field: dict) -> Rule | str:
     """The rule a reader's field declares, or why it declares none this test knows."""
-    if field["field"] == "database_url":
-        return Rule("url_part")
     other = sorted(field["other"])
     if field["kind"] == "str" and other == ["AfterValidator:validate_auth_secret"]:
         return Rule("text")
@@ -378,7 +369,6 @@ def test_each_rule_names_what_is_allowed():
     assert messages["LDAP_USE_TLS"] == "LDAP_USE_TLS must be true or false"
     assert messages["AI_PROVIDER"] == "AI_PROVIDER must be one of anthropic, openai_compat"
     assert messages["NATS_URL"] == "NATS_URL must be text"
-    assert messages["POSTGRES_PASSWORD"] == "POSTGRES_PASSWORD must be text or a number"
     assert messages["LOG_LEVEL"] == (
         "LOG_LEVEL must be a logging level name in any case: DEBUG, INFO, WARNING, "
         "ERROR, CRITICAL, NOTSET, WARN, or FATAL"

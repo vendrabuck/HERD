@@ -33,9 +33,9 @@ GOOD_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef"
 
 def _values(**overrides):
     values = {
-        "POSTGRES_USER": "herd",
-        "POSTGRES_PASSWORD": "secret",
-        "POSTGRES_DB": "herddb",
+        "LDAP_BIND_DN": "herd",
+        "LDAP_BIND_PASSWORD": "secret",
+        "LDAP_USER_BASE_DN": "herddb",
         "AUTH_SECRET_KEY": GOOD_SECRET,
         "INTERNAL_API_TOKEN": "tok123",
     }
@@ -165,9 +165,9 @@ def test_save_refuses_an_rs256_algorithm_and_writes_nothing():
 
 
 def test_save_reports_every_refusal_together():
-    values = _values(POSTGRES_USER="", AUTH_SECRET_KEY="<x>", AUTH_ALGORITHM="RS256")
+    values = _values(INTERNAL_API_TOKEN="", AUTH_SECRET_KEY="<x>", AUTH_ALGORITHM="RS256")
     assert save_config(values) == [
-        "POSTGRES_USER is required",
+        "INTERNAL_API_TOKEN is required",
         EXPECTED_SECRET_MESSAGE,
         EXPECTED_ALGORITHM_MESSAGE,
     ]

@@ -975,9 +975,7 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   hand-placed `"auth_method": "oidc"` ran OIDC mode under a page that showed
   `local`). The key is refused by name, whatever its value, a blank one and a null one
   included. The rule is by name, so it also refuses second spellings no service reads
-  in place of the schema key: a case variant of `POSTGRES_USER`, `POSTGRES_PASSWORD`,
-  or `POSTGRES_DB` (the `DATABASE_URL` derivation of OPS-SET-5 reads those exact
-  names, and no settings class has such a field), and a case variant of one of the
+  in place of the schema key: a case variant of one of the
   four keys the services rename, such as `auth_secret_key` (the rename applies to the
   exact key only, and no field has that name). The first-boot bootstrap writes only schema
   keys, and only when there is no file, so it never meets one.
@@ -1002,9 +1000,7 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   <min>`, or ` of at most <max>`. A `dropdown` of `true` and `false` is read as a `bool`
   field reads it (OPS-CONFIG-35's spellings): `<KEY> must be true or false`. Any other
   `dropdown` is exactly one of its options: `<KEY> must be one of <options>`. Every
-  other field is text, a JSON string: `<KEY> must be text`. `POSTGRES_USER`,
-  `POSTGRES_PASSWORD`, and `POSTGRES_DB` are text or a number, the parts OPS-SET-5
-  derives a URL from: `<KEY> must be text or a number`. By decision, `LOG_LEVEL`, a text
+  other field is text, a JSON string: `<KEY> must be text`. By decision, `LOG_LEVEL`, a text
   field to the services, is refused unless its upper-case form names a level in
   Python's `logging` module (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, `NOTSET`,
   `WARN`, `FATAL`): the services read any other text, then run at `INFO` without a word
@@ -1029,6 +1025,29 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   subprocess on a table of values for every schema key. \
   Enforced in: `services/config/app/setting_rules.py` (`value_errors`, `value_accepted`, `rule_for`, `RULES`, `Rule`, `JUDGED_ELSEWHERE`, `LOG_LEVEL_NAMES`); `services/config/app/config_store.py` (`setting_problems`, `save_config`, `bootstrap_from_env`); `services/config/app/config_schema.py` (`CONFIG_SCHEMA`); `frontend/src/pages/ConfigPage.tsx` (`FieldInput`) \
   Pinned by: `services/config/tests/test_setting_rules.py` (`test_every_schema_key_is_read_by_some_service`, `test_each_fields_rule_is_what_every_reader_declares`, `test_the_rules_judge_every_key_another_module_does_not`, `test_the_number_bounds_are_on_the_schema_for_the_page`, `test_the_save_refuses_exactly_what_a_reader_cannot_start_with`, `test_the_table_reaches_both_verdicts_for_every_key`, `test_the_table_has_rows_for_every_key`, `test_a_required_key_is_refused_unset`, `test_each_rule_names_what_is_allowed`, `test_no_message_holds_the_value`, `test_the_log_level_names_are_loggings`); `services/config/tests/test_setting_rules_routes.py` (`test_a_value_a_service_cannot_start_with_is_refused_and_nothing_is_written`, `test_the_refusal_never_holds_the_value`, `test_every_refused_setting_is_named_after_the_required_and_auth_messages`, `test_values_every_service_starts_with_save_and_read_back`, `test_a_stored_refused_value_the_editor_sends_back_is_refused_until_changed`, `test_a_masked_secret_resolving_to_a_stored_refused_value_is_refused`, `test_bootstrap_with_a_value_a_service_cannot_start_with_writes_nothing`, `test_bootstrap_with_values_every_service_starts_with_writes`, `test_save_config_judges_the_value_rules_too`); `frontend/src/test/pages/ConfigPageNumbers.test.tsx` (`ConfigPage number settings (issue #1752)`); `tests/e2e/test_config_playwright.py` (`test_config_refuses_a_number_past_its_bound_and_saves_nothing`)
+
+- **OPS-CONFIG-37.** The database credentials are set in `.env` only (issue #1755, by
+  decision): the schema has no `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, or
+  `DATABASE_URL`, so the page neither shows nor saves them, a save naming one is
+  OPS-CONFIG-12's `Unknown settings` 422, the first-boot bootstrap neither needs nor
+  copies them (the required settings are `AUTH_SECRET_KEY` and `INTERNAL_API_TOKEN`),
+  and no compose file gives the config container any of them. Under compose every
+  database service connects with the `DATABASE_URL` `docker-compose.yml` builds from the
+  three `POSTGRES_*` values in `.env`, which outranks a URL derived from the file
+  (OPS-SET-6); a service with no `DATABASE_URL` in its environment still derives one
+  from the file's `POSTGRES_*` values (OPS-SET-5). A `config.json` saved before then
+  may hold them: they are not shown, and a save carries them over unchanged with the
+  file's other keys outside the schema (OPS-CONFIG-12). A key outside the schema whose
+  lower-cased name is `database_url` is refused like a second spelling
+  (OPS-CONFIG-35), whatever its value, a blank or null one included: `GET /settings`
+  answers 409 and a save 422 with `DATABASE_URL is in config.json as <key>, which the
+  config service refuses: the database connection is set in .env only; remove <key>
+  from <path> by hand`, so a save never carries it over. Before issue #1755 the page
+  offered the three `POSTGRES_*` settings as required and a save stored them, though
+  no service connected with them under compose, and a hand-placed `database_url` was
+  carried over by every save and outranked compose's `DATABASE_URL`. \
+  Enforced in: `services/config/app/config_schema.py` (`CONFIG_SCHEMA`, `REQUIRED_KEYS`); `services/config/app/config_store.py` (`spelling_conflicts`); `docker-compose.yml` (`config`) \
+  Pinned by: `services/config/tests/test_database_settings.py` (`test_the_schema_offers_no_database_setting`, `test_a_save_naming_a_database_setting_is_refused_and_writes_nothing`, `test_a_file_from_before_keeps_its_database_values_unshown_and_unchanged`, `test_the_bootstrap_needs_and_copies_no_database_setting`, `test_a_hand_placed_database_url_is_refused_by_the_read_and_every_save`, `test_removing_the_database_url_lets_the_save_through`, `test_the_refusal_never_holds_the_url`, `test_every_database_service_is_found`, `test_under_compose_every_service_connects_with_the_url_built_from_dot_env`, `test_outside_compose_a_service_derives_the_url_from_the_files_database_values`, `test_no_compose_file_hands_the_config_service_a_database_credential`); `tests/unit/test_compose_settings_wiring.py` (`test_every_database_service_connects_with_the_url_compose_builds_from_dot_env`)
 
 **Out of scope.** The superadmin seed that reads `SUPERADMIN_*` (`identity-and-access.md`,
 IAM-BOOT-1 to IAM-BOOT-5); the meaning of each field (each area's Configuration section).

@@ -550,6 +550,23 @@ def test_every_settings_field_is_wired_or_exempt():
     assert not failures, "unwired, unexempted Settings fields:\n" + "\n".join(sorted(failures))
 
 
+def test_every_database_service_connects_with_the_url_compose_builds_from_dot_env():
+    """docs/ENV_VARS.md, "Database connection" (issue #1755): under compose every
+    service with a database_url field gets DATABASE_URL built from POSTGRES_USER,
+    POSTGRES_PASSWORD, and POSTGRES_DB, the .env values the postgres container takes
+    too, and an environment DATABASE_URL outranks the URL the config loader would
+    derive from config.json (OPS-SET-6). So the field is wired for every one of them
+    and never exempt."""
+    database_services = []
+    for service in SERVICE_NAMES:
+        if "database_url" not in _load_settings_fields(service):
+            continue
+        database_services.append(service)
+        assert "database_url" not in _EXEMPTIONS.get(service, {}), service
+        assert _is_wired(_service_environment(service), "database_url"), service
+    assert database_services == SERVICE_NAMES
+
+
 def test_no_stale_exemptions():
     """An exemption naming a field that no longer exists, or that has since
     been wired through docker-compose.yml, must be deleted rather than left

@@ -1,32 +1,8 @@
 CONFIG_SCHEMA = [
-    # Database
-    {
-        "key": "POSTGRES_USER",
-        "label": "Database User",
-        "type": "string",
-        "required": True,
-        "group": "Database",
-        "secret": False,
-        "description": "PostgreSQL username",
-    },
-    {
-        "key": "POSTGRES_PASSWORD",
-        "label": "Database Password",
-        "type": "password",
-        "required": True,
-        "group": "Database",
-        "secret": True,
-        "description": "PostgreSQL password",
-    },
-    {
-        "key": "POSTGRES_DB",
-        "label": "Database Name",
-        "type": "string",
-        "required": True,
-        "group": "Database",
-        "secret": False,
-        "description": "PostgreSQL database name",
-    },
+    # The database credentials are not here by decision (issue #1755): every service
+    # connects with the DATABASE_URL compose builds from POSTGRES_USER,
+    # POSTGRES_PASSWORD, and POSTGRES_DB in .env, which also set the postgres
+    # container's own credentials, so a value saved here would change nothing.
     # Authentication
     {
         "key": "AUTH_SECRET_KEY",

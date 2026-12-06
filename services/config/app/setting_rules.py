@@ -21,11 +21,7 @@ same version (one workspace lock):
   honours, by decision: `setup_logging` sets the level `LOG_LEVEL.upper()` names in the
   `logging` module and silently uses INFO for any other value (and stops at start for
   `BASIC_FORMAT` and `_STYLES`, the other upper-case names there), so a value is
-  refused unless its upper-case form is a logging level name;
-- POSTGRES_USER, POSTGRES_PASSWORD, and POSTGRES_DB are no settings field; they are
-  the parts of the derived DATABASE_URL (OPS-SET-5), which a service started without
-  DATABASE_URL in its environment needs: each is text or a number, never a boolean, a
-  list, or an object.
+  refused unless its upper-case form is a logging level name.
 
 A value that is missing, null, or a string of white space only is not judged: the
 services' config loader treats it as unset and reads the environment instead, and
@@ -50,8 +46,6 @@ from app.oidc_rules import DEFAULTS as OIDC_JUDGED
 # The settings another module judges.
 JUDGED_ELSEWHERE = frozenset({"AUTH_SECRET_KEY", "AUTH_ALGORITHM", *OIDC_JUDGED})
 
-DATABASE_URL_PARTS = ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB")
-
 # The level names setup_logging honours: logging's own table, read the way it reads
 # LOG_LEVEL (getattr of the upper-cased value).
 LOG_LEVEL_NAMES = frozenset(logging.getLevelNamesMapping())
@@ -63,8 +57,8 @@ LOG_LEVEL_MESSAGE = (
 
 @dataclass(frozen=True)
 class Rule:
-    """What a setting's value must be: `kind` is text, integer, boolean, choice,
-    log_level, or url_part; `ge` and `le` bound an integer, `options` a choice."""
+    """What a setting's value must be: `kind` is text, integer, boolean, choice, or
+    log_level; `ge` and `le` bound an integer, `options` a choice."""
 
     kind: str
     ge: int | None = None
@@ -86,8 +80,6 @@ class Rule:
             return f"{key} must be one of " + ", ".join(self.options)
         if self.kind == "log_level":
             return LOG_LEVEL_MESSAGE
-        if self.kind == "url_part":
-            return f"{key} must be text or a number"
         return f"{key} must be text"
 
 
@@ -96,8 +88,6 @@ def rule_for(field: Mapping) -> Rule:
     key = field["key"]
     if key == "LOG_LEVEL":
         return Rule("log_level")
-    if key in DATABASE_URL_PARTS:
-        return Rule("url_part")
     if field["type"] == "number":
         return Rule("integer", field.get("min"), field.get("max"))
     if field["type"] == "dropdown":
@@ -137,10 +127,6 @@ def value_accepted(key: str, value: object) -> bool:
     rule = RULES[key]
     if rule.kind == "log_level":
         return isinstance(value, str) and value.upper() in LOG_LEVEL_NAMES
-    if rule.kind == "url_part":
-        return isinstance(value, str) or (
-            isinstance(value, int | float) and not isinstance(value, bool)
-        )
     try:
         _ADAPTERS[key].validate_python(value)
     except ValidationError:
