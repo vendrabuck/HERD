@@ -280,6 +280,15 @@ actually in the state the caller wanted. Independent verification is what the
 live suites under `tests/nos_lab/` exist to do: a separate `docker exec` or a
 fresh connection outside the driver, never the driver's own session.
 
+One read is allowed, and it is not self-verification: a Layer 2 driver may read
+the switch BEFORE `create_vlan` changes anything, to answer `created` (whether
+the VLAN was already there, issue #1769). That read reports the state the call
+found, not the call's own result; reading back after the change to confirm it
+is still the self-verification this rule forbids. A driver whose device answers
+the change itself differently for "created" and "already there" needs no read.
+When the read fails or is ambiguous, leave `created` out: HERD then never
+deletes the VLAN.
+
 **Judge success by desired end state, not by whether the device complained.**
 Re-applying an already-configured route, re-creating an already-defined VLAN,
 or removing something already absent should all report `{"success": True}`
@@ -900,11 +909,22 @@ class Driver:
         a SUCCESS, not an error. HERD relies on this to converge under event
         redelivery, retries, and VLAN-number reuse after a skipped cleanup.
 
+        SHOULD say whether this call created the VLAN (issue #1769): "created":
+        True when the VLAN was not on the switch before the call, False when it
+        was already there. HERD deletes a VLAN at release only from a switch
+        where this answered True (JSON true; any other value counts as False),
+        so a VLAN the site configured before HERD used its number is left in
+        place. A driver that cannot tell MUST NOT answer True: leave "created"
+        out (or answer False), and HERD never deletes that VLAN. A driver
+        written before the key existed answers neither, so it keeps working
+        and its VLANs are left on the switch at release.
+
         Args:
             vlan_id: VLAN ID (range 2-4094)
 
         Returns:
-            dict with at minimum {"success": bool}.
+            dict with at minimum {"success": bool}; on success, "created": bool
+            when the driver can tell.
         """
         ...
 
@@ -940,9 +960,10 @@ class Driver:
     def delete_vlan(self, vlan_id: int) -> dict:
         """Delete a VLAN definition from the switch.
 
-        Called once per switch the VLAN was defined on, after the reservation's
-        last port membership in that VLAN has been released (issue #442, undefine
-        on last-free). Deleting a VLAN that does not exist should also succeed
+        Called once per switch where this VLAN's create_vlan answered
+        "created": True, after the reservation's last port membership in that
+        VLAN has been released (issue #442, undefine on last-free; issue #1769,
+        never on a switch where the VLAN was already there). Deleting a VLAN that does not exist should also succeed
         (the idempotency mirror of create_vlan); a failure here is logged and
         tolerated by HERD (the definition lingers until an operator cleans it),
         never retried against a VLAN number another reservation has since taken
@@ -976,7 +997,7 @@ VLAN definition lifecycle is coupled to the per-fabric allocation (issue #442, d
 |---|---|
 | VLAN definition (a fabric allocation's first built membership, or a scope growth) | login(), create_vlan(vlan_id), logout(), once per switch in the definition scope, before the first add_to_vlan on that switch |
 | Membership reconcile (activation, fork save, heal, retry) | login(), remove_from_vlan(port, vlan_id) for each departed port, add_to_vlan(port, vlan_id, tag) for each joined port, logout() |
-| Reservation ended (cancelled, completed, failed) | membership removes as above, driven strictly from the stored ledger, for each ACTIVE membership and for each join that failed with a retryable reason (a call that timed out may still have landed, issue #1501; a remove_from_vlan of a port that is not a member must succeed); then login(), delete_vlan(vlan_id), logout() per switch the VLAN was defined on (skipped when the number was re-allocated in the switch's current cabling component; skipped, with the definition left in place and a `vlan_delete_unjudged` log line, when cabling cannot answer that question; and stopped for that allocation, with the definition left in place on the switches not reached and a `vlan_delete_upstream_failed` log line, when the switch or template read fails because inventory answered anything but the record or a 404 (a 5xx, a 401 or 403 during an `INTERNAL_API_TOKEN` rotation, a malformed body) or could not be reached) |
+| Reservation ended (cancelled, completed, failed) | membership removes as above, driven strictly from the stored ledger, for each ACTIVE membership and for each join that failed with a retryable reason (a call that timed out may still have landed, issue #1501; a remove_from_vlan of a port that is not a member must succeed); then login(), delete_vlan(vlan_id), logout() per switch the VLAN was defined on whose create_vlan answered `created: true` (never on a switch where it answered anything else, issue #1769; skipped when the number was re-allocated in the switch's current cabling component; skipped, with the definition left in place and a `vlan_delete_unjudged` log line, when cabling cannot answer that question; and stopped for that allocation, with the definition left in place on the switches not reached and a `vlan_delete_upstream_failed` log line, when the switch or template read fails because inventory answered anything but the record or a 404 (a 5xx, a 401 or 403 during an `INTERNAL_API_TOKEN` rotation, a malformed body) or could not be reached) |
 | Device added to HERD or admin health check | login(), status(), logout() |
 
 The definition scope is transit-inclusive: it covers every L2 switch the reservation's
@@ -984,6 +1005,11 @@ recorded wiring touches, including switches crossed only by inter-switch trunk h
 which carry the VLAN but hold no port membership in it. A create_vlan failure fails the
 dependent membership builds on that switch (parked as FAILED wiring rows, retryable); a
 delete_vlan failure is logged and tolerated.
+
+A VLAN that was on the switch before HERD's create_vlan (create_vlan answered `created`
+false, or nothing) is left in place at release by design: HERD removes from a switch only
+what HERD put there (issue #1769). The same applies to a VLAN HERD created and left behind
+before: a later reservation that gets the same number finds it present and leaves it too.
 
 A VLAN definition left on a switch after a failed, unjudged, or upstream-stopped
 delete_vlan is a limit by decision: the allocation is released anyway and HERD never
@@ -1022,7 +1048,7 @@ to the driver.
 |---|---|
 | login | `{"success": bool}` |
 | logout | `{"success": bool}` |
-| create_vlan | `{"success": bool}` |
+| create_vlan | `{"success": bool}`; on success also `"created": bool` when the driver can tell (see the class definition: only `true` lets HERD delete the VLAN at release) |
 | add_to_vlan | `{"success": bool}` |
 | remove_from_vlan | `{"success": bool}` |
 | delete_vlan | `{"success": bool}` |
@@ -1066,10 +1092,17 @@ anyone writing the next real L2 driver against different gear:
   what the command itself did. This was found empirically against the checked-in lab
   (`docs/NOS_LAB.md`), not inferred from vendor docs.
 - `create_vlan` and `delete_vlan` are idempotent by construction, not by any
-  special-casing in the driver: SR Linux's own candidate/commit model treats redefining
-  an already-identical network-instance, or deleting a path that does not exist, as a
-  no-op commit ("Nothing to commit."). Both are proven live in
+  special-casing in the driver: SR Linux's own candidate/commit model accepts
+  redefining an existing mac-vrf network-instance (the commit answers "All changes have
+  been committed." and the running config is unchanged) and treats deleting a path that
+  does not exist as a no-op. Both are proven live in
   `tests/nos_lab/test_srl_l2_driver_live.py`, not merely asserted.
+- `create_vlan` answers `created` (issue #1769) from a read of the running config made
+  before it stages anything, `info from running /network-instance vlan<id>`: verified
+  live, that read prints nothing when the instance does not exist and its configuration
+  when it does, while the commit answers the same for a create and a re-create. Nothing
+  printed is `created: true`; the instance printed is `created: false`; a read that
+  raises or prints a rejection marker leaves `created` out. A dry run reads nothing.
 - Config is transactional: netmiko's `nokia_srl` platform enters candidate mode
   automatically, and this driver calls `commit()` (`commit stay`) after every mutating
   batch. A candidate change that is never committed is silently never applied.

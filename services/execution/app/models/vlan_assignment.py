@@ -64,6 +64,15 @@ class VlanAssignment(Base):
     # never the scope, so a switch that was never defined is never contacted and a
     # pre-#442 allocation (backfilled empty) drives no unprovable deletes.
     defined_switch_ids: Mapped[dict] = mapped_column(JSON, nullable=False, default=list)
+    # The switches, a subset of defined_switch_ids, on which create_vlan reported that it
+    # created the VLAN (issue #1769): the driver answered `created: true`, so the VLAN was
+    # not on the switch before HERD defined it. The release deletes the VLAN only from
+    # these switches; a switch where the VLAN was already present, or where the driver
+    # could not tell, is left as it is. Written only by record_allocation_defined (which
+    # only adds) and trim_allocation_definitions (which removes what a release deleted).
+    # An allocation made before the column existed has it empty, so its VLAN is never
+    # deleted (migration 0024).
+    created_switch_ids: Mapped[dict] = mapped_column(JSON, nullable=False, default=list)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

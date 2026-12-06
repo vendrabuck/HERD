@@ -162,13 +162,15 @@ async def _seed_l1(port_a="0/0/1", port_b="0/0/2", status="ACTIVE"):
         await s.commit()
 
 
-async def _seed_l2(port="0/0/5", vlan_id=100):
+async def _seed_l2(port="0/0/5", vlan_id=100, defined=(), created=()):
     async with TestSessionLocal() as s:
         va = VlanAssignment(
             reservation_id=uuid.UUID(RES_ID),
             fabric_id=FABRIC,
             vlan_id=vlan_id,
             switch_device_ids=[SW_L2],
+            defined_switch_ids=list(defined),
+            created_switch_ids=list(created),
             status="ACTIVE",
         )
         s.add(va)
@@ -946,6 +948,7 @@ async def test_teardown_release_tail_upstream_failure_releases_every_other_alloc
                 vlan_id=vlan,
                 switch_device_ids=list(defined[n]),
                 defined_switch_ids=list(defined[n]),
+                created_switch_ids=list(defined[n]),
                 status="ACTIVE",
             )
             s.add(va)
@@ -968,6 +971,7 @@ async def test_teardown_release_tail_upstream_failure_releases_every_other_alloc
             vlan_id=900,
             switch_device_ids=[member["b"], transit_b],
             defined_switch_ids=[member["b"], transit_b],
+            created_switch_ids=[member["b"], transit_b],
             status="ACTIVE",
         )
         s.add(foreign)
@@ -1021,3 +1025,30 @@ async def test_teardown_release_tail_upstream_failure_releases_every_other_alloc
     assert payload["switch_ids"] == [transit_b]
     for leaked in ("hunter2", "10.9.8.7", "inventory answered"):
         assert leaked not in formatted
+
+
+# --- the terminal teardown deletes a VLAN only where HERD created it (issue #1769) ---
+
+
+@pytest.mark.parametrize(
+    ("created", "deletes"),
+    [([SW_L2], ["delete_vlan"]), ([], [])],
+    ids=["herd_created", "already_present"],
+)
+async def test_terminal_teardown_deletes_the_vlan_only_where_herd_created_it(created, deletes):
+    """A cancelled reservation's VLAN, defined on SW_L2: the teardown removes the port
+    HERD added either way, and deletes the VLAN only when HERD's create_vlan created it
+    there. A VLAN that was on the switch before stays, and stays listed."""
+    va_id = await _seed_l2(defined=[SW_L2], created=created)
+    execute_fn, calls = _recorder()
+
+    await _handle("reservation.cancelled", execute_fn)
+
+    assert "remove_from_vlan" in calls
+    assert [c for c in calls if c == "delete_vlan"] == deletes
+    async with TestSessionLocal() as s:
+        row = (
+            await s.execute(select(VlanAssignment).where(VlanAssignment.id == va_id))
+        ).scalar_one()
+    assert row.status == "RELEASED"
+    assert (row.defined_switch_ids, row.created_switch_ids) == ([] if created else [SW_L2], [])

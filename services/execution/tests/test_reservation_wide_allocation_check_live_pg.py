@@ -129,6 +129,13 @@ def _session_ctx(session_factory):
 
 DRIVER_ID = str(uuid.uuid4())
 SUCCESS_RESULT = {"success": True, "output": {"result": True}, "error": None, "duration_ms": 1}
+# A create_vlan that created the VLAN (issue #1769): the release deletes only those.
+CREATED_RESULT = {
+    "success": True,
+    "output": {"result": True, "created": True},
+    "error": None,
+    "duration_ms": 1,
+}
 
 
 def _switch(switch_id: str) -> dict:
@@ -186,7 +193,7 @@ class _Harness:
         if action == self.block:
             self.blocked.set()
             self.unblock.wait(COORDINATION_TIMEOUT)
-        return SUCCESS_RESULT
+        return CREATED_RESULT if action == "create_vlan" else SUCCESS_RESULT
 
     async def _fetch_device(self, device_id, client=None):
         did = str(device_id)
@@ -285,6 +292,7 @@ async def _seed(
             vlan_id=mine_vlan,
             switch_device_ids=[h.switch],
             defined_switch_ids=[h.switch],
+            created_switch_ids=[h.switch],
             status="ACTIVE",
         )
         foreign_orphan = VlanAssignment(
@@ -563,8 +571,9 @@ async def _hide_failed(session_factory, h: _Harness) -> None:
 
 async def _assert_invariants(session_factory, h: _Harness, before) -> None:
     """No own ACTIVE membership on an allocation that is not ACTIVE; every create_vlan
-    is followed by a delete_vlan of the same switch and number, or the switch is listed
-    on an ACTIVE own allocation holding that number; foreign rows unchanged."""
+    (each answers that it created the VLAN) is followed by a delete_vlan of the same
+    switch and number, or the switch is listed as created on an ACTIVE own allocation
+    holding that number; foreign rows unchanged."""
     allocations = await _own_allocations(session_factory, h)
     for m in await _own_memberships(session_factory, h):
         if m.status == "ACTIVE":
@@ -577,7 +586,7 @@ async def _assert_invariants(session_factory, h: _Harness, before) -> None:
             continue
         deleted_later = ("delete_vlan", switch, vlan) in h.calls[index + 1 :]
         still_listed = any(
-            a.status == "ACTIVE" and a.vlan_id == vlan and switch in a.defined_switch_ids
+            a.status == "ACTIVE" and a.vlan_id == vlan and switch in a.created_switch_ids
             for a in allocations.values()
         )
         assert deleted_later or still_listed, f"orphan definition of VLAN {vlan} on {switch}"
@@ -922,6 +931,7 @@ async def test_a_live_reservation_keeps_another_allocation_while_its_row_owes_a_
                 vlan_id=n_prime_vlan,
                 switch_device_ids=[h.switch],
                 defined_switch_ids=[h.switch],
+                created_switch_ids=[h.switch],
                 status="ACTIVE",
             )
             s.add_all([n, n_prime])

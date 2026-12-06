@@ -18,6 +18,15 @@ from the device field_data, which arrives HERD_-prefixed in the context dict:
                            transient-NAK, and on exhaustion the DLQ, path)
   HERD_mock_sleep_ms       per-call sleep in milliseconds (to exercise the
                            sandbox action timeout)
+  HERD_mock_present_vlans  comma-separated VLAN ids, or "*" for every VLAN id, that
+                           create_vlan treats as already on the switch: it answers
+                           created false for them (issue #1769)
+
+create_vlan reports whether it created the VLAN, as the Layer 2 contract asks
+(docs/DRIVERS.md): {"success": true, "created": true} for a VLAN id not listed in
+HERD_mock_present_vlans, {"success": true, "created": false} for one that is. HERD
+deletes a VLAN at release only where create_vlan answered created true. A dry run
+answers neither, since nothing was looked at or touched.
 
 dry_run is honored on every method (no state, results flagged simulated);
 driver_metadata.json advertises supports_dry_run: true, which is binding. This
@@ -49,6 +58,7 @@ class Driver:
         self._fail_actions = _csv_set(context.get("HERD_mock_fail_actions"))
         self._raise_actions = _csv_set(context.get("HERD_mock_raise_actions"))
         self._sleep_ms = int(context.get("HERD_mock_sleep_ms", 0) or 0)
+        self._present_vlans = _csv_set(context.get("HERD_mock_present_vlans"))
 
     # --- helpers ------------------------------------------------------------
 
@@ -86,7 +96,14 @@ class Driver:
         return self._maybe_inject("logout") or self._ok("logout")
 
     def create_vlan(self, vlan_id, **_):
-        return self._maybe_inject("create_vlan") or self._ok("create_vlan", vlan_id=vlan_id)
+        injected = self._maybe_inject("create_vlan")
+        if injected:
+            return injected
+        result = self._ok("create_vlan", vlan_id=vlan_id)
+        if not self.dry_run:
+            present = "*" in self._present_vlans or str(vlan_id) in self._present_vlans
+            result["created"] = not present
+        return result
 
     def add_to_vlan(self, port, vlan_id, tag, **_):
         return self._maybe_inject("add_to_vlan") or self._ok(

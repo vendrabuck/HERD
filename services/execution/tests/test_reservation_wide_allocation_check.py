@@ -126,6 +126,13 @@ SEEDED_VLAN = 100 if _derive_vlan_id(RES_ID) != 100 else 101
 OTHER_VLAN = 300 if _derive_vlan_id(RES_ID) != 300 else 301
 
 SUCCESS = {"success": True, "output": {"result": True}, "error": None, "duration_ms": 1}
+# A create_vlan that created the VLAN (issue #1769): the release deletes only those.
+CREATED = {
+    "success": True,
+    "output": {"result": True, "created": True},
+    "error": None,
+    "duration_ms": 1,
+}
 
 
 def _dev(device_id, ctype, template_id):
@@ -182,7 +189,7 @@ class _Upstreams:
     def _execute(self, driver_path, action, context, **kwargs):
         mk = kwargs.get("method_kwargs") or {}
         self.calls.append((action, mk.get("port"), mk.get("vlan_id")))
-        return SUCCESS
+        return CREATED if action == "create_vlan" else SUCCESS
 
     async def _device(self, device_id, client=None):
         return DEVICES.get(str(device_id))
@@ -258,6 +265,7 @@ async def _add_allocation(reservation, vlan, fabric, switches, defined=()) -> uu
             vlan_id=vlan,
             switch_device_ids=list(switches),
             defined_switch_ids=list(defined),
+            created_switch_ids=list(defined),
             status="ACTIVE",
         )
         s.add(va)

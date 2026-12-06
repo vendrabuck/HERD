@@ -162,6 +162,7 @@ async def _seed_alloc(reservation_id=RES_ID, vlan_id=100, sids=None, defined=Non
             vlan_id=vlan_id,
             switch_device_ids=sids or [SW_L2],
             defined_switch_ids=defined or [],
+            created_switch_ids=defined or [],
             status="ACTIVE",
         )
         s.add(va)
@@ -1202,6 +1203,7 @@ async def test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_
                 vlan_id=released_vlan if "same_number" in holder else OTHER_VLAN,
                 switch_device_ids=[SW_L2],
                 defined_switch_ids=[SW_L2],
+                created_switch_ids=[SW_L2],
                 status="RELEASED" if holder.endswith("released_allocation") else "ACTIVE",
             )
             s.add(rival)
@@ -2061,6 +2063,7 @@ async def test_a_frozen_join_left_off_an_owed_row_is_undone_at_once(undo, caplog
                 vlan_id=300,
                 switch_device_ids=[SW_L2],
                 defined_switch_ids=[SW_L2],
+                created_switch_ids=[SW_L2],
                 status="ACTIVE",
             )
             s.add(rival)

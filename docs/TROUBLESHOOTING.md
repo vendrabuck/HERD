@@ -613,7 +613,8 @@ nothing was run. Retry the request.` means the reservations service could not an
 ### Log action `vlan_delete_unjudged`
 
 When a reservation's last membership in a VLAN is released, execution deletes the VLAN
-definition from each switch it was defined on, unless another live allocation holding
+definition from each switch where HERD's `create_vlan` created it (see
+`vlan_delete_skipped_not_created` below), unless another live allocation holding
 the same number reaches the current cabling component of one of those switches. This line
 means cabling could not answer that question (its fabric lookup failed), so no
 `delete_vlan` ran for that allocation: the empty definition stays on the listed
@@ -621,6 +622,21 @@ switches, the allocation is already released, and nothing retries the delete. On
 cabling is healthy, remove the definition by hand on each switch the line names, after
 confirming no live reservation uses that VLAN number there. See
 [DRIVERS.md](DRIVERS.md#when-methods-are-called-1).
+
+### Log action `vlan_delete_skipped_not_created`
+
+An INFO line, not a failure (issue #1769). When the allocation was released, the switches
+in `switch_ids` kept the VLAN on purpose: their `create_vlan` answered that the VLAN was
+already there (`created` false), or answered nothing about it (a driver that does not
+report `created`, which includes every driver written before this field existed). HERD
+removes from a switch only what it put there, so it removed its own port memberships and
+left the VLAN, with any memberships the site configured, in place. The same line is
+logged for an allocation made before the upgrade that added this record: those have no
+record, so their VLAN is left too. Nothing needs doing when the VLAN is the site's own.
+When it is one HERD made (a pre-upgrade allocation, or a driver that does not report
+`created`), remove it by hand on each listed switch, after confirming no live reservation
+uses that VLAN number there. The related line `vlan_define_undo_skipped_not_created` is
+the same decision for a definition that lost to a release before it was recorded.
 
 ### Log action `vlan_delete_upstream_failed`
 
@@ -794,7 +810,7 @@ What to do, for each listed reservation:
    `make prod` add `-f docker-compose.yml` after `docker compose`):
 
    ```sql
-   SELECT id, vlan_id, status, defined_switch_ids
+   SELECT id, vlan_id, status, defined_switch_ids, created_switch_ids
    FROM execution.vlan_assignments
    WHERE reservation_id = '<id>' AND status <> 'RELEASED';
    ```

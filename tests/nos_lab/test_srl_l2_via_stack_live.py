@@ -656,3 +656,108 @@ async def test_reservation_derives_and_configures_a_real_l2_vlan_membership_via_
             )
             if cleanup_error is not None and not body_failed:
                 raise AssertionError(cleanup_error)
+
+
+# ---------------------------------------------------------------------------
+# Issue #1769: HERD removes from a switch only what HERD put there. A
+# network-instance the site configured before HERD allocated the same number
+# survives the reservation; only HERD's own subinterface bindings are removed.
+# ---------------------------------------------------------------------------
+
+
+def _configure_instance_out_of_band(vlan_id: int) -> None:
+    """Create network-instance vlan<id> outside HERD: a piped sr_cli script with
+    an explicit commit, the form _remove_membership_from_device uses."""
+    script = "\n".join(
+        ["enter candidate", f"set /network-instance vlan{vlan_id} type mac-vrf", "commit stay"]
+    )
+    result = subprocess.run(
+        ["docker", "exec", "-i", SRL_CONTAINER, "sr_cli"],
+        input=script + "\n",
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, (
+        f"out-of-band configuration of vlan{vlan_id} failed (exit {result.returncode}): "
+        f"stderr={result.stderr!r} stdout={result.stdout!r}"
+    )
+
+
+async def test_a_network_instance_configured_out_of_band_survives_the_reservation():
+    token = await _login()
+    async with _client(token) as client:
+        dut_1_id = await _device_id_by_name(client, DUT_1_NAME)
+        dut_2_id = await _device_id_by_name(client, DUT_2_NAME)
+        srl_id = await _device_id_by_name(client, SRL_NAME)
+        ports = [SRL_PORT_1, SRL_PORT_2]
+        _assert_ports_carry_no_subinterfaces(ports)
+
+        topology_id = None
+        reservation_id = None
+        reservation_cancelled = False
+        preferred: int | None = None
+        body_failed = False
+        try:
+            topology_id = await _create_topology(client, _canvas_no_edges(dut_1_id, dut_2_id))
+            reservation = await _reserve(client, [dut_1_id, dut_2_id, srl_id], topology_id)
+            reservation_id = reservation["id"]
+            assert await _poll_active(client, reservation_id), "reservation never activated"
+            applied = await _poll_wiring_version_applied(client, reservation_id, 1)
+            assert _l2_rows(applied) == [], applied
+
+            # The number HERD will allocate at the save: the reservation's preferred
+            # one (docs/DRIVERS.md, VLAN ID derivation), free on the lab switch.
+            preferred = (uuid.UUID(reservation_id).int % 4093) + 2
+            assert _network_instance_info(preferred).strip() == "", (
+                f"vlan{preferred} already exists on the switch before this test"
+            )
+            _configure_instance_out_of_band(preferred)
+            assert "type mac-vrf" in _network_instance_info(preferred)
+
+            saved = await _save_fork(client, reservation_id, _canvas_edge(dut_1_id, dut_2_id))
+            assert saved.status_code == 200, saved.text
+            active_rows = await _poll_l2_membership_active(client, reservation_id, set(ports))
+            vlan_id = active_rows[SRL_PORT_1]["vlan"]
+            assert vlan_id == preferred, (
+                f"HERD allocated vlan {vlan_id}, not the preferred {preferred}; the "
+                "out-of-band instance does not share its number, so nothing is proven"
+            )
+            _assert_membership_on_device(vlan_id, ports)
+
+            cancel_resp = await client.delete(f"/reservations/{reservation_id}")
+            assert cancel_resp.status_code == 204, cancel_resp.text
+            reservation_cancelled = True
+            await _poll_l2_membership_released(client, reservation_id, set(ports))
+
+            # HERD's own bindings leave the switch.
+            deadline = asyncio.get_event_loop().time() + 30.0
+            while any(_subinterface_info(p, vlan_id).strip() for p in ports):
+                assert asyncio.get_event_loop().time() < deadline, "HERD's bindings stayed"
+                await asyncio.sleep(1.0)
+            # The instance stays. An absence check over a window: a delete_vlan would
+            # run in the same pass, right after the memberships were released.
+            for _ in range(15):
+                net_info = _network_instance_info(vlan_id)
+                assert "type mac-vrf" in net_info, (
+                    f"vlan{vlan_id}, configured outside HERD, was deleted at release"
+                )
+                for port in ports:
+                    assert f"interface {port}.{vlan_id}" not in net_info, net_info
+                await asyncio.sleep(1.0)
+        except BaseException:
+            body_failed = True
+            raise
+        finally:
+            # Removes the out-of-band instance too, so the lab returns to baseline.
+            cleanup_error = (
+                _remove_membership_from_device(preferred, ports) if preferred is not None else None
+            )
+            await _cleanup(
+                client,
+                reservation_id=reservation_id,
+                topology_id=topology_id,
+                reservation_cancelled=reservation_cancelled,
+            )
+            if cleanup_error is not None and not body_failed:
+                raise AssertionError(cleanup_error)

@@ -73,6 +73,9 @@ def _conn(set_output="(ok)", commit_output="All changes have been committed."):
     conn = MagicMock(spec=NokiaSrlSSH)
     conn.send_config_set.return_value = set_output
     conn.commit.return_value = commit_output
+    # create_vlan's running-config read (issue #1769): by default the
+    # network-instance does not exist yet, which SR Linux answers with nothing.
+    conn.send_command.return_value = ""
     return conn
 
 
@@ -105,7 +108,7 @@ def test_create_vlan_sends_exact_command_and_commits():
         result = Driver(_REAL_CTX).create_vlan(100)
     conn.send_config_set.assert_called_once_with(["set / network-instance vlan100 type mac-vrf"])
     conn.commit.assert_called_once()
-    assert result == {"success": True}
+    assert result == {"success": True, "created": True}
 
 
 def test_add_to_vlan_tagged_sends_exact_commands():
@@ -248,7 +251,7 @@ def test_clean_apply_returns_success_and_discards_only_at_entry():
     )
     with patch("netmiko.ConnectHandler", return_value=conn):
         result = Driver(_REAL_CTX).create_vlan(100)
-    assert result == {"success": True}
+    assert result == {"success": True, "created": True}
     # The entry discard runs unconditionally; a clean commit adds no second one.
     conn._discard.assert_called_once()
 
@@ -263,9 +266,102 @@ def test_nothing_to_commit_with_no_error_marker_is_still_success():
     )
     with patch("netmiko.ConnectHandler", return_value=conn):
         result = Driver(_REAL_CTX).create_vlan(100)
-    assert result == {"success": True}
+    # The read before the change found no instance: created (issue #1769).
+    assert result == {"success": True, "created": True}
     # The entry discard runs unconditionally; a clean commit adds no second one.
     conn._discard.assert_called_once()
+
+
+# --- create_vlan reports created versus already present (issue #1769) -------
+#
+# Verified live: the commit answers the same for a create and a re-create, so
+# the answer comes from the running-config read made BEFORE anything is
+# staged. The whole space of read answers: nothing (absent, created true), the
+# instance's configuration (present, created false), a context line only
+# (absent), and a rejection marker (no created key, "cannot tell").
+
+
+@pytest.mark.parametrize(
+    ("read_output", "expected"),
+    [
+        ("", True),
+        ("\n", True),
+        ("--{ running }--[  ]--\n", True),
+        ("    type mac-vrf\n", False),
+        (
+            "    type mac-vrf\n    admin-state enable\n    interface ethernet-1/9.5 {\n    }\n",
+            False,
+        ),
+        ("    admin-state disable\n", False),
+        ("Error: Path does not exist", None),
+        ("Parsing error: Unknown token 'vlanX'", None),
+        ("Invalid value 'x'", None),
+    ],
+)
+def test_create_vlan_reports_created_from_the_read_before_its_change(read_output, expected):
+    conn = _conn()
+    conn.send_command.return_value = read_output
+    with patch("netmiko.ConnectHandler", return_value=conn):
+        result = Driver(_REAL_CTX).create_vlan(100)
+    assert result["success"] is True
+    if expected is None:
+        assert "created" not in result, result
+    else:
+        assert result["created"] is expected
+    conn.send_command.assert_called_once_with("info from running /network-instance vlan100")
+
+
+def test_create_vlan_reads_before_it_stages_anything():
+    """The read must see the switch as the call found it: before the entry
+    discard, the set, and the commit."""
+    conn = _conn()
+    with patch("netmiko.ConnectHandler", return_value=conn):
+        Driver(_REAL_CTX).create_vlan(100)
+    names = _call_names(conn)
+    assert names.index("send_command") < names.index("send_config_set"), names
+    assert names.index("send_command") < names.index("commit"), names
+
+
+def test_a_read_that_raises_reports_no_created_key_and_still_creates():
+    conn = _conn()
+    conn.send_command.side_effect = OSError("connection reset")
+    with patch("netmiko.ConnectHandler", return_value=conn):
+        result = Driver(_REAL_CTX).create_vlan(100)
+    assert result == {"success": True}
+    conn.commit.assert_called_once()
+
+
+def test_a_rejected_create_vlan_reports_no_created_key():
+    """A commit-time rejection is a failure, never a created answer, even when
+    the read before it found no instance."""
+    conn = _conn()
+    with patch("netmiko.ConnectHandler", return_value=conn):
+        d = Driver(_REAL_CTX)
+        assert d.add_to_vlan(port="ethernet-1/1", vlan_id=100)["success"] is True
+        conn.commit.return_value = "Error: Commit failed"
+        result = d.create_vlan(100)
+    # The read found no instance, but the create itself failed.
+    assert result["success"] is False
+    assert "created" not in result
+
+
+def test_only_create_vlan_reports_created():
+    conn = _conn()
+    with patch("netmiko.ConnectHandler", return_value=conn):
+        d = Driver(_REAL_CTX)
+        for result in (
+            d.add_to_vlan(port="ethernet-1/1", vlan_id=100),
+            d.remove_from_vlan(port="ethernet-1/1", vlan_id=100),
+            d.delete_vlan(100),
+        ):
+            assert result == {"success": True}
+
+
+def test_dry_run_create_vlan_reports_no_created_key():
+    with patch("netmiko.ConnectHandler") as ch:
+        result = Driver(_DRY_CTX).create_vlan(100)
+    assert result == {"success": True, "simulated": True}
+    ch.assert_not_called()  # a dry run reads nothing either
 
 
 # --- commit is issued for every mutating operation, one session is reused ------
@@ -412,7 +508,7 @@ def test_discard_runs_before_anything_is_staged():
     a previous, dead call left behind on the device."""
     conn = _conn()
     with patch("netmiko.ConnectHandler", return_value=conn):
-        assert Driver(_REAL_CTX).create_vlan(100) == {"success": True}
+        assert Driver(_REAL_CTX).create_vlan(100) == {"success": True, "created": True}
     names = _call_names(conn)
     assert "_discard" in names, names
     assert names.index("_discard") < names.index("send_config_set"), names
