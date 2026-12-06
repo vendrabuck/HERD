@@ -7,6 +7,13 @@ import { WebhookName } from "@/components/admin/WebhookName";
 import { deliveryCounts } from "@/lib/webhooks";
 import type { Webhook } from "@/types/webhook.types";
 
+/**
+ * The ledger text for a delivery whose signing key is gone (INTEG-HOOK-27). It
+ * does not recover on its own: the row says what to do beside it (issue #1771).
+ */
+const SIGNING_KEY_NOT_FOUND = "signing key not found";
+const SIGNING_KEY_NOT_FOUND_HINT = "Its signing key is gone: delete this webhook and register it again.";
+
 function when(value: string | null, none: string): string {
   return value ? new Date(value).toLocaleString() : none;
 }
@@ -17,7 +24,7 @@ function when(value: string | null, none: string): string {
  * holds one row per event, written once its delivery finished, so a failing
  * receiver shows as `dead` or `failed` rows here; the list route says nothing
  * about deliveries. `last_error` is the server's fixed text (INTEG-HOOK-14),
- * shown as text. The target URL is text, never a link, inside a `<bdi>`
+ * shown as text; beside `signing key not found` the row says what to do. The target URL is text, never a link, inside a `<bdi>`
  * in the sentence that names it, as the webhook's name is in the title.
  */
 export function WebhookDeliveriesDialog({
@@ -115,7 +122,14 @@ export function WebhookDeliveriesDialog({
                         <td className="px-3 py-2 text-gray-600 tabular-nums">
                           {row.response_status ?? "None"}
                         </td>
-                        <td className="px-3 py-2 text-gray-600 break-all">{row.last_error ?? ""}</td>
+                        <td className="px-3 py-2 text-gray-600 break-all">
+                          {row.last_error ?? ""}
+                          {row.last_error === SIGNING_KEY_NOT_FOUND && (
+                            <span className="block mt-1 text-xs text-gray-500 break-normal">
+                              {SIGNING_KEY_NOT_FOUND_HINT}
+                            </span>
+                          )}
+                        </td>
                         <td className="px-3 py-2 text-gray-500">{when(row.created_at, "")}</td>
                         <td className="px-3 py-2 text-gray-500">{when(row.delivered_at, "Not delivered")}</td>
                       </tr>

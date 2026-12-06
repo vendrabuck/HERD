@@ -1146,8 +1146,14 @@ name in `GET /api/secrets/secrets`, which lists managed secrets with their names
 
 ### A webhook delete answers 503 `Secrets service unavailable`
 
-The signing key could not be removed, so the subscription was kept (log action
-`webhook_signing_key_delete_failed`, with a fixed reason). Besides an unreachable
+The signing key's removal was not confirmed, so the subscription was kept (log action
+`webhook_signing_key_delete_failed`, with a fixed reason). It is kept with
+`delete_pending` true, shown as `Delete unfinished` on the Webhooks page: it receives no
+event handled after the delete began and cannot be resumed, because its key may already
+be gone (a timeout or a lost answer does not say whether the secrets service removed
+it). A delivery that was already under way finishes, and is recorded `failed` with
+`signing key not found` if the key is gone by then. Deleting it again finishes the
+delete once the secrets service answers. Besides an unreachable
 secrets service or inventory (the secrets delete asks inventory whether a hypervisor
 uses the key), two reasons are upgrade states:
 
@@ -1159,6 +1165,34 @@ uses the key), two reasons are upgrade states:
   ran after a downgrade). Delete that secret with the admin delete
   (`DELETE /api/secrets/secrets/<secret id>`), then delete the webhook again; the
   secrets service then answers `Secret not found`, which counts as removed.
+
+### A webhook delete answers 409, the signing key is in use
+
+The toast reads `The signing key of this subscription is in use elsewhere in the secrets
+service; release it there first, then delete the subscription again` (log action
+`webhook_signing_key_in_use`). What holds the key is a hypervisor in inventory whose
+credential secret is the webhook's signing key: the secret named
+`webhook-signing-key-<webhook id>`. A hypervisor can no longer be pointed at a signing
+key, so this is one pointed at it before signing keys became service-managed, or saved
+by an inventory still running an older release during that upgrade. The secrets service
+refuses to remove a secret a hypervisor references, and "release it there" means
+pointing that hypervisor at another secret; no secrets route releases it.
+
+The delete has begun, so the webhook stays on the Webhooks page as `Delete unfinished`:
+it receives no event handled after the delete began and cannot be resumed. Deleting it
+again keeps answering this 409 until the hypervisor lets go of the key.
+
+1. Find the hypervisors that use the key. On the Administration, Hypervisors page, the
+   Secret column shows the name `webhook-signing-key-<webhook id>` for each of them. By
+   the API: find the secret's id by that name in `GET /api/secrets/secrets` (as an
+   admin; it lists managed secrets with their names and `managed_by`), then look for
+   that id as `secret_id` in `GET /api/inventory/hypervisors`.
+2. Point each one at another secret: Edit on the Hypervisors page, where the Secret
+   field shows the key as managed by integration; select another secret and save (or
+   `PUT /api/inventory/hypervisors/<id>` with `{"secret_id": "<another secret id>"}`).
+   A hypervisor no longer needed can be deleted instead.
+3. Delete the webhook again. With nothing referencing the key the secrets service
+   removes it, and the webhook goes.
 
 ## Migrations and database volumes
 

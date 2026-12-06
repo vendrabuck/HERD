@@ -11,6 +11,7 @@ import logging
 import secrets
 import uuid
 from collections import OrderedDict
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from herd_common.auth import make_auth_dependencies
@@ -50,6 +51,12 @@ router = APIRouter(prefix="/webhooks", tags=["v1-webhooks"])
 # Issue #1106: a subscription migration 0003 paused has no signing key, so a
 # resume would only turn every matching event into a `failed` row.
 NO_SIGNING_KEY_DETAIL = "This subscription has no signing key; delete it and register it again"
+# Issue #1771: a delete began and did not finish, so the key may be gone; only a
+# delete that completes ends that state.
+DELETE_PENDING_DETAIL = (
+    "A delete of this subscription has not finished, so its signing key may be gone; "
+    "delete it again"
+)
 # The secrets service refuses to delete a secret a hypervisor references
 # (OPS-SECRET-13); the upstream detail is never relayed. Since issue #1650 a
 # hypervisor can no longer be pointed at a signing key, so this answers only for a
@@ -261,12 +268,20 @@ async def update_webhook(
     subscription is paused finishes its attempts and is recorded.
 
     A resume of a subscription with no signing key (one migration 0003 paused,
-    issue #1106) is refused with 409 and changes nothing."""
+    issue #1106), or of one whose delete began and has not finished (issue
+    #1771; its key may be gone), is refused with 409 and changes nothing."""
     # Issue #1078. The pause binds at load_matching_targets (active rows only);
     # deliver_one does not re-read is_active, so an in-flight fan-out finishes.
     sub = await db.get(WebhookSubscription, webhook_id)
     if sub is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
+    if body.is_active and sub.delete_started_at is not None:
+        logger.warning(
+            "Webhook subscription %s not resumed: its delete has not finished",
+            sub.id,
+            extra={"action": "webhook_resume_refused", "webhook_id": str(sub.id)},
+        )
+        raise HTTPException(status_code=409, detail=DELETE_PENDING_DETAIL)
     if body.is_active and sub.signing_key_id is None:
         logger.warning(
             "Webhook subscription %s not resumed: it has no signing key",
@@ -300,24 +315,55 @@ async def delete_webhook(
 ):
     """Delete a subscription, its delivery ledger, and its signing key.
 
-    The key is removed from the secrets service first (issue #1106), through the
+    Three writes, in this order (issue #1771). First the row's
+    `delete_started_at` is set and committed, unless an earlier attempt set it:
+    from then on the subscription is left out of every event whose targets are
+    loaded after the commit, a resume is refused, and nothing clears the mark. A
+    fan-out that loaded it earlier is not interrupted: that delivery finishes, and
+    records `signing key not found` if the key is gone when it reads it. Second
+    the key is removed from the secrets service (issue #1106), through the
     internal route with INTERNAL_API_TOKEN as the service that manages it (issue
-    #1650); a key the secrets service no longer has (its 404 `Secret not found`, and
-    no other 404) counts as removed. When the
-    secrets service refuses because a hypervisor references the key (its 409
-    `secret_in_use`, OPS-SECRET-13), the answer is 409 with fixed wording; when it
-    cannot remove it for any other reason (unreachable, or any answer but 204, that
-    404, or that 409), the answer is 503.
-    Either way nothing is deleted, so a subscription is never deleted while its
-    key stays behind. The secrets service's own delete asks inventory whether a
-    hypervisor references the secret (OPS-SECRET-14), so an unreachable inventory
-    refuses this delete with 503 too."""
+    #1650); a key the secrets service no longer has (its 404 `Secret not found`,
+    and no other 404) counts as removed. Third the row is deleted, its ledger
+    with it.
+
+    When the secrets service refuses because a hypervisor references the key (its
+    409 `secret_in_use`, OPS-SECRET-13), the answer is 409 with fixed wording; when
+    it cannot remove it for any other reason (unreachable, timed out, or any answer
+    but 204, that 404, or that 409), the answer is 503. The secrets service's own
+    delete asks inventory whether a hypervisor references the secret
+    (OPS-SECRET-14), so an unreachable inventory refuses this delete with 503 too.
+
+    What can be left behind: on a 409 or a 503, or when the request stops after
+    the first write, the row is kept with its mark, and its key may or may not
+    still exist (a timed-out or lost answer does not say whether the secrets
+    service removed it). The row is never deleted while its key may still exist,
+    and no event whose targets are loaded after the mark is delivered to it.
+    Deleting it again repairs it: the key's removal is safe to repeat, since a
+    key already removed answers `Secret not found`, which counts as removed. When
+    the secrets service keeps refusing with 409 `secret_in_use`, a hypervisor in
+    inventory uses the key as its credential; the row stays marked until that
+    hypervisor is pointed at another secret or deleted (docs/TROUBLESHOOTING.md)."""
     sub = await db.get(WebhookSubscription, webhook_id)
     if sub is None:
         raise HTTPException(status_code=404, detail="Webhook not found")
-    if sub.signing_key_id is not None:
+    key_id = sub.signing_key_id
+    if key_id is not None:
+        # Write 1 of 3, committed before the key is touched: from here the row
+        # is left out of every fan-out that loads its targets after this commit
+        # and cannot be resumed, so whatever happens next (an answer lost, a
+        # refusal, a stop before write 3) never leaves a subscription that goes
+        # on delivering without its key; a fan-out loaded before it finishes
+        # (INTEG-HOOK-25). Forward-only: kept from the first attempt and never
+        # cleared, so no attempt's outcome can make a row live again while
+        # another attempt may have removed its key.
+        if sub.delete_started_at is None:
+            sub.delete_started_at = datetime.now(timezone.utc)
+            await db.commit()
+        # Write 2, safe to repeat: a key already removed answers `Secret not
+        # found`, which delete_signing_key takes as removed.
         try:
-            await delete_signing_key(sub.signing_key_id)
+            await delete_signing_key(key_id)
         except SigningKeyInUse:
             logger.warning(
                 "Webhook delete refused: the signing key is in use elsewhere in the secrets "
@@ -332,6 +378,8 @@ async def delete_webhook(
                 extra={"action": "webhook_signing_key_delete_failed", "webhook_id": str(sub.id)},
             )
             raise HTTPException(status_code=503, detail=KEY_STORE_UNAVAILABLE_DETAIL) from None
+    # Write 3: the key is confirmed gone (204, or the secrets service's own
+    # not-found), or the row never had one, so the row goes, its ledger with it.
     await db.delete(sub)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

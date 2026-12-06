@@ -66,7 +66,9 @@ class Target:
 
 
 async def load_matching_targets(session_factory, event_name: str) -> list[Target]:
-    """Return active subscriptions subscribed to `event_name`.
+    """Return active subscriptions subscribed to `event_name`, leaving out every
+    subscription whose delete began and has not finished (`delete_started_at`
+    set, issue #1771), since its signing key may already be gone.
 
     Matching is done in Python (load active rows, filter by JSON membership) so it
     stays portable across the SQLite unit backend and Postgres; the active set is
@@ -76,7 +78,10 @@ async def load_matching_targets(session_factory, event_name: str) -> list[Target
         rows = (
             (
                 await session.execute(
-                    select(WebhookSubscription).where(WebhookSubscription.is_active.is_(True))
+                    select(WebhookSubscription).where(
+                        WebhookSubscription.is_active.is_(True),
+                        WebhookSubscription.delete_started_at.is_(None),
+                    )
                 )
             )
             .scalars()

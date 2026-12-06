@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import uuid
+from datetime import datetime, timezone
 
 import httpx
 import jwt
@@ -132,6 +133,37 @@ async def test_load_matching_targets_filters_by_event_and_active(session_factory
 
     completed = await load_matching_targets(session_factory, "reservation.completed")
     assert {t.target_url for t in completed} == {"https://b.example/hook"}
+
+
+async def test_load_matching_targets_leaves_out_a_subscription_whose_delete_began(
+    session_factory,
+):
+    """Issue #1771: a row whose delete began and did not finish may have lost its
+    key, so it is never a target, active or not; the same row unmarked is one."""
+    async with session_factory() as s:
+        s.add_all(
+            [
+                WebhookSubscription(
+                    target_url="https://live.example/hook",
+                    event_types=["reservation.created"],
+                ),
+                WebhookSubscription(
+                    target_url="https://deleting.example/hook",
+                    event_types=["reservation.created"],
+                    delete_started_at=datetime.now(timezone.utc),
+                ),
+                WebhookSubscription(
+                    target_url="https://deleting-paused.example/hook",
+                    event_types=["reservation.created"],
+                    is_active=False,
+                    delete_started_at=datetime.now(timezone.utc),
+                ),
+            ]
+        )
+        await s.commit()
+
+    targets = await load_matching_targets(session_factory, "reservation.created")
+    assert [t.target_url for t in targets] == ["https://live.example/hook"]
 
 
 # --- delivery -------------------------------------------------------------
