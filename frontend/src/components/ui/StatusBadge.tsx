@@ -1,4 +1,5 @@
 import { cn } from "@/lib/cn";
+import { ownValue } from "@/lib/ownValue";
 
 /**
  * Single source of truth for status-badge color tokens. Keyed by the backend
@@ -76,7 +77,7 @@ export function StatusBadge({ status, label, title, className }: StatusBadgeProp
       title={title}
       className={cn(
         "inline-block text-xs px-1.5 py-0.5 rounded font-medium",
-        STATUS_COLORS[status] ?? FALLBACK,
+        ownValue(STATUS_COLORS, status) ?? FALLBACK,
         className,
       )}
     >

@@ -33,6 +33,8 @@ vi.mock("@/stores/authStore", () => {
 
 import { server } from "../mocks/server";
 import { ReportingPage } from "@/pages/ReportingPage";
+import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
+import { humanizePurposeCategory } from "@/lib/purposeCategories";
 
 function renderWithProviders(node: ReactNode) {
   const client = new QueryClient({
@@ -476,5 +478,36 @@ describe("ReportingPage Purpose section, CSV downloads", () => {
         "device_purpose",
       ]),
     );
+  });
+});
+
+// Issue #1772: a category named like an inherited object member is labeled by
+// its words in the bar chart, confirmed and suggested alike.
+describe("ReportingPage Purpose section, categories named like inherited members", () => {
+  it("labels every such category by its words, confirmed and (suggested)", async () => {
+    server.use(
+      http.get("/api/reservations/reports/utilization", () =>
+        HttpResponse.json({
+          ...REPORT_WITH_PURPOSE,
+          by_purpose: INHERITED_MEMBER_NAMES.map((name, i) => ({
+            purpose_category: name,
+            reservations: 1,
+            device_hours: 100 - i,
+          })),
+          by_purpose_suggested: INHERITED_MEMBER_NAMES.map((name, i) => ({
+            purpose_category: name,
+            reservations: 1,
+            device_hours: 50 - i,
+          })),
+        }),
+      ),
+    );
+    renderWithProviders(<ReportingPage />);
+    await screen.findByText("Device-hours by purpose");
+    for (const name of INHERITED_MEMBER_NAMES) {
+      const words = humanizePurposeCategory(name);
+      expect(screen.getAllByText(words, { exact: true }).length, name).toBeGreaterThan(0);
+      expect(screen.getByText(`${words} (suggested)`, { exact: true })).toBeInTheDocument();
+    }
   });
 });

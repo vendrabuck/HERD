@@ -1,4 +1,5 @@
 import type { ForkSkippedConstrainedEdge } from "@/types/reservation.types";
+import { ownValue } from "@/lib/ownValue";
 
 // Display helpers for the fork save result toast (ForkSaveResultToast).
 
@@ -15,7 +16,7 @@ export function skippedEdgeText(
   deviceLabels: Record<string, string> = {},
 ): string {
   const side = (deviceId: string, port: string | null) =>
-    `${deviceLabels[deviceId] ?? shortId(deviceId)} ${port ?? "any port"}`;
+    `${ownValue(deviceLabels, deviceId) ?? shortId(deviceId)} ${port ?? "any port"}`;
   return `${side(edge.source_device_id, edge.source_port_name)} to ${side(
     edge.target_device_id,
     edge.target_port_name,

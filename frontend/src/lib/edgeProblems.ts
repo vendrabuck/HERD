@@ -1,6 +1,7 @@
 import type { Edge } from "@xyflow/react";
 
 import type { LayerEdgeData } from "@/types/topology.types";
+import { ownValue } from "@/lib/ownValue";
 
 /**
  * Server-reported invalid canvas lines (issue #1066).
@@ -40,7 +41,7 @@ const INVALID_EDGE_REASON_TEXT: Record<string, string> = {
 };
 
 export function invalidEdgeReasonText(reason: string): string {
-  return INVALID_EDGE_REASON_TEXT[reason] ?? reason;
+  return ownValue(INVALID_EDGE_REASON_TEXT, reason) ?? reason;
 }
 
 /**
