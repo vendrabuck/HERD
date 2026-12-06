@@ -54,6 +54,7 @@ import uuid
 from collections import defaultdict
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -65,7 +66,6 @@ from app.models.vlan_assignment import VlanAssignment
 from app.services import nats_consumer
 from app.services.nats_consumer import (
     TransientUpstreamError,
-    _FetchContext,
     _teardown_from_ledgers,
     handle_reservation_event,
     handle_wiring_changed,
@@ -76,6 +76,8 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._upstream_stub import StubUpstreamReader
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -197,37 +199,22 @@ class _Upstreams:
     async def _fabric(self, device_id):
         return self._fabrics[str(device_id)]
 
-    def enter(self, stack: ExitStack, *, inventory=True):
-        if inventory:
-            stack.enter_context(
-                patch(
-                    "app.services.wiring.upstream._fetch_device",
-                    new=AsyncMock(side_effect=self._device),
-                )
-            )
-            stack.enter_context(
-                patch(
-                    "app.services.nats_consumer._fetch_template",
-                    new=AsyncMock(side_effect=self._template),
-                )
-            )
-            stack.enter_context(
-                patch(
-                    "app.services.wiring.upstream._fetch_template",
-                    new=AsyncMock(side_effect=self._template),
-                )
-            )
+    def reader(self, *, inventory=True, client=None):
+        """The stub reader: the fork's wires, and with `inventory` the switch and template
+        reads above (without it those reads are the real ones, over `client`)."""
+        return StubUpstreamReader(
+            devices=self._device if inventory else None,
+            templates=self._template if inventory else None,
+            fork_intents=self._fork,
+            client=client,
+        )
+
+    def enter(self, stack: ExitStack):
         stack.enter_context(
             patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d"))
         )
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=self._execute)
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_fork_intended_wires",
-                new=AsyncMock(side_effect=self._fork),
-            )
         )
         stack.enter_context(
             patch(
@@ -244,14 +231,16 @@ async def _wiring_changed(up: _Upstreams, fork_version: int) -> None:
     with ExitStack() as stack:
         up.enter(stack)
         await handle_wiring_changed(
-            {"reservation_id": RES_ID, "fork_version": fork_version}, _db_session_factory()
+            {"reservation_id": RES_ID, "fork_version": fork_version},
+            _db_session_factory(),
+            reader=up.reader(),
         )
 
 
 async def _teardown(up: _Upstreams) -> None:
     with ExitStack() as stack:
         up.enter(stack)
-        await _teardown_from_ledgers(RES_ID, _FetchContext(None), _db_session_factory())
+        await _teardown_from_ledgers(RES_ID, up.reader(), _db_session_factory())
 
 
 async def _freeze(reservation=RES) -> None:
@@ -625,7 +614,7 @@ async def test_a_failed_join_committed_after_the_candidate_read_keeps_the_alloca
             )
         )
         await nats_consumer._release_reservation_orphaned_allocations(
-            RES_ID, _FetchContext(None), _db_session_factory()
+            RES_ID, up.reader(), _db_session_factory()
         )
 
     assert outcomes == [(False, {"reservation_wide": True})]
@@ -698,7 +687,7 @@ async def test_an_expired_claim_holds_nothing_on_a_frozen_reservation():
     with ExitStack() as stack:
         up.enter(stack)
         await nats_consumer._release_reservation_orphaned_allocations(
-            RES_ID, _FetchContext(None), _db_session_factory()
+            RES_ID, up.reader(), _db_session_factory()
         )
     assert (await _allocations())[alloc].status == "RELEASED"
     assert up.actions("delete_vlan") == [(None, SEEDED_VLAN)]
@@ -886,7 +875,7 @@ async def _tick(up: _Upstreams) -> dict:
 
     with ExitStack() as stack:
         up.enter(stack)
-        return await run_wiring_retry_tick(_db_session_factory())
+        return await run_wiring_retry_tick(_db_session_factory(), reader=up.reader())
 
 
 async def _manual(up: _Upstreams) -> dict:
@@ -894,7 +883,7 @@ async def _manual(up: _Upstreams) -> dict:
 
     with ExitStack() as stack:
         up.enter(stack)
-        return await reattempt_reservation(RES, _db_session_factory())
+        return await reattempt_reservation(RES, _db_session_factory(), reader=up.reader())
 
 
 async def _two_pending_removals() -> dict[str, uuid.UUID]:
@@ -1023,7 +1012,7 @@ async def test_a_held_build_ending_after_the_teardown_releases_the_other_allocat
         ).scalar_one()
     with ExitStack() as stack:
         up.enter(stack)
-        await _reattempt_l2_rows([h_row], _db_session_factory(), claims, set())
+        await _reattempt_l2_rows([h_row], _db_session_factory(), claims, set(), ctx=up.reader())
 
     rows = await _allocations()
     assert rows[leaked].status == "RELEASED"
@@ -1097,14 +1086,17 @@ async def _deliver(up: _Upstreams, transport, fork_version: int, num_delivered: 
     js = MagicMock()
     js.publish = AsyncMock()
     with ExitStack() as stack:
-        up.enter(stack, inventory=False)
+        up.enter(stack)
         stack.enter_context(patch("app.services.nats_consumer.httpx.AsyncClient", new=_client))
         stack.enter_context(
             patch("app.services.nats_consumer.apply_reservation_event_tiers", new=AsyncMock())
         )
-        result = await process_reservation_message(
-            msg, js, handle_reservation_event, _db_session_factory()
+        # The switch and template reads are the real ones, over a client on the transport.
+        handler = partial(
+            handle_reservation_event,
+            reader=up.reader(inventory=False, client=real_client(transport=transport)),
         )
+        result = await process_reservation_message(msg, js, handler, _db_session_factory())
     js.publish.assert_not_awaited()
     return result, msg
 

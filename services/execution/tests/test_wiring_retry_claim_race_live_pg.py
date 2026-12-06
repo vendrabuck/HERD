@@ -111,6 +111,8 @@ from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._upstream_stub import StubUpstreamReader, always
+
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
 
@@ -338,6 +340,9 @@ def _scope_to_reservation(real_fn, reservation_id: uuid.UUID):
 
 
 def _patches(execute_fn, reservation_id: uuid.UUID):
+    """(patches, reader): the driver seams and this test's ledger scoping, and the stub
+    reader for the switch and template reads."""
+
     async def _device(device_id, client=None):
         if str(device_id) == str(SWITCH_ID):
             return SWITCH_DATA
@@ -348,16 +353,8 @@ def _patches(execute_fn, reservation_id: uuid.UUID):
             "field_data": {},
         }
 
+    reader = StubUpstreamReader(devices=_device, templates=always(TEMPLATE_DATA))
     return [
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch(
-            "app.services.nats_consumer._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         # issue #1473: this process's tick must still select the hidden rows.
@@ -377,7 +374,7 @@ def _patches(execute_fn, reservation_id: uuid.UUID):
             "app.services.wiring_retry_service.due_failed_route_rows",
             new=_scope_to_reservation(_real_due_failed_route_rows, reservation_id),
         ),
-    ]
+    ], reader
 
 
 async def _foreign_ledger_snapshot(session_factory, reservation_id: uuid.UUID) -> dict:
@@ -416,7 +413,7 @@ async def _cleanup(session_factory, reservation_id: uuid.UUID) -> None:
         await db.commit()
 
 
-async def _race(session_factory, reservation_id, entered, release, state):
+async def _race(session_factory, reservation_id, entered, release, state, reader):
     """The manual channel holds the claim; the whole tick runs inside its drive.
 
     Returns (manual_result, tick_stats). The manual call runs as a task until the stub
@@ -427,8 +424,8 @@ async def _race(session_factory, reservation_id, entered, release, state):
     under test has to come from the database, not from a shared session.
     """
     return await _loser_inside_holders_drive(
-        reattempt_reservation(reservation_id, _session_ctx(session_factory)),
-        lambda: run_wiring_retry_tick(_session_ctx(session_factory)),
+        reattempt_reservation(reservation_id, _session_ctx(session_factory), reader=reader),
+        lambda: run_wiring_retry_tick(_session_ctx(session_factory), reader=reader),
         state,
         entered,
         release,
@@ -525,11 +522,13 @@ async def test_l1_row_is_driven_exactly_once_across_both_channels(session_factor
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
     try:
-        manual, stats = await _race(session_factory, reservation_id, entered, release, state)
+        manual, stats = await _race(
+            session_factory, reservation_id, entered, release, state, reader
+        )
     finally:
         for p in reversed(patches):
             p.stop()
@@ -588,11 +587,13 @@ async def test_l2_row_is_driven_exactly_once_across_both_channels(session_factor
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
     try:
-        manual, stats = await _race(session_factory, reservation_id, entered, release, state)
+        manual, stats = await _race(
+            session_factory, reservation_id, entered, release, state, reader
+        )
     finally:
         for p in reversed(patches):
             p.stop()
@@ -635,11 +636,13 @@ async def test_l3_pin_is_driven_exactly_once_across_both_channels(session_factor
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
     try:
-        manual, stats = await _race(session_factory, reservation_id, entered, release, state)
+        manual, stats = await _race(
+            session_factory, reservation_id, entered, release, state, reader
+        )
     finally:
         for p in reversed(patches):
             p.stop()
@@ -685,13 +688,15 @@ async def test_the_manual_channel_reports_in_progress_when_the_tick_wins(session
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
     try:
         stats, manual_result = await _loser_inside_holders_drive(
-            run_wiring_retry_tick(_session_ctx(session_factory)),
-            lambda: reattempt_reservation(reservation_id, _session_ctx(session_factory)),
+            run_wiring_retry_tick(_session_ctx(session_factory), reader=reader),
+            lambda: reattempt_reservation(
+                reservation_id, _session_ctx(session_factory), reader=reader
+            ),
             state,
             entered,
             release,
@@ -772,7 +777,7 @@ async def test_a_row_selected_before_it_was_claimed_loses_the_drive_time_cas(ses
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
     try:
@@ -782,8 +787,8 @@ async def test_a_row_selected_before_it_was_claimed_loses_the_drive_time_cas(ses
         # itself preselected for this test, never any foreign row the same real query
         # might have also returned (issue #819).
         manual_result, outcomes = await _loser_inside_holders_drive(
-            reattempt_reservation(reservation_id, _session_ctx(session_factory)),
-            lambda: _reattempt_rows([own_row], _session_ctx(session_factory)),
+            reattempt_reservation(reservation_id, _session_ctx(session_factory), reader=reader),
+            lambda: _reattempt_rows([own_row], _session_ctx(session_factory), ctx=reader.fresh()),
             state,
             entered,
             release,
@@ -866,26 +871,33 @@ async def test_a_load_failure_from_an_early_pass_must_not_rewrite_a_held_row(ses
     early_row = await _preselect_own_row(session_factory, row_id)
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
     holder = None
     try:
-        holder = asyncio.create_task(run_wiring_retry_tick(_session_ctx(session_factory)))
+        holder = asyncio.create_task(
+            run_wiring_retry_tick(_session_ctx(session_factory), reader=reader)
+        )
         await _wait_entered(entered)
 
         # Pass B: the switch is gone for it (only B fetches from here on; A fetched
         # before it entered the drive).
-        with patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(return_value=None)):
-            await _reattempt_rows(
-                [early_row], _session_ctx(session_factory), WiringRowClaims(), set()
-            )
+        await _reattempt_rows(
+            [early_row],
+            _session_ctx(session_factory),
+            WiringRowClaims(),
+            set(),
+            ctx=reader.replace(devices=always(None)),
+        )
 
         async with session_factory() as db:
             mid = await db.get(L1ConnectionAssignment, row_id)
             mid_last_error, mid_claimed_until = mid.last_error, mid.claimed_until
 
-        manual_result = await reattempt_reservation(reservation_id, _session_ctx(session_factory))
+        manual_result = await reattempt_reservation(
+            reservation_id, _session_ctx(session_factory), reader=reader
+        )
         holder_still_driving = not release.is_set() and not state["returned"] and not holder.done()
     finally:
         release.set()
@@ -925,19 +937,25 @@ async def test_a_login_failure_from_an_early_pass_must_not_free_a_held_row(sessi
     early_row = await _preselect_own_row(session_factory, row_id)
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
     holder = None
     try:
-        holder = asyncio.create_task(run_wiring_retry_tick(_session_ctx(session_factory)))
+        holder = asyncio.create_task(
+            run_wiring_retry_tick(_session_ctx(session_factory), reader=reader)
+        )
         await _wait_entered(entered)
 
         state["fail_logins"] = True
-        await _reattempt_rows([early_row], _session_ctx(session_factory), WiringRowClaims(), set())
+        await _reattempt_rows(
+            [early_row], _session_ctx(session_factory), WiringRowClaims(), set(), ctx=reader.fresh()
+        )
         state["fail_logins"] = False
 
-        manual_result = await reattempt_reservation(reservation_id, _session_ctx(session_factory))
+        manual_result = await reattempt_reservation(
+            reservation_id, _session_ctx(session_factory), reader=reader
+        )
         holder_still_driving = not release.is_set() and not state["returned"] and not holder.done()
     finally:
         release.set()
@@ -1163,16 +1181,16 @@ async def test_a_stale_tick_cannot_park_a_row_the_manual_channel_is_driving(sess
         return [] if entered.is_set() else wires
 
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id) + [
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(side_effect=_intent),
-        )
-    ]
+    patches, reader = _patches(execute_fn, reservation_id)
+    reader = reader.replace(fork_intents=_intent)
 
     async def _stale_tick_then_read():
         outcomes = await _reattempt_rows(
-            [stale_copy], _session_ctx(session_factory), WiringRowClaims(), set()
+            [stale_copy],
+            _session_ctx(session_factory),
+            WiringRowClaims(),
+            set(),
+            ctx=reader.fresh(),
         )
         async with session_factory() as db:
             mid = (
@@ -1186,7 +1204,7 @@ async def test_a_stale_tick_cannot_park_a_row_the_manual_channel_is_driving(sess
         p.start()
     try:
         manual_result, (tick_outcomes, mid) = await _loser_inside_holders_drive(
-            reattempt_reservation(reservation_id, _session_ctx(session_factory)),
+            reattempt_reservation(reservation_id, _session_ctx(session_factory), reader=reader),
             _stale_tick_then_read,
             state,
             entered,
@@ -1257,17 +1275,13 @@ async def test_a_park_between_a_pass_plan_and_its_claim_refuses_the_build(sessio
         return [] if entered.is_set() else wires
 
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id) + [
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(side_effect=_intent),
-        )
-    ]
+    patches, reader = _patches(execute_fn, reservation_id)
+    reader = reader.replace(fork_intents=_intent)
     p1_claims = WiringRowClaims()
 
     async def _park_then_read():
         outcomes = await _reattempt_rows(
-            [p2_copy], _session_ctx(session_factory), WiringRowClaims(), set()
+            [p2_copy], _session_ctx(session_factory), WiringRowClaims(), set(), ctx=reader.fresh()
         )
         async with session_factory() as db:
             mid = await db.get(L1ConnectionAssignment, row_id)
@@ -1277,7 +1291,9 @@ async def test_a_park_between_a_pass_plan_and_its_claim_refuses_the_build(sessio
         p.start()
     try:
         p1_outcomes, (p2_outcomes, mid) = await _loser_inside_holders_drive(
-            _reattempt_rows([p1_copy], _session_ctx(session_factory), p1_claims),
+            _reattempt_rows(
+                [p1_copy], _session_ctx(session_factory), p1_claims, ctx=reader.fresh()
+            ),
             _park_then_read,
             state,
             entered,
@@ -1297,7 +1313,9 @@ async def test_a_park_between_a_pass_plan_and_its_claim_refuses_the_build(sessio
         # Conservation: the next pass takes X in its true direction.
         async with session_factory() as db:
             next_copy = await db.get(L1ConnectionAssignment, row_id)
-        next_outcomes = await _reattempt_rows([next_copy], _session_ctx(session_factory))
+        next_outcomes = await _reattempt_rows(
+            [next_copy], _session_ctx(session_factory), ctx=reader.fresh()
+        )
     finally:
         for p in reversed(patches):
             p.stop()
@@ -1445,7 +1463,6 @@ async def test_teardown_during_a_held_l3_provision_leaves_its_routes_recorded_fo
     from app.services.l1_assignment_service import freeze_reservation_wiring
     from app.services.nats_consumer import (
         _apply_l3_adjacency,
-        _FetchContext,
         _teardown_from_ledgers,
     )
     from app.services.route_service import FROZEN_PROVISION_PENDING_REMOVAL
@@ -1468,7 +1485,8 @@ async def test_teardown_during_a_held_l3_provision_leaves_its_routes_recorded_fo
         row_id = row.id
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
-    patches = _patches(execute_fn, reservation_id) + [
+    patches, reader = _patches(execute_fn, reservation_id)
+    patches += [
         patch("app.services.driver_loader.get_driver_metadata", new=AsyncMock(return_value={}))
     ]
 
@@ -1478,7 +1496,7 @@ async def test_teardown_during_a_held_l3_provision_leaves_its_routes_recorded_fo
                 str(reservation_id),
                 [],
                 [{"device_id": str(SWITCH_ID), "routes": [route]}],
-                _FetchContext(client),
+                reader.replace(client=client),
                 _session_ctx(session_factory),
                 retry_row_ids={str(SWITCH_ID): row_id},
                 claims=WiringRowClaims(),
@@ -1489,7 +1507,7 @@ async def test_teardown_during_a_held_l3_provision_leaves_its_routes_recorded_fo
             await freeze_reservation_wiring(db, reservation_id)
         async with httpx.AsyncClient() as client:
             await _teardown_from_ledgers(
-                str(reservation_id), _FetchContext(client), _session_ctx(session_factory)
+                str(reservation_id), reader.replace(client=client), _session_ctx(session_factory)
             )
 
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
@@ -1560,12 +1578,8 @@ async def test_a_reconcile_failure_write_during_a_held_l1_connect_still_records_
         row_id = row.id
 
     execute_fn, calls, entered, release, state = _gated_driver_stub()
-    patches = _patches(execute_fn, reservation_id) + [
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=_wires_for_pair("0/0/71", "0/0/72")),
-        )
-    ]
+    patches, reader = _patches(execute_fn, reservation_id)
+    reader = reader.replace(fork_intents=always(_wires_for_pair("0/0/71", "0/0/72")))
 
     async def _reconcile_failure_then_read():
         async with session_factory() as db:
@@ -1588,7 +1602,7 @@ async def test_a_reconcile_failure_write_during_a_held_l1_connect_still_records_
         p.start()
     try:
         manual_result, cleared = await _loser_inside_holders_drive(
-            reattempt_reservation(reservation_id, _session_ctx(session_factory)),
+            reattempt_reservation(reservation_id, _session_ctx(session_factory), reader=reader),
             _reconcile_failure_then_read,
             state,
             entered,
@@ -1739,7 +1753,6 @@ async def test_a_build_failure_landing_after_the_freeze_and_teardown_is_released
         _apply_l2_memberships,
         _apply_l3_adjacency,
         _apply_wiring_pairs,
-        _FetchContext,
         _teardown_from_ledgers,
     )
 
@@ -1779,7 +1792,7 @@ async def test_a_build_failure_landing_after_the_freeze_and_teardown_is_released
 
     async def _reconcile_build():
         async with httpx.AsyncClient() as client:
-            ctx = _FetchContext(client)
+            ctx = reader.replace(client=client)
             get_db = _session_ctx(session_factory)
             if layer == "l1":
                 await _apply_wiring_pairs(
@@ -1812,10 +1825,11 @@ async def test_a_build_failure_landing_after_the_freeze_and_teardown_is_released
             await freeze_reservation_wiring(db, reservation_id)
         async with httpx.AsyncClient() as client:
             await _teardown_from_ledgers(
-                str(reservation_id), _FetchContext(client), _session_ctx(session_factory)
+                str(reservation_id), reader.replace(client=client), _session_ctx(session_factory)
             )
 
-    patches = _patches(execute_fn, reservation_id) + [
+    patches, reader = _patches(execute_fn, reservation_id)
+    patches += [
         patch("app.services.driver_loader.get_driver_metadata", new=AsyncMock(return_value={}))
     ]
     for p in patches:
@@ -1838,7 +1852,7 @@ async def test_a_build_failure_landing_after_the_freeze_and_teardown_is_released
         await _hide(session_factory, model, rows[0][0])
 
         calls.clear()
-        stats = await run_wiring_retry_tick(_session_ctx(session_factory))
+        stats = await run_wiring_retry_tick(_session_ctx(session_factory), reader=reader)
         assert _RELEASE_ACTION[layer] in calls
         assert stats["released"] == 1
         rows = await _reservation_rows(session_factory, model, reservation_id)
@@ -2098,13 +2112,15 @@ async def test_two_concurrent_pinned_release_redrives_drive_the_row_once(session
     model, row_id = await _seed_pinned_release(session_factory, reservation_id, layer)
     execute_fn, calls, entered, release, state = _gated_driver_stub()
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
     try:
         first, second = await _loser_inside_holders_drive(
-            redrive_pinned_releases(reservation_id, _session_ctx(session_factory)),
-            lambda: redrive_pinned_releases(reservation_id, _session_ctx(session_factory)),
+            redrive_pinned_releases(reservation_id, _session_ctx(session_factory), reader=reader),
+            lambda: redrive_pinned_releases(
+                reservation_id, _session_ctx(session_factory), reader=reader
+            ),
             state,
             entered,
             release,
@@ -2145,7 +2161,7 @@ async def test_a_redrive_that_read_the_row_before_the_others_claim_loses_in_the_
     _model, row_id = await _seed_pinned_release(session_factory, reservation_id, layer)
     execute_fn, calls, entered, release, state = _gated_driver_stub()
     foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
-    patches = _patches(execute_fn, reservation_id)
+    patches, reader = _patches(execute_fn, reservation_id)
     for p in patches:
         p.start()
 
@@ -2154,11 +2170,13 @@ async def test_a_redrive_that_read_the_row_before_the_others_claim_loses_in_the_
 
     async def _second_call():
         with patch.object(wiring_retry_service, "claimable_row_ids", _stale_free):
-            return await redrive_pinned_releases(reservation_id, _session_ctx(session_factory))
+            return await redrive_pinned_releases(
+                reservation_id, _session_ctx(session_factory), reader=reader
+            )
 
     try:
         first, second = await _loser_inside_holders_drive(
-            redrive_pinned_releases(reservation_id, _session_ctx(session_factory)),
+            redrive_pinned_releases(reservation_id, _session_ctx(session_factory), reader=reader),
             _second_call,
             state,
             entered,

@@ -71,14 +71,14 @@ Limits. The scan reads the source; it does not run it:
   local variable of the same name or sits in code no test reaches, and a module
   alias counts in the whole file whatever scope binds it, so a dead patch can be
   missed but a live one is never refused by these.
-- A name looked up in more than one module (since #1341, `_fetch_template` is called
-  both from nats_consumer and from `_FetchContext.get_template` in
-  `app.services.wiring.upstream`): a patch on either module passes, though it stands
-  in for only the calls written in that module, and the other caller still runs the
-  real function. Which calls one test reaches is not something a source scan can
-  tell; for a move of code, the proof for this class is the run-time comparison in
-  docs/specs/TESTING.md (per test, which tests run the real body of each moved
-  function, on main and on the branch).
+- A name looked up in more than one module (from #1341 step 1 until step 1b,
+  `_fetch_template` was called both from nats_consumer and from
+  `_FetchContext.get_template` in `app.services.wiring.upstream`): a patch on either
+  module passes, though it stands in for only the calls written in that module, and
+  the other caller still runs the real function. Which calls one test reaches is not
+  something a source scan can tell; for a move of code, the proof for this class is
+  the run-time comparison in docs/specs/TESTING.md (per test, which tests run the
+  real body of each moved function, on main and on the branch).
 - Lookups not counted, each of which would make a live patch look dead (on
   2026-12-05 the indexed code held no `sys.modules`, `import_module`, `vars`,
   `__dict__`, or `__import__` read of a module): a module held in a variable or
