@@ -119,7 +119,9 @@ export function useDeleteWebhook() {
       queryClient.removeQueries({ queryKey: [...WEBHOOKS_KEY, id, "deliveries"] });
       return queryClient.invalidateQueries({ queryKey: WEBHOOKS_KEY, exact: true });
     },
-    onError: (err) => refetchListOnNotFound(queryClient, err),
+    // Whatever the failure: a 404 means another admin deleted it, and a
+    // failure with no usable answer may have deleted it (INTEG-UI-6).
+    onError: () => queryClient.invalidateQueries({ queryKey: WEBHOOKS_KEY, exact: true }),
   });
 }
 

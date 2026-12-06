@@ -379,3 +379,95 @@ async def test_the_read_by_name_answers_404_for_a_name_no_create_could_store(bas
             assert resp.json() == {"detail": "Secret not found"}
             denied = await client.get(url, headers={"X-Internal-Token": "definitely-wrong"})
             assert denied.status_code == 403, f"{path[:20]}: {denied.status_code} from {layer}"
+
+
+# The fields the Secrets page reads from every metadata answer (SecretSummary).
+_PAGE_SECRET_KEYS = {
+    "id",
+    "name",
+    "type",
+    "description",
+    "managed_by",
+    "key_version",
+    "created_by",
+    "updated_by",
+    "created_at",
+    "updated_at",
+}
+
+
+async def test_the_secrets_page_calls_answer_no_secret_value(admin_client):
+    """Issue #1330 (OPS-SECRET-25 to OPS-SECRET-29), through the gateway: the calls
+    the Secrets page makes, in its order (create, list, edit, replace the value,
+    rotate, delete), answer the shapes the page reads, and no answer holds any part of
+    either value, read as text. The values are a multi-line key with trailing spaces
+    and a line feed at the end, so the reveal (which the page never calls; this test
+    reads it to prove what arrived) shows each was stored byte for byte. After the
+    delete, the metadata read answers 404 `Secret not found`."""
+    name = _unique("int-1330-page")
+    first_tag, second_tag = uuid.uuid4().hex, uuid.uuid4().hex
+    first = "-----BEGIN KEY-----\nAAAA" + first_tag + "\nBBBB\n-----END KEY-----\n  "
+    second = "replaced-" + second_tag + "\t "
+    created = await admin_client.post(
+        "/secrets/secrets",
+        json={"name": name, "type": "ssh_key", "data": {"private_key": first}},
+    )
+    assert created.status_code == 201, created.text
+    secret_id = created.json()["id"]
+    assert set(created.json()) == _PAGE_SECRET_KEYS
+    deleted = False
+    try:
+        answers = [created]
+        listed = await admin_client.get("/secrets/secrets")
+        assert listed.status_code == 200, listed.text
+        [row] = [s for s in listed.json() if s["id"] == secret_id]
+        assert set(row) == _PAGE_SECRET_KEYS
+        assert row["name"] == name
+        assert row["managed_by"] is None
+        answers.append(listed)
+
+        edited = await admin_client.put(
+            f"/secrets/secrets/{secret_id}", json={"description": "lab login"}
+        )
+        assert edited.status_code == 200, edited.text
+        assert set(edited.json()) == _PAGE_SECRET_KEYS
+        assert edited.json()["description"] == "lab login"
+        answers.append(edited)
+        kept = await admin_client.get(f"/secrets/secrets/{secret_id}/value")
+        assert kept.json()["data"] == {"private_key": first}
+
+        replaced = await admin_client.put(
+            f"/secrets/secrets/{secret_id}", json={"data": {"password": second}}
+        )
+        assert replaced.status_code == 200, replaced.text
+        assert set(replaced.json()) == _PAGE_SECRET_KEYS
+        answers.append(replaced)
+        now = await admin_client.get(f"/secrets/secrets/{secret_id}/value")
+        assert now.json()["data"] == {"password": second}
+
+        rotated = await admin_client.post("/secrets/keys/rotate")
+        assert rotated.status_code == 200, rotated.text
+        assert set(rotated.json()) == {"new_version", "reencrypted"}
+        answers.append(rotated)
+        relisted = await admin_client.get("/secrets/secrets")
+        [row] = [s for s in relisted.json() if s["id"] == secret_id]
+        assert row["key_version"] == rotated.json()["new_version"]
+        answers.append(relisted)
+
+        pieces = [first.strip(), second.strip(), first_tag, second_tag]
+        holding = [
+            (a.request.method, a.request.url.path)
+            for a in answers
+            if any(piece in a.text for piece in pieces)
+        ]
+        assert holding == [], "an answer the page reads carries a secret value"
+
+        gone = await admin_client.delete(f"/secrets/secrets/{secret_id}")
+        assert gone.status_code == 204, gone.text
+        deleted = True
+        after = await admin_client.get(f"/secrets/secrets/{secret_id}")
+        assert after.status_code == 404, after.text
+        assert after.json() == {"detail": "Secret not found"}
+    finally:
+        if not deleted:
+            await admin_client.delete(f"/secrets/secrets/{secret_id}")

@@ -84,6 +84,7 @@ const ADMIN_DROPDOWN_ENTRIES: [string, string][] = [
   ["/admin/users", "Users"],
   ["/admin/api-tokens", "API Tokens"],
   ["/admin/webhooks", "Webhooks"],
+  ["/admin/secrets", "Secrets"],
   ["/admin/about", "About"],
 ];
 

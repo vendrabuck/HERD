@@ -1,6 +1,7 @@
 import axios, { type AxiosError, type InternalAxiosRequestConfig } from "axios";
 import { readStoredTokens, useAuthStore, type StoredTokens } from "@/stores/authStore";
 import { rejectUnreadableAnswer } from "./answerGuard";
+import { sendBodiesAsBuilt } from "./sendAsBuilt";
 
 interface RetryableRequest extends InternalAxiosRequestConfig {
   _retry?: boolean;
@@ -10,6 +11,10 @@ const apiClient = axios.create({
   baseURL: "/api",
   headers: { "Content-Type": "application/json" },
 });
+
+// Every body is sent exactly as the caller built it, keys named `__proto__`,
+// `constructor`, and `prototype` included (`sendAsBuilt.ts`).
+sendBodiesAsBuilt(apiClient);
 
 // Attach JWT token from store on every request
 apiClient.interceptors.request.use((config) => {

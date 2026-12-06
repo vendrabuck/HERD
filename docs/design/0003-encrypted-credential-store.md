@@ -124,7 +124,11 @@ captured logs for the plaintext across a full request cycle.
    healthcheck stays red and no half-alive service can accept writes it
    cannot encrypt.
 4. v1 UI scope: API-only versus an admin secrets page. Default: API-only;
-   the UI lands when a consumer exists (#32).
+   the UI lands when a consumer exists (#32). Update (issue #1330): the page
+   exists, Administration, Secrets (`/admin/secrets`), over the same admin
+   routes with no backend change; it never calls the reveal route, so a value
+   still leaves the store only through the API (OPS-SECRET-25 to OPS-SECRET-29
+   in `docs/specs/operations-and-observability.md`).
 
 ## Testing
 

@@ -68,6 +68,7 @@ export function useRevokeApiToken() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: revokeApiToken,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: API_TOKENS_KEY }),
+    // Whatever the outcome: a revoke with no usable answer may have happened.
+    onSettled: () => queryClient.invalidateQueries({ queryKey: API_TOKENS_KEY }),
   });
 }
