@@ -22,10 +22,9 @@ from herd_common.column_text import (
     CANVAS,
     FILE,
     FIXED_SET,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     TEXT_COLUMN,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -118,11 +117,6 @@ async def client(session_factory):
     app.dependency_overrides.clear()
 
 
-def _nul_items(resp) -> list[tuple]:
-    assert resp.status_code == 422, resp.text
-    return [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]]
-
-
 def _connection(field: str, text: str) -> dict:
     body = {
         "device_a_id": str(uuid.uuid4()),
@@ -139,9 +133,9 @@ async def test_a_connection_with_a_nul_is_a_422_and_stores_nothing(
     client, session_factory, text, field
 ):
     single = await client.post("/connections", json=_connection(field, text))
-    assert _nul_items(single) == [(NUL_TEXT_TYPE, ["body", field], NUL_TEXT_MESSAGE)]
+    assert (single.status_code, single.json()) == (422, nul_text_refusal("body", field))
     bulk = await client.post("/connections/bulk", json={"items": [_connection(field, text)]})
-    assert _nul_items(bulk) == [(NUL_TEXT_TYPE, ["body", "items", 0, field], NUL_TEXT_MESSAGE)]
+    assert (bulk.status_code, bulk.json()) == (422, nul_text_refusal("body", "items", 0, field))
     async with session_factory() as session:
         assert (await session.execute(select(Connection))).scalars().all() == []
 
@@ -156,7 +150,7 @@ async def test_a_fork_whose_author_holds_a_nul_is_a_422_and_stores_nothing(
         json={"reservation_id": reservation_id, "created_by": text, "member_device_ids": []},
         headers=INTERNAL,
     )
-    assert _nul_items(created) == [(NUL_TEXT_TYPE, ["body", "created_by"], NUL_TEXT_MESSAGE)]
+    assert (created.status_code, created.json()) == (422, nul_text_refusal("body", "created_by"))
     saved = await client.post(
         f"/internal/forks/{reservation_id}/save",
         json={
@@ -166,7 +160,7 @@ async def test_a_fork_whose_author_holds_a_nul_is_a_422_and_stores_nothing(
         },
         headers=INTERNAL,
     )
-    assert _nul_items(saved) == [(NUL_TEXT_TYPE, ["body", "created_by"], NUL_TEXT_MESSAGE)]
+    assert (saved.status_code, saved.json()) == (422, nul_text_refusal("body", "created_by"))
     async with session_factory() as session:
         assert (await session.execute(select(ReservationFork))).scalars().all() == []
 
@@ -188,4 +182,4 @@ async def test_a_fork_whose_author_holds_a_nul_is_a_422_and_stores_nothing(
 async def test_a_filter_holding_a_nul_is_a_422_naming_it(client, text, path, params, name, headers):
     sent = {key: (text if value == "{text}" else value) for key, value in params.items()}
     resp = await client.get(path, params=sent, headers=headers)
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["query", name], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("query", name))

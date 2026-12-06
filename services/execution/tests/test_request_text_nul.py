@@ -16,11 +16,10 @@ from app.main import app
 from herd_common.column_text import (
     FIXED_SET,
     NOT_STORED,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     TEXT_COLUMN,
     THROUGH_A_DRIVER,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -76,11 +75,6 @@ def _admin() -> dict:
 NUL_TEXT = ["\x00", "ge-0/0/1\x00", "\x00configure"]
 
 
-def _nul_items(resp) -> list[tuple]:
-    assert resp.status_code == 422, resp.text
-    return [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]]
-
-
 @pytest.mark.parametrize("text", NUL_TEXT)
 @pytest.mark.parametrize("field", ["action", "port_a", "port_b"])
 @pytest.mark.parametrize(
@@ -97,7 +91,7 @@ async def test_an_execute_with_a_nul_is_a_422_before_any_run(text, field, path, 
     }
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(path, json=body, headers=headers())
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", field], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", field))
 
 
 @pytest.mark.parametrize("text", NUL_TEXT)
@@ -119,7 +113,7 @@ async def test_a_filter_holding_a_nul_is_a_422_naming_it(text, path, params, nam
     sent = {key: (text if value == "{text}" else value) for key, value in params.items()}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get(path, params=sent, headers=headers())
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["query", name], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("query", name))
 
 
 @pytest.mark.parametrize(
@@ -155,4 +149,4 @@ async def test_method_kwargs_holding_a_nul_anywhere_is_a_422_before_any_run(
     }
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(path, json=body, headers=headers())
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", "method_kwargs"], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "method_kwargs"))

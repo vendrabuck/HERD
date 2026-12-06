@@ -23,11 +23,10 @@ from app.services import auth_service
 from herd_common.column_text import (
     ENCRYPTED_OR_HASHED,
     NOT_STORED,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     OWN_RULE,
     TEXT_COLUMN,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from sqlalchemy import event, func, select
@@ -79,11 +78,6 @@ NUL_TEXT = ["\x00", "lab\x00", "\x00lab"]
 JSON = {"content-type": "application/json"}
 
 
-def _nul_items(resp) -> list[tuple]:
-    assert resp.status_code == 422, resp.text
-    return [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]]
-
-
 async def _count(model) -> int:
     async with TestSessionLocal() as session:
         return (await session.execute(select(func.count()).select_from(model))).scalar()
@@ -126,7 +120,7 @@ async def test_an_admin_write_with_a_nul_is_a_422_and_stores_nothing(
 ):
     async with make_client(mock_user(Role.SUPERADMIN)) as client:
         resp = await getattr(client, method)(path, json=body(text))
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", field], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", field))
     for model in (UserGroup, ApiToken, LdapGroupMapping, User):
         assert await _count(model) == 0
 
@@ -143,7 +137,7 @@ async def test_a_registration_with_a_nul_full_name_is_a_422_and_stores_nothing(m
                 "full_name": text,
             },
         )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ["body", "full_name"], NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "full_name"))
     assert await _count(User) == 0
 
 

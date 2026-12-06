@@ -47,7 +47,8 @@ export function BundledEdge({
   // but a stored line typed bundledEdge reaches here with its own stored
   // `data`: `members` that is not a list draws as no members, and a member
   // that is not an object as one with no id and no data.
-  const storedMembers = canvasRecord(data).members;
+  const stored = canvasRecord(data);
+  const storedMembers = stored.members;
   const members = useMemo(
     () =>
       (Array.isArray(storedMembers) ? (storedMembers as unknown[]) : []).map((m) => {
@@ -142,7 +143,7 @@ export function BundledEdge({
                           elementsSelectable/deleteKeyCode read-only gating
                           the way bundle-level Delete does; an archived
                           fork's as-built canvas must stay non-editable. */}
-                      {!canvasRecord(data).isReadOnly && (
+                      {!stored.isReadOnly && (
                         <button
                           type="button"
                           onClick={() => removeEdge(member.id as string)}

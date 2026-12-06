@@ -3,12 +3,12 @@ from typing import Any
 
 from app.schemas._types import (
     NAME_MAX_LENGTH,
-    ColumnText,
     OptionalUUIDStr,
     UUIDStr,
     UUIDStrList,
 )
 from app.services.canvas_shape import CanvasData
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, Field
 
 

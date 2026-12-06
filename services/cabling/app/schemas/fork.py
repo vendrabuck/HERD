@@ -2,9 +2,10 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from app.schemas._types import ColumnText, OptionalUUIDStr, UUIDStr, UUIDStrList
+from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
 from app.schemas.topology import InvalidEdge
 from app.services.canvas_shape import CanvasData
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, Field
 
 
