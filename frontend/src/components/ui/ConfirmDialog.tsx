@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef } from "react";
+import { useId, useRef } from "react";
+import { useModalDialog } from "@/hooks/useModalDialog";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -25,33 +26,9 @@ export function ConfirmDialog({
   // Per-instance ids (issue #1318): one ConfirmDialog is mounted per list row.
   const titleId = useId();
   const descId = useId();
-  // Hold the latest onCancel in a ref so the native 'cancel' listener below can
-  // be installed once and still call the current callback on every invocation.
-  const onCancelRef = useRef(onCancel);
-  useEffect(() => {
-    onCancelRef.current = onCancel;
-  }, [onCancel]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) {
-      dialog.showModal();
-    } else if (!open && dialog.open) {
-      dialog.close();
-    }
-  }, [open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const handleCancel = (e: Event) => {
-      e.preventDefault();
-      onCancelRef.current();
-    };
-    dialog.addEventListener("cancel", handleCancel);
-    return () => dialog.removeEventListener("cancel", handleCancel);
-  }, []);
+  // Escape, the platform's close requests, and any native close all reach
+  // onCancel once each; the dialog stays open while `open` is true.
+  const dialogProps = useModalDialog(dialogRef, open, onCancel);
 
   return (
     <dialog
@@ -59,6 +36,7 @@ export function ConfirmDialog({
       className="m-auto rounded-lg shadow-xl border border-gray-200 p-0 backdrop:bg-black/40 max-w-sm w-full"
       aria-labelledby={titleId}
       aria-describedby={descId}
+      {...dialogProps}
     >
       <div className="p-6">
         <h2 id={titleId} className="text-lg font-semibold text-gray-900 mb-2">

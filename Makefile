@@ -18,7 +18,7 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/gate_summary.py scripts/init_env.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -125,8 +125,9 @@ env_port = $(call strip_zeros,$(call env_or_dotenv,$(1)))
 # prod`), or a call no project scopes (`docker image prune`, `docker run`) is not
 # listed, and a target added to this file later is refused until someone adds it.
 # tests/unit/test_extra_stack.py runs every target of this file under STACK with a
-# stub docker and fails on a state-changing call outside the stack's project, and
-# on a compose call whose global options it cannot read.
+# stub docker and fails on a state-changing call outside the stack's project, on
+# a compose call that only reads (`logs`, `ps`) unless it names or inherits the
+# stack's project, and on a compose call whose global options it cannot read.
 # The port variables below are set from the base and exported, as are
 # COMPOSE_PROJECT_NAME and COMPOSE_FILE; a value from the environment, the command
 # line, or an --eval cannot redirect them, nor widen STACK_TARGETS or skip the
@@ -271,7 +272,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix migrate-,$(DB_SERVICES)) \
 	$(addprefix shell-,$(DB_SERVICES)) \
 	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
-	test-root test-restarter test-ai-mock coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend \
+	test-root test-restarter test-ai-mock coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend _gate-backend-coverage \
 	install frontend-install frontend-dev manual-index lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos \
 	ldap-up ldap-down ldap-status ldap-logs ldap-reset _gate-ldap-tests \
 	oidc-up oidc-down oidc-status _gate-oidc-tests \
@@ -503,7 +504,8 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 #
 # Differences from `master`:
 #   - `ruff format --check` instead of `ruff format` (no source mutation).
-#   - Runs backend and frontend tests under coverage (master skips coverage).
+#   - Runs backend and frontend tests under coverage (master skips coverage); the
+#     backend suites run at once (_gate-backend-coverage, under Coverage below).
 #   - Runs the ci.yml checks master does not (tests/unit/test_gate_ci_parity_wiring.py
 #     pins each one): `uv lock --check` before `uv sync` (master-quick has that
 #     one too), a second frontend run under TZ=America/Los_Angeles
@@ -601,7 +603,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	cd frontend && npx eslint src tooling --max-warnings 0
 	@echo ""
 	@echo "=== Backend tests with coverage ($(words $(SERVICES)) services) ==="
-	$(MAKE) coverage
+	$(MAKE) _gate-backend-coverage
 	@echo ""
 	@echo "=== Live LDAP auth tests ==="
 	$(MAKE) _gate-ldap-tests
@@ -925,19 +927,73 @@ down:  ## Stop the stack (including the e2e Selenium container if it is up)
 build:  ## Build all service images
 	docker compose build
 
-# With no dev container at all but another project on host port 80 or 443 (the
-# gate stack a `make everything` left up), `docker compose logs` prints nothing
-# and waits; the hint says which stack is actually serving. The holders come
-# from the guard script's --list mode, so both use one parser.
-logs:  ## Tail logs for all services
+# `make logs` follows the logs of the stack that is running (issue #1745). On a
+# project with no containers `docker compose logs -f` prints nothing and exits 0,
+# and after a `make everything` the stack serving the gateway is the gate
+# project, not this checkout's own, so:
+# - this checkout's own project (the name compose reports, COMPOSE_OWN_PROJECT_CMD)
+#   has a container, running or stopped: `docker compose logs -f`, as before. So
+#   does a checkout compose cannot name (compose then prints its own error);
+# - it has none, and exactly one holder of this stack's gateway ports
+#   (GATEWAY_HTTP_PORT or GATEWAY_HTTPS_PORT, 80 and 443 by default) is found and
+#   it is a HERD stack, a compose project whose `traefik` service holds the ports
+#   (the gate stack, say): one line names that project and why, then
+#   `docker compose -p <project> logs -f`;
+# - it has none, and no holder, more than one, a compose project that is not a
+#   HERD stack, or a container compose did not start holds those ports: it follows
+#   nothing, prints each holder found, says whether it is a HERD stack, gives the
+#   command that follows it, and fails. The holders come from the guard script's
+#   --list mode, so both use one parser; when Docker cannot be asked it fails with
+#   the script's message.
+# Under STACK it follows the stack's own project or, when that has no container,
+# says so and fails: it never looks for another project (a command line that
+# names STACK acts on that stack or stops).
+# Every line it prints goes to stderr, so stdout carries only the logs it follows.
+# SERVICE=<service>, or several separated by spaces, follows only those compose
+# services in every case; each is letters, digits, `.`, `_`, and `-`, and none
+# starts with `-`, or make stops before the recipe asks Docker anything. So it
+# does on SERVICES given on the command line (a typo for SERVICE), which would
+# replace this file's list of services.
+# The follow is the shell's last command, run with `exec`, so docker's parent is
+# make itself, as when make ran the command directly, and Ctrl-C reaches it the
+# same way.
+LOGS_SERVICE_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z \
+	A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ -
+LOGS_SERVICE_ARGS = $(if $(strip $(SERVICE)), $(strip $(SERVICE)))
+logs:  ## Follow the logs of the stack that is running (SERVICE=<service> for one)
+	$(if $(filter-out file,$(origin SERVICES)),$(error make logs takes SERVICE=<service>; SERVICES (from the $(origin SERVICES)) would replace the Makefile's list of services))
+	$(if $(or $(strip $(call strip_chars,$(SERVICE),$(LOGS_SERVICE_CHARS))),$(filter -%,$(SERVICE))),$(error SERVICE takes compose service names: letters and digits and . _ - only and none starting with -; got '$(SERVICE)'))
 	@own=$$($(COMPOSE_OWN_PROJECT_CMD)); \
-		if [ -n "$$own" ] && [ -z "$$(docker compose ps -aq 2>/dev/null)" ]; then \
-			other=$$(sh scripts/check_gateway_ports_free.sh --list "$$own" 2>/dev/null | sed -n 's/^project //p' | head -n 1); \
-			if [ -n "$$other" ]; then \
-				echo "Note: compose project $$own has no containers; $(GATEWAY_URL) is served by compose project $$other (docker compose -p $$other logs -f)."; \
-			fi; \
-		fi
-	docker compose logs -f
+		if [ -z "$$own" ] || [ -n "$$(docker compose ps -aq 2>/dev/null)" ]; then \
+			exec docker compose logs -f$(LOGS_SERVICE_ARGS); \
+		fi; \
+		if [ -n "$(strip $(STACK))" ]; then \
+			echo "Compose project $$own has no containers; under STACK make logs follows only that project. Start it with: make stack-up STACK=$(STACK) STACK_PORT_BASE=$(STACK_PORT_BASE)" >&2; \
+			exit 1; \
+		fi; \
+		holders=$$(HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh --list "$$own") || exit $$?; \
+		set -- $$holders; \
+		if [ "$$#" -eq 3 ] && [ "$$1" = project ] && [ "$$3" = herd ]; then \
+			echo "Compose project $$own has no containers; following compose project $$2, the one HERD stack holding gateway port $(GATEWAY_HTTP_PORT) or $(GATEWAY_HTTPS_PORT) ($(GATEWAY_URL)): docker compose -p $$2 logs -f$(LOGS_SERVICE_ARGS)" >&2; \
+			exec docker compose -p "$$2" logs -f$(LOGS_SERVICE_ARGS); \
+		fi; \
+		if [ -z "$$holders" ]; then \
+			echo "Compose project $$own has no containers and no other container holds gateway port $(GATEWAY_HTTP_PORT) or $(GATEWAY_HTTPS_PORT) ($(GATEWAY_URL)): no stack to follow. Start this checkout's with 'make up'; 'docker compose ls' lists the projects that are running." >&2; \
+			exit 1; \
+		fi; \
+		{ \
+			echo "Compose project $$own has no containers, and the holders of gateway port $(GATEWAY_HTTP_PORT) or $(GATEWAY_HTTPS_PORT) ($(GATEWAY_URL)) are not exactly one HERD stack (a compose project whose traefik service holds the port), so make logs follows none of them. Follow one with:"; \
+			printf '%s\n' "$$holders" | while read -r kind name herd; do \
+				if [ "$$kind" = container ]; then \
+					echo "  container $$name, which compose did not start: docker logs -f $$name"; \
+				elif [ "$$herd" = herd ]; then \
+					echo "  compose project $$name, a HERD stack: docker compose -p $$name logs -f$(LOGS_SERVICE_ARGS)"; \
+				else \
+					echo "  compose project $$name, not a HERD stack (no traefik service of it holds the port): docker compose -p $$name logs -f$(LOGS_SERVICE_ARGS)"; \
+				fi; \
+			done; \
+		} >&2; \
+		exit 1
 
 # A Traefik container created before PR #1240 bind-mounts
 # infra/traefik/traefik.yml, which no longer exists. RESTARTING it makes Docker
@@ -1000,7 +1056,7 @@ check-herd-common-closure:  ## Import every herd_common module with only herd-co
 # the per-service loops never reach them; both `test` and `coverage` depend on
 # this target so they cannot be silently skipped locally or in CI.
 test-root:  ## Run the repo-root unit tests (tests/unit, no stack needed)
-	uv run pytest tests/unit/ -v
+	$(SUITE_BOUND)uv run pytest tests/unit/ -v
 
 # The restarter (infra/restarter/, issue #1326) is not a service under services/,
 # so the per-service loops never reach its suite either: test depends on this
@@ -1495,7 +1551,8 @@ SUBMAKE := $(MAKE)
 # them can never silently no-op), then tear down only what this run started.
 # The trap covers the failure path, so a red run cannot strand a
 # target-started lab. Same shape as _gate-ldap-tests above, `sig` and the traps
-# armed before the probe included.
+# armed before the probe included. A signal that stops the probe loop leaves `running`
+# at 1 untested, so the lab is said to be running only when no signal came first.
 nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not already up)
 	@started=0; running=1; sig=0; \
 	trap 'if [ "$$started" = 1 ]; then $(SUBMAKE) nos-down; fi' EXIT; \
@@ -1504,7 +1561,7 @@ nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not
 		[ "$$sig" = 0 ] || break; \
 		docker ps --format '{{.Names}}' | grep -qx "$$c" || running=0; \
 	done; \
-	if [ "$$running" = 1 ]; then \
+	if [ "$$sig" = 0 ] && [ "$$running" = 1 ]; then \
 		echo "NOS test lab already running; leaving it up afterward."; \
 	else \
 		[ "$$sig" = 0 ] && started=1 && $(SUBMAKE) nos-up; \
@@ -2005,22 +2062,70 @@ coverage-parallel: test-root coverage-restarter coverage-ai-mock $(addprefix cov
 # Per-service coverage. Default emits an html report for local browsing;
 # COV_XML=1 swaps it for the xml report CI uploads (coverage-<svc>.xml at the
 # repo root), keeping coverage-parallel and coverage byte-identical artifacts.
+# COV_HTML=0 drops the html report and nothing else, so the command is the one the
+# `coverage` loop runs for that service (the release gate sets it).
+COV_HTML ?= 1
 $(addprefix coverage-,$(SERVICES)):
-	cd services/$(@:coverage-%=%) && uv run pytest tests/ -v \
+	cd services/$(@:coverage-%=%) && $(SUITE_BOUND)uv run pytest tests/ -v \
 		--cov=$(call cov_pkg,$(@:coverage-%=%)) --cov-report=term \
-		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-$(@:coverage-%=%).xml,--cov-report=html)
+		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-$(@:coverage-%=%).xml,$(if $(filter 0,$(COV_HTML)),,--cov-report=html))
 
 # The restarter's suite under coverage of its one module, the way coverage-<svc>
 # runs a service: html by default, coverage-restarter.xml at the repo root with
 # COV_XML=1 (CI's coverage artifact picks it up with the others).
 coverage-restarter:  ## Run the restarter's suite under coverage (COV_XML=1 emits xml)
-	cd infra/restarter && uv run pytest tests/ -v --cov=restarter --cov-report=term \
+	cd infra/restarter && $(SUITE_BOUND)uv run pytest tests/ -v --cov=restarter --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-restarter.xml,--cov-report=html)
 
 # The AI mock's suite under coverage of its one module, the same way.
 coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xml)
-	cd infra/ai-mock && uv run pytest tests/ -v --cov=ai_mock --cov-report=term \
+	cd infra/ai-mock && $(SUITE_BOUND)uv run pytest tests/ -v --cov=ai_mock --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-ai-mock.xml,--cov-report=html)
+
+# The release gate's backend phase: the suites `coverage` runs one after another,
+# run at once. `coverage-parallel` names the same targets (test-root, the restarter,
+# the AI mock, then one per SERVICES entry), and COV_HTML=0 gives each service suite
+# the command the `coverage` loop gives it; the restarter and the AI mock run as they
+# do under `coverage`, where they are prerequisites too. `-Otarget` holds each suite's
+# output until the suite ends and then prints it whole, so suites never interleave,
+# and make's `*** [Makefile:LINE: coverage-<svc>] Error N` line names a failing one.
+# Without -k, as with the loop, a failure starts no suite not started yet; with
+# GATE_JOBS at the number of suites every suite has started by then.
+#
+# GATE_JOBS defaults to the host's core count, capped at the number of suites (more
+# jobs start nothing). SUITE_SECONDS, set here to GATE_SUITE_SECONDS on the parallel
+# make's command line, makes every recipe of the phase start its suite through
+# scripts/run_bounded.py (SUITE_BOUND): a suite still running after that many seconds
+# is stopped, a line naming it is printed, and its target fails with `Error 124`, so a
+# hung suite fails the phase instead of stalling it silently behind -Otarget. 1800 s
+# is about four times the slowest suite (execution, about 7 minutes). The script also
+# sends a SIGINT, SIGTERM, SIGHUP, or SIGQUIT it gets on to its suite's process group
+# and ends what the suite left in that group (`exec` puts the script where the
+# recipe's shell was, which is where make sends a SIGTERM on to). SUITE_BOUND reads
+# SUITE_SECONDS only when it comes from make's command line (its origin is `command
+# line`, which a parent make passes on to its sub-makes): one in the environment, a
+# developer's or CI's, is ignored, so `make test`, `make coverage`, and CI's
+# `coverage-parallel` run each suite as they did before the bound existed unless
+# SUITE_SECONDS is given on their own command line. The phase's first line stops it,
+# before any suite starts, when GATE_SUITE_SECONDS is empty or anything but a whole
+# number of seconds above 0 with no leading zero (an empty value would otherwise give
+# every suite no bound at all).
+#
+# The parallel make itself runs through the same script, with no bound. A parallel GNU
+# make that a SIGINT or SIGTERM ends does not always wait for all its running recipes
+# (on this host one exited with 12 of the 16 suites' scripts still running), so they
+# could still be stopping their suites after the gate's make had exited. The
+# outer script sends the signal on to that make's whole process group, the suites'
+# scripts included, and waits (up to its 60 s grace, twice theirs) until every one of
+# them has ended before it ends, so no suite runs on once the gate's make has exited.
+SUITE_PARALLEL_TARGETS = test-root coverage-restarter coverage-ai-mock $(addprefix coverage-,$(SERVICES))
+GATE_JOBS ?= $(shell n=$$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); m=$(words $(SUITE_PARALLEL_TARGETS)); if [ "$$n" -lt "$$m" ]; then echo "$$n"; else echo "$$m"; fi)
+GATE_SUITE_SECONDS ?= 1800
+SUITE_BOUND = $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),exec python3 -I $(CURDIR)/scripts/run_bounded.py --seconds $(SUITE_SECONDS) --name $@ -- ))
+_gate-backend-coverage:
+	@case '$(GATE_SUITE_SECONDS)' in ''|0*|*[!0-9]*) echo "_gate-backend-coverage: GATE_SUITE_SECONDS is '$(GATE_SUITE_SECONDS)'; it must be a whole number of seconds above 0 with no leading zero (default 1800). No suite was started." >&2; exit 2;; esac
+	exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ -- \
+		$(MAKE) -j$(GATE_JOBS) -Otarget coverage-parallel COV_HTML=0 SUITE_SECONDS=$(GATE_SUITE_SECONDS)
 
 coverage-frontend:  ## Run the frontend suite under coverage
 	cd frontend && npx vitest run --coverage
