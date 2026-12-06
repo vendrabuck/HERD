@@ -65,14 +65,26 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
 from nats.js.api import ConsumerConfig, StreamConfig
 from nats.js.errors import APIError, BadRequestError, NotFoundError
+from pydantic import Field
 
 from herd_common.background_tasks import await_stopped_task, log_task_crash
 
 logger = logging.getLogger(__name__)
+
+# The type of `NATS_STREAM_MAX_AGE_SECONDS` (issue #1762), which every stream-owning
+# service (reservations, execution) reads from the same variable and passes to
+# `ensure_stream`: a whole number of seconds from 0 (no cap) to
+# MAX_STREAM_MAX_AGE_SECONDS. The server refuses a negative max age, so the stream
+# is never created on a fresh broker and every event for it stays in the outbox.
+# The client sends the value as whole nanoseconds, and the server reads it into a
+# signed 64-bit duration: the maximum is the largest whole number of seconds whose
+# nanoseconds fit, (2**63 - 1) // 10**9, about 292 years.
+MAX_STREAM_MAX_AGE_SECONDS = (2**63 - 1) // 10**9
+StreamMaxAgeSeconds = Annotated[int, Field(ge=0, le=MAX_STREAM_MAX_AGE_SECONDS)]
 
 # Default NAK-delay schedule (seconds), matching the original hardcoded
 # `backoff=[1, 5, 15, 60, 120]` every consumer used to pass to ConsumerConfig
@@ -1027,7 +1039,9 @@ async def stop_durable_consumer(
 
 
 __all__ = [
+    "MAX_STREAM_MAX_AGE_SECONDS",
     "MIN_ACK_WAIT_SECONDS",
+    "StreamMaxAgeSeconds",
     "heartbeat_interval",
     "validate_ack_wait_seconds",
     "keep_messages_alive",

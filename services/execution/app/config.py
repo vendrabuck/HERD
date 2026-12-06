@@ -1,6 +1,11 @@
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
-from herd_common.jetstream import parse_nak_backoff_schedule, validate_ack_wait_seconds
+from herd_common.jetstream import (
+    StreamMaxAgeSeconds,
+    parse_nak_backoff_schedule,
+    validate_ack_wait_seconds,
+)
+from herd_common.outbox import OutboxBatchSize, OutboxRelayTickSeconds, OutboxRetentionSeconds
 from pydantic import field_validator
 
 
@@ -24,8 +29,9 @@ class Settings(HerdBaseSettings):
     # JetStream retention cap for HERD_HEALTH and HERD_DLQ (issue #620). 0
     # means no cap. Only takes effect where JetStream state is durable (make
     # prod, the nats-data volume); the dev/test override starts every stream
-    # empty on each recreate regardless of this setting.
-    nats_stream_max_age_seconds: int = 7 * 24 * 3600
+    # empty on each recreate regardless of this setting. Reservations reads the
+    # same variable, so the bound is the shared type's (issue #1762).
+    nats_stream_max_age_seconds: StreamMaxAgeSeconds = 7 * 24 * 3600
     # NAK-delay schedule for the reservations consumer's transient-error branch
     # (issue #895): comma-separated seconds passed to msg.nak(delay=...) on
     # each redelivery attempt (delivery 1 gets schedule[0], delivery 2
@@ -173,10 +179,11 @@ class Settings(HerdBaseSettings):
     # outbox_wake_on_write: wake the relay on a committed write (Postgres
     # LISTEN/NOTIFY) instead of waiting out the rest of the tick; the tick stays
     # the fallback cadence regardless, and False is the ops escape hatch back to
-    # tick-only behavior.
-    outbox_relay_tick_seconds: float = 5.0
-    outbox_batch_size: int = 100
-    outbox_retention_seconds: float = 7 * 24 * 3600
+    # tick-only behavior. Reservations reads the same variables, so each bound is
+    # the shared type's (issue #1762).
+    outbox_relay_tick_seconds: OutboxRelayTickSeconds = 5.0
+    outbox_batch_size: OutboxBatchSize = 100
+    outbox_retention_seconds: OutboxRetentionSeconds = 7 * 24 * 3600
     outbox_wake_on_write: bool = True
 
     log_level: str = "INFO"

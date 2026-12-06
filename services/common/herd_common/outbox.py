@@ -38,8 +38,9 @@ import logging
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any
 
+from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import JSON, DateTime, Integer, String, Uuid, delete, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -59,6 +60,48 @@ NATS_MSG_ID_HEADER = "Nats-Msg-Id"
 # Payload key the producer stamps with the outbox row id and the consumer keys
 # its idempotency on.
 EVENT_ID_FIELD = "event_id"
+
+# The types of the three relay settings every producing service reads from the
+# same variables (issue #1762): `OUTBOX_BATCH_SIZE`, `OUTBOX_RELAY_TICK_SECONDS`,
+# and `OUTBOX_RETENTION_SECONDS`. Each Settings class that reads one of those names
+# declares it with the type below, so a value outside the bound stops every such
+# service at startup, and `run_outbox_relay` holds its own arguments to the same
+# types.
+#
+# Batch size: at least 1. A drain of 0 rows publishes nothing and, since 0 rows is a
+# full batch of 0, loops back without waiting; a negative size publishes nothing.
+OutboxBatchSize = Annotated[int, Field(ge=1)]
+# Tick: a finite number of seconds above 0. A tick of 0 or less never waits (and a
+# failed tick never backs off), so the relay runs without pause; an infinite or NaN
+# tick never wakes on its own again.
+OutboxRelayTickSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+# Retention: a finite number of seconds from 0 to MAX_OUTBOX_RETENTION_SECONDS. The
+# prune subtracts it from the current time; the maximum is the number of seconds from
+# 0001-01-01 to 1970-01-01, so for any current time after the Unix epoch the cutoff is
+# still a date `datetime` can hold. Past it, or at NaN or infinity, every prune pass
+# raises. 0 prunes every published row at the next pass; a negative value would do the
+# same, so it is refused rather than given a second spelling.
+MAX_OUTBOX_RETENTION_SECONDS = 62_135_596_800
+OutboxRetentionSeconds = Annotated[
+    float, Field(ge=0, le=MAX_OUTBOX_RETENTION_SECONDS, allow_inf_nan=False)
+]
+
+_RELAY_ARGUMENT_TYPES: dict[str, TypeAdapter] = {
+    "batch_size": TypeAdapter(OutboxBatchSize),
+    "tick_seconds": TypeAdapter(OutboxRelayTickSeconds),
+    "retention_seconds": TypeAdapter(OutboxRetentionSeconds),
+}
+
+
+def _check_relay_arguments(**arguments: object) -> None:
+    """Raise ValueError naming the first argument outside its type's bound."""
+    for name, value in arguments.items():
+        try:
+            _RELAY_ARGUMENT_TYPES[name].validate_python(value)
+        except ValidationError as exc:
+            reason = exc.errors()[0]["msg"]
+            raise ValueError(f"run_outbox_relay {name}: {reason}") from None
+
 
 # JSONB on Postgres (queryable, compact), plain JSON on the SQLite unit-test
 # backend.
@@ -370,7 +413,17 @@ async def run_outbox_relay(
     which is how the SQLite unit tests exercise the wake path without a real
     Postgres LISTEN connection; when omitted, the relay creates its own
     Event and only a real listener task can ever set it.
+
+    Issue #1762: `batch_size`, `tick_seconds`, and `retention_seconds` are held to
+    `OutboxBatchSize`, `OutboxRelayTickSeconds`, and `OutboxRetentionSeconds`, the
+    types the services' Settings declare them with; a value outside its bound raises
+    ValueError naming the argument before the relay starts anything, so a caller that
+    does not go through Settings cannot start a relay that runs without pause, never
+    wakes on its tick, or fails every prune pass.
     """
+    _check_relay_arguments(
+        batch_size=batch_size, tick_seconds=tick_seconds, retention_seconds=retention_seconds
+    )
     wake_provided = wake is not None
     if wake is None:
         wake = asyncio.Event()
@@ -509,7 +562,11 @@ def event_dedupe_key(event_data: dict[str, Any] | None, msg: Any) -> str | None:
 
 
 __all__ = [
+    "MAX_OUTBOX_RETENTION_SECONDS",
+    "OutboxBatchSize",
     "OutboxMixin",
+    "OutboxRelayTickSeconds",
+    "OutboxRetentionSeconds",
     "enqueue_event",
     "outbox_channel",
     "prune_published",

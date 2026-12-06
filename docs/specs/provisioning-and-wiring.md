@@ -2178,7 +2178,7 @@ full list.
 |---|---|---|
 | `NATS_ACK_WAIT_SECONDS` | `30` | The consumer's `ack_wait`; the heartbeat runs at half of it; values below 2 refuse to load |
 | `NATS_NAK_BACKOFF_SECONDS` | `1,5,15,60,120` | Delay for the nth failed delivery (the dev and test override pins `0,1,1,1,1`) |
-| `NATS_STREAM_MAX_AGE_SECONDS` | `604800` | Retention of the `HERD_DLQ` stream this service creates |
+| `NATS_STREAM_MAX_AGE_SECONDS` | `604800` | Retention of the `HERD_DLQ` and `HERD_HEALTH` streams this service creates; `0` means no cap; a whole number from `0` to `9223372036`, bounded in `herd_common` with reservations (`operations-and-observability.md`, OPS-NATS-3) |
 | `EXECUTION_TIMEOUT_SECONDS` | `30` | Timeout of each driver action, and the base of the claim budget |
 | `WIRING_RETRY_ENABLED` | `true` | Run the background retry loop in this replica |
 | `WIRING_RETRY_INTERVAL_SECONDS` | `60` | Seconds between retry ticks |

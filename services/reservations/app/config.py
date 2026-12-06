@@ -3,6 +3,8 @@ from typing import Annotated
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
 from herd_common.internal_client import UpstreamTimeoutSeconds
+from herd_common.jetstream import StreamMaxAgeSeconds
+from herd_common.outbox import OutboxBatchSize, OutboxRelayTickSeconds, OutboxRetentionSeconds
 from pydantic import Field, field_validator
 from pydantic_settings import NoDecode
 
@@ -22,8 +24,9 @@ class Settings(HerdBaseSettings):
     # JetStream retention cap for HERD_RESERVATIONS (issue #620). 0 means no
     # cap. Only takes effect where JetStream state is durable (make prod, the
     # nats-data volume); the dev/test override starts every stream empty on
-    # each recreate regardless of this setting.
-    nats_stream_max_age_seconds: int = 7 * 24 * 3600
+    # each recreate regardless of this setting. Execution reads the same
+    # variable, so the bound is the shared type's (issue #1762).
+    nats_stream_max_age_seconds: StreamMaxAgeSeconds = 7 * 24 * 3600
     internal_api_token: str = ""
     # Sleep between expiration ticks; at least 1, since asyncio.sleep returns at
     # once for 0 or less and the loop would query the database without pause
@@ -31,10 +34,11 @@ class Settings(HerdBaseSettings):
     expiration_interval_seconds: int = Field(default=60, ge=1)
     # Transactional outbox relay (issue #21). The relay drains unpublished outbox
     # rows to JetStream every tick and prunes published rows past the retention
-    # window. Defaults match herd_common.outbox.run_outbox_relay.
-    outbox_relay_tick_seconds: float = 5.0
-    outbox_batch_size: int = 100
-    outbox_retention_seconds: float = 7 * 24 * 3600
+    # window. Defaults match herd_common.outbox.run_outbox_relay. Execution reads
+    # the same variables, so each bound is the shared type's (issue #1762).
+    outbox_relay_tick_seconds: OutboxRelayTickSeconds = 5.0
+    outbox_batch_size: OutboxBatchSize = 100
+    outbox_retention_seconds: OutboxRetentionSeconds = 7 * 24 * 3600
     # Issue #682: wake the relay on a committed write (Postgres LISTEN/NOTIFY)
     # instead of waiting out the rest of the tick. True by default; the tick
     # stays the fallback cadence regardless. False is the ops escape hatch
