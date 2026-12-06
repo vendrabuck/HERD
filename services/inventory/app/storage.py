@@ -7,8 +7,8 @@ or a local file read, write, or unlink of up to DRIVER_MAX_SIZE_BYTES).
 loop (issue #1327) and never on asyncio's default executor (issue #1416).
 ``init_storage`` is called once, from the lifespan in ``app/main.py``, before the app
 serves a request, and ``shutdown_storage_executor`` once, from the same lifespan, when
-it stops. Because reads and writes of one key can overlap, a local write
-replaces the file atomically (``_write_local_atomically``).
+it stops. A local write replaces the file atomically (``_write_local_atomically``),
+so a read that overlaps a write of the same key gets one whole version.
 
 The storage threads (issue #1416). ``run_on_storage_thread`` runs a call on this
 module's own pool of ``DRIVER_STORAGE_THREADS`` (4) threads. asyncio's default
@@ -183,10 +183,12 @@ def _resolve_local(key: str) -> Path:
 def _write_local_atomically(dest: Path, data: bytes) -> None:
     """Write ``data`` to ``dest`` so a reader sees the old file or the new one, whole.
 
-    A file replace that keeps its file name reuses the storage key, and reads and
-    writes run in worker threads (issue #1327), so writing ``dest`` in place let a
-    concurrent download return a truncated or mixed archive. The bytes go to a new,
-    uniquely named file in the same directory, which ``os.replace`` then renames
+    Reads and writes run in worker threads (issue #1327), and until issue #1811 a
+    file replace that kept its file name reused the storage key, so writing ``dest``
+    in place let a concurrent download return a truncated or mixed archive. A
+    replacement now has a key of its own (``driver_service.replacement_storage_key``),
+    and the write stays atomic for any write of a key a reader may hold. The bytes go
+    to a new, uniquely named file in the same directory, which ``os.replace`` renames
     onto ``dest`` (atomic on POSIX within one file system): a reader that opened
     ``dest`` before the rename keeps reading the old file, and one that opens it
     after reads the new one. Of two concurrent writers the later rename wins whole.
@@ -278,5 +280,22 @@ def delete_object(key: str) -> None:
         dest = _resolve_local(key)
         if dest.exists():
             dest.unlink()
+        _remove_own_directory(dest)
     else:
         raise RuntimeError("Storage not initialized; call init_storage() first")
+
+
+def _remove_own_directory(dest: Path) -> None:
+    """Remove the directory a deleted local object sat in when it is now empty and
+    is at least two levels below the storage root: a replacement archive's
+    ``<driver id>/<32 hex>/`` (issue #1811), which belongs to that one archive, so no
+    upload can be creating a file in it. A top-level ``<driver id>/`` directory is
+    kept, since a concurrent upload of the same driver may have just created it."""
+    root = _local_path.resolve()
+    parent = dest.parent
+    if parent == root or parent.parent == root:
+        return
+    try:
+        parent.rmdir()
+    except OSError:
+        pass
