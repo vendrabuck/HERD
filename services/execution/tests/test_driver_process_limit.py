@@ -29,6 +29,7 @@ import errno
 import json
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -417,3 +418,313 @@ async def test_the_run_stores_the_fixed_text_and_no_driver_text(monkeypatch, cap
     assert [r.getMessage() for r in caplog.records if _TEXT_MARK in r.getMessage()] == [
         f"Driver call raised DeviceError on run {run.id}: {_TEXT_MARK}"
     ]
+
+
+# --- a start the service is refused (CFG-SBX-10) ---------------------------------------
+
+# A driver whose module writes a marker file when it is imported: if the marker exists,
+# driver code ran.
+_MARKER_DRIVER = """
+import os
+
+with open(os.environ["HERD_MARKER"], "w") as f:
+    f.write("ran")
+
+
+class Driver:
+    def __init__(self, context):
+        self.context = context
+
+    def status(self):
+        return {"ran": True}
+"""
+
+
+def _open_fds() -> set[str]:
+    return set(os.listdir("/proc/self/fd"))
+
+
+def _watchers() -> list:
+    import threading
+
+    return [t for t in threading.enumerate() if t.name == driver_sandbox._WATCHER_THREAD_NAME]
+
+
+def _refuse_the_watcher(monkeypatch) -> None:
+    """The watcher thread's start raises as a refused start does; no other thread's."""
+    import threading
+
+    real_start = threading.Thread.start
+
+    def start(self):
+        if self.name == driver_sandbox._WATCHER_THREAD_NAME:
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+
+
+def _refuse_the_fork(monkeypatch, exc: OSError) -> list:
+    """`subprocess.Popen` in the sandbox raises `exc`; returns the calls it saw."""
+    calls = []
+
+    def popen(*args, **kwargs):
+        calls.append(args)
+        raise exc
+
+    monkeypatch.setattr(driver_sandbox.subprocess, "Popen", popen)
+    return calls
+
+
+@pytest.mark.skipif(not _POSIX_FORK, reason="needs POSIX processes")
+@pytest.mark.parametrize("refused", ["watcher", "fork"])
+def test_a_start_the_service_is_refused_records_the_service_text_and_runs_nothing(
+    monkeypatch, tmp_path, refused
+):
+    """The watcher's thread start raising RuntimeError, or the fork raising EAGAIN, is
+    recorded as SERVICE_LIMIT_REFUSED_ERROR, never as a class name, and no driver code
+    ran: the watcher starts before the child, so a refused watcher means no child.
+    Nothing is left behind (no watcher thread, no open descriptor)."""
+    marker = tmp_path / "marker"
+    monkeypatch.setenv("HERD_MARKER", str(marker))
+    real_popen = driver_sandbox.subprocess.Popen
+    spawned = []
+
+    def counting_popen(cmd, **kwargs):
+        env = dict(kwargs.pop("env"))
+        env["HERD_MARKER"] = str(marker)
+        spawned.append(cmd)
+        return real_popen(cmd, env=env, **kwargs)
+
+    monkeypatch.setattr(driver_sandbox.subprocess, "Popen", counting_popen)
+    if refused == "watcher":
+        _refuse_the_watcher(monkeypatch)
+    else:
+        _refuse_the_fork(monkeypatch, BlockingIOError(errno.EAGAIN, "Resource unavailable"))
+    driver_dir = _make_driver_dir(_MARKER_DRIVER)
+    fds_before = _open_fds()
+
+    result = execute_driver_method(driver_dir, "status", {}, timeout=30)
+
+    assert result["success"] is False
+    assert result["error"] == driver_sandbox.SERVICE_LIMIT_REFUSED_ERROR
+    assert "exception_class" not in result
+    assert spawned == []
+    assert not marker.exists()
+    assert _watchers() == []
+    assert _open_fds() == fds_before
+
+
+@pytest.mark.skipif(not _POSIX_FORK, reason="needs POSIX processes")
+def test_the_same_refusal_with_the_starts_allowed_runs_the_driver(monkeypatch, tmp_path):
+    """The control for the test above: the same driver, marker, and counting spawn,
+    nothing refused, runs the driver once."""
+    marker = tmp_path / "marker"
+    real_popen = driver_sandbox.subprocess.Popen
+    spawned = []
+
+    def counting_popen(cmd, **kwargs):
+        env = dict(kwargs.pop("env"))
+        env["HERD_MARKER"] = str(marker)
+        spawned.append(cmd)
+        return real_popen(cmd, env=env, **kwargs)
+
+    monkeypatch.setattr(driver_sandbox.subprocess, "Popen", counting_popen)
+    result = execute_driver_method(_make_driver_dir(_MARKER_DRIVER), "status", {}, timeout=30)
+    assert result["success"] is True, result
+    assert len(spawned) == 1
+    assert marker.read_text() == "ran"
+
+
+@pytest.mark.skipif(not _POSIX_FORK, reason="needs POSIX processes")
+@pytest.mark.parametrize(
+    "exc",
+    [
+        OSError(errno.ENOMEM, "Cannot allocate memory"),
+        FileNotFoundError(errno.ENOENT, "No such file"),
+        OSError("no errno"),
+    ],
+    ids=["ENOMEM", "ENOENT", "no-errno"],
+)
+def test_another_spawn_failure_still_raises_and_leaves_nothing(monkeypatch, exc):
+    """Only EAGAIN is a refused start: any other spawn failure raises out of
+    execute_driver_method as before (its callers record its class name), after the
+    watcher was told and joined and the exit pipe closed."""
+    _refuse_the_fork(monkeypatch, exc)
+    fds_before = _open_fds()
+    with pytest.raises(type(exc)) as raised:
+        execute_driver_method(_make_driver_dir(_MARKER_DRIVER), "status", {}, timeout=30)
+    assert not isinstance(raised.value, driver_sandbox.ChildStartRefused)
+    assert _watchers() == []
+    assert _open_fds() == fds_before
+
+
+@pytest.mark.skipif(not _POSIX_FORK, reason="needs POSIX processes")
+def test_run_child_raises_child_start_refused_from_the_cause(monkeypatch):
+    """`_run_child` itself: the refused start is a ChildStartRefused, an OSError with
+    errno EAGAIN, raised from the original exception."""
+    _refuse_the_watcher(monkeypatch)
+    with pytest.raises(driver_sandbox.ChildStartRefused) as raised:
+        driver_sandbox._run_child([sys.executable, "-c", "pass"], env={}, timeout=5, text=True)
+    assert isinstance(raised.value, OSError)
+    assert raised.value.errno == errno.EAGAIN
+    assert type(raised.value.__cause__) is RuntimeError
+
+
+async def test_a_run_the_service_could_not_start_stores_the_service_text(monkeypatch, run_tables):
+    """Through run_driver_action: the run is FAILED with the service's fixed text."""
+    _refuse_the_fork(monkeypatch, BlockingIOError(errno.EAGAIN, "Resource unavailable"))
+    driver_dir = _make_driver_dir(_MARKER_DRIVER)
+    monkeypatch.setattr(ex_service, "load_driver", AsyncMock(return_value=driver_dir))
+    monkeypatch.setattr(ex_service, "get_driver_metadata", AsyncMock(return_value={}))
+    device = {
+        "id": str(uuid.uuid4()),
+        "template_id": str(uuid.uuid4()),
+        "driver_id": str(uuid.uuid4()),
+        "driver_sha256": "abc",
+        "driver_filename": "d.zip",
+        "connection_type": "Management",
+        "field_data": {},
+        "name": "refused-device",
+    }
+    async with TestSessionLocal() as db:
+        run = await run_driver_action(db, device, {"sections": []}, "status", uuid.uuid4())
+    assert (run.status, run.error, run.output) == (
+        "FAILED",
+        driver_sandbox.SERVICE_LIMIT_REFUSED_ERROR,
+        None,
+    )
+
+
+def test_the_service_text_names_the_container_limit_and_differs_from_the_driver_text():
+    assert "EXECUTION_PIDS_LIMIT" in driver_sandbox.SERVICE_LIMIT_REFUSED_ERROR
+    assert driver_sandbox.SERVICE_LIMIT_REFUSED_ERROR != LIMIT_REFUSED_ERROR
+
+
+# --- what the group kill leaves to PID 1 (CFG-SBX-5, the compose `init`) -------------
+
+# A stand-in for the container's process tree, run as its own Python process so the
+# subreaper bit it sets never touches the test process. `pid1` mode: this process is
+# PID 1's stand-in without an init (the service itself; uvicorn reaps nothing it did
+# not start) and runs the real `_run_child`. `init` mode: this process is Docker's
+# init's stand-in (it reaps every process handed to it, as tini does) and starts the
+# service as its child, which runs `_run_child`. Either way the sandbox child starts
+# CHILDREN `sleep` processes, prints their pids, and exits 1, as a runner whose driver
+# raised does; the group kill then ends the sleeps, which the kernel has handed to the
+# nearest subreaper. Prints {pid: state} for the sleeps, read once every sleep is
+# either gone or defunct (or after SETTLE_SECONDS).
+_TREE = r"""
+import ctypes, json, os, subprocess, sys, time
+
+PR_SET_CHILD_SUBREAPER = 36
+CHILDREN = 5
+SETTLE_SECONDS = 10.0
+CHILD = (
+    "import subprocess, sys\n"
+    f"ps = [subprocess.Popen(['sleep', '60']) for _ in range({CHILDREN})]\n"
+    "print(' '.join(str(p.pid) for p in ps), flush=True)\n"
+    "sys.exit(1)\n"
+)
+
+
+def subreaper():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl")
+
+
+def service():
+    from app.services import driver_sandbox
+
+    result = driver_sandbox._run_child(
+        [sys.executable, "-I", "-c", CHILD],
+        env={"PATH": os.environ["PATH"]},
+        timeout=20,
+        text=True,
+    )
+    return [int(pid) for pid in result.stdout.split()]
+
+
+def state(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone"
+    return {"state": fields[0], "ppid": int(fields[1])}
+
+
+def settle(pids, reap):
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while True:
+        if reap:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
+        states = {pid: state(pid) for pid in pids}
+        done = all(s == "gone" or s["state"] == "Z" for s in states.values())
+        if done or time.monotonic() > deadline:
+            return states
+        time.sleep(0.02)
+
+
+mode = sys.argv[1]
+if mode == "pid1":
+    subreaper()
+    pids = service()
+    print(json.dumps({"me": os.getpid(), "states": settle(pids, reap=False)}))
+elif mode == "init":
+    subreaper()
+    svc = subprocess.Popen([sys.executable, __file__, "service"], stdout=subprocess.PIPE)
+    while True:
+        pid, _status = os.waitpid(-1, 0)
+        if pid == svc.pid:
+            break
+    pids = json.loads(svc.stdout.read())
+    print(json.dumps({"me": os.getpid(), "states": settle(pids, reap=True)}))
+else:
+    print(json.dumps(service()))
+"""
+
+
+def _run_tree(tmp_path, mode: str) -> dict:
+    script = tmp_path / "tree.py"
+    script.write_text(_TREE)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    done = subprocess.run(
+        [sys.executable, str(script), mode],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    report = json.loads(done.stdout)
+    assert len(report["states"]) == 5, report
+    return report
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs prctl and /proc")
+def test_with_an_init_no_process_of_the_run_is_left_defunct(tmp_path):
+    """Where PID 1 reaps what it is handed (the compose `init: true`), once `_run_child`
+    returns, every process the run started that outlived its child has been killed by
+    the group kill and reaped: none is left, defunct or running, to hold a slot of the
+    container's process limit."""
+    report = _run_tree(tmp_path, "init")
+    assert set(report["states"].values()) == {"gone"}, report
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs prctl and /proc")
+def test_limit_without_an_init_the_killed_processes_stay_defunct(tmp_path):
+    """Why compose gives execution `init: true`: where PID 1 is the service, which
+    reaps nothing it did not start, the same run leaves every such process defunct
+    under PID 1 (killed, not reaped), and a defunct process still counts against the
+    container's process limit until something reaps it."""
+    report = _run_tree(tmp_path, "pid1")
+    assert {pid: s["state"] for pid, s in report["states"].items()} == {
+        pid: "Z" for pid in report["states"]
+    }, report
+    assert {s["ppid"] for s in report["states"].values()} == {report["me"]}, report

@@ -306,8 +306,9 @@ def _refused_by_a_limit(exc: BaseException) -> bool:
     filled the limit still fills it when the probe starts. Not recognized: a
     driver that caught the refusal and raised something else without chaining
     it, or returned, or exited; a refusal whose cause had passed by the probe (a
-    host-wide `RLIMIT_NPROC` count that dropped in between); and an exception
-    group, whose members are not read.
+    host-wide `RLIMIT_NPROC` count that dropped in between, or, under the
+    container's process limit, short-lived tasks in the container that ended in
+    between); and an exception group, whose members are not read.
     """
     return _limit_refusal_candidate(exc) and _thread_start_refused()
 

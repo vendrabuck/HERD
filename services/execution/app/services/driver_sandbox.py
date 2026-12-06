@@ -1,9 +1,11 @@
 """Driver sandbox: execute driver methods in an isolated subprocess."""
 
 import contextlib
+import errno
 import json
 import logging
 import os
+import queue
 import selectors
 import signal
 import subprocess
@@ -55,6 +57,16 @@ LIMIT_REFUSED_ERROR = (
     "(EXECUTION_PIDS_LIMIT, DRIVER_RLIMIT_NPROC, DRIVER_RLIMIT_AS_BYTES)"
 )
 
+# The stored error of a driver call the service could not start (CFG-SBX-10): the
+# thread that watches the child or the child itself was refused (`ChildStartRefused`),
+# so no driver code ran. Fixed text, naming the setting of the limit that refuses the
+# service, and distinct from LIMIT_REFUSED_ERROR: this call found the container at its
+# limit, which another call can have filled.
+SERVICE_LIMIT_REFUSED_ERROR = (
+    "driver not started: the execution service could not start a thread or process "
+    "(EXECUTION_PIDS_LIMIT)"
+)
+
 # The longest class name a run records (CFG-SBX-7).
 RECORDED_CLASS_NAME_MAX_CHARS = 128
 
@@ -91,20 +103,37 @@ def _kill_group(pgid: int) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
-def _watch_exit(pid: int, exit_w: int) -> None:
-    """Close `exit_w` once the child `pid` has exited, without reaping it.
+def _watch_exit(handoff: queue.SimpleQueue, exit_w: int) -> None:
+    """Close `exit_w` once the child has exited, without reaping it.
 
-    Runs on a thread of its own. `os.waitid` with WNOWAIT returns when the child
-    exits and leaves it a zombie, so its pid, and with it its group id, stays
-    reserved until `_run_child` reaps it. A pidfd would do the same without a
-    thread, but the python-build-standalone interpreters that uv installs (the
-    3.12.12 and 3.14.0 builds were checked) have no `os.pidfd_open`.
+    Runs on a thread of its own, started before the child is (`_run_child`), so a
+    thread start the process limit refuses refuses the call before any child exists.
+    The child's pid arrives through `handoff`; None means no child was started, and
+    the thread closes `exit_w` and ends. `os.waitid` with WNOWAIT returns when the
+    child exits and leaves it a zombie, so its pid, and with it its group id, stays
+    reserved until `_run_child` reaps it. A pidfd would do the same without a thread,
+    but the python-build-standalone interpreters that uv installs (the 3.12.12 and
+    3.14.0 builds were checked) have no `os.pidfd_open`.
     """
     try:
-        with contextlib.suppress(ChildProcessError):
-            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        pid = handoff.get()
+        if pid is not None:
+            with contextlib.suppress(ChildProcessError):
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
     finally:
         os.close(exit_w)
+
+
+class ChildStartRefused(OSError):
+    """The service could not start a sandbox child or the thread that watches it.
+
+    Raised by `_run_child`, from the original exception, for exactly two causes, told
+    apart by class and errno: the exit watcher's `threading.Thread.start` raised
+    `RuntimeError` (it carries no errno), or `subprocess.Popen` raised an `OSError`
+    whose errno is EAGAIN (`fork` refused). A process limit refuses both: the
+    container's (`EXECUTION_PIDS_LIMIT`) when the container is at it. Nothing was
+    started when it is raised. Its errno is EAGAIN.
+    """
 
 
 def _collect(
@@ -171,7 +200,10 @@ def _run_child(
     result (a CompletedProcess whose stdout and stderr are decoded as `text=True`
     decodes them, or bytes), the same `subprocess.TimeoutExpired` when the child
     has not exited, or its stdout or stderr is still open, `timeout` seconds after
-    it started, and the same OSError when it cannot be started. With `text`,
+    it started, and the same OSError when it cannot be started, except that a start
+    a process limit refuses (the exit watcher's thread start, or a `fork` refused
+    with EAGAIN) raises `ChildStartRefused`, an OSError, with nothing started: the
+    watcher thread starts before the child does. With `text`,
     `stderr_errors` names another error handler for decoding stderr alone (the
     driver child passes "replace", issue #1701); stdout keeps the pipe's own.
 
@@ -204,6 +236,14 @@ def _run_child(
     brought one in could reap the child behind this function, after which its
     pid, and the group id the kills use, could be reused.
 
+    Killed is not reaped: a process the child started that is still running when
+    the child exits is handed by the kernel to the container's init (PID 1) and
+    killed there by the group kill, and only that init can reap it. Until it is
+    reaped it holds a slot of the container's process limit. Compose runs the
+    execution container with `init: true` (Docker's init reaps every process
+    handed to it); a PID 1 that does not reap (the service itself, without it)
+    would keep every such process for good.
+
     Not covered: a descendant that leaves the group (it calls setsid or setpgid,
     as a helper that daemonizes itself does) is not killed, and if it holds the
     child's stdout or stderr open, the call waits for it until the timeout and
@@ -215,37 +255,48 @@ def _run_child(
     coroutine that awaits the thread does not stop it: the call still ends in
     one of the ways above.
     """
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=text,
-        env=env,
-        start_new_session=True,
+    exit_r, exit_w = os.pipe()
+    handoff: queue.SimpleQueue = queue.SimpleQueue()
+    watcher = threading.Thread(
+        target=_watch_exit,
+        args=(handoff, exit_w),
+        name=_WATCHER_THREAD_NAME,
+        daemon=True,
     )
+    # The watcher starts before the child: a start the process limit refuses then
+    # refuses the call while nothing has been started.
+    try:
+        watcher.start()
+    except RuntimeError as exc:
+        # The thread never ran, so it never closes its end.
+        os.close(exit_w)
+        os.close(exit_r)
+        raise ChildStartRefused(
+            errno.EAGAIN, "the thread that watches the child could not start"
+        ) from exc
+    # From here only the watcher closes exit_w, so no exception can make it closed
+    # twice.
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=text,
+            env=env,
+            start_new_session=True,
+        )
+    except BaseException as exc:
+        handoff.put(None)
+        watcher.join()
+        os.close(exit_r)
+        if isinstance(exc, OSError) and exc.errno == errno.EAGAIN:
+            raise ChildStartRefused(errno.EAGAIN, "the child process could not start") from exc
+        raise
+    handoff.put(proc.pid)
     # The child leads its own session, so its process group id is its pid.
     pgid = proc.pid
-    exit_r = exit_w = None
-    watcher = None
     try:
         deadline = time.monotonic() + timeout
-        exit_r, exit_w = os.pipe()
-        # Hand exit_w to the watcher before it starts: from here only the
-        # watcher closes it, so no exception can make it closed twice.
-        watcher_w, exit_w = exit_w, None
-        thread = threading.Thread(
-            target=_watch_exit,
-            args=(proc.pid, watcher_w),
-            name=_WATCHER_THREAD_NAME,
-            daemon=True,
-        )
-        try:
-            thread.start()
-        except RuntimeError:
-            # The thread could not be started, so it never closes its end.
-            os.close(watcher_w)
-            raise
-        watcher = thread
         collected = _collect(proc, exit_r, pgid, deadline)
         if collected is None:
             raise subprocess.TimeoutExpired(cmd, timeout)
@@ -259,16 +310,12 @@ def _run_child(
         # yet, so its pid is still its own.
         with contextlib.suppress(ProcessLookupError):
             os.kill(proc.pid, signal.SIGKILL)
-        if watcher is not None:
-            watcher.join()
-        if exit_w is not None:
-            os.close(exit_w)
+        watcher.join()
         proc.wait()
         assert proc.stdout is not None and proc.stderr is not None
         proc.stdout.close()
         proc.stderr.close()
-        if exit_r is not None:
-            os.close(exit_r)
+        os.close(exit_r)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
@@ -486,17 +533,21 @@ def execute_driver_method(
         reader that shows it, `package_validator._validation_error_text`).
         An exit 0 whose stdout is empty or only JSON whitespace fails with
         ANSWER_MISSING_ERROR, one whose stdout is not one JSON document with
-        ANSWER_UNPARSABLE_ERROR.
+        ANSWER_UNPARSABLE_ERROR. A child the service could not start
+        (`_run_child` raised `ChildStartRefused`: its watcher thread or its fork
+        was refused, CFG-SBX-10) fails with SERVICE_LIMIT_REFUSED_ERROR; no
+        driver code ran.
 
     Raises:
         DryRunRefused for a dry run the driver does not support. A failure of the
         driver child (an exception in the driver, a non-zero exit, a signal, the
         timeout) is captured in the return dict. An exception raised in this
         process is not: for example an OSError from the temporary files or the
-        spawn, a UnicodeDecodeError from decoding the child's output or transcript,
-        a RecursionError from parsing a deeply nested one, or a TypeError from a
-        context that is not JSON. Callers that store a run record such a raise by
-        its class name only (`execution_service._fail_run_unexpected`,
+        spawn (other than `ChildStartRefused`), a UnicodeDecodeError from decoding
+        the child's output or transcript, a RecursionError from parsing a deeply
+        nested one, or a TypeError from a context that is not JSON. Callers that
+        store a run record such a raise by its class name only
+        (`execution_service._fail_run_unexpected`,
         `nats_consumer._run_driver_with_retry`, `nats_consumer._run_recipe_step`).
     """
     if timeout is None:
@@ -743,6 +794,21 @@ def execute_driver_method(
                 "error": f"Execution timed out after {timeout}s",
                 "duration_ms": elapsed_ms,
                 "transcript": _read_transcript(transcript_file),
+            }
+        except ChildStartRefused as exc:
+            # The service could not start the child or its watcher (CFG-SBX-10):
+            # nothing ran. Fixed text; the cause's class goes to this log line only.
+            logger.warning(
+                "Driver child not started: %s",
+                type(exc.__cause__).__name__,
+                extra={"action": "driver_child_not_started"},
+            )
+            return {
+                "success": False,
+                "output": None,
+                "error": SERVICE_LIMIT_REFUSED_ERROR,
+                "duration_ms": int((time.monotonic() - start) * 1000),
+                "transcript": [],
             }
     finally:
         if context_file and os.path.exists(context_file):

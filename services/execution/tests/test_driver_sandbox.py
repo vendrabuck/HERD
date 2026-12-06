@@ -1904,9 +1904,9 @@ def test_the_exit_watcher_is_joined_before_the_call_returns(monkeypatch):
     reads a clock."""
     real_watch = driver_sandbox._watch_exit
 
-    def late_watch(pid, exit_w):
+    def late_watch(handoff, exit_w):
         time.sleep(0.5)
-        real_watch(pid, exit_w)
+        real_watch(handoff, exit_w)
 
     def interrupted_collect(proc, exit_r, pgid, deadline):
         raise _Interrupted

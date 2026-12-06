@@ -96,6 +96,13 @@ class Settings(HerdBaseSettings):
     # without that cgroup limit, and then give the service a uid of its own and
     # size the value above everything that uid runs.
     driver_rlimit_nproc: int = 0
+    # The execution container's process limit as compose set it: the same
+    # EXECUTION_PIDS_LIMIT that docker-compose.yml interpolates into the
+    # `execution` service's `pids_limit`, with the same default. Read only by the
+    # startup line that says which process bound is in force
+    # (process_bound.log_process_bound, CFG-SBX-11); 0 or below means compose set
+    # no limit. Changing it here changes no limit.
+    execution_pids_limit: int = 1024
 
     # Whether a driver package's requirements.txt is pip-installed at execution
     # time. Default off: a runtime `pip install` pulls arbitrary code from the

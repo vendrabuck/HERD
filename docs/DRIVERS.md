@@ -667,9 +667,15 @@ Driver code runs in a separate subprocess with these limits enforced:
   the whole container, the service and every driver child together
   (`EXECUTION_PIDS_LIMIT`, compose `pids_limit`). The kernel counts it for that
   container alone, so it stops a driver that starts processes or threads without
-  bound and is blind to load elsewhere on the host. While a runaway driver holds the
-  container at the limit, the service cannot start threads or processes either, until
-  the call ends.
+  bound and is blind to load elsewhere on the host. When the call ends, every process
+  the driver started that stayed in its process group is killed, and the container's
+  init (compose `init: true`) reaps it, which gives its slot back. While a runaway
+  driver holds the container at the limit, the service cannot start threads or
+  processes either: other driver calls fail with `driver not started: the execution
+  service could not start a thread or process (EXECUTION_PIDS_LIMIT)`, until the call
+  ends (its timeout at the latest, 300 seconds for a recipe step). A process the driver
+  moves to a session of its own is not killed and holds its slot until the execution
+  container restarts.
 - A driver that raises because a limit refused it a thread or a process is recorded
   failed with `driver could not start a thread or process: a limit refused it
   (EXECUTION_PIDS_LIMIT, DRIVER_RLIMIT_NPROC, DRIVER_RLIMIT_AS_BYTES)` rather than its
