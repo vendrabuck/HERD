@@ -6,6 +6,7 @@ import {
 } from "@/api/reservations";
 import { LoadErrorNotice } from "@/components/ui/LoadError";
 import { isAdminRole } from "@/lib/roles";
+import { ownValue } from "@/lib/ownValue";
 import { reservationInFlightSince } from "@/lib/statusPolling";
 import { useAuthStore } from "@/stores/authStore";
 import type {
@@ -100,7 +101,7 @@ function ConnectionRow({
         )}
         <span
           className={`ml-auto text-xs px-1.5 py-0.5 rounded font-medium ${
-            STATUS_COLORS[conn.status] ?? "bg-gray-100 text-gray-600"
+            ownValue(STATUS_COLORS, conn.status) ?? "bg-gray-100 text-gray-600"
           }`}
         >
           {conn.status}

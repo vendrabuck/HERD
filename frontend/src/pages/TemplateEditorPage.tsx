@@ -21,6 +21,7 @@ import type {
 import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { ownValue } from "@/lib/ownValue";
 import {
   NEW_TEMPLATE_FORM,
   templateFormChanged,
@@ -899,7 +900,7 @@ export function TemplateEditorPage() {
                         <tr key={field.key} className="border-b border-gray-100">
                           <td className="py-1 px-2 font-mono text-gray-600">{field.key}</td>
                           <td className="py-1 px-2 text-gray-900">{field.label}</td>
-                          <td className="py-1 px-2 text-gray-600">{FIELD_TYPE_LABELS[field.type] ?? field.type}</td>
+                          <td className="py-1 px-2 text-gray-600">{ownValue(FIELD_TYPE_LABELS, field.type) ?? field.type}</td>
                           <td className="py-1 px-2 text-gray-600">{field.required ? "Yes" : "No"}</td>
                           <td className="py-1 px-2 text-gray-600">{field.default != null ? String(field.default) : "-"}</td>
                           <td className="py-1 px-2 text-gray-600">{field.options?.join(", ") ?? "-"}</td>

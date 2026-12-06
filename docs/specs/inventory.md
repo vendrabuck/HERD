@@ -628,7 +628,10 @@ dynamic-instance create.
   on the device page and an empty input (or its default, or an unchecked box) in the
   field form used by Add Device, the device page's Edit, and the ports section; a
   stored value shows as itself; and a value entered in the form is sent under that key
-  (issue #1772). \
+  (issue #1772). One exception is open (issue #1778): a value stored under `__proto__`
+  is dropped from the browser's cached device or port by the first refetch that
+  changes that object's `field_data`, after which the field shows as having no value,
+  and a later Save that changes any field value sends `field_data` without it. \
   Enforced in: `frontend/src/lib/ownValue.ts` (`ownValue`); `frontend/src/components/devices/DynamicFieldRenderer.tsx` (`DynamicFieldRenderer`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`) \
   Pinned by: `frontend/src/test/components/DynamicFieldRenderer.test.tsx` (`DynamicFieldRenderer fields keyed like inherited members`); `frontend/src/test/pages/DevicePageInheritedFieldKeys.test.tsx` (`DevicePage fields keyed like inherited members (issue #1772)`); `frontend/src/test/lib/ownValue.test.tsx` (`ownValue`)
 

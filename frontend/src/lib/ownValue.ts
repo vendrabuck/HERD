@@ -6,10 +6,12 @@
  * a key the data does not hold but that names a member every object inherits
  * (`constructor`, `toString`, `valueOf`, `hasOwnProperty`, `__proto__`, and the
  * rest of `Object.prototype`) reads as that member: a function, or for
- * `__proto__` the prototype itself. Wherever the key was chosen by a user (a
- * template field key, a topology template role, an admin-configured category)
- * and the object came from the server or from form state, read it through this
- * helper so a missing value is missing whatever the key is named.
+ * `__proto__` the prototype itself, and skips a `??` fallback. Wherever the key
+ * was chosen by a user (a template field key, a topology template role, an
+ * admin-configured category) or arrives in canvas data, a stored row, or a
+ * server response (a layer, a status, a reason), read it through this helper
+ * so a missing value is missing whatever the key is named
+ * (docs/specs/CONVENTIONS.md, Frontend).
  *
  * The check is `Object.prototype.hasOwnProperty.call`, never the object's own
  * `hasOwnProperty`, which the data may itself hold as an entry. A key the

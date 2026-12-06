@@ -2,6 +2,7 @@ import type { Node } from "@xyflow/react";
 import type { Device } from "@/types/device.types";
 import type { CanvasNodeData, DeviceNodeData, InvalidRoute, L3RouteIntent } from "@/types/topology.types";
 import { canvasNodeLabel, isDeviceNode, l3RoutesOf } from "@/lib/canvasNodes";
+import { ownValue } from "@/lib/ownValue";
 
 // ADR 0014 phase 2 (issue #34) review fix F11: the one place that decides
 // whether a device is a Layer 3 Switch, replacing a bare string-literal
@@ -155,7 +156,7 @@ const ROUTE_PROBLEM_FIELDS: Record<string, RouteProblemField> = {
 };
 
 export function routeProblemField(reason: string): RouteProblemField | null {
-  return ROUTE_PROBLEM_FIELDS[reason] ?? null;
+  return ownValue(ROUTE_PROBLEM_FIELDS, reason) ?? null;
 }
 
 // The set of fields to outline for one row, given every problem attached to it.

@@ -82,6 +82,10 @@ beforeEach(() => {
   mockInstantiate.mutateAsync.mockResolvedValue({ id: "new-topo" });
 });
 
+// The picker's own value read is not pinned: an inherited member passed as a
+// select value matches no option, so the picker shows empty either way, and
+// React's dev-only console.error for the bad value is logged once per prop name
+// in a test file, so a spy on it would depend on test order.
 describe("TopologyTemplatesPage instantiate roles named like inherited members (issue #1772)", () => {
   it.each(INHERITED_MEMBER_NAMES)("role %s with no device picked shows an empty picker and blocks Create", (role) => {
     openDialog(role);

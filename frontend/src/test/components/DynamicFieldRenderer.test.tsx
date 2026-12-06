@@ -146,8 +146,12 @@ describe("DynamicFieldRenderer fields keyed like inherited members", () => {
   const field = (name: string) => screen.getByLabelText(`Field ${name}`) as HTMLInputElement & HTMLSelectElement;
 
   // Number and dropdown inputs are left out here: an inherited member read
-  // into them shows empty anyway (NaN, or no matching option), so a row for
-  // them could not tell a fixed read from a broken one.
+  // into them renders the same DOM as a fixed read (the number input drops a
+  // NaN value, the select matches no option), so their rows could not fail.
+  // React does log a dev-only console.error for each ("Received NaN for the
+  // `value` attribute", "Invalid value for prop `value`"), but it logs each
+  // only once per prop name in a test file, so a spy on it would pass or fail
+  // with test order and is not used.
   it.each(["string", "password"] as const)("a %s field with no stored value shows empty", (type) => {
     render(<DynamicFieldRenderer sections={memberSections(type)} fieldData={{}} onChange={() => {}} />);
     for (const name of INHERITED_MEMBER_NAMES) expect(field(name).value).toBe("");
@@ -167,6 +171,28 @@ describe("DynamicFieldRenderer fields keyed like inherited members", () => {
       />,
     );
     for (const name of INHERITED_MEMBER_NAMES) expect(field(name).value).toBe("from-default");
+  });
+
+  it("a stored 0 or false shows as itself, not as the field's default", () => {
+    const sections: SectionDefinition[] = [
+      {
+        name: "Members",
+        fields: [
+          { key: "toString", label: "Field toString", type: "number", default: 5 },
+          { key: "valueOf", label: "Field valueOf", type: "boolean", default: true },
+          { key: "port_count", label: "Field port_count", type: "number", default: 5 },
+          { key: "enabled", label: "Field enabled", type: "boolean", default: true },
+        ],
+      },
+    ];
+    const fieldData = ownEntries(["toString", "valueOf", "port_count", "enabled"], (name) =>
+      name === "toString" || name === "port_count" ? 0 : false,
+    );
+    render(<DynamicFieldRenderer sections={sections} fieldData={fieldData} onChange={() => {}} />);
+    expect(field("toString").value).toBe("0");
+    expect(field("port_count").value).toBe("0");
+    expect(field("valueOf").checked).toBe(false);
+    expect(field("enabled").checked).toBe(false);
   });
 
   it("a read-only string field with no stored value shows empty", () => {

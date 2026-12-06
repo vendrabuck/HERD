@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { server } from "../mocks/server";
 import { tabTo } from "../rowNavigationHarness";
 import { ReservationInventoryTab } from "@/components/reservations/ReservationInventoryTab";
+import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
 function renderWithProviders(node: ReactNode) {
   const client = new QueryClient({
@@ -232,5 +233,29 @@ describe("ReservationInventoryTab", () => {
     await waitFor(() =>
       expect(screen.getByText(`${orphanId.slice(0, 8)}...`)).toBeInTheDocument(),
     );
+  });
+});
+
+// Issue #1772: a device whose status the color table does not list takes the
+// neutral pill, including a status named like an inherited object member.
+describe("ReservationInventoryTab status pill for a status named like an inherited member", () => {
+  it("every such status takes the unlisted status's pill classes", async () => {
+    const devices = [...INHERITED_MEMBER_NAMES, "UNLISTED_STATUS"].map((name, i) => ({
+      id: `cccccccc-0000-0000-0000-${String(i).padStart(12, "0")}`,
+      name: `dev-${i}`,
+      template_name: "T",
+      status: name,
+    }));
+    server.use(
+      deviceListHandler(devices),
+      http.get("/api/inventory/devices/:id", ({ params }) =>
+        HttpResponse.json(devices.find((d) => d.id === params.id)),
+      ),
+    );
+    renderWithProviders(<ReservationInventoryTab deviceIds={devices.map((d) => d.id)} />);
+    const pill = async (text: string) => (await screen.findByText(text, { exact: true })).className;
+    const expected = await pill("UNLISTED_STATUS");
+    expect(expected).toContain("bg-gray-100 text-gray-600");
+    for (const name of INHERITED_MEMBER_NAMES) expect(await pill(name), name).toBe(expected);
   });
 });
