@@ -125,27 +125,57 @@ describe("partitionSelection eligibility matrix", () => {
 describe("applySettled", () => {
   const ok = { status: "fulfilled", value: undefined } as const;
   const fail = (reason: unknown) => ({ status: "rejected", reason }) as const;
-  const reasonOf = (e: unknown) => (typeof e === "string" ? e : null);
+  // An axios-shaped failure: a status and, when given, the server's text.
+  const answered = (status: number, detail?: string) => ({ response: { status, data: detail ? { detail } : {} } });
+  const reasonOf = (e: unknown) =>
+    ((e as { response?: { data?: { detail?: string } } }).response?.data?.detail ?? null);
 
   it("drops every id when all succeed", () => {
     const out = applySettled(new Set(["a", "b", "c"]), ["a", "b"], [ok, ok], reasonOf);
     expect([...out.remaining]).toEqual(["c"]);
     expect(out.succeeded).toBe(2);
     expect(out.failures).toEqual([]);
+    expect(out.unanswered).toEqual([]);
   });
 
-  it("keeps failed ids selected with the server's reason", () => {
-    const out = applySettled(new Set(["a", "b", "c"]), ["a", "b", "c"], [ok, fail("busy"), ok], reasonOf);
+  it.each([[400], [403], [404], [409], [422], [499], [503]])(
+    "keeps a row refused with %s selected, with the server's reason (issue #1782)",
+    (status) => {
+      const out = applySettled(new Set(["a", "b", "c"]), ["a", "b", "c"], [ok, fail(answered(status, "busy")), ok], reasonOf);
+      expect([...out.remaining]).toEqual(["b"]);
+      expect(out.succeeded).toBe(2);
+      expect(out.failures).toEqual([{ id: "b", reason: "busy" }]);
+      expect(out.unanswered).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["no answer", new Error("Network Error")],
+    ["a 500", answered(500)],
+    ["a gateway 502", answered(502)],
+    ["a gateway 504", answered(504)],
+    ["a 200 the client could not use", answered(200)],
+    ["a status outside 100 to 599", answered(600)],
+  ])("keeps a row that got %s selected as unanswered, neither done nor refused (issue #1782)", (_case, reason) => {
+    const out = applySettled(new Set(["a", "b"]), ["a", "b"], [ok, fail(reason)], reasonOf);
     expect([...out.remaining]).toEqual(["b"]);
-    expect(out.succeeded).toBe(2);
-    expect(out.failures).toEqual([{ id: "b", reason: "busy" }]);
+    expect(out.succeeded).toBe(1);
+    expect(out.failures).toEqual([]);
+    expect(out.unanswered).toEqual(["b"]);
   });
 
-  it("keeps an id with no result and counts it as a failure", () => {
+  it("judges each row by the rule it is given", () => {
+    const out = applySettled(new Set(["a"]), ["a"], [fail(answered(503))], reasonOf, () => true);
+    expect(out.unanswered).toEqual(["a"]);
+    expect(out.failures).toEqual([]);
+  });
+
+  it("keeps an id with no result and counts it as unanswered, never done", () => {
     const out = applySettled(new Set(["a", "b"]), ["a", "b"], [ok], reasonOf);
     expect([...out.remaining]).toEqual(["b"]);
     expect(out.succeeded).toBe(1);
-    expect(out.failures).toEqual([{ id: "b", reason: null }]);
+    expect(out.failures).toEqual([]);
+    expect(out.unanswered).toEqual(["b"]);
   });
 
   it("does not mutate the input selection", () => {
@@ -157,6 +187,7 @@ describe("applySettled", () => {
 
 describe("summaries", () => {
   const fails = (...reasons: (string | null)[]) => reasons.map((reason, i) => ({ id: `f${i}`, reason }));
+  const base = { remaining: new Set<string>(), failures: [], unanswered: [] };
 
   it("sharedReason is the common reason only when every failure agrees", () => {
     expect(sharedReason([])).toBeNull();
@@ -168,22 +199,31 @@ describe("summaries", () => {
   });
 
   it("reports all-success with singular and plural nouns", () => {
-    const base = { remaining: new Set<string>(), failures: [] };
     expect(summarizeOutcome("cancel", { ...base, succeeded: 1 })).toBe("Cancelled 1 reservation");
     expect(summarizeOutcome("cancel", { ...base, succeeded: 3 })).toBe("Cancelled 3 reservations");
     expect(summarizeOutcome("release", { ...base, succeeded: 2 })).toBe("Released 2 reservations");
   });
 
   it("appends the reason when all failures share one", () => {
-    const out = { remaining: new Set<string>(), succeeded: 2, failures: fails("Reservation not found", "Reservation not found") };
+    const out = { ...base, succeeded: 2, failures: fails("Reservation not found", "Reservation not found") };
     expect(summarizeOutcome("cancel", out)).toBe("Cancelled 2, failed 2: Reservation not found");
   });
 
   it("gives only the counts when reasons differ or are unknown", () => {
-    const mixed = { remaining: new Set<string>(), succeeded: 1, failures: fails("a", "b") };
-    expect(summarizeOutcome("release", mixed)).toBe("Released 1, failed 2");
-    const unknown = { remaining: new Set<string>(), succeeded: 0, failures: fails(null) };
-    expect(summarizeOutcome("cancel", unknown)).toBe("Cancelled 0, failed 1");
+    expect(summarizeOutcome("release", { ...base, succeeded: 1, failures: fails("a", "b") })).toBe("Released 1, failed 2");
+    expect(summarizeOutcome("cancel", { ...base, succeeded: 0, failures: fails(null) })).toBe("Cancelled 0, failed 1");
+  });
+
+  it("says a row with no usable answer may have been acted on (issue #1782)", () => {
+    expect(summarizeOutcome("cancel", { ...base, succeeded: 0, unanswered: ["a"] })).toBe(
+      "No usable answer came back for 1 reservation, so it may have been cancelled. Check the list before trying again.",
+    );
+    expect(summarizeOutcome("release", { ...base, succeeded: 2, unanswered: ["a", "b"] })).toBe(
+      "Released 2 reservations. No usable answer came back for 2 reservations, so they may have been released. Check the list before trying again.",
+    );
+    expect(summarizeOutcome("cancel", { ...base, succeeded: 1, failures: fails("Busy"), unanswered: ["a"] })).toBe(
+      "Cancelled 1, failed 1: Busy. No usable answer came back for 1 reservation, so it may have been cancelled. Check the list before trying again.",
+    );
   });
 });
 
