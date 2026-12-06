@@ -47,6 +47,16 @@ async def _check_password(plain_password: str, hashed_password: str | None) -> b
 
 
 async def get_user_by_email(db: AsyncSession, email: str) -> User | None:
+    """The account whose stored email is exactly `email`, or None.
+
+    An email holding a NUL character names no account and reads nothing (issue
+    #1764): PostgreSQL stores no NUL in a text column and refuses one in a bound
+    value, so no account has such an email and the select would raise. A password
+    login with such an email is therefore the unknown-account 401 (IAM-LOGIN-5),
+    never a 500.
+    """
+    if "\x00" in email:
+        return None
     result = await db.execute(select(User).where(User.email == email))
     return result.scalar_one_or_none()
 

@@ -179,10 +179,11 @@ export function secretEntriesProblem(entries: readonly SecretEntry[]): string | 
 
 /**
  * The first reason the description cannot be sent, or null: over 1024 code
- * points, a lone surrogate, a NUL, or a line break. The schema accepts a NUL,
- * but PostgreSQL refuses one in a text column, so the write fails with a 500
- * and stores nothing; the schema accepts a line break, but the one-line field
- * cannot hold one, so the page leaves such a description to the API.
+ * points, a lone surrogate, a NUL, or a line break. The service refuses a NUL
+ * with a 422 (`text_holds_nul`, since PostgreSQL stores none in a text column),
+ * so the form refuses it first; the schema accepts a line break, but the
+ * one-line field cannot hold one, so the page leaves such a description to the
+ * API.
  */
 export function secretDescriptionProblem(description: string): string | null {
   if (codePointLength(description) > SECRET_DESCRIPTION_MAX) {

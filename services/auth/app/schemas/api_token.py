@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
+from herd_common.column_text import ColumnText
 from herd_common.timeutil import to_utc_instant
 from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
@@ -21,7 +22,7 @@ def _utcnow() -> datetime:
 
 
 class CreateApiTokenRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
+    name: ColumnText = Field(min_length=1, max_length=100)
     principal_id: uuid.UUID
     role: Role
     expires_at: datetime | None = None

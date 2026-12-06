@@ -521,7 +521,8 @@ consumer and the package validator.
   Enforced in: `services/execution/app/services/recipe_result.py` (`recipe_reported_success`); `services/execution/app/services/execution_service.py` (`driver_result_failed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_bare_data_output_diverges_on_missing_success_key`, `test_output_none_diverges_on_missing_success_key`, `test_explicit_output_failure_agrees_on_both_helpers`, `test_explicit_output_success_agrees_on_both_helpers`, `test_transport_failure_agrees_on_both_helpers`)
 - **DYN-RESULT-2.** A successful create's `instance_ref` must be a string with at least
-  one non-space character; anything else counts as no ref. \
+  one non-space character and no NUL character (which `dynamic_instances.instance_ref`,
+  a text column, cannot store, issue #1764); anything else counts as no ref. \
   Enforced in: `services/execution/app/services/recipe_result.py` (`created_instance_ref`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_success_without_instance_ref_is_a_failed_create`)
 - **DYN-RESULT-3.** The package validator judges `create_instance` and both

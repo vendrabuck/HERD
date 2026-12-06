@@ -21,8 +21,8 @@ published OpenAPI contract from what it is today.
 import uuid
 from typing import Annotated
 
-from pydantic import AfterValidator, PlainSerializer
-from pydantic_core import PydanticCustomError
+from herd_common import column_text
+from pydantic import PlainSerializer
 
 UUIDStr = Annotated[uuid.UUID, PlainSerializer(str, return_type=str)]
 
@@ -51,16 +51,12 @@ UUIDStrList = Annotated[
 # a topology name to it too (TOPO-BULK-10).
 NAME_MAX_LENGTH = 100
 
-NUL_TEXT_TYPE = "text_holds_nul"
-NUL_TEXT_MESSAGE = "Value holds a NUL character, which no database column takes"
-
-
-def _refuse_nul(value: str) -> str:
-    if "\x00" in value:
-        raise PydanticCustomError(NUL_TEXT_TYPE, NUL_TEXT_MESSAGE)
-    return value
-
+# The NUL refusal is herd_common's (issue #1764), under the names cabling's schemas
+# and tests have used since TOPO-SHAPE-9, with the same type and message.
+NUL_TEXT_TYPE = column_text.NUL_TEXT_TYPE
+NUL_TEXT_MESSAGE = column_text.NUL_TEXT_MESSAGE
+_refuse_nul = column_text.refuse_nul
 
 # A request string that is written to a text column (a name, a description): one
 # holding a NUL character is refused with one 422 item of type `text_holds_nul`.
-ColumnText = Annotated[str, AfterValidator(_refuse_nul)]
+ColumnText = column_text.ColumnText

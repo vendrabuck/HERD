@@ -1,8 +1,10 @@
 import uuid
 from datetime import datetime
+from typing import Annotated
 
+from herd_common.column_text import ColumnText, refuse_nul_deep
 from herd_common.device_config import withhold_legacy_refusal_text
-from pydantic import BaseModel, field_serializer, field_validator
+from pydantic import AfterValidator, BaseModel, field_serializer, field_validator
 
 
 class ExecutionRunResponse(BaseModel):
@@ -69,12 +71,15 @@ class DeviceCheckResponse(BaseModel):
 
 class ManualExecuteRequest(BaseModel):
     device_id: uuid.UUID
-    action: str
+    action: ColumnText
     user_id: uuid.UUID
     reservation_id: uuid.UUID | None = None
-    port_a: str | None = None
-    port_b: str | None = None
-    method_kwargs: dict | None = None
+    port_a: ColumnText | None = None
+    port_b: ColumnText | None = None
+    # The driver's keyword arguments, stored as `json` but turned by the driver into
+    # command lines its transcript writes to a text column: a NUL character in any
+    # string or key is refused before any run (CFG-EXEC-14).
+    method_kwargs: Annotated[dict, AfterValidator(refuse_nul_deep)] | None = None
     dry_run: bool = False
     # The config version `method_kwargs` came from, when there is one (inventory's
     # apply paths send it). The run stores its arguments masked, so a retry reads

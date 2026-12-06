@@ -947,6 +947,28 @@ def extract_config_schema(driver_path: str, timeout: int | None = None) -> dict:
     )
 
 
+# What a NUL character (U+0000) in driver-produced text becomes before a text column
+# stores it: the six characters of its JSON escape, which a reader sees. PostgreSQL
+# refuses a NUL in a bound text value (SQLSTATE 22021), so the raw character would
+# fail the write that records the run (issue #1764, CFG-EXEC-15).
+NUL_MARKER = "\\u0000"
+
+
+def storable_driver_text(value: object) -> object:
+    """`value` with each NUL character replaced by `NUL_MARKER` when it is a string;
+    any other value unchanged.
+
+    The one cleaning of driver-produced text bound for a text column: a transcript
+    row's strings (`_read_transcript`) and the error a driver returned
+    (`execution_service.driver_result_failed`), which a run, a recipe step, and a
+    wiring row store. A driver writes what it likes into both (a command it builds
+    from its arguments, a device's own answer).
+    """
+    if isinstance(value, str) and "\x00" in value:
+        return value.replace("\x00", NUL_MARKER)
+    return value
+
+
 def driver_raised_text(exception_class: str) -> str:
     """The stored error of a driver call that raised: `driver raised <ClassName>`.
 
@@ -1025,7 +1047,8 @@ def _read_transcript(path: str | None) -> list[dict]:
 
     Each line is one command-response row from `driver_transcript.record_command`.
     Malformed lines are skipped with a warning; the transcript is observational
-    and must not fail a run.
+    and must not fail a run. Each string value of a row has its NUL characters
+    replaced (`storable_driver_text`), since the rows go to text columns.
     """
     if not path or not os.path.exists(path):
         return []
@@ -1037,9 +1060,13 @@ def _read_transcript(path: str | None) -> list[dict]:
                 if not line:
                     continue
                 try:
-                    rows.append(json.loads(line))
+                    row = json.loads(line)
                 except json.JSONDecodeError:
                     logger.warning("Skipping malformed transcript line: %r", line[:200])
+                    continue
+                if isinstance(row, dict):
+                    row = {key: storable_driver_text(value) for key, value in row.items()}
+                rows.append(row)
     except OSError as exc:
         logger.warning("Failed to read transcript file %s: %s", path, exc)
     return rows

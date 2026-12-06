@@ -31,6 +31,7 @@ from app.services.driver_sandbox import (
     DriverContext,
     DryRunRefused,
     execute_driver_method,
+    storable_driver_text,
     withheld_context_keys,
 )
 
@@ -177,6 +178,15 @@ async def insert_command_log(
     The seq is assigned by insertion order (1-based). Callers should not rely
     on this ordering reflecting wall-clock time across concurrent runs of the
     same driver; per-run order is preserved.
+
+    The rows are flushed inside a SAVEPOINT (CFG-EXEC-12). A row the database
+    refuses (a value its column cannot take: a number past `integer`, a string
+    asyncpg cannot encode) rolls back that savepoint alone and is raised to the
+    caller, which logs it; the session's own transaction stays usable, so the
+    caller still records the run's outcome. A plain rollback would do the same
+    here only because the run's RUNNING write is already committed, and it would
+    expire the run object, whose next attribute read is a load an async session
+    cannot make implicitly.
     """
     if not rows:
         return 0
@@ -200,7 +210,8 @@ async def insert_command_log(
         )
     if not objs:
         return 0
-    db.add_all(objs)
+    async with db.begin_nested():
+        db.add_all(objs)
     await db.commit()
     return len(objs)
 
@@ -408,13 +419,16 @@ def driver_result_failed(result: dict) -> tuple[bool, str | None]:
     stricter missing-key-is-failure rule on top of it.
 
     Returns (True, error) on a sandbox failure (raise/timeout/signal) or a
-    driver-result failure, else (False, None).
+    driver-result failure, else (False, None). The error a driver returned is
+    driver-produced text that a run row and a wiring row store, so a NUL
+    character in it comes back as `driver_sandbox.NUL_MARKER`
+    (`storable_driver_text`, CFG-EXEC-15).
     """
     if not result.get("success"):
         return True, result.get("error") or "driver reported failure"
     output = result.get("output")
     if isinstance(output, dict) and "success" in output and not output["success"]:
-        return True, output.get("error") or "driver reported failure"
+        return True, storable_driver_text(output.get("error")) or "driver reported failure"
     return False, None
 
 
@@ -810,7 +824,10 @@ async def _drive_run(
         )
         return run
 
-    # Persist the per-command transcript. Observational; never fail a run on insert errors.
+    # Persist the per-command transcript. Observational; never fail a run on insert
+    # errors: insert_command_log flushes its rows in a savepoint, so a refused row
+    # leaves the session usable for the run's own writes below (CFG-EXEC-12). Only
+    # the class name is logged: a database error's text can quote a value of the row.
     transcript = result.get("transcript") or []
     if transcript:
         try:
@@ -818,7 +835,11 @@ async def _drive_run(
         except Exception as exc:
             logger.warning(
                 "Failed to persist command-log rows",
-                extra={"run_id": str(run.id), "error": str(exc), "row_count": len(transcript)},
+                extra={
+                    "run_id": str(run.id),
+                    "error_class": type(exc).__name__,
+                    "row_count": len(transcript),
+                },
             )
 
     completed_at = datetime.now(timezone.utc)
