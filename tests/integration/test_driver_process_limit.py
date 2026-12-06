@@ -1,5 +1,5 @@
 """Live coverage for issue #1747: a driver that forks without bound stops at the
-execution container's process limit, the service keeps answering, and once the call
+execution container's process limit, `/health` keeps answering, and once the call
 ends the container has every slot back.
 
 RLIMIT_NPROC, which the sandbox used to set to 1024 on every driver child, counts every

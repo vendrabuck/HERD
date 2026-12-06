@@ -1438,9 +1438,11 @@ the child entry point `services/execution/app/services/_runner.py`;
   158, with 866 to spare. Limits: the container's limit binds the service as well, so
   while a runaway driver holds the container at it the service cannot start a thread or
   a process: another sandbox call is refused with `SERVICE_LIMIT_REFUSED_ERROR`
-  (CFG-SBX-10), and the container's health check cannot start its probe, which Docker
-  counts as a failed probe. The slots come back when the runaway's call ends and its
-  group is killed and reaped (CFG-SBX-5): when the driver's child exits, at the latest
+  (CFG-SBX-10), an authenticated request that needs a new thread of anyio's pool fails
+  with a 500 before any run is recorded (CFG-SBX-12), and the container's health check
+  cannot start its probe, which Docker counts as a failed probe. The slots come back
+  when the runaway's call ends and its group is killed and reaped (CFG-SBX-5): when
+  the driver's child exits, at the latest
   at the call's timeout, which is `STATUS_CHECK_TIMEOUT_SECONDS` (10) for `status` and
   the config schema read, `VALIDATE_DRY_RUN_TIMEOUT_SECONDS` (10) for the package
   validator's dry run, `EXECUTION_TIMEOUT_SECONDS` (30) for every other action, the
@@ -1449,11 +1451,11 @@ the child entry point `services/execution/app/services/_runner.py`;
   at its limit for up to 300 seconds by default. The health check (every 15 seconds,
   5 retries) marks the container unhealthy after about 75 seconds of that; Traefik's
   Docker provider routes nothing to an unhealthy container, so the gateway answers no
-  `/api/execution` request until a probe passes again, while the service itself, on
-  its event loop, keeps answering inside the container; nothing restarts an unhealthy
-  container. A process the driver moved to a session of its own is not in the killed
-  group and holds its share until the container restarts (`docker compose restart
-  execution`, the operator's remedy). The daemon applies the limit only where the
+  `/api/execution` request until a probe passes again, while `/health`, which has no
+  dependency and needs no thread, keeps answering inside the container; nothing
+  restarts an unhealthy container. A process the driver moved to a session of its own
+  is not in the killed group and holds its share until the container restarts
+  (`docker compose restart execution`, the operator's remedy). The daemon applies the limit only where the
   cgroup `pids` controller is available to it (cgroup v1 or v2, rootless only on
   cgroup v2 with systemd); elsewhere it drops the limit with a warning and
   `DRIVER_RLIMIT_NPROC`, under a uid of the service's own, is the only bound; the
@@ -1664,9 +1666,12 @@ the child entry point `services/execution/app/services/_runner.py`;
   and errno, that watcher's start raising `RuntimeError` or `subprocess.Popen` raising
   an `OSError` whose errno is EAGAIN; `execute_driver_method` returns the text for it,
   so every caller records it, and logs the cause's class only. Nothing was started
-  then, so no driver code ran. The two texts differ because the second names a call
-  that found the container at its limit, which another call can have filled. Any other
-  spawn failure still raises out of `execute_driver_method` (CFG-SBX-7's callers
+  then, so no driver code ran. The watcher's cause is told by class alone, and CPython
+  also raises `RuntimeError` for a thread start during interpreter shutdown, so a
+  sandbox call whose watcher start fell in that window would be recorded with this
+  text though no limit refused it. The two texts differ because the second names a
+  call that found the container at its limit, which another call can have filled. Any
+  other spawn failure still raises out of `execute_driver_method` (CFG-SBX-7's callers
   record its class name). \
   Enforced in: `services/execution/app/services/_runner.py` (`_limit_refusal_candidate`, `_thread_start_refused`, `_refused_by_a_limit`, `_failure_answer`, `_entry`); `services/execution/app/services/driver_sandbox.py` (`LIMIT_REFUSED_ERROR`, `SERVICE_LIMIT_REFUSED_ERROR`, `ChildStartRefused`, `_run_child`, `_parse_failure_answer`, `execute_driver_method`) \
   Pinned by: `services/execution/tests/test_driver_process_limit.py` (`test_a_candidate_is_told_by_class_and_errno_never_by_the_message`, `test_a_candidate_is_found_through_the_chain`, `test_a_chain_that_loops_ends_and_one_past_the_bound_is_not_read`, `test_the_probe_answers_false_when_a_thread_starts`, `test_the_probe_answers_true_only_when_the_start_raises_runtime_error`, `test_the_probe_runs_only_for_a_candidate`, `test_the_failure_answer_is_marked_only_for_a_refusal`, `test_a_marked_failure_answer_records_the_fixed_text`, `test_only_a_true_mark_counts`, `test_a_class_name_not_recorded_wins_over_the_mark`, `test_the_fixed_text_names_every_setting_that_sets_such_a_limit`, `test_a_start_the_process_limit_refuses_records_the_fixed_text`, `test_a_refusal_the_driver_wraps_still_records_the_fixed_text`, `test_another_raise_under_the_limit_keeps_its_class_name`, `test_a_raise_of_the_same_kind_with_room_to_start_is_not_a_refusal`, `test_limit_a_driver_that_swallows_the_refusal_is_recorded_by_its_own_answer`, `test_the_run_stores_the_fixed_text_and_no_driver_text`, `test_a_start_the_service_is_refused_records_the_service_text_and_runs_nothing`, `test_the_same_refusal_with_the_starts_allowed_runs_the_driver`, `test_another_spawn_failure_still_raises_and_leaves_nothing`, `test_run_child_raises_child_start_refused_from_the_cause`, `test_a_run_the_service_could_not_start_stores_the_service_text`, `test_the_service_text_names_the_container_limit_and_differs_from_the_driver_text`); `tests/integration/test_driver_process_limit.py` (`test_a_driver_that_forks_without_bound_stops_at_the_container_limit`)
@@ -1700,18 +1705,36 @@ the child entry point `services/execution/app/services/_runner.py`;
   a call it accepts is a call its caller awaits: at the limit it waits for a free
   worker instead. The pool is started by submitting one item per thread, each waiting
   at a barrier of that many parties; a start that is refused, or a barrier that does
-  not fill within 30 seconds, shuts the pool down, its queued items cancelled, and
-  fails the startup with `WorkerPoolStartFailed`, so the service never serves with a
-  pool that may still start threads. On the way out the lifespan shuts the pool down
-  without waiting. The health scheduler's concurrency warning reads the same size.
+  not fill within 30 seconds, aborts the barrier (so the threads waiting at it end at
+  once rather than holding the interpreter's exit for the barrier's wait), shuts the
+  pool down, its queued items cancelled, and fails the startup with
+  `WorkerPoolStartFailed`, so the service never serves with a pool that may still
+  start threads. Its message is fixed text, never the cause's: for a refused start
+  `the worker pool could not start its <P> threads (<class>): a thread start was
+  refused, most likely by the container's process limit; set EXECUTION_PIDS_LIMIT to
+  about <P + 10> or more`, and for the barrier `the worker pool could not start its
+  <P> threads within 30 seconds (BrokenBarrierError)`. Below about `P` + 10 the
+  service cannot start, `P` the pool's size: the pool's threads start next to what
+  the container already runs, at most the init and the main thread (2), a health
+  check probe in flight (its shell and its Python, 2), and the 6 that CFG-SBX-4's
+  sizing allows for a reloader in development (`STARTUP_TASKS`, 10). Before it starts
+  a thread, `start_worker_pool` reads the container's task limit as CFG-SBX-11 does and
+  fails the startup when that limit is a number below `P` plus the Python threads
+  this process already runs (`threading.active_count()`), with `the container's
+  process limit is <limit> (<file>), below the worker pool's <P> threads plus the <n>
+  this process runs; set EXECUTION_PIDS_LIMIT to about <P + 10> or more`. That
+  check counts only what certainly runs, so it never refuses a limit the pool's
+  start would fit; a limit between that sum and `P` + 10 fails at the refused start
+  instead. On the way out the lifespan shuts the pool down without waiting. The health
+  scheduler's concurrency warning reads the same size.
   anyio's own pool, which runs the request dependencies written as plain functions
   (the token checks), starts a thread before it queues the work, so it has no such
   window: at the limit a request that finds no idle thread of that pool fails (a
   500) instead of running later. That pool reuses its idle threads and drops those
   idle for 10 seconds or more on its next call, so while a runaway holds the limit
   authenticated requests beyond its idle threads fail until the call ends. \
-  Enforced in: `services/execution/app/services/worker_pool.py` (`worker_pool_size`, `start_worker_pool`, `WorkerPoolStartFailed`); `services/execution/app/main.py` (`lifespan`); `services/execution/app/services/health_scheduler.py` (`_default_executor_cap`) \
-  Pinned by: `services/execution/tests/test_worker_pool.py` (`test_every_thread_runs_before_the_pool_is_installed`, `test_after_startup_the_pool_never_starts_a_thread`, `test_at_a_refused_start_no_work_item_is_left_queued`, `test_limit_a_pool_that_grows_on_demand_runs_a_refused_call_later`, `test_a_pool_that_cannot_start_whole_fails_and_leaves_nothing`, `test_the_pool_size_is_cpus_plus_4_at_most_32`); `services/execution/tests/test_main.py` (`test_lifespan_starts_the_worker_pool_and_says_the_process_bound_first`)
+  Enforced in: `services/execution/app/services/worker_pool.py` (`worker_pool_size`, `start_worker_pool`, `limit_shortfall`, `STARTUP_TASKS`, `WorkerPoolStartFailed`); `services/execution/app/main.py` (`lifespan`); `services/execution/app/services/health_scheduler.py` (`_default_executor_cap`) \
+  Pinned by: `services/execution/tests/test_worker_pool.py` (`test_every_thread_runs_before_the_pool_is_installed`, `test_after_startup_the_pool_never_starts_a_thread`, `test_at_a_refused_start_no_work_item_is_left_queued`, `test_limit_a_pool_that_grows_on_demand_runs_a_refused_call_later`, `test_a_pool_that_cannot_start_whole_fails_and_leaves_nothing`, `test_a_pool_whose_threads_are_not_all_running_in_time_fails_with_its_own_text`, `test_the_limit_check_refuses_only_a_limit_below_the_pool_and_the_running_threads`, `test_a_limit_too_low_for_the_pool_fails_before_any_thread_starts`, `test_the_startup_reads_the_container_limit_from_the_cgroup_files`, `test_the_pool_size_is_cpus_plus_4_at_most_32`); `services/execution/tests/test_main.py` (`test_lifespan_starts_the_worker_pool_and_says_the_process_bound_first`)
 
 **Out of scope.** The wiring consumer's in-line retries around the sandbox
 (`provisioning-and-wiring.md`, WIRE-DRIVER-2) and the recipe timeout

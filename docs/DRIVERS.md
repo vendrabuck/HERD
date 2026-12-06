@@ -671,10 +671,14 @@ Driver code runs in a separate subprocess with these limits enforced:
   the driver started that stayed in its process group is killed, and the container's
   init (compose `init: true`) reaps it, which gives its slot back. While a runaway
   driver holds the container at the limit, the service cannot start threads or
-  processes either: other driver calls fail with `driver not started: the execution
-  service could not start a thread or process (EXECUTION_PIDS_LIMIT)`, until the call
-  ends (its timeout at the latest, 300 seconds for a recipe step). A process the driver
-  moves to a session of its own is not killed and holds its slot until the execution
+  processes either, until the call ends (its timeout at the latest, 300 seconds for a
+  recipe step). A driver call that reaches the sandbox then fails with `driver not
+  started: the execution service could not start a thread or process
+  (EXECUTION_PIDS_LIMIT)`: a call from the event consumer or the health poller, and an
+  API call whose authentication finds an idle worker thread. An authenticated API request that needs
+  a new worker thread fails instead (a 500): no run is recorded and that text never
+  appears. `/health` keeps answering inside the container. A process the driver moves
+  to a session of its own is not killed and holds its slot until the execution
   container restarts.
 - A driver that raises because a limit refused it a thread or a process is recorded
   failed with `driver could not start a thread or process: a limit refused it
