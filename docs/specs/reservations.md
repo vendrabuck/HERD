@@ -1789,22 +1789,25 @@ the full list.
 | `NATS_STREAM_MAX_AGE_SECONDS` | `604800` | `HERD_RESERVATIONS` retention; `0` means no cap |
 | `INTERNAL_API_TOKEN` | empty | Service-to-service token; empty disables every inventory status write, fork call, and archive |
 
-- **RES-CONFIG-1.** Each numeric setting the reservations service declares has a lower
-  bound, and a value below it, or one that is not a number of the setting's type, stops
-  the service at startup: loading `Settings` raises, and the error names every refused
-  setting and never the refused value or any other variable of the environment (issue
-  #1736). At least `1`: `EXPIRATION_INTERVAL_SECONDS`,
-  `PURPOSE_CLASSIFY_INTERVAL_SECONDS`, `PURPOSE_CLASSIFY_BATCH_SIZE`,
-  `PURPOSE_CLASSIFY_MAX_ATTEMPTS`. At least `0`, where `0` keeps the meaning the table
-  above gives it: `EXPIRY_REMINDER_LEAD_SECONDS`, `PROVISION_TIMEOUT_SECONDS`,
-  `RESERVATION_START_GRACE_SECONDS`, `RESERVATION_MAX_DURATION_SECONDS`,
-  `RESERVATION_MAX_START_AHEAD_SECONDS`, `CALENDAR_MAX_SPAN_DAYS`, and
-  `UTILIZATION_MAX_SPAN_DAYS` (`operations-and-observability.md`). Finite and above `0`:
-  `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`. No upper bound is checked. `NATS_STREAM_MAX_AGE_SECONDS`,
-  `OUTBOX_RELAY_TICK_SECONDS`, `OUTBOX_BATCH_SIZE`, and `OUTBOX_RETENTION_SECONDS`, which
-  execution reads from the same variables, are not bounded. \
-  Enforced in: `services/reservations/app/config.py` (`Settings`, `UpstreamTimeoutSeconds`); `services/common/herd_common/base_settings.py` (`HerdBaseSettings`) \
-  Pinned by: `services/reservations/tests/test_settings_bounds.py` (`test_every_numeric_setting_is_classified`, `test_a_value_below_the_bound_stops_settings_from_loading`, `test_a_value_at_or_above_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_its_lower_bound`)
+- **RES-CONFIG-1.** Each numeric setting the reservations service declares, except the
+  four named at the end of this rule, has a lower bound, and a value below it, or one
+  that is not a number of the setting's type, stops the service at startup: loading
+  `Settings` raises, and the error names every refused setting and never the refused
+  value or any other variable of the environment (issue #1736). At least `1`:
+  `EXPIRATION_INTERVAL_SECONDS`, `PURPOSE_CLASSIFY_INTERVAL_SECONDS`,
+  `PURPOSE_CLASSIFY_BATCH_SIZE`, `PURPOSE_CLASSIFY_MAX_ATTEMPTS`. At least `0`, where
+  `0` keeps the meaning the table above gives it: `EXPIRY_REMINDER_LEAD_SECONDS`,
+  `PROVISION_TIMEOUT_SECONDS`, `RESERVATION_START_GRACE_SECONDS`,
+  `RESERVATION_MAX_DURATION_SECONDS`, `RESERVATION_MAX_START_AHEAD_SECONDS`,
+  `CALENDAR_MAX_SPAN_DAYS`, and `UTILIZATION_MAX_SPAN_DAYS`
+  (`operations-and-observability.md`). Finite and above `0`:
+  `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`. No setting has an upper bound, so a value written
+  in the wrong unit (milliseconds for seconds, say) is taken as written.
+  `NATS_STREAM_MAX_AGE_SECONDS`, `OUTBOX_RELAY_TICK_SECONDS`, `OUTBOX_BATCH_SIZE`, and
+  `OUTBOX_RETENTION_SECONDS`, which execution reads from the same variables, have no
+  bound at all. \
+  Enforced in: `services/reservations/app/config.py` (`Settings`); `services/common/herd_common/internal_client.py` (`UpstreamTimeoutSeconds`); `services/common/herd_common/base_settings.py` (`HerdBaseSettings`) \
+  Pinned by: `services/reservations/tests/test_settings_bounds.py` (`test_every_numeric_setting_is_classified`, `test_the_guard_counts_a_numeric_setting_of_every_shape`, `test_the_guard_does_not_count_a_setting_that_is_not_a_number`, `test_the_settings_left_unbounded_keep_their_type_and_default`, `test_a_value_below_the_bound_stops_settings_from_loading`, `test_a_value_at_or_above_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_its_lower_bound`)
 
 Fixed in code, not configurable: three attempts with 0.5 s initial delay doubling to a
 5 s cap for inventory flips, fork create, prune, and archive; 20 s timeout for topology

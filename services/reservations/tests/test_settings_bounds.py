@@ -10,13 +10,31 @@ or less), or a protective cap that silently switched off (a negative span, lead,
 provisioning timeout). Each is now bounded in `Settings`, so `settings = Settings()`
 in `app/config.py` raises and the service does not start.
 
-`_BOUNDS` is the class: one row per numeric setting declared on `Settings` itself, with
-the values it refuses and the values at and just above its lower bound that it takes.
-`_LEFT_UNBOUNDED` names the settings this change leaves as they were, with the reason;
-`test_every_numeric_setting_is_classified` fails on a numeric setting in neither, so a
-new one cannot arrive without a decision. The settings `HerdBaseSettings` declares
-(`DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `MAX_REQUEST_BODY_BYTES`) are bounded there and
-pinned by herd_common's tests.
+`_BOUNDS` is the class: one row per numeric setting, with the values it refuses and
+the values at and just above its lower bound that it takes. `_LEFT_UNBOUNDED` names
+the four settings this change leaves as they were, with the reason, and
+`test_the_settings_left_unbounded_keep_their_type_and_default` pins their declared type
+and literal default. `test_every_numeric_setting_is_classified` fails on a numeric
+setting in neither table, so a new one cannot arrive without a decision.
+
+What `_numeric_settings` counts as numeric: a field whose declared type, after
+unwrapping `Annotated` (so an alias such as `UpstreamTimeoutSeconds`), a union (so
+`int | None` and `Optional`), a `type` alias statement, and a `NewType`, is a subclass
+of `int`, `float`, `Decimal`, or `timedelta` and not of `bool`; a union counts when any
+member does. Which fields: every field of the class except one inherited from
+`HerdBaseSettings` that no class between the two annotates again. Those
+(`DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `MAX_REQUEST_BODY_BYTES`, and the two booleans) are
+bounded there and pinned by herd_common's tests. A redeclaration in a subclass replaces
+the base field and its constraint (`db_pool_size: int = -3` loads `-3`), so it is
+counted like any other field. The guard's self-tests build throwaway subclasses of
+`Settings` for each shape, in both directions.
+
+What it does not see: a number inside a container (`list[int]`, `dict[str, float]`), a
+`Literal` of numbers, a type that is not a subclass of the four (`datetime`, a class of
+its own), a `str` field that a validator or its reader turns into a number, a setting
+read outside `Settings` (from `os.environ`), and a field added to `HerdBaseSettings`
+itself. It checks that each numeric setting is classified, not that its bound is
+right: the `_BOUNDS` rows are pinned by the tests that follow it.
 
 The startup half runs `import app.main` in a subprocess, as the container's uvicorn
 does, with every bounded setting set to a refused value: the process exits non-zero,
@@ -30,13 +48,17 @@ environment and swapped into the module `settings` the routes read.
 
 from __future__ import annotations
 
+import inspect
 import os
 import subprocess
 import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
+from types import UnionType
+from typing import Annotated, NewType, Optional, TypeAliasType, Union, get_args, get_origin
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -46,6 +68,7 @@ from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.routers.reservations import bearer_scheme
 from herd_common.base_settings import HerdBaseSettings
+from herd_common.internal_client import UpstreamTimeoutSeconds
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
@@ -93,18 +116,138 @@ _ACCEPTED = [
 ]
 
 
-def _numeric_settings() -> set[str]:
-    inherited = set(HerdBaseSettings.model_fields)
+_NUMERIC_TYPES = (int, float, Decimal, timedelta)
+
+
+def _is_numeric(annotation: object) -> bool:
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _is_numeric(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        return any(_is_numeric(member) for member in get_args(annotation))
+    if isinstance(annotation, TypeAliasType):
+        return _is_numeric(annotation.__value__)
+    supertype = getattr(annotation, "__supertype__", None)
+    if supertype is not None:
+        return _is_numeric(supertype)
+    return (
+        isinstance(annotation, type)
+        and issubclass(annotation, _NUMERIC_TYPES)
+        and not issubclass(annotation, bool)
+    )
+
+
+def _annotated_below_the_base(cls: type) -> set[str]:
+    """Names annotated by `cls` or a class between it and `HerdBaseSettings`."""
+    names: set[str] = set()
+    for klass in cls.__mro__:
+        if klass is HerdBaseSettings:
+            break
+        names.update(inspect.get_annotations(klass))
+    return names
+
+
+def _numeric_settings(cls: type = Settings) -> set[str]:
+    redeclared = _annotated_below_the_base(cls)
     return {
         name
-        for name, field in Settings.model_fields.items()
-        if name not in inherited and field.annotation in (int, float)
+        for name, field in cls.model_fields.items()
+        if (name not in HerdBaseSettings.model_fields or name in redeclared)
+        and _is_numeric(field.annotation)
     }
 
 
 def test_every_numeric_setting_is_classified():
     assert set(_BOUNDS).isdisjoint(_LEFT_UNBOUNDED)
     assert _numeric_settings() == set(_BOUNDS) | set(_LEFT_UNBOUNDED)
+
+
+# Throwaway subclasses for the guard's self-tests; config.py is never edited.
+type _SecondsAlias = int
+_SecondsType = NewType("_SecondsType", int)
+
+
+class _ProbeOptional(Settings):
+    probe_optional_seconds: int | None = 5
+
+
+class _ProbeTypingOptional(Settings):
+    probe_typing_optional: Optional[float] = None
+
+
+class _ProbeAnnotatedAlias(Settings):
+    probe_alias_timeout: UpstreamTimeoutSeconds | None = None
+
+
+class _ProbeTimedelta(Settings):
+    probe_window: timedelta = timedelta(seconds=-5)
+
+
+class _ProbeDecimal(Settings):
+    probe_decimal: Decimal = Decimal("-1")
+
+
+class _ProbeTypeStatement(Settings):
+    probe_type_statement: _SecondsAlias = 5
+
+
+class _ProbeNewType(Settings):
+    probe_new_type: _SecondsType = _SecondsType(5)
+
+
+class _ProbeRedeclared(Settings):
+    db_pool_size: int = -3
+
+
+class _ProbeBool(Settings):
+    probe_flag: bool = True
+
+
+class _ProbeStr(Settings):
+    probe_text: str = "-1"
+
+
+class _ProbeList(Settings):
+    probe_items: list[str] = []
+
+
+_FLAGGED_PROBES = {
+    "int | None": (_ProbeOptional, "probe_optional_seconds"),
+    "Optional[float]": (_ProbeTypingOptional, "probe_typing_optional"),
+    "Annotated alias in a union": (_ProbeAnnotatedAlias, "probe_alias_timeout"),
+    "timedelta": (_ProbeTimedelta, "probe_window"),
+    "Decimal": (_ProbeDecimal, "probe_decimal"),
+    "type statement": (_ProbeTypeStatement, "probe_type_statement"),
+    "NewType": (_ProbeNewType, "probe_new_type"),
+    "redeclared base field": (_ProbeRedeclared, "db_pool_size"),
+}
+
+_UNFLAGGED_PROBES = {"bool": _ProbeBool, "str": _ProbeStr, "list[str]": _ProbeList}
+
+
+@pytest.mark.parametrize(("probe", "name"), _FLAGGED_PROBES.values(), ids=list(_FLAGGED_PROBES))
+def test_the_guard_counts_a_numeric_setting_of_every_shape(probe, name):
+    assert _numeric_settings(probe) - _numeric_settings() == {name}
+
+
+@pytest.mark.parametrize("probe", _UNFLAGGED_PROBES.values(), ids=list(_UNFLAGGED_PROBES))
+def test_the_guard_does_not_count_a_setting_that_is_not_a_number(probe):
+    assert _numeric_settings(probe) == _numeric_settings()
+
+
+def test_the_guard_skips_an_inherited_field_no_subclass_redeclares():
+    assert _annotated_below_the_base(Settings).isdisjoint(HerdBaseSettings.model_fields)
+    assert _numeric_settings().isdisjoint(HerdBaseSettings.model_fields)
+
+
+def test_a_redeclared_base_field_loses_the_base_constraint(monkeypatch):
+    """Why the guard counts a redeclaration: the subclass's field replaces the base
+    field, `ge=1` included."""
+    monkeypatch.delenv("DB_POOL_SIZE", raising=False)
+    assert _ProbeRedeclared().db_pool_size == -3
+    monkeypatch.setenv("DB_POOL_SIZE", "0")
+    with pytest.raises(ValidationError):
+        Settings()
 
 
 # -- Unit: each bound, on both sides ---------------------------------------------------
@@ -130,11 +273,27 @@ def test_the_default_is_inside_the_bound(monkeypatch, name):
     assert getattr(Settings(), name) == _BOUNDS[name][2]
 
 
-@pytest.mark.parametrize("name", sorted(_LEFT_UNBOUNDED))
-def test_a_setting_left_unbounded_still_loads_its_default(monkeypatch, name):
-    """The rows this change does not bound keep their type and default."""
+# The four settings left unbounded, as main declares them and compose defaults them.
+_UNBOUNDED_DEFAULTS = {
+    "nats_stream_max_age_seconds": (int, 604800),
+    "outbox_relay_tick_seconds": (float, 5.0),
+    "outbox_batch_size": (int, 100),
+    "outbox_retention_seconds": (float, 604800.0),
+}
+
+
+def test_the_unbounded_table_names_the_same_four():
+    assert set(_UNBOUNDED_DEFAULTS) == set(_LEFT_UNBOUNDED)
+
+
+@pytest.mark.parametrize("name", sorted(_UNBOUNDED_DEFAULTS))
+def test_the_settings_left_unbounded_keep_their_type_and_default(monkeypatch, name):
+    kind, default = _UNBOUNDED_DEFAULTS[name]
     monkeypatch.delenv(name.upper(), raising=False)
-    assert getattr(Settings(), name) == Settings.model_fields[name].default
+    loaded = getattr(Settings(), name)
+    assert Settings.model_fields[name].annotation is kind
+    assert type(loaded) is kind
+    assert loaded == default
 
 
 # -- Startup: the service does not start, and says which setting ---------------------
