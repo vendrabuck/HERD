@@ -441,8 +441,10 @@ export function ReservationsPage() {
   if (selection.key !== viewKey) setSelection({ key: viewKey, ids: NO_SELECTION });
   // A reservation whose Cancel or Release was sent, from a row, the detail
   // modal, or a bulk action, is locked (useReservationLocks, issue #1799):
-  // the hooks read the list again without waiting for that read, so until it
-  // lands the row's actions are held, its checkbox is disabled, select-all
+  // the hooks read the list again without waiting for that read, so until
+  // every cached read that shows it has landed or failed a read started after
+  // the success (or left the cache) the row's actions are held, its checkbox
+  // is disabled, select-all
   // passes it over, and a bulk action skips it as already sent; an action
   // the server took is never sent again from the old row.
 
@@ -486,7 +488,8 @@ export function ReservationsPage() {
     const outcome = applySettled(selectedIds, ids, results, (err) => errorDetail(err, "") || null);
     // A refused row and one whose answer was lost are unlocked at once, so
     // the action can be tried again (the summary says to check the list
-    // first); a row the server took stays locked until the reads land.
+    // first); a row the server took stays locked until every cached read
+    // that shows it has caught up (useReservationLocks).
     const notDone = new Set([...outcome.failures.map((f) => f.id), ...outcome.unanswered]);
     locks.unlock([...notDone]);
     locks.holdUntilRead(ids.filter((id) => !notDone.has(id)));
@@ -736,6 +739,7 @@ export function ReservationsPage() {
           confirmLabel={confirmAction ? confirmLabel(confirmAction, partitions[confirmAction]) : "Confirm"}
           cancelLabel={confirmAction ? keepLabel(confirmAction) : "Cancel"}
           destructive={confirmAction === "cancel"}
+          confirmDisabled={confirmAction !== null && partitions[confirmAction].eligible.length === 0}
           onConfirm={() => confirmAction && runBulk(confirmAction)}
           onCancel={() => setConfirmAction(null)}
         />

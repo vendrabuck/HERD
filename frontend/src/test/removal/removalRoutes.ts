@@ -56,16 +56,16 @@ export interface RemovalRoute {
 const CONFIRM_WHILE_OUT =
   "ConfirmDialog: Confirm is disabled and ignores a repeat while the promise its handler returns is out, and the dialog closes when it settles, so a second request needs the row's control and Confirm again";
 
-const CONFIRM_GUARD = `${CONFIRM_WHILE_OUT}; after a success the page's row controls are held (aria-disabled, their click ignored) until the list read that success started lands (useReadAfterAction)`;
+const CONFIRM_GUARD = `${CONFIRM_WHILE_OUT}; after a success the page's row controls are held (aria-disabled, their click ignored) until the list read after it has landed or failed, also when the page was left and opened again (useReadAfterAction)`;
 
 const LEAVES_GUARD =
   "ConfirmDialog: Confirm is disabled and ignores a repeat while the promise its handler returns is out; after a success the page leaves for the list, so the control is gone";
 
 const TRANSFER_GUARD =
-  "TransferList renders Loading in place of its panes and arrows while either transfer request is out and, after a move the server took, until the group read that move started lands (useReadAfterAction)";
+  "TransferList renders Loading in place of its panes and arrows while either transfer request is out and, after a move the server took, until the group read after it has landed or failed (useReadAfterAction)";
 
 const RESERVATION_ROW_GUARD =
-  "the reservation is locked (useReservationLocks) from the moment its Cancel or Release is sent, from a row, the detail modal, or a bulk action: the row's and the modal's Cancel and Release are held (aria-disabled, their click ignored), its checkbox is disabled, select-all passes it over, and a bulk action skips it as already sent; a failure, or a bulk row whose answer was lost, unlocks it at once, and a success keeps it locked until the reservation reads active then have landed";
+  "the reservation is locked (useReservationLocks) from the moment its Cancel or Release is sent, from a row, the detail modal, or a bulk action: the row's and the modal's Cancel and Release are held (aria-disabled, their click ignored), its checkbox is disabled, select-all passes it over, and a bulk action skips it as already sent; a failure, or a bulk row whose answer was lost, unlocks it at once, and a success keeps it locked until every cached reservations read that shows it has landed or failed a read started after the success, or has left the cache";
 
 export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
   {
@@ -222,7 +222,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     perRow:
       "each id has its own request and its own settled result (Promise.allSettled): fulfilled is deleted, a refusal deleted nothing, any other failure may have deleted it",
     repeatGuard:
-      "Delete Selected is disabled while the requests are out and, after a delete the server took, held until the list read it started lands (useReadAfterAction), and the handler ignores a repeat in the same task (bulkDeletingRef)",
+      "Delete Selected is disabled while the requests are out and, after a delete the server took, held until the list read after it has landed or failed (useReadAfterAction), and the handler ignores a repeat in the same task (bulkDeletingRef)",
     status: "moved",
   },
   {
@@ -244,7 +244,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     why: "as for the single delete, per request",
     perRow: "each id has its own request and its own settled result (Promise.allSettled), folded by applySettled",
     repeatGuard:
-      "Delete selected is disabled while the bulk request is out and, after a delete the server took, held until the list read it started lands (useReadAfterAction); the confirmation closes before it is sent",
+      "Delete selected is disabled while the bulk request is out and, after a delete the server took, held until the list read after it has landed or failed (useReadAfterAction); the confirmation closes before it is sent",
     status: "moved",
   },
   {

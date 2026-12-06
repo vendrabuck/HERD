@@ -197,9 +197,10 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const canReleaseAct = canReleaseAs(reservation, user);
   const canCancelAct = canCancelAs(reservation, user);
   const locked = locks.isLocked(reservation.id);
-  // The modal closes on a success; the lock keeps the action from being sent
-  // again from the list, or from this modal opened again on the old row,
-  // until the reservation's reads land.
+  // The modal closes on a success and stays open on a failure; the lock keeps
+  // the action from being sent again from the list, or from this modal opened
+  // again on the old row, until every cached read that shows the reservation
+  // has caught up (useReservationLocks).
   const sendAndClose = (id: string, action: () => Promise<unknown>) => {
     void locks.send(id, action).then((done) => {
       if (done) onClose();
