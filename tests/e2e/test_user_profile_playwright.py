@@ -124,6 +124,7 @@ def test_self_profile_edit_on_settings_reads_back_through_me(pw_page):
         assert _profile_of(pw_api(pw_page, "GET", "/auth/me").json()) == baseline
 
 
+@pytest.mark.empty_stack
 def test_admin_edits_another_users_profile_on_the_users_page(pw_page):
     pw_login(pw_page)
     me = pw_api(pw_page, "GET", "/auth/me").json()

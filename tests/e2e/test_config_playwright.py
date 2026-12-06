@@ -292,6 +292,90 @@ def test_config_full_cycle_edit_and_restore_via_ui(pw_page, config_api, preserve
         config_api.put("/api/config/settings", json={"values": baseline})
 
 
+def _labelled(page, label: str, control: str = "input"):
+    """The control a config field's label sits above (a password input is in a div)."""
+    label_el = page.get_by_text(label, exact=True)
+    if control == "password":
+        return label_el.locator("xpath=following-sibling::div//input")
+    return label_el.locator(f"xpath=following-sibling::{control}")
+
+
+def test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_choice(
+    pw_page, config_api, preserve_precedence_marker
+):
+    """ADR 0016 phase 6 (issue #37, OPS-CONFIG-35): the OIDC group and the oidc method
+    on the real page, against the real config service.
+
+    Never saves AUTH_METHOD=oidc on the shared stack: the OIDC values are saved with
+    the method unchanged (auth consults them only in OIDC mode), then choosing oidc
+    with no client id is refused, the page naming the setting above the Save buttons,
+    and the read-back shows the method unchanged. The client secret reads back masked.
+    The finally block puts the exact prior settings back through the API.
+
+    The refusal depends on the stack: a client id saved blank is judged by the config
+    container's environment value (OPS-CONFIG-35), so where `.env` sets
+    OIDC_CLIENT_ID the oidc save would be accepted and the stack would run in OIDC mode
+    until the finally block. Blanking it in the save cannot prevent that, so the test
+    first asks the config service itself, with a save it refuses whatever the
+    environment holds (an issuer that is not a URL), whether it judges the client id
+    blank, and fails before touching the page when it does not.
+    """
+    baseline = config_api.get("/api/config/settings").json()["values"]
+    method_before = baseline.get("AUTH_METHOD") or "local"
+    assert method_before != "oidc", "this test needs a stack whose config is not in OIDC mode"
+    refused = "OIDC_CLIENT_ID is required when AUTH_METHOD is oidc"
+    probe = config_api.put(
+        "/api/config/settings",
+        json={
+            "values": {
+                **baseline,
+                "AUTH_METHOD": "oidc",
+                "OIDC_ISSUER": "not a url",
+                "OIDC_CLIENT_ID": "",
+            }
+        },
+    )
+    assert probe.status_code == 422, probe.text
+    assert refused in probe.json()["detail"]["errors"], (
+        "the config service does not judge OIDC_CLIENT_ID blank (the stack's environment "
+        "sets it), so an oidc save from the page would be accepted and put this shared "
+        "stack in OIDC mode; run this test on a stack whose .env leaves OIDC_CLIENT_ID unset"
+    )
+    try:
+        _ui_login(pw_page)
+        expect(pw_page.get_by_role("heading", name="OIDC", exact=True)).to_be_visible()
+        method = _labelled(pw_page, "Authentication Method", "select")
+        expect(method.locator("option[value='oidc']")).to_have_count(1)
+
+        _labelled(pw_page, "Issuer URL").fill("https://idp.example.com/realms/herd-e2e")
+        _labelled(pw_page, "Client ID").fill("")
+        _labelled(pw_page, "Client Secret", "password").fill("e2e-oidc-client-secret")
+        _labelled(pw_page, "Redirect URI").fill(f"{HOST_BASE_URL}/api/auth/oidc/callback")
+        _ui_save(pw_page)
+        saved = config_api.get("/api/config/settings")
+        values = saved.json()["values"]
+        assert values["OIDC_ISSUER"] == "https://idp.example.com/realms/herd-e2e"
+        assert values["OIDC_CLIENT_SECRET"] == "********"
+        assert "e2e-oidc-client-secret" not in saved.text
+        assert (values.get("AUTH_METHOD") or "local") == method_before
+
+        method.select_option("oidc")
+        pw_click_for_response(
+            pw_page,
+            pw_page.get_by_role("button", name="Save", exact=True),
+            "PUT",
+            "/api/config/settings",
+            status=422,
+        )
+        # The refusal stays above the Save buttons (not in a toast) until the next edit.
+        expect(pw_page.get_by_test_id("save-refusal")).to_contain_text(refused)
+        after = config_api.get("/api/config/settings").json()["values"]
+        assert (after.get("AUTH_METHOD") or "local") == method_before
+    finally:
+        restore = config_api.put("/api/config/settings", json={"values": baseline})
+        assert restore.status_code == 200
+
+
 @pytest.mark.skipif(
     os.environ.get("HERD_E2E_RESTART") != "1",
     reason="Save and Restart bounces the whole stack; opt in with HERD_E2E_RESTART=1",

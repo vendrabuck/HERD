@@ -1,6 +1,6 @@
 """The OpenID Connect settings (ADR 0016 phase 1, issue #37): every default, the
 algorithm Literal refused at load, `AUTH_METHOD` admitting `oidc` (since ADR
-0016 phase 5b; not supported for operators until phase 6) and refusing any
+0016 phase 5b; offered on the config page since phase 6) and refusing any
 other value, the compose pairing of all twelve variables, what
 `oidc_configuration_problems` reports, and exactly when each startup warning
 fires.
@@ -111,7 +111,7 @@ def test_any_other_algorithm_is_refused_at_load_without_echoing_it(algorithm, cl
 
 def test_auth_method_admits_oidc_from_the_environment(clean_env):
     # ADR 0016 phase 5b widened the Literal so the gate can recreate auth in
-    # OIDC mode; the config page still offers only local and ldap (phase 6).
+    # OIDC mode; the config page offers it too since phase 6.
     clean_env.setenv("AUTH_METHOD", "oidc")
     assert Settings().auth_method == "oidc"
 

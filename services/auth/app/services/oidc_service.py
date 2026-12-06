@@ -2,8 +2,8 @@
 the code exchange, and ID-token verification (ADR 0016 phase 1, issue #37).
 
 Every entry point refuses with `OidcUnavailableError` unless
-`settings.auth_method == "oidc"` (admitted since ADR 0016 phase 5b, not
-supported for operators until phase 6); unit tests reach the code by setting
+`settings.auth_method == "oidc"` (admitted since ADR 0016 phase 5b, offered on
+the config page since phase 6); unit tests reach the code by setting
 the attribute directly. The
 routes in `app/routers/oidc.py` (phase 3) are its only callers.
 

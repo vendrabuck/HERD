@@ -59,7 +59,7 @@ The images below are design-system mockups rendered from the HERD UI kit, not ca
 - AI-assisted topology generation (feature-gated by a configured LLM provider; ships with Anthropic and OpenAI-compatible backends, the latter covers vLLM, Ollama, LM Studio, OpenAI, and Azure OpenAI): natural-language prompts + optional file attachments propose a topology rendered as ghost nodes with Accept/Modify/Reject human-in-the-loop review
 - AI-assisted recipe authoring (dark by default behind `AI_RECIPE_AUTHORING_ENABLED`): an admin describes a dynamic-resource recipe in plain language, the AI drafts the driver package, the execution sandbox validates it (structure, policy, simulated dry-run) with bounded auto-repair, and a review panel gates the explicit admin approval that uploads it (see [docs/AI_RECIPES.md](docs/AI_RECIPES.md))
 - Device group visibility controls: non-admin users only see devices in their assigned groups (plus the instance devices of their own live reservations), and a dynamic template only when its hypervisor's device group grants them
-- Local or LDAP/Active Directory authentication (pluggable via `AUTH_METHOD`); LDAP users JIT-provision in HERD on first bind
+- Local, LDAP/Active Directory, or OpenID Connect single sign-on authentication (pluggable via `AUTH_METHOD`); LDAP and single sign-on users JIT-provision in HERD on first sign-in
 - Per-user preferences (saved filters, page sizes, notification settings) with a Settings page under the user menu
 - Notifications driven by durable NATS consumers on reservation lifecycle and device-health events, with an in-app bell + unread badge plus opt-in email, chat, and outbound-webhook channels (HMAC-signed), an upcoming-expiry reminder, and per-channel and per-event opt-outs
 - Save and load topology canvases for persistent lab diagrams; every save is versioned with preview, diff, and restore (restore is blocked while an active reservation references the topology)
@@ -78,7 +78,7 @@ over NATS JetStream.
 | Service | Responsibility |
 |---|---|
 | Config | System configuration UI (no database, standalone) |
-| Auth | JWT auth (local or LDAP/AD), RBAC, user/group management |
+| Auth | JWT auth (local, LDAP/AD, or OpenID Connect single sign-on), RBAC, user/group management |
 | Inventory | Device templates, devices, ports, drivers, device groups |
 | Reservations | Conflict detection, topology enforcement, auto-expiration |
 | Cabling | Connections, topology persistence, pathfinding |
@@ -347,10 +347,12 @@ to them, so pure-.env operation is unchanged until the first UI save.
 Registration, login, JWT issuance, refresh token rotation, logout, superadmin
 user management, and user groups with bulk membership management. Default "Not Grouped"
 group seeded on startup. Credential verification is pluggable via `AUTH_METHOD`:
-`local` (default, bcrypt) or `ldap` (bind against a directory server; users JIT-provision
-in HERD on first successful bind with `auth_source='ldap'`). Superadmin rows remain
-local-only regardless of `AUTH_METHOD`. See [docs/ENV_VARS.md](docs/ENV_VARS.md) for the
-full LDAP knob set.
+`local` (default, bcrypt), `ldap` (bind against a directory server; users JIT-provision
+in HERD on first successful bind with `auth_source='ldap'`), or `oidc` (single sign-on
+through an OpenID Connect provider; users JIT-provision on their first sign-in with
+`auth_source='oidc'`, ADR 0016). Superadmin rows remain local-only regardless of
+`AUTH_METHOD`. See [docs/ENV_VARS.md](docs/ENV_VARS.md) for the full LDAP and OIDC knob
+sets.
 
 ### Inventory Service
 Device templates, devices, ports, driver packages, and device groups with permission-based
@@ -538,6 +540,7 @@ make coverage-frontend   # vitest with coverage
 
 # E2E browser tests (Selenium + Playwright, requires running stack)
 make test-e2e            # starts Selenium container, installs Playwright's Chromium, runs tests
+make test-e2e E2E_MARK_EXPR=empty_stack  # only the empty_stack tests: the unseeded pass of the nightly and make everything
 make test-e2e-seeded     # same suite against a seeded stack; fails the run if anything still skips
 make test-e2e-stop       # stops the Selenium container
 make test-smoke          # the Playwright smoke pass over every routed page (needs a running stack; no Selenium container)

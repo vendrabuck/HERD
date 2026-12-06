@@ -43,6 +43,7 @@ from .catalog import (
     POLL_INTERVAL_SECONDS,
     PORT_SECTIONS,
     SECTIONS,
+    SEED_USERS,
     TEMPLATE_PORT_COUNTS,
     TOTAL_DEVICES,
 )
@@ -72,6 +73,8 @@ from .inventory import (
     get_or_create_template,
 )
 from .nos_lab import seed_nos_lab
+from .pool import USER_POOL_SIZE, WAITS, BackgroundJob
+from .timing import PhaseTimes
 from .topologies import seed_topologies
 from .users import create_users
 
@@ -84,13 +87,67 @@ def connect() -> httpx.Client:
     return client
 
 
-def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = False) -> None:
-    """The standard demo population. Was seed_devices_public.py's main()."""
-    # Users
-    print("\n--- Users ---")
-    create_users(client)
+def start_users(client: httpx.Client, times: PhaseTimes) -> BackgroundJob:
+    """Register the seed users on their own thread, beside the inventory phases.
 
+    User creation is bcrypt-bound inside auth and nothing before "Group Members"
+    reads a seed user, so the drivers, templates, devices, ports, cabling,
+    topologies, and the empty groups are created while auth hashes (issue
+    #1307). `run_full` joins the job before the first membership write.
+    """
+    print("\n--- Users ---")
+    print(
+        f"  Registering {len(SEED_USERS)} users on {USER_POOL_SIZE} workers, "
+        "beside the inventory phases below"
+    )
+
+    def target(stop):
+        with times.phase("Users", note="beside the inventory phases"):
+            return create_users(client, stop=stop)
+
+    return BackgroundJob(target, name="seed-users")
+
+
+def run_full(
+    client: httpx.Client,
+    seed_frr: bool = False,
+    seed_nos: bool = False,
+    times: PhaseTimes | None = None,
+) -> None:
+    """The standard demo population. Was seed_devices_public.py's main().
+
+    Prints one `[seed-time]` line as each phase ends and the phase table at the
+    end (seedtools/timing.py), then the count of 429 and 503 waits per route
+    (seedtools/pool.py, `WAITS`), which a failed or interrupted run prints too. A
+    failure anywhere, or an interrupt, stops the user pool and waits for its
+    requests in flight before it propagates.
+    """
+    times = times if times is not None else PhaseTimes()
+    times.start()
+    WAITS.reset()
+    users_job = start_users(client, times)
+    times.on_lap = users_job.raise_if_failed
+    try:
+        _run_full_phases(client, users_job, times, seed_frr=seed_frr, seed_nos=seed_nos)
+    except BaseException:
+        users_job.cancel()
+        print("\n" + WAITS.summary())
+        raise
+    times.finish()
+    print("\n" + times.table())
+    print("\n" + WAITS.summary())
+
+
+def _run_full_phases(
+    client: httpx.Client,
+    users_job: BackgroundJob,
+    times: PhaseTimes,
+    *,
+    seed_frr: bool,
+    seed_nos: bool,
+) -> None:
     # Drivers
+    times.lap("Drivers")
     print("\n--- Drivers ---")
     management_demo_zip = _make_management_demo_driver_zip()
     network_driver_id = get_or_create_driver(
@@ -127,6 +184,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     }
 
     # Templates
+    times.lap("Templates")
     print("\n--- Templates ---")
     template_ids: dict[str, str] = {}
     for tmpl in DEVICE_TEMPLATES:
@@ -192,6 +250,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     )
 
     # DUT Devices
+    times.lap("DUT Devices")
     print("\n--- DUT Devices ---")
     device_ids: list[str] = []
     pa_device_ids: list[str] = []
@@ -215,6 +274,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     print(f"  PA devices: {len(pa_device_ids)}, client devices: {len(client_device_ids)}")
 
     # L1 Switch Devices
+    times.lap("L1 Switch Devices")
     print("\n--- L1 Switch Devices ---")
     edge_switch_ids: list[str] = []
     for i in range(1, NUM_EDGE_SWITCHES + 1):
@@ -237,6 +297,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     all_l1_ids = edge_switch_ids + hub_switch_ids
 
     # L2 Switch Devices
+    times.lap("L2 Switch Devices")
     print("\n--- L2 Switch Devices ---")
     l2_switch_ids: list[str] = []
     for i in range(1, NUM_L2_SWITCHES + 1):
@@ -261,6 +322,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     # Isolated demo devices (zero cabling): known-unreachable endpoints for the
     # invalid-topology demos. They reuse an existing DUT template and are kept out
     # of every ports/cabling/group pass below, so they stay at zero connections.
+    times.lap("Isolated Demo Devices")
     print("\n--- Isolated Demo Devices ---")
     isolated_device_ids: list[str] = []
     isolated_template_id = template_ids[DEVICE_TEMPLATES[0]["name"]]
@@ -272,6 +334,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     print(f"  Created {len(isolated_device_ids)} isolated demo devices")
 
     # DUT Ports (variable count per template type)
+    times.lap("DUT Ports")
     print("\n--- DUT Ports ---")
     for i, (did, dev) in enumerate(zip(device_ids, DEVICES), 1):
         port_count = TEMPLATE_PORT_COUNTS.get(dev["template"], DEFAULT_PORT_COUNT)
@@ -280,6 +343,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
             print(f"  Ports: {i}/{len(device_ids)} devices processed")
 
     # L1 Switch Ports (256 backplane ports per switch)
+    times.lap("L1 Switch Ports")
     print("\n--- L1 Switch Ports ---")
     for i, sw_id in enumerate(all_l1_ids, 1):
         create_l1_switch_ports(client, sw_id, port_template_id)
@@ -287,12 +351,14 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
             print(f"  L1 switch ports: {i}/{len(all_l1_ids)} switches processed")
 
     # L2 Switch Ports (48 ports per switch: edges + hubs)
+    times.lap("L2 Switch Ports")
     print("\n--- L2 Switch Ports ---")
     for i, sw_id in enumerate(all_l2_ids, 1):
         create_ports(client, sw_id, port_template_id, count=L2_PORTS_TOTAL, prefix="eth")
         print(f"  L2 switch ports: {i}/{len(all_l2_ids)} switches processed")
 
     # Cabling connections (L1)
+    times.lap("L1 Cabling Connections")
     print("\n--- L1 Cabling Connections ---")
     num_l1_connections = create_connections(
         client, pa_device_ids, client_device_ids, edge_switch_ids, hub_switch_ids
@@ -300,6 +366,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     print(f"  Total L1 connections created: {num_l1_connections}")
 
     # Cabling connections (L2)
+    times.lap("L2 Cabling Connections")
     print("\n--- L2 Cabling Connections ---")
     num_l2_connections = create_l2_connections(
         client,
@@ -312,6 +379,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     num_connections = num_l1_connections + num_l2_connections
 
     # Lab topologies (demo/testing): requires the cabling fabric to exist
+    times.lap("Lab Topologies")
     print("\n--- Lab Topologies ---")
     num_valid_topos, num_invalid_topos = seed_topologies(
         client,
@@ -323,6 +391,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     )
 
     # Device groups
+    times.lap("Device Groups")
     print("\n--- Device Groups ---")
     dg_names = ["Lab Alpha", "Lab Bravo", "Lab Charlie"]
     dg_descriptions = [
@@ -378,6 +447,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
         bulk_add_devices_to_group(client, dg_id, combined)
 
     # User groups
+    times.lap("User Groups")
     print("\n--- User Groups ---")
     lab_admins_id = get_or_create_group(client, "Lab Admins", "Lab administration team")
     lab_managers_id = get_or_create_group(client, "Lab Managers", "Lab management team")
@@ -386,7 +456,13 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     almere_id = get_or_create_group(client, "Lab Charlie Tier 1", "Lab Charlie tier 1 access")
     tier1_groups = [sclab_id, plano_id, almere_id]
 
+    # Every phase from here on reads the seed users: wait for the pool. The lap
+    # is the time the inventory phases above did not cover.
+    times.lap("Waiting for users")
+    users_job.result()
+
     # Add members
+    times.lap("Group Members")
     print("\n--- Group Members ---")
     user_map = get_all_user_ids(client)
 
@@ -420,6 +496,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
         print(f"  Added {count} users to {name}")
 
     # Remove all assigned users from "Not Grouped" (idempotent for re-runs)
+    times.lap("Remove from Not Grouped")
     print("\n--- Remove from Not Grouped ---")
     not_grouped_id = get_or_create_group(
         client,
@@ -435,6 +512,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     bulk_remove_from_group(client, not_grouped_id, all_assigned_uids)
 
     # Remove all assigned devices from "No Pool" (idempotent for re-runs)
+    times.lap("Remove from No Pool")
     print("\n--- Remove from No Pool ---")
     no_pool_id = get_or_create_device_group(
         client,
@@ -448,6 +526,7 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
     # Device group permissions: match user groups to device groups by keyword
     # Admins (Lab Admins, Lab Managers) get no device group permissions (admin role sees all)
     # Tier 1 user groups map to their matching device group
+    times.lap("Device Group Permissions")
     print("\n--- Device Group Permissions ---")
     keyword_map = {
         "Alpha": sclab_id,
@@ -466,18 +545,22 @@ def run_full(client: httpx.Client, seed_frr: bool = False, seed_nos: bool = Fals
             print(f"  {dg_name}: no matching user groups")
 
     # Dedicated ACL test users + Santa Clara device group (scoped-visibility demo)
+    times.lap("ACL Test Fixtures")
     seed_acl_test_fixtures(client)
 
     # FRR live-config demo (opt-in): real netmiko driver + the two slice1 lab routers.
     # Off by default so the standard seed population is unchanged; set SEED_FRR=1 to add it.
     if seed_frr:
+        times.lap("FRR live-config demo")
         seed_frr_demo(client)
 
     # NOS test lab (opt-in): real srl_l2 + frr_l3 drivers plus the two
     # infra/nos-test lab nodes. Off by default so the standard seed population
     # is unchanged; set SEED_NOS=1 to add it (docs/NOS_LAB.md).
     if seed_nos:
+        times.lap("NOS test lab")
         seed_nos_lab(client)
+    times.finish()
 
     total_dut_ports = sum(
         TEMPLATE_PORT_COUNTS.get(d["template"], DEFAULT_PORT_COUNT) for d in DEVICES
@@ -539,6 +622,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # One line at a time even into a pipe (make, CI), so every line of the log
+    # carries the time it was printed at (issue #1307).
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     args = build_parser().parse_args(argv)
     command = args.command
     layered = getattr(args, "full", False)
