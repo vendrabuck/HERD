@@ -436,7 +436,7 @@ describe("useReadAfterAction through a real QueryClient", () => {
 
   it("a read of the list that was out before the success, on a query no view shows, does not hold it", async () => {
     makeClient();
-    await shown(1, "v1");
+    const ui = await shown(1, "v1");
     act(() => {
       void client.prefetchQuery({
         queryKey: ["things", 9],
@@ -452,6 +452,10 @@ describe("useReadAfterAction through a real QueryClient", () => {
     await act(async () => read.resolve("v2"));
     await screen.findByText("v2");
     expect(heldNow(1)).toBe(false);
+    // The pending read has ended: page 9, whose read is still the one from
+    // before the success and which has no data yet, holds nothing.
+    ui.rerender(<List page={9} />);
+    expect(heldNow(9)).toBe(false);
     await act(async () => prefetch.resolve("page 9"));
   });
 
