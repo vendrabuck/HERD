@@ -637,6 +637,18 @@ and then recorded as dead without holding up anyone else.
   cause nor a context. \
   Enforced in: `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `store_signing_key`, `delete_signing_key`); `services/integration/app/routers/webhooks.py` (`create_webhook`, `delete_webhook`); `services/integration/app/services/nats_consumer.py` (`SigningKeyRetry`) \
   Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_no_log_record_of_a_full_cycle_holds_the_key`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_store_refuses_every_answer_but_a_201_with_an_id`, `test_the_retry_exception_carries_fixed_text_only`)
+- **INTEG-HOOK-29.** A registration whose `target_url` or `description` holds a NUL
+  character, anywhere in the string, answers 422 with one item `{"type":
+  "text_holds_nul", "loc": ["body", "<field>"], "msg": "Value holds a NUL character,
+  which no database column takes"}` before the route runs: no subscription row is
+  written and no signing key is stored in the secrets service. PostgreSQL refuses a
+  NUL in the subscription's text columns (SQLSTATE 22021); before issue #1764 the
+  schema took one, so the route stored the key, failed at the commit, removed the key
+  again, and answered 500, which the page reads as "may have been registered". The v1
+  reservation create (INTEG-FACADE) refuses a NUL in `purpose` the same way, before
+  anything is forwarded to reservations. A tab or a line break is accepted. \
+  Enforced in: `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`); `services/integration/app/schemas/webhook.py` (`WebhookCreate`); `services/integration/app/schemas/reservation.py` (`V1ReservationRequest`) \
+  Pinned by: `services/integration/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_webhook_with_a_nul_is_a_422_that_stores_no_row_and_no_key`, `test_a_webhook_with_tabs_and_newlines_in_its_description_is_registered`, `test_a_v1_reservation_with_a_nul_purpose_is_a_422_before_any_forward`); `services/integration/tests/test_request_text_nul_live_pg.py` (`test_a_registration_with_a_nul_is_a_422_with_no_query_and_no_key`, `test_postgres_refuses_a_nul_in_a_subscription`)
 
 **Out of scope.** The JetStream transport and its redelivery timing
 (`operations-and-observability.md`); a receiver's own deduplication, which
@@ -1114,6 +1126,15 @@ they hear about; everything is on in the app by default and off everywhere else.
   the user turned off is skipped for every event. \
   Enforced in: `services/notifications/app/services/nats_consumer.py` (`_dispatch`) \
   Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_handle_event_respects_event_opt_out`, `test_handle_event_respects_channel_opt_out`); `services/notifications/tests/test_multichannel_dispatch.py` (`test_only_enabled_channels_receive`); `tests/integration/test_notifications_flow.py` (`test_disabled_event_suppresses_notification`)
+- **INTEG-PREFS-10.** A preferences update whose `events` names an event holding a NUL
+  character answers 422 with one item of type `text_holds_nul` at `["body", "events",
+  "<name>", "[key]"]` and the message `Value holds a NUL character, which no database
+  column takes`, before user-profile is asked: the names are written as keys into
+  user-profile's `extras`, a `jsonb` column that refuses a NUL (OPS-PREF-8), and before
+  issue #1764 that write failed there with a 500 this route relayed as the 503
+  `user-profile error: 500`. \
+  Enforced in: `services/notifications/app/schemas/preferences.py` (`NotificationPreferencesUpdate`); `services/common/herd_common/column_text.py` (`ColumnText`) \
+  Pinned by: `services/notifications/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_an_event_name_holding_a_nul_is_a_422_before_any_call`)
 
 **Out of scope.** User-profile's own storage and merge of `extras`.
 
@@ -1340,13 +1361,14 @@ the signing key is shown once, at registration.
   `errorDetail` in a toast and the form stays as typed.
   `frontend/src/test/fixtures/webhookFormCases.json` holds forms, the body sent for
   each, and whether the schema accepts it; the frontend test holds the form to it and
-  the integration test holds the schema to it. One case is a known disagreement, the
-  only one the table allows: a URL holding a lone surrogate passes the form and is
-  sent, and the server refuses the body with a 422 (`string_unicode` at `body`); the
-  table carries that answer, the integration test holds the running app to it, and the
-  page shows its message, so the form is never stricter than the server. \
+  the integration test holds the schema to it. Two cases are known disagreements, the
+  only ones the table allows: a URL holding a NUL character and a URL holding a lone
+  surrogate pass the form and are sent, and the server refuses each body with a 422
+  (`text_holds_nul` at `body.target_url`, INTEG-HOOK-29; `string_unicode` at `body`);
+  the table carries each answer, the integration test holds the running app to it, and
+  the page shows its message, so the form is never stricter than the server. \
   Enforced in: `frontend/src/lib/webhooks.ts` (`WEBHOOK_EVENT_TYPES`, `webhookFormProblem`, `webhookCreateBody`, `codePointLength`); `frontend/src/components/admin/RegisterWebhookDialog.tsx` (`RegisterWebhookFlow`) \
-  Pinned by: `frontend/src/test/lib/webhooks.test.ts` (`offers exactly the server's event names`, `%s: refused by the form exactly when the server refuses it`, `%s: sends the body the server judged`, `counts length in code points, as Python does, not UTF-16 units`, `the only case the form sends and the server refuses is a lone surrogate`); `services/integration/tests/test_webhook_form_parity.py` (`test_the_form_offers_exactly_the_known_event_types`, `test_the_cases_cover_both_outcomes_on_every_field`, `test_the_server_schema_accepts_the_sent_body_exactly_when_the_table_says`, `test_the_only_known_disagreement_is_a_lone_surrogate`, `test_the_running_app_answers_a_known_disagreement_as_the_table_says`); `frontend/src/test/pages/WebhooksPage.test.tsx` (`offers the seven event names, none ticked, and sends no description when it is empty`, `%s is refused in a toast, with no request`, `a URL of 2048 code points in 4086 UTF-16 units is sent, since the server counts code points`, `%s shows the server's text and keeps the form`, `a URL with a lone surrogate is sent, and the server's refusal reaches the admin`)
+  Pinned by: `frontend/src/test/lib/webhooks.test.ts` (`offers exactly the server's event names`, `%s: refused by the form exactly when the server refuses it`, `%s: sends the body the server judged`, `counts length in code points, as Python does, not UTF-16 units`, `the only cases the form sends and the server refuses are a NUL and a lone surrogate`); `services/integration/tests/test_webhook_form_parity.py` (`test_the_form_offers_exactly_the_known_event_types`, `test_the_cases_cover_both_outcomes_on_every_field`, `test_the_server_schema_accepts_the_sent_body_exactly_when_the_table_says`, `test_the_only_known_disagreements_are_a_nul_and_a_lone_surrogate`, `test_the_running_app_answers_a_known_disagreement_as_the_table_says`); `frontend/src/test/pages/WebhooksPage.test.tsx` (`offers the seven event names, none ticked, and sends no description when it is empty`, `%s is refused in a toast, with no request`, `a URL of 2048 code points in 4086 UTF-16 units is sent, since the server counts code points`, `%s shows the server's text and keeps the form`, `%s is sent, and the server's refusal reaches the admin`)
 - **INTEG-UI-8.** The page shows the signing key from the register answer once, in the
   register dialog, read-only (`autocomplete` off), with a copy action, a note that it
   will not be shown again, and how a receiver checks `X-HERD-Signature`. It is held only

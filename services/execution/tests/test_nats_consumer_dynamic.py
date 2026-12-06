@@ -1886,10 +1886,11 @@ async def test_by_ref_destroy_failure_does_not_emit_the_keyed_action(caplog):
 # --- create that succeeds without an instance_ref (variant 2) -----------------
 
 
-@pytest.mark.parametrize("bad_ref", [None, "", "   ", 4711])
+@pytest.mark.parametrize("bad_ref", [None, "", "   ", 4711, "vm-\x00-1", "\x00"])
 async def test_create_success_without_instance_ref_is_a_failed_create(bad_ref, caplog):
     """A create_instance that reports success with a missing, empty, or
-    non-string instance_ref never reaches set_instance_ref or mark_active: the
+    non-string instance_ref, or one holding a NUL character that the ledger's text
+    column cannot store, never reaches set_instance_ref or mark_active: the
     create raises a PermanentEventError (a recipe defect, not a transient), the
     row stays CREATING with no ref, no device is created, and no success
     callback is posted."""

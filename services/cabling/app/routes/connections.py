@@ -1,5 +1,6 @@
 import logging
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.internal_auth import internal_token_matches
@@ -10,6 +11,7 @@ from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user_payload, require_admin
 from app.routes.forks import CONNECTION_ID_SAMPLE_LIMIT
+from app.schemas._types import ColumnText
 from app.schemas.connection import (
     ConnectionBulkCreate,
     ConnectionBulkReport,
@@ -106,8 +108,8 @@ async def list_connections_internal(
 
 @router.get("/internal/by-port", response_model=ConnectionsByPortResponse)
 async def list_connections_by_port_internal(
-    device_id: uuid.UUID = Query(..., description="The device that owns the port"),
-    port_name: str = Query(..., min_length=1, max_length=255),
+    device_id: Annotated[uuid.UUID, Query(description="The device that owns the port")],
+    port_name: Annotated[ColumnText, Query(min_length=1, max_length=255)],
     x_internal_token: str = Header(..., alias="X-Internal-Token"),
     db: AsyncSession = Depends(get_db),
 ):

@@ -1,9 +1,11 @@
 import logging
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import ADMIN_ROLES, make_auth_dependencies
+from herd_common.column_text import ColumnText
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -100,7 +102,7 @@ async def create_grant_endpoint(
 @router.get("/grants", response_model=PaginatedGrantResponse)
 async def list_grants_endpoint(
     group_id: uuid.UUID | None = Query(default=None),
-    resource_type: str | None = Query(default=None),
+    resource_type: ColumnText | None = Query(default=None),
     resource_id: uuid.UUID | None = Query(default=None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=500),
@@ -187,9 +189,9 @@ async def batch_check_endpoint(
 
 @router.get("/resources", response_model=list[ResourceRef])
 async def get_resources_endpoint(
-    user_id: uuid.UUID = Query(),
-    resource_type: str = Query(),
-    permission: str = Query(),
+    user_id: Annotated[uuid.UUID, Query()],
+    resource_type: Annotated[ColumnText, Query()],
+    permission: Annotated[ColumnText, Query()],
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),

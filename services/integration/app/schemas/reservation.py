@@ -10,6 +10,7 @@ payloads. Do NOT import reservations' internal schemas here.
 import uuid
 from datetime import datetime
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, Field
 
 
@@ -19,7 +20,7 @@ class V1ReservationRequest(BaseModel):
     device_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
     start_time: datetime
     end_time: datetime
-    purpose: str | None = Field(default=None, max_length=2000)
+    purpose: ColumnText | None = Field(default=None, max_length=2000)
     topology_id: uuid.UUID | None = None
     # Lab purpose classification (issue #646 phase 1), additive. Validated
     # downstream by the reservations service against its configured taxonomy;

@@ -17,6 +17,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from herd_common.auth import make_auth_dependencies
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,8 +62,8 @@ def require_recipe_authoring() -> None:
 
 
 class DraftRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=20000)
-    hypervisor_type: str | None = Field(default=None, max_length=200)
+    prompt: ColumnText = Field(min_length=1, max_length=20000)
+    hypervisor_type: ColumnText | None = Field(default=None, max_length=200)
 
 
 class RefineRequest(BaseModel):

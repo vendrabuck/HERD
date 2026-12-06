@@ -3,6 +3,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.services.managed import (
@@ -57,7 +58,7 @@ def could_be_stored(name: str) -> bool:
 class _SecretFields(BaseModel):
     name: str = Field(min_length=1, max_length=NAME_MAX_LENGTH)
     type: SecretType = "generic"
-    description: str | None = Field(default=None, max_length=1024)
+    description: ColumnText | None = Field(default=None, max_length=1024)
     data: dict[str, str] = Field(min_length=1)
 
     @field_validator("name")
@@ -106,7 +107,7 @@ class InternalSecretCreate(_SecretFields):
 
 class SecretUpdate(BaseModel):
     type: SecretType | None = None
-    description: str | None = Field(default=None, max_length=1024)
+    description: ColumnText | None = Field(default=None, max_length=1024)
     # When present, the payload is re-encrypted wholesale; there is no partial
     # field merge (the plaintext is one blob, ADR 0003 decision point 2).
     data: dict[str, str] | None = Field(default=None, min_length=1)

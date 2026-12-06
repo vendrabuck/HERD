@@ -844,10 +844,13 @@ describe("WebhooksPage register form mirrors the server (INTEG-UI-7)", () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
-  it("a URL with a lone surrogate is sent, and the server's refusal reaches the admin", async () => {
-    // The one case the form sends and the server refuses (webhookFormCases.json):
-    // the form stays as lax as it is, and the server's own answer is shown.
-    const lone = formCases.cases.find((c) => c.case === "a lone surrogate") as {
+  it.each([
+    ["a URL containing NUL", "target_url: Value holds a NUL character, which no database column takes"],
+    ["a lone surrogate", "body: Input should be a valid string, unable to parse raw data as a unicode string"],
+  ])("%s is sent, and the server's refusal reaches the admin", async (name, text) => {
+    // A case the form sends and the server refuses (webhookFormCases.json): the form
+    // stays as lax as it is, and the server's own answer is shown.
+    const lone = formCases.cases.find((c) => c.case === name) as {
       form: { target_url: string };
       body: unknown;
       server_answer: { status: number; body: { detail: { loc: string[]; msg: string }[] } };
@@ -857,8 +860,7 @@ describe("WebhooksPage register form mirrors the server (INTEG-UI-7)", () => {
     const dialog = await openRegister();
     fillForm(dialog, { url: lone.form.target_url, events: ["reservation.created"] });
     fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
-    const [error] = lone.server_answer.body.detail;
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(`${error.loc.join(".")}: ${error.msg}`));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
     expect(toastError).toHaveBeenCalledTimes(1);
     expect(posts).toEqual([lone.body]);
     expect(screen.getByRole("dialog", { name: "Register webhook" })).toBeInTheDocument();

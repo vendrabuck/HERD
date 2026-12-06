@@ -1,8 +1,10 @@
 import logging
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
+from herd_common.column_text import ColumnText
 from herd_common.device_config import CONFIG_SCHEMAS
 from herd_common.internal_auth import internal_token_matches
 from herd_common.validation_errors import extends_body_limit
@@ -95,8 +97,8 @@ async def get_driver_config_schema_proxy(
 @extends_body_limit(lambda: settings.driver_max_size_bytes)
 async def create_new_driver(
     file: UploadFile,
-    name: str = Form(...),
-    description: str | None = Form(None),
+    name: Annotated[ColumnText, Form()],
+    description: Annotated[ColumnText | None, Form()] = None,
     connection_type: str = Form(...),
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(require_admin),
