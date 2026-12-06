@@ -46,7 +46,7 @@ from app.models.device import Device, DeviceStatus
 from app.models.template import DeviceTemplate
 from app.services.inventory_service import set_device_statuses
 from herd_common.enums import TopologyType
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -71,6 +71,7 @@ def _fail_when_pg_live_cannot_run():
 @pytest.fixture
 async def session_factory():
     engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, "inventory")
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 

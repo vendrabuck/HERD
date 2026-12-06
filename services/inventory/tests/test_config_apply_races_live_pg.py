@@ -41,7 +41,7 @@ from app.routers.apply_jobs import cancel_apply_job
 from app.services.apply_scheduler import fire_job
 from fastapi import HTTPException
 from herd_common.enums import TopologyType
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -76,6 +76,7 @@ def _fail_when_pg_live_cannot_run():
 @pytest.fixture
 async def session_factory():
     engine = _make_engine()
+    await assert_connected_schema(engine, "inventory")
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 

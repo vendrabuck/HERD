@@ -35,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from app.models.topology import Topology
 from app.routes.topologies import list_topologies
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -64,26 +64,21 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-@pytest.fixture(autouse=True)
-def _use_cabling_schema():
-    """Point the Topology table at the real "cabling" schema for this file only.
-
-    services/cabling/conftest.py forces DB_SCHEMA="" for the SQLite unit suite, so
-    the mapped Table carries schema=None; the live database's migrations created it
-    under "cabling". Same fixture as the sibling live-PG files.
-    """
-    table = Topology.__table__
-    original = table.schema
-    table.schema = "cabling"
-    try:
-        yield
-    finally:
-        table.schema = original
+# services/cabling/conftest.py forces DB_SCHEMA="" for the SQLite unit suite, so the
+# mapped tables carry schema=None, while the live database's migrations created them
+# under "cabling". Every connection this suite opens sets its search_path to that one
+# schema, so the unqualified statements resolve to the real tables. The suite never
+# assigns a table's `schema`: the mapper keeps the copy of the table it first built a
+# statement from, so a reassigned schema outlives any restore and breaks later tests
+# in the same process (issue #1743; tests/unit/test_no_table_schema_reassignment.py).
+CABLING_SCHEMA = "cabling"
+_CONNECT_ARGS = {"server_settings": {"search_path": CABLING_SCHEMA}}
 
 
 @pytest.fixture
 async def session_factory():
-    engine = create_async_engine(PG_DSN)
+    engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, CABLING_SCHEMA)
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 

@@ -90,7 +90,7 @@ from app.services.nats_consumer import (
     _define_pending_for_allocations,
     _release_orphaned_allocations,
 )
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -126,6 +126,7 @@ def _engine(application_name: str | None = None):
 @pytest.fixture
 async def pg_engine():
     engine = _engine()
+    await assert_connected_schema(engine, EXECUTION_SCHEMA)
     yield engine
     await engine.dispose()
 

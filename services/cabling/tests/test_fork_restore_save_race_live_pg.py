@@ -43,12 +43,12 @@ import pytest
 from app.config import settings
 from app.database import get_db
 from app.main import app
-from app.models.fork import ForkConnection, ForkStatus_ARCHIVED, ForkVersion, ReservationFork
+from app.models.fork import ForkStatus_ARCHIVED, ForkVersion, ReservationFork
 from app.routes.forks import _load_fork
 from app.services.fork_save_service import resolve_canvas_wiring
 from app.services.fork_save_service import save_fork as _real_save_fork
 from app.services.l3_intent import parse_l3_intent
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -87,36 +87,21 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-@pytest.fixture(autouse=True)
-def _use_cabling_schema():
-    """Point the ORM Table objects at the real "cabling" schema for this file only.
-
-    services/cabling/conftest.py forces DB_SCHEMA="" for the SQLite unit suite
-    (Settings() is a process-wide singleton fixed at first import), so
-    ReservationFork/ForkVersion/ForkConnection's mapped Table objects carry
-    schema=None by the time this module's tests run. The live database's
-    migrations created these tables under the real "cabling" schema, so this
-    fixture restores it around each test only, never at import time: a skipped
-    run here (no database named, or one that does not answer) never mutates
-    anything, since skip happens before fixture setup, and a combined
-    `pytest tests/` run leaves
-    every other file's SQLite queries untouched between tests because the
-    schema is reset in the finally before the next test runs.
-    """
-    tables = (ReservationFork.__table__, ForkVersion.__table__, ForkConnection.__table__)
-    original = tuple(t.schema for t in tables)
-    for t in tables:
-        t.schema = "cabling"
-    try:
-        yield
-    finally:
-        for t, schema in zip(tables, original, strict=True):
-            t.schema = schema
+# services/cabling/conftest.py forces DB_SCHEMA="" for the SQLite unit suite, so the
+# mapped tables carry schema=None, while the live database's migrations created them
+# under "cabling". Every connection this suite opens sets its search_path to that one
+# schema, so the unqualified statements resolve to the real tables. The suite never
+# assigns a table's `schema`: the mapper keeps the copy of the table it first built a
+# statement from, so a reassigned schema outlives any restore and breaks later tests
+# in the same process (issue #1743; tests/unit/test_no_table_schema_reassignment.py).
+CABLING_SCHEMA = "cabling"
+_CONNECT_ARGS = {"server_settings": {"search_path": CABLING_SCHEMA}}
 
 
 @pytest.fixture
 async def pg_engine():
-    engine = create_async_engine(PG_DSN)
+    engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, CABLING_SCHEMA)
     yield engine
     await engine.dispose()
 

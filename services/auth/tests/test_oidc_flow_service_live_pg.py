@@ -83,7 +83,7 @@ from app.services.oidc_flow_service import (
     start_flow,
 )
 from app.utils.jwt import hash_token
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import func, select, text, true
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -119,6 +119,7 @@ def _fail_when_pg_live_cannot_run():
 @pytest.fixture
 async def pg_engine():
     engine = _make_engine()
+    await assert_connected_schema(engine, "auth")
     async with engine.connect() as conn:
         missing = [
             name

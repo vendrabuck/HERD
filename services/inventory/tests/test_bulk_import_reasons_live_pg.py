@@ -66,7 +66,7 @@ from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.schemas.column_bounds import INT32_MAX, NON_FINITE_NUMBER_MESSAGE, NUL_CHARACTER_MESSAGE
 from app.services import bulk_service, hypervisor_service
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -106,6 +106,7 @@ def _fail_when_pg_live_cannot_run():
 @pytest.fixture
 async def session_factory():
     engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, "inventory")
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 

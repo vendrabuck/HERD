@@ -67,7 +67,7 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.services import frozen_wiring, nats_consumer, wiring_due, wiring_retry_service
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
-from herd_common.pg_live_suite import pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError
@@ -106,7 +106,8 @@ _OWN_TABLES = (*_LEDGER_MODELS, ReservationWiringState)
 # The mapped tables carry no schema in this process: services/execution/conftest.py
 # forces DB_SCHEMA="" for the SQLite unit suite, and Settings is fixed at first import.
 # The live database's migrations created them under "execution". This suite does NOT
-# flip `__table__.schema` to bridge that, as the claim suite does: the ORM memoizes
+# flip `__table__.schema` to bridge that (no test may, issue #1743 and
+# tests/unit/test_no_table_schema_reassignment.py): the ORM memoizes
 # table-derived constructs the first time a statement is built, so a schema flipped
 # for one file can outlive the fixture and reach a later SQLite test in the same
 # pytest run, which then fails with "no such table: execution.<table>" (seen here
@@ -131,6 +132,7 @@ async def pg_engine():
             "server_settings": {"search_path": EXECUTION_SCHEMA, "lock_timeout": LOCK_TIMEOUT}
         },
     )
+    await assert_connected_schema(engine, EXECUTION_SCHEMA)
     yield engine
     await engine.dispose()
 
