@@ -28,11 +28,11 @@ import the scanned code. It sees:
   a name an import binds (`from herd_common import config_loader`, with or without
   `as`), an attribute path through such a name (`import herd_common.config_loader`
   then `herd_common.config_loader`), or a subscript by a literal string, read as that
-  module's name (`sys.modules["herd_common.config_loader"]`). Any other argument (a parameter, a name
-  bound by assignment, a call such as `importlib.import_module(...)`) cannot be named,
-  and a reload of it fails too, since it may be one of the two: the shape of the
-  helper that reloaded and recorded each module it was handed. A reload of a module
-  the scan names that is not one of the two passes.
+  module's name (`sys.modules["herd_common.config_loader"]`). Any other argument (a
+  parameter, a name bound by assignment, a call such as `importlib.import_module(...)`)
+  cannot be named, and a reload of it fails too, since it may be one of the two: the
+  shape of the helper that reloaded and recorded each module it was handed. A reload
+  of a module the scan names that is not one of the two passes.
 
 An import anywhere in a file binds its name for the whole file, a function-local import
 included; a relative import binds nothing.
