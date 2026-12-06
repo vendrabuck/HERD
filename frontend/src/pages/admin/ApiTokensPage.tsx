@@ -37,6 +37,10 @@ function when(value: string | null, none: string): string {
 export function ApiTokensPage() {
   const callerRole = useAuthStore((s) => s.user?.role);
   const tokensQuery = useApiTokens();
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = tokensQuery.isFetching;
   const state = loadState(tokensQuery, noEntries);
   const tokens = tokensQuery.data ?? [];
 
@@ -141,8 +145,9 @@ export function ApiTokensPage() {
                             <button
                               type="button"
                               onClick={() => setRevokeTarget(token)}
+                              disabled={listReading}
                               aria-label={`Revoke API token ${token.name}`}
-                              className="text-xs text-red-600 hover:text-red-800"
+                              className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
                             >
                               Revoke
                             </button>

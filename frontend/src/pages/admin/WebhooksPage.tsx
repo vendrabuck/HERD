@@ -35,6 +35,10 @@ const DELETE_ANSWER_LOST_TEXT =
  */
 export function WebhooksPage() {
   const webhooksQuery = useWebhooks();
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = webhooksQuery.isFetching;
   const state = loadState(webhooksQuery, noEntries);
   const webhooks = webhooksQuery.data ?? [];
 
@@ -135,7 +139,7 @@ export function WebhooksPage() {
                 <tbody className="divide-y divide-gray-100">
                   {webhooks.map((webhook) => {
                     const name = webhookName(webhook);
-                    const busy = changing.has(webhook.id);
+                    const busy = changing.has(webhook.id) || listReading;
                     return (
                       <tr key={webhook.id} className="hover:bg-gray-50">
                         <td className="px-4 py-3 font-mono text-xs text-gray-900 break-all">{webhook.target_url}</td>
@@ -198,6 +202,7 @@ export function WebhooksPage() {
                             <button
                               type="button"
                               onClick={() => setDeleteTarget(webhook)}
+                              disabled={listReading}
                               aria-label={`Delete webhook ${name}`}
                               className={`${ACTION_CLASS} text-red-600 hover:text-red-800`}
                             >

@@ -1174,6 +1174,33 @@ describe("WebhooksPage pause, resume, and delete (INTEG-UI-6)", () => {
     expect(patches).toEqual([{ id: "w-1", body: { is_active: true } }]);
   });
 
+  it("after a resume the server took, the row's actions wait for the list read it starts (issue #1799)", async () => {
+    webhooks = [webhook({ id: "w-1", description: "billing-receiver", is_active: false })];
+    let releaseRead: () => void = () => {};
+    let holdReads = false;
+    server.use(
+      http.get("/api/v1/webhooks", async () => {
+        if (holdReads) await new Promise<void>((resolve) => (releaseRead = resolve));
+        return HttpResponse.json(webhooks);
+      }),
+    );
+    renderPage();
+    const resume = await screen.findByRole("button", { name: "Resume webhook billing-receiver" });
+    holdReads = true;
+    fireEvent.click(resume);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Webhook resumed"));
+    // The resume settled; the list still shows the webhook as paused, and its
+    // Resume and Delete are disabled until the read lands.
+    expect(resume).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Delete webhook billing-receiver" })).toBeDisabled();
+    fireEvent.click(resume);
+    await act(async () => {
+      releaseRead();
+    });
+    expect(await screen.findByRole("button", { name: "Pause webhook billing-receiver" })).toBeEnabled();
+    expect(patches).toEqual([{ id: "w-1", body: { is_active: true } }]);
+  });
+
   // The PATCH or DELETE is held until the returned function is called.
   function holdRowRequests(): () => Promise<void> {
     let release: () => void = () => {};

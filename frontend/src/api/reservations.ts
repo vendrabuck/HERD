@@ -264,7 +264,15 @@ export function useUpdateReservation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateReservation,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
+    // The answer is the stored reservation: it goes into the reservation's
+    // own cache entry before the update settles, so a caller that reads that
+    // entry next (the editor's commit computes its device diff from it, the
+    // detail modal shows it) never acts on the old one while the lists are
+    // read again without waiting (issue #1799).
+    onSuccess: (updated) => {
+      queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
   });
 }
 

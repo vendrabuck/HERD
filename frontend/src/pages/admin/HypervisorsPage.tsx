@@ -46,6 +46,10 @@ export function HypervisorsPage() {
   const [skip, setSkip] = useState(0);
   const limit = 50;
   const hypervisorsQuery = usePaginatedHypervisors(skip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = hypervisorsQuery.isFetching;
   const { data } = hypervisorsQuery;
   const state = loadState(hypervisorsQuery, noItems);
   const hypervisors = data?.items ?? [];
@@ -444,13 +448,15 @@ export function HypervisorsPage() {
                         <div className="flex gap-2">
                           <button
                             onClick={() => openEditModal(h)}
-                            className="text-xs text-blue-600 hover:text-blue-800"
+                            disabled={listReading}
+                            className="text-xs text-blue-600 hover:text-blue-800 disabled:opacity-50"
                           >
                             Edit
                           </button>
                           <button
                             onClick={() => setDeleteTarget(h)}
-                            className="text-xs text-red-600 hover:text-red-800"
+                            disabled={listReading}
+                            className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
                           >
                             Delete
                           </button>

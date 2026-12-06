@@ -109,6 +109,38 @@ describe("reservations api hooks", () => {
     expect(reads).toBe(2);
   });
 
+  // Issue #1799: the update settles without waiting for the read it starts,
+  // so its answer (the stored reservation) is in the reservation's own entry
+  // when it settles: the editor's next commit and the detail modal read that
+  // entry, never the reservation as it was before the update.
+  it("useUpdateReservation puts its answer in the reservation's entry before it settles", async () => {
+    let reads = 0;
+    let releaseRead: () => void = () => {};
+    server.use(
+      http.get("/api/reservations/:id", async () => {
+        reads += 1;
+        if (reads > 1) await new Promise<void>((resolve) => (releaseRead = resolve));
+        return HttpResponse.json({ ...RESV, device_ids: reads === 1 ? ["a"] : ["a", "b"] });
+      }),
+      http.patch("/api/reservations/:id", () => HttpResponse.json({ ...RESV, device_ids: ["a", "b"] })),
+    );
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const shared = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(
+      () => ({ one: useReservation(RESV.id), update: useUpdateReservation() }),
+      { wrapper: shared },
+    );
+    await waitFor(() => expect(result.current.one.data?.device_ids).toEqual(["a"]));
+    await result.current.update.mutateAsync({ id: RESV.id, data: { device_ids: ["a", "b"] } });
+    // Settled; the read it started arrives and is held.
+    await waitFor(() => expect(reads).toBe(2));
+    expect(client.getQueryData<{ device_ids: string[] }>(["reservations", RESV.id])?.device_ids).toEqual(["a", "b"]);
+    releaseRead();
+    await waitFor(() => expect(result.current.one.isFetching).toBe(false));
+  });
+
   it("usePaginatedReservations forwards skip/limit", async () => {
     let capturedUrl = "";
     server.use(

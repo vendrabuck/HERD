@@ -38,6 +38,10 @@ export function TopologyTemplatesPage() {
   const [skip, setSkip] = useState(0);
   const limit = 50;
   const templatesQuery = useTopologyTemplates(skip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = templatesQuery.isFetching;
   const { data } = templatesQuery;
   const state = loadState(templatesQuery, noItems);
   const templates = data?.items ?? [];
@@ -119,6 +123,7 @@ export function TopologyTemplatesPage() {
                     canManage={isAdmin || t.created_by === user?.id}
                     onUse={() => setUseTemplateId(t.id)}
                     onDelete={() => setDeleteId(t.id)}
+                    deleteDisabled={listReading}
                   />
                 ))}
               </tbody>
@@ -157,11 +162,13 @@ function TemplateRow({
   canManage,
   onUse,
   onDelete,
+  deleteDisabled,
 }: {
   t: TopologyTemplate;
   canManage: boolean;
   onUse: () => void;
   onDelete: () => void;
+  deleteDisabled: boolean;
 }) {
   return (
     <tr className="border-b border-gray-100 hover:bg-gray-50">
@@ -181,7 +188,8 @@ function TemplateRow({
             <button
               type="button"
               onClick={onDelete}
-              className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50"
+              disabled={deleteDisabled}
+              className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 disabled:opacity-50"
             >
               Delete
             </button>

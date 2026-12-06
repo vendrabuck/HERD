@@ -420,7 +420,10 @@ export function DeviceGroupDetailPage() {
           onUnassign={handleRemoveDevices}
           availableLabel="Available Devices"
           assignedLabel="Group Devices"
-          isLoading={bulkAddDevices.isPending || bulkRemoveDevices.isPending}
+          // The group is read again after a move without the move waiting for
+          // it (issue #1799), so the panes show Loading until that read lands:
+          // a moved item is never shown, or sent again, from the old group.
+          isLoading={bulkAddDevices.isPending || bulkRemoveDevices.isPending || groupQuery.isFetching}
         />
       </Modal>
 
@@ -447,7 +450,8 @@ export function DeviceGroupDetailPage() {
           onUnassign={handleRemovePermissions}
           availableLabel="Available User Groups"
           assignedLabel="Assigned User Groups"
-          isLoading={bulkAddUG.isPending || bulkRemoveUG.isPending}
+          // As for the devices: Loading until the group's read lands.
+          isLoading={bulkAddUG.isPending || bulkRemoveUG.isPending || groupQuery.isFetching}
         />
       </Modal>
 

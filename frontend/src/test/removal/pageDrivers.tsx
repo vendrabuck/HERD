@@ -17,30 +17,48 @@ import { InventoryPage } from "@/pages/InventoryPage";
 import { TopologyPage } from "@/pages/TopologyPage";
 import { ReservationsPage } from "@/pages/ReservationsPage";
 import { PortsSection } from "@/components/devices/PortsSection";
+import { ApiTokensPage } from "@/pages/admin/ApiTokensPage";
+import { SecretsPage } from "@/pages/admin/SecretsPage";
+import { TopologyTemplatesPage } from "@/pages/TopologyTemplatesPage";
+import { WebhooksPage } from "@/pages/admin/WebhooksPage";
 
 /**
  * How `removalPages.test.tsx` drives one row of the removal route table
  * through its real page: what the page reads, which read the removal makes it
- * read again (held in the failure cases), the removal request, and the clicks
- * that start it. Keyed `<caller>#<hook>`, as `routeKey` builds it.
+ * read again (held in the failure cases and the repeat case), the removal
+ * request, and the clicks that start it. Keyed `<caller>#<hook>`, as
+ * `routeKey` builds it.
  */
 export interface PageDriver {
   /** The page under test, and the route it is mounted at. */
   element: () => ReactElement;
   path: string;
   entry: string;
-  /** The read the removal makes the page read again; counted, and held in the failure cases. */
-  read: { path: string; answer: () => unknown };
+  /**
+   * The read the removal makes the page read again; counted, and held in the
+   * failure cases. `answer` is what is stored before the removal, `after`
+   * what is stored once the server took it.
+   */
+  read: { path: string; answer: () => unknown; after: () => unknown };
   /** Every other read the page makes. */
   others: () => HttpHandler[];
   removal: { method: "delete" | "post" | "put"; path: string; ok: () => Response };
-  /** Start the removal through the page's own controls, once the page shows its rows. */
-  start: () => Promise<void>;
+  /**
+   * Start the removal through the page's own controls, once the page shows
+   * its rows. With `repeat`, try the same clicks again at once, as a user
+   * would on the view the page shows: a control that is gone or disabled
+   * ends the attempt, so a guarded page sends nothing.
+   */
+  start: (repeat?: boolean) => Promise<void>;
+  /** The page has shown that the server took the removal: its success toast, or its confirmation closed. */
+  done: { toast: string } | { dialogClosed: string };
+  /** The page shows what is stored once the server took it (`read.after`). */
+  shown: () => boolean;
   /** The page's texts: a refusal with no text of its own, and a failure that may have removed it. */
   fallback: string;
   lost: string;
   /** A bulk action folds its rows; these are its summaries for one selected row. */
-  bulk?: { done: string; refusedWithText: (text: string) => string; refusedWithoutText: string };
+  bulk?: { refusedWithText: (text: string) => string; refusedWithoutText: string };
 }
 
 const NOW = "2026-01-01T00:00:00Z";
@@ -51,13 +69,51 @@ function page<T>(items: T[]) {
 
 const noContent = () => new HttpResponse(null, { status: 204 });
 
-/** Click the named control in the row that shows `cell`, then the dialog's confirm. */
-async function deleteRow(cell: string, dialog: string, control = "Delete", confirm = "Delete") {
-  const row = (await screen.findAllByText(cell)).map((el) => el.closest("tr")).find((tr) => tr !== null);
-  fireEvent.click(within(row as HTMLElement).getByRole("button", { name: control }));
-  const box = await screen.findByRole("dialog", { name: dialog });
+/**
+ * Click the named control in the row that shows `cell`, then the dialog's
+ * confirm. In a repeat, a row that is gone, a control that is disabled (its
+ * click opens nothing), or no dialog ends the attempt.
+ */
+async function deleteRow(
+  repeat: boolean | undefined,
+  cell: string,
+  dialog: string,
+  control = "Delete",
+  confirm = "Delete",
+) {
+  const cells = repeat ? screen.queryAllByText(cell) : await screen.findAllByText(cell);
+  const row = cells.map((el) => el.closest("tr")).find((tr) => tr !== null);
+  if (!row) return;
+  const button = within(row).queryByRole("button", { name: control });
+  if (!button && repeat) return;
+  fireEvent.click(button ?? within(row).getByRole("button", { name: control }));
+  await confirmIn(repeat, dialog, confirm);
+}
+
+/** Click the confirm of the dialog named `dialog`; in a repeat, a dialog that did not open ends the attempt. */
+async function confirmIn(repeat: boolean | undefined, dialog: string, confirm: string) {
+  const box = repeat ? screen.queryByRole("dialog", { name: dialog }) : await screen.findByRole("dialog", { name: dialog });
+  if (!box) return;
   fireEvent.click(within(box).getByRole("button", { name: confirm }));
 }
+
+/** Click the control named `name`; in a repeat, a control that is not shown ends the attempt (false). */
+async function press(repeat: boolean | undefined, role: "button" | "checkbox", name: string): Promise<boolean> {
+  const el = repeat ? screen.queryByRole(role, { name }) : await screen.findByRole(role, { name });
+  if (!el) return false;
+  fireEvent.click(el);
+  return true;
+}
+
+/** Tick the checkbox in the row that shows `cell`; in a repeat, a row that is gone ends the attempt (false). */
+async function tickRow(repeat: boolean | undefined, cell: string): Promise<boolean> {
+  const shown = repeat ? screen.queryByText(cell) : await screen.findByText(cell);
+  if (!shown) return false;
+  fireEvent.click(within(shown.closest("tr") as HTMLElement).getByRole("checkbox"));
+  return true;
+}
+
+const gone = (text: string) => () => screen.queryByText(text) === null;
 
 function lostText(what: string, done = "deleted") {
   return `No usable answer came back, so ${what} may have been ${done}. Check the list before trying again.`;
@@ -150,10 +206,13 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
             updated_at: null,
           },
         ]),
+      after: () => page([]),
     },
     others: () => [],
     removal: { method: "delete", path: "/api/cabling/connections/:id", ok: noContent },
-    start: () => deleteRow("eth-side-a", "Delete Connection"),
+    start: (repeat) => deleteRow(repeat, "eth-side-a", "Delete Connection"),
+    done: { toast: "Connection deleted" },
+    shown: gone("eth-side-a"),
     fallback: "Failed to delete connection",
     lost: lostText("the connection"),
   },
@@ -161,10 +220,12 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <DeviceGroupsPage />,
     path: "/admin/device-groups",
     entry: "/admin/device-groups",
-    read: { path: "/api/inventory/device-groups", answer: () => page([DEVICE_GROUP]) },
+    read: { path: "/api/inventory/device-groups", answer: () => page([DEVICE_GROUP]), after: () => page([]) },
     others: () => [],
     removal: { method: "delete", path: "/api/inventory/device-groups/:id", ok: noContent },
-    start: () => deleteRow("Lab Pool", "Delete Device Group"),
+    start: (repeat) => deleteRow(repeat, "Lab Pool", "Delete Device Group"),
+    done: { toast: "Device group deleted" },
+    shown: gone("Lab Pool"),
     fallback: "Failed to delete device group",
     lost: lostText("the device group"),
   },
@@ -172,14 +233,20 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <DeviceGroupDetailPage />,
     path: "/admin/device-groups/:id",
     entry: "/admin/device-groups/dg-1",
-    read: { path: "/api/inventory/device-groups/dg-1", answer: () => DEVICE_GROUP_DETAIL },
+    read: {
+      path: "/api/inventory/device-groups/dg-1",
+      answer: () => DEVICE_GROUP_DETAIL,
+      after: () => HttpResponse.json({ detail: "Device group not found" }, { status: 404 }),
+    },
     others: () => [],
     removal: { method: "delete", path: "/api/inventory/device-groups/:id", ok: noContent },
-    start: async () => {
-      fireEvent.click(await screen.findByRole("button", { name: "Delete Device Group" }));
-      const box = await screen.findByRole("dialog", { name: "Delete Device Group" });
-      fireEvent.click(within(box).getByRole("button", { name: "Delete" }));
+    start: async (repeat) => {
+      if (!(await press(repeat, "button", "Delete Device Group"))) return;
+      await confirmIn(repeat, "Delete Device Group", "Delete");
     },
+    done: { toast: "Device group deleted" },
+    // The page leaves for the list, which this harness does not mount.
+    shown: () => screen.queryByRole("button", { name: "Delete Device Group" }) === null,
     fallback: "Failed to delete device group",
     lost: lostText("the device group"),
   },
@@ -187,7 +254,11 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <DeviceGroupDetailPage />,
     path: "/admin/device-groups/:id",
     entry: "/admin/device-groups/dg-1",
-    read: { path: "/api/inventory/device-groups/dg-1", answer: () => DEVICE_GROUP_DETAIL },
+    read: {
+      path: "/api/inventory/device-groups/dg-1",
+      answer: () => DEVICE_GROUP_DETAIL,
+      after: () => ({ ...DEVICE_GROUP_DETAIL, device_count: 0, devices: [] }),
+    },
     others: () => [
       http.get("/api/inventory/devices", () => HttpResponse.json(page([DEVICE]))),
     ],
@@ -196,7 +267,9 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
       path: "/api/inventory/device-groups/:id/devices/bulk-remove",
       ok: () => HttpResponse.json({ removed: 1, not_found: 0 }),
     },
-    start: () => transferOut("Router One", "available devices", "Add or Remove Devices"),
+    start: (repeat) => transferOut(repeat, "Router One", "available devices", "Add or Remove Devices"),
+    done: { toast: "1 device(s) removed" },
+    shown: () => inPane("Router One", "Available Devices"),
     fallback: "Failed to remove devices",
     lost: lostText("the devices", "removed from the group"),
   },
@@ -204,14 +277,20 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <DeviceGroupDetailPage />,
     path: "/admin/device-groups/:id",
     entry: "/admin/device-groups/dg-1",
-    read: { path: "/api/inventory/device-groups/dg-1", answer: () => DEVICE_GROUP_DETAIL },
+    read: {
+      path: "/api/inventory/device-groups/dg-1",
+      answer: () => DEVICE_GROUP_DETAIL,
+      after: () => ({ ...DEVICE_GROUP_DETAIL, user_group_count: 0, user_groups: [] }),
+    },
     others: () => [http.get("/api/auth/groups", () => HttpResponse.json(page([USER_GROUP])))],
     removal: {
       method: "post",
       path: "/api/inventory/device-groups/:id/permissions/bulk-remove",
       ok: () => HttpResponse.json({ removed: 1, not_found: 0 }),
     },
-    start: () => transferOut("Network Team", "available user groups", "Add or Remove Permissions"),
+    start: (repeat) => transferOut(repeat, "Network Team", "available user groups", "Add or Remove Permissions"),
+    done: { toast: "1 user group(s) removed" },
+    shown: () => inPane("Network Team", "Available User Groups"),
     fallback: "Failed to remove user groups",
     lost: lostText("the user groups", "removed from the device group"),
   },
@@ -239,10 +318,13 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
             modified_by: null,
           },
         ]),
+      after: () => page([]),
     },
     others: () => [],
     removal: { method: "delete", path: "/api/inventory/drivers/:id", ok: noContent },
-    start: () => deleteRow("Lab Driver", "Delete Driver"),
+    start: (repeat) => deleteRow(repeat, "Lab Driver", "Delete Driver"),
+    done: { toast: "Driver deleted" },
+    shown: gone("Lab Driver"),
     fallback: "Failed to delete driver",
     lost: lostText("the driver"),
   },
@@ -264,10 +346,13 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
             granted_at: NOW,
           },
         ]),
+      after: () => page([]),
     },
     others: () => [http.get("/api/auth/groups", () => HttpResponse.json(page([USER_GROUP])))],
     removal: { method: "delete", path: "/api/acl/grants/:id", ok: noContent },
-    start: () => deleteRow("Network Team", "Delete Grant"),
+    start: (repeat) => deleteRow(repeat, "Network Team", "Delete Grant"),
+    done: { toast: "Grant deleted" },
+    shown: () => screen.queryByRole("button", { name: "Delete" }) === null,
     fallback: "Failed to delete grant",
     lost: lostText("the grant"),
   },
@@ -275,10 +360,12 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <GroupsPage />,
     path: "/admin/groups",
     entry: "/admin/groups",
-    read: { path: "/api/auth/groups", answer: () => page([USER_GROUP]) },
+    read: { path: "/api/auth/groups", answer: () => page([USER_GROUP]), after: () => page([]) },
     others: () => [],
     removal: { method: "delete", path: "/api/auth/groups/:id", ok: noContent },
-    start: () => deleteRow("Network Team", "Delete Group"),
+    start: (repeat) => deleteRow(repeat, "Network Team", "Delete Group"),
+    done: { toast: "Group deleted" },
+    shown: gone("Network Team"),
     fallback: "Failed to delete group",
     lost: lostText("the group"),
   },
@@ -292,6 +379,7 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
         ...USER_GROUP,
         members: [{ user_id: "u-1", username: "alice", email: "alice@example.com", added_at: NOW }],
       }),
+      after: () => ({ ...USER_GROUP, members: [] }),
     },
     others: () => [
       http.get("/api/auth/users", () =>
@@ -303,7 +391,9 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
       path: "/api/auth/groups/:id/members/bulk-remove",
       ok: () => HttpResponse.json({ removed: 1, not_found: 0 }),
     },
-    start: () => transferOut("alice", "available users"),
+    start: (repeat) => transferOut(repeat, "alice", "available users"),
+    done: { toast: "1 member(s) removed" },
+    shown: () => inPane("alice", "Available Users"),
     fallback: "Failed to remove members",
     lost: lostText("the members", "removed from the group"),
   },
@@ -329,13 +419,16 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
             modified_by: null,
           },
         ]),
+      after: () => page([]),
     },
     others: () => [
       http.get("/api/secrets/secrets", () => HttpResponse.json([])),
       http.get("/api/inventory/device-groups", () => HttpResponse.json(page([]))),
     ],
     removal: { method: "delete", path: "/api/inventory/hypervisors/:id", ok: noContent },
-    start: () => deleteRow("Lab Cluster", "Delete Hypervisor"),
+    start: (repeat) => deleteRow(repeat, "Lab Cluster", "Delete Hypervisor"),
+    done: { toast: "Hypervisor deleted" },
+    shown: gone("Lab Cluster"),
     fallback: "Failed to delete hypervisor",
     lost: lostText("the hypervisor"),
   },
@@ -356,13 +449,16 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
             created_at: NOW,
           },
         ]),
+      after: () => page([]),
     },
     others: () => [
       http.get("/api/auth/groups", () => HttpResponse.json(page([USER_GROUP]))),
       http.get("/api/auth/admin/ldap-sync/runs", () => HttpResponse.json(page([]))),
     ],
     removal: { method: "delete", path: "/api/auth/admin/ldap-sync/mappings/:id", ok: noContent },
-    start: () => deleteRow("cn=netops,ou=groups,dc=example,dc=test", "Delete mapping"),
+    start: (repeat) => deleteRow(repeat, "cn=netops,ou=groups,dc=example,dc=test", "Delete mapping"),
+    done: { toast: "Mapping deleted" },
+    shown: gone("cn=netops,ou=groups,dc=example,dc=test"),
     fallback: "Failed to delete mapping",
     lost: lostText("the mapping"),
   },
@@ -370,10 +466,12 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <TemplatesPage />,
     path: "/templates",
     entry: "/templates",
-    read: { path: "/api/inventory/templates", answer: () => page([TEMPLATE]) },
+    read: { path: "/api/inventory/templates", answer: () => page([TEMPLATE]), after: () => page([]) },
     others: () => [],
     removal: { method: "delete", path: "/api/inventory/templates/:id", ok: noContent },
-    start: () => deleteRow("Router", "Delete Template"),
+    start: (repeat) => deleteRow(repeat, "Router", "Delete Template"),
+    done: { toast: "Template deleted" },
+    shown: gone("Router"),
     fallback: "Failed to delete template",
     lost: lostText("the template"),
   },
@@ -381,14 +479,21 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <DevicePage />,
     path: "/inventory/:id",
     entry: "/inventory/dev-1",
-    read: { path: "/api/inventory/devices/dev-1", answer: () => DEVICE },
+    read: {
+      path: "/api/inventory/devices/dev-1",
+      answer: () => DEVICE,
+      after: () => HttpResponse.json({ detail: "Device not found" }, { status: 404 }),
+    },
     others: () => [http.get("/api/inventory/templates/tmpl-1", () => HttpResponse.json(TEMPLATE))],
     removal: { method: "delete", path: "/api/inventory/devices/:id", ok: noContent },
-    start: async () => {
-      fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
-      const box = await screen.findByRole("dialog");
-      fireEvent.click(within(box).getByRole("button", { name: "Delete" }));
+    start: async (repeat) => {
+      if (!(await press(repeat, "button", "Delete"))) return;
+      const box = repeat ? screen.queryByRole("dialog") : await screen.findByRole("dialog");
+      if (box) fireEvent.click(within(box).getByRole("button", { name: "Delete" }));
     },
+    done: { toast: "Device deleted" },
+    // The page leaves for the inventory list, which this harness does not mount.
+    shown: gone("Router One"),
     fallback: "Failed to delete device",
     lost: lostText("the device"),
   },
@@ -411,10 +516,13 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
             modified_by: null,
           },
         ],
+      after: () => [],
     },
     others: () => [http.get("/api/inventory/templates", () => HttpResponse.json(page([])))],
     removal: { method: "delete", path: "/api/inventory/ports/:id", ok: noContent },
-    start: () => deleteRow("port-under-test", "Delete Port"),
+    start: (repeat) => deleteRow(repeat, "port-under-test", "Delete Port"),
+    done: { toast: "Port deleted" },
+    shown: gone("port-under-test"),
     fallback: "Failed to delete port",
     lost: lostText("the port"),
   },
@@ -422,20 +530,19 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <InventoryPage />,
     path: "/inventory",
     entry: "/inventory",
-    read: { path: "/api/inventory/devices", answer: () => page([DEVICE]) },
+    read: { path: "/api/inventory/devices", answer: () => page([DEVICE]), after: () => page([]) },
     others: () => [http.get("/api/inventory/templates", () => HttpResponse.json(page([TEMPLATE])))],
     removal: { method: "delete", path: "/api/inventory/devices/:id", ok: noContent },
-    start: async () => {
-      const shown = await screen.findByText("Router One");
-      fireEvent.click(within(shown.closest("tr") as HTMLElement).getByRole("checkbox"));
-      fireEvent.click(screen.getByRole("button", { name: "Delete Selected" }));
-      const box = await screen.findByRole("dialog", { name: "Delete devices" });
-      fireEvent.click(within(box).getByRole("button", { name: "Delete" }));
+    start: async (repeat) => {
+      if (!(await tickRow(repeat, "Router One"))) return;
+      if (!(await press(repeat, "button", "Delete Selected"))) return;
+      await confirmIn(repeat, "Delete devices", "Delete");
     },
+    done: { toast: "Deleted 1 device(s)" },
+    shown: gone("Router One"),
     fallback: "",
     lost: "No usable answer came back for 1 device(s), so it may have been deleted. Check the list before trying again.",
     bulk: {
-      done: "Deleted 1 device(s)",
       refusedWithText: () => "Deleted 0, failed 1",
       refusedWithoutText: "Deleted 0, failed 1",
     },
@@ -444,10 +551,12 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <TopologyPage />,
     path: "/topology",
     entry: "/topology",
-    read: { path: "/api/cabling/topologies", answer: () => page([TOPOLOGY]) },
+    read: { path: "/api/cabling/topologies", answer: () => page([TOPOLOGY]), after: () => page([]) },
     others: () => [],
     removal: { method: "delete", path: "/api/cabling/topologies/:id", ok: noContent },
-    start: () => deleteRow("Spine Leaf Lab", "Delete topology?", "Delete topology Spine Leaf Lab"),
+    start: (repeat) => deleteRow(repeat, "Spine Leaf Lab", "Delete topology?", "Delete topology Spine Leaf Lab"),
+    done: { dialogClosed: "Delete topology?" },
+    shown: gone("Spine Leaf Lab"),
     fallback: "Failed to delete topology",
     lost: lostText("the topology"),
   },
@@ -455,20 +564,19 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <TopologyPage />,
     path: "/topology",
     entry: "/topology",
-    read: { path: "/api/cabling/topologies", answer: () => page([TOPOLOGY]) },
+    read: { path: "/api/cabling/topologies", answer: () => page([TOPOLOGY]), after: () => page([]) },
     others: () => [],
     removal: { method: "delete", path: "/api/cabling/topologies/:id", ok: noContent },
-    start: async () => {
-      const shown = await screen.findByText("Spine Leaf Lab");
-      fireEvent.click(within(shown.closest("tr") as HTMLElement).getByRole("checkbox"));
-      fireEvent.click(screen.getByRole("button", { name: "Delete selected" }));
-      const box = await screen.findByRole("dialog", { name: "Delete Topologies" });
-      fireEvent.click(within(box).getByRole("button", { name: "Delete 1 topology" }));
+    start: async (repeat) => {
+      if (!(await tickRow(repeat, "Spine Leaf Lab"))) return;
+      if (!(await press(repeat, "button", "Delete selected"))) return;
+      await confirmIn(repeat, "Delete Topologies", "Delete 1 topology");
     },
+    done: { toast: "Deleted 1 topology" },
+    shown: gone("Spine Leaf Lab"),
     fallback: "",
     lost: "No usable answer came back for 1 topology, so it may have been deleted. Check the list before trying again.",
     bulk: {
-      done: "Deleted 1 topology",
       refusedWithText: (text) => `Deleted 0, failed 1: ${text}`,
       refusedWithoutText: "Deleted 0, failed 1",
     },
@@ -477,19 +585,23 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <ReservationsPage />,
     path: "/reservations",
     entry: "/reservations",
-    read: { path: "/api/reservations/", answer: () => page([RESERVATION]) },
+    read: {
+      path: "/api/reservations/",
+      answer: () => page([RESERVATION]),
+      after: () => page([{ ...RESERVATION, status: "CANCELLED", updated_at: LATER }]),
+    },
     others: () => [],
     removal: { method: "delete", path: "/api/reservations/:id", ok: noContent },
-    start: async () => {
-      fireEvent.click(await screen.findByRole("checkbox", { name: "Select reservation res-0001" }));
-      fireEvent.click(screen.getByRole("button", { name: "Cancel selected" }));
-      const box = await screen.findByRole("dialog", { name: "Cancel Reservations" });
-      fireEvent.click(within(box).getByRole("button", { name: "Cancel 1 reservation" }));
+    start: async (repeat) => {
+      if (!(await press(repeat, "checkbox", "Select reservation res-0001"))) return;
+      if (!(await press(repeat, "button", "Cancel selected"))) return;
+      await confirmIn(repeat, "Cancel Reservations", "Cancel 1 reservation");
     },
+    done: { toast: "Cancelled 1 reservation" },
+    shown: () => screen.queryByRole("button", { name: "Cancel reservation res-0001" }) === null,
     fallback: "",
     lost: "No usable answer came back for 1 reservation, so it may have been cancelled. Check the list before trying again.",
     bulk: {
-      done: "Cancelled 1 reservation",
       refusedWithText: (text) => `Cancelled 0, failed 1: ${text}`,
       refusedWithoutText: "Cancelled 0, failed 1",
     },
@@ -498,14 +610,19 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <ReservationsPage />,
     path: "/reservations",
     entry: "/reservations",
-    read: { path: "/api/reservations/", answer: () => page([RESERVATION]) },
+    read: {
+      path: "/api/reservations/",
+      answer: () => page([RESERVATION]),
+      after: () => page([{ ...RESERVATION, status: "CANCELLED", updated_at: LATER }]),
+    },
     others: () => [],
     removal: { method: "delete", path: "/api/reservations/:id", ok: noContent },
-    start: async () => {
-      fireEvent.click(await screen.findByRole("button", { name: "Cancel reservation res-0001" }));
-      const box = await screen.findByRole("dialog", { name: "Cancel Reservation" });
-      fireEvent.click(within(box).getByRole("button", { name: "Cancel reservation" }));
+    start: async (repeat) => {
+      if (!(await press(repeat, "button", "Cancel reservation res-0001"))) return;
+      await confirmIn(repeat, "Cancel Reservation", "Cancel reservation");
     },
+    done: { toast: "Reservation cancelled" },
+    shown: () => screen.queryByRole("button", { name: "Cancel reservation res-0001" }) === null,
     fallback: "Failed to cancel reservation",
     lost: lostText("the reservation", "cancelled"),
   },
@@ -513,19 +630,133 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     element: () => <ReservationsPage />,
     path: "/reservations",
     entry: "/reservations",
-    read: { path: "/api/reservations/", answer: () => page([RESERVATION]) },
+    read: {
+      path: "/api/reservations/",
+      answer: () => page([RESERVATION]),
+      after: () => page([{ ...RESERVATION, status: "COMPLETED", updated_at: LATER }]),
+    },
     others: () => [],
     removal: {
       method: "put",
       path: "/api/reservations/:id/release",
-      ok: () => HttpResponse.json({ ...RESERVATION, status: "COMPLETED" }),
+      ok: () => HttpResponse.json({ ...RESERVATION, status: "COMPLETED", updated_at: LATER }),
     },
-    start: async () => {
-      fireEvent.click(await screen.findByRole("button", { name: "Release reservation res-0001" }));
+    start: async (repeat) => {
+      await press(repeat, "button", "Release reservation res-0001");
     },
+    done: { toast: "Reservation released" },
+    shown: () => screen.queryByRole("button", { name: "Release reservation res-0001" }) === null,
     fallback: "Failed to release reservation",
     lost: lostText("the reservation", "released"),
   },
+  "pages/admin/ApiTokensPage.tsx#useRevokeApiToken": {
+    element: () => <ApiTokensPage />,
+    path: "/admin/api-tokens",
+    entry: "/admin/api-tokens",
+    read: { path: "/api/auth/tokens", answer: () => [API_TOKEN], after: () => [{ ...API_TOKEN, is_active: false }] },
+    others: () => [http.get("/api/auth/users", () => HttpResponse.json(page([])))],
+    removal: { method: "delete", path: "/api/auth/tokens/:id", ok: noContent },
+    start: async (repeat) => {
+      if (!(await press(repeat, "button", "Revoke API token nightly-ci"))) return;
+      await confirmIn(repeat, "Revoke API token", "Revoke");
+    },
+    done: { toast: "API token revoked" },
+    shown: () => screen.queryByRole("button", { name: "Revoke API token nightly-ci" }) === null,
+    fallback: "Failed to revoke API token",
+    lost: lostText("the API token", "revoked"),
+  },
+  "pages/admin/SecretsPage.tsx#useDeleteSecret": {
+    element: () => <SecretsPage />,
+    path: "/admin/secrets",
+    entry: "/admin/secrets",
+    read: { path: "/api/secrets/secrets", answer: () => [SECRET], after: () => [] },
+    others: () => [],
+    removal: { method: "delete", path: "/api/secrets/secrets/:id", ok: noContent },
+    start: async (repeat) => {
+      if (!(await press(repeat, "button", "Delete secret pve-root"))) return;
+      await confirmIn(repeat, "Delete secret", "Delete");
+    },
+    done: { toast: "Secret deleted" },
+    shown: () => screen.queryByRole("button", { name: "Delete secret pve-root" }) === null,
+    fallback: "Failed to delete secret",
+    lost: lostText("the secret"),
+  },
+  "pages/TopologyTemplatesPage.tsx#useDeleteTopologyTemplate": {
+    element: () => <TopologyTemplatesPage />,
+    path: "/topology-templates",
+    entry: "/topology-templates",
+    read: { path: "/api/cabling/templates", answer: () => page([TOPOLOGY_TEMPLATE]), after: () => page([]) },
+    others: () => [],
+    removal: { method: "delete", path: "/api/cabling/templates/:id", ok: noContent },
+    start: (repeat) => deleteRow(repeat, "Spine Leaf", "Delete template?"),
+    done: { dialogClosed: "Delete template?" },
+    shown: gone("Spine Leaf"),
+    fallback: "Failed to delete template",
+    lost: lostText("the template"),
+  },
+  "pages/admin/WebhooksPage.tsx#useDeleteWebhook": {
+    element: () => <WebhooksPage />,
+    path: "/admin/webhooks",
+    entry: "/admin/webhooks",
+    read: { path: "/api/v1/webhooks", answer: () => [WEBHOOK], after: () => [] },
+    others: () => [],
+    removal: { method: "delete", path: "/api/v1/webhooks/:id", ok: noContent },
+    start: async (repeat) => {
+      if (!(await press(repeat, "button", "Delete webhook billing-receiver"))) return;
+      await confirmIn(repeat, "Delete webhook", "Delete");
+    },
+    done: { toast: "Webhook deleted" },
+    shown: () => screen.queryByRole("button", { name: "Delete webhook billing-receiver" }) === null,
+    fallback: "Failed to delete webhook",
+    lost: lostText("the webhook"),
+  },
+};
+
+const LATER = "2026-01-01T00:05:00Z";
+
+const API_TOKEN = {
+  id: "t-1",
+  name: "nightly-ci",
+  principal_id: "user-1",
+  role: "user",
+  is_active: true,
+  expires_at: null,
+  last_used_at: null,
+  created_at: NOW,
+};
+
+const SECRET = {
+  id: "s-1",
+  name: "pve-root",
+  type: "password",
+  description: null,
+  managed_by: null,
+  key_version: 1,
+  created_by: "user-1",
+  updated_by: "user-1",
+  created_at: NOW,
+  updated_at: NOW,
+};
+
+const TOPOLOGY_TEMPLATE = {
+  id: "ttmpl-1",
+  name: "Spine Leaf",
+  description: "2 spine, 2 leaf",
+  created_by: "user-1",
+  owner_name: "Admin",
+  created_at: NOW,
+  updated_at: NOW,
+};
+
+const WEBHOOK = {
+  id: "w-1",
+  target_url: "https://receiver.example.test/hook",
+  event_types: ["reservation.created"],
+  is_active: true,
+  description: "billing-receiver",
+  created_by: "user-1",
+  created_at: NOW,
+  delete_pending: false,
 };
 
 const TOPOLOGY = {
@@ -558,14 +789,30 @@ const RESERVATION = {
 
 /**
  * Open the transfer modal when the page has one, check the assigned item, and
- * move it out with the arrow whose title names the available list.
+ * move it out with the arrow whose title names the available list. In a
+ * repeat, an open modal is used as it is, and an item or arrow that is not
+ * shown (the panes show Loading while the group is read) ends the attempt.
  */
-async function transferOut(item: string, availableLabel: string, open?: string) {
+async function transferOut(repeat: boolean | undefined, item: string, availableLabel: string, open?: string) {
   let scope = within(document.body);
   if (open) {
-    fireEvent.click(await screen.findByRole("button", { name: open }));
-    scope = within(await screen.findByRole("dialog", { name: open }));
+    const shown = screen.queryByRole("dialog", { name: open });
+    if (!shown && !(await press(repeat, "button", open))) return;
+    const box = shown ?? (repeat ? screen.queryByRole("dialog", { name: open }) : await screen.findByRole("dialog", { name: open }));
+    if (!box) return;
+    scope = within(box);
   }
-  fireEvent.click(await scope.findByText(item));
-  fireEvent.click(scope.getByTitle(`Move 1 to ${availableLabel}`));
+  const label = repeat ? scope.queryByText(item) : await scope.findByText(item);
+  if (!label) return;
+  fireEvent.click(label);
+  const arrow = scope.queryByTitle(`Move 1 to ${availableLabel}`);
+  if (arrow) fireEvent.click(arrow);
+  else if (!repeat) scope.getByTitle(`Move 1 to ${availableLabel}`);
+}
+
+/** The item is listed in the transfer pane headed `paneLabel` (the panes are not Loading). */
+function inPane(item: string, paneLabel: string): boolean {
+  const label = screen.queryByText(item);
+  const pane = label?.closest(".rounded-lg");
+  return !!pane && within(pane as HTMLElement).queryByText(paneLabel) !== null;
 }

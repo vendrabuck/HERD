@@ -68,6 +68,10 @@ export function LdapSyncPage() {
   // --- Mappings section ---
   const [mappingsSkip, setMappingsSkip] = useState(0);
   const mappingsQuery = usePaginatedMappings(mappingsSkip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = mappingsQuery.isFetching;
   const { data: mappingsPage, isLoading: mappingsLoading } = mappingsQuery;
   const mappingsState = loadState(mappingsQuery, noItems);
   const mappings = mappingsPage?.items ?? [];
@@ -302,7 +306,8 @@ export function LdapSyncPage() {
                       <td className="px-4 py-3">
                         <button
                           onClick={() => setDeleteTarget(m)}
-                          className="text-xs text-red-600 hover:text-red-800"
+                          disabled={listReading}
+                          className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
                         >
                           Delete
                         </button>

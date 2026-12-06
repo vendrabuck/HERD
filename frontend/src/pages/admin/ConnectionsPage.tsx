@@ -35,6 +35,10 @@ export function ConnectionsPage() {
   const [filterDeviceId, setFilterDeviceId] = useState<string | undefined>(undefined);
 
   const connectionsQuery = usePaginatedConnections(skip, limit, filterDeviceId);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = connectionsQuery.isFetching;
   const { data } = connectionsQuery;
   const state = loadState(connectionsQuery, noItems);
   const connections = data?.items ?? [];
@@ -304,7 +308,8 @@ export function ConnectionsPage() {
                       <td className="px-4 py-3">
                         <button
                           onClick={() => setDeleteId(conn.id)}
-                          className="text-xs text-red-600 hover:text-red-800"
+                          disabled={listReading}
+                          className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
                         >
                           Delete
                         </button>

@@ -73,7 +73,10 @@ export function UserManagementTable({ currentUserId, showRoleControls = true }: 
           {users.map((user) => {
             const isSuperadmin = user.role === "superadmin";
             const isSelf = user.id === currentUserId;
-            const disabled = isSuperadmin || isSelf || setRole.isPending;
+            // The list is read again after a role change without the change
+            // waiting for it (issue #1799): the button is disabled until that
+            // read lands, so it never sends a role from the old row.
+            const disabled = isSuperadmin || isSelf || setRole.isPending || usersQuery.isFetching;
 
             return (
               <tr key={user.id} className="hover:bg-gray-50">

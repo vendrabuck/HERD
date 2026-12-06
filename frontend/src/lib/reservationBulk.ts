@@ -203,7 +203,9 @@ export function sharedReason(failures: BulkOutcome["failures"]): string | null {
  * The summary of a bulk removal, shared by the Reservations, Topologies, and
  * Inventory pages: "Cancelled 3 reservations" when every row was done;
  * "Cancelled 2, failed 1: reason" when a row was refused (the reason only
- * when every refusal shares it); and, when a row got no usable answer, the
+ * when every refusal shares it), then `refusedNote` as its own sentence when
+ * the caller gives one (the Inventory page's "2 still cabled: remove their
+ * cables first"); and, when a row got no usable answer, the
  * `bulkAnswerLostSentence` after it, alone when nothing was done or refused.
  * `counted` gives the counted noun ("1 reservation", "2 reservations").
  */
@@ -211,6 +213,7 @@ export function summarizeBulk(
   outcome: BulkOutcome,
   past: string,
   counted: (n: number) => string,
+  refusedNote?: string,
 ): string {
   const refused = outcome.failures.length;
   const lost = outcome.unanswered.length;
@@ -219,6 +222,7 @@ export function summarizeBulk(
     lead = `${past} ${outcome.succeeded}, failed ${refused}`;
     const reason = sharedReason(outcome.failures);
     if (reason) lead += `: ${reason}`;
+    if (refusedNote) lead += `. ${refusedNote}`;
   } else if (outcome.succeeded > 0 || lost === 0) {
     lead = `${past} ${counted(outcome.succeeded)}`;
   }

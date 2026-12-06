@@ -233,7 +233,11 @@ export function GroupDetailPage() {
               onUnassign={handleUnassign}
               availableLabel="Available Users"
               assignedLabel="Members"
-              isLoading={bulkAdd.isPending || bulkRemove.isPending}
+              // The group is read again after a move without the move waiting
+              // for it (issue #1799), so the panes show Loading until that read
+              // lands: a moved user is never shown, or sent again, from the old
+              // member list.
+              isLoading={bulkAdd.isPending || bulkRemove.isPending || groupQuery.isFetching}
             />
           </div>
         )}

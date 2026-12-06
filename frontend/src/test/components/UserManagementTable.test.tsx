@@ -177,3 +177,42 @@ describe("UserManagementTable profile column (issue #1252)", () => {
     );
   });
 });
+
+describe("UserManagementTable role control after a change (issue #1799)", () => {
+  it("is disabled until the list read the change starts lands, then offers the stored role's opposite", async () => {
+    let promoted = false;
+    let reads = 0;
+    let releaseRead: () => void = () => {};
+    const roleRequests: unknown[] = [];
+    server.use(
+      http.get("/api/auth/users", async () => {
+        reads += 1;
+        if (promoted) await new Promise<void>((resolve) => (releaseRead = resolve));
+        const items = [user({ role: promoted ? "admin" : "user" })];
+        return HttpResponse.json({ items, total: items.length, skip: 0, limit: 50 });
+      }),
+      http.put("/api/auth/users/:id/role", async ({ request }) => {
+        roleRequests.push(await request.json());
+        promoted = true;
+        return HttpResponse.json(user({ role: "admin" }));
+      }),
+    );
+    const qc = createQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <UserManagementTable currentUserId="admin-1" showRoleControls />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Promote to admin" }));
+    await waitFor(() => expect(roleRequests).toHaveLength(1));
+    // The change settled, and its list read is out and held.
+    await waitFor(() => expect(qc.isMutating()).toBe(0));
+    expect(reads).toBe(2);
+    const stale = screen.getByRole("button", { name: "Promote to admin" });
+    expect(stale).toBeDisabled();
+    fireEvent.click(stale);
+    releaseRead();
+    expect(await screen.findByRole("button", { name: "Demote to user" })).toBeEnabled();
+    expect(roleRequests).toEqual([{ role: "admin" }]);
+  });
+});

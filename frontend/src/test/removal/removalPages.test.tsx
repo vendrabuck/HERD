@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -31,7 +31,10 @@ import { PAGE_DRIVERS, type PageDriver } from "./pageDrivers";
 // happened in a toast that stays until dismissed, and in each case the
 // message is shown while the read the removal starts is still held, which
 // proves the message does not wait for that read; a removal the server takes
-// shows no error and reads the list again too.
+// shows no error and reads the list again too. And the row's repeat guard
+// holds after a success (issue #1799): with the read the removal starts still
+// held, the same clicks again send nothing, and once that read lands the page
+// shows what is stored.
 
 export function routeKey(row: Pick<RemovalRoute, "caller" | "hook">): string {
   return `${row.caller}#${row.hook}`;
@@ -89,6 +92,8 @@ let holding = false;
 let releaseHeld: () => void = () => {};
 let held: Promise<void> = Promise.resolve();
 let removalAnswer: () => Response | Promise<Response>;
+// Once set, a read after the first removal answers what is stored after it.
+let storedAfter = false;
 
 function hold() {
   holding = true;
@@ -107,7 +112,8 @@ function setUp(driver: PageDriver) {
     http.get(driver.read.path, async () => {
       reads += 1;
       if (holding) await held;
-      return HttpResponse.json(driver.read.answer() as never);
+      const body = storedAfter && removals > 0 ? driver.read.after() : driver.read.answer();
+      return body instanceof Response ? body : HttpResponse.json(body as never);
     }),
     http[driver.removal.method](driver.removal.path, () => {
       removals += 1;
@@ -141,6 +147,7 @@ beforeEach(() => {
   reads = 0;
   removals = 0;
   holding = false;
+  storedAfter = false;
   useAuthStore.setState({
     user: { id: "user-1", role: "admin", username: "admin", email: "admin@example.com" },
     accessToken: "t",
@@ -153,26 +160,38 @@ afterEach(() => {
   cleanup();
 });
 
-const MOVED = REMOVAL_ROUTES.filter((row) => row.status === "moved" && row.caller !== "hooks/useForkVersionPreview.ts");
-
 // Rows not driven here, each pinned elsewhere: the reservation detail modal
 // shows its cancel and release outcome through the same hooks the
 // Reservations page rows drive below (the hook's onError shows it, the modal
-// adds nothing), and the fork version restore is driven through its one
-// caller in useForkVersionPreview.test.tsx.
+// adds nothing, and it closes on a success), the fork version restore is
+// driven through its one caller in useForkVersionPreview.test.tsx, and the
+// notification bell's delete in NotificationBell.test.tsx.
 const NOT_DRIVEN_HERE = new Set([
   "components/reservations/ReservationDetailModal.tsx#useCancelReservation",
   "components/reservations/ReservationDetailModal.tsx#useReleaseReservation",
+  "hooks/useForkVersionPreview.ts#useRestoreForkVersion",
+  "components/NotificationBell.tsx#useDeleteNotification",
 ]);
 
+// Every row that shows its outcome through the helpers (moved by issue #1782
+// or before it) and is not pinned elsewhere.
+const DRIVEN = REMOVAL_ROUTES.filter((row) => row.status !== "left" && !NOT_DRIVEN_HERE.has(routeKey(row)));
+
 describe("the removal route table drives the page tests (issue #1782)", () => {
-  it("every moved row with a page has a page driver, and every driver has a row", () => {
-    const rowKeys = MOVED.map(routeKey).filter((key) => !NOT_DRIVEN_HERE.has(key));
-    expect(Object.keys(PAGE_DRIVERS).sort()).toEqual([...rowKeys].sort());
+  it("every row that is not left has a page driver or a test elsewhere, and every driver has a row", () => {
+    expect(Object.keys(PAGE_DRIVERS).sort()).toEqual(DRIVEN.map(routeKey).sort());
   });
 });
 
-describe.each(MOVED.filter((row) => PAGE_DRIVERS[routeKey(row)]).map((row) => [routeKey(row), row] as const))(
+function shownDone(driver: PageDriver) {
+  if ("toast" in driver.done) {
+    expect(toastSuccess).toHaveBeenCalledWith(driver.done.toast);
+  } else {
+    expect(screen.queryByRole("dialog", { name: driver.done.dialogClosed })).not.toBeInTheDocument();
+  }
+}
+
+describe.each(DRIVEN.map((row) => [routeKey(row), row] as const))(
   "%s",
   (_key, row) => {
     const driver = PAGE_DRIVERS[routeKey(row)];
@@ -185,7 +204,28 @@ describe.each(MOVED.filter((row) => PAGE_DRIVERS[routeKey(row)]).map((row) => [r
       await driver.start();
       await waitFor(() => expect(removals).toBe(1));
       await waitFor(() => expect(reads).toBeGreaterThan(firstReads));
-      if (driver.bulk) await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(driver.bulk!.done));
+      await waitFor(() => shownDone(driver));
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored", async () => {
+      removalAnswer = driver.removal.ok;
+      storedAfter = true;
+      setUp(driver);
+      await waitFor(() => expect(reads).toBeGreaterThan(0));
+      const firstReads = reads;
+      hold();
+      await driver.start();
+      await waitFor(() => expect(removals).toBe(1));
+      await waitFor(() => shownDone(driver));
+      // The read the success started has arrived and is still unanswered.
+      await waitFor(() => expect(reads).toBeGreaterThan(firstReads));
+      // The user tries again on what the page now shows: the row's guard
+      // (removalRoutes.ts, repeatGuard) must leave nothing to send.
+      await driver.start(true);
+      releaseHeld();
+      await waitFor(() => expect(driver.shown()).toBe(true));
+      expect(removals).toBe(1);
       expect(toastError).not.toHaveBeenCalled();
     });
 
@@ -231,5 +271,38 @@ describe("a removal whose requests are out cannot be sent again (issue #1782)", 
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Deleted 1 device(s)"));
     expect(removals).toBe(1);
     expect(toastError).not.toHaveBeenCalled();
+  });
+});
+
+describe("a Reservations row whose action failed can be tried again (issue #1799)", () => {
+  it.each([
+    ["useReleaseReservation", "a 500"],
+    ["useCancelReservation", "a 409"],
+    ["useBulkReservationAction", "a 409"],
+  ] as const)("%s: after %s the row is unlocked and the action can be sent again", async (hook, _failure) => {
+    const driver = PAGE_DRIVERS[`pages/ReservationsPage.tsx#${hook}`];
+    removalAnswer = () =>
+      removals === 1
+        ? hook === "useReleaseReservation"
+          ? new HttpResponse("Internal Server Error", { status: 500 })
+          : HttpResponse.json({ detail: REFUSAL }, { status: 409 })
+        : driver.removal.ok();
+    setUp(driver);
+    await waitFor(() => expect(reads).toBeGreaterThan(0));
+    await driver.start();
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    // The list read the failure started has landed: the row is as it was.
+    const box = screen.getByRole("checkbox", { name: "Select reservation res-0001" });
+    await waitFor(() => expect(box).toBeEnabled());
+    if (hook === "useBulkReservationAction") {
+      // A refused row stays selected, so the bulk action is offered again.
+      expect(box).toBeChecked();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel selected" }));
+      const dialog = await screen.findByRole("dialog", { name: "Cancel Reservations" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel 1 reservation" }));
+    } else {
+      await driver.start();
+    }
+    await waitFor(() => expect(removals).toBe(2));
   });
 });

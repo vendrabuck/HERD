@@ -53,6 +53,10 @@ function inUseText(secret: SecretSummary, hypervisors: string[]): string {
  */
 export function SecretsPage() {
   const secretsQuery = useSecrets();
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = secretsQuery.isFetching;
   const state = loadState(secretsQuery, noAdminSecrets);
   const secrets = state === "loaded" ? adminSecrets(secretsQuery.data ?? []) : [];
 
@@ -152,7 +156,7 @@ export function SecretsPage() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {secrets.map((secret) => {
-                    const deleting = remove.isPending && remove.variables === secret.id;
+                    const rowBusy = (remove.isPending && remove.variables === secret.id) || listReading;
                     return (
                       <tr key={secret.id} className="hover:bg-gray-50">
                         <td className="px-4 py-3 font-mono text-xs text-gray-900">
@@ -169,7 +173,7 @@ export function SecretsPage() {
                             <button
                               type="button"
                               onClick={() => setEditTarget(secret)}
-                              disabled={deleting}
+                              disabled={rowBusy}
                               aria-label={`Edit secret ${secret.name}`}
                               className={`${ACTION_CLASS} text-blue-600 hover:text-blue-800`}
                             >
@@ -178,7 +182,7 @@ export function SecretsPage() {
                             <button
                               type="button"
                               onClick={() => setDeleteTarget(secret)}
-                              disabled={deleting}
+                              disabled={rowBusy}
                               aria-label={`Delete secret ${secret.name}`}
                               className={`${ACTION_CLASS} text-red-600 hover:text-red-800`}
                             >

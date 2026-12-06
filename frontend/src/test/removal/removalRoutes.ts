@@ -41,15 +41,31 @@ export interface RemovalRoute {
   why: string;
   /** For a bulk action: how each row's outcome is known. */
   perRow?: string;
-  /** What keeps a second request from going out while the first is out. */
+  /**
+   * What keeps a second request from going out: while the first is out, and
+   * after a success until the page shows what is stored (issue #1799, since
+   * no hook waits for its read). `removalPages.test.tsx` drives the repeat
+   * after a success for every row it drives.
+   */
   repeatGuard: string;
   status: "moved" | "already" | "left";
   /** For a `left` row: why it was not moved. */
   left?: string;
 }
 
-const CONFIRM_GUARD =
+const CONFIRM_WHILE_OUT =
   "ConfirmDialog: Confirm is disabled and ignores a repeat while the promise its handler returns is out, and the dialog closes when it settles, so a second request needs the row's control and Confirm again";
+
+const CONFIRM_GUARD = `${CONFIRM_WHILE_OUT}; after a success the row's control is disabled until the list read the removal starts lands (listReading)`;
+
+const LEAVES_GUARD =
+  "ConfirmDialog: Confirm is disabled and ignores a repeat while the promise its handler returns is out; after a success the page leaves for the list, so the control is gone";
+
+const TRANSFER_GUARD =
+  "TransferList renders Loading in place of its panes and arrows while either transfer request is out and, after a move, until the group's read lands (groupQuery.isFetching)";
+
+const RESERVATION_ROW_GUARD =
+  "the page locks the row from the moment its Cancel, Release, or bulk action is sent until a read shows the row changed (its status and latest write): its Cancel, Release, and checkbox are disabled, select-all passes it over, and a bulk action sends nothing for it; a failure unlocks it";
 
 export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
   {
@@ -79,7 +95,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/inventory/app/routers/device_groups.py delete_device_group_endpoint",
     rule: "4xx-or-503",
     why: "as on the Device Groups page",
-    repeatGuard: CONFIRM_GUARD,
+    repeatGuard: LEAVES_GUARD,
     status: "moved",
   },
   {
@@ -91,7 +107,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     why: "401, 403, 422, 404 (group) before any delete; every membership is deleted in one commit (bulk_remove_devices)",
     perRow:
       "one request and one commit for every row: a 200 answers removed and not_found counts, and any failure is all rows or none",
-    repeatGuard: "TransferList renders Loading in place of its buttons while either transfer request is out",
+    repeatGuard: TRANSFER_GUARD,
     status: "moved",
   },
   {
@@ -102,7 +118,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     rule: "4xx-or-503",
     why: "401, 403, 422, 404 (group) before any delete; one commit (bulk_remove_user_groups)",
     perRow: "one request and one commit for every row, as for the devices",
-    repeatGuard: "TransferList renders Loading in place of its buttons while either transfer request is out",
+    repeatGuard: TRANSFER_GUARD,
     status: "moved",
   },
   {
@@ -143,7 +159,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     rule: "4xx-or-503",
     why: "401, 403, 422, 404 (group) before any delete; one commit (bulk_remove_members)",
     perRow: "one request and one commit for every row: a 200 answers removed and not_found counts",
-    repeatGuard: "TransferList renders Loading in place of its buttons while either transfer request is out",
+    repeatGuard: TRANSFER_GUARD,
     status: "moved",
   },
   {
@@ -183,7 +199,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/inventory/app/routers/devices.py delete_device_by_id",
     rule: "4xx-or-503",
     why: "401, 403, 422, 404, then assert_device_deletable's 409 device_in_use or device_cabled and its fail-closed 503, all before the delete; one commit",
-    repeatGuard: CONFIRM_GUARD,
+    repeatGuard: LEAVES_GUARD,
     status: "moved",
   },
   {
@@ -206,7 +222,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     perRow:
       "each id has its own request and its own settled result (Promise.allSettled): fulfilled is deleted, a refusal deleted nothing, any other failure may have deleted it",
     repeatGuard:
-      "Delete Selected is disabled while the requests are out, and the handler ignores a repeat in the same task (bulkDeletingRef)",
+      "Delete Selected is disabled while the requests are out and, after them, until the list read they start lands (listReading), and the handler ignores a repeat in the same task (bulkDeletingRef)",
     status: "moved",
   },
   {
@@ -227,7 +243,8 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     rule: "4xx-or-503",
     why: "as for the single delete, per request",
     perRow: "each id has its own request and its own settled result (Promise.allSettled), folded by applySettled",
-    repeatGuard: "Delete selected is disabled while the bulk request is out, and the confirmation closes before it is sent",
+    repeatGuard:
+      "Delete selected is disabled while the bulk request is out and, after it, until the list read it starts lands (listReading); the confirmation closes before it is sent",
     status: "moved",
   },
   {
@@ -238,7 +255,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     rule: "4xx-or-503",
     why: "401, 422, 404 (not the caller's) before the status compare-and-swap; the device release and the fork archive after the commit are best effort and raise nothing; no 503 of its own",
     perRow: "each id has its own request and its own settled result (Promise.allSettled), folded by applySettled",
-    repeatGuard: "the bulk buttons are disabled while the bulk request is out, and the confirmation closes before it is sent",
+    repeatGuard: `the bulk buttons are disabled while the bulk request is out, and the confirmation closes before it is sent; ${RESERVATION_ROW_GUARD}`,
     status: "moved",
   },
   {
@@ -248,8 +265,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/reservations/app/routers/reservations.py cancel_reservation_by_id",
     rule: "4xx-or-503",
     why: "as for the bulk cancel; a cancel of a finished reservation answers 204 and changes nothing",
-    repeatGuard:
-      "the row's Cancel opens a confirmation and is disabled while its cancel is out; a repeated cancel answers 204, never a failure",
+    repeatGuard: `the row's Cancel opens a confirmation and is disabled while its cancel is out; ${RESERVATION_ROW_GUARD}`,
     status: "moved",
   },
   {
@@ -259,7 +275,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/reservations/app/routers/reservations.py release_reservation_early",
     rule: "4xx-or-503",
     why: "as for the bulk release; a release of a reservation that is not ACTIVE answers 200 and changes nothing",
-    repeatGuard: "the row's Release is disabled while its release is out; a repeated release answers 200, never a failure",
+    repeatGuard: `the row's Release is disabled while its release is out; ${RESERVATION_ROW_GUARD}`,
     status: "moved",
   },
   {
@@ -269,7 +285,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/reservations/app/routers/reservations.py cancel_reservation_by_id",
     rule: "4xx-or-503",
     why: "as on the Reservations page; the hook shows the outcome, so the modal shows what the page shows",
-    repeatGuard: "the modal's Cancel is disabled while its cancel is out; a repeated cancel answers 204",
+    repeatGuard: "the modal's Cancel is disabled while its cancel is out, and the modal closes on a success",
     status: "moved",
   },
   {
@@ -279,7 +295,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/reservations/app/routers/reservations.py release_reservation_early",
     rule: "4xx-or-503",
     why: "as on the Reservations page; the hook shows the outcome",
-    repeatGuard: "the modal's Release is disabled while its release is out; a repeated release answers 200",
+    repeatGuard: "the modal's Release is disabled while its release is out, and the modal closes on a success",
     status: "moved",
   },
   {
@@ -361,7 +377,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/inventory/app/routers/device_configs.py restore_config_version",
     rule: "4xx-or-503",
     why: "403, 404, 409 (another user's active reservation), 422 (schema) before the new version is written",
-    repeatGuard: CONFIRM_GUARD,
+    repeatGuard: CONFIRM_WHILE_OUT,
     status: "left",
     left: "a restore here appends a new config version and removes nothing; it belongs with the device configuration lane, not the list removals of issue #1782",
   },

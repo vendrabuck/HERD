@@ -94,6 +94,7 @@ function TopologyRow({
   selected,
   onToggleSelected,
   failure,
+  actionsDisabled,
 }: {
   topology: TopologyListItem;
   onDelete: (id: string) => void;
@@ -103,6 +104,8 @@ function TopologyRow({
   onToggleSelected: () => void;
   /** Set after a bulk delete refused this row: the server's reason, or null when unknown. */
   failure: string | null | undefined;
+  /** True while the list is read again: Clone and Delete act on what is stored, never on the old list. */
+  actionsDisabled: boolean;
 }) {
   const navigate = useNavigate();
   const created = new Date(topology.created_at).toLocaleDateString();
@@ -142,7 +145,8 @@ function TopologyRow({
               e.stopPropagation();
               onClone(topology);
             }}
-            className="text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50"
+            disabled={actionsDisabled}
+            className="text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50 disabled:opacity-50"
           >
             Clone
           </button>
@@ -152,8 +156,9 @@ function TopologyRow({
                 e.stopPropagation();
                 onDelete(topology.id);
               }}
+              disabled={actionsDisabled}
               aria-label={`Delete topology ${topology.name}`}
-              className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50"
+              className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 disabled:opacity-50"
             >
               Delete
             </button>
@@ -260,6 +265,11 @@ export function TopologyPage() {
     Object.keys(query).length > 0 ? query : undefined,
   );
   const { data } = topologiesQuery;
+  // A delete reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions and Delete selected are disabled until it
+  // lands: a topology the server already took is never acted on again from
+  // the old list.
+  const listReading = topologiesQuery.isFetching;
   const state = loadState(topologiesQuery, noItems);
   const topologies = data?.items;
   const total = data?.total ?? 0;
@@ -442,7 +452,7 @@ export function TopologyPage() {
                 <button
                   type="button"
                   onClick={() => setConfirmBulk(true)}
-                  disabled={bulkDelete.isPending || noneEligible}
+                  disabled={bulkDelete.isPending || listReading || noneEligible}
                   aria-describedby={noneEligible ? "bulk-delete-note" : undefined}
                   className="text-xs px-2.5 py-1.5 rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"
                 >
@@ -549,6 +559,7 @@ export function TopologyPage() {
                         selected={selectedIds.has(t.id)}
                         onToggleSelected={() => toggleRow(t.id)}
                         failure={failures.has(t.id) ? (failures.get(t.id) ?? null) : undefined}
+                        actionsDisabled={listReading}
                       />
                     ))}
                   </tbody>

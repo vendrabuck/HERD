@@ -125,16 +125,30 @@ function SortableHeader({ label, field, active, direction, onSort }: SortableHea
 
 const NO_SELECTION: ReadonlySet<string> = new Set();
 
+/** A row as it was read: an action the server took changes its status and its latest write. */
+function rowVersion(reservation: Reservation): string {
+  return `${reservation.status}|${reservation.updated_at ?? ""}`;
+}
+
 function ReservationRow({
   reservation,
   selected,
   onToggleSelected,
   onClick,
+  locked,
+  lock,
+  unlock,
 }: {
   reservation: Reservation;
   selected: boolean;
   onToggleSelected: () => void;
   onClick: () => void;
+  /** The row's Cancel or Release (or a bulk action on it) was sent and the row has not changed since. */
+  locked: boolean;
+  /** Lock the row for an action; false when it is already locked (a repeat in the same task). */
+  lock: () => boolean;
+  /** Unlock the row after a failed action, so it can be tried again. */
+  unlock: () => void;
 }) {
   const cancel = useCancelReservation();
   const release = useReleaseReservation();
@@ -157,6 +171,7 @@ function ReservationRow({
           type="checkbox"
           checked={selected}
           onChange={onToggleSelected}
+          disabled={locked}
           aria-label={`Select reservation ${shortId}`}
           className="h-4 w-4 rounded border-gray-300"
         />
@@ -217,7 +232,7 @@ function ReservationRow({
             {mayCancel && (
               <button
                 onClick={() => setConfirmCancelOpen(true)}
-                disabled={cancel.isPending}
+                disabled={cancel.isPending || locked}
                 aria-label={`Cancel reservation ${shortId}`}
                 className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 disabled:opacity-50"
               >
@@ -226,8 +241,11 @@ function ReservationRow({
             )}
             {mayRelease && (
               <button
-                onClick={() => release.mutate(reservation.id)}
-                disabled={release.isPending}
+                onClick={() => {
+                  if (!lock()) return;
+                  release.mutateAsync(reservation.id).catch(unlock);
+                }}
+                disabled={release.isPending || locked}
                 aria-label={`Release reservation ${shortId}`}
                 className="text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 disabled:opacity-50"
               >
@@ -245,7 +263,8 @@ function ReservationRow({
           destructive
           onConfirm={() => {
             setConfirmCancelOpen(false);
-            cancel.mutate(reservation.id);
+            if (!lock()) return;
+            cancel.mutateAsync(reservation.id).catch(unlock);
           }}
           onCancel={() => setConfirmCancelOpen(false)}
         />
@@ -426,6 +445,28 @@ export function ReservationsPage() {
   // good: merely reading them as empty would bring them back if the user
   // returned to the same page, sort, and toggle state.
   if (selection.key !== viewKey) setSelection({ key: viewKey, ids: NO_SELECTION });
+  // The rows whose Cancel or Release (one row's or a bulk one's) was sent, by
+  // the version each was read at (issue #1799). The hooks read the list again
+  // without waiting for that read, so until it shows the row changed, the
+  // row's actions and its checkbox are disabled, select-all passes it over,
+  // and a bulk action sends nothing for it: an action the server took is never
+  // sent again from the old row. A failed action unlocks its row so it can be
+  // tried again. The ref answers a repeat in the same task; the state renders
+  // the controls disabled.
+  const lockedRef = useRef(new Map<string, string>());
+  const [lockedRows, setLockedRows] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const isLocked = (r: Reservation) => lockedRows.get(r.id) === rowVersion(r);
+  const lockRows = (rows: readonly Reservation[]): Reservation[] => {
+    const fresh = rows.filter((r) => lockedRef.current.get(r.id) !== rowVersion(r));
+    fresh.forEach((r) => lockedRef.current.set(r.id, rowVersion(r)));
+    if (fresh.length > 0) setLockedRows(new Map(lockedRef.current));
+    return fresh;
+  };
+  const unlockRows = (ids: readonly string[]) => {
+    ids.forEach((id) => lockedRef.current.delete(id));
+    setLockedRows(new Map(lockedRef.current));
+  };
+
   const selectedIds = selection.key === viewKey ? selection.ids : NO_SELECTION;
   const selectedRows = (reservations ?? []).filter((r) => selectedIds.has(r.id));
   const pageCount = reservations?.length ?? 0;
@@ -439,7 +480,9 @@ export function ReservationsPage() {
     setSelectedIds(next);
   };
   const toggleAll = () =>
-    setSelectedIds(allSelected ? NO_SELECTION : new Set((reservations ?? []).map((r) => r.id)));
+    setSelectedIds(
+      allSelected ? NO_SELECTION : new Set((reservations ?? []).filter((r) => !isLocked(r)).map((r) => r.id)),
+    );
 
   const partitions = {
     cancel: partitionSelection("cancel", selectedRows, user),
@@ -448,7 +491,7 @@ export function ReservationsPage() {
 
   const runBulk = async (action: BulkAction) => {
     setConfirmAction(null);
-    const ids = partitions[action].eligible.map((r) => r.id);
+    const ids = lockRows(partitions[action].eligible).map((r) => r.id);
     if (ids.length === 0) return;
     let results: PromiseSettledResult<unknown>[];
     try {
@@ -457,6 +500,7 @@ export function ReservationsPage() {
       results = [];
     }
     const outcome = applySettled(selectedIds, ids, results, (err) => errorDetail(err, "") || null);
+    unlockRows([...outcome.failures.map((f) => f.id), ...outcome.unanswered]);
     setSelectedIds(outcome.remaining);
     toastBulkOutcome(summarizeOutcome(action, outcome), outcome);
   };
@@ -674,6 +718,9 @@ export function ReservationsPage() {
                     selected={selectedIds.has(res.id)}
                     onToggleSelected={() => toggleRow(res.id)}
                     onClick={() => setSelectedReservation(res)}
+                    locked={isLocked(res)}
+                    lock={() => lockRows([res]).length > 0}
+                    unlock={() => unlockRows([res.id])}
                   />
                 ))}
               </tbody>

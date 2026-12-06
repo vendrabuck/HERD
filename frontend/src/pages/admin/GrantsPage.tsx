@@ -41,6 +41,10 @@ export function GrantsPage() {
     skip,
     limit,
   );
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = grantsQuery.isFetching;
   const { data } = grantsQuery;
   const state = loadState(grantsQuery, noItems);
   const grants = data?.items ?? [];
@@ -258,7 +262,8 @@ export function GrantsPage() {
                       <td className="px-4 py-3">
                         <button
                           onClick={() => setDeleteId(grant.id)}
-                          className="text-xs text-red-600 hover:text-red-800"
+                          disabled={listReading}
+                          className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
                         >
                           Delete
                         </button>

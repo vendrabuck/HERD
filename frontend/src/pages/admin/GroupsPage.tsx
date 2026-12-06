@@ -17,6 +17,10 @@ export function GroupsPage() {
   const [skip, setSkip] = useState(0);
   const limit = 50;
   const groupsQuery = usePaginatedGroups(skip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = groupsQuery.isFetching;
   const { data } = groupsQuery;
   const state = loadState(groupsQuery, noItems);
   const groups = data?.items ?? [];
@@ -97,7 +101,8 @@ export function GroupsPage() {
                             e.stopPropagation();
                             setDeleteId(group.id);
                           }}
-                          className="text-xs text-red-600 hover:text-red-800"
+                          disabled={listReading}
+                          className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
                         >
                           Delete
                         </button>

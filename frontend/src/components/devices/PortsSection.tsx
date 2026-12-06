@@ -25,6 +25,10 @@ const DELETE_ANSWER_LOST_TEXT =
 
 export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
   const portsQuery = usePorts(deviceId);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // already took is never acted on again from the old list.
+  const listReading = portsQuery.isFetching;
   const { data: ports } = portsQuery;
   const portsState = loadState(portsQuery, noEntries);
   const portTemplatesQuery = useTemplates("port");
@@ -260,7 +264,8 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
                     <button
                       type="button"
                       onClick={() => setDeleteTarget(p)}
-                      className="text-red-500 hover:text-red-700"
+                      disabled={listReading}
+                      className="text-red-500 hover:text-red-700 disabled:opacity-50"
                     >
                       Delete
                     </button>
