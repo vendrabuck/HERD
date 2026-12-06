@@ -9,6 +9,14 @@ import {
   useUnreadCount,
   type Notification,
 } from "@/api/notifications";
+import { removalFailureText } from "@/lib/removalOutcome";
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the notification may have been deleted. Check the list before trying again.";
+const MARK_READ_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the notification may have been marked read. Check the list before trying again.";
+const MARK_ALL_READ_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the notifications may have been marked read. Check the list before trying again.";
 
 function formatRelative(iso: string): string {
   const then = new Date(iso).getTime();
@@ -27,6 +35,11 @@ export function NotificationBell() {
   const navigate = useNavigate();
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const [open, setOpen] = useState(false);
+  // The failure of the latest bell action, shown in the open panel. An action
+  // clears it when it starts and sets it when it fails, so it always belongs
+  // to the newest failure; closing the panel clears it. A failure that lands
+  // after the panel closed is shown when it opens again.
+  const [actionError, setActionError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const { data: unreadCount = 0 } = useUnreadCount(isAuthenticated);
   const { data: list, refetch: refetchList } = useNotifications({ limit: 20 }, isAuthenticated);
@@ -39,6 +52,7 @@ export function NotificationBell() {
     const onClick = (e: MouseEvent) => {
       if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
         setOpen(false);
+        setActionError(null);
       }
     };
     document.addEventListener("mousedown", onClick);
@@ -49,14 +63,43 @@ export function NotificationBell() {
     if (open) refetchList();
   }, [open, refetchList]);
 
+  // Every action is awaited through mutateAsync, so each call's own failure
+  // is caught (a mutate callback fires only for the latest call on a hook).
+  // The hooks read the list and the unread count again whatever the outcome.
+  const runAction = async (request: () => Promise<unknown>, lostText: string, fallback: string) => {
+    setActionError(null);
+    try {
+      await request();
+    } catch (err: unknown) {
+      setActionError(removalFailureText(err, lostText, fallback));
+    }
+  };
+
   const handleItemClick = (n: Notification) => {
     if (!n.read_at) {
-      markRead.mutate(n.id);
+      void runAction(
+        () => markRead.mutateAsync(n.id),
+        MARK_READ_ANSWER_LOST_TEXT,
+        "Failed to mark the notification read",
+      );
     }
   };
 
   const handleDelete = (id: string) => {
-    del.mutate(id);
+    void runAction(() => del.mutateAsync(id), DELETE_ANSWER_LOST_TEXT, "Failed to delete notification");
+  };
+
+  const handleMarkAllRead = () => {
+    void runAction(
+      () => markAll.mutateAsync(),
+      MARK_ALL_READ_ANSWER_LOST_TEXT,
+      "Failed to mark all notifications read",
+    );
+  };
+
+  const togglePanel = () => {
+    if (open) setActionError(null);
+    setOpen(!open);
   };
 
   if (!isAuthenticated) return null;
@@ -66,7 +109,7 @@ export function NotificationBell() {
       <button
         type="button"
         aria-label="Notifications"
-        onClick={() => setOpen((v) => !v)}
+        onClick={togglePanel}
         className="relative text-sm text-gray-400 hover:text-white px-2 py-1 rounded hover:bg-gray-700 transition-colors"
       >
         <span aria-hidden className="inline-block w-5 h-5 align-middle">
@@ -89,7 +132,7 @@ export function NotificationBell() {
               <button
                 type="button"
                 disabled={!unreadCount || markAll.isPending}
-                onClick={() => markAll.mutate()}
+                onClick={handleMarkAllRead}
                 className="text-xs text-gray-600 hover:text-gray-900 disabled:opacity-40"
               >
                 Mark all read
@@ -98,6 +141,7 @@ export function NotificationBell() {
                 type="button"
                 onClick={() => {
                   setOpen(false);
+                  setActionError(null);
                   navigate("/settings");
                 }}
                 className="text-xs text-gray-600 hover:text-gray-900"
@@ -106,6 +150,14 @@ export function NotificationBell() {
               </button>
             </div>
           </div>
+          {actionError && (
+            <p
+              role="alert"
+              className="px-4 py-2 text-xs text-red-700 bg-red-50 border-b border-red-100 break-words"
+            >
+              {actionError}
+            </p>
+          )}
           <div className="max-h-96 overflow-y-auto">
             {!list || list.items.length === 0 ? (
               <div className="p-6 text-center text-sm text-gray-500">

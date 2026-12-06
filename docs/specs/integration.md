@@ -1223,6 +1223,25 @@ kinds on the Settings page.
   notification preferences.` with Retry shows above them. \
   Enforced in: `frontend/src/pages/SettingsPage.tsx` (`SettingsPage`, `EVENT_LABELS`, `OUTBOUND_CHANNELS`, `handleSave`) \
   Pinned by: `frontend/src/test/pages/SettingsPage.test.tsx` (`shows a loading state then renders all event toggles`, `shows the failed event on by default and sends an opt-out explicitly`, `renders outbound channel toggles defaulting off`, `toggling and saving sends the new payload to the API`, `toasts an error when the save call fails`); `tests/e2e/test_settings_page.py` (`test_settings_event_toggle_round_trip`, `test_settings_email_channel_round_trip`, `test_settings_shows_failed_event_toggle_checked_by_default`); `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`Retry loads the stored preferences, not the defaults`, `a failed profile load shows its load error instead of loading forever`, `SettingsPage: preferences answered with HTML show the alert and no form or Save`, `SettingsPage: preferences answered with a JSON list show the alert and no form`, `keeps the record on screen and says the refresh failed, with Retry`)
+- **INTEG-UI-10.** A bell action (Delete, marking a notification read by clicking it, Mark
+  all read) that the server refuses or that gets no usable answer says so in the open
+  panel, in a `role="alert"` line under its header, and the list and the unread count are
+  read again whatever the outcome, so the bell shows what is stored. A refusal (a 4xx
+  that reaches the bell, or a 503) shows the server's text through `errorDetail`, else
+  `Failed to delete notification`, `Failed to mark the notification read`, or `Failed to
+  mark all notifications read`; any other failure (no answer, an unreadable one, a 500, a
+  gateway 502 or 504) says `No usable answer came back, so the notification may have been
+  deleted. Check the list before trying again.`, the same with `may have been marked
+  read.`, or `No usable answer came back, so the notifications may have been marked read.
+  Check the list before trying again.` (`removalFailureText`, the text
+  `toastRemovalFailure` shows on the list pages: each route answers its 4xx before any
+  change, and a 503 comes only from the gateway). An action clears the line when it
+  starts and sets it when it fails, so the line shows the newest failure, an earlier
+  action's included when it fails after a later one started; an action the server takes
+  shows none. Closing the panel (the bell button, a click outside, Settings) clears it; a
+  failure that lands while the panel is closed shows when it opens again (issue #1781). \
+  Enforced in: `frontend/src/components/NotificationBell.tsx` (`runAction`, `handleItemClick`, `handleDelete`, `handleMarkAllRead`, `togglePanel`, `DELETE_ANSWER_LOST_TEXT`, `MARK_READ_ANSWER_LOST_TEXT`, `MARK_ALL_READ_ANSWER_LOST_TEXT`); `frontend/src/api/notifications.ts` (`useMarkNotificationRead`, `useMarkAllNotificationsRead`, `useDeleteNotification`); `frontend/src/lib/removalOutcome.ts` (`removalFailureText`) \
+  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`%s refused with %s says so in the open bell, reads the list and the count again, and keeps what is stored`, `%s with no usable answer (%s) says it may have happened and shows what is stored after it`, `%s the server takes shows no error and reads the list and the count again`, `the next action clears the shown failure, and its own failure replaces it`, `closing the bell clears the failure, and one that lands while it is closed shows when it opens`, `an earlier action's failure is shown even when a later action started before it failed`)
 
 **Out of scope.** The header layout around the bell (`frontend/src/components/layout/AppLayout.tsx`).
 
