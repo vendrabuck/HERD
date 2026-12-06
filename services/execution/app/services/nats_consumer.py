@@ -518,8 +518,13 @@ def _build_recipe_context(
     relies on a retried create naming the same instance rather than leaking a
     duplicate. Every secret value is merged under HERD_secret_<key>, and all such
     keys are returned so the caller can list them in password_keys; they then
-    travel only in the context temp file, never the child environment.
+    travel only in the context temp file, never the child environment. The
+    metadata and the secret entries are built as two dicts, and the returned
+    context lists only the metadata's keys as `written`, so a secret entry is
+    never among them (issue #1785).
     """
+    from app.services.driver_sandbox import DriverContext
+
     context: dict = {}
     for section in template.get("sections", []):
         for field in section.get("fields", []):
@@ -528,18 +533,17 @@ def _build_recipe_context(
                 continue
             context[f"HERD_{key}"] = field.get("default")
 
-    context["HERD_hypervisor_endpoint"] = hypervisor.get("endpoint")
-    context["HERD_hypervisor_type"] = hypervisor.get("hypervisor_type")
-    context["HERD_request_id"] = str(request_id)
-    context["HERD_reservation_id"] = str(reservation_id)
-    context["HERD_user_id"] = str(user_id)
-
-    secret_keys: set[str] = set()
-    for key, value in (secret_data or {}).items():
-        ctx_key = f"HERD_secret_{key}"
-        context[ctx_key] = value
-        secret_keys.add(ctx_key)
-    return context, secret_keys
+    metadata = {
+        "HERD_hypervisor_endpoint": hypervisor.get("endpoint"),
+        "HERD_hypervisor_type": hypervisor.get("hypervisor_type"),
+        "HERD_request_id": str(request_id),
+        "HERD_reservation_id": str(reservation_id),
+        "HERD_user_id": str(user_id),
+    }
+    secrets = {f"HERD_secret_{key}": value for key, value in (secret_data or {}).items()}
+    context.update(metadata)
+    context.update(secrets)
+    return DriverContext(context, written=metadata), set(secrets)
 
 
 async def _run_recipe_step(

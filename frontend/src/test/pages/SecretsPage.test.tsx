@@ -1128,7 +1128,7 @@ describe("SecretsPage delete (OPS-SECRET-28)", () => {
     fireEvent.click(within(await screen.findByRole("dialog", { name: "Delete secret" })).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
     expect(errorToasts()[0].text).toBe(
-      'Secret "\u2068pve-root\u2069" was not deleted: the hypervisor "\u2068pve-01\u2069" uses it. Point each at another secret, or delete it, then try again.',
+      'Secret "\u2068pve-root\u2069" was not deleted: the hypervisor "\u2068pve-01\u2069" uses it. Point it at another secret, or delete it, then try again.',
     );
   });
 
