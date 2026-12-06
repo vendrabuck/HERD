@@ -31,8 +31,10 @@ The arguments are read from a file, never taken from the command line, for the
 same reason the context is: argv is readable by every process in the container.
 """
 
+import _thread
 import atexit
 import contextlib
+import errno
 import gc
 import importlib.util
 import json
@@ -53,6 +55,20 @@ import threading
 # of skipping the cleanup in silence.
 _threading_exit_hooks = threading._threading_atexits
 _run_atexit_callbacks = atexit._run_exitfuncs
+
+# The thread primitives `_thread_start_refused` uses, bound here, before any driver
+# code loads, so a driver that rebinds names in `threading` or `_thread` cannot
+# change what the probe starts.
+_start_probe_thread = _thread.start_new_thread
+_allocate_probe_lock = _thread.allocate_lock
+
+# How long `_thread_start_refused` waits for a probe thread that did start to finish.
+# It only releases a lock, so the wait ends at once unless the process is starved.
+_PROBE_WAIT_SECONDS = 5.0
+
+# How many exceptions `_limit_refusal_candidate` reads in one chain, the exception
+# itself included; a longer chain is read no further.
+_CHAIN_READ_MAX = 32
 
 # Make the runner's own directory importable, for `import _rlimits` below and
 # so loaded drivers can do `from driver_transcript import record_command`. The
@@ -109,7 +125,9 @@ def main():
 
     # Apply the POSIX resource caps the parent handed down BEFORE importing or
     # running any driver code, so a memory- or CPU-abusing driver is still bound
-    # by RLIMIT_AS/RLIMIT_CPU/RLIMIT_NOFILE/RLIMIT_NPROC. These were historically
+    # by RLIMIT_AS/RLIMIT_CPU/RLIMIT_NOFILE, and by RLIMIT_NPROC when it is set
+    # (off by default; the container's process limit bounds the processes and
+    # threads instead, issue #1747). These were historically
     # applied via subprocess preexec_fn, but CPython documents preexec_fn as not
     # thread-safe (the child runs Python between fork and exec and can deadlock
     # on a lock held by another thread at fork time). Driver execution now runs
@@ -228,12 +246,80 @@ def _write_answer(answer_fd: int, data: bytes) -> None:
 FAILURE_ANSWER_MARKER = "#driver-raised "
 
 
-def _failure_answer(exc: BaseException) -> bytes:
+def _limit_refusal_candidate(exc: BaseException) -> bool:
+    """Whether `exc`, or an exception it was raised from or while handling, is of
+    the kind a limit on starting a thread or a process raises (issue #1747).
+
+    Two kinds, told apart by class and errno, never by the message: exactly
+    `RuntimeError` (what `threading.Thread.start` and `_thread.start_new_thread`
+    raise when the thread cannot be created; it carries no errno), and an
+    `OSError` whose errno is EAGAIN (`BlockingIOError`, what `os.fork`,
+    `subprocess`, and `os.posix_spawn` raise when the process cannot be
+    created). Each kind is raised for other reasons as well (a `RuntimeError` a
+    driver raises itself, EAGAIN from a non-blocking socket), so a candidate is
+    only recorded as a refusal when `_thread_start_refused` confirms it. The
+    chain is read through `__cause__` and `__context__`, each exception once, at
+    most `_CHAIN_READ_MAX` of them.
+    """
+    pending = [exc]
+    seen: set[int] = set()
+    while pending and len(seen) < _CHAIN_READ_MAX:
+        current = pending.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if type(current) is RuntimeError:
+            return True
+        if isinstance(current, OSError) and current.errno == errno.EAGAIN:
+            return True
+        pending.extend((current.__cause__, current.__context__))
+    return False
+
+
+def _thread_start_refused() -> bool:
+    """Whether this process is refused a new thread right now (issue #1747).
+
+    Starts one thread that only releases a lock, and answers True when the start
+    raises `RuntimeError`. Every limit that refuses a thread refuses this one:
+    the container's process limit (a cgroup `pids.max`), `RLIMIT_NPROC`, and an
+    address space too full for a thread's stack (`RLIMIT_AS`). A probe thread
+    that starts is waited for, at most `_PROBE_WAIT_SECONDS`. Any other failure
+    of the probe answers False.
+    """
+    done = _allocate_probe_lock()
+    done.acquire()
+    try:
+        _start_probe_thread(done.release, ())
+    except RuntimeError:
+        return True
+    except BaseException:
+        return False
+    done.acquire(timeout=_PROBE_WAIT_SECONDS)
+    return False
+
+
+def _refused_by_a_limit(exc: BaseException) -> bool:
+    """Whether the driver's raise `exc` is a limit refusing a thread or a process.
+
+    A candidate (`_limit_refusal_candidate`) that the probe confirms: called while
+    the driver's threads and the processes it started still run, so a driver that
+    filled the limit still fills it when the probe starts. Not recognized: a
+    driver that caught the refusal and raised something else without chaining
+    it, or returned, or exited; a refusal whose cause had passed by the probe (a
+    host-wide `RLIMIT_NPROC` count that dropped in between); and an exception
+    group, whose members are not read.
+    """
+    return _limit_refusal_candidate(exc) and _thread_start_refused()
+
+
+def _failure_answer(exc: BaseException, limit_refused: bool = False) -> bytes:
     """The failure answer for `exc` (issue #840), as the bytes to write.
 
     `FAILURE_ANSWER_MARKER`, then one JSON object,
     `{"exception_class": ..., "message": ...}`, then a newline, written to the
-    answer channel in place of an answer (`_entry`). The class is the
+    answer channel in place of an answer (`_entry`). With `limit_refused`, the
+    object also carries `"limit_refused": true` (issue #1747), and the parent
+    records the fixed `driver_sandbox.LIMIT_REFUSED_ERROR` for it. The class is the
     exception's `__name__` as written; the parent decides whether a run records
     it (`driver_sandbox.is_recordable_class_name`), and does not depend on the
     runner for that. The JSON escapes every character outside ASCII,
@@ -262,7 +348,10 @@ def _failure_answer(exc: BaseException) -> bytes:
     message = ""
     with contextlib.suppress(BaseException):
         message = str(exc)
-    document = json.dumps({"exception_class": type(exc).__name__, "message": message})
+    answer = {"exception_class": type(exc).__name__, "message": message}
+    if limit_refused:
+        answer["limit_refused"] = True
+    document = json.dumps(answer)
     return (FAILURE_ANSWER_MARKER + document + "\n").encode("utf-8")
 
 
@@ -361,7 +450,9 @@ def _entry() -> None:
       that closes descriptors, say); the parent judges the status before the
       answer.
     - The driver raised (any exception, `BaseException` included, except
-      `SystemExit`): the failure answer is built, `_wind_down` runs, then the
+      `SystemExit`): the failure answer is built, marked when a limit refused
+      the driver a thread or a process (`_refused_by_a_limit`, judged while the
+      driver's threads and processes still run), `_wind_down` runs, then the
       failure answer is written whole to the answer channel and the descriptor
       closed, then status 1. The wind-down goes first so the exit callbacks
       run before anything is written, as on the other endings. A driver
@@ -397,7 +488,10 @@ def _entry() -> None:
             except SystemExit as exc:
                 status = _exit_status(exc)
             except BaseException as exc:
-                failure = _failure_answer(exc)
+                limit_refused = False
+                with contextlib.suppress(BaseException):
+                    limit_refused = _refused_by_a_limit(exc)
+                failure = _failure_answer(exc, limit_refused)
             else:
                 _write_answer(answer_fd, answer)
                 status = 0

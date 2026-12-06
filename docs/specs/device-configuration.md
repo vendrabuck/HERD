@@ -1413,7 +1413,31 @@ the child entry point `services/execution/app/services/_runner.py`;
 - **CFG-SBX-4.** The child applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, and
   `RLIMIT_NPROC` from the `DRIVER_RLIMIT_*` settings as both soft and hard limits before
   it imports the driver; 0 leaves a limit off, and a limit that cannot be set is
-  skipped. No package file runs before the limits (issue #1180): the child starts in
+  skipped. `RLIMIT_NPROC` is 0, off, by default (issue #1747): the kernel counts it per
+  real user id across the whole host (every process and thread of the service's uid, in
+  every container that shares the host's user namespace and in any host login with the
+  same numeric uid), never per child or per container, so a set value fails every
+  driver that starts a thread or a process once load anywhere on the host reaches it.
+  The bound on processes and threads is the execution container's cgroup process limit
+  instead, compose `pids_limit: ${EXECUTION_PIDS_LIMIT:-1024}` in `docker-compose.yml`,
+  which every compose combination the Makefile runs renders on `execution`: the kernel
+  counts every process and thread in that one container, the service's own and every
+  driver child's, so a driver that starts them without bound is refused at the limit
+  and load elsewhere on the host never counts. The default's sizing: the service's
+  own threads (the main thread, asyncio's default pool of at most 32, anyio's pool of
+  at most 40, a reloader in development: 80), the health check and a pip install (8),
+  and 32 driver calls at once (the default pool runs every call), each its exit
+  watcher thread, its child, and 14 threads or processes of its own (32 x 16 = 512):
+  600, with 424 to spare. Limits: the container's limit binds the service as well, so
+  while a runaway driver holds the container at it the service cannot start a thread or
+  a process (another driver call, the container's health check) until that call ends
+  and its group is killed (CFG-SBX-5), and a process that left the group holds its
+  share until the container restarts; threads already running, `/health` on the event
+  loop included, keep answering. The daemon applies it only where the cgroup `pids`
+  controller is available to it (cgroup v1 or v2, rootless only on cgroup v2 with
+  systemd); elsewhere it drops the limit with a warning and `DRIVER_RLIMIT_NPROC`,
+  under a uid of the service's own, is the only bound.
+  No package file runs before the limits (issue #1180): the child starts in
   isolated mode (`-I -B`), so the package directory is not on `sys.path` at interpreter
   start and a package `sitecustomize.py` is never imported, and `_runner.py` puts the
   package directory and then `_deps` (when it exists) on `sys.path` only after
@@ -1426,8 +1450,8 @@ the child entry point `services/execution/app/services/_runner.py`;
   The order is load-bearing: `_rlimits` imports `resource` lazily, inside
   `apply_rlimits`, so a package `resource.py` on the path before the caps would make
   that import fail and leave every limit off; it never runs. \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`_rlimit_pairs`, `execute_driver_method`); `services/execution/app/services/_rlimits.py` (`apply_rlimits`); `services/execution/app/services/_runner.py` (`main`, `_put_package_on_path`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox_edges.py` (`test_rlimit_pairs_reads_settings_live`, `test_apply_rlimits_applies_each_positive_limit`, `test_apply_rlimits_skips_unknown_limit_name`, `test_apply_rlimits_swallows_setrlimit_error`, `test_execute_passes_rlimit_policy_to_child_env`); `services/execution/tests/test_sandbox_isolation.py` (`test_memory_limit_kills_driver`, `test_cpu_limit_kills_driver`, `test_the_shipped_limits_reach_the_child`, `test_package_sitecustomize_never_runs_in_the_child`, `test_package_json_module_never_replaces_the_standard_library`, `test_package_module_the_driver_imports_runs_under_the_caps`, `test_child_is_isolated_and_resolves_runner_then_package_then_deps`, `test_checked_in_mock_l1_driver_still_runs_in_the_isolated_child`, `test_package_resource_module_cannot_switch_the_caps_off`); `services/execution/tests/test_runner.py` (`test_put_package_on_path_inserts_package_right_after_the_runner_dir`, `test_put_package_on_path_adds_deps_after_the_package`)
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`_rlimit_pairs`, `execute_driver_method`); `services/execution/app/services/_rlimits.py` (`apply_rlimits`); `services/execution/app/services/_runner.py` (`main`, `_put_package_on_path`); `services/execution/app/config.py` (`driver_rlimit_nproc`); `docker-compose.yml` (`execution`, `pids_limit`) \
+  Pinned by: `services/execution/tests/test_driver_sandbox_edges.py` (`test_rlimit_pairs_reads_settings_live`, `test_apply_rlimits_applies_each_positive_limit`, `test_apply_rlimits_skips_unknown_limit_name`, `test_apply_rlimits_swallows_setrlimit_error`, `test_execute_passes_rlimit_policy_to_child_env`); `services/execution/tests/test_driver_process_limit.py` (`test_a_driver_that_starts_threads_and_processes_succeeds_under_the_shipped_settings`); `tests/unit/test_compose_pids_limit.py` (`test_execution_carries_the_process_limit_knob`, `test_no_other_compose_file_sets_a_process_limit`, `test_every_combination_renders_the_default_limit_on_execution_alone`, `test_the_knob_moves_the_rendered_limit`, `test_the_docs_and_env_example_state_the_compose_default`); `tests/integration/test_driver_process_limit.py` (`test_a_driver_that_forks_without_bound_stops_at_the_container_limit`); `services/execution/tests/test_sandbox_isolation.py` (`test_memory_limit_kills_driver`, `test_cpu_limit_kills_driver`, `test_the_shipped_limits_reach_the_child`, `test_a_set_process_limit_reaches_the_child`, `test_package_sitecustomize_never_runs_in_the_child`, `test_package_json_module_never_replaces_the_standard_library`, `test_package_module_the_driver_imports_runs_under_the_caps`, `test_child_is_isolated_and_resolves_runner_then_package_then_deps`, `test_checked_in_mock_l1_driver_still_runs_in_the_isolated_child`, `test_package_resource_module_cannot_switch_the_caps_off`); `services/execution/tests/test_runner.py` (`test_put_package_on_path_inserts_package_right_after_the_runner_dir`, `test_put_package_on_path_adds_deps_after_the_package`)
 - **CFG-SBX-5.** Unless the caller passes a timeout, `status` gets
   `STATUS_CHECK_TIMEOUT_SECONDS` (10) and every other action `EXECUTION_TIMEOUT_SECONDS`
   (30); a child that has not exited, or whose stdout or stderr is still open, then is
@@ -1583,6 +1607,31 @@ the child entry point `services/execution/app/services/_runner.py`;
   [DRIVERS.md](../DRIVERS.md), "Execution sandbox". \
   Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`) \
   Pinned by: none
+- **CFG-SBX-10.** A driver call that raised because a limit refused it a thread or a
+  process fails with the fixed `driver could not start a thread or process: a limit
+  refused it (EXECUTION_PIDS_LIMIT, DRIVER_RLIMIT_NPROC, DRIVER_RLIMIT_AS_BYTES)`
+  (`LIMIT_REFUSED_ERROR`) in place of `driver raised <ClassName>` (issue #1747); the
+  class and the message still reach the caller for the log only, as for any raise
+  (CFG-SBX-7), and a class name that is not recorded still records
+  `UNRECORDED_CLASS_NAME_ERROR`. The runner decides it while it handles the raise,
+  before the wind-down, so the driver's threads and the processes it started still
+  run: the raise, or an exception it was raised from or while handling
+  (`__cause__`, `__context__`, at most 32 read), is exactly `RuntimeError` (a thread
+  start that failed; it carries no errno) or an `OSError` whose errno is EAGAIN (a
+  fork or spawn that failed), and the runner then cannot start one thread itself. The
+  message is never read. It marks the failure answer `"limit_refused": true`, and the
+  parent counts the mark only when it is that JSON `true`. The probe is refused by the
+  container's process limit, a set `RLIMIT_NPROC`, and an address space too full for a
+  thread's stack (`RLIMIT_AS`), so the text names all three settings. Not recognized:
+  a driver that catches the refusal and returns, exits, or raises without chaining it
+  (it is recorded by what it did); a refusal whose cause passed before the probe (a
+  host-wide `RLIMIT_NPROC` count that dropped in between); an exception group, whose
+  members are not read; and a refusal in the service itself (the spawn of the child or
+  of its exit watcher), which raises out of `execute_driver_method` and is recorded by
+  its class name (CFG-SBX-7's callers). A driver that writes its own failure answer
+  with the mark records the fixed text, as it states its own answer. \
+  Enforced in: `services/execution/app/services/_runner.py` (`_limit_refusal_candidate`, `_thread_start_refused`, `_refused_by_a_limit`, `_failure_answer`, `_entry`); `services/execution/app/services/driver_sandbox.py` (`LIMIT_REFUSED_ERROR`, `_parse_failure_answer`, `execute_driver_method`) \
+  Pinned by: `services/execution/tests/test_driver_process_limit.py` (`test_a_candidate_is_told_by_class_and_errno_never_by_the_message`, `test_a_candidate_is_found_through_the_chain`, `test_a_chain_that_loops_ends_and_one_past_the_bound_is_not_read`, `test_the_probe_answers_false_when_a_thread_starts`, `test_the_probe_answers_true_only_when_the_start_raises_runtime_error`, `test_the_probe_runs_only_for_a_candidate`, `test_the_failure_answer_is_marked_only_for_a_refusal`, `test_a_marked_failure_answer_records_the_fixed_text`, `test_only_a_true_mark_counts`, `test_a_class_name_not_recorded_wins_over_the_mark`, `test_the_fixed_text_names_every_setting_that_sets_such_a_limit`, `test_a_start_the_process_limit_refuses_records_the_fixed_text`, `test_a_refusal_the_driver_wraps_still_records_the_fixed_text`, `test_another_raise_under_the_limit_keeps_its_class_name`, `test_a_raise_of_the_same_kind_with_room_to_start_is_not_a_refusal`, `test_limit_a_driver_that_swallows_the_refusal_is_recorded_by_its_own_answer`, `test_the_run_stores_the_fixed_text_and_no_driver_text`); `tests/integration/test_driver_process_limit.py` (`test_a_driver_that_forks_without_bound_stops_at_the_container_limit`)
 
 **Out of scope.** The wiring consumer's in-line retries around the sandbox
 (`provisioning-and-wiring.md`, WIRE-DRIVER-2) and the recipe timeout
@@ -1761,7 +1810,8 @@ The calls other services make to this area are section 7 and, for ai-orchestrato
 | `INTERNAL_API_TOKEN` (both) | empty | Inventory: empty fails every internal-token call closed (CFG-AUTH-4, CFG-SCHED-5, CFG-JOB-4). Execution: empty answers 500 on its internal routes (CFG-EXEC-6) |
 | `EXECUTION_TIMEOUT_SECONDS` (execution) | `30` | Timeout of every non-`status` driver call (CFG-SBX-5) |
 | `STATUS_CHECK_TIMEOUT_SECONDS` (execution) | `10` | Timeout of `status` and of schema extraction (CFG-SBX-5, CFG-SCHEMA-11) |
-| `DRIVER_RLIMIT_AS_BYTES`, `DRIVER_RLIMIT_CPU_SECONDS`, `DRIVER_RLIMIT_NOFILE`, `DRIVER_RLIMIT_NPROC` (execution) | `268435456`, `60`, `256`, `1024` | The child's resource limits; 0 turns one off (CFG-SBX-4) |
+| `DRIVER_RLIMIT_AS_BYTES`, `DRIVER_RLIMIT_CPU_SECONDS`, `DRIVER_RLIMIT_NOFILE`, `DRIVER_RLIMIT_NPROC` (execution) | `268435456`, `60`, `256`, `0` | The child's resource limits; 0 turns one off; `RLIMIT_NPROC` counts the uid's tasks across the whole host (CFG-SBX-4) |
+| `EXECUTION_PIDS_LIMIT` (compose, `execution`) | `1024` | The execution container's process limit, compose `pids_limit`, counted for that container alone (CFG-SBX-4) |
 | `ALLOW_DRIVER_PIP_INSTALL` (execution) | `false` | Installs a package's `requirements.txt` at run time (CFG-SBX-8) |
 | `DRIVER_CACHE_PATH` (execution) | `/data/driver-cache` | Where packages are extracted (CFG-LOAD-3) |
 | `VALIDATE_PACKAGE_MAX_BYTES` (execution) | `10485760` | Largest package the validator decodes (CFG-VAL-2) |
@@ -1886,6 +1936,15 @@ None at present. (#1279 is resolved by CFG-LOAD-3.)
   `services/execution/app/services/driver_loader.py`) bounds the extracted size by a sum of
   `member.size`, which a pax-header flood passes; left as is at the #1195 triage because
   driver packages are admin-uploaded trusted code and the loop-blocking limit is documented.
+- The execution container's process limit binds the service too: while a runaway driver
+  holds the container at `EXECUTION_PIDS_LIMIT`, the service starts no thread or process
+  until that call ends, and a process the driver put in a session of its own keeps its
+  share until the container restarts. A Docker daemon without the cgroup `pids`
+  controller (rootless Docker on cgroup v1, or without systemd) drops the limit with a
+  warning, which leaves no process bound unless `DRIVER_RLIMIT_NPROC` is set (CFG-SBX-4).
+- A limit's refusal is recognized only when the driver lets the error, or one chained
+  to it, end the call, and only while the limit still refuses the runner's probe
+  (CFG-SBX-10).
 
 ### Rules with no test
 

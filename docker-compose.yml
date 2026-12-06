@@ -829,7 +829,7 @@ services:
       DRIVER_RLIMIT_AS_BYTES: ${DRIVER_RLIMIT_AS_BYTES:-268435456}
       DRIVER_RLIMIT_CPU_SECONDS: ${DRIVER_RLIMIT_CPU_SECONDS:-60}
       DRIVER_RLIMIT_NOFILE: ${DRIVER_RLIMIT_NOFILE:-256}
-      DRIVER_RLIMIT_NPROC: ${DRIVER_RLIMIT_NPROC:-1024}
+      DRIVER_RLIMIT_NPROC: ${DRIVER_RLIMIT_NPROC:-0}
       ALLOW_DRIVER_PIP_INSTALL: ${ALLOW_DRIVER_PIP_INSTALL:-false}
       HEALTH_POLL_SCHEDULER_ENABLED: ${HEALTH_POLL_SCHEDULER_ENABLED:-true}
       HEALTH_POLL_SCHEDULER_TICK_SECONDS: ${HEALTH_POLL_SCHEDULER_TICK_SECONDS:-30}
@@ -865,6 +865,15 @@ services:
       - "traefik.http.routers.execution.middlewares=execution-strip"
     networks:
       - herd-net
+    # Issue #1747 (docs/specs/device-configuration.md, CFG-SBX-4): the kernel counts
+    # this limit for this container alone, every process and thread in it, the driver
+    # children included, so a runaway driver stops here and cannot exhaust the host's
+    # process table. Sizing: the service's own threads (the main thread, asyncio's
+    # default pool of at most 32, anyio's pool of at most 40, a reloader in dev: 80),
+    # the health check and a pip install (8), and 32 driver calls at once (the
+    # default pool runs every call), each its exit watcher thread, its child, and 14
+    # threads or processes of its own (32 x 16 = 512): 600, with 424 to spare.
+    pids_limit: ${EXECUTION_PIDS_LIMIT:-1024}
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]

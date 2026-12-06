@@ -1756,8 +1756,8 @@ def _cleanup(record_path: str) -> None:
 @pytest.fixture
 def group_run(tmp_path):
     """(driver dir, context for a mode, record path); cleans up after the test. The
-    drivers fork: conftest's `_sandbox_nproc_unlimited` keeps the host-wide RLIMIT_NPROC
-    count out of these tests."""
+    drivers fork, which the shipped settings allow whatever the host's process count:
+    RLIMIT_NPROC is off by default (issue #1747)."""
     driver_dir = _make_driver_dir(GROUP_DRIVER)
     record_path = str(tmp_path / "record.json")
 

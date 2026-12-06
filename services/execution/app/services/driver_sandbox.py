@@ -45,6 +45,16 @@ ANSWER_UNPARSABLE_ERROR = "driver process exited 0 with an answer that is not JS
 # recorded (CFG-SBX-7): fixed text, in place of `driver raised <ClassName>`.
 UNRECORDED_CLASS_NAME_ERROR = "driver raised an exception whose class name is not recorded"
 
+# The stored error of a driver call that raised because a limit refused it a thread or
+# a process (CFG-SBX-10, issue #1747): fixed text, in place of `driver raised
+# <ClassName>`, naming the settings that set those limits. The runner marks the
+# failure answer (`_runner._refused_by_a_limit`); the class and the message still go
+# to the caller for the log only, as for any raise.
+LIMIT_REFUSED_ERROR = (
+    "driver could not start a thread or process: a limit refused it "
+    "(EXECUTION_PIDS_LIMIT, DRIVER_RLIMIT_NPROC, DRIVER_RLIMIT_AS_BYTES)"
+)
+
 # The longest class name a run records (CFG-SBX-7).
 RECORDED_CLASS_NAME_MAX_CHARS = 128
 
@@ -309,7 +319,11 @@ def _rlimit_pairs() -> list[tuple[str, int]]:
     unlimited (the child skips it). This is the single source of which limits
     the sandbox enforces and their values: RLIMIT_AS (address space, prevents
     OOM-bomb drivers), RLIMIT_CPU (seconds, prevents infinite loops),
-    RLIMIT_NOFILE (open files), RLIMIT_NPROC (processes, prevents fork-bombs).
+    RLIMIT_NOFILE (open files), RLIMIT_NPROC (processes and threads; 0, off, by
+    default). RLIMIT_NPROC counts every process and thread of the service's uid
+    on the whole host, not only this child's, so it is off by default; the
+    execution container's process limit (compose `pids_limit`,
+    EXECUTION_PIDS_LIMIT) is the default bound on a runaway driver (issue #1747).
     The child applies them generically, so the policy is not duplicated there.
 
     The caps are applied inside the child rather than via subprocess preexec_fn:
@@ -456,7 +470,9 @@ def execute_driver_method(
         #840), two extra keys are present: exception_class (str, e.g.
         "AttributeError") and exception_message (str, the raw exception
         text). `error` is then already the safe, class-name-only string
-        (f"driver raised {exception_class}"); exception_message is for the
+        (f"driver raised {exception_class}"), or the fixed LIMIT_REFUSED_ERROR
+        when the runner found that a limit refused the driver a thread or a
+        process (CFG-SBX-10); exception_message is for the
         caller to LOG ONLY, since it can carry hosts, paths, or
         credential-adjacent text, and must never be stored on a row or
         returned to an API caller. A raise whose class name
@@ -614,11 +630,16 @@ def execute_driver_method(
             # message is returned, so no caller stores or logs them. Any other
             # status, or a stdout that is not one whole failure answer, is
             # judged below.
-            parsed_exception = (
-                _parse_driver_exception(result.stdout) if result.returncode in (0, 1) else None
+            # A failure answer the runner marked `limit_refused` (a limit refused
+            # the driver a thread or a process, CFG-SBX-10) records the fixed
+            # LIMIT_REFUSED_ERROR in place of the class name, and keeps the class
+            # and the message for the log like any other raise.
+            failure_answer = (
+                _parse_failure_answer(result.stdout) if result.returncode in (0, 1) else None
             )
-            if parsed_exception is not None:
-                exception_class, exception_message = parsed_exception
+            if failure_answer is not None:
+                exception_class = failure_answer["exception_class"]
+                exception_message = failure_answer["message"]
                 if not is_recordable_class_name(exception_class):
                     return {
                         "success": False,
@@ -630,7 +651,11 @@ def execute_driver_method(
                 return {
                     "success": False,
                     "output": None,
-                    "error": driver_raised_text(exception_class),
+                    "error": (
+                        LIMIT_REFUSED_ERROR
+                        if failure_answer.get("limit_refused") is True
+                        else driver_raised_text(exception_class)
+                    ),
                     "exception_class": exception_class,
                     "exception_message": exception_message,
                     "duration_ms": elapsed_ms,
@@ -777,17 +802,28 @@ def is_recordable_class_name(name: str) -> bool:
 
 
 def _parse_driver_exception(stdout: str | None) -> tuple[str, str] | None:
+    """(exception_class, message) of `_parse_failure_answer`, or None."""
+    answer = _parse_failure_answer(stdout)
+    if answer is None:
+        return None
+    return answer["exception_class"], answer["message"]
+
+
+def _parse_failure_answer(stdout: str | None) -> dict | None:
     """Parse _runner.py's failure answer (issue #840).
 
     When the driver raises, the runner writes its failure answer to the answer
     channel, the child's stdout, and exits 1 (`_runner._entry`):
     FAILURE_ANSWER_MARKER, then one JSON object
-    `{"exception_class": ..., "message": ...}`, then a newline. Returns
-    (exception_class, message) when the whole of `stdout`, JSON whitespace (space,
-    tab, carriage return, newline) around it allowed, is the marker followed by
-    one JSON object whose `exception_class` and `message` are strings; returns
-    None for anything else (empty, no marker, not JSON after it, more than one
-    document, any other value, any other whitespace character around it). The
+    `{"exception_class": ..., "message": ...}` (plus `"limit_refused": true`
+    when a limit refused the driver a thread or a process, CFG-SBX-10), then a
+    newline. When the whole of `stdout`, JSON whitespace (space, tab, carriage
+    return, newline) around it allowed, is the marker followed by one JSON
+    object whose `exception_class` and `message` are strings, returns that
+    object as parsed (the caller counts `limit_refused` only when it is
+    `true`); returns None for anything else (empty, no marker, not JSON after
+    it, more than one document, any other value, any other whitespace character
+    around it). The
     class name is returned as written; `execute_driver_method` records it only
     when `is_recordable_class_name` accepts it.
 
@@ -813,7 +849,7 @@ def _parse_driver_exception(stdout: str | None) -> tuple[str, str] | None:
     message = parsed.get("message")
     if not isinstance(exception_class, str) or not isinstance(message, str):
         return None
-    return exception_class, message
+    return parsed
 
 
 def _read_transcript(path: str | None) -> list[dict]:

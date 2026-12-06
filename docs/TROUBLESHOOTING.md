@@ -500,6 +500,10 @@ The driver `name` is already taken. Pick a different name; names are unique.
 
 The driver method took longer than the configured timeout (`execution_timeout_seconds`, default 30s for non-status methods; `status_check_timeout_seconds` for status). Either optimize the driver or raise the timeout.
 
+### Execution run status `FAILED` with `driver could not start a thread or process: a limit refused it`
+
+The driver tried to start a thread or a process and a limit refused it (issue #1747). Three limits can: the execution container's process limit (`EXECUTION_PIDS_LIMIT`, 1024 processes and threads for the whole container by default), `DRIVER_RLIMIT_NPROC` when it is set (off by default; it counts every process and thread of the service's uid on the whole host, other stacks and host logins included), and an address space too full for a new thread's stack (`DRIVER_RLIMIT_AS_BYTES`). Check, in that order: `docker stats --no-stream` for the execution container's PIDs (near the limit means many driver calls at once, or one driver that starts processes or threads without stopping; the service's log names the run and the driver's own error in its `Driver call raised` line); whether `.env` sets `DRIVER_RLIMIT_NPROC` (unset it, or raise it above everything that uid runs on the host); and whether the driver loads large libraries (raise `DRIVER_RLIMIT_AS_BYTES`). Raise `EXECUTION_PIDS_LIMIT` only for drivers that legitimately start many threads, then `docker compose up -d execution` to apply it. A driver that catches the refusal itself shows its own error instead of this text.
+
 ### Execution run status `FAILED` with `Driver class not found`
 
 The driver package validation failed. Confirm `driver.py` exists in the package root and defines `Driver` with a plain top-level `class Driver` statement that provides the required methods for its connection type (the check parses `driver.py`; it does not import it). See [DRIVERS.md](DRIVERS.md), "Package structure".

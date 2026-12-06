@@ -657,10 +657,25 @@ Driver code runs in a separate subprocess with these limits enforced:
     raised or set to 0.
   - CPU time (`RLIMIT_CPU`): 60 seconds default (`DRIVER_RLIMIT_CPU_SECONDS`).
   - Open files (`RLIMIT_NOFILE`): 256 default (`DRIVER_RLIMIT_NOFILE`).
-  - Processes (`RLIMIT_NPROC`): 1024 default (`DRIVER_RLIMIT_NPROC`). This is a
-    per-UID ceiling that counts every thread the service user already holds
-    container-wide, not just this child, so SSH/threaded drivers (netmiko,
-    paramiko) need the headroom; it still guards against a runaway fork bomb.
+  - Processes (`RLIMIT_NPROC`): off by default (`DRIVER_RLIMIT_NPROC`, 0). The kernel
+    counts it per user id across the whole host (every process and thread of the
+    service's uid, in every container and host login that shares it), not for this
+    child alone, so a set value fails threaded drivers (netmiko, paramiko) whenever
+    other load on the host reaches it. Set it only where the next item does not
+    apply, under a uid of the service's own.
+- A process limit on the execution container: at most 1024 processes and threads in
+  the whole container, the service and every driver child together
+  (`EXECUTION_PIDS_LIMIT`, compose `pids_limit`). The kernel counts it for that
+  container alone, so it stops a driver that starts processes or threads without
+  bound and is blind to load elsewhere on the host. While a runaway driver holds the
+  container at the limit, the service cannot start threads or processes either, until
+  the call ends.
+- A driver that raises because a limit refused it a thread or a process is recorded
+  failed with `driver could not start a thread or process: a limit refused it
+  (EXECUTION_PIDS_LIMIT, DRIVER_RLIMIT_NPROC, DRIVER_RLIMIT_AS_BYTES)` rather than its
+  exception class, also when the driver raised another error while handling that one.
+  A driver that catches the error and returns, exits, or raises without chaining it
+  is recorded by its own outcome.
 - Device credentials are passed to the driver via a temporary file only; password-typed
   template fields are not copied into the child's environment variables.
 - No package file runs before the resource limits apply. The child is started in Python's
