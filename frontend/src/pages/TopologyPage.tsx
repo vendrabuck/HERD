@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import toast from "react-hot-toast";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import {
   usePaginatedTopologies,
@@ -15,6 +14,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 import { topologyDeleteErrorText } from "@/lib/errors";
 import { applySettled } from "@/lib/reservationBulk";
+import { toastBulkOutcome } from "@/lib/removalOutcome";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
 import { TOPOLOGY_TEMPLATES_LINK_LABEL, TOPOLOGY_TEMPLATES_PATH } from "@/lib/topologyTemplateLinks";
 import {
@@ -326,9 +326,7 @@ export function TopologyPage() {
       ids: outcome.remaining,
       failures: new Map(outcome.failures.map((f) => [f.id, f.reason])),
     });
-    const message = summarizeDelete(outcome);
-    if (outcome.failures.length === 0) toast.success(message);
-    else toast.error(message);
+    toastBulkOutcome(summarizeDelete(outcome), outcome);
   };
 
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -357,8 +355,9 @@ export function TopologyPage() {
     try {
       await deleteTopology.mutateAsync(deleteId);
     } catch {
-      // onError already toasted; leave the confirm dialog state as-is.
-      return;
+      // onError has shown the failure. The confirmation closes after any
+      // outcome, since a failure with no usable answer may have deleted the
+      // topology and the list is read again (issue #1782).
     }
     setDeleteId(null);
   };

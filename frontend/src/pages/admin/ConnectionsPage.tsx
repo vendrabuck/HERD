@@ -16,6 +16,7 @@ import { DeviceSearchResults } from "@/components/devices/DeviceSearchResults";
 import { cn } from "@/lib/cn";
 import type { ConnectionCreate } from "@/types/connection.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries, noItems } from "@/lib/loadState";
 
@@ -23,6 +24,9 @@ import { loadState, noEntries, noItems } from "@/lib/loadState";
 // single-pair modal survives behind this toggle, the same way the topology
 // editor keeps QuickConnectPopover alongside its wiring dialog.
 type CreateMode = "multi" | "single";
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the connection may have been deleted. Check the list before trying again.";
 
 export function ConnectionsPage() {
   const [skip, setSkip] = useState(0);
@@ -129,8 +133,7 @@ export function ConnectionsPage() {
       await deleteConnection.mutateAsync(deleteId);
       toast.success("Connection deleted");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete connection");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete connection");
     }
     setDeleteId(null);
   };
