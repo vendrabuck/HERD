@@ -8,7 +8,9 @@ the template defines as `password`, and a key the template does not define as a 
 of another type. On a dynamic template's instance device an undefined key is the
 recipe's returned instance attribute and is returned as stored (`docs/DRIVERS.md`,
 "Credentials in returned field_data"), unless it equals a password field's key in
-another case.
+another case. A dynamic template's password field cannot be removed, renamed, or
+retyped while instances exist (INV-TPL-31), so an instance holds a former password
+field's key only in a row stored before that rule.
 
 The matrix holds every read a non-admin has (the device list, the batch, the single
 device, the port list, the single port) against every key history, for a device, a
@@ -23,6 +25,7 @@ with the value the row already stores, keeping it; leaving it out removes it; an
 other value is refused as an unknown field.
 """
 
+import re
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -36,6 +39,7 @@ from app.models.driver_package import DriverPackage
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.services import field_redaction
+from fastapi.routing import iter_route_contexts
 from herd_common.enums import TopologyType
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -85,6 +89,8 @@ DEVICE_KEYS = {
     "legacy": ("removed from the template", "v-removed", True),
     "never_typed": ("never in any template", "v-never", True),
     "listed": ("never in any template, a list value", ["v-list"], True),
+    "flag": ("never in any template, a boolean value", True, True),
+    "counted": ("never in any template, an integer value", 1, True),
     "blank": ("never in any template, empty", "", False),
 }
 # key: (history, stored value, masked on a dynamic instance)
@@ -93,7 +99,10 @@ DYNAMIC_KEYS = {
     "image_name": ("current text field", "v-image", False),
     "Root_Password": ("re-cased (Root_Password to root_password)", "v-root-recased", True),
     "mgmt_address": ("a recipe's returned attribute", "10.9.9.9", False),
-    "root_pw": ("renamed away (root_pw to root_password)", "v-root-renamed", False),
+    # A password field renamed away while instances exist is refused (INV-TPL-31), so
+    # on an instance such a key is a row stored before that rule; the read rule for it
+    # is a recipe attribute's.
+    "root_pw": ("a row stored before INV-TPL-31 (renamed away)", "v-root-renamed", False),
 }
 
 
@@ -225,8 +234,32 @@ async def _seed() -> dict:
     return ids
 
 
-async def _reads(ac: AsyncClient, ids: dict) -> dict:
-    """Every device and port read of a non-admin: read name to row name to field_data."""
+# The routes `_reads` drives, as (method, path template); test_field_data_read_guard.py
+# holds every route a non-admin may call that answers field_data to this set.
+NON_ADMIN_READS = {
+    ("GET", "/devices"),
+    ("POST", "/devices/batch"),
+    ("GET", "/devices/{device_id}"),
+    ("GET", "/devices/{device_id}/ports"),
+    ("GET", "/ports/{port_id}"),
+}
+
+
+def _route_of(request) -> tuple[str, str]:
+    """The (method, path template) of the app's route that answers `request`."""
+    found = {
+        (request.method, context.path)
+        for context in iter_route_contexts(app.routes)
+        if request.method in (context.methods or ())
+        and re.fullmatch(re.sub(r"\{[^}]+\}", "[^/]+", context.path), request.url.path)
+    }
+    assert len(found) == 1, (request.method, request.url.path, found)
+    return found.pop()
+
+
+async def _reads(ac: AsyncClient, ids: dict, driven: set | None = None) -> dict:
+    """Every device and port read of a non-admin: read name to row name to field_data.
+    `driven` collects the route of each request made."""
     listed = await ac.get("/devices")
     batch = await ac.post(
         "/devices/batch", json={"device_ids": [str(ids["dev"]), str(ids["inst"])]}
@@ -235,6 +268,8 @@ async def _reads(ac: AsyncClient, ids: dict) -> dict:
     port = await ac.get(f"/ports/{ids['port']}")
     for resp in (listed, batch, port_list, port):
         assert resp.status_code == 200, resp.text
+        if driven is not None:
+            driven.add(_route_of(resp.request))
     out = {
         "list": {d["name"]: d["field_data"] for d in listed.json()["items"]},
         "batch": {d["name"]: d["field_data"] for d in batch.json()["items"]},
@@ -245,17 +280,28 @@ async def _reads(ac: AsyncClient, ids: dict) -> dict:
     for key in ("dev", "inst"):
         single = await ac.get(f"/devices/{ids[key]}")
         assert single.status_code == 200, single.text
+        if driven is not None:
+            driven.add(_route_of(single.request))
         out["single"][single.json()["name"]] = single.json()["field_data"]
     return out
 
 
-async def _user_reads(ids: dict) -> dict:
+async def _user_reads(ids: dict, driven: set | None = None) -> dict:
     try:
         with patch(GROUPS, new=AsyncMock(return_value=[USER_GROUP])):
             async with await _client(_user) as ac:
-                return await _reads(ac, ids)
+                return await _reads(ac, ids, driven)
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_the_matrix_drives_each_route_it_names():
+    """`NON_ADMIN_READS` is what `_reads` actually requests, by the routes that answered."""
+    ids = await _seed()
+    driven: set = set()
+    await _user_reads(ids, driven)
+    assert driven == NON_ADMIN_READS
 
 
 # The rows each read answers, with their history table and template sections. The
@@ -444,15 +490,19 @@ async def test_an_update_keeps_an_untyped_key_sent_back_unchanged_and_drops_one_
         ("listed", "v-list"),
         ("listed", ["v-list", "x"]),
         ("blank", None),
+        ("flag", 1),
+        ("counted", 1.0),
+        ("counted", True),
         ("new_key", "v"),
         ("PASSWORD", "v-renamed"),
     ],
 )
 async def test_an_update_that_changes_or_adds_an_untyped_key_is_refused(row, key, value):
     """An untyped key may only come back with the very JSON value the row stores
-    under it (a list is not its one string, an empty string is not null, a key in
-    another case is another key); otherwise the update is the unknown-field 422 and
-    nothing is written."""
+    under it (a list is not its one string, an empty string is not null, a stored
+    `true` is not `1`, a stored `1` is neither `1.0` nor `true`, a key in another case
+    is another key); otherwise the update is the unknown-field 422 and nothing is
+    written."""
     ids = await _seed()
     url = f"/devices/{ids['dev']}" if row == "device" else f"/ports/{ids['port']}"
     stored = _stored(DEVICE_KEYS)
@@ -482,3 +532,53 @@ def test_a_kept_value_is_compared_as_json(kept, sent, same):
     from app.services.inventory_service import _same_json
 
     assert _same_json(kept, sent) is same
+
+
+# --- one comparison for "in another case", and field types that count as password ---
+
+
+def test_a_recipe_attribute_spelled_with_a_dotless_i_is_masked_like_its_password_field():
+    """`pın` folds to `PIN` (`herd_common.field_masking.folded_key`, the driver
+    environment's naming), so on a dynamic instance it is the `pin` password field's key
+    in another case and is masked, as execution withholds it and the assistant's tools
+    drop it."""
+    template = DeviceTemplate(
+        template_type="dynamic",
+        sections=[{"name": "S", "fields": [{"key": "pin", "label": "P", "type": "password"}]}],
+    )
+    stored = {"pin": "1234", "pın": "5678", "mgmt": "10.0.0.9"}
+    assert field_redaction.redact_row_field_data(template, stored) == {
+        "pin": MASK,
+        "pın": MASK,
+        "mgmt": "10.0.0.9",
+    }
+
+
+@pytest.mark.parametrize("field_type", [None, "secret", "password"])
+def test_a_field_whose_type_is_missing_or_unknown_is_masked_like_a_password(field_type):
+    field = {"key": "token", "label": "T"}
+    if field_type is not None:
+        field["type"] = field_type
+    template = DeviceTemplate(
+        template_type="device",
+        sections=[
+            {"name": "S", "fields": [field, {"key": "host", "label": "H", "type": "string"}]}
+        ],
+    )
+    assert field_redaction.redact_row_field_data(template, {"token": "v", "host": "h"}) == {
+        "token": MASK,
+        "host": "h",
+    }
+
+
+def test_the_known_non_password_types_are_the_template_schemas_other_types():
+    """A field type the template schema accepts is either `password` or one of
+    `NON_PASSWORD_FIELD_TYPES`: a new type is a decision, never shown by default."""
+    import typing
+
+    from app.schemas.template import FieldDefinition
+    from herd_common.field_masking import NON_PASSWORD_FIELD_TYPES
+
+    accepted = set(typing.get_args(FieldDefinition.model_fields["type"].annotation))
+    assert accepted - {"password"} == NON_PASSWORD_FIELD_TYPES
+    assert "password" in accepted

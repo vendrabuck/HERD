@@ -9,9 +9,13 @@ port, and a dynamic template, and over malformed templates.
 
 import pytest
 from herd_common.field_masking import (
+    NON_PASSWORD_FIELD_TYPES,
     defined_field_types,
+    folded_key,
+    is_password_type,
     keys_treated_as_password,
     password_field_keys,
+    password_keys_not_kept,
 )
 
 SECTIONS = [
@@ -60,11 +64,10 @@ def test_a_field_retyped_from_password_to_text_is_shown_as_text():
     assert keys_treated_as_password(as_password, "device", ["secret"]) == {"secret"}
 
 
-def test_on_a_dynamic_template_an_undefined_key_is_shown_unless_it_spells_a_password_key():
+def test_on_a_dynamic_template_an_undefined_key_is_kept_as_stored_unless_it_spells_a_password_key():
     """A dynamic template's instance stores the recipe's returned attributes without
     a template field (docs/DRIVERS.md, Credentials in returned field_data): those are
-    returned as stored, except a key equal to a password field's key in another
-    case."""
+    kept as stored, except a key equal to a password field's key in another case."""
     keys = [
         "admin_password",
         "Admin_Password",
@@ -127,3 +130,179 @@ def test_password_field_keys_names_only_password_typed_keys():
 def test_only_the_given_keys_are_answered():
     assert keys_treated_as_password(SECTIONS, "device", []) == set()
     assert keys_treated_as_password(SECTIONS, "device", ["host"]) == set()
+
+
+# --- field types: only the known non-password types are shown ---------------------
+
+
+@pytest.mark.parametrize(
+    "field_type", [None, "", "secret", "Password", "STRING", 7, ["string"], {"t": 1}]
+)
+def test_a_field_whose_type_is_missing_or_not_a_known_type_counts_as_password(field_type):
+    field = {"key": "k"}
+    if field_type is not None:
+        field["type"] = field_type
+    sections = [{"fields": [field]}]
+    assert is_password_type(field_type)
+    assert keys_treated_as_password(sections, "device", ["k", "K"]) == {"k", "K"}
+    assert keys_treated_as_password(sections, "dynamic", ["k", "K", "other"]) == {"k", "K"}
+    assert password_field_keys(sections) == {"k"}
+
+
+@pytest.mark.parametrize("field_type", sorted(NON_PASSWORD_FIELD_TYPES))
+def test_each_known_non_password_type_is_shown(field_type):
+    sections = [{"fields": [{"key": "k", "type": field_type}]}]
+    assert not is_password_type(field_type)
+    assert keys_treated_as_password(sections, "device", ["k"]) == set()
+    assert password_field_keys(sections) == set()
+
+
+def test_the_known_non_password_types():
+    assert NON_PASSWORD_FIELD_TYPES == {"string", "number", "boolean", "dropdown"}
+
+
+def test_a_key_defined_twice_keeps_a_definition_with_no_type_as_password():
+    for fields in (
+        [{"key": "k", "type": "string"}, {"key": "k"}],
+        [{"key": "k"}, {"key": "k", "type": "string"}],
+    ):
+        assert keys_treated_as_password([{"fields": fields}], "device", ["k"]) == {"k"}
+
+
+# --- "in another case" is one comparison: the environment's own --------------------
+#
+# `folded_key` is `str.upper`. Dotless i (U+0131) and long s (U+017F) upper-case to I
+# and S, so `p\u0131n` and `pa\u017f\u017fword` are `pin` and `password` in another
+# case; `casefold` and `lower` keep them apart. The Kelvin sign (U+212A) upper-cases to
+# itself, so `\u212aey` is not `key` in another case, though `casefold` and `lower`
+# fold it to `k`.
+
+ONE_KEY = [("p\u0131n", "pin"), ("pa\u017f\u017fword", "password"), ("PaSsWoRd", "password")]
+TWO_KEYS = [("\u212aey", "key"), ("pin2", "pin")]
+
+
+@pytest.mark.parametrize(("stored", "field"), ONE_KEY)
+def test_a_key_that_folds_to_a_password_fields_key_is_that_key_in_another_case(stored, field):
+    assert folded_key(stored) == folded_key(field)
+    sections = [{"fields": [{"key": field, "type": "password"}]}]
+    assert keys_treated_as_password(sections, "dynamic", [stored]) == {stored}
+
+
+@pytest.mark.parametrize(("stored", "field"), TWO_KEYS)
+def test_a_key_that_folds_otherwise_is_another_key(stored, field):
+    assert folded_key(stored) != folded_key(field)
+    sections = [{"fields": [{"key": field, "type": "password"}]}]
+    assert keys_treated_as_password(sections, "dynamic", [stored]) == set()
+
+
+def test_folded_key_is_the_environment_variable_form():
+    for key in ("ip", "p\u0131n", "pa\u00dfword", "\u212aey", "Mixed_Case"):
+        assert folded_key(key) == key.upper()
+
+
+# --- which password fields a template update keeps (INV-TPL-31) ---------------------
+
+
+def _field(key, field_type="password", **extra):
+    return {"key": key, "label": key, "type": field_type, **extra}
+
+
+STORED = [
+    {"name": "Access", "fields": [_field("root_password"), _field("host", "string")]},
+    {"name": "Other", "fields": [_field("api_key"), _field("image", "dropdown", options=["a"])]},
+]
+
+
+def _with(section_fields: list[list[dict]]) -> list[dict]:
+    return [{"name": f"S{i}", "fields": fields} for i, fields in enumerate(section_fields)]
+
+
+# change: (new sections, the stored password keys not kept)
+CHANGES = {
+    "nothing changed": (STORED, []),
+    "removed": (
+        _with([[_field("host", "string")], [_field("api_key"), _field("image", "string")]]),
+        ["root_password"],
+    ),
+    "renamed": (
+        _with([[_field("admin_password"), _field("host", "string")], [_field("api_key")]]),
+        ["root_password"],
+    ),
+    "re-cased": (
+        _with([[_field("Root_Password"), _field("host", "string")], [_field("api_key")]]),
+        ["root_password"],
+    ),
+    "both removed": (_with([[_field("host", "string")]]), ["api_key", "root_password"]),
+    "reordered": (
+        _with([[_field("host", "string"), _field("root_password")], [_field("api_key")]]),
+        [],
+    ),
+    "moved between sections": (
+        _with([[_field("host", "string")], [_field("api_key"), _field("root_password")]]),
+        [],
+    ),
+    "sections reordered": (list(reversed(STORED)), []),
+    "label, default, and required changed": (
+        _with(
+            [
+                [_field("root_password", label="Root", default="x", required=True)],
+                [_field("api_key", label="Key")],
+            ]
+        ),
+        [],
+    ),
+    "a field added": (
+        _with([[_field("root_password"), _field("api_key"), _field("new_one", "string")]]),
+        [],
+    ),
+    "a non-password field removed or retyped": (
+        _with([[_field("root_password"), _field("api_key"), _field("image", "number")]]),
+        [],
+    ),
+    "a duplicate key of another type beside the password field": (
+        _with([[_field("root_password")], [_field("root_password", "string"), _field("api_key")]]),
+        [],
+    ),
+    "the duplicate kept, the password definition removed": (
+        _with([[_field("root_password", "string")], [_field("api_key")]]),
+        ["root_password"],
+    ),
+    "a duplicate password definition removed": (
+        _with([[_field("root_password"), _field("api_key")]]),
+        [],
+    ),
+}
+for _type in sorted(NON_PASSWORD_FIELD_TYPES):
+    CHANGES[f"retyped to {_type}"] = (
+        _with(
+            [
+                [
+                    _field(
+                        "root_password",
+                        _type,
+                        **({"options": ["a"]} if _type == "dropdown" else {}),
+                    )
+                ],
+                [_field("api_key")],
+            ]
+        ),
+        ["root_password"],
+    )
+
+
+@pytest.mark.parametrize("change", list(CHANGES))
+def test_each_change_to_a_templates_fields_keeps_or_drops_its_password_keys(change):
+    new_sections, not_kept = CHANGES[change]
+    assert password_keys_not_kept(STORED, new_sections) == not_kept
+
+
+def test_a_duplicate_stored_key_is_one_password_key():
+    stored = _with([[_field("pw")], [_field("pw")]])
+    assert password_keys_not_kept(stored, _with([[_field("pw")]])) == []
+    assert password_keys_not_kept(stored, _with([[_field("other")]])) == ["pw"]
+
+
+def test_a_stored_template_with_no_password_field_keeps_everything():
+    stored = _with([[_field("host", "string")]])
+    assert password_keys_not_kept(stored, _with([[_field("x", "number")]])) == []
+    assert password_keys_not_kept(None, _with([[_field("x")]])) == []

@@ -15,16 +15,29 @@ or handed to a driver asks this module which keys to treat as password-typed:
   AI-TOOL-4).
 
 The rule: a key is treated as password-typed unless the template defines that exact
-key as a field of a type that is not `password`. An absent or malformed template
-defines no field, so every key of such a row is treated as password-typed.
+key as a field of a known type that is not `password` (`NON_PASSWORD_FIELD_TYPES`). A
+field whose type is missing or is any other value counts as a `password` field. An
+absent or malformed template defines no field, so every key of such a row is treated
+as password-typed.
 
 The one exception is a dynamic template's instance device. Its `field_data` also holds
 what the recipe's `create_instance` returned, which inventory stores without a template
 field (INV-DYN-3), and `docs/DRIVERS.md` ("Credentials in returned field_data") states
 that such a key is returned as stored and that a recipe never returns a credential
 under one. On a dynamic template a key the template does not define is therefore
-treated as password-typed only when it equals one of the template's `password` field
+treated as password-typed only when it equals one of the template's password field
 keys in another case.
+
+"In another case" is one comparison everywhere: two keys are the same key in another
+case when `folded_key` gives them the same form. `folded_key` is `str.upper`, the form
+under which the driver child's environment names a context entry
+(`driver_sandbox.context_to_env_vars`), so two keys it folds together are one
+environment variable there.
+
+A dynamic template's password field cannot be removed, renamed, or retyped while an
+instance device of it exists (`password_keys_not_kept`, asked by inventory's
+`template_service.update_template`, INV-TPL-31), so an instance's stored password
+value stays under a key its template types as `password`.
 """
 
 from __future__ import annotations
@@ -32,16 +45,33 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-PASSWORD_FIELD_TYPE = "password"
 DYNAMIC_TEMPLATE_TYPE = "dynamic"
+# The field types a template may give a field other than `password` (the
+# `FieldDefinition.type` literal in inventory's template schema). Any other type
+# value, a missing one included, counts as `password`.
+NON_PASSWORD_FIELD_TYPES = frozenset({"string", "number", "boolean", "dropdown"})
+
+
+def is_password_type(field_type: Any) -> bool:
+    """True unless `field_type` is one of `NON_PASSWORD_FIELD_TYPES`."""
+    return not (isinstance(field_type, str) and field_type in NON_PASSWORD_FIELD_TYPES)
+
+
+def folded_key(key: str) -> str:
+    """The form two keys share when they are the same key in another case.
+
+    `str.upper`: the driver child's environment names every context entry by this
+    form, so keys it folds together are one environment variable there.
+    """
+    return key.upper()
 
 
 def defined_field_types(sections: Any) -> dict[str, Any]:
     """Each field key the template's sections define, with the field's type.
 
     Malformed sections and fields are skipped, so a bad template never breaks a
-    read; a key defined twice keeps the type of its first definition that is
-    `password`, so a second definition cannot unmask it.
+    read; a key defined twice keeps the type of its first definition that counts
+    as `password` (`is_password_type`), so a second definition cannot unmask it.
     """
     types: dict[str, Any] = {}
     if not isinstance(sections, list):
@@ -58,17 +88,16 @@ def defined_field_types(sections: Any) -> dict[str, Any]:
             key = field.get("key")
             if not isinstance(key, str) or not key:
                 continue
-            if types.get(key) == PASSWORD_FIELD_TYPE:
+            if key in types and is_password_type(types[key]):
                 continue
             types[key] = field.get("type")
     return types
 
 
 def password_field_keys(sections: Any) -> set[str]:
-    """The field keys the template's sections define as type `password`."""
-    return {
-        key for key, ftype in defined_field_types(sections).items() if ftype == PASSWORD_FIELD_TYPE
-    }
+    """The field keys the template's sections define as a field that counts as
+    `password` (`is_password_type`)."""
+    return {key for key, ftype in defined_field_types(sections).items() if is_password_type(ftype)}
 
 
 def keys_treated_as_password(
@@ -81,15 +110,27 @@ def keys_treated_as_password(
     """
     types = defined_field_types(sections)
     folded_password_keys = {
-        key.casefold() for key, ftype in types.items() if ftype == PASSWORD_FIELD_TYPE
+        folded_key(key) for key, ftype in types.items() if is_password_type(ftype)
     }
     dynamic = template_type == DYNAMIC_TEMPLATE_TYPE
     treated: set[str] = set()
     for key in keys:
         if key in types:
-            if types[key] == PASSWORD_FIELD_TYPE:
+            if is_password_type(types[key]):
                 treated.add(key)
             continue
-        if not dynamic or key.casefold() in folded_password_keys:
+        if not dynamic or folded_key(key) in folded_password_keys:
             treated.add(key)
     return treated
+
+
+def password_keys_not_kept(stored_sections: Any, new_sections: Any) -> list[str]:
+    """The stored sections' password field keys that the new sections do not keep.
+
+    A key is kept when the new sections still define that exact key, in any section,
+    as a field that counts as `password` (`password_field_keys`). A key removed,
+    renamed, re-cased (another key), or retyped to a non-password type is not kept.
+    A field moved between sections or reordered, a changed label, default, or
+    `required`, and an added field all keep every key. Sorted.
+    """
+    return sorted(password_field_keys(stored_sections) - password_field_keys(new_sections))

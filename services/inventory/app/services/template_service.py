@@ -3,6 +3,7 @@ import uuid
 
 from fastapi import HTTPException
 from herd_common.driver_context import reserved_field_keys, reserved_field_keys_detail
+from herd_common.field_masking import DYNAMIC_TEMPLATE_TYPE, password_keys_not_kept
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -211,6 +212,39 @@ def _refuse_added_field_keys(template: DeviceTemplate, data: TemplateUpdate) -> 
         raise HTTPException(status_code=422, detail=reserved_field_keys_detail(refused))
 
 
+# INV-TPL-31: the one refusal text of a dynamic template update that does not keep a
+# password field while instance devices of the template exist.
+PASSWORD_FIELD_IN_USE_DETAIL = (
+    "A password field of a dynamic template cannot be removed, renamed, or retyped "
+    "while instance devices of the template exist; wait for those instances to be "
+    "torn down, or end the reservations that hold them, then edit the template"
+)
+
+
+async def _refuse_password_field_change_with_instances(
+    db: AsyncSession, template: DeviceTemplate, data: TemplateUpdate
+) -> None:
+    """409 when an update of a dynamic template does not keep one of its password
+    fields while any instance device of the template exists (INV-TPL-31).
+
+    `password_keys_not_kept` decides what counts: a stored password field's key that
+    the new sections no longer define, exactly, as a field that counts as `password`
+    (removed, renamed, re-cased, or retyped). An instance device is any device row of
+    the template: teardown deletes the row (`delete_dynamic_instance_device`), so a
+    row that exists is a live instance, the same count `delete_template` makes.
+    """
+    if template.template_type != DYNAMIC_TEMPLATE_TYPE:
+        return
+    new_sections = [section.model_dump() for section in data.sections]
+    if not password_keys_not_kept(template.sections, new_sections):
+        return
+    count = await db.execute(
+        select(func.count()).select_from(Device).where(Device.template_id == template.id)
+    )
+    if count.scalar():
+        raise HTTPException(status_code=409, detail=PASSWORD_FIELD_IN_USE_DETAIL)
+
+
 async def report_reserved_field_keys(session_factory) -> None:
     """Log one warning per stored template that holds a reserved field key (#1785).
 
@@ -290,6 +324,7 @@ async def update_template(
         await _validate_driver_connection_type(db, template.template_type, driver_id)
     if data.sections is not None:
         _refuse_added_field_keys(template, data)
+        await _refuse_password_field_change_with_instances(db, template, data)
     if modified_by is not None:
         template.modified_by = modified_by
     if "sections" in update_data and update_data["sections"] is not None:

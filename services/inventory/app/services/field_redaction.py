@@ -15,7 +15,7 @@ Admin reads and the internal token-gated reads return values in clear.
 import copy
 from typing import Any
 
-from herd_common.field_masking import keys_treated_as_password
+from herd_common.field_masking import is_password_type, keys_treated_as_password
 from herd_common.field_masking import password_field_keys as _password_field_keys
 
 from app.models.template import DeviceTemplate
@@ -28,7 +28,8 @@ REDACTED_VALUE = "********"
 
 
 def password_field_keys(template: DeviceTemplate | None) -> set[str]:
-    """Bare field keys the template defines as type "password".
+    """Bare field keys the template defines as a field that counts as "password"
+    (``is_password_type``).
 
     Defensive against malformed sections so a bad template never breaks a read.
     """
@@ -72,9 +73,11 @@ def redact_field_data(field_data: dict, password_keys: set[str]) -> dict:
 def redact_template_sections(sections: list[Any] | None) -> list[Any]:
     """Return a deep copy of ``sections`` with password-field defaults masked.
 
-    Every field of type "password" whose ``default`` is a non-empty string gets
-    the sentinel in its place; an empty or null default is left as it is, so a
-    masked default always means a default is set. Other fields are untouched.
+    Every field that counts as a password field (type "password", or a type that is
+    missing or outside the known non-password types, ``is_password_type``) whose
+    ``default`` is a non-empty string gets the sentinel in its place; an empty or
+    null default is left as it is, so a masked default always means a default is
+    set. Other fields are untouched.
     The input, which is the stored ORM value, is never mutated. Malformed
     sections and fields pass through unchanged, as in password_field_keys.
     """
@@ -86,7 +89,7 @@ def redact_template_sections(sections: list[Any] | None) -> list[Any]:
         if not isinstance(fields, list):
             continue
         for field in fields:
-            if not isinstance(field, dict) or field.get("type") != "password":
+            if not isinstance(field, dict) or not is_password_type(field.get("type")):
                 continue
             default = field.get("default")
             if isinstance(default, str) and default:

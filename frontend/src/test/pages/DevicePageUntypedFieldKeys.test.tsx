@@ -163,6 +163,41 @@ describe("DevicePage values with no template field (INV-DEV-17)", () => {
     expect(screen.getByText("10.0.0.1")).toBeInTheDocument();
   });
 
+  it.each([
+    ["user", "the server's masked answer", true],
+    ["user", "stored text", false],
+    ["superadmin", "stored text", false],
+  ])(
+    "a %s sees each untyped key masked, whatever the answer holds (%s)",
+    async (role, _answer, masked) => {
+      useAuthStore.setState({
+        user: { id: "2", role, username: role, email: "u@b.c" },
+      } as never);
+      const answer = masked
+        ? { ...STORED, admin_password: "********", password: "********", Admin_Password: "********" }
+        : STORED;
+      server.use(
+        http.get(`/api/inventory/devices/${DEVICE_ID}`, () => HttpResponse.json(device(answer))),
+        http.get("/api/inventory/templates/tmpl-untyped", () =>
+          HttpResponse.json(template("device")),
+        ),
+      );
+      renderPage();
+      await screen.findByText("Values with no template field");
+      expect(listedValues()).toEqual({
+        Admin_Password: "********",
+        blank: "-",
+        password: "********",
+      });
+      const page = document.body.textContent ?? "";
+      expect(page).not.toContain("renamed-away-value");
+      expect(page).not.toContain("recased-value");
+      const block = screen.getByTestId("untyped-field-values");
+      expect(within(block).queryByRole("button", { name: /Remove/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Edit" }) === null).toBe(role === "user");
+    },
+  );
+
   it("lists nothing for a dynamic template, whose instance keeps a recipe's attributes", async () => {
     serve("dynamic");
     renderPage();

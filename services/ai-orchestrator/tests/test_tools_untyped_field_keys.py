@@ -36,15 +36,18 @@ SECTIONS = [
         ],
     }
 ]
-# key: (history, value, dropped on a device or port template, dropped on a dynamic one)
+# key: (history, value, dropped on a device or port template, dropped on a dynamic one).
+# On a dynamic template a renamed-away or removed password field is refused while
+# instances exist (INV-TPL-31 in inventory.md): there such a key is a recipe attribute or
+# a row stored before that rule, and the read rule keeps it.
 KEYS = {
     "admin_password": ("current password field", "v-admin", True, True),
     "host": ("current text field", "v-host", False, False),
     "vlan": ("current number field", 100, False, False),
     "retyped": ("retyped from password to text", "v-retyped", False, False),
-    "password": ("renamed away", "v-renamed", True, False),
+    "password": ("renamed away (dynamic: a row before INV-TPL-31)", "v-renamed", True, False),
     "Admin_Password": ("re-cased", "v-recased", True, True),
-    "legacy": ("removed", "v-removed", True, False),
+    "legacy": ("removed (dynamic: a row before INV-TPL-31)", "v-removed", True, False),
     "never_typed": ("never in any template", "v-never", True, False),
     "mgmt_address": ("a recipe's returned attribute", "10.1.1.1", True, False),
 }
@@ -56,11 +59,22 @@ def _main_rule(stored: dict) -> dict:
     return {k: v for k, v in stored.items() if k not in password_keys}
 
 
-def _dispatcher(template_type: str | None, *, port: bool = False) -> ToolDispatcher:
-    template = {"id": TEMPLATE, "sections": SECTIONS}
+def _dispatcher(
+    template_type: str | None,
+    *,
+    sections: list | None = None,
+    stored: dict | None = None,
+    template_id: str | None = TEMPLATE,
+) -> ToolDispatcher:
+    template = {"id": TEMPLATE, "sections": SECTIONS if sections is None else sections}
     if template_type is not None:
         template["template_type"] = template_type
-    row = {"id": str(uuid.uuid4()), "name": "r", "template_id": TEMPLATE, "field_data": STORED}
+    row = {
+        "id": str(uuid.uuid4()),
+        "name": "r",
+        "template_id": template_id,
+        "field_data": STORED if stored is None else stored,
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -80,8 +94,8 @@ def _dispatcher(template_type: str | None, *, port: bool = False) -> ToolDispatc
     return dispatcher
 
 
-async def _tool_field_data(template_type: str | None, tool: str) -> tuple[dict, str]:
-    async with _dispatcher(template_type) as d:
+async def _tool_field_data(template_type: str | None, tool: str, **row) -> tuple[dict, str]:
+    async with _dispatcher(template_type, **row) as d:
         result = await d.dispatch(tool, {"device_id": str(DEVICE)})
     assert result.get("is_error") is not True, result
     body = json.loads(result["content"])
@@ -122,3 +136,43 @@ async def test_against_main_each_tool_only_drops_more_and_keeps_typed_fields(too
         if key not in defined and template_type != "dynamic" and key in field_data:
             problems.append(f"{key} ({history}): an untyped key is kept")
     assert problems == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["get_device", "get_device_ports"])
+async def test_a_row_with_no_template_id_has_every_key_dropped(tool):
+    """A row with no template has no field of any type, so every stored key is treated
+    as password-typed and dropped, a dynamic template's exception included."""
+    field_data, content = await _tool_field_data("dynamic", tool, template_id=None)
+    assert field_data == {}
+    for value in STORED.values():
+        assert json.dumps(value) not in content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["get_device", "get_device_ports"])
+async def test_a_recipe_attribute_spelled_with_a_dotless_i_is_dropped_like_its_password_field(
+    tool,
+):
+    """`p\u0131n` folds to `PIN` (`herd_common.field_masking.folded_key`, the driver
+    environment's naming), so on a dynamic template it is the `pin` password field's key
+    in another case and is dropped, as inventory masks it and execution withholds it."""
+    sections = [{"name": "S", "fields": [{"key": "pin", "type": "password"}]}]
+    stored = {"pin": "1234", "p\u0131n": "5678", "mgmt": "10.0.0.9"}
+    field_data, _ = await _tool_field_data("dynamic", tool, sections=sections, stored=stored)
+    assert field_data == {"mgmt": "10.0.0.9"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["get_device", "get_device_ports"])
+@pytest.mark.parametrize("field_type", [None, "secret", "password"])
+async def test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password(
+    tool, field_type
+):
+    field = {"key": "token"}
+    if field_type is not None:
+        field["type"] = field_type
+    sections = [{"name": "S", "fields": [field, {"key": "host", "type": "string"}]}]
+    stored = {"token": "v-token", "host": "h"}
+    field_data, _ = await _tool_field_data("device", tool, sections=sections, stored=stored)
+    assert field_data == {"host": "h"}

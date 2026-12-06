@@ -324,3 +324,17 @@ async def test_every_template_of_a_non_admin_read_masks_its_own_password_default
     assert await reads() == {"list": clear, "single": clear}
     app.dependency_overrides[get_current_user_payload] = override_auth_user
     assert await reads() == {"list": masked, "single": masked}
+
+
+@pytest.mark.parametrize("field_type", [None, "secret"])
+def test_redact_template_sections_masks_a_default_whose_field_type_is_missing_or_unknown(
+    field_type,
+):
+    """A field whose type is missing or outside the known non-password types counts as
+    a password field, as it does for a stored value (INV-RED-4)."""
+    field = {"key": "token", "default": "s"}
+    if field_type is not None:
+        field["type"] = field_type
+    sections = [{"name": "S", "fields": [field, {"key": "h", "type": "string", "default": "x"}]}]
+    out = redact_template_sections(sections)
+    assert [f["default"] for f in out[0]["fields"]] == [REDACTED_VALUE, "x"]

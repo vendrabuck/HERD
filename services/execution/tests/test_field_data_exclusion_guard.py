@@ -2,22 +2,37 @@
 
 `execution_service.extract_password_keys(template, context)` names the context keys
 the password exclusion withholds from the driver child's environment and masks in a
-run's stored input (CFG-EXEC-7, CFG-SBX-3): every `password` field's key, and every
-field entry of that context whose key `herd_common.field_masking.keys_treated_as_password`
-treats as password-typed. It reads the entries from the context, so this guard holds
-the code to building that set from the context the site actually runs:
+run's stored input (CFG-EXEC-7, CFG-SBX-3): every key of a field that counts as
+`password`, and every field entry of that context whose key
+`herd_common.field_masking.keys_treated_as_password` treats as password-typed. It reads
+the entries from the context, so this guard holds the code to building that set from
+the context the site actually runs, and to keeping it:
 
 - `extract_password_keys` takes the context as a required argument;
-- an AST scan of `app/`: in every function that binds a name to a call of a context
+- an AST scan of `app/`, over every function and method (a function nested in another
+  is scanned on its own too): in a function that binds a name to a call of a context
   builder (`build_context`, `_build_recipe_context`), `extract_password_keys` is called
-  with that name as its second argument, and the device's `field_data` is read (the
-  string `field_data`) only in the places `FIELD_DATA_READS` lists with their reason.
+  with that name as its second argument;
+- every call of `extract_password_keys` is the value of an assignment to one name, on
+  its own or joined with `|` (a recipe's secret keys); that name is read after the
+  call, and no statement after the call, in source order within the function, binds it
+  again (an assignment, an annotated assignment with a value, an augmented assignment
+  other than `|=`, a `for` or `with` target, or `:=`) or calls a method on it that
+  removes members (`clear`, `discard`, `remove`, `pop`, `difference_update`,
+  `intersection_update`, `symmetric_difference_update`);
+- the device's `field_data` is read (the string constant `field_data`, or an attribute
+  named `field_data`) only in the places `FIELD_DATA_READS` lists with their reason, each
+  named by its file and its outermost function, a method as `Class.method`, and code
+  outside any function as `<module>`.
 
 Limits: the scan follows a builder's result by the name it is bound to in the same
 function (a plain assignment or a tuple unpacking); a context handed to another
 function before the call, or held in an attribute or a container, is not followed.
-It sees the string `field_data` as a constant, so a read through a computed key is not
-seen.
+"After the call" is source order, not control flow: a binding in another branch after
+the call fails the scan, and a loop that runs a binding written above the call again
+after it is not seen. Once the name is read, the scan does not follow where that value
+goes (a function that receives it and ignores it is not seen). A read of `field_data`
+through a computed key or `getattr` is not seen.
 """
 
 import ast
@@ -76,6 +91,127 @@ def _exclusion_contexts(function: ast.AST) -> set[str]:
     return names
 
 
+_REMOVING_METHODS = {
+    "clear",
+    "discard",
+    "remove",
+    "pop",
+    "difference_update",
+    "intersection_update",
+    "symmetric_difference_update",
+}
+
+
+def _bound_name(statement: ast.AST, call: ast.Call) -> str | None:
+    """The one name `statement` binds to `call`'s result, alone or joined with `|`."""
+    if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+        target, value = statement.targets[0], statement.value
+    elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+        target, value = statement.target, statement.value
+    else:
+        return None
+    if not isinstance(target, ast.Name):
+        return None
+    while isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
+        if call in (value.left, value.right):
+            return target.id
+        value = value.left
+    return target.id if value is call else None
+
+
+def _later_bindings(function: ast.AST, name: str, line: int) -> list[int]:
+    """Lines after `line` that bind `name` again or remove members from it."""
+    found = []
+    for node in ast.walk(function):
+        targets: list[ast.AST] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+        elif isinstance(node, ast.AugAssign) and not isinstance(node.op, ast.BitOr):
+            targets = [node.target]
+        elif isinstance(node, ast.For | ast.AsyncFor):
+            targets = [node.target]
+        elif isinstance(node, ast.With | ast.AsyncWith):
+            targets = [item.optional_vars for item in node.items if item.optional_vars]
+        elif isinstance(node, ast.NamedExpr):
+            targets = [node.target]
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == name
+            and node.func.attr in _REMOVING_METHODS
+        ):
+            targets = [node.func.value]
+        names = {
+            n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name) and n.id == name
+        }
+        if names and node.lineno > line:
+            found.append(node.lineno)
+    return found
+
+
+def _kept_problems(function: ast.AST) -> list[str]:
+    """Each `extract_password_keys` call whose result is not bound, kept, and read."""
+    problems = []
+    parents = {child: node for node in ast.walk(function) for child in ast.iter_child_nodes(node)}
+    for call in ast.walk(function):
+        if not (isinstance(call, ast.Call) and _called_name(call) == "extract_password_keys"):
+            continue
+        statement = parents.get(call)
+        while isinstance(statement, ast.BinOp):
+            statement = parents.get(statement)
+        name = _bound_name(statement, call) if statement is not None else None
+        if name is None:
+            problems.append(f"line {call.lineno}: the result is not bound to one name")
+            continue
+        rebound = _later_bindings(function, name, call.lineno)
+        if rebound:
+            problems.append(f"line {call.lineno}: {name} is bound again on line {rebound[0]}")
+        read = [
+            n
+            for n in ast.walk(function)
+            if isinstance(n, ast.Name)
+            and n.id == name
+            and isinstance(n.ctx, ast.Load)
+            and n.lineno >= call.lineno
+            and n is not getattr(statement, "target", None)
+        ]
+        if not read:
+            problems.append(f"line {call.lineno}: {name} is never read after the call")
+    return problems
+
+
+def _qualified_owners(tree: ast.Module) -> dict[ast.AST, str]:
+    """Each node mapped to its outermost function's name (a method as `Class.method`);
+    a node outside any function is absent."""
+    owner: dict[ast.AST, str] = {}
+
+    def visit(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                for inner in ast.walk(child):
+                    owner[inner] = f"{prefix}{child.name}"
+            elif isinstance(child, ast.ClassDef):
+                visit(child, f"{prefix}{child.name}.")
+            else:
+                visit(child, prefix)
+
+    visit(tree, "")
+    return owner
+
+
+def _field_data_reads(tree: ast.Module) -> set[str]:
+    owner = _qualified_owners(tree)
+    return {
+        owner.get(node, "<module>")
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Constant) and node.value == "field_data")
+        or (isinstance(node, ast.Attribute) and node.attr == "field_data")
+    }
+
+
 def _scan(trees: dict[str, ast.Module]) -> list[str]:
     problems = []
     for rel, tree in trees.items():
@@ -92,14 +228,10 @@ def _scan(trees: dict[str, ast.Module]) -> list[str]:
                     f"{rel}:{function.name}: context {sorted(missing)} is never passed to "
                     "extract_password_keys"
                 )
-        for function in [f for f in functions if f in tree.body]:
-            reads = [
-                n
-                for n in ast.walk(function)
-                if isinstance(n, ast.Constant) and n.value == "field_data"
-            ]
-            if reads and (rel, function.name) not in FIELD_DATA_READS:
-                problems.append(f"{rel}:{function.name}: reads field_data")
+            problems += [f"{rel}:{function.name}: {p}" for p in _kept_problems(function)]
+        for where in sorted(_field_data_reads(tree)):
+            if (rel, where) not in FIELD_DATA_READS:
+                problems.append(f"{rel}:{where}: reads field_data")
     return problems
 
 
@@ -127,7 +259,12 @@ def test_every_built_context_is_judged_by_the_exclusion_and_field_data_is_read_w
     assert sites == 7, "the seven call sites test_password_exclusion_call_sites.py drives"
 
 
+_SITE = "    password_keys = extract_password_keys(template_data, context)\n"
+
+
 def test_the_scan_fails_on_a_site_that_judges_another_context_or_reads_field_data():
+    """The scan's own proof, in both directions: the honest tree passes (above), and
+    each of these changes to it fails."""
     trees = _trees()
     source = (APP_DIR / "services" / "execution_service.py").read_text()
     cases = {
@@ -144,9 +281,58 @@ def test_the_scan_fails_on_a_site_that_judges_another_context_or_reads_field_dat
             "def fetch_device(device_id: uuid.UUID, x=None) -> dict:\n"
             '    _ = (x or {}).get("field_data")',
         ),
+        "a method reads field_data": (
+            "async def fetch_device(device_id: uuid.UUID) -> dict:",
+            "class _Probe:\n"
+            "    def read(self, device_data):\n"
+            '        return device_data["field_data"]\n\n\n'
+            "async def fetch_device(device_id: uuid.UUID) -> dict:",
+        ),
+        "an attribute named field_data is read": (
+            "def fetch_device(device_id: uuid.UUID) -> dict:",
+            "def fetch_device(device_id: uuid.UUID, x=None) -> dict:\n    _ = x.field_data",
+        ),
+        "module-level code reads field_data": (
+            "async def fetch_device(device_id: uuid.UUID) -> dict:",
+            '_PROBE = {}.get("field_data")\n\n\n'
+            "async def fetch_device(device_id: uuid.UUID) -> dict:",
+        ),
+        "the computed keys are bound again": (_SITE, _SITE + "    password_keys = set()\n"),
+        "the computed keys are bound again with a type": (
+            _SITE,
+            _SITE + "    password_keys: set = set()\n",
+        ),
+        "the computed keys are emptied": (_SITE, _SITE + "    password_keys.clear()\n"),
+        "the computed keys are narrowed": (_SITE, _SITE + "    password_keys &= set()\n"),
+        "the computed keys are discarded unbound": (
+            _SITE,
+            "    extract_password_keys(template_data, context)\n    password_keys = set()\n",
+        ),
+        "the computed keys are bound to a name never read": (
+            _SITE,
+            "    unused = extract_password_keys(template_data, context)\n"
+            "    password_keys = set()\n",
+        ),
     }
     for case, (old, new) in cases.items():
         assert old in source, case
         mutated = dict(trees)
         mutated["services/execution_service.py"] = ast.parse(source.replace(old, new, 1))
         assert _scan(mutated) != [], case
+
+
+def test_a_union_with_the_secret_keys_and_a_later_union_are_kept():
+    """The recipe sites' shape (`extract_password_keys(...) | secret_keys`) and an added
+    `|=` keep the keys; the honest tree has both shapes or neither, and the scan
+    accepts them."""
+    source = (APP_DIR / "services" / "execution_service.py").read_text()
+    mutated = dict(_trees())
+    mutated["services/execution_service.py"] = ast.parse(
+        source.replace(
+            _SITE,
+            "    password_keys = extract_password_keys(template_data, context) | set()\n"
+            "    password_keys |= set()\n",
+            1,
+        )
+    )
+    assert _scan(mutated) == []

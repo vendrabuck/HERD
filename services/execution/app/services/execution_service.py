@@ -31,6 +31,7 @@ from app.services.driver_loader import (
 from app.services.driver_sandbox import (
     DriverContext,
     DryRunRefused,
+    PasswordKeys,
     execute_driver_method,
     storable_driver_text,
     withheld_context_keys,
@@ -302,10 +303,11 @@ def build_context(
 def redact_context_for_logging(context: dict, password_keys: set[str]) -> dict:
     """Return a copy of context with password fields redacted.
 
-    password_keys should contain the HERD_-prefixed keys that correspond to
-    template fields of type "password" (and a recipe's secret entries). The
-    entries masked are `driver_sandbox.withheld_context_keys`: the ones those keys
-    match in any case, except an entry the context's builder wrote (issue #1785).
+    password_keys should contain the HERD_-prefixed keys `extract_password_keys`
+    names (and a recipe's secret entries). The entries masked are
+    `driver_sandbox.withheld_context_keys`: the ones those keys match in any case (a
+    `PasswordKeys.exact` member by its own key only), except an entry the context's
+    builder wrote (issue #1785).
     """
     withheld = withheld_context_keys(context, password_keys)
     redacted = {}
@@ -317,19 +319,24 @@ def redact_context_for_logging(context: dict, password_keys: set[str]) -> dict:
     return redacted
 
 
-def extract_password_keys(template_data: dict, context: dict) -> set[str]:
+def extract_password_keys(template_data: dict, context: dict) -> PasswordKeys:
     """The HERD_-prefixed keys the password exclusion withholds for this template.
 
-    Every `password`-typed field's key, and every field entry of `context` (an entry
-    its builder did not write, `DriverContext.written`) whose bare key
+    Every field key the template defines as a field that counts as `password`
+    (`herd_common.field_masking.password_field_keys`), matched in any case, and every
+    field entry of `context` (an entry its builder did not write,
+    `DriverContext.written`) whose bare key
     `herd_common.field_masking.keys_treated_as_password` treats as password-typed: on
-    a device template, a key the template does not define as a field of another type;
-    on a dynamic template, only such a key that equals a password field's key in
-    another case, since a recipe's returned instance attributes are stored without a
-    template field (`docs/DRIVERS.md`, "Credentials in returned field_data").
+    a device template, a key the template does not define as a field of a known
+    non-password type; on a dynamic template, only such a key that equals a password
+    field's key in another case, since a recipe's returned instance attributes are
+    stored without a template field (`docs/DRIVERS.md`, "Credentials in returned
+    field_data"). An entry the template does not define as a field is matched by its own
+    key only (`driver_sandbox.PasswordKeys.exact`), so a field of another type whose
+    key differs from it only in case keeps its value.
     """
     sections = template_data.get("sections")
-    keys = {f"HERD_{key}" for key in password_field_keys(sections)}
+    any_case = {f"HERD_{key}" for key in password_field_keys(sections)}
     written = written_context_keys(context)
     entries = {
         key.removeprefix("HERD_"): key
@@ -337,8 +344,7 @@ def extract_password_keys(template_data: dict, context: dict) -> set[str]:
         if key not in written and key.startswith("HERD_")
     }
     treated = keys_treated_as_password(sections, template_data.get("template_type"), entries)
-    keys.update(entries[key] for key in treated)
-    return keys
+    return PasswordKeys(any_case, (entries[key] for key in treated))
 
 
 class _MalformedInventoryBody(Exception):

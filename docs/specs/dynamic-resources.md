@@ -399,6 +399,9 @@ goes live.
   equal to one of them in another case (INV-RED-4 in `inventory.md`), so a recipe must
   return a credential only under a declared password key or keep it in the secrets
   service ([DRIVERS.md](../DRIVERS.md), Credentials in returned field_data; issue #1056).
+  A template update that does not keep one of the template's password fields is refused
+  while an instance device of it exists (INV-TPL-31 in `inventory.md`), so an instance's
+  stored password value stays under a key its template types as `password`.
   A returned key named like a reserved driver-context name (INV-TPL-5) is stored too: it
   is driver-produced, not a template author's field, and in the instance's later driver
   calls `build_context` writes its metadata over it (issue #1785). \

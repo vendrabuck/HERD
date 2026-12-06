@@ -23,7 +23,11 @@ recipe's secret entries are masked in every stored input too.
 On the five device sites the device also stores values under keys its template does not
 define (a renamed, a re-cased, and a removed field, and a key never in any template):
 the exclusion withholds them like a password field's, while the template's text field
-`ip` is carried into the environment and stored unmasked.
+`ip` is carried into the environment and stored unmasked. Two more runs of
+`run_driver_action` pin that such a key is withheld by its own key only (a text field
+`host` beside a stored `HOST` keeps its variable and its stored value), and that a
+dynamic instance's stored keys the template does not define, a recipe's attributes,
+are carried and stored unmasked.
 """
 
 import json
@@ -345,6 +349,56 @@ async def test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_o
         {"HERD_device_id": SWITCH_ID},
         untyped=True,
     )
+
+
+async def test_run_driver_action_carries_a_text_field_beside_its_key_upper_cased(children):
+    """Template field `host` (string), stored `{host, HOST}`: the stored key the template
+    does not define is withheld by its own key only, so the child's `HERD_HOST` holds
+    the text field's value and the stored input keeps it, while `HOST` is masked."""
+    device = {**_switch("Management"), "field_data": {"host": "10.0.0.5", "HOST": "v-old"}}
+    template = {
+        "id": "tmpl-1",
+        "sections": [{"name": "S", "fields": [{"key": "host", "type": "string"}]}],
+    }
+    async with TestSessionLocal() as db:
+        run = await run_driver_action(db, device, template, "status", uuid.UUID(USER_ID))
+    assert run.status == "SUCCESS", run.error
+    [env] = children
+    assert env["HERD_HOST"] == "10.0.0.5"
+    assert "v-old" not in env.values()
+    [params] = await _stored_inputs()
+    assert (params["HERD_host"], params["HERD_HOST"]) == ("10.0.0.5", MASK)
+
+
+async def test_run_driver_action_on_a_dynamic_instance_carries_its_recipe_attributes(children):
+    """A dynamic instance device's stored keys its template does not define are the
+    recipe's returned attributes: the child's environment carries them and the stored
+    input keeps them, while the template's password field and that field's key in
+    another case are withheld and masked."""
+    device = {
+        **_switch("Hypervisor"),
+        "field_data": {
+            "root_password": "v-root",
+            "Root_Password": "v-root-recased",
+            "mgmt_address": "10.9.9.9",
+            "image": "debian-12",
+        },
+    }
+    template = {
+        "id": "tmpl-1",
+        "template_type": "dynamic",
+        "sections": [{"name": "S", "fields": [{"key": "root_password", "type": "password"}]}],
+    }
+    async with TestSessionLocal() as db:
+        run = await run_driver_action(db, device, template, "status", uuid.UUID(USER_ID))
+    assert run.status == "SUCCESS", run.error
+    [env] = children
+    assert (env["HERD_MGMT_ADDRESS"], env["HERD_IMAGE"]) == ("10.9.9.9", "debian-12")
+    assert {"v-root", "v-root-recased"}.isdisjoint(env.values())
+    [params] = await _stored_inputs()
+    assert params["HERD_mgmt_address"] == "10.9.9.9"
+    assert params["HERD_image"] == "debian-12"
+    assert (params["HERD_root_password"], params["HERD_Root_Password"]) == (MASK, MASK)
 
 
 # --- the two recipe sites: fields named like a device's keys -------------------------

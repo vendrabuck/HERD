@@ -672,9 +672,11 @@ class ToolDispatcher:
         # Hostname resolver for the web documentation source. Injected so the
         # unit tests exercise every refused address class without DNS.
         self._docs_resolver = docs_resolver or docs_web.default_resolver
-        # template_id -> (sections, template_type), or None on fetch failure
+        # Keyed by template_id: the template's (sections, template_type), or None
+        # when the fetch failed.
         self._template_cache: dict[str, tuple[Any, str | None] | None] = {}
-        # device_id -> resolved schema response, or None on lookup failure
+        # Keyed by device_id: the resolved schema response, or None when the
+        # lookup failed.
         self._schema_cache: dict[str, dict[str, Any] | None] = {}
         self._device_fetch_semaphore = asyncio.Semaphore(DEVICE_FETCH_CONCURRENCY)
         # The reservation's device ids, read once per dispatcher (one turn) on
@@ -942,8 +944,8 @@ class ToolDispatcher:
 
         # Fetch the template to read connection_type and driver_id (both computed
         # server-side from the joined driver). A separate one-liner here rather
-        # than reusing _password_keys_for_template's cache because that one stores
-        # only the password-key set, not the full template payload.
+        # than reusing _template_fields' cache because that one stores only the
+        # template's sections and type, not the full template payload.
         url = f"{settings.inventory_service_url.rstrip('/')}/templates/{template_id}"
         resp = await self._http.get(url, headers=self._auth_headers)
         if resp.status_code == 404:

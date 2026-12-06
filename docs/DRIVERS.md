@@ -1743,11 +1743,17 @@ name included: that is driver-produced data, not a template author's field, so i
 stored, and in the instance's later driver calls `build_context` writes its metadata over
 it as "Execution metadata" above states. On a non-admin device read inventory masks the
 keys the dynamic template declares as `password` fields, and a key that equals one of
-them in another case. Any other key, every key the template does not declare included, is
+them in another case (compared upper-cased, the way the driver's environment names a
+key). An update of the dynamic template that removes, renames, or retypes one of its
+`password` fields is refused while an instance device of it exists, so an instance's
+stored password value stays under a key the template types as `password`. Any other
+key, every key the template does not declare included, is
 returned as stored to every account that can read the instance device and is copied into
 the driver's environment. (On a device template the rule is the other way round: a stored key
-the template does not define as a field of another type is masked and withheld like a
-password field, `herd_common.field_masking`.) A recipe that produces a credential for the
+the template does not define as a field of a known non-password type is masked and
+withheld like a password field, `herd_common.field_masking`; such a key that the
+template does not define at all is withheld from the environment by its own key only,
+so a field the template defines under the same key in another case keeps its variable.) A recipe that produces a credential for the
 instance (a generated root password, an API key, an SSH private key) must therefore
 either:
 

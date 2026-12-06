@@ -950,10 +950,32 @@ def _odd_recipe_cases(name: str):
                     yield (fields, kind, secret, minimal), args, template
 
 
-def _check_by_variable(case, new_ctx, new_keys, main_ctx, main_keys, bare) -> list[str]:
-    """Every variable of the environment holds what main's held or the builder's own
-    value; every entry main masked is still masked unless the builder wrote it; every
-    builder-written value is carried and stored unmasked."""
+def _typed_text_entries(template: dict, ctx: dict, main_stored: dict) -> set[tuple[str, str]]:
+    """(variable, value) for each field entry the template defines as a `string` field
+    that main stored unmasked: an ordinary value. Where main's environment carried that
+    variable with another entry's value (the entry that came last, a stored key the
+    template does not define), the variable now holds the field's own value."""
+    text_keys = {
+        f"HERD_{field['key']}"
+        for section in template.get("sections", [])
+        for field in section.get("fields", [])
+        if field.get("type") == "string"
+    }
+    pairs = set()
+    for key in text_keys & set(ctx) - set(getattr(ctx, "written", ())):
+        if main_stored.get(key) != _MASK:
+            pairs.update(context_to_env_vars({key: ctx[key]}).items())
+    return pairs
+
+
+def _check_by_variable(
+    case, new_ctx, new_keys, main_ctx, main_keys, bare, template=None
+) -> list[str]:
+    """Every variable of the environment holds what main's held, the builder's own
+    value, or, for a variable main carried, the value of a `string` field main stored
+    unmasked; every entry main
+    masked is still masked unless the builder wrote it; every builder-written value is
+    carried and stored unmasked."""
     problems = []
     if list(dict(new_ctx).items()) != list(main_ctx.items()):
         problems.append(f"{case}: the builder's context changed")
@@ -965,8 +987,11 @@ def _check_by_variable(case, new_ctx, new_keys, main_ctx, main_keys, bare) -> li
     if new_ctx.written != set(bare) - bare_secret_keys:
         problems.append(f"{case}: reports {sorted(new_ctx.written)}")
     builder_env = context_to_env_vars({key: new_ctx[key] for key in new_ctx.written})
+    typed_text = _typed_text_entries(template or {}, new_ctx, main_stored)
     for variable, value in new_env.items():
         if variable in builder_env and builder_env[variable] == value:
+            continue
+        if (variable, value) in typed_text and variable in main_env:
             continue
         if variable not in main_env or main_env[variable] != value:
             problems.append(f"{case}: {variable} holds what main did not carry")
@@ -1009,6 +1034,7 @@ def test_the_device_builders_exclusion_only_adds_protection_to_main_for_odd_inpu
             _main_build_context(*args),
             _main_extract_password_keys(template),
             bare,
+            template,
         )
     assert count > 300
     assert problems == [], problems[:10]

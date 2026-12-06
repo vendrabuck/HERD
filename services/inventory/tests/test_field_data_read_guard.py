@@ -5,22 +5,31 @@ A non-admin read masks the stored values `field_redaction.masked_field_keys` nam
 
 - A route walk over the real app: every route whose response model carries a field
   named `field_data` (at any depth of its pydantic models, lists, and unions) is listed
-  in `FIELD_DATA_ROUTES` with who may call it. A new such route fails until it is
-  listed; a route open to a non-admin must also be among the reads
-  `test_field_data_untyped_keys.py` drives (`NON_ADMIN_READS`), and a listed route that
-  is gone fails too.
-- An AST scan of `app/`: `DeviceResponse` and `PortResponse` are built only in
-  `_device_to_response` and `_port_to_response`, each of which calls
-  `redact_row_field_data`; `field_redaction` itself masks only through
-  `masked_field_keys`; and nothing in `app/routers` reads a `.field_data` attribute
-  outside those two builders.
+  in `FIELD_DATA_ROUTES` under one of three kinds, each checked against the route:
+  `admin write` (the route depends on `require_admin`, at any depth of its dependency
+  tree), `internal token` (the endpoint's code names `internal_token_matches`), or
+  `non-admin read` (anything else). A new such route fails until it is listed; a listed
+  route that is gone fails; a route listed as admin or internal that lacks that check
+  fails. The non-admin reads must equal `test_field_data_untyped_keys.NON_ADMIN_READS`,
+  the set of routes that file's matrix requests (it records the route that answered each
+  request and asserts the two are equal), so a non-admin route that answers a stored
+  value unmasked, with or without the builder's redaction flag, fails that matrix.
+- An AST scan of `app/`: the names `DeviceResponse` and `PortResponse` are used only
+  inside their builders `_device_to_response` and `_port_to_response`, in a type
+  annotation, or in a route's `response_model=`, so no other code builds or validates
+  one (`DeviceResponse(...)`, `DeviceResponse.model_validate(...)`, an alias, a
+  subclass); each builder calls `redact_row_field_data`; `field_redaction` itself masks
+  only through `masked_field_keys`; and nothing in `app/routers` reads a `.field_data`
+  attribute outside those two builders.
 
 Limits: the walk sees a route's declared `response_model` only, so a route that returns
 a plain dict or a `Response` holding a device's `field_data` without a response model is
-not seen; the AST scan sees calls and attribute reads by name, so a builder reached
-through another name (an alias, `getattr`) is not seen. The bulk export is a file
-answer with no response model: it is admin-only and returns values in clear by rule
-(INV-BULK-3).
+not seen. The `admin write` check sees the dependency, not that the route answers only
+after it; the `internal token` check sees that the endpoint names the token check, not
+that the check guards the answer. The AST scan sees names, so a response class reached
+through `getattr` or another module's attribute under another name is not seen. The
+bulk export is a file answer with no response model: it is admin-only and returns values
+in clear by rule (INV-BULK-3).
 """
 
 import ast
@@ -28,34 +37,32 @@ import typing
 from pathlib import Path
 
 import pydantic
+from app.dependencies.auth import require_admin
 from app.main import app
 from fastapi.routing import APIRoute, iter_route_contexts
 
+from tests.test_field_data_untyped_keys import NON_ADMIN_READS
+
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
-# (method, path): who may call it.
+ADMIN_WRITE = "admin write"
+INTERNAL_TOKEN = "internal token"
+NON_ADMIN_READ = "non-admin read"
+# (method, path): (kind, why its values are returned as they are).
 FIELD_DATA_ROUTES = {
-    ("GET", "/devices"): "non-admin read",
-    ("POST", "/devices/batch"): "non-admin read",
-    ("GET", "/devices/{device_id}"): "non-admin read",
-    ("GET", "/devices/{device_id}/ports"): "non-admin read",
-    ("GET", "/ports/{port_id}"): "non-admin read",
-    ("GET", "/devices/{device_id}/internal"): "internal token, in clear (INV-RED-3)",
-    ("POST", "/devices/internal"): "internal token, in clear (INV-RED-3)",
-    ("POST", "/devices/{device_id}/status"): "internal token, in clear (INV-RED-3)",
-    ("POST", "/devices"): "admin write, in clear (INV-RED-3)",
-    ("PUT", "/devices/{device_id}"): "admin write, in clear (INV-RED-3)",
-    ("POST", "/devices/{device_id}/ports"): "admin write, in clear (INV-RED-3)",
-    ("POST", "/devices/{device_id}/ports/bulk"): "admin write, in clear (INV-RED-3)",
-    ("PUT", "/ports/{port_id}"): "admin write, in clear (INV-RED-3)",
-}
-# The reads test_field_data_untyped_keys.py drives as a non-admin.
-NON_ADMIN_READS = {
-    ("GET", "/devices"),
-    ("POST", "/devices/batch"),
-    ("GET", "/devices/{device_id}"),
-    ("GET", "/devices/{device_id}/ports"),
-    ("GET", "/ports/{port_id}"),
+    ("GET", "/devices"): (NON_ADMIN_READ, "masked (INV-RED-1)"),
+    ("POST", "/devices/batch"): (NON_ADMIN_READ, "masked (INV-RED-1)"),
+    ("GET", "/devices/{device_id}"): (NON_ADMIN_READ, "masked (INV-RED-1)"),
+    ("GET", "/devices/{device_id}/ports"): (NON_ADMIN_READ, "masked (INV-RED-1)"),
+    ("GET", "/ports/{port_id}"): (NON_ADMIN_READ, "masked (INV-RED-1)"),
+    ("GET", "/devices/{device_id}/internal"): (INTERNAL_TOKEN, "in clear (INV-RED-3)"),
+    ("POST", "/devices/internal"): (INTERNAL_TOKEN, "in clear (INV-RED-3)"),
+    ("POST", "/devices/{device_id}/status"): (INTERNAL_TOKEN, "in clear (INV-RED-3)"),
+    ("POST", "/devices"): (ADMIN_WRITE, "in clear (INV-RED-3)"),
+    ("PUT", "/devices/{device_id}"): (ADMIN_WRITE, "in clear (INV-RED-3)"),
+    ("POST", "/devices/{device_id}/ports"): (ADMIN_WRITE, "in clear (INV-RED-3)"),
+    ("POST", "/devices/{device_id}/ports/bulk"): (ADMIN_WRITE, "in clear (INV-RED-3)"),
+    ("PUT", "/ports/{port_id}"): (ADMIN_WRITE, "in clear (INV-RED-3)"),
 }
 BUILDERS = {"_device_to_response": "DeviceResponse", "_port_to_response": "PortResponse"}
 # (file, function) in app/routers that read a `.field_data` attribute that is not a
@@ -76,27 +83,68 @@ def _carries_field_data(tp, seen: set) -> bool:
     return False
 
 
-def _field_data_routes() -> set[tuple[str, str]]:
-    found = set()
+def _field_data_routes() -> dict[tuple[str, str], object]:
+    """(method, path) to the route context, for every route that answers field_data."""
+    found = {}
     # The walk the OpenAPI generator takes: a route of an included router carries its
     # prefix in the context's path.
     for context in iter_route_contexts(app.routes):
         route = context.original_route
         if isinstance(route, APIRoute) and _carries_field_data(route.response_model, set()):
-            found.update((method, context.path) for method in context.methods or ())
+            found.update({(method, context.path): context for method in context.methods or ()})
     assert found, "the walk found no route at all"
     return found
 
 
-def test_every_route_that_answers_field_data_is_listed_with_who_may_call_it():
-    found = _field_data_routes()
-    assert found - set(FIELD_DATA_ROUTES) == set(), "a new route answers field_data: list it"
-    assert set(FIELD_DATA_ROUTES) - found == set(), "a listed route no longer answers field_data"
+def _depends_on(dependant, call) -> bool:
+    return any(d.call is call or _depends_on(d, call) for d in dependant.dependencies)
+
+
+def _kind_of(context) -> str:
+    """The kind a route is by its own code: admin, internal, or a non-admin read."""
+    route = context.original_route
+    if _depends_on(route.dependant, require_admin):
+        return ADMIN_WRITE
+    if "internal_token_matches" in route.endpoint.__code__.co_names:
+        return INTERNAL_TOKEN
+    return NON_ADMIN_READ
+
+
+def _route_problems(found: dict, listed: dict) -> list[str]:
+    problems = [f"{key}: answers field_data, list it" for key in sorted(set(found) - set(listed))]
+    problems += [
+        f"{key}: listed, answers no field_data" for key in sorted(set(listed) - set(found))
+    ]
+    for key in sorted(set(found) & set(listed)):
+        kind = _kind_of(found[key])
+        if listed[key][0] != kind:
+            problems.append(f"{key}: listed as {listed[key][0]}, the route is a {kind}")
+    return problems
+
+
+def test_every_route_that_answers_field_data_is_listed_as_the_kind_it_is():
+    assert _route_problems(_field_data_routes(), FIELD_DATA_ROUTES) == []
 
 
 def test_every_non_admin_field_data_route_is_driven_by_the_matrix():
-    non_admin = {key for key, who in FIELD_DATA_ROUTES.items() if who == "non-admin read"}
+    non_admin = {key for key, (kind, _) in FIELD_DATA_ROUTES.items() if kind == NON_ADMIN_READ}
     assert non_admin == NON_ADMIN_READS
+
+
+def test_the_route_check_fails_on_a_new_route_or_a_kind_the_route_is_not():
+    """The walk's own proof: an unlisted route, a gone route, and a route listed as
+    admin or internal that lacks that check each fail."""
+    found = _field_data_routes()
+    unlisted = {k: v for k, v in FIELD_DATA_ROUTES.items() if k != ("GET", "/ports/{port_id}")}
+    assert _route_problems(found, unlisted) != []
+    gone = {**FIELD_DATA_ROUTES, ("GET", "/devices/gone"): (NON_ADMIN_READ, "")}
+    assert _route_problems(found, gone) != []
+    for key in (("GET", "/devices/{device_id}"), ("PUT", "/devices/{device_id}")):
+        for kind in (ADMIN_WRITE, INTERNAL_TOKEN, NON_ADMIN_READ):
+            if kind == FIELD_DATA_ROUTES[key][0]:
+                continue
+            relabelled = {**FIELD_DATA_ROUTES, key: (kind, "")}
+            assert _route_problems(found, relabelled) != [], (key, kind)
 
 
 def test_the_walk_sees_field_data_at_any_depth():
@@ -137,29 +185,53 @@ def _called_name(call: ast.Call) -> str | None:
     return None
 
 
+def _allowed_name_uses(tree: ast.Module) -> set[ast.AST]:
+    """Nodes inside a type annotation or a `response_model=` keyword."""
+    roots: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AnnAssign):
+            roots.append(node.annotation)
+        elif isinstance(node, ast.arg) and node.annotation is not None:
+            roots.append(node.annotation)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.returns:
+            roots.append(node.returns)
+        elif isinstance(node, ast.keyword) and node.arg == "response_model":
+            roots.append(node.value)
+    return {inner for root in roots for inner in ast.walk(root)}
+
+
+def _response_class_uses(node: ast.AST) -> str | None:
+    """The response class a `Name` or an `Attribute` node names, if it names one."""
+    if isinstance(node, ast.Name) and node.id in BUILDERS.values():
+        return node.id
+    if isinstance(node, ast.Attribute) and node.attr in BUILDERS.values():
+        return node.attr
+    return None
+
+
 def _scan(trees: dict[Path, ast.Module]) -> list[str]:
     problems = []
     builder_calls: dict[str, set[str]] = {name: set() for name in BUILDERS}
     for path, tree in trees.items():
         rel = path.relative_to(APP_DIR).as_posix()
         owner = _enclosing_functions(tree)
+        allowed = _allowed_name_uses(tree)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                name = _called_name(node)
-                where = owner.get(node)
-                if name in BUILDERS.values() and BUILDERS.get(where) != name:
-                    problems.append(f"{rel}: {name} built outside its builder ({where})")
-                if where in BUILDERS and rel.startswith("routers/"):
-                    builder_calls[where].add(name)
+            name = _response_class_uses(node)
+            where = owner.get(node)
+            if name and node not in allowed and BUILDERS.get(where) != name:
+                problems.append(f"{rel}:{node.lineno}: {name} used outside its builder ({where})")
+            if isinstance(node, ast.Call) and where in BUILDERS and rel.startswith("routers/"):
+                builder_calls[where].add(_called_name(node))
             if (
                 isinstance(node, ast.Attribute)
                 and node.attr == "field_data"
                 and isinstance(node.ctx, ast.Load)
                 and rel.startswith("routers/")
-                and owner.get(node) not in BUILDERS
-                and (rel, owner.get(node)) not in OTHER_FIELD_DATA_READS
+                and where not in BUILDERS
+                and (rel, where) not in OTHER_FIELD_DATA_READS
             ):
-                problems.append(f"{rel}: reads .field_data outside a builder ({owner.get(node)})")
+                problems.append(f"{rel}: reads .field_data outside a builder ({where})")
         if rel == "services/field_redaction.py":
             redact = next(
                 n
@@ -206,6 +278,32 @@ def test_the_scan_fails_on_a_builder_that_skips_the_rule_or_a_route_that_bypasse
             devices,
             _INTERNAL_READ_RETURN,
             "    _ = device.field_data\n" + _INTERNAL_READ_RETURN,
+        ),
+        "a route validates its own answer": (
+            devices,
+            _INTERNAL_READ_RETURN,
+            _INTERNAL_READ_RETURN.replace(
+                "_device_to_response(device)",
+                "DeviceResponse.model_validate(device, from_attributes=True).model_dump()",
+            ),
+        ),
+        "a port route validates its own answer": (
+            APP_DIR / "routers" / "ports.py",
+            "        return [_port_to_response(p, redact_passwords=True) for p in ports]",
+            "        return [PortResponse.model_validate(p, from_attributes=True) for p in ports]",
+        ),
+        "a route builds through an alias": (
+            devices,
+            _INTERNAL_READ_RETURN,
+            "    answer = DeviceResponse\n"
+            + _INTERNAL_READ_RETURN.replace(
+                "_device_to_response(device)", "answer(**vars(device))"
+            ),
+        ),
+        "a subclass of the response": (
+            devices,
+            "def _device_to_response(",
+            "class _Clear(DeviceResponse):\n    pass\n\n\ndef _device_to_response(",
         ),
         "the redaction skips the decision": (
             redaction,
