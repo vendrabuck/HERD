@@ -39,7 +39,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from app.models.fork import ForkL3Route, ForkStatus_ACTIVE, ForkVersion, ReservationFork
+from app.models.fork import ForkStatus_ACTIVE, ForkVersion, ReservationFork
 from app.routes.forks import get_fork_internal
 from app.services.fork_save_service import resolve_canvas_wiring
 from app.services.fork_save_service import save_fork as _real_save_fork
@@ -61,34 +61,20 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-@pytest.fixture(autouse=True)
-def _use_cabling_schema():
-    """Point the ORM Table objects at the real "cabling" schema for this file only.
-
-    Mirrors the sibling live-PG files' fixture of the same name:
-    services/cabling/conftest.py forces DB_SCHEMA="" for the SQLite unit suite, so
-    every cabling model's mapped Table carries schema=None by the time this module's
-    tests run. The live database's migrations created these tables under the real
-    "cabling" schema.
-    """
-    tables = (
-        ReservationFork.__table__,
-        ForkVersion.__table__,
-        ForkL3Route.__table__,
-    )
-    original = tuple(t.schema for t in tables)
-    for t in tables:
-        t.schema = "cabling"
-    try:
-        yield
-    finally:
-        for t, schema in zip(tables, original, strict=True):
-            t.schema = schema
+# services/cabling/conftest.py forces DB_SCHEMA="" for the SQLite unit suite, so the
+# mapped tables carry schema=None, while the live database's migrations created them
+# under "cabling". Every connection this suite opens sets its search_path to that one
+# schema, so the unqualified statements resolve to the real tables. The suite never
+# assigns a table's `schema`: the mapper keeps the copy of the table it first built a
+# statement from, so a reassigned schema outlives any restore and breaks later tests
+# in the same process (issue #1743; tests/unit/test_no_table_schema_reassignment.py).
+CABLING_SCHEMA = "cabling"
+_CONNECT_ARGS = {"server_settings": {"search_path": CABLING_SCHEMA}}
 
 
 @pytest.fixture
 async def pg_engine():
-    engine = create_async_engine(PG_DSN)
+    engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
     yield engine
     await engine.dispose()
 

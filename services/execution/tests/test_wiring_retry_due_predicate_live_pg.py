@@ -106,7 +106,8 @@ _OWN_TABLES = (*_LEDGER_MODELS, ReservationWiringState)
 # The mapped tables carry no schema in this process: services/execution/conftest.py
 # forces DB_SCHEMA="" for the SQLite unit suite, and Settings is fixed at first import.
 # The live database's migrations created them under "execution". This suite does NOT
-# flip `__table__.schema` to bridge that, as the claim suite does: the ORM memoizes
+# flip `__table__.schema` to bridge that (no test may, issue #1743 and
+# tests/unit/test_no_table_schema_reassignment.py): the ORM memoizes
 # table-derived constructs the first time a statement is built, so a schema flipped
 # for one file can outlive the fixture and reach a later SQLite test in the same
 # pytest run, which then fails with "no such table: execution.<table>" (seen here
