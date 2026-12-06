@@ -257,10 +257,13 @@ the web interface's API does.
   error` when the text is empty. \
   Enforced in: `services/integration/app/routers/reservations.py` (`_propagate_if_error`) \
   Pinned by: none
-- **INTEG-FACADE-14.** A transport error or a 10 second timeout reaching reservations
-  answers 503 `Reservations service unavailable`, fail closed. \
-  Enforced in: `services/integration/app/routers/reservations.py` (`_forward`, `UPSTREAM_TIMEOUT`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_upstream_unreachable_is_503`)
+- **INTEG-FACADE-14.** A transport error or a timeout reaching reservations answers 503
+  `Reservations service unavailable`, fail closed. The timeout is
+  `RESERVATIONS_TIMEOUT_SECONDS` (10 seconds by default) for each phase of the forward:
+  connect, write, each read, and the wait for a connection in the service's pooled
+  client (issue #1346); a wait for a pooled connection past it is a timeout too. \
+  Enforced in: `services/integration/app/routers/reservations.py` (`_forward`, `reservations_timeout_seconds`); `services/integration/app/config.py` (`reservations_timeout_seconds`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
+  Pinned by: `services/integration/tests/test_facade.py` (`test_upstream_unreachable_is_503`, `test_every_forward_takes_its_timeout_from_reservations_timeout_seconds`)
 - **INTEG-FACADE-15.** The `{reservation_id}` path segment must be a UUID: anything else
   is FastAPI's 422 (`uuid_parsing` at `["path", "reservation_id"]`) and no upstream call
   is made, so a percent-encoded `?` or a dot segment can never change the upstream route.
@@ -567,9 +570,10 @@ and then recorded as dead without holding up anyone else.
   seconds after the first (the fifth entry is not used); a key still unreadable then
   leaves the `failed` row, and no HERD service reads the dead-letter subject back. No
   delivery is ever signed with an empty or placeholder key. The read, the store, and the
-  delete each use a 10 second timeout for every phase (connect, read, write, and pool). \
-  Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`, `SIGNING_KEY_NOT_FOUND`, `SIGNING_KEY_UNAVAILABLE`, `KEY_UNAVAILABLE`); `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `SigningKeyMissing`, `SigningKeyUnavailable`, `SECRETS_TIMEOUT_SECONDS`); `services/integration/app/services/nats_consumer.py` (`handle_event`, `SigningKeyRetry`, `NATS_NAK_BACKOFF_SECONDS`, `NATS_MAX_DELIVER`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it`, `test_a_key_that_is_gone_fails_the_delivery_without_sending`, `test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_for_a_retry`, `test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_what_is_owed`, `test_a_key_still_unavailable_at_the_last_delivery_is_dead_lettered`, `test_a_missing_key_does_not_nak_the_event`, `test_a_refused_destination_reads_no_key`, `test_fetch_reads_the_internal_route_with_the_internal_token_only`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_fetch_without_a_key_id_is_missing_and_sends_nothing`, `test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`); `tests/integration/test_webhooks_flow.py` (`test_signing_key_lives_in_the_secrets_service`)
+  delete each use a timeout of `SECRETS_TIMEOUT_SECONDS` (10 seconds by default, issue
+  #1346) for every phase (connect, read, write, and the wait for a pooled connection). \
+  Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`, `SIGNING_KEY_NOT_FOUND`, `SIGNING_KEY_UNAVAILABLE`, `KEY_UNAVAILABLE`); `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `SigningKeyMissing`, `SigningKeyUnavailable`, `secrets_timeout_seconds`); `services/integration/app/config.py` (`secrets_timeout_seconds`); `services/integration/app/services/nats_consumer.py` (`handle_event`, `SigningKeyRetry`, `NATS_NAK_BACKOFF_SECONDS`, `NATS_MAX_DELIVER`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it`, `test_a_key_that_is_gone_fails_the_delivery_without_sending`, `test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_for_a_retry`, `test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_what_is_owed`, `test_a_key_still_unavailable_at_the_last_delivery_is_dead_lettered`, `test_a_missing_key_does_not_nak_the_event`, `test_a_refused_destination_reads_no_key`, `test_fetch_reads_the_internal_route_with_the_internal_token_only`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_fetch_without_a_key_id_is_missing_and_sends_nothing`, `test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`, `test_every_secrets_call_takes_its_timeout_from_secrets_timeout_seconds`); `tests/integration/test_webhooks_flow.py` (`test_signing_key_lives_in_the_secrets_service`)
 - **INTEG-HOOK-28.** No log line, ledger row, or exception message of the integration
   service, and no answer of it other than the registration's 201, carries a signing key
   (the secrets service's internal reveals do, INTEG-HOOK-24): a failure to store, read, or
@@ -925,7 +929,7 @@ everyone with a live reservation on it is told.
   Pinned by: `services/notifications/tests/test_health_recipients.py` (`test_admin_list_returns_empty_when_token_missing`, `test_admin_list_returns_empty_on_http_error`, `test_admin_list_returns_empty_on_non_200`, `test_admin_list_returns_empty_on_malformed_json`, `test_admin_list_skips_unparseable_ids`)
 - **INTEG-HEALTH-6.** The active-holder lookup is made per event, uncached, and answers
   an empty list on the same failures. \
-  Enforced in: `services/notifications/app/services/health_recipients.py` (`_fetch_active_reservation_holders`) \
+  Enforced in: `services/notifications/app/services/health_recipients.py` (`_fetch_active_reservation_holders`, `HOLDERS_FETCH_TIMEOUT_SECONDS`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
   Pinned by: `services/notifications/tests/test_health_recipients.py` (`test_holders_returns_empty_when_token_missing`, `test_holders_returns_empty_on_http_error`, `test_holders_returns_empty_on_non_200`, `test_holders_returns_empty_on_malformed_json`, `test_holders_skips_unparseable_ids`)
 - **INTEG-HEALTH-7.** With no recipient the event produces nothing and is acked: when
   both lookups fail, the notification is lost, fail open. By decision; see the
@@ -1024,7 +1028,7 @@ they hear about; everything is on in the app by default and off everywhere else.
 - **INTEG-PREFS-3.** The read and write proxy fail closed: a transport error answers 503
   `user-profile unreachable`, and any user-profile status of 400 or above answers 503
   `user-profile error: <status>`. \
-  Enforced in: `services/notifications/app/routers/notifications.py` (`_fetch_prefs_via_jwt`, `put_preferences`) \
+  Enforced in: `services/notifications/app/routers/notifications.py` (`_fetch_prefs_via_jwt`, `put_preferences`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
   Pinned by: `services/notifications/tests/test_router.py` (`test_get_preferences_returns_503_on_transport_error`, `test_get_preferences_returns_503_on_upstream_4xx`, `test_put_preferences_returns_503_on_transport_error`, `test_put_preferences_returns_503_on_upstream_4xx`)
 - **INTEG-PREFS-4.** A write reads the current preferences, merges the body's `events`
   key by key, sends the result to user-profile as a `PATCH` of
@@ -1296,15 +1300,15 @@ the log action.
 
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
-| Out (integration) | reservations | `POST /`, `GET /`, `GET /{id}`, `DELETE /{id}`, `PUT /{id}/release`, `GET /{id}/wiring-status` (caller's JWT, 10 s) | every facade route | Fail closed: 503 (INTEG-FACADE-14); a refusal is relayed (INTEG-FACADE-12) |
+| Out (integration) | reservations | `POST /`, `GET /`, `GET /{id}`, `DELETE /{id}`, `PUT /{id}/release`, `GET /{id}/wiring-status` (caller's JWT, `RESERVATIONS_TIMEOUT_SECONDS`, 10 s by default) | every facade route | Fail closed: 503 (INTEG-FACADE-14); a refusal is relayed (INTEG-FACADE-12) |
 | Out (integration) | external receiver | `POST <target_url>` (`WEBHOOK_DELIVERY_TIMEOUT_SECONDS` per attempt, redirects not followed) | deliver an event | Retried, then a `dead` row; never fails the message (INTEG-HOOK-14, INTEG-HOOK-19); a destination not allowed is a `failed` row with no POST (INTEG-HOOK-23) |
 | Out (integration) | DNS | resolve the `target_url` host at registration and before each delivery | the destination rule | Fail closed: 422 at registration, a `failed` row at delivery (INTEG-HOOK-2, INTEG-HOOK-23) |
-| Out (integration) | secrets | `POST /internal/secrets`, `DELETE /internal/secrets/{id}?managed_by=integration` (internal token, 10 s) | store and remove a webhook signing key, a secret this service manages | Fail closed: nothing stored or deleted; 503, or 409 with fixed wording for a delete the secrets service refuses with 409 `secret_in_use`; only its 404 `Secret not found` counts as already removed (INTEG-HOOK-24, INTEG-HOOK-25) |
-| Out (integration) | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s), not cached | read a signing key for one delivery | Fail closed: nothing sent; a key that is gone is a `failed` row, a key that cannot be read is a `failed` row and a NAK (INTEG-HOOK-27) |
+| Out (integration) | secrets | `POST /internal/secrets`, `DELETE /internal/secrets/{id}?managed_by=integration` (internal token, `SECRETS_TIMEOUT_SECONDS`, 10 s by default) | store and remove a webhook signing key, a secret this service manages | Fail closed: nothing stored or deleted; 503, or 409 with fixed wording for a delete the secrets service refuses with 409 `secret_in_use`; only its 404 `Secret not found` counts as already removed (INTEG-HOOK-24, INTEG-HOOK-25) |
+| Out (integration) | secrets | `GET /internal/secrets/{id}/value` (internal token, `SECRETS_TIMEOUT_SECONDS`, 10 s by default), not cached | read a signing key for one delivery | Fail closed: nothing sent; a key that is gone is a `failed` row, a key that cannot be read is a `failed` row and a NAK (INTEG-HOOK-27) |
 | Out (notifications) | auth | `GET /internal/admins` (internal token, 5 s), cached | health recipients | Fail open: no admin recipients for that event, not cached (INTEG-HEALTH-4, INTEG-HEALTH-5) |
 | Out (notifications) | reservations | `GET /internal/active-users?device_id` (internal token, 5 s) | health recipients | Fail open: no holder recipients (INTEG-HEALTH-6) |
 | Out (notifications) | user-profile | `GET /preferences/internal?user_id` (internal token, 5 s), cached | a recipient's preferences | Fail open: defaults for that event, not cached (INTEG-PREFS-6, INTEG-PREFS-7) |
-| Out (notifications) | user-profile | `GET /preferences`, `PATCH /preferences` (caller's JWT, 10 s) | the preferences proxy | Fail closed: 503 (INTEG-PREFS-3) |
+| Out (notifications) | user-profile | `GET /preferences`, `PATCH /preferences` (caller's JWT, `USER_PROFILE_TIMEOUT_SECONDS`, 10 s by default) | the preferences proxy | Fail closed: 503 (INTEG-PREFS-3) |
 | Out (notifications) | auth | `GET /internal/users/{id}/contact` (internal token, 5 s), cached | email address, chat username | Fail open: email skipped, chat by id, not cached (INTEG-OUT-5, INTEG-OUT-6) |
 | Out (notifications) | SMTP server, chat URL, outbound webhook URL | SMTP send, `POST` (the channel's timeout) | outbound channels | Logged and swallowed; claim released (INTEG-OUT-3, INTEG-OUT-4) |
 | Out (both) | NATS | DLQ publish | dead letters | Logged; the message is still acked (INTEG-CONSUME-9, INTEG-NCONSUME-9) |
@@ -1323,6 +1327,9 @@ the log action.
 | `NATS_NAK_BACKOFF_SECONDS` (both) | `1,5,15,60,120` | Delay before each redelivery of a nacked message |
 | `RESERVATIONS_SERVICE_URL` (both) | `http://reservations:8000` | The facade's upstream; notifications' holder lookup |
 | `SECRETS_SERVICE_URL` (integration) | `http://secrets:8000` | Where webhook signing keys are stored, read, and removed (INTEG-HOOK-24, INTEG-HOOK-25, INTEG-HOOK-27) |
+| `RESERVATIONS_TIMEOUT_SECONDS` (integration) | `10` | Timeout of each phase of a facade forward to reservations; above zero and finite or the service refuses to start (INTEG-FACADE-14) |
+| `SECRETS_TIMEOUT_SECONDS` (integration) | `10` | Timeout of each phase of a signing key store, read, or removal (INTEG-HOOK-27) |
+| `USER_PROFILE_TIMEOUT_SECONDS` (notifications) | `10` | Timeout of each phase of the preferences proxy's calls (INTEG-PREFS-3); the internal preferences read keeps 5 seconds |
 | `PREFERENCES_CACHE_TTL_SECONDS` (notifications) | `30` | Cache for preferences and contacts |
 | `HEALTH_NOTIFY_ADMIN_CACHE_TTL_SECONDS` (notifications) | `60` | Cache for the admin list |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`, `SMTP_TIMEOUT_SECONDS`, `EMAIL_FROM` (notifications) | empty, `587`, empty, empty, `true`, `10`, empty | Email transport (INTEG-OUT-2, INTEG-OUT-7) |

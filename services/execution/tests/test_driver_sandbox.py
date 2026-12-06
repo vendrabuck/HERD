@@ -529,8 +529,8 @@ def test_stray_output_never_replaces_the_sandbox_answer(case):
 @pytest.mark.usefixtures("private_temp_root")
 def test_stray_output_then_a_raise_still_reports_the_class_name(case):
     """A driver that writes stray text and then raises fails with
-    `driver raised ValueError`: the stray text, now on stderr, never pushes the
-    runner's line off the end."""
+    `driver raised ValueError`: the stray text is on stderr, and the runner's
+    failure answer is on the answer channel, where nothing else writes."""
     driver_dir = _make_driver_dir(driver_source(case, {}, raises=("login",)))
     result = execute_driver_method(driver_dir, "login", {}, timeout=60)
     assert result["success"] is False
@@ -538,6 +538,60 @@ def test_stray_output_then_a_raise_still_reports_the_class_name(case):
     assert result["error"] == "driver raised ValueError"
     assert result["exception_class"] == "ValueError"
     assert result["exception_message"] == "raised after stray output"
+
+
+# How a stray-output driver's method ends, and what the sandbox records for it
+# (`duration_ms`, `transcript`, and `stderr` aside).
+_STRAY_ENDINGS = {
+    "returns": {"success": True, "output": ANSWER, "error": None},
+    "raises": {
+        "success": False,
+        "output": None,
+        "error": "driver raised ValueError",
+        "exception_class": "ValueError",
+        "exception_message": "raised after stray output",
+    },
+    "calls_sys_exit_3": {
+        "success": False,
+        "output": None,
+        "error": "driver process exited with status 3",
+    },
+}
+
+
+def _stray_driver(case, ending: str) -> str:
+    if ending == "returns":
+        return driver_source(case, {"login": ANSWER})
+    source = driver_source(case, {}, raises=("login",))
+    if ending == "calls_sys_exit_3":
+        return source.replace('raise ValueError("raised after stray output")', "sys.exit(3)")
+    return source
+
+
+@pytest.mark.parametrize("ending", list(_STRAY_ENDINGS))
+@pytest.mark.parametrize("case", STRAY_CASES, ids=lambda c: c.name)
+@pytest.mark.usefixtures("private_temp_root")
+def test_what_is_written_after_the_child_ends_never_changes_what_is_recorded(
+    monkeypatch, case, ending
+):
+    """The parent sees the child's exit and only then kills its process group, so a
+    process the driver started that is still running (`helper_still_running`) goes
+    on writing to the child's stderr after the child's last write. Here every
+    group kill waits 50 milliseconds first, long enough for that helper to write
+    several more lines after the child ended, as a slow parent on a loaded host
+    can: the run is still recorded the way the method ended, for every case and
+    every ending, because the runner's answer, a failure answer included, is on
+    the answer channel, which no helper holds."""
+    real_kill_group = driver_sandbox._kill_group
+
+    def _kill_group_late(pgid):
+        time.sleep(0.05)
+        real_kill_group(pgid)
+
+    monkeypatch.setattr(driver_sandbox, "_kill_group", _kill_group_late)
+    driver_dir = _make_driver_dir(_stray_driver(case, ending))
+    result = execute_driver_method(driver_dir, "login", {}, timeout=60)
+    assert _recorded(result) == _STRAY_ENDINGS[ending], result
 
 
 _EXITS_EARLY = {
@@ -744,9 +798,6 @@ def _recorded(result: dict) -> dict:
         pytest.param(_LEFT_BEHIND[t], *_METHOD_ENDINGS[e], id=f"{t}-{e}")
         for t in _LEFT_BEHIND
         for e in _METHOD_ENDINGS
-        # A daemon thread still writing when the runner writes its failure line
-        # can write after it: that is CFG-SBX-6's stated limit, not this rule.
-        if not (t == "daemon_thread_printing" and e == "raises")
     ],
 )
 def test_a_thread_the_driver_leaves_never_decides_how_the_child_ends(left_behind, ending, expected):
@@ -1133,11 +1184,12 @@ class Driver:
 
 
 @pytest.mark.usefixtures("private_temp_root")
-def test_closing_descriptor_2_then_raising_ends_at_once_without_a_failure_line():
-    """A driver that closes descriptor 2 and raises: the failure line cannot be
-    written, and the child still ends at once with status 1 (an unstructured
-    exit, CFG-SBX-7), never through interpreter shutdown. A non-daemon thread
-    that would run once the main thread is done never runs."""
+def test_closing_descriptor_2_then_raising_still_reports_the_class_name_at_once():
+    """A driver that closes descriptor 2 and raises: the failure answer goes to
+    the answer channel, not to descriptor 2, so the class name is still
+    reported, and the child ends at once, never through interpreter shutdown.
+    A non-daemon thread that would run once the main thread is done never
+    runs."""
     driver = """
 import os, threading, time
 
@@ -1160,20 +1212,26 @@ class Driver:
     assert result == {
         "success": False,
         "output": None,
-        "error": "driver process exited with status 1",
-        "stderr": None,
+        "error": "driver raised ValueError",
+        "exception_class": "ValueError",
+        "exception_message": "raised with descriptor 2 closed",
         "transcript": [],
     }
     assert sorted(os.listdir(driver_dir)) == ["driver.py"]
 
 
 @pytest.mark.usefixtures("private_temp_root")
-def test_an_answer_descriptor_the_driver_closed_ends_at_once_with_status_1():
-    """A driver that finds the answer channel and closes it, then returns: the
-    runner cannot write the answer, and the child still ends at once with
-    status 1, writing nothing (no failure line, no traceback): an unstructured
-    exit, CFG-SBX-7. The wind-down still runs when the write fails: the
-    driver's module-level `TemporaryDirectory` is removed."""
+@pytest.mark.parametrize(
+    "ending",
+    ['return {"success": True}', 'raise ValueError("raised with the channel closed")'],
+    ids=["returns", "raises"],
+)
+def test_an_answer_descriptor_the_driver_closed_ends_at_once_with_status_1(ending):
+    """A driver that finds the answer channel and closes it, then returns or
+    raises: the runner cannot write the answer or the failure answer, and the
+    child still ends at once with status 1, writing nothing (no traceback): an
+    unstructured exit, CFG-SBX-7. The wind-down still runs when the write
+    fails: the driver's module-level `TemporaryDirectory` is removed."""
     driver = (
         FIND_ANSWER_FD
         + """
@@ -1186,9 +1244,9 @@ class Driver:
         pass
     def login(self):
         os.close(_find_answer_fd())
-        return {"success": True}
+        ENDING
 """
-    )
+    ).replace("ENDING", ending)
     driver_dir = _make_driver_dir(driver)
     result = execute_driver_method(driver_dir, "login", {}, timeout=30)
     result.pop("duration_ms")
@@ -1272,6 +1330,95 @@ def test_limit_an_exit_callback_that_ends_the_process_sets_the_status(ending):
         "success": False,
         "output": None,
         "error": "driver process exited with status 3",
+    }
+
+
+@pytest.mark.usefixtures("private_temp_root")
+def test_a_thread_that_ends_the_process_after_a_raise_never_makes_it_a_success():
+    """A driver thread that ends the process with status 0 as soon as the answer
+    channel closes, so right after the runner writes its failure answer and
+    before the runner's own exit: whichever exit wins, status 0 or 1, the run is
+    the raise, recorded by its class name, never a success, and the message is
+    never its output."""
+    driver = (
+        FIND_ANSWER_FD
+        + """
+import threading
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        fd = _find_answer_fd()
+
+        def _end_once_the_channel_closes():
+            while True:
+                try:
+                    os.fstat(fd)
+                except OSError:
+                    os._exit(0)
+
+        threading.Thread(target=_end_once_the_channel_closes, daemon=True).start()
+        raise ValueError("message with host 10.0.0.1")
+"""
+    )
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=30)
+    assert _recorded(result) == {
+        "success": False,
+        "output": None,
+        "error": "driver raised ValueError",
+        "exception_class": "ValueError",
+        "exception_message": "message with host 10.0.0.1",
+    }
+
+
+@pytest.mark.usefixtures("private_temp_root")
+@pytest.mark.parametrize(
+    "code",
+    [
+        '#driver-raised {"exception_class": "Forged", "message": "m"}',
+        '{"exception_class": "Forged", "message": "m"}',
+    ],
+    ids=["failure_answer_text", "failure_shaped_json"],
+)
+def test_sys_exit_with_failure_answer_text_is_an_unstructured_exit(code):
+    """`sys.exit(<text>)` writes the text to stderr and ends with status 1: text
+    shaped like a failure answer, marker included, is still an unstructured
+    exit, never `driver raised Forged`, because only the answer channel is read
+    for a raise."""
+    driver = f"""
+import sys
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        sys.exit({code!r})
+"""
+    result = execute_driver_method(_make_driver_dir(driver), "login", {}, timeout=30)
+    result.pop("duration_ms")
+    assert result == {
+        "success": False,
+        "output": None,
+        "error": "driver process exited with status 1",
+        "stderr": code + "\n",
+        "transcript": [],
+    }
+
+
+@pytest.mark.usefixtures("private_temp_root")
+def test_an_exit_callback_that_ends_with_status_0_after_a_raise_is_never_a_success():
+    """`os._exit(0)` in an exit callback after the method raised: the runner writes
+    its failure answer only after the wind-down, so the child exits 0 with
+    nothing on the answer channel, a failed run with the fixed error, and the
+    failure answer is never taken for a returned value."""
+    code, _ = _METHOD_ENDINGS["raises"]
+    driver_dir = _make_driver_dir(_callback_driver("os._exit(0)", code))
+    result = execute_driver_method(driver_dir, "login", {}, timeout=30)
+    assert _recorded(result) == {
+        "success": False,
+        "output": None,
+        "error": driver_sandbox.ANSWER_MISSING_ERROR,
     }
 
 
@@ -1607,11 +1754,10 @@ def _cleanup(record_path: str) -> None:
 
 
 @pytest.fixture
-def group_run(monkeypatch, tmp_path):
-    """(driver dir, context for a mode, record path); cleans up after the test."""
-    # The drivers fork; RLIMIT_NPROC counts every process and thread of this
-    # host's user, which is not what these tests are about.
-    monkeypatch.setattr(driver_sandbox.settings, "driver_rlimit_nproc", 0)
+def group_run(tmp_path):
+    """(driver dir, context for a mode, record path); cleans up after the test. The
+    drivers fork: conftest's `_sandbox_nproc_unlimited` keeps the host-wide RLIMIT_NPROC
+    count out of these tests."""
     driver_dir = _make_driver_dir(GROUP_DRIVER)
     record_path = str(tmp_path / "record.json")
 
@@ -1978,7 +2124,6 @@ def test_no_descriptor_or_thread_is_left_after_any_ending(monkeypatch, tmp_path)
     ends of the exit pipe) and leaves no thread behind. One round of every ending
     warms up whatever opens a descriptor once; two more rounds must leave the
     counts where they were."""
-    monkeypatch.setattr(driver_sandbox.settings, "driver_rlimit_nproc", 0)
     driver_dir = _make_driver_dir(GROUP_DRIVER)
     records: list[str] = []
     endings = [("return", 20), ("hold_pipes", 20), ("raise", 20), ("die", 20), ("hang", 1)]

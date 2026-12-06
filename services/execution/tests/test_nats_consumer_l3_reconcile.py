@@ -31,11 +31,11 @@ from app.services.nats_consumer import (
     _apply_l3_adjacency,
     _derive_l3_adjacency,
     _fetch_latest_config,
-    _FetchContext,
     _route_run_identity,
     handle_wiring_changed,
 )
 from app.services.route_service import record_route_active, record_route_failed
+from app.services.wiring.upstream import UpstreamReader
 from herd_common.l3_route_identity import route_identity_key
 from herd_common.l3_route_limit import MAX_ROUTES_PER_SWITCH
 from sqlalchemy import delete, select
@@ -55,6 +55,7 @@ from tests._driver_audit import (
     read_runs,
     run_input_params,
 )
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -203,16 +204,25 @@ def _l3_recorder(fail=None):
     return execute_fn, calls
 
 
-def _patches(
-    execute_fn,
+def _reader(
     fork_wires,
     config_fetch=_config_fetch,
     l3_routes=None,
-    driver_metadata=None,
     device_fetch=_device_fetch,
     template=TEMPLATE_DATA,
+    client=None,
 ):
     wires_return = ForkIntent(fork_wires, l3_routes) if l3_routes is not None else fork_wires
+    return StubUpstreamReader(
+        devices=device_fetch,
+        templates=always(template),
+        latest_configs=config_fetch,
+        fork_intents=always(wires_return),
+        client=client,
+    )
+
+
+def _patches(execute_fn, driver_metadata=None):
     # ADR 0014 addendum X-G (issue #755): the capability claim execution reads
     # from the driver's cached metadata. Defaults to the real function, which
     # finds no DriverCache row in these in-memory tests and so answers
@@ -228,22 +238,9 @@ def _patches(
         else []
     )
     return [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         *metadata_patches,
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=wires_return),
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_latest_config",
-            new=AsyncMock(side_effect=config_fetch),
-        ),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ]
 
@@ -265,14 +262,13 @@ async def _reconcile(
         kwargs["config_fetch"] = config_fetch
     if l3_routes is not None:
         kwargs["l3_routes"] = l3_routes
-    if driver_metadata is not None:
-        kwargs["driver_metadata"] = driver_metadata
     with ExitStack() as stack:
-        for p in _patches(execute_fn, fork_wires, **kwargs):
+        for p in _patches(execute_fn, driver_metadata):
             stack.enter_context(p)
         await handle_wiring_changed(
             {"reservation_id": RES_ID, "fork_version": fork_version},
             _db_session_factory(),
+            reader=_reader(fork_wires, **kwargs),
         )
     return calls
 
@@ -293,20 +289,14 @@ async def _active_switches():
 
 
 async def test_derive_dut_to_l3_joins_switch():
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l3_adjacency([_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")], ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    m = await _derive_l3_adjacency([_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")], ctx)
     assert m == {SW_L3}
 
 
 async def test_derive_l3_to_l3_trunk_contributes_nothing():
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l3_adjacency([_wire(SW_L3, "xe-0/0/9", SW_L3_B, "xe-0/0/9")], ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    m = await _derive_l3_adjacency([_wire(SW_L3, "xe-0/0/9", SW_L3_B, "xe-0/0/9")], ctx)
     assert m == set(), "an inter-switch L3 trunk is assumed provisioned, no adjacency"
 
 
@@ -314,22 +304,16 @@ async def test_derive_through_l1_credits_the_l3_side():
     """DUT - L1 - L3: two hops; the L3 switch is credited even though no reserved DUT is
     directly adjacent to it (the divergence from the legacy device-set resolver)."""
     wires = [_wire(DUT1, "eth0", SW_L1, "1/0/1"), _wire(SW_L1, "1/0/2", SW_L3, "ge-0/0/1")]
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l3_adjacency(wires, ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    m = await _derive_l3_adjacency(wires, ctx)
     assert m == {SW_L3}
 
 
 async def test_derive_dedups_shared_adjacency():
     """Two DUTs both adjacent to one L3 switch collapse to one adjacency entry."""
     wires = [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1"), _wire(DUT2, "eth1", SW_L3, "ge-0/0/2")]
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l3_adjacency(wires, ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    m = await _derive_l3_adjacency(wires, ctx)
     assert m == {SW_L3}
 
 
@@ -690,18 +674,8 @@ async def test_apply_l3_adjacency_switch_not_found_parks_provision_failed():
         return None if str(device_id) == gone_switch else DEVICES.get(str(device_id))
 
     execute_fn, calls = _l3_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=device_fetch, templates=always(TEMPLATE_DATA))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):
@@ -724,13 +698,8 @@ async def test_apply_l3_adjacency_switch_not_found_parks_provision_failed():
 
 async def test_apply_l3_adjacency_template_not_found_parks_provision_failed():
     execute_fn, calls = _l3_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch, templates=always(None))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=None)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=None)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):
@@ -757,18 +726,8 @@ async def test_apply_l3_adjacency_driver_load_raises_parks_provision_failed():
     from app.services.driver_loader import DriverPackageError
 
     execute_fn, calls = _l3_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch, templates=always(TEMPLATE_DATA))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch(
             "app.services.driver_loader.load_driver",
             new=AsyncMock(side_effect=DriverPackageError("package corrupt")),
@@ -804,18 +763,8 @@ async def test_apply_l3_adjacency_deprovision_switch_not_found_parks_failed():
         return None if str(device_id) == gone_switch else DEVICES.get(str(device_id))
 
     execute_fn, calls = _l3_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=device_fetch, templates=always(TEMPLATE_DATA))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):
@@ -1074,18 +1023,8 @@ async def test_apply_l3_adjacency_frozen_reconcile_runs_removes_skips_adds():
         await s.commit()
 
     execute_fn, calls = _l3_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch, templates=always(TEMPLATE_DATA))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):
@@ -1139,18 +1078,8 @@ async def test_apply_l3_adjacency_frozen_reconcile_only_adds_is_noop():
         await s.commit()
 
     execute_fn, calls = _l3_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch, templates=always(TEMPLATE_DATA))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):
@@ -1395,25 +1324,19 @@ async def test_gate_current_validation_stamp_skips_the_interface_check_too():
 
 async def test_derive_l3_to_l3_trunk_with_intent_on_both_ends_is_adjacent():
     """The exact scenario from the phase 3 brief's addendum X-B."""
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch)
     intent_map = {
         SW_L3: [_intent_route("10.2.0.0/24", "eth1", next_hop="10.0.0.2", device_id=SW_L3)],
         SW_L3_B: [_intent_route("10.1.0.0/24", "eth1", next_hop="10.0.0.1", device_id=SW_L3_B)],
     }
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l3_adjacency([_wire(SW_L3, "eth1", SW_L3_B, "eth1")], ctx, intent_map)
+    m = await _derive_l3_adjacency([_wire(SW_L3, "eth1", SW_L3_B, "eth1")], ctx, intent_map)
     assert m == {SW_L3, SW_L3_B}, "both trunk-skipped ends join adjacency once they carry intent"
 
 
 async def test_derive_l3_to_l3_trunk_with_intent_on_one_end_only():
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch)
     intent_map = {SW_L3: [_intent_route("10.2.0.0/24", "eth1", device_id=SW_L3)]}
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l3_adjacency([_wire(SW_L3, "eth1", SW_L3_B, "eth1")], ctx, intent_map)
+    m = await _derive_l3_adjacency([_wire(SW_L3, "eth1", SW_L3_B, "eth1")], ctx, intent_map)
     assert m == {SW_L3}, "only the side carrying intent joins; the other stays trunk-skipped"
 
 
@@ -1612,9 +1535,9 @@ async def _teardown(execute_fn):
     from app.services.nats_consumer import _teardown_from_ledgers
 
     with ExitStack() as stack:
-        for p in _patches(execute_fn, L3_WIRES):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
-        await _teardown_from_ledgers(RES_ID, _FetchContext(None), _db_session_factory())
+        await _teardown_from_ledgers(RES_ID, _reader(L3_WIRES), _db_session_factory())
 
 
 async def _retry_tick(execute_fn, l3_routes=None):
@@ -1622,9 +1545,11 @@ async def _retry_tick(execute_fn, l3_routes=None):
 
     kwargs = {"l3_routes": l3_routes} if l3_routes is not None else {}
     with ExitStack() as stack:
-        for p in _patches(execute_fn, L3_WIRES, **kwargs):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
-        return await run_wiring_retry_tick(_db_session_factory())
+        return await run_wiring_retry_tick(
+            _db_session_factory(), reader=_reader(L3_WIRES, **kwargs)
+        )
 
 
 async def test_failed_delta_records_previous_and_added_routes_when_remove_fails():
@@ -1901,11 +1826,14 @@ async def test_refused_intent_removed_with_no_configured_routes_retry_releases_t
 
     execute_fn, calls = _l3_recorder()
     with ExitStack() as stack:
-        for p in _patches(execute_fn, L3_WIRES, config_fetch=_no_config_routes, l3_routes={}):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         from app.services.wiring_retry_service import run_wiring_retry_tick
 
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(
+            _db_session_factory(),
+            reader=_reader(L3_WIRES, config_fetch=_no_config_routes, l3_routes={}),
+        )
 
     assert calls == [], "no login and logout around zero route calls"
     assert stats["reconnected"] == 0
@@ -1920,13 +1848,13 @@ async def test_apply_l3_adjacency_provision_with_no_routes_drives_and_records_no
 
     execute_fn, calls = _l3_recorder()
     with ExitStack() as stack:
-        for p in _patches(execute_fn, L3_WIRES):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         await _apply_l3_adjacency(
             RES_ID,
             [],
             [{"device_id": SW_L3, "routes": []}],
-            _FetchContext(None),
+            _reader(L3_WIRES),
             _db_session_factory(),
         )
 
@@ -1954,9 +1882,10 @@ async def _last_applied():
 
 
 def _inventory_config_patches(execute_fn, denied_status, config_body, l3_routes=None):
-    """The `_patches` set with the REAL latest-config read on an httpx MockTransport
-    answering `denied_status` when set and otherwise 200 with `config_body`. Returns
-    (patches, unexpected), `unexpected` recording any other request."""
+    """The `_patches` set, and a stub reader whose latest-config read is the REAL one
+    (not stubbed) over an httpx client on a MockTransport answering `denied_status`
+    when set and otherwise 200 with `config_body`. Returns (patches, reader,
+    unexpected), `unexpected` recording any other request."""
     config_path = f"/devices/{SW_L3}/config-versions/latest/internal"
     unexpected: list = []
 
@@ -1972,33 +1901,34 @@ def _inventory_config_patches(execute_fn, denied_status, config_body, l3_routes=
     transport = httpx.MockTransport(handler)
     kwargs = {"l3_routes": l3_routes} if l3_routes is not None else {}
     patches = [
-        # nats_consumer.httpx is the httpx module itself, so this also covers the
-        # client the wiring retry service opens.
+        # nats_consumer.httpx is the httpx module itself, so this covers every client
+        # the code under test opens.
         patch(
             "app.services.nats_consumer.httpx.AsyncClient",
             new=lambda *a, **kw: real_client(transport=transport),
         ),
-        *_patches(
-            execute_fn,
-            [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")],
-            config_fetch=_fetch_latest_config,
-            **kwargs,
-        ),
+        *_patches(execute_fn),
     ]
-    return patches, unexpected
+    reader = _reader(
+        [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1")],
+        config_fetch=None,
+        client=real_client(transport=transport),
+        **kwargs,
+    )
+    return patches, reader, unexpected
 
 
 async def _reconcile_through_inventory(execute_fn, denied_status, config_body, l3_routes=None):
     """One full reconcile of a DUT-to-L3 wire with the real latest-config read; returns
     the requests the transport did not expect."""
-    patches, unexpected = _inventory_config_patches(
+    patches, reader, unexpected = _inventory_config_patches(
         execute_fn, denied_status, config_body, l3_routes
     )
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
         await handle_wiring_changed(
-            {"reservation_id": RES_ID, "fork_version": 1}, _db_session_factory()
+            {"reservation_id": RES_ID, "fork_version": 1}, _db_session_factory(), reader=reader
         )
     return unexpected
 
@@ -2069,11 +1999,11 @@ async def test_retry_tick_config_read_token_refusal_skips_the_row_then_drives_it
     [before] = await _rows()
 
     execute_fn, calls = _l3_recorder()
-    patches, unexpected = _inventory_config_patches(execute_fn, status, None, l3_routes={})
+    patches, reader, unexpected = _inventory_config_patches(execute_fn, status, None, l3_routes={})
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert calls == [], "no driver session on a refused read"
     assert stats["released"] == 0
@@ -2081,11 +2011,13 @@ async def test_retry_tick_config_read_token_refusal_skips_the_row_then_drives_it
     [after] = await _rows()
     assert _row_columns(after) == _row_columns(before), "skipped, not released"
 
-    patches, _ = _inventory_config_patches(execute_fn, None, CONFIG_BY_SWITCH[SW_L3], l3_routes={})
+    patches, reader, _ = _inventory_config_patches(
+        execute_fn, None, CONFIG_BY_SWITCH[SW_L3], l3_routes={}
+    )
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert stats["reconnected"] == 1
     assert {d for a, d in calls if a == "configure_route"} == {r["destination"] for r in ROUTES}
@@ -2106,22 +2038,24 @@ async def test_manual_retry_config_read_token_refusal_reports_still_failed(statu
     [before] = await _rows()
 
     execute_fn, calls = _l3_recorder()
-    patches, unexpected = _inventory_config_patches(execute_fn, status, None, l3_routes={})
+    patches, reader, unexpected = _inventory_config_patches(execute_fn, status, None, l3_routes={})
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=reader)
 
     assert [r["outcome"] for r in result["results"]] == ["still_failed"]
     assert calls == []
     [after] = await _rows()
     assert _row_columns(after) == _row_columns(before)
 
-    patches, _ = _inventory_config_patches(execute_fn, None, CONFIG_BY_SWITCH[SW_L3], l3_routes={})
+    patches, reader, _ = _inventory_config_patches(
+        execute_fn, None, CONFIG_BY_SWITCH[SW_L3], l3_routes={}
+    )
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=reader)
 
     assert [r["outcome"] for r in result["results"]] == ["reconnected"]
     assert {d for a, d in calls if a == "configure_route"} == {r["destination"] for r in ROUTES}
@@ -2195,27 +2129,23 @@ async def test_gate_passes_an_intent_at_the_limit_counting_a_duplicate_once():
 
     intent = _limit_intent(MAX_ROUTES_PER_SWITCH)
     intent_with_duplicate = intent + [dict(intent[0])]
-    with patch(
-        "app.services.wiring.upstream._fetch_latest_config",
-        new=AsyncMock(side_effect=_config_fetch),
-    ):
-        clean, reason = await _gate_l3_drive_routes(
-            SW_L3,
-            intent_with_duplicate,
-            _FetchContext(None),
-            _db_session_factory(),
-            wired_ports=set(),
-        )
-        assert reason is None
-        assert clean == intent_with_duplicate
-        clean, reason = await _gate_l3_drive_routes(
-            SW_L3,
-            _limit_intent(MAX_ROUTES_PER_SWITCH + 1),
-            _FetchContext(None),
-            _db_session_factory(),
-            wired_ports=set(),
-        )
-        assert (clean, reason) == ([], "l3_too_many_routes")
+    clean, reason = await _gate_l3_drive_routes(
+        SW_L3,
+        intent_with_duplicate,
+        StubUpstreamReader(latest_configs=_config_fetch),
+        _db_session_factory(),
+        wired_ports=set(),
+    )
+    assert reason is None
+    assert clean == intent_with_duplicate
+    clean, reason = await _gate_l3_drive_routes(
+        SW_L3,
+        _limit_intent(MAX_ROUTES_PER_SWITCH + 1),
+        StubUpstreamReader(latest_configs=_config_fetch),
+        _db_session_factory(),
+        wired_ports=set(),
+    )
+    assert (clean, reason) == ([], "l3_too_many_routes")
 
 
 async def test_configured_routes_over_the_limit_are_refused_with_no_driver_call():
@@ -2306,17 +2236,17 @@ async def _seed_retry_row(routes):
         return row.id
 
 
-async def _retry_refusal(row_id, claims):
+async def _retry_refusal(row_id, claims, ctx=None):
     """Drive one over-limit provision through `_apply_l3_adjacency` the way a retry
     pass does (its loaded row id and its claim ledger), as if the pass planned it
-    before the row changed."""
+    before the row changed. `ctx` defaults to a real reader with no client."""
     item = {"device_id": SW_L3, "routes": _limit_routes(MAX_ROUTES_PER_SWITCH + 1)}
     with patch("app.services.driver_sandbox.execute_driver_method") as sandbox:
         await _apply_l3_adjacency(
             RES_ID,
             [],
             [item],
-            _FetchContext(None),
+            ctx if ctx is not None else UpstreamReader(None),
             _db_session_factory(),
             retry_row_ids={SW_L3: row_id},
             claims=claims,
@@ -2405,12 +2335,11 @@ async def test_the_route_limit_refusal_comes_before_the_residue_read_claim_and_l
     driver_load = AsyncMock(return_value="/tmp/driver")
     with (
         patch("app.services.route_service.possibly_installed_routes", new=residue_read),
-        patch("app.services.wiring.upstream._fetch_device", new=device_read),
-        patch("app.services.nats_consumer._fetch_template", new=template_read),
-        patch("app.services.wiring.upstream._fetch_template", new=template_read),
         patch("app.services.driver_loader.load_driver", new=driver_load),
     ):
-        await _retry_refusal(row_id, claims)
+        await _retry_refusal(
+            row_id, claims, StubUpstreamReader(devices=device_read, templates=template_read)
+        )
 
     assert claims.claim_calls == 0
     residue_read.assert_not_awaited()
@@ -2453,7 +2382,7 @@ async def test_a_reconcile_route_limit_refusal_after_the_freeze_keeps_the_teardo
             RES_ID,
             [],
             [{"device_id": SW_L3, "routes": stored}],
-            _FetchContext(None),
+            UpstreamReader(None),
             _db_session_factory(),
         )
     sandbox.assert_not_called()

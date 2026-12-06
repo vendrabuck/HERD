@@ -25,7 +25,7 @@ import uuid
 
 import pytest
 from app import config as config_module
-from app.services import _pdf_child, extractor
+from app.services import _pdf_child, capped_child, extractor
 from app.services.capped_child import Outcome, classify, pool_state, run_capped_child
 from app.services.extractor import (
     PDF_MEMORY_DETAIL,
@@ -275,6 +275,25 @@ async def _run(script: str, *, wall: float = 10, stdout_cap: int = 1024, stdin: 
     )
 
 
+def _past_the_start(monkeypatch) -> asyncio.Event:
+    """An event set once ``run_capped_child`` waits for its child to exit: the start has
+    returned, so a cancellation from then on runs the cleanup that kills and reaps the
+    child before the read returns. A child seen in /proc does not prove that much: fork
+    and exec end before the start does (its pipes still connect), and a cancellation that
+    lands there returns at once and leaves the reap to a background task, by design
+    (``_reap_after_cancelled_start``). Under load the start outlasts the 5 ms poll of
+    ``_until``, so a test that cancelled on seeing the child found it still running."""
+    past = asyncio.Event()
+    real = capped_child._exited
+
+    async def exited(pid: int) -> None:
+        past.set()
+        await real(pid)
+
+    monkeypatch.setattr(capped_child, "_exited", exited)
+    return past
+
+
 @pytest.mark.parametrize("fd", [1, 2], ids=["stdout", "stderr"])
 async def test_a_child_that_writes_without_end_is_killed_at_the_cap(tmp_path, fd):
     """A child writing 64 KiB chunks forever, to stdout or to stderr: the parent keeps
@@ -429,13 +448,12 @@ async def test_a_child_that_cannot_start_is_a_reader_failure(monkeypatch):
 
 
 @pytest.mark.timeout(20)
-async def test_cancelling_the_read_kills_and_reaps_the_child(tmp_path):
+async def test_cancelling_the_read_kills_and_reaps_the_child(tmp_path, monkeypatch):
     script = _script(tmp_path, "time.sleep(600)\n")
+    past = _past_the_start(monkeypatch)
     children = live_children()
     task = asyncio.ensure_future(_run(script, wall=60))
-    deadline = time.monotonic() + 10
-    while not (live_children() - children) and time.monotonic() < deadline:
-        await asyncio.sleep(0.01)
+    await asyncio.wait_for(past.wait(), 10)
     (pid,) = live_children() - children
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -857,14 +875,15 @@ async def test_a_full_waiting_line_is_refused_at_once(tmp_path, monkeypatch, poo
 
 
 @pytest.mark.timeout(20)
-async def test_a_second_cancellation_during_cleanup_still_reaps_the_child(tmp_path):
+async def test_a_second_cancellation_during_cleanup_still_reaps_the_child(tmp_path, monkeypatch):
     """The request is cancelled, then cancelled again while the cleanup waits for the
     killed child: the read still returns only once the child is reaped, so no child or
     zombie is left at that moment."""
     script = _script(tmp_path, "time.sleep(600)\n")
+    past = _past_the_start(monkeypatch)
     children = live_children()
     task = asyncio.ensure_future(_run(script, wall=60))
-    await _until(lambda: bool(live_children() - children))
+    await asyncio.wait_for(past.wait(), 10)
     task.cancel()
     await asyncio.sleep(0)
     task.cancel()

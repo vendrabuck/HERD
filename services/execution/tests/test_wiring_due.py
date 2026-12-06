@@ -48,6 +48,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._upstream_stub import StubUpstreamReader, always
 from tests._wiring_due_cases import (
     BUILD,
     LEDGER_IDS,
@@ -135,20 +136,21 @@ def _recorder():
     return execute_fn, calls
 
 
+async def _device(device_id, client=None):
+    return {**SWITCH_DATA, "id": str(device_id)}
+
+
+def _inventory(**tables):
+    """The stub reader for inventory: every device a switch, every template the one
+    template; `tables` adds or replaces one."""
+    return StubUpstreamReader(**{"devices": _device, "templates": always(TEMPLATE_DATA), **tables})
+
+
 @contextmanager
 def _driver_patches(execute_fn):
-    """Inventory, the driver load, and the sandbox; everything from the ledger down is real."""
-
-    async def _device(device_id, client=None):
-        return {**SWITCH_DATA, "id": str(device_id)}
-
+    """The driver load and the sandbox; everything from the ledger down is real."""
     with ExitStack() as stack:
         for p in (
-            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            ),
             patch(
                 "app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")
             ),
@@ -162,9 +164,11 @@ def _row_calls(calls: list[str]) -> list[str]:
     return [c for c in calls if c in ROW_ACTIONS]
 
 
-async def _tick(execute_fn) -> dict:
+async def _tick(execute_fn, reader=None) -> dict:
     with _driver_patches(execute_fn):
-        return await run_wiring_retry_tick(_db_session_factory())
+        return await run_wiring_retry_tick(
+            _db_session_factory(), reader=reader if reader is not None else _inventory()
+        )
 
 
 async def _freeze(reservation_id: uuid.UUID) -> None:
@@ -419,11 +423,10 @@ async def test_unverifiable_build_rows_still_fill_the_batch_while_the_upstream_f
 
     execute_fn, calls = _recorder()
     for _ in range(2):
-        with patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(side_effect=TransientUpstreamError("cabling down")),
-        ):
-            stats = await _tick(execute_fn)
+        stats = await _tick(
+            execute_fn,
+            _inventory(fork_intents=always(TransientUpstreamError("cabling down"))),
+        )
         assert stats["rows_due"] == batch
         assert stats["rows_retried"] == batch
         assert stats["still_failed"] == batch

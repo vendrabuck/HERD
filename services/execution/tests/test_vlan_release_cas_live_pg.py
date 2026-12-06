@@ -66,10 +66,12 @@ from app.models.execution_run import ExecutionRun
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
-from app.services.nats_consumer import _FetchContext, _release_orphaned_allocations
+from app.services.nats_consumer import _release_orphaned_allocations
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -141,7 +143,8 @@ def _switch(switch_id: str) -> dict:
 
 
 class _Harness:
-    """Own and foreign ids for one test, the patched upstreams, and the call record."""
+    """Own and foreign ids for one test, the patched seams and the stub reader, and the
+    call record."""
 
     def __init__(self):
         self.reservation = uuid.uuid4()
@@ -163,26 +166,14 @@ class _Harness:
     async def _fetch_fabric(self, device_id):
         return self._fabrics[str(device_id)]
 
+    def reader(self):
+        """A new stub reader: every device is a switch, every template the one template."""
+        return StubUpstreamReader(
+            devices=lambda did: _switch(str(did)), templates=always(TEMPLATE_DATA)
+        )
+
     def patches(self, release=None):
         stack = ExitStack()
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_device",
-                new=AsyncMock(side_effect=lambda did, client=None: _switch(str(did))),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            )
-        )
         stack.enter_context(
             patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d"))
         )
@@ -423,9 +414,7 @@ async def test_two_concurrent_releases_of_one_allocation_have_exactly_one_winner
                     select(VlanAssignment.id).where(VlanAssignment.id == alloc).with_for_update()
                 )
                 tasks = [
-                    asyncio.create_task(
-                        _release_orphaned_allocations([alloc], get_db, _FetchContext(None))
-                    )
+                    asyncio.create_task(_release_orphaned_allocations([alloc], get_db, h.reader()))
                     for _ in range(2)
                 ]
                 for _ in range(200):
@@ -475,9 +464,7 @@ async def test_a_join_committed_after_the_orphan_check_keeps_the_allocation_acti
 
         with h.patches(release=_held), caplog.at_level(logging.INFO):
             task = asyncio.create_task(
-                _release_orphaned_allocations(
-                    [alloc], _session_ctx(session_factory), _FetchContext(None)
-                )
+                _release_orphaned_allocations([alloc], _session_ctx(session_factory), h.reader())
             )
             await asyncio.wait_for(arrived.wait(), timeout=10)
             async with session_factory() as s:
@@ -530,12 +517,10 @@ async def test_the_loser_never_touches_a_new_allocation_of_the_same_number(sessi
 
         get_db = _session_ctx(session_factory)
         with h.patches(release=_loser_held), caplog.at_level(logging.INFO):
-            loser = asyncio.create_task(
-                _release_orphaned_allocations([alloc], get_db, _FetchContext(None))
-            )
+            loser = asyncio.create_task(_release_orphaned_allocations([alloc], get_db, h.reader()))
             await asyncio.wait_for(arrived.wait(), timeout=10)
             # The winner: a whole release pass while the loser sits past its check.
-            await _release_orphaned_allocations([alloc], get_db, _FetchContext(None))
+            await _release_orphaned_allocations([alloc], get_db, h.reader())
             winner_deletes = h.deletes()
             # The same reservation is given the same number on the same fabric again.
             async with session_factory() as s:

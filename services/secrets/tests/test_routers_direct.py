@@ -13,7 +13,9 @@ behaviorally, plus a few branches (`_principal_id`'s bad-sub path,
 does not reach because it monkeypatches those helpers.
 """
 
+import contextlib
 import uuid
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -36,6 +38,7 @@ from app.routers.secrets import (
 from app.schemas.secret import SecretCreate, SecretUpdate
 from app.services.keyring import bootstrap_keyring
 from fastapi import HTTPException
+from herd_common.internal_client import internal_client_lifespan
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -328,41 +331,70 @@ async def test_rotate_keys_direct_reencrypts_all(db_session, keyring):
 
 
 # --- _granted_secret_ids: real HTTP body (test_api.py monkeypatches this) ---
+# The ACL service answers through the pooled client (issue #1346), on an
+# httpx.MockTransport, so the real call_service builds each request.
 
-_ACL_GET = "app.routers.secrets.httpx.AsyncClient.get"
+
+@contextlib.asynccontextmanager
+async def _acl_answers(handler) -> AsyncIterator[list[httpx.Request]]:
+    seen: list[httpx.Request] = []
+
+    def _record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    async with internal_client_lifespan(transport=httpx.MockTransport(_record)):
+        yield seen
 
 
-async def test_granted_secret_ids_success_parses_resource_ids():
+def _raise(exc: Exception):
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        raise exc
+
+    return _handler
+
+
+async def test_granted_secret_ids_success_parses_resource_ids(monkeypatch):
+    monkeypatch.setattr(settings, "acl_service_url", "http://acl:8000/")
     rid = str(uuid.uuid4())
-    mock_get = AsyncMock(return_value=httpx.Response(200, json=[{"resource_id": rid}]))
-    with patch(_ACL_GET, new=mock_get):
+    async with _acl_answers(lambda _r: httpx.Response(200, json=[{"resource_id": rid}])) as seen:
         result = await _granted_secret_ids("user-1", "view", "Bearer x")
     assert result == {uuid.UUID(rid)}
-    # Hits the ACL /resources endpoint with the expected query shape.
-    _, kwargs = mock_get.call_args
-    assert kwargs["params"] == {
+    # Hits the ACL /resources endpoint with the expected query shape, the
+    # caller's bearer forwarded as is, within 5 seconds a phase.
+    [request] = seen
+    assert request.method == "GET"
+    assert request.url.copy_with(query=None) == "http://acl:8000/resources"
+    assert dict(request.url.params) == {
         "user_id": "user-1",
         "resource_type": "secret",
         "permission": "view",
     }
-    assert kwargs["headers"] == {"Authorization": "Bearer x"}
+    assert request.headers["authorization"] == "Bearer x"
+    assert "x-internal-token" not in request.headers
+    assert request.extensions["timeout"] == dict.fromkeys(("connect", "read", "write", "pool"), 5.0)
 
 
-async def test_granted_secret_ids_transport_error_returns_empty_set():
-    with patch(_ACL_GET, new=AsyncMock(side_effect=httpx.ConnectError("boom"))):
+@pytest.mark.parametrize(
+    "exc",
+    [httpx.ConnectError("boom"), httpx.PoolTimeout("no pooled connection free")],
+    ids=["connect-error", "pool-timeout"],
+)
+async def test_granted_secret_ids_transport_error_returns_empty_set(exc):
+    async with _acl_answers(_raise(exc)):
         result = await _granted_secret_ids("user-1", "view", "Bearer x")
     assert result == set()
 
 
 async def test_granted_secret_ids_non_200_returns_empty_set():
-    with patch(_ACL_GET, new=AsyncMock(return_value=httpx.Response(500))):
+    async with _acl_answers(lambda _r: httpx.Response(500)):
         result = await _granted_secret_ids("user-1", "view", "Bearer x")
     assert result == set()
 
 
 async def test_granted_secret_ids_malformed_body_returns_empty_set():
     """A 200 with a body that doesn't parse as resource_id UUIDs fails closed."""
-    with patch(_ACL_GET, new=AsyncMock(return_value=httpx.Response(200, json=[{"oops": "no-id"}]))):
+    async with _acl_answers(lambda _r: httpx.Response(200, json=[{"oops": "no-id"}])):
         result = await _granted_secret_ids("user-1", "view", "Bearer x")
     assert result == set()
 

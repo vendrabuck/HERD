@@ -967,15 +967,19 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   allocation's deletes and is not re-raised (WIRE-VLAN-12). \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_device`, `_fetch_template`, `_inventory_record_or_none`, `_get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_returns_the_body_on_200`, `test_inventory_read_returns_none_only_on_404`, `test_inventory_read_raises_transient_on_every_other_status`, `test_inventory_read_raises_transient_on_a_malformed_200_body`, `test_inventory_read_raises_transient_on_transport_error`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_inventory_auth_error_naks_and_never_pins`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_inventory_auth_error_on_switch_read_raises_and_pins_nothing`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_switch_device_read_deadline_is_the_transient_error_not_absent`, `test_wiring_retry_with_a_stalled_switch_read_answers_503`)
-- **WIRE-ORDER-12.** Within one fetch context each device, each switch's latest config,
-  and each template read through `get_template` is fetched at most once when the read
-  answers (a 404 included). A context lives for one reservation event, or for one
-  layer's pass of one retry tick or manual retry. A read that raises is not remembered
-  by the context: the next read of that record, in the same context or another,
-  requests it again. The one place a failed read is remembered is a single allocation
-  release pass (WIRE-VLAN-12). \
-  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_FetchContext`) \
-  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_context_memoizes_device_and_config_fetches`, `test_fetch_context_caches_answers_and_never_remembers_a_failure`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_a_blip_in_one_reservations_apply_does_not_stop_anothers_superseded_delete`)
+- **WIRE-ORDER-12.** Within one upstream reader (`UpstreamReader`) each device, each
+  switch's latest config, and each template read through `get_template` is fetched at
+  most once when the read answers (a 404 included). A reader lives for one reservation
+  event, or for one layer's pass of one retry tick, manual retry, or pinned-release
+  re-drive: the entry points open it through `open_reader`, a new one per event or
+  pass, or a `fresh()` copy with empty caches when their caller supplied a reader, and
+  the retry tick, the manual retry, and the re-drive open none for a layer with no rows
+  to drive. A
+  read that raises is not remembered by the reader: the next read of that record, in
+  the same reader or another, requests it again. The one place a failed read is
+  remembered is a single allocation release pass (WIRE-VLAN-12). \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`UpstreamReader`, `open_reader`); `services/execution/app/services/wiring_retry_service.py` (`reattempt_reservation`, `redrive_pinned_releases`, `run_wiring_retry_tick`) \
+  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_context_memoizes_device_and_config_fetches`, `test_fetch_context_caches_answers_and_never_remembers_a_failure`); `services/execution/tests/test_upstream_reader.py` (`test_get_methods_memoize_over_the_read_seam`, `test_fresh_reader_shares_the_client_and_starts_with_empty_caches`, `test_open_reader_without_a_reader_opens_and_closes_one_client`, `test_open_reader_with_a_reader_yields_a_fresh_copy_and_closes_nothing`, `test_manual_retry_given_a_reader_gives_each_pass_its_own_copy`, `test_pinned_release_redrive_given_a_reader_gives_each_pass_its_own_copy`, `test_manual_retry_with_no_reader_opens_one_client_per_pass`, `test_manual_retry_with_nothing_to_drive_opens_no_client`, `test_retry_tick_given_a_reader_gives_each_pass_its_own_fresh_copy`, `test_retry_tick_with_no_reader_opens_one_client_per_pass_and_closes_each`, `test_retry_tick_opens_no_client_for_a_layer_with_no_due_rows`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_a_blip_in_one_reservations_apply_does_not_stop_anothers_superseded_delete`)
 - **WIRE-ORDER-13.** A device removed from an ACTIVE reservation reaches execution as a
   `wiring_changed` whose `released` holds cabling's pruned hops and whose `built` is
   empty (RES-FORK-16); it is applied like any other event, so the removed device's
@@ -1231,7 +1235,7 @@ WIRE-VLAN-4.
   `vlan_id`, and `switch_ids` (the switches left listed by this failure), and the pass
   continues with the next allocation without raising. The failed read is not repeated
   in the pass (#1358): each call of `_release_orphaned_allocations` reads through its
-  own `_ReleasePassReads` view of the fetch context, which shares the context's answered
+  own `_ReleasePassReads` view of the upstream reader, which shares the reader's answered
   reads and starts with an empty memory of failed ones, so each later allocation of the
   pass defined on that switch, or on a switch with the same template, is stopped at once
   with its own `vlan_delete_upstream_failed` line and no new request: an outage costs one

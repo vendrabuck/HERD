@@ -46,10 +46,11 @@ from app.services.recipe_result import (
 )
 
 # The upstream reads moved to app.services.wiring.upstream (issue #1341 step 1). This
-# module re-exports every moved name for one release, so an old import path keeps
-# working; the names written `X as X` are the ones this module does not call itself. A
-# test patches a name where the calling code looks it up
-# (tests/unit/test_patch_targets_are_live.py).
+# module re-exports the moved names for one release, so an old import path keeps
+# working; the names written `X as X` are the ones this module does not use itself.
+# Since step 1b every read here goes through the UpstreamReader a layer is given, so
+# a test hands its stub reader to the function it calls instead of patching a fetcher
+# (tests/_upstream_stub.py, tests/unit/test_patch_targets_are_live.py).
 from app.services.wiring.upstream import (
     _TOKEN_REFUSED_STATUSES as _TOKEN_REFUSED_STATUSES,
 )
@@ -62,14 +63,11 @@ from app.services.wiring.upstream import (
 from app.services.wiring.upstream import (
     PermanentEventError,
     TransientUpstreamError,
-    _fetch_fork_intended_wires,
-    _fetch_hypervisor,
-    _fetch_secret_value,
-    _fetch_template,
-    _FetchContext,
+    UpstreamReader,
     _get_internal,
     _internal_record_found,
     _ReleasePassReads,
+    open_reader,
 )
 from app.services.wiring.upstream import (
     _AsyncNullCtx as _AsyncNullCtx,
@@ -81,7 +79,19 @@ from app.services.wiring.upstream import (
     _fetch_device as _fetch_device,
 )
 from app.services.wiring.upstream import (
+    _fetch_fork_intended_wires as _fetch_fork_intended_wires,
+)
+from app.services.wiring.upstream import (
+    _fetch_hypervisor as _fetch_hypervisor,
+)
+from app.services.wiring.upstream import (
     _fetch_latest_config as _fetch_latest_config,
+)
+from app.services.wiring.upstream import (
+    _fetch_secret_value as _fetch_secret_value,
+)
+from app.services.wiring.upstream import (
+    _fetch_template as _fetch_template,
 )
 from app.services.wiring.upstream import (
     _inventory_record_or_none as _inventory_record_or_none,
@@ -797,7 +807,7 @@ async def _maybe_post_provision_failure(event_data: dict, reason: str) -> None:
 
 
 async def _fetch_recipe_deps(
-    template_id: str, hypervisor_id: str | None, client
+    template_id: str, hypervisor_id: str | None, ctx: UpstreamReader
 ) -> tuple[dict | None, dict | None, dict | None]:
     """Fetch (template, hypervisor, secret_data) for a recipe run.
 
@@ -807,19 +817,20 @@ async def _fetch_recipe_deps(
     #1216); the caller decides whether that is a permanent create-flow error or
     a teardown that should leave the row ACTIVE. A 5xx or transport error, any
     non-404 non-200 on the template read, and a 401 or 403 on any of the three
-    has already raised TransientUpstreamError inside the fetch helpers.
+    has already raised TransientUpstreamError inside the fetch helpers. Each read is
+    a new request through the reader's read_* methods, never its caches.
     """
-    template = await _fetch_template(template_id, client)
+    template = await ctx.read_template(template_id)
     if template is None:
         return None, None, None
     if hypervisor_id is None:
         hypervisor_id = template.get("hypervisor_id")
     if not hypervisor_id:
         return template, None, None
-    hypervisor = await _fetch_hypervisor(hypervisor_id, client)
+    hypervisor = await ctx.read_hypervisor(hypervisor_id)
     if hypervisor is None:
         return template, None, None
-    secret = await _fetch_secret_value(hypervisor.get("secret_id"), client)
+    secret = await ctx.read_secret_value(hypervisor.get("secret_id"))
     return template, hypervisor, secret
 
 
@@ -975,7 +986,7 @@ async def _provision_one_instance(
     user_id: str,
     get_db_session,
     dedupe_key: str | None,
-    client,
+    ctx: UpstreamReader,
 ) -> str | None:
     """Create one dynamic instance and return its materialized device id.
 
@@ -1027,7 +1038,7 @@ async def _provision_one_instance(
         if existing is not None and existing.status == "DESTROYED":
             return _refuse_resurrection(request_id)
 
-    template, hypervisor, secret = await _fetch_recipe_deps(template_id, None, client)
+    template, hypervisor, secret = await _fetch_recipe_deps(template_id, None, ctx)
     if template is None:
         raise PermanentEventError(f"template {template_id} not found for request {request_id}")
     if hypervisor is None:
@@ -1071,7 +1082,7 @@ async def _provision_one_instance(
     # re-published terminal event retires it with a keyed destroy.
     still_pending = await _verify_reservation_event(
         {"event": "reservation.provision_requested", "reservation_id": reservation_id},
-        client,
+        ctx.client,
     )
     if still_pending is not None and not still_pending.verified:
         logger.warning(
@@ -1254,7 +1265,7 @@ async def _provision_one_instance(
             return None
 
     device = await _create_dynamic_device(
-        client, template_id, reservation_id, field_data, request_id
+        ctx.client, template_id, reservation_id, field_data, request_id
     )
     if device is None:
         raise PermanentEventError(
@@ -1290,7 +1301,7 @@ async def _provision_one_instance(
                 request_id,
                 instance_ref,
             )
-            await _delete_compensated_device(client, str(device_id), request_id, reservation_id)
+            await _delete_compensated_device(ctx.client, str(device_id), request_id, reservation_id)
             _log_lost_to_teardown(request_id)
             return None
 
@@ -1303,7 +1314,11 @@ async def _provision_one_instance(
 
 
 async def _handle_provision_requested(
-    event_data: dict, get_db_session, dedupe_key: str | None = None
+    event_data: dict,
+    get_db_session,
+    dedupe_key: str | None = None,
+    *,
+    reader: UpstreamReader | None = None,
 ) -> None:
     """Create every dynamic instance a reservation booked, then report success.
 
@@ -1311,7 +1326,8 @@ async def _handle_provision_requested(
     permanent DLQ); only when all requests are ACTIVE does it post the success
     callback. The success callback is retry-then-log, so a lost callback falls
     to the reservations timeout backstop rather than NAK'ing an already-done
-    provisioning.
+    provisioning. One UpstreamReader, opened by open_reader from `reader`, serves
+    every request of the event: its reads and the writes sent on its client.
     """
     reservation_id = event_data.get("reservation_id")
     user_id = event_data.get("user_id")
@@ -1327,10 +1343,10 @@ async def _handle_provision_requested(
     )
 
     device_ids: list[str] = []
-    async with httpx.AsyncClient() as client:
+    async with open_reader(reader) as ctx:
         for req in requests:
             device_id = await _provision_one_instance(
-                req, reservation_id, user_id, get_db_session, dedupe_key, client
+                req, reservation_id, user_id, get_db_session, dedupe_key, ctx
             )
             if device_id is None:
                 # Refused or undone (issue #896): the reservation is being torn
@@ -1384,7 +1400,7 @@ async def _teardown_attempt(
     reservation_id: str,
     user_id: str,
     get_db_session,
-    client,
+    ctx: UpstreamReader,
 ) -> str:
     """One teardown pass over a row snapshot, mirroring the L3 discipline.
 
@@ -1431,7 +1447,7 @@ async def _teardown_attempt(
             logger.error(message, *args)
 
     template, hypervisor, secret = await _fetch_recipe_deps(
-        str(row.template_id), str(row.hypervisor_id), client
+        str(row.template_id), str(row.hypervisor_id), ctx
     )
     if template is None or hypervisor is None or secret is None:
         # The recipe's config is gone (404), so we cannot drive destroy_instance.
@@ -1553,7 +1569,7 @@ async def _teardown_attempt(
 
     # Instance is gone hypervisor-side; retire its device (404 = already gone).
     if device_id is not None:
-        deleted = await _delete_dynamic_device(client, device_id)
+        deleted = await _delete_dynamic_device(ctx.client, device_id)
         if not deleted:
             # The instance is gone but its device is not (inventory refused the
             # delete with a 4xx other than 404). Keep the row live: retiring it
@@ -1605,7 +1621,7 @@ async def _teardown_one_instance(
     reservation_id: str,
     user_id: str,
     get_db_session,
-    client,
+    ctx: UpstreamReader,
 ) -> None:
     """Destroy one dynamic instance; retire its row only from a current snapshot.
 
@@ -1619,7 +1635,7 @@ async def _teardown_one_instance(
     from app.services.dynamic_instance_service import LIVE_STATUSES, get_by_request_id
 
     for _ in range(DYNAMIC_TEARDOWN_MAX_ATTEMPTS):
-        outcome = await _teardown_attempt(row, reservation_id, user_id, get_db_session, client)
+        outcome = await _teardown_attempt(row, reservation_id, user_id, get_db_session, ctx)
         if outcome != "row_changed":
             return
         async with get_db_session() as db:
@@ -1647,7 +1663,7 @@ async def _execute_dynamic_teardown(
     reservation_id: str | None,
     user_id: str,
     get_db_session,
-    client,
+    ctx: UpstreamReader,
     removed_device_ids: list[str] | None = None,
 ) -> None:
     """Tear down a reservation's dynamic instances from the ledger (issue #32).
@@ -1675,7 +1691,7 @@ async def _execute_dynamic_teardown(
         return
 
     for row in candidates:
-        await _teardown_one_instance(row, reservation_id, user_id, get_db_session, client)
+        await _teardown_one_instance(row, reservation_id, user_id, get_db_session, ctx)
 
 
 # --- Connection-driven L1 reconcile (ADR 0007, issue #345 P3b phase 3) --------
@@ -1776,7 +1792,7 @@ def _chain_walk_group(
 
 async def _wires_to_switch_pairs(
     wires: list[dict],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
 ) -> tuple[dict[str, list[tuple[str, str, str | None]]], list[tuple[dict, str]]]:
     """Derive L1 switch cross-connect pairs from recorded wires, grouped by edge_key.
 
@@ -1947,7 +1963,7 @@ async def _apply_wiring_pairs(
     release_by_switch: dict[str, list[tuple[str, str, str | None]]],
     build_by_switch: dict[str, list[tuple[str, str, str | None]]],
     unresolvable: list[tuple[dict, str, str]],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
     retry_row_ids: dict[tuple[str, str, str], uuid.UUID] | None = None,
     claims: "WiringRowClaims | None" = None,
@@ -2032,9 +2048,7 @@ async def _apply_wiring_pairs(
 
         switch_data = await ctx.get_device(switch_id)
         template_data = (
-            await _fetch_template(switch_data.get("template_id", ""), ctx.client)
-            if switch_data
-            else None
+            await ctx.read_template(switch_data.get("template_id", "")) if switch_data else None
         )
         driver_path = None
         load_error: str | None = None
@@ -2384,7 +2398,7 @@ async def _apply_one_port_action(
 
 async def _derive_l2_memberships(
     wires: list[dict],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
 ) -> set[tuple[str, str]]:
     """Derive the intended per-port L2 memberships from a set of recorded hops.
 
@@ -2422,7 +2436,7 @@ async def _derive_l2_memberships(
 
 async def _derive_l2_definition_scope(
     wires: list[dict],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
 ) -> set[str]:
     """Derive the VLAN-DEFINITION scope from a set of recorded hops (issue #442).
 
@@ -2450,14 +2464,14 @@ async def _run_vlan_definition_op(
     action: str,
     vlan_id: int,
     res_uuid: uuid.UUID,
-    ctx: "_FetchContext | _ReleasePassReads",
+    ctx: UpstreamReader | _ReleasePassReads,
     get_db_session,
 ) -> tuple[bool, int, str | None]:
     """Drive one create_vlan/delete_vlan definition op on a switch (issue #442).
 
-    `ctx` is the event's _FetchContext for a create, and the release pass's
-    _ReleasePassReads view for a delete (issue #1358); only get_device, get_template,
-    and client are used.
+    `ctx` is the event's UpstreamReader for a create, and the release pass's
+    _ReleasePassReads view for a delete (issue #1358); only get_device and
+    get_template are used.
 
     A self-contained driver session (login, action, best-effort logout) with one
     execution_run audit row for the definition action itself, result-gated through
@@ -2553,7 +2567,7 @@ async def _run_vlan_definition_op(
 async def _undo_unrecorded_definition(
     row,
     switch_id: str,
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
 ) -> None:
     """Drive delete_vlan for a create_vlan the define pre-pass could not record because
@@ -2613,7 +2627,7 @@ async def _undo_unrecorded_definition(
 
 async def _define_pending_for_allocations(
     allocation_ids: set,
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
 ) -> dict[str, tuple[int, str]]:
     """Drive create_vlan on every scope switch not yet defined, per allocation (issue #442).
@@ -2851,7 +2865,7 @@ async def _vlan_ids_for(
 async def _release_orphaned_allocations(
     vlan_assignment_ids: Iterable[uuid.UUID],
     get_db_session,
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     *,
     reservation_wide: bool = False,
 ) -> None:
@@ -3061,7 +3075,7 @@ async def _release_orphaned_allocations(
 
 async def _release_reservation_orphaned_allocations(
     reservation_id: str,
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
 ) -> None:
     """The reservation-wide allocation check (issue #1497, ADR 0018 D11).
@@ -3111,7 +3125,7 @@ async def _apply_l2_memberships(
     reservation_id: str,
     removes: list[dict],
     adds: list[dict],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
     define_allocation_ids: set | None = None,
     retry_row_ids: dict[tuple[str, str], uuid.UUID] | None = None,
@@ -3256,9 +3270,7 @@ async def _apply_l2_memberships(
 
         switch_data = await ctx.get_device(switch_id)
         template_data = (
-            await _fetch_template(switch_data.get("template_id", ""), ctx.client)
-            if switch_data
-            else None
+            await ctx.read_template(switch_data.get("template_id", "")) if switch_data else None
         )
         load_error: str | None = None
         load_attempts = 0
@@ -3699,7 +3711,7 @@ async def _apply_one_vlan_action(
 async def _reconcile_l2_memberships(
     reservation_id: str,
     intended_wires: list[dict],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
 ) -> None:
     """Full L2 membership reconcile against cabling's intended wires (ADR 0009 phase 4).
@@ -3914,7 +3926,7 @@ async def _reconcile_l2_memberships(
 
 async def _derive_l3_adjacency(
     wires: list[dict],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     l3_intent: dict[str, list[dict]] | None = None,
 ) -> set[str]:
     """Derive the intended L3-adjacent switch set from a set of recorded hops (option C).
@@ -4025,7 +4037,7 @@ def _validate_route_at_drive_time(
     )
 
 
-async def _l3_driver_supports_vrf(switch_id: str, ctx: "_FetchContext", get_db_session) -> bool:
+async def _l3_driver_supports_vrf(switch_id: str, ctx: UpstreamReader, get_db_session) -> bool:
     """Whether this switch's driver declares ``supports_vrf`` (ADR 0014 addendum
     X-G, issue #755).
 
@@ -4117,7 +4129,7 @@ def _l3_route_set_over_limit(routes: list[dict]) -> bool:
 async def _gate_l3_drive_routes(
     switch_id: str,
     routes: list[dict],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
     *,
     wired_ports: set[str],
@@ -4303,7 +4315,7 @@ async def _apply_l3_adjacency(
     reservation_id: str,
     deprovisions: list[dict],
     provisions: list[dict],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
     reconciles: list[dict] | None = None,
     retry_row_ids: dict[str, uuid.UUID] | None = None,
@@ -4532,9 +4544,7 @@ async def _apply_l3_adjacency(
 
         switch_data = await ctx.get_device(switch_id)
         template_data = (
-            await _fetch_template(switch_data.get("template_id", ""), ctx.client)
-            if switch_data
-            else None
+            await ctx.read_template(switch_data.get("template_id", "")) if switch_data else None
         )
         load_error: str | None = None
         load_attempts = 0
@@ -4804,7 +4814,7 @@ async def _reconcile_l3_adjacency(
     reservation_id: str,
     intended_wires: list[dict],
     l3_intent: dict[str, list[dict]],
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
 ) -> None:
     """Full L3 adjacency reconcile against cabling's intended wires and routing
@@ -4993,7 +5003,11 @@ async def _reconcile_l3_adjacency(
 
 
 async def handle_wiring_changed(
-    event_data: dict, get_db_session, dedupe_key: str | None = None
+    event_data: dict,
+    get_db_session,
+    dedupe_key: str | None = None,
+    *,
+    reader: UpstreamReader | None = None,
 ) -> None:
     """Consume reservation.wiring_changed: ordered, connection-driven L1 reconcile.
 
@@ -5010,6 +5024,9 @@ async def handle_wiring_changed(
     The version is stamped after the pass even when it left FAILED rows (the version
     was processed). An UPSTREAM cabling/inventory failure raises TransientUpstreamError
     and NAKs; a per-connection DRIVER failure lands a FAILED row and acks (Decision 7).
+
+    Every read goes through one UpstreamReader for the event, opened by open_reader
+    from `reader` (None opens a new one; a supplied one gives a fresh() copy).
     """
     from app.services.l1_assignment_service import get_wiring_state, stamp_last_applied
 
@@ -5052,9 +5069,7 @@ async def handle_wiring_changed(
     # and applies the missed save, never the empty carried delta (ADR 0007 Decision 2).
     full_reconcile = delta_less or last_applied is None or fork_version != last_applied + 1
 
-    async with httpx.AsyncClient() as client:
-        ctx = _FetchContext(client)
-
+    async with open_reader(reader) as ctx:
         # L2 membership is ALWAYS a full reconcile against cabling's intended set (the
         # session lead's settled call, ADR 0009 phase 4): a released hop cannot prove a
         # membership should leave, only the intended set can. In the full_reconcile branch
@@ -5068,7 +5083,7 @@ async def handle_wiring_changed(
         l3_intent_by_switch: dict[str, list[dict]] = {}
 
         if full_reconcile:
-            desired_wires = await _fetch_fork_intended_wires(str(reservation_id), client)
+            desired_wires = await ctx.read_fork_intent(str(reservation_id))
             l2_intended_wires = desired_wires
             l3_intent_by_switch = getattr(desired_wires, "l3_routes", {}) or {}
             desired_by_switch, unresolvable = await _wires_to_switch_pairs(desired_wires, ctx)
@@ -5150,7 +5165,7 @@ async def handle_wiring_changed(
                 get_db_session,
             )
         else:
-            l2_intended_wires = await _fetch_fork_intended_wires(str(reservation_id), client)
+            l2_intended_wires = await ctx.read_fork_intent(str(reservation_id))
             l3_intent_by_switch = getattr(l2_intended_wires, "l3_routes", {}) or {}
             release_by_switch, unresolvable_r = await _wires_to_switch_pairs(released, ctx)
             build_by_switch, unresolvable_b = await _wires_to_switch_pairs(built, ctx)
@@ -5196,7 +5211,7 @@ async def handle_wiring_changed(
 
 async def _teardown_from_ledgers(
     reservation_id: str,
-    ctx: "_FetchContext",
+    ctx: UpstreamReader,
     get_db_session,
 ) -> None:
     """Release a reservation's applied wiring from the three ledgers (ADR 0009 phase 6).
@@ -5460,7 +5475,11 @@ async def _teardown_from_ledgers(
 
 
 async def handle_reservation_event(
-    event_data: dict, get_db_session, dedupe_key: str | None = None
+    event_data: dict,
+    get_db_session,
+    dedupe_key: str | None = None,
+    *,
+    reader: UpstreamReader | None = None,
 ) -> None:
     """Process a reservation lifecycle event.
 
@@ -5470,6 +5489,9 @@ async def handle_reservation_event(
         dedupe_key: NATS "<stream>:<sequence>" of the source message, threaded
             into execution_runs so a redelivery skips already-applied driver
             actions (issue #133). None when JetStream metadata is unavailable.
+        reader: the UpstreamReader to read through, handed on to the provision and
+            wiring handlers; None (the consumer's call) opens one for the event
+            (open_reader). A test passes its stub here (issue #1341 step 1b).
     """
     event_type = event_data.get("event", "")
 
@@ -5477,14 +5499,14 @@ async def handle_reservation_event(
     # separate from physical L1/L2/L3 provisioning. Inert until phase 3 publishes
     # provision_requested.
     if event_type == "reservation.provision_requested":
-        await _handle_provision_requested(event_data, get_db_session, dedupe_key)
+        await _handle_provision_requested(event_data, get_db_session, dedupe_key, reader=reader)
         return
 
     # Connection-driven L1 reconcile (ADR 0007, issue #345 P3b phase 3). A fork-save's
     # released/built delta (or a sweeper heal with no delta) applied hop-by-hop,
     # ordered by fork_version. Separate from device-set-driven L1/L2/L3 provisioning.
     if event_type == WIRING_CHANGED_EVENT:
-        await handle_wiring_changed(event_data, get_db_session, dedupe_key)
+        await handle_wiring_changed(event_data, get_db_session, dedupe_key, reader=reader)
         return
 
     if event_type not in HANDLED_RESERVATION_EVENTS:
@@ -5523,12 +5545,10 @@ async def handle_reservation_event(
     # health-tier transition above. What remains below is the two non-wiring roles:
     # dynamic-instance teardown and the terminal ledger-driven wiring teardown.
     #
-    # One httpx client and one set of memoization caches for the whole event so the
-    # terminal teardown's layered passes pool connections and never re-fetch a
-    # shared switch twice (issue #137).
-    async with httpx.AsyncClient() as client:
-        ctx = _FetchContext(client)
-
+    # One reader, so one httpx client and one set of memoization caches, for the whole
+    # event so the terminal teardown's layered passes pool connections and never
+    # re-fetch a shared switch twice (issue #137).
+    async with open_reader(reader) as ctx:
         if event_type in DYNAMIC_TEARDOWN_EVENTS:
             # Missing-field guard (issue #455), mirroring handle_wiring_changed's: a
             # terminal event with no reservation_id would otherwise flow str(None) into
@@ -5568,7 +5588,7 @@ async def handle_reservation_event(
             # Dynamic-instance teardown (issue #32) runs after physical teardown
             # on complete/cancel/fail. The wiring freeze already happened above
             # (issue #461: freeze first, then tear down).
-            await _execute_dynamic_teardown(reservation_id, user_id, get_db_session, client)
+            await _execute_dynamic_teardown(reservation_id, user_id, get_db_session, ctx)
         elif event_type == "reservation.updated":
             # Device add/remove changes meaning in ADR 0009 phase 7 (Decision 6, the
             # user-visible change): an added device wires NOTHING until a fork save draws
@@ -5585,7 +5605,7 @@ async def handle_reservation_event(
                     reservation_id,
                     user_id,
                     get_db_session,
-                    client,
+                    ctx,
                     removed_device_ids=removed_ids,
                 )
         # reservation.created: nothing beyond the health-tier transition above. Its

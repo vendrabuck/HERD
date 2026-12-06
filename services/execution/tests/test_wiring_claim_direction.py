@@ -53,6 +53,7 @@ tests/test_wiring_retry_claim_race_live_pg.py.
 import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -70,6 +71,8 @@ from app.services.wiring_claim import WiringRowClaims
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -374,7 +377,6 @@ async def _apply_one(layer: str, direction: str, row_id, claims, *, flip_to=None
         _apply_l3_adjacency,
         _apply_one_port_action,
         _apply_one_vlan_action,
-        _FetchContext,
     )
 
     execute_fn, calls = _recorder()
@@ -428,22 +430,6 @@ async def _apply_one(layer: str, direction: str, row_id, claims, *, flip_to=None
                 )
         else:
             stack.enter_context(
-                patch(
-                    "app.services.wiring.upstream._fetch_device",
-                    AsyncMock(return_value=_switch("l3")),
-                )
-            )
-            stack.enter_context(
-                patch(
-                    "app.services.nats_consumer._fetch_template", AsyncMock(return_value=TEMPLATE)
-                )
-            )
-            stack.enter_context(
-                patch(
-                    "app.services.wiring.upstream._fetch_template", AsyncMock(return_value=TEMPLATE)
-                )
-            )
-            stack.enter_context(
                 patch("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load))
             )
             stack.enter_context(
@@ -451,11 +437,14 @@ async def _apply_one(layer: str, direction: str, row_id, claims, *, flip_to=None
             )
             item = {"device_id": str(SWITCH_ID), "routes": [ROUTE]}
             async with httpx.AsyncClient() as client:
+                reader = StubUpstreamReader(
+                    devices=always(_switch("l3")), templates=always(TEMPLATE), client=client
+                )
                 await _apply_l3_adjacency(
                     str(RES_ID),
                     [item] if direction == "RELEASED" else [],
                     [item] if direction == "ACTIVE" else [],
-                    _FetchContext(client),
+                    reader,
                     _db_session_factory(),
                     retry_row_ids={str(SWITCH_ID): row_id},
                     claims=claims,
@@ -563,10 +552,12 @@ def _reattempt(layer: str):
     return {"l1": _reattempt_rows, "l2": _reattempt_l2_rows, "l3": _reattempt_l3_rows}[layer]
 
 
-def _staged_park(layer: str, parker_rows: list, run_parker, stack: ExitStack):
-    """Patch the reads of a retry pass so that a SECOND retry pass parks the row inside
+def _staged_park(layer: str, parker_rows: list, run_parker, stack: ExitStack, client=None):
+    """Stage the reads of a retry pass so that a SECOND retry pass parks the row inside
     the first pass's driver load: after the first pass revalidated the build (the wire
-    is still intended) and before it claims the row.
+    is still intended) and before it claims the row. Returns (resaved, reader): the
+    stub reader answers the fork, switch, and template reads (over `client`), and each
+    pass is given its own copy of it.
 
     The parking pass is a real retry pass over its own copy of the row, which finds the
     wire gone (the owner removed it) and parks it through `write_guard`
@@ -597,18 +588,17 @@ def _staged_park(layer: str, parker_rows: list, run_parker, stack: ExitStack):
             resaved["parker_outcomes"] = await run_parker(parker_rows)
         return "/tmp/d"
 
+    reader = StubUpstreamReader(
+        fork_intents=_intent, devices=_device, templates=always(TEMPLATE), client=client
+    )
     for target, value in (
-        ("app.services.nats_consumer._fetch_fork_intended_wires", AsyncMock(side_effect=_intent)),
-        ("app.services.wiring.upstream._fetch_device", AsyncMock(side_effect=_device)),
-        ("app.services.nats_consumer._fetch_template", AsyncMock(return_value=TEMPLATE)),
-        ("app.services.wiring.upstream._fetch_template", AsyncMock(return_value=TEMPLATE)),
         ("app.services.nats_consumer._derive_l3_adjacency", AsyncMock(side_effect=_adjacency)),
         ("app.services.nats_consumer._wired_ports_by_device", lambda wires: {}),
         ("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load)),
         ("app.services.driver_loader.get_driver_metadata", AsyncMock(return_value={})),
     ):
         stack.enter_context(patch(target, value))
-    return resaved
+    return resaved, reader
 
 
 @pytest.mark.parametrize("layer", LAYERS)
@@ -627,14 +617,16 @@ async def test_a_build_planned_before_a_park_is_not_driven_over_it(layer):
     execute_fn, calls = _recorder()
 
     async def _run_p2(rows):
-        return await _reattempt(layer)(rows, _db_session_factory(), WiringRowClaims(), set())
+        return await _reattempt(layer)(
+            rows, _db_session_factory(), WiringRowClaims(), set(), ctx=reader.fresh()
+        )
 
     with ExitStack() as stack:
-        resaved = _staged_park(layer, p2_rows, _run_p2, stack)
+        resaved, reader = _staged_park(layer, p2_rows, _run_p2, stack)
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
-        outcomes = await _reattempt(layer)(p1_rows, _db_session_factory(), p1_claims)
+        outcomes = await _reattempt(layer)(p1_rows, _db_session_factory(), p1_claims, ctx=reader)
 
     assert resaved.get("done"), "the park must have landed inside P1's drive"
     assert [o["outcome"] for o in resaved["parker_outcomes"]] == ["still_failed"]
@@ -649,11 +641,13 @@ async def test_a_build_planned_before_a_park_is_not_driven_over_it(layer):
     # The parked row is release work for the next pass, which takes it.
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _staged_park(layer, [], AsyncMock(return_value=[]), stack)
+        _, reader = _staged_park(layer, [], AsyncMock(return_value=[]), stack)
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
-        outcomes = await _reattempt(layer)(await _loaded(layer, row_id), _db_session_factory())
+        outcomes = await _reattempt(layer)(
+            await _loaded(layer, row_id), _db_session_factory(), ctx=reader
+        )
     assert ROW_ACTION[(layer, "RELEASED")] in calls
     assert [o["outcome"] for o in outcomes] == ["released"]
 
@@ -670,16 +664,26 @@ async def test_the_manual_endpoint_reports_a_direction_refusal_still_failed():
     p2_rows = await _loaded("l1", row_id)
 
     async def _run_p2(rows):
-        return await _reattempt("l1")(rows, _db_session_factory(), WiringRowClaims(), set())
+        return await _reattempt("l1")(
+            rows, _db_session_factory(), WiringRowClaims(), set(), ctx=reader.fresh()
+        )
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _staged_park("l1", p2_rows, _run_p2, stack)
+        _, reader = _staged_park("l1", p2_rows, _run_p2, stack)
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
         stack.enter_context(
             patch.object(ex_router, "make_session_ctx_factory", _db_session_factory)
+        )
+        # The route's manual retry, handed the staged reader.
+        stack.enter_context(
+            patch.object(
+                ex_router,
+                "reattempt_reservation",
+                partial(ex_router.reattempt_reservation, reader=reader),
+            )
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -710,15 +714,17 @@ async def test_the_tick_counts_a_direction_refusal_still_failed_not_in_progress(
     p2_rows = await _loaded("l1", row_id)
 
     async def _run_p2(rows):
-        return await _reattempt("l1")(rows, _db_session_factory(), WiringRowClaims(), set())
+        return await _reattempt("l1")(
+            rows, _db_session_factory(), WiringRowClaims(), set(), ctx=reader.fresh()
+        )
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _staged_park("l1", p2_rows, _run_p2, stack)
+        _, reader = _staged_park("l1", p2_rows, _run_p2, stack)
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert (stats["l1_rows_retried"], stats["still_failed"], stats["in_progress"]) == (1, 1, 0)
     assert stats["reconnected"] == 0
@@ -801,8 +807,9 @@ async def _seed_for_site(layer: str, site: str):
 
 
 def _stage_pre_claim_failure(layer: str, site: str, before_write, stack: ExitStack):
-    """Patch a retry pass's reads so `site` fails, after awaiting `before_write()` at
-    the seam (once): after the revalidation, before the failure write."""
+    """Stage a retry pass's reads so `site` fails, after awaiting `before_write()` at
+    the seam (once): after the revalidation, before the failure write. Returns (seen,
+    calls, reader), the stub reader answering the fork, switch, and template reads."""
     seen: dict = {}
     calls: list[str] = []
 
@@ -858,11 +865,8 @@ def _stage_pre_claim_failure(layer: str, site: str, before_write, stack: ExitSta
             return {"success": False, "output": None, "error": "auth refused", "duration_ms": 1}
         return SUCCESS
 
+    reader = StubUpstreamReader(fork_intents=_intent, devices=_device, templates=_template)
     for target, value in (
-        ("app.services.nats_consumer._fetch_fork_intended_wires", AsyncMock(side_effect=_intent)),
-        ("app.services.wiring.upstream._fetch_device", AsyncMock(side_effect=_device)),
-        ("app.services.nats_consumer._fetch_template", AsyncMock(side_effect=_template)),
-        ("app.services.wiring.upstream._fetch_template", AsyncMock(side_effect=_template)),
         (
             "app.services.nats_consumer._derive_l3_adjacency",
             AsyncMock(return_value={str(SWITCH_ID): set()}),
@@ -878,7 +882,7 @@ def _stage_pre_claim_failure(layer: str, site: str, before_write, stack: ExitSta
     stack.enter_context(
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
     )
-    return seen, calls
+    return seen, calls, reader
 
 
 @pytest.mark.parametrize("variant", ["unparked", "parked", "parked_frozen"])
@@ -905,8 +909,8 @@ async def test_a_failure_recorded_before_the_claim_does_not_undo_a_park(layer, s
             await _park(layer, row_id)
 
     with ExitStack() as stack:
-        seen, calls = _stage_pre_claim_failure(layer, site, _before_write, stack)
-        outcomes = await _reattempt(layer)(p1_rows, _db_session_factory(), p1_claims)
+        seen, calls, reader = _stage_pre_claim_failure(layer, site, _before_write, stack)
+        outcomes = await _reattempt(layer)(p1_rows, _db_session_factory(), p1_claims, ctx=reader)
 
     assert seen.get("done"), f"the {site} seam was never reached"
     assert ROW_ACTION[(layer, "ACTIVE")] not in calls
@@ -941,12 +945,12 @@ async def test_a_failure_recorded_before_the_claim_does_not_undo_a_park(layer, s
     # Conservation: the parked row is release work, and the next tick takes it, frozen
     # or not (a release-direction row is never a frozen build).
     with ExitStack() as stack:
-        _staged_park(layer, [], AsyncMock(return_value=[]), stack)
+        _, reader = _staged_park(layer, [], AsyncMock(return_value=[]), stack)
         execute_fn, release_calls = _recorder()
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     assert ROW_ACTION[(layer, "RELEASED")] in release_calls
     assert stats["released"] == 1
     assert (await _state(layer, row_id))[0] == "RELEASED"
@@ -960,7 +964,7 @@ async def test_a_teardown_park_survives_a_provision_load_failure_on_a_frozen_res
     parked, and the teardown's deprovision removes its routes. Without the write's
     direction compare, T1's write put the pin back to intended ACTIVE, the deprovision
     found nothing to remove, and no retry ever drove it (a frozen build)."""
-    from app.services.nats_consumer import _apply_l3_adjacency, _FetchContext
+    from app.services.nats_consumer import _apply_l3_adjacency
     from app.services.route_service import TEARDOWN_PENDING_REMOVAL, park_stale_route_build
 
     row_id = await _seed("l3", "ACTIVE", attempts=1)
@@ -973,23 +977,21 @@ async def test_a_teardown_park_survives_a_provision_load_failure_on_a_frozen_res
 
     t1_claims = WiringRowClaims()
     with ExitStack() as stack:
-        seen, _calls = _stage_pre_claim_failure("l3", "load_failure", _teardown_park, stack)
-        await _reattempt("l3")(t1_rows, _db_session_factory(), t1_claims)
+        seen, _calls, reader = _stage_pre_claim_failure("l3", "load_failure", _teardown_park, stack)
+        await _reattempt("l3")(t1_rows, _db_session_factory(), t1_claims, ctx=reader)
     assert seen.get("done")
     assert await _state("l3", row_id) == ("FAILED", "RELEASED", 0, TEARDOWN_PENDING_REMOVAL, None)
     assert t1_claims.wrong_direction == {row_id}
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _staged_park("l3", [], AsyncMock(return_value=[]), stack)
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
         item = {"device_id": str(SWITCH_ID), "routes": [ROUTE]}
         async with httpx.AsyncClient() as client:
-            await _apply_l3_adjacency(
-                str(RES_ID), [item], [], _FetchContext(client), _db_session_factory()
-            )
+            _, reader = _staged_park("l3", [], AsyncMock(return_value=[]), stack, client)
+            await _apply_l3_adjacency(str(RES_ID), [item], [], reader, _db_session_factory())
     assert calls == ["login", "remove_route", "logout"]
     assert (await _state("l3", row_id))[0] == "RELEASED"
 
@@ -1099,14 +1101,14 @@ async def test_a_frozen_release_refused_by_a_flip_to_active_no_longer_strands_th
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _staged_park("l3", [], AsyncMock(return_value=[]), stack)
+        _, reader = _staged_park("l3", [], AsyncMock(return_value=[]), stack)
         stack.enter_context(
             patch("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load))
         )
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert flipped.get("done")
     assert calls == ["login", "remove_route", "logout"]
@@ -1242,8 +1244,10 @@ async def test_a_frozen_join_on_the_nil_row_survives_the_reallocation_failure():
             await record_l2_membership_active(s, RES_ID, join_va, SWITCH_ID, L2_PORT)
 
     with ExitStack() as stack:
-        seen, calls = _stage_pre_claim_failure("l2", "reallocation_failure", _frozen_join, stack)
-        outcomes = await _reattempt("l2")(p1_rows, _db_session_factory(), p1_claims)
+        seen, calls, reader = _stage_pre_claim_failure(
+            "l2", "reallocation_failure", _frozen_join, stack
+        )
+        outcomes = await _reattempt("l2")(p1_rows, _db_session_factory(), p1_claims, ctx=reader)
 
     assert seen.get("done")
     assert "add_to_vlan" not in calls
@@ -1262,11 +1266,11 @@ async def test_a_frozen_join_on_the_nil_row_survives_the_reallocation_failure():
         return SUCCESS
 
     with ExitStack() as stack:
-        _staged_park("l2", [], AsyncMock(return_value=[]), stack)
+        _, reader = _staged_park("l2", [], AsyncMock(return_value=[]), stack)
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     assert removed == [VLAN]
     assert stats["released"] == 1
     assert (await _state("l2", row_id))[0] == "RELEASED"
@@ -1325,14 +1329,14 @@ async def test_known_limit_a_frozen_l3_release_removes_only_the_routes_it_planne
         return SUCCESS
 
     with ExitStack() as stack:
-        _staged_park("l3", [], AsyncMock(return_value=[]), stack)
+        _, reader = _staged_park("l3", [], AsyncMock(return_value=[]), stack)
         stack.enter_context(
             patch("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load))
         )
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
-        await run_wiring_retry_tick(_db_session_factory())
+        await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert flipped.get("done")
     assert removed == [ROUTE["destination"]], "only the planned route is removed"
@@ -1386,7 +1390,7 @@ async def test_known_limit_a_teardown_deprovision_removes_only_the_routes_it_rea
     and records the pin RELEASED with [R1, R2]: R2 stays on the switch under a RELEASED
     pin. Before #1501 the failure recorded intended ACTIVE, the gate skipped the pin, and
     it stayed FAILED intended ACTIVE with nothing removed."""
-    from app.services.nats_consumer import _FetchContext, _teardown_from_ledgers
+    from app.services.nats_consumer import _teardown_from_ledgers
     from app.services.route_service import record_route_reconcile_failed
 
     row_id = await _seed("l3", "ACTIVE", attempts=0, last_error=None)
@@ -1417,17 +1421,14 @@ async def test_known_limit_a_teardown_deprovision_removes_only_the_routes_it_rea
         return _switch("l3") if str(device_id) == str(SWITCH_ID) else None
 
     with ExitStack() as stack:
-        for target, value in (
-            ("app.services.wiring.upstream._fetch_device", AsyncMock(side_effect=_device)),
-            ("app.services.nats_consumer._fetch_template", AsyncMock(return_value=TEMPLATE)),
-            ("app.services.wiring.upstream._fetch_template", AsyncMock(return_value=TEMPLATE)),
-            ("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load)),
-        ):
-            stack.enter_context(patch(target, value))
+        stack.enter_context(
+            patch("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load))
+        )
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
-        await _teardown_from_ledgers(str(RES_ID), _FetchContext(None), _db_session_factory())
+        reader = StubUpstreamReader(devices=_device, templates=always(TEMPLATE))
+        await _teardown_from_ledgers(str(RES_ID), reader, _db_session_factory())
 
     assert landed.get("row") is not None and landed["row"].intended == "RELEASED"
     assert removed == [ROUTE["destination"]], "only the routes the teardown read are removed"

@@ -1108,16 +1108,21 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
   again. It is held only in the state of the dialog's inner flow, which unmounts when the
   dialog closes (Done, the close button, or Escape), so closing drops it; the dialog
   does not close while the create request is in flight, and its Create button is
-  disabled then. While the request is in flight or the token is shown, the page asks
-  before an in-app navigation leaves it and the browser asks before a reload or a tab
-  close (`useUnsavedChangesGuard`). An answer that lands after the flow unmounted (Leave,
-  a sign-out) is never shown and never toasted as a success: an error toast names the
-  token as created but not shown, to be revoked; the list is still refetched. Create
-  is not a TanStack mutation, so the token never enters the query or mutation cache,
-  and the page puts it in no store, web storage, history state, cookie, URL, toast, or
-  console line. \
-  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`); `frontend/src/components/admin/OneTimeSecretLeaveGuard.tsx` (`OneTimeSecretLeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`) \
-  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`, `an answer that lands after the page unmounted is reported as created but not shown, never as a success`, `asks while the request is out and while the token is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as created but not shown`, `does not ask %s`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
+  disabled then. That holds whatever the browser does natively: focus stays in the
+  dialog when its Create button disables itself, so Escape pressed any number of times
+  reaches the shared `Modal` as a close request the dialog refuses, and a close the
+  browser makes by itself (Chrome closes a dialog on a repeated Escape with no click
+  between, without a cancelable `cancel` event) is undone by `Modal`, which shows the
+  dialog again while its owner keeps it open. While the request is in flight or the
+  token is shown, the page asks before an in-app navigation leaves it and the browser
+  asks before a reload or a tab close (`useUnsavedChangesGuard`). An answer that lands after
+  the flow unmounted (Leave, a sign-out) is never shown and never toasted as a success:
+  an error toast names the token as created but not shown, to be revoked; the list is
+  still refetched. Create is not a TanStack mutation, so the token never enters the
+  query or mutation cache, and the page puts it in no store, web storage, history state,
+  cookie, URL, toast, or console line. \
+  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`); `frontend/src/components/admin/OneTimeSecretLeaveGuard.tsx` (`OneTimeSecretLeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`); `frontend/src/components/ui/Modal.tsx` (`Modal`); `frontend/src/hooks/useModalDialog.ts` (`useModalDialog`) \
+  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`, `stays open through repeated Escapes and a native close while the request is out, and shows its answer`, `an answer that lands after the page unmounted is reported as created but not shown, never as a success`, `asks while the request is out and while the token is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as created but not shown`, `does not ask %s`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `frontend/src/test/components/ModalNativeClose.test.tsx` (`an Escape asks the owner once and cancels the key's default action; a refusing owner keeps it open`, `%i Escapes in a row with a refusing owner: one request each, still open, focus kept`, `with an allowing owner the first Escape closes it, focus returns to the opener, and it stays closed`, `a native close while open is true reopens it, puts focus back where it was, and asks once`, `%i native closes in a row with a refusing owner: reopened each time, one request each`, `a native close with an allowing owner asks once and ends closed; the opener opens it again`, `a cancel the page cannot refuse, then the native close, asks once in all`, `focus that falls from a control in the dialog to the body comes back to the dialog, and the next Escape is a close request`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
 - **IAM-APITOK-14.** The create form offers exactly what the server accepts: as
   principals, every account (active or not) whose role is not above the viewer's
   (IAM-APITOK-2); as roles, those above neither the viewer's nor the chosen principal's
@@ -1659,8 +1664,8 @@ in section 5 (`services/acl/app/routers/grants.py`).
 - **IAM-ACL-9.** The user's groups come from auth's `GET /groups/user/{user_id}` with the
   caller's own token; a transport error or a non-200 answer counts as no groups, so the
   check fails closed. \
-  Enforced in: `services/acl/app/services/auth_client.py` (`fetch_user_groups`); `services/acl/app/services/grant_service.py` (`check_permission`) \
-  Pinned by: `services/acl/tests/test_auth_client.py` (`test_fetch_user_groups_non_200_returns_empty`, `test_fetch_user_groups_500_returns_empty`, `test_fetch_user_groups_connection_error_returns_empty`, `test_fetch_user_groups_timeout_returns_empty`); `services/acl/tests/test_grants.py` (`test_check_fetch_user_groups_returns_empty_allows_false`)
+  Enforced in: `services/acl/app/services/auth_client.py` (`fetch_user_groups`); `services/acl/app/services/grant_service.py` (`check_permission`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
+  Pinned by: `services/acl/tests/test_auth_client.py` (`test_fetch_user_groups_non_200_returns_empty`, `test_fetch_user_groups_500_returns_empty`, `test_fetch_user_groups_connection_error_returns_empty`, `test_fetch_user_groups_timeout_returns_empty`, `test_no_free_pooled_connection_is_handled_as_a_timeout`); `services/acl/tests/test_grants.py` (`test_check_fetch_user_groups_returns_empty_allows_false`)
 - **IAM-ACL-10.** A batch check takes at most 500 resource ids and answers a result for
   every id, keyed by its string form. \
   Enforced in: `services/acl/app/schemas/grant.py` (`BatchCheckRequest`); `services/acl/app/services/grant_service.py` (`batch_check`) \
@@ -1671,8 +1676,8 @@ in section 5 (`services/acl/app/routers/grants.py`).
 - **IAM-ACL-12.** The internal check evaluates the same way but resolves groups through
   auth's internal groups route, which answers 404 for an unknown or inactive account;
   any failure or a missing token counts as no groups (fails closed). \
-  Enforced in: `services/acl/app/routers/internal.py` (`check_permission_internal`); `services/acl/app/services/auth_client.py` (`fetch_user_groups_internal`) \
-  Pinned by: `services/acl/tests/test_internal.py` (`test_internal_check_allowed`, `test_internal_check_denied_no_grant`, `test_internal_check_auth_unreachable_denies`); `services/acl/tests/test_auth_client.py` (`test_fetch_user_groups_internal_404_returns_empty`, `test_fetch_user_groups_internal_no_token_returns_empty_without_calling`)
+  Enforced in: `services/acl/app/routers/internal.py` (`check_permission_internal`); `services/acl/app/services/auth_client.py` (`fetch_user_groups_internal`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
+  Pinned by: `services/acl/tests/test_internal.py` (`test_internal_check_allowed`, `test_internal_check_denied_no_grant`, `test_internal_check_auth_unreachable_denies`); `services/acl/tests/test_auth_client.py` (`test_fetch_user_groups_internal_404_returns_empty`, `test_fetch_user_groups_internal_no_token_returns_empty_without_calling`, `test_no_free_pooled_connection_is_handled_as_a_timeout`)
 - **IAM-ACL-13.** Deleting a grant takes effect on the next check. \
   Enforced in: `services/acl/app/services/grant_service.py` (`delete_grant`) \
   Pinned by: `services/acl/tests/test_grants.py` (`test_delete_grant_then_check_denied`); `tests/integration/test_acl_flow.py` (`test_delete_grant_denies_access`)
@@ -2813,8 +2818,8 @@ Calls into this area are in section 7 and the forwarded-JWT group routes noted u
 | Out (auth) | LDAP directory | search and bind at login | password check, identity | Fail closed: 401 when the directory refuses the login (IAM-LDAP-5), 503 when it cannot be asked (IAM-LDAP-12) |
 | Out (auth) | LDAP directory | base search of the group DN | mapping validation | Fail closed: 503 when it cannot be asked, 422 when it proves absence (IAM-MAP-3) |
 | Out (auth) | LDAP directory | group fetch, member resolution, paged email enumeration | sync and sweep | Fail closed per group (IAM-SYNC-2) and for the whole sweep (IAM-SWEEP-5); the run ends `partial` |
-| Out (acl) | auth | `GET /groups/user/{user_id}` (caller's JWT, 10 s) | group set for a check | Fail closed: no groups, so not allowed (IAM-ACL-9) |
-| Out (acl) | auth | `GET /internal/users/{user_id}/groups` (internal token, 10 s) | group set for the internal check | Fail closed: not allowed (IAM-ACL-12) |
+| Out (acl) | auth | `GET /groups/user/{user_id}` (caller's JWT, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for a check | Fail closed: no groups, so not allowed (IAM-ACL-9) |
+| Out (acl) | auth | `GET /internal/users/{user_id}/groups` (internal token, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for the internal check | Fail closed: not allowed (IAM-ACL-12) |
 | Out (`herd_common`) | acl | `POST /check` (caller's JWT, 5 s) | explicit grant | Fail closed: false (IAM-HELPER-1) |
 | Out (`herd_common`) | acl | `POST /internal/check` (internal token, 5 s) | explicit grant without a user token | Fail closed: false (IAM-HELPER-4) |
 | Out (`herd_common`) | reservations | `GET /internal/active` (internal token, 5 s) | reservation-owner pass | Fail closed: false (IAM-HELPER-3) |
@@ -2832,6 +2837,7 @@ Calls into this area are in section 7 and the forwarded-JWT group routes noted u
 | `AUTH_LOGIN_MAX_ATTEMPTS`, `AUTH_LOGIN_WINDOW_SECONDS` | `60`, `60` | Per-source password attempts at once, and the seconds over which they refill (IAM-LOGIN-7) |
 | `AUTH_PASSWORD_HASH_THREADS` | `0` (half the CPUs, 1 to 4) | bcrypt worker threads (IAM-HASH-7) |
 | `INTERNAL_API_TOKEN` | empty | Shared service secret; empty makes auth's and acl's internal routes answer 503 and the shared helpers answer false |
+| `AUTH_TIMEOUT_SECONDS` (acl) | `10` | Timeout of each phase of acl's group lookups at auth; above zero and finite or acl refuses to start (IAM-ACL-9, IAM-ACL-12) |
 | `SUPERADMIN_EMAIL`, `SUPERADMIN_USERNAME`, `SUPERADMIN_PASSWORD` | empty | First-startup superadmin; any empty skips the seed, and an email IAM-BOOT-7 refuses (registration's rule, but for a reserved or dotless domain) or a password registration would refuse skips it with one ERROR each (IAM-BOOT-7, IAM-BOOT-3) |
 | `AUTH_METHOD` | `local` | `local`, `ldap`, or `oidc` (not yet supported for operators, section 8.19); one backend for every login |
 | `LDAP_SERVER_URL`, `LDAP_BIND_DN`, `LDAP_BIND_PASSWORD`, `LDAP_USER_BASE_DN` | empty | Directory location and service account |
