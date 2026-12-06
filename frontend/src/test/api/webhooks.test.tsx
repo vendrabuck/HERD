@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect } from "vitest";
 
@@ -41,7 +42,7 @@ const DELIVERY = {
 };
 
 function setup() {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   const wrapper = ({ children }: { children: ReactNode }) => (

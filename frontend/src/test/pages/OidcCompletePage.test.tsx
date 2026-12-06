@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import {
   MemoryRouter,
   Route,
@@ -68,7 +69,7 @@ function Recorder() {
 }
 
 function renderAt(initial: string | string[], { strict = false }: { strict?: boolean } = {}) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   const tree = (

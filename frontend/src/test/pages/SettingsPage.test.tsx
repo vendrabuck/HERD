@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
@@ -21,7 +22,7 @@ import type { User } from "@/types/auth.types";
 function renderWithProviders(node: ReactNode, client?: QueryClient) {
   const qc =
     client ??
-    new QueryClient({
+    createQueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
   return render(<QueryClientProvider client={qc}>{node}</QueryClientProvider>);
@@ -338,7 +339,7 @@ describe("SettingsPage profile section", () => {
         updated_at: "2026-02-02T00:00:00Z",
       });
     });
-    const client = new QueryClient({
+    const client = createQueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     renderWithProviders(<SettingsPage />, client);

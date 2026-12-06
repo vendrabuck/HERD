@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const { toastError, toastSuccess } = vi.hoisted(() => ({
@@ -23,7 +24,7 @@ const PENDING = {
 };
 
 function renderModal(planText = "I drafted vlan 200 and scheduled a dry-run.") {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   const onClose = vi.fn();

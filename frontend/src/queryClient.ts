@@ -1,12 +1,14 @@
-import { QueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 
 /**
  * The app's one TanStack Query client, created here rather than in main.tsx
- * so the sign-out reset below sits beside it and tests can import both.
+ * so the sign-out reset below sits beside it and tests can import both. Made
+ * through `createQueryClient`, like every client (issue #1778).
  */
-export const queryClient = new QueryClient({
+export const queryClient = createQueryClient({
   defaultOptions: {
     queries: {
       staleTime: 30_000,
