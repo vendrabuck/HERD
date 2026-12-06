@@ -1131,8 +1131,10 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
   a revoke with no usable answer (no answer, an unreadable one, a 500, a gateway 502 or
   504) says, in a toast that stays until dismissed, that the token may have been
   revoked (`toastRemovalFailure`: the route is idempotent and answers its 4xx before any
-  write). After a revoke the server took, the row's Revoke is disabled until the list
-  read lands, so a revoked token is never revoked again from the old list (issue #1799). \
+  write). After a revoke the server took, every row's Revoke is held (`aria-disabled`,
+  its click ignored, focus kept) from that success until the list read it started lands,
+  so a revoked token is never revoked again from the old list; no other read of the list
+  holds it (`useReadAfterAction`, issue #1799). \
   Enforced in: `frontend/src/routes.tsx` (`ApiTokensPage`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/apiTokens.ts` (`apiTokenStatus`); `frontend/src/pages/admin/ApiTokensPage.tsx` (`ApiTokensPage`, `REVOKE_ANSWER_LOST_TEXT`); `frontend/src/api/apiTokens.ts` (`useRevokeApiToken`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`) \
   Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/lib/apiTokens.test.ts` (`is expired exactly at now and before it, as the exchange judges (expires_at <= now)`, `is revoked whenever is_active is false, expired or not`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`renders one row per token with principal, role, and status, and Revoke only on rows not revoked`, `marks the principal of a token whose account is inactive, which the exchange refuses whatever the status`, `asks first, and Cancel sends nothing`, `Revoke revokes that token, toasts, and the row turns Revoked with no action`, `a double click on Revoke's confirm sends one request; both buttons wait for the answer`, `a revoke with no usable answer (%s) says it may have happened, until dismissed, and refetches the list`, `a refused revoke refetches the list too`); `frontend/src/test/components/ConfirmDialog.test.tsx` (`a double click calls onConfirm once, and both buttons wait for the answer`, `two activations in one task, before the next render, call onConfirm once`, `pressing %s twice on Confirm calls onConfirm once`, `Cancel, Escape, and the cancel event do not reach onCancel while it is out, and do once it settled`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`)
 - **IAM-APITOK-13.** The page shows the raw token from the create answer once, in the
@@ -1232,11 +1234,13 @@ demotes them back. Activation is in the State model (IAM-ACCT-1, IAM-ACCT-2).
   Enforced in: `services/auth/app/services/auth_service.py` (`set_user_role`) \
   Pinned by: `services/auth/tests/test_auth_service_unit.py` (`test_set_user_role_success`)
 - **IAM-USER-8.** The Users page shows promote and demote controls only to a superadmin,
-  and disables them on the viewer's own row and on the superadmin's row. After a role
-  change the control is disabled until the list read the change starts lands, so it
-  never sends a role from the old row (issue #1799). \
+  and disables them on the viewer's own row and on the superadmin's row. While a role
+  change is out every row's control is disabled, and after a change the server took
+  every row's control is held (`aria-disabled`, its click ignored) from that success
+  until the list read it started lands, so none sends a role from the old row; no other
+  read of the list holds them (`useReadAfterAction`, issue #1799). \
   Enforced in: `frontend/src/pages/admin/UsersPage.tsx` (`UsersPage`); `frontend/src/components/admin/UserManagementTable.tsx` (`UserManagementTable`) \
-  Pinned by: `frontend/src/test/pages/UsersPage.test.tsx` (`enables role controls only for a superadmin`, `renders the heading and table for a regular admin without role controls`); `tests/e2e/test_roles_playwright.py` (`test_superadmin_promotes_then_demotes_user`); `frontend/src/test/components/UserManagementTable.test.tsx` (`is disabled until the list read the change starts lands, then offers the stored role's opposite`)
+  Pinned by: `frontend/src/test/pages/UsersPage.test.tsx` (`enables role controls only for a superadmin`, `renders the heading and table for a regular admin without role controls`); `tests/e2e/test_roles_playwright.py` (`test_superadmin_promotes_then_demotes_user`); `frontend/src/test/components/UserManagementTable.test.tsx` (`is held until the list read the change starts lands, then offers the stored role's opposite`)
 - **IAM-USER-9.** While `AUTH_METHOD=ldap`, no login yields a superadmin session: the
   only superadmin accounts are seeded local ones (IAM-USER-3, IAM-BOOT-5), a local
   account cannot log in (IAM-LDAP-1), and sync never changes a role (IAM-SYNC-18). A
@@ -2183,12 +2187,15 @@ page and the `/login/sso` page are in section 8.19.
   trying again.` (`the members may have been removed from the group`, `the mapping`,
   `the grant`). Whatever the outcome the list is read again, and no message waits for
   that read. After a removal the server took, nothing on the page acts again on the old
-  view while the read it starts is out (issue #1799): the Groups, LDAP Directory Sync,
-  and Grants pages' row Delete is disabled until the list read lands, and the group
-  page's transfer panes show `Loading...` in place of their items and arrows until the
-  group's read lands, after a move either way. \
-  Enforced in: `frontend/src/pages/admin/GroupsPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`handleUnassign`, `REMOVE_MEMBERS_ANSWER_LOST_TEXT`); `frontend/src/pages/admin/LdapSyncPage.tsx` (`handleDeleteMapping`); `frontend/src/pages/admin/GrantsPage.tsx` (`handleDelete`); `frontend/src/api/groups.ts` (`useDeleteGroup`, `useBulkRemoveMembers`); `frontend/src/api/ldapSync.ts` (`useDeleteMapping`); `frontend/src/api/acl.ts` (`useDeleteGrant`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/pages/admin/GroupsPage.tsx` (`listReading`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`groupQuery`) \
-  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/transferLists.test.tsx` (`shows Loading while the group is read again, sends the moved item nowhere, then shows it moved`)
+  view while the read that success started is out, and no other read holds anything
+  (`useReadAfterAction`, issue #1799): every row's Delete on the Groups, LDAP Directory
+  Sync, and Grants pages is held (`aria-disabled`, its click ignored, focus kept) until
+  that list read lands, and after a move the server took, either way, the group page's
+  transfer panes show `Loading...` in place of their items and arrows until the group
+  read it started lands; a window-focus refetch of the group leaves the panes, a typed
+  search, and the checked items as they are. \
+  Enforced in: `frontend/src/pages/admin/GroupsPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`handleUnassign`, `REMOVE_MEMBERS_ANSWER_LOST_TEXT`); `frontend/src/pages/admin/LdapSyncPage.tsx` (`handleDeleteMapping`); `frontend/src/pages/admin/GrantsPage.tsx` (`handleDelete`); `frontend/src/api/groups.ts` (`useDeleteGroup`, `useBulkRemoveMembers`); `frontend/src/api/ldapSync.ts` (`useDeleteMapping`); `frontend/src/api/acl.ts` (`useDeleteGrant`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/pages/admin/GroupsPage.tsx` (`listRead`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`groupQuery`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/transferLists.test.tsx` (`shows Loading while the group is read again, sends the moved item nowhere, then shows it moved`); `frontend/src/test/removal/transferLists.test.tsx` (`a window-focus refetch of the group leaves the panes as they are: the typed search and the checked item survive`)
 
 **Out of scope.** Theming and preferences (`operations-and-observability.md`). How the
 login page adapts to the authentication mode, including hiding the Register link in

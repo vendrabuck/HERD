@@ -741,14 +741,20 @@ The transitions are RES-CANCEL-3 to RES-CANCEL-5 and RES-RELEASE-3 to RES-RELEAS
   answer says, in a toast that stays until dismissed, `No usable answer came back, so
   the reservation may have been cancelled. Check the list before trying again.` (or
   `released`). The reservations are read again whatever the outcome, without the
-  message waiting for it. On the Reservations page a row is locked from the moment its
-  Cancel or Release, or a bulk action on it, is sent until a read shows the row changed
-  (its status or its latest write): its Cancel, Release, and checkbox are disabled,
-  select-all passes it over, and a bulk action sends nothing for it, so an action the
-  server took is never sent again from the old row; a failed action unlocks the row
-  (issue #1799). The detail modal closes on a success. \
-  Enforced in: `frontend/src/api/reservations.ts` (`useCancelReservation`, `useReleaseReservation`, `CANCEL_ANSWER_LOST_TEXT`, `RELEASE_ANSWER_LOST_TEXT`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/pages/ReservationsPage.tsx` (`rowVersion`, `ReservationRow`) \
-  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/api/reservations.test.tsx` (`useCancelReservation toasts the server detail on error`, `useReleaseReservation falls back to a generic error message`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/removalPages.test.tsx` (`%s: after %s the row is unlocked and the action can be sent again`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`)
+  message waiting for it. A reservation is locked (`useReservationLocks`) from the
+  moment its Cancel or Release is sent from any control that sends one: a Reservations
+  row, the detail modal (opened from the list or from the calendar), or a bulk action
+  (RES-BULK-2). While it is locked, the row's and the modal's Cancel and Release are
+  held (`aria-disabled`, their click ignored), its checkbox is disabled, select-all
+  passes it over, and a bulk action skips it as already sent, so an action the server
+  took is never sent again from the old view, whichever control sent it. A failure
+  unlocks it at once, so it can be tried again; a success keeps it locked until the
+  reservation reads active at that moment (the ones the success started: the list, the
+  calendar, the reservation by id) have landed or failed; a read that lands while the
+  action is still out does not unlock it (issue #1799). The detail modal closes on a
+  success. \
+  Enforced in: `frontend/src/api/reservations.ts` (`useCancelReservation`, `useReleaseReservation`, `CANCEL_ANSWER_LOST_TEXT`, `RELEASE_ANSWER_LOST_TEXT`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`, `runBulk`); `frontend/src/hooks/useReservationLocks.ts` (`useReservationLocks`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`sendAndClose`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/api/reservations.test.tsx` (`useCancelReservation toasts the server detail on error`, `useReleaseReservation falls back to a generic error message`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/removalPages.test.tsx` (`%s: after %s the row is unlocked and the action can be sent again`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a Release sent from the detail modal holds the row's Release until the reads land, and its click sends nothing`, `a Release sent from the row holds the modal's Cancel and Release, opened on the old row`, `a Cancel confirmed in the modal holds the row's Cancel and Release`, `a Release that failed in the modal unlocks the row at once, so the row sends it again`, `a Release that failed on the row unlocks the modal at once, so the modal sends it again`, `a list read that lands while the Release is out, showing the row changed for another reason, does not unlock it`, `while a row is locked its checkbox is disabled and select-all passes it over`, `a Release sent from the calendar's modal holds the modal's Release when it is opened again on the old block`)
 - **RES-RELEASE-1.** Only the owner may release; any other caller gets 404. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`release_reservation`, `get_reservation`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_user_b_cannot_release_user_a_reservation`)
@@ -1486,18 +1492,22 @@ answers.
 
 - **RES-BULK-1.** A row is eligible by the same `canCancelAs` and `canReleaseAs` used
   by the single-row buttons; ineligible rows are skipped with the reason `finished`,
-  `not_active`, or `not_yours` and are never sent. \
+  `not_active`, or `not_yours`, and a locked row (RES-CANCEL-9) with `sent` (`already
+  sent`) whatever its status, and none of them is sent; the confirmation counts only the
+  rows it will send. \
   Enforced in: `frontend/src/lib/reservationBulk.ts` (`partitionSelection`) \
-  Pinned by: `frontend/src/test/lib/reservationBulk.test.ts` (`agrees with the single-row gates for every status, owner and caller kind`, `lets an admin cancel across owners but release only their own`)
+  Pinned by: `frontend/src/test/lib/reservationBulk.test.ts` (`agrees with the single-row gates for every status, owner and caller kind`, `lets an admin cancel across owners but release only their own`); `frontend/src/test/lib/reservationBulk.test.ts` (`skips a locked row as already sent, whatever its status or owner, and names it first (issue #1799)`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a selected row that is locked is skipped as already sent, and the confirmation counts only what is sent`, `when every selected row is locked, the bulk action says so and sends nothing`)
 - **RES-BULK-2.** The eligible calls run in parallel with `Promise.allSettled`; every
   fulfilled id leaves the selection and every rejected id stays, a refused one (a 4xx or
   a 503, RES-CANCEL-9) with its reason, any other as one with no usable answer
   (RES-BULK-5). A row
   the backend answers 200 or 204 for without acting (RES-CANCEL-3, RES-RELEASE-3)
-  counts as a success. The rows sent are locked as RES-CANCEL-9 says, and the failed
-  ones unlocked once the results are in (issue #1799). \
+  counts as a success. The rows sent are locked as RES-CANCEL-9 says; once the results
+  are in, a refused row and a row with no usable answer are unlocked at once, so the
+  action can be sent again, and a row the server took stays locked until the reads land
+  (issue #1799). \
   Enforced in: `frontend/src/api/reservations.ts` (`useBulkReservationAction`); `frontend/src/lib/reservationBulk.ts` (`applySettled`); `frontend/src/pages/ReservationsPage.tsx` (`runBulk`) \
-  Pinned by: `frontend/src/test/lib/reservationBulk.test.ts` (`keeps a row refused with %s selected, with the server's reason (issue #1782)`, `keeps a row that got %s selected as unanswered, neither done nor refused (issue #1782)`, `keeps an id with no result and counts it as unanswered, never done`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`keeps failed rows selected, reports the counts and reason, and invalidates once`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`)
+  Pinned by: `frontend/src/test/lib/reservationBulk.test.ts` (`keeps a row refused with %s selected, with the server's reason (issue #1782)`, `keeps a row that got %s selected as unanswered, neither done nor refused (issue #1782)`, `keeps an id with no result and counts it as unanswered, never done`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`keeps failed rows selected, reports the counts and reason, and invalidates once`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a row whose answer was lost is unlocked at once, so the bulk action is sent again`)
 - **RES-BULK-3.** Select-all covers the current page only, and the selection clears when
   the page, sort, any filter, or the All toggle changes. \
   Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationsPage`) \
