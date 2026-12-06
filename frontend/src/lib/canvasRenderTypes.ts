@@ -1,5 +1,5 @@
 import { ownValue } from "@/lib/ownValue";
-import { canvasPosition } from "@/lib/canvasValues";
+import { canvasPosition, isFiniteNumber, isRecord } from "@/lib/canvasValues";
 
 // React Flow 13's own node and edge types (`builtinNodeTypes` and
 // `builtinEdgeTypes` in @xyflow/react), which it draws for a type the editor
@@ -47,18 +47,10 @@ export function withDrawableType<T extends { type?: unknown }>(
  */
 export function withDrawableLabel<T extends { data?: unknown }>(node: T): T {
   const { data } = node;
-  if (typeof data !== "object" || data === null || Array.isArray(data)) return node;
-  const label: unknown = (data as { label?: unknown }).label;
+  if (!isRecord(data)) return node;
+  const { label } = data;
   if (typeof label !== "object" || label === null) return node;
   return { ...node, data: { ...data, label: "" } };
-}
-
-function isRecord(value: unknown): boolean {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isFiniteNumber(value: unknown): boolean {
-  return typeof value === "number" && Number.isFinite(value);
 }
 
 function isFinitePair(value: unknown): boolean {

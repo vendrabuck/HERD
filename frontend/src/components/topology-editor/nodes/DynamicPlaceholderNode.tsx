@@ -1,6 +1,6 @@
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { useTopologyStore } from "@/stores/topologyStore";
-import { UNKNOWN_TEMPLATE_LABEL, canvasRecord, canvasText } from "@/lib/canvasValues";
+import { UNKNOWN_TEMPLATE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
 import type { DynamicPlaceholderNode as DynamicPlaceholderNodeType } from "@/types/topology.types";
 
 // Mirrors the backend cap: ReservationCreate.dynamic_requests has max_length=50.
@@ -30,7 +30,7 @@ export function DynamicPlaceholderNode({
   const fields = canvasRecord(data);
   const templateIcon = typeof fields.templateIcon === "string" ? fields.templateIcon : "";
   const templateName = canvasText(fields.templateName, UNKNOWN_TEMPLATE_LABEL);
-  const count = typeof fields.count === "number" && Number.isFinite(fields.count) ? fields.count : "";
+  const count = isFiniteNumber(fields.count) ? fields.count : "";
 
   return (
     <div

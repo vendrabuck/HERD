@@ -64,7 +64,7 @@ import {
   withDrawableNodeFields,
   withDrawableType,
 } from "@/lib/canvasRenderTypes";
-import { canvasRecord, canvasText } from "@/lib/canvasValues";
+import { canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
 import { findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
 import {
@@ -977,7 +977,7 @@ function TopologyEditorInner() {
       nodes.filter(isDynamicPlaceholder).flatMap((n) => {
         const data = canvasRecord(n.data);
         const { templateId, count } = data;
-        if (typeof templateId !== "string" || typeof count !== "number" || !Number.isFinite(count)) return [];
+        if (typeof templateId !== "string" || !isFiniteNumber(count)) return [];
         return [{ templateId, count }];
       }),
     [nodes]
