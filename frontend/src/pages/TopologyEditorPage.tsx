@@ -952,8 +952,9 @@ function TopologyEditorInner() {
   // requests from these (count expands into repeated {template_id} items).
   // Issue #1784: a stored canvas can carry a node of this type with `data`
   // null or absent and any JSON value as its template id and count, which
-  // cabling does not judge; one with no template id as text or no count as a number
-  // holds nothing to reserve and is left out (the node draws its count empty).
+  // cabling does not judge; one whose template id is not text or whose count
+  // is not a finite number holds nothing to reserve and is left out (the node
+  // draws its count empty).
   const dynamicPrefill = useMemo(
     () =>
       nodes.filter(isDynamicPlaceholder).flatMap((n) => {

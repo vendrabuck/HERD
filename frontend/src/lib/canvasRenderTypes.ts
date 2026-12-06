@@ -15,12 +15,13 @@ export const REACT_FLOW_EDGE_TYPES: readonly string[] = ["default", "straight", 
  * draws as its default node or edge.
  *
  * React Flow looks a type up with `nodeTypes?.[type] || builtinNodeTypes[type]`
- * (the same for edges), so a stored type named like a member every object
- * inherits (`constructor`, `toString`, `__proto__`, ...) found that member and
- * the canvas failed to render; cabling stores any value as a node's or edge's
- * `type`. An ordinary unknown string already fell through to the default, so
- * it draws as before. The store keeps the stored type; only what React Flow
- * is handed changes, so a save writes the canvas back as it was loaded.
+ * (the same for edges), so handed a stored type named like a member every
+ * object inherits (`constructor`, `toString`, `__proto__`, ...) it would find
+ * that member and fail the render; cabling stores any value as a node's or
+ * edge's `type`. Handing over no type gives an ordinary unknown string's
+ * result, React Flow's default. The store keeps the stored type; only what
+ * React Flow is handed changes, so a save writes the canvas back as it was
+ * loaded.
  */
 export function withDrawableType<T extends { type?: unknown }>(
   item: T,
