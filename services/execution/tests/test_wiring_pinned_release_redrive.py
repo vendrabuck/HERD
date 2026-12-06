@@ -32,6 +32,7 @@ import asyncio
 import threading
 import uuid
 from contextlib import ExitStack
+from functools import partial
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -50,7 +51,6 @@ from app.services.nats_consumer import (
     WIRING_STALE_BUILD_REASON,
     WIRING_UNRESOLVABLE_REASON,
     TransientUpstreamError,
-    _FetchContext,
     _teardown_from_ledgers,
     _wiring_load_failure,
     wiring_template_missing_reason,
@@ -65,6 +65,8 @@ from app.services.wiring_retry_service import (
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -149,33 +151,34 @@ def _row_calls(calls):
 
 
 def _patches(execute_fn, *, load=None, template=TEMPLATE_DATA, devices=None):
-    """Patch inventory and the sandbox. `load` replaces load_driver (an AsyncMock), else
-    it returns a path; `template` is what every template read answers (None is a 404);
-    `devices` maps a switch id to its record (a missing id reads as a 404)."""
+    """(patches, reader): the sandbox and driver patches, and a stub reader for
+    inventory. `load` replaces load_driver (an AsyncMock), else it returns a path;
+    `template` is what every template read answers (None is a 404); `devices` maps a
+    switch id to its record (a missing id reads as a 404)."""
     devices = DEVICES if devices is None else devices
 
     async def _device(device_id, client=None):
         return devices.get(str(device_id))
 
+    reader = StubUpstreamReader(
+        devices=_device, templates=always(template), fork_intents=always([])
+    )
     return [
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires", new=AsyncMock(return_value=[])
-        ),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
         patch(
             "app.services.driver_loader.load_driver",
             new=load or AsyncMock(return_value="/tmp/driver"),
         ),
-    ]
+    ], reader
 
 
-def _enter(stack, ps):
+def _enter(stack, setup):
+    """Enter the patches of a `_patches` setup; return its reader."""
+    ps, reader = setup
     for p in ps:
         stack.enter_context(p)
+    return reader
 
 
 async def _freeze(frozen=True):
@@ -299,16 +302,16 @@ async def _state(layer, row_id):
 async def _teardown(**patch_kwargs):
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, **patch_kwargs))
-        await _teardown_from_ledgers(RES_ID, _FetchContext(None), _db_session_factory())
+        reader = _enter(stack, _patches(execute_fn, **patch_kwargs))
+        await _teardown_from_ledgers(RES_ID, reader, _db_session_factory())
     return calls
 
 
 async def _redrive(**patch_kwargs):
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, **patch_kwargs))
-        result = await redrive_pinned_releases(RES_ID, _db_session_factory())
+        reader = _enter(stack, _patches(execute_fn, **patch_kwargs))
+        result = await redrive_pinned_releases(RES_ID, _db_session_factory(), reader=reader)
     return result, calls
 
 
@@ -340,9 +343,9 @@ async def test_a_broken_package_at_teardown_pins_every_release_row_and_no_channe
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn))
-        stats = await run_wiring_retry_tick(_db_session_factory())
-        manual = await reattempt_reservation(RES_ID, _db_session_factory())
+        reader = _enter(stack, _patches(execute_fn))
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
+        manual = await reattempt_reservation(RES_ID, _db_session_factory(), reader=reader)
     assert stats["rows_due"] == 0
     assert stats["excluded_not_retryable"] == 3
     assert {r["outcome"] for r in manual["results"]} == {"not_retryable"}
@@ -536,10 +539,9 @@ async def test_a_reservation_whose_wiring_is_not_frozen_is_refused(frozen):
     execute_fn, calls = _recorder()
     device = AsyncMock(side_effect=AssertionError("no inventory read"))
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn))
-        stack.enter_context(patch("app.services.wiring.upstream._fetch_device", new=device))
+        reader = _enter(stack, _patches(execute_fn)).replace(devices=device)
         with pytest.raises(WiringReservationNotFrozen):
-            await redrive_pinned_releases(RES_ID, _db_session_factory())
+            await redrive_pinned_releases(RES_ID, _db_session_factory(), reader=reader)
 
     assert calls == []
     assert await _state("l1", row_id) == before
@@ -667,13 +669,14 @@ async def test_a_second_call_inside_the_first_ones_drive_reports_in_progress(lay
 
     device = AsyncMock(side_effect=_device_read)
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn))
-        stack.enter_context(patch("app.services.wiring.upstream._fetch_device", new=device))
-        first = asyncio.create_task(redrive_pinned_releases(RES_ID, _db_session_factory()))
+        reader = _enter(stack, _patches(execute_fn)).replace(devices=device)
+        first = asyncio.create_task(
+            redrive_pinned_releases(RES_ID, _db_session_factory(), reader=reader)
+        )
         try:
             assert await asyncio.to_thread(entered.wait, 30), "the first call never drove"
             reads_before = device.await_count
-            second = await redrive_pinned_releases(RES_ID, _db_session_factory())
+            second = await redrive_pinned_releases(RES_ID, _db_session_factory(), reader=reader)
             second_reads = device.await_count - reads_before
             first_done_early = first.done()
         finally:
@@ -704,9 +707,17 @@ async def _post(headers, execute_fn, **patch_kwargs):
     from app.routers import executions as ex_router
 
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn, **patch_kwargs))
+        reader = _enter(stack, _patches(execute_fn, **patch_kwargs))
         stack.enter_context(
             patch.object(ex_router, "make_session_ctx_factory", _db_session_factory)
+        )
+        # The route's re-drive, handed the stub reader.
+        stack.enter_context(
+            patch.object(
+                ex_router,
+                "redrive_pinned_releases",
+                partial(ex_router.redrive_pinned_releases, reader=reader),
+            )
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -786,10 +797,16 @@ async def test_the_route_answers_503_when_an_inventory_read_fails():
     from app.routers import executions as ex_router
 
     with ExitStack() as stack:
-        _enter(stack, _patches(execute_fn))
-        stack.enter_context(patch("app.services.wiring.upstream._fetch_device", new=failing))
+        reader = _enter(stack, _patches(execute_fn)).replace(devices=failing)
         stack.enter_context(
             patch.object(ex_router, "make_session_ctx_factory", _db_session_factory)
+        )
+        stack.enter_context(
+            patch.object(
+                ex_router,
+                "redrive_pinned_releases",
+                partial(ex_router.redrive_pinned_releases, reader=reader),
+            )
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"

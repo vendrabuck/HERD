@@ -26,8 +26,11 @@
 # stack serves; the Makefile passes the GATEWAY_HOST it derives from
 # HERD_GATEWAY_BIND (issue #1256), so the remedy names https://<that address>,
 # with `:<HTTPS port>` appended when that port is not 443.
-# With --list it prints one line per holder that is not
-# ours ("project <name>" or "container <name>"), nothing else, and exits 0.
+# With --list it prints one line per holder that is not ours, nothing else, and
+# exits 0: "project <name> herd" for a compose project whose every container on
+# those ports is its `traefik` service (com.docker.compose.service), as on every
+# HERD stack, "project <name> other" for any other compose project, and
+# "container <name>" for a container compose did not start (`make logs` reads it).
 #
 # Why: the dev stack and the gate stack a `make everything` run leaves serving
 # the gateway URL publish the same host ports. Starting one while the other
@@ -83,15 +86,15 @@ done
 
 # `docker ps --filter publish=<port>` matches the HOST port. Each line is the
 # container's compose project (empty for a container compose did not start),
-# its name, and the directory compose was run from, separated by `|`. The
-# separator is not white space on purpose: `read` collapses leading IFS white
-# space, so with a tab an empty project field would vanish and the container
-# name would be read as the project. The working directory comes last, so a
+# its name, its compose service, and the directory compose was run from,
+# separated by `|`. The separator is not white space on purpose: `read`
+# collapses leading IFS white space, so with a tab an empty project field would
+# vanish and the container name would be read as the project. The working directory comes last, so a
 # `|` inside it stays in that field.
 holders=""
 for port in "$http_port" "$https_port"; do
     if ! out=$(docker ps --filter "publish=$port" \
-            --format '{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Label "com.docker.compose.project.working_dir"}}'); then
+            --format '{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.project.working_dir"}}'); then
         echo "Could not ask Docker which containers publish port $port." >&2
         exit 2
     fi
@@ -100,13 +103,19 @@ for port in "$http_port" "$https_port"; do
 done
 
 # One line per distinct holder that is not ours: "project <name>|<working dir>"
-# or "container <name>|".
+# or "container <name>|". not_herd lists each project with a container on the
+# ports that is not its `traefik` service.
 blocking=""
-while IFS='|' read -r project name workdir; do
+not_herd=""
+while IFS='|' read -r project name service workdir; do
     [ -n "$project$name" ] || continue
     [ "$project" = "$own" ] && continue
     if [ -n "$project" ]; then
         entry="project $project|$workdir"
+        if [ "$service" != traefik ]; then
+            not_herd="$not_herd$project
+"
+        fi
     else
         entry="container $name|"
     fi
@@ -119,7 +128,15 @@ $holders
 HOLDERS
 
 if [ "$list" = 1 ]; then
-    printf '%s' "$blocking" | sed 's/|.*$//'
+    printf '%s' "$blocking" | sed 's/|.*$//' | while read -r kind holder; do
+        if [ "$kind" = container ]; then
+            echo "container $holder"
+        elif printf '%s' "$not_herd" | grep -Fqx -- "$holder"; then
+            echo "project $holder other"
+        else
+            echo "project $holder herd"
+        fi
+    done
     exit 0
 fi
 

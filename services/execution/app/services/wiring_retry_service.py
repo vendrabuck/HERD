@@ -117,7 +117,6 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-import httpx
 from sqlalchemy import select
 
 from app.config import settings
@@ -149,6 +148,7 @@ from app.services.route_service import (
     failed_route_assignments_for_reservation,
     park_stale_route_build,
 )
+from app.services.wiring.upstream import UpstreamReader, open_reader
 from app.services.wiring_claim import WiringRowClaims, claimable_row_ids, write_guard
 from app.services.wiring_due import count_tick_excluded
 
@@ -383,6 +383,8 @@ async def _reattempt_rows(
     get_db_session,
     claims: WiringRowClaims | None = None,
     upstream_skips: set[uuid.UUID] | None = None,
+    *,
+    ctx: UpstreamReader,
 ) -> list[dict]:
     """Reattempt a list of retryable FAILED rows in their own direction; return outcomes.
 
@@ -439,13 +441,16 @@ async def _reattempt_rows(
     ACTIVE, is not driven, is left exactly as it is, and reads back by its status,
     "still_failed" while FAILED: it is work for the next pass in its true direction,
     not another channel's work in flight.
+
+    Every upstream read (the intent fetch, the switch and template reads in the apply)
+    goes through `ctx`, the UpstreamReader the caller opened for this layer's pass
+    (issue #1341 step 1b); _reattempt_l2_rows and _reattempt_l3_rows take theirs the
+    same way.
     """
     from app.services.nats_consumer import (
         WIRING_STALE_BUILD_REASON,
         TransientUpstreamError,
         _apply_wiring_pairs,
-        _fetch_fork_intended_wires,
-        _FetchContext,
         _wires_to_switch_pairs,
     )
 
@@ -500,70 +505,67 @@ async def _reattempt_rows(
         else:
             build_rows_by_res.setdefault(res_str, []).append(row)
 
-    async with httpx.AsyncClient() as client:
-        ctx = _FetchContext(client)
-
-        by_res_build: dict[str, dict[str, list[tuple[str, str, str | None]]]] = {}
-        for res_str, res_rows in build_rows_by_res.items():
-            try:
-                wires = await _fetch_fork_intended_wires(res_str, client)
-                intended_pairs, _unresolvable = await _wires_to_switch_pairs(wires, ctx)
-            except TransientUpstreamError as exc:
-                logger.warning(
-                    "wiring retry: cannot verify build intent for reservation %s (%s); "
-                    "%d build row(s) not driven this tick (unverifiable intent never "
-                    "drives hardware, issue #491)",
-                    res_str,
-                    exc,
-                    len(res_rows),
-                )
+    by_res_build: dict[str, dict[str, list[tuple[str, str, str | None]]]] = {}
+    for res_str, res_rows in build_rows_by_res.items():
+        try:
+            wires = await ctx.read_fork_intent(res_str)
+            intended_pairs, _unresolvable = await _wires_to_switch_pairs(wires, ctx)
+        except TransientUpstreamError as exc:
+            logger.warning(
+                "wiring retry: cannot verify build intent for reservation %s (%s); "
+                "%d build row(s) not driven this tick (unverifiable intent never "
+                "drives hardware, issue #491)",
+                res_str,
+                exc,
+                len(res_rows),
+            )
+            continue
+        intended_keys = {
+            (switch_id, *canonical_port_pair(pa, pb))
+            for switch_id, pairs in intended_pairs.items()
+            for pa, pb, _phys in pairs
+        }
+        for row in res_rows:
+            key = (
+                str(row.switch_device_id),
+                *canonical_port_pair(row.port_a, row.port_b),
+            )
+            if key not in intended_keys:
+                async with (
+                    get_db_session() as db,
+                    write_guard(db, L1ConnectionAssignment, row.id, claims) as writable,
+                ):
+                    if writable:
+                        await park_stale_l1_build(db, row.id, WIRING_STALE_BUILD_REASON)
                 continue
-            intended_keys = {
-                (switch_id, *canonical_port_pair(pa, pb))
-                for switch_id, pairs in intended_pairs.items()
-                for pa, pb, _phys in pairs
-            }
-            for row in res_rows:
-                key = (
-                    str(row.switch_device_id),
-                    *canonical_port_pair(row.port_a, row.port_b),
-                )
-                if key not in intended_keys:
-                    async with (
-                        get_db_session() as db,
-                        write_guard(db, L1ConnectionAssignment, row.id, claims) as writable,
-                    ):
-                        if writable:
-                            await park_stale_l1_build(db, row.id, WIRING_STALE_BUILD_REASON)
-                    continue
-                phys = str(row.physical_connection_id) if row.physical_connection_id else None
-                by_res_build.setdefault(res_str, {}).setdefault(
-                    str(row.switch_device_id), []
-                ).append((row.port_a, row.port_b, phys))
+            phys = str(row.physical_connection_id) if row.physical_connection_id else None
+            by_res_build.setdefault(res_str, {}).setdefault(str(row.switch_device_id), []).append(
+                (row.port_a, row.port_b, phys)
+            )
 
-        # In selection order (retry_ids_by_res is filled row by row), so the order the
-        # reservations are applied in is the batch's own, not a set's hash order.
-        for res_str in retry_ids_by_res:
-            if res_str not in by_res_build and res_str not in by_res_release:
-                continue
-            build_by_switch = by_res_build.get(res_str, {})
-            release_by_switch = by_res_release.get(res_str, {})
-            try:
-                await _apply_wiring_pairs(
-                    res_str,
-                    release_by_switch,
-                    build_by_switch,
-                    [],
-                    ctx,
-                    get_db_session,
-                    retry_row_ids=retry_ids_by_res.get(res_str),
-                    claims=claims,
-                )
-            except TransientUpstreamError as exc:
-                if upstream_skips is None:
-                    raise
-                # Issue #1204: this reservation only; the next one is still applied.
-                upstream_failed[res_str] = type(exc).__name__
+    # In selection order (retry_ids_by_res is filled row by row), so the order the
+    # reservations are applied in is the batch's own, not a set's hash order.
+    for res_str in retry_ids_by_res:
+        if res_str not in by_res_build and res_str not in by_res_release:
+            continue
+        build_by_switch = by_res_build.get(res_str, {})
+        release_by_switch = by_res_release.get(res_str, {})
+        try:
+            await _apply_wiring_pairs(
+                res_str,
+                release_by_switch,
+                build_by_switch,
+                [],
+                ctx,
+                get_db_session,
+                retry_row_ids=retry_ids_by_res.get(res_str),
+                claims=claims,
+            )
+        except TransientUpstreamError as exc:
+            if upstream_skips is None:
+                raise
+            # Issue #1204: this reservation only; the next one is still applied.
+            upstream_failed[res_str] = type(exc).__name__
 
     async with get_db_session() as db:
         refreshed = (
@@ -608,6 +610,8 @@ async def _reattempt_l2_rows(
     get_db_session,
     claims: WiringRowClaims | None = None,
     upstream_skips: set[uuid.UUID] | None = None,
+    *,
+    ctx: UpstreamReader,
 ) -> list[dict]:
     """Reattempt FAILED L2 membership rows in their own direction; return outcomes.
 
@@ -693,8 +697,6 @@ async def _reattempt_l2_rows(
         TransientUpstreamError,
         _apply_l2_memberships,
         _derive_l2_memberships,
-        _fetch_fork_intended_wires,
-        _FetchContext,
         _release_orphaned_allocations,
         _release_reservation_orphaned_allocations,
         _resolve_add_allocations,
@@ -756,252 +758,245 @@ async def _reattempt_l2_rows(
             _has_no_vlan_number(row) or row.vlan_assignment_id not in active_va_ids
         )
 
-    async with httpx.AsyncClient() as client:
-        ctx = _FetchContext(client)
+    # Build-intent revalidation (issue #491), BEFORE re-resolution so no allocation
+    # is minted for dead intent. blocked_build_ids collects every build row that
+    # must not be driven this tick: parked stale rows, directly-released nil rows,
+    # and every build row of a reservation whose intent could not be verified.
+    build_rows_by_res: dict[str, list[L2PortAssignment]] = {}
+    for row in rows:
+        if row.id in superseded_ids or row.intended == "RELEASED":
+            continue
+        build_rows_by_res.setdefault(str(row.reservation_id), []).append(row)
 
-        # Build-intent revalidation (issue #491), BEFORE re-resolution so no allocation
-        # is minted for dead intent. blocked_build_ids collects every build row that
-        # must not be driven this tick: parked stale rows, directly-released nil rows,
-        # and every build row of a reservation whose intent could not be verified.
-        build_rows_by_res: dict[str, list[L2PortAssignment]] = {}
-        for row in rows:
-            if row.id in superseded_ids or row.intended == "RELEASED":
+    blocked_build_ids: set[uuid.UUID] = set()
+    for res_str, res_rows in build_rows_by_res.items():
+        try:
+            wires = await ctx.read_fork_intent(res_str)
+            intended_l2 = await _derive_l2_memberships(wires, ctx)
+        except TransientUpstreamError as exc:
+            logger.warning(
+                "wiring retry: cannot verify build intent for reservation %s (%s); "
+                "%d L2 build row(s) not driven this tick (unverifiable intent "
+                "never drives hardware, issue #491)",
+                res_str,
+                exc,
+                len(res_rows),
+            )
+            blocked_build_ids.update(row.id for row in res_rows)
+            continue
+        for row in res_rows:
+            if (str(row.switch_device_id), row.port) in intended_l2:
                 continue
-            build_rows_by_res.setdefault(str(row.reservation_id), []).append(row)
-
-        blocked_build_ids: set[uuid.UUID] = set()
-        for res_str, res_rows in build_rows_by_res.items():
-            try:
-                wires = await _fetch_fork_intended_wires(res_str, client)
-                intended_l2 = await _derive_l2_memberships(wires, ctx)
-            except TransientUpstreamError as exc:
-                logger.warning(
-                    "wiring retry: cannot verify build intent for reservation %s (%s); "
-                    "%d L2 build row(s) not driven this tick (unverifiable intent "
-                    "never drives hardware, issue #491)",
-                    res_str,
-                    exc,
-                    len(res_rows),
-                )
-                blocked_build_ids.update(row.id for row in res_rows)
-                continue
-            for row in res_rows:
-                if (str(row.switch_device_id), row.port) in intended_l2:
-                    continue
-                blocked_build_ids.add(row.id)
-                if _has_no_vlan_number(row):
-                    # Nil or dangling allocation: no VLAN number to remove and no
-                    # driver call ever happened for this join; settle directly.
-                    async with (
-                        get_db_session() as db,
-                        write_guard(db, L2PortAssignment, row.id, claims) as writable,
-                    ):
-                        if writable:
-                            # Issue #1413: only the row this pass read, on its
-                            # nil or dangling allocation, never one moved since.
-                            await release_l2_membership(
-                                db,
-                                row.reservation_id,
-                                row.switch_device_id,
-                                row.port,
-                                expected_vlan_assignment_id=row.vlan_assignment_id,
-                                removal_driven=False,
-                            )
+            blocked_build_ids.add(row.id)
+            if _has_no_vlan_number(row):
+                # Nil or dangling allocation: no VLAN number to remove and no
+                # driver call ever happened for this join; settle directly.
+                async with (
+                    get_db_session() as db,
+                    write_guard(db, L2PortAssignment, row.id, claims) as writable,
+                ):
                     if writable:
-                        logger.warning(
-                            "wiring retry: build intent gone for reservation %s switch %s "
-                            "port %s with no resolvable allocation; released directly "
-                            "with no driver call (issue #491)",
-                            res_str,
-                            row.switch_device_id,
-                            row.port,
-                        )
-                else:
-                    async with (
-                        get_db_session() as db,
-                        write_guard(db, L2PortAssignment, row.id, claims) as writable,
-                    ):
-                        if writable:
-                            await park_stale_l2_build(db, row.id, WIRING_STALE_BUILD_REASON)
-
-        # Re-resolve allocations per reservation for the add rows that need it, so the
-        # retry never drives add_to_vlan against the nil/vlan-0 placeholder.
-        resolve_targets: dict[str, set[tuple[str, str]]] = {}
-        for row in rows:
-            if row.id in superseded_ids or row.id in blocked_build_ids:
-                continue
-            if _add_needs_resolution(row):
-                resolve_targets.setdefault(str(row.reservation_id), set()).add(
-                    (str(row.switch_device_id), row.port)
-                )
-        resolved: dict[str, dict[str, tuple[uuid.UUID, int]]] = {}
-        for res_str, targets in resolve_targets.items():
-            try:
-                alloc = await _resolve_add_allocations(res_str, targets, get_db_session)
-            except TransientUpstreamError as exc:
-                if upstream_skips is None:
-                    raise
-                # Issue #1204: this reservation is not applied this tick (below), so no
-                # row of it is re-parked with the no-allocation reason or driven.
-                upstream_failed[res_str] = type(exc).__name__
-                continue
-            resolved[res_str] = alloc
-            # Fold the freshly-resolved VLAN numbers into the read-back map so a healed
-            # row's outcome reports its real VLAN, not None.
-            for va_id, vlan_id in alloc.values():
-                vlan_by_va[va_id] = vlan_id
-
-        # reservation -> {"removes": [...], "adds": [...]} of membership op dicts, plus
-        # (issue #814) reservation -> (switch, port) -> the id of the row THIS channel
-        # loaded, so every failure write inside the apply records against that row under
-        # a compare-and-swap instead of upserting by key. Keyed per reservation because
-        # two reservations can hold FAILED membership rows for the same (switch, port).
-        by_res: dict[str, dict[str, list[dict]]] = {}
-        retry_ids_by_res: dict[str, dict[tuple[str, str], uuid.UUID]] = {}
-        unresolved_ids: set[uuid.UUID] = set()
-        for row in rows:
-            if row.id in superseded_ids or row.id in blocked_build_ids or row.id in claims.lost:
-                continue
-            res_str = str(row.reservation_id)
-            if res_str in upstream_failed:
-                continue
-            retry_ids_by_res.setdefault(res_str, {})[(str(row.switch_device_id), row.port)] = row.id
-            if row.intended == "RELEASED":
-                entry = {
-                    "switch_device_id": str(row.switch_device_id),
-                    "port": row.port,
-                    "vlan_assignment_id": row.vlan_assignment_id,
-                    "vlan_id": vlan_by_va.get(row.vlan_assignment_id, 0),
-                }
-                by_res.setdefault(res_str, {"removes": [], "adds": []})["removes"].append(entry)
-                continue
-
-            if _add_needs_resolution(row):
-                alloc = resolved.get(res_str, {}).get(str(row.switch_device_id))
-                if alloc is None:
-                    # Re-resolution failed again: do NOT drive the driver against a bad
-                    # VLAN. Re-park FAILED with the (non-retryable) no-allocation reason
-                    # so recovery is a re-save, and report still_failed on read-back.
-                    unresolved_ids.add(row.id)
-                    async with get_db_session() as db:
-                        await record_l2_failed(
+                        # Issue #1413: only the row this pass read, on its
+                        # nil or dangling allocation, never one moved since.
+                        await release_l2_membership(
                             db,
                             row.reservation_id,
-                            None,
                             row.switch_device_id,
                             row.port,
-                            1,
-                            f"{WIRING_UNRESOLVABLE_REASON}: no VLAN allocation for fabric",
-                            intended="ACTIVE",
-                            row_id=row.id,
-                            claims=claims,
+                            expected_vlan_assignment_id=row.vlan_assignment_id,
+                            removal_driven=False,
                         )
-                    continue
-                va_id, vlan_id = alloc
+                if writable:
+                    logger.warning(
+                        "wiring retry: build intent gone for reservation %s switch %s "
+                        "port %s with no resolvable allocation; released directly "
+                        "with no driver call (issue #491)",
+                        res_str,
+                        row.switch_device_id,
+                        row.port,
+                    )
             else:
-                va_id = row.vlan_assignment_id
-                vlan_id = vlan_by_va[row.vlan_assignment_id]
+                async with (
+                    get_db_session() as db,
+                    write_guard(db, L2PortAssignment, row.id, claims) as writable,
+                ):
+                    if writable:
+                        await park_stale_l2_build(db, row.id, WIRING_STALE_BUILD_REASON)
 
+    # Re-resolve allocations per reservation for the add rows that need it, so the
+    # retry never drives add_to_vlan against the nil/vlan-0 placeholder.
+    resolve_targets: dict[str, set[tuple[str, str]]] = {}
+    for row in rows:
+        if row.id in superseded_ids or row.id in blocked_build_ids:
+            continue
+        if _add_needs_resolution(row):
+            resolve_targets.setdefault(str(row.reservation_id), set()).add(
+                (str(row.switch_device_id), row.port)
+            )
+    resolved: dict[str, dict[str, tuple[uuid.UUID, int]]] = {}
+    for res_str, targets in resolve_targets.items():
+        try:
+            alloc = await _resolve_add_allocations(res_str, targets, get_db_session)
+        except TransientUpstreamError as exc:
+            if upstream_skips is None:
+                raise
+            # Issue #1204: this reservation is not applied this tick (below), so no
+            # row of it is re-parked with the no-allocation reason or driven.
+            upstream_failed[res_str] = type(exc).__name__
+            continue
+        resolved[res_str] = alloc
+        # Fold the freshly-resolved VLAN numbers into the read-back map so a healed
+        # row's outcome reports its real VLAN, not None.
+        for va_id, vlan_id in alloc.values():
+            vlan_by_va[va_id] = vlan_id
+
+    # reservation -> {"removes": [...], "adds": [...]} of membership op dicts, plus
+    # (issue #814) reservation -> (switch, port) -> the id of the row THIS channel
+    # loaded, so every failure write inside the apply records against that row under
+    # a compare-and-swap instead of upserting by key. Keyed per reservation because
+    # two reservations can hold FAILED membership rows for the same (switch, port).
+    by_res: dict[str, dict[str, list[dict]]] = {}
+    retry_ids_by_res: dict[str, dict[tuple[str, str], uuid.UUID]] = {}
+    unresolved_ids: set[uuid.UUID] = set()
+    for row in rows:
+        if row.id in superseded_ids or row.id in blocked_build_ids or row.id in claims.lost:
+            continue
+        res_str = str(row.reservation_id)
+        if res_str in upstream_failed:
+            continue
+        retry_ids_by_res.setdefault(res_str, {})[(str(row.switch_device_id), row.port)] = row.id
+        if row.intended == "RELEASED":
             entry = {
                 "switch_device_id": str(row.switch_device_id),
                 "port": row.port,
-                "vlan_assignment_id": va_id,
-                "vlan_id": vlan_id,
+                "vlan_assignment_id": row.vlan_assignment_id,
+                "vlan_id": vlan_by_va.get(row.vlan_assignment_id, 0),
             }
-            by_res.setdefault(res_str, {"removes": [], "adds": []})["adds"].append(entry)
+            by_res.setdefault(res_str, {"removes": [], "adds": []})["removes"].append(entry)
+            continue
 
-        for res_str, sets in by_res.items():
-            apply_error: TransientUpstreamError | None = None
-            try:
-                await _apply_l2_memberships(
-                    res_str,
-                    sets["removes"],
-                    sets["adds"],
-                    ctx,
-                    get_db_session,
-                    retry_row_ids=retry_ids_by_res.get(res_str),
-                    claims=claims,
-                )
-            except TransientUpstreamError as exc:
-                apply_error = exc
-            # Issue #1497: on a frozen reservation no reconcile or teardown follows this
-            # pass, so the reservation-wide allocation check runs here, also after an
-            # apply that raised between two switches (a removal on one, then a failed
-            # read for the next), whose per-pass check never ran. The freeze is never
-            # undone (WIRE-FREEZE-1), so a reservation read frozen here stays frozen.
-            try:
+        if _add_needs_resolution(row):
+            alloc = resolved.get(res_str, {}).get(str(row.switch_device_id))
+            if alloc is None:
+                # Re-resolution failed again: do NOT drive the driver against a bad
+                # VLAN. Re-park FAILED with the (non-retryable) no-allocation reason
+                # so recovery is a re-save, and report still_failed on read-back.
+                unresolved_ids.add(row.id)
                 async with get_db_session() as db:
-                    state = await get_wiring_state(db, res_str)
-                if state is not None and state.frozen:
-                    await _release_reservation_orphaned_allocations(res_str, ctx, get_db_session)
-            except TransientUpstreamError as exc:
-                apply_error = apply_error or exc
-            if apply_error is not None:
-                if upstream_skips is None:
-                    raise apply_error
-                # Issue #1204: this reservation only; the next one is still applied.
-                upstream_failed[res_str] = type(apply_error).__name__
-
-        # The read-back and the per-reservation skips are settled BEFORE the superseded
-        # rows' allocation cleanup below, so nothing that cleanup does can discard them
-        # (issue #1204 review): every membership row already holds its recorded state,
-        # and the cleanup touches allocations only, never a membership row.
-        async with get_db_session() as db:
-            refreshed = (
-                (
-                    await db.execute(
-                        select(L2PortAssignment).where(L2PortAssignment.id.in_(retry_ids))
+                    await record_l2_failed(
+                        db,
+                        row.reservation_id,
+                        None,
+                        row.switch_device_id,
+                        row.port,
+                        1,
+                        f"{WIRING_UNRESOLVABLE_REASON}: no VLAN allocation for fabric",
+                        intended="ACTIVE",
+                        row_id=row.id,
+                        claims=claims,
                     )
-                )
-                .scalars()
-                .all()
-            )
-        by_id = {r.id: r for r in refreshed}
-
-        outcomes: list[dict] = []
-        for rid in retry_ids:
-            row = by_id.get(rid)
-            if row is None:
                 continue
-            if rid in superseded_ids:
-                outcome = "superseded"
-            elif row.status == "ACTIVE":
-                outcome = "reconnected"
-            elif row.status == "RELEASED":
-                outcome = "released"
-            elif rid in claims.lost:
-                # The other channel claimed this row before our driver call (issue #817).
-                outcome = "in_progress"
-            else:
-                # Includes a row refused for its direction (issue #1496).
-                outcome = "still_failed"
-            outcomes.append(_l2_outcome(row, outcome, vlan_by_va.get(row.vlan_assignment_id)))
-        if upstream_skips is not None:
-            _record_upstream_skips("l2", upstream_failed, snapshot, by_id, claims, upstream_skips)
+            va_id, vlan_id = alloc
+        else:
+            va_id = row.vlan_assignment_id
+            vlan_id = vlan_by_va[row.vlan_assignment_id]
 
-        if superseded_va_ids:
-            try:
-                await _release_orphaned_allocations(superseded_va_ids, get_db_session, ctx)
-            except TransientUpstreamError as exc:
-                if upstream_skips is None:
-                    raise
-                # Tick mode: the rows' outcomes stand. A backstop since issue #1209:
-                # the release isolates its own delete_vlan switch reads per allocation
-                # (vlan_delete_upstream_failed), so no TransientUpstreamError escapes
-                # it today. If one ever does, the allocations the release had not reached
-                # stay as they are and no later tick re-drives them.
-                logger.warning(
-                    "wiring retry tick: an upstream read failed while releasing the "
-                    "allocations of superseded L2 rows (%s); the row outcomes stand, "
-                    "allocations the release had not reached stay as they are",
-                    type(exc).__name__,
-                    extra={
-                        "action": SUPERSEDED_RELEASE_UPSTREAM_FAILED_ACTION,
-                        "layer": "l2",
-                        "error_class": type(exc).__name__,
-                        "allocation_count": len(superseded_va_ids),
-                    },
-                )
+        entry = {
+            "switch_device_id": str(row.switch_device_id),
+            "port": row.port,
+            "vlan_assignment_id": va_id,
+            "vlan_id": vlan_id,
+        }
+        by_res.setdefault(res_str, {"removes": [], "adds": []})["adds"].append(entry)
+
+    for res_str, sets in by_res.items():
+        apply_error: TransientUpstreamError | None = None
+        try:
+            await _apply_l2_memberships(
+                res_str,
+                sets["removes"],
+                sets["adds"],
+                ctx,
+                get_db_session,
+                retry_row_ids=retry_ids_by_res.get(res_str),
+                claims=claims,
+            )
+        except TransientUpstreamError as exc:
+            apply_error = exc
+        # Issue #1497: on a frozen reservation no reconcile or teardown follows this
+        # pass, so the reservation-wide allocation check runs here, also after an
+        # apply that raised between two switches (a removal on one, then a failed
+        # read for the next), whose per-pass check never ran. The freeze is never
+        # undone (WIRE-FREEZE-1), so a reservation read frozen here stays frozen.
+        try:
+            async with get_db_session() as db:
+                state = await get_wiring_state(db, res_str)
+            if state is not None and state.frozen:
+                await _release_reservation_orphaned_allocations(res_str, ctx, get_db_session)
+        except TransientUpstreamError as exc:
+            apply_error = apply_error or exc
+        if apply_error is not None:
+            if upstream_skips is None:
+                raise apply_error
+            # Issue #1204: this reservation only; the next one is still applied.
+            upstream_failed[res_str] = type(apply_error).__name__
+
+    # The read-back and the per-reservation skips are settled BEFORE the superseded
+    # rows' allocation cleanup below, so nothing that cleanup does can discard them
+    # (issue #1204 review): every membership row already holds its recorded state,
+    # and the cleanup touches allocations only, never a membership row.
+    async with get_db_session() as db:
+        refreshed = (
+            (await db.execute(select(L2PortAssignment).where(L2PortAssignment.id.in_(retry_ids))))
+            .scalars()
+            .all()
+        )
+    by_id = {r.id: r for r in refreshed}
+
+    outcomes: list[dict] = []
+    for rid in retry_ids:
+        row = by_id.get(rid)
+        if row is None:
+            continue
+        if rid in superseded_ids:
+            outcome = "superseded"
+        elif row.status == "ACTIVE":
+            outcome = "reconnected"
+        elif row.status == "RELEASED":
+            outcome = "released"
+        elif rid in claims.lost:
+            # The other channel claimed this row before our driver call (issue #817).
+            outcome = "in_progress"
+        else:
+            # Includes a row refused for its direction (issue #1496).
+            outcome = "still_failed"
+        outcomes.append(_l2_outcome(row, outcome, vlan_by_va.get(row.vlan_assignment_id)))
+    if upstream_skips is not None:
+        _record_upstream_skips("l2", upstream_failed, snapshot, by_id, claims, upstream_skips)
+
+    if superseded_va_ids:
+        try:
+            await _release_orphaned_allocations(superseded_va_ids, get_db_session, ctx)
+        except TransientUpstreamError as exc:
+            if upstream_skips is None:
+                raise
+            # Tick mode: the rows' outcomes stand. A backstop since issue #1209:
+            # the release isolates its own delete_vlan switch reads per allocation
+            # (vlan_delete_upstream_failed), so no TransientUpstreamError escapes
+            # it today. If one ever does, the allocations the release had not reached
+            # stay as they are and no later tick re-drives them.
+            logger.warning(
+                "wiring retry tick: an upstream read failed while releasing the "
+                "allocations of superseded L2 rows (%s); the row outcomes stand, "
+                "allocations the release had not reached stay as they are",
+                type(exc).__name__,
+                extra={
+                    "action": SUPERSEDED_RELEASE_UPSTREAM_FAILED_ACTION,
+                    "layer": "l2",
+                    "error_class": type(exc).__name__,
+                    "allocation_count": len(superseded_va_ids),
+                },
+            )
     return outcomes
 
 
@@ -1010,6 +1005,8 @@ async def _reattempt_l3_rows(
     get_db_session,
     claims: WiringRowClaims | None = None,
     upstream_skips: set[uuid.UUID] | None = None,
+    *,
+    ctx: UpstreamReader,
 ) -> list[dict]:
     """Reattempt FAILED L3 route pins in their own direction; return outcomes.
 
@@ -1081,8 +1078,6 @@ async def _reattempt_l3_rows(
         TransientUpstreamError,
         _apply_l3_adjacency,
         _derive_l3_adjacency,
-        _fetch_fork_intended_wires,
-        _FetchContext,
         _gate_l3_drive_routes,
         _wired_ports_by_device,
     )
@@ -1117,132 +1112,125 @@ async def _reattempt_l3_rows(
         else:
             build_rows_by_res.setdefault(res_str, []).append(row)
 
-    async with httpx.AsyncClient() as client:
-        ctx = _FetchContext(client)
-
-        for res_str, res_rows in build_rows_by_res.items():
-            try:
-                fork_intent = await _fetch_fork_intended_wires(res_str, client)
-                l3_intent_by_switch = getattr(fork_intent, "l3_routes", {}) or {}
-                intended_adjacency = await _derive_l3_adjacency(
-                    fork_intent, ctx, l3_intent_by_switch
-                )
-                # ADR 0014 addendum X-K (issue #756): the gate judges a route's
-                # interface against the ports THIS fork's intended wires land on,
-                # from the same fetch the adjacency derivation just used.
-                wired_ports = _wired_ports_by_device(fork_intent)
-            except TransientUpstreamError as exc:
-                logger.warning(
-                    "wiring retry: cannot verify build intent for reservation %s (%s); "
-                    "%d L3 build row(s) not driven this tick (unverifiable intent "
-                    "never drives hardware, issue #491)",
-                    res_str,
-                    exc,
-                    len(res_rows),
-                )
+    for res_str, res_rows in build_rows_by_res.items():
+        try:
+            fork_intent = await ctx.read_fork_intent(res_str)
+            l3_intent_by_switch = getattr(fork_intent, "l3_routes", {}) or {}
+            intended_adjacency = await _derive_l3_adjacency(fork_intent, ctx, l3_intent_by_switch)
+            # ADR 0014 addendum X-K (issue #756): the gate judges a route's
+            # interface against the ports THIS fork's intended wires land on,
+            # from the same fetch the adjacency derivation just used.
+            wired_ports = _wired_ports_by_device(fork_intent)
+        except TransientUpstreamError as exc:
+            logger.warning(
+                "wiring retry: cannot verify build intent for reservation %s (%s); "
+                "%d L3 build row(s) not driven this tick (unverifiable intent "
+                "never drives hardware, issue #491)",
+                res_str,
+                exc,
+                len(res_rows),
+            )
+            continue
+        for row in res_rows:
+            switch_id = str(row.device_id)
+            if switch_id not in intended_adjacency:
+                async with (
+                    get_db_session() as db,
+                    write_guard(db, RouteAssignment, row.id, claims) as writable,
+                ):
+                    if writable:
+                        await park_stale_route_build(db, row.id, WIRING_STALE_BUILD_REASON)
                 continue
-            for row in res_rows:
-                switch_id = str(row.device_id)
-                if switch_id not in intended_adjacency:
+            intent_routes = l3_intent_by_switch.get(switch_id)
+            if intent_routes:
+                try:
+                    clean, reason = await _gate_l3_drive_routes(
+                        switch_id,
+                        intent_routes,
+                        ctx,
+                        get_db_session,
+                        wired_ports=wired_ports.get(switch_id, set()),
+                    )
+                except TransientUpstreamError as exc:
+                    # Isolated to THIS row (review fix): an inventory 5xx while
+                    # re-validating one switch's intent must never propagate out
+                    # of _reattempt_l3_rows and discard every other reservation's
+                    # already-accumulated by_res entries for the tick.
+                    logger.warning(
+                        "wiring retry: cannot re-validate L3 intent for switch %s, "
+                        "reservation %s (%s); row not driven this tick "
+                        "(unverifiable intent never drives hardware, ADR 0014 "
+                        "addendum X-A)",
+                        switch_id,
+                        res_str,
+                        exc,
+                    )
+                    continue
+                if reason is not None:
+                    async with get_db_session() as db:
+                        await record_route_failed(
+                            db,
+                            res_str,
+                            switch_id,
+                            None,
+                            1,
+                            reason,
+                            intended="ACTIVE",
+                            row_id=row.id,
+                            claims=claims,
+                        )
+                    continue
+                entry = {"device_id": switch_id, "routes": clean}
+            elif row.routes:
+                entry = {"device_id": switch_id, "routes": row.routes}
+            else:
+                # Issue #1004: a row with no routes is a gate refusal recorded
+                # before anything was applied, not an applied empty set, so with no
+                # intent the switch falls back to its configured routes (ADR 0014
+                # Decision 2), exactly as the reconcile does. Driving the empty list
+                # used to log in and out around zero route calls and pin it ACTIVE.
+                try:
+                    detail = await ctx.get_latest_config(switch_id)
+                except TransientUpstreamError as exc:
+                    logger.warning(
+                        "wiring retry: cannot read the configured routes for L3 "
+                        "switch %s, reservation %s (%s); row not driven this tick",
+                        switch_id,
+                        res_str,
+                        exc,
+                    )
+                    continue
+                configured = ((detail or {}).get("config") or {}).get("routes") or []
+                if not configured:
+                    # Nothing installed and nothing due: settle the row (WIRE-L3-4).
                     async with (
                         get_db_session() as db,
                         write_guard(db, RouteAssignment, row.id, claims) as writable,
                     ):
                         if writable:
-                            await park_stale_route_build(db, row.id, WIRING_STALE_BUILD_REASON)
+                            await release_unapplied_route_pin(db, res_str, switch_id, row_id=row.id)
                     continue
-                intent_routes = l3_intent_by_switch.get(switch_id)
-                if intent_routes:
-                    try:
-                        clean, reason = await _gate_l3_drive_routes(
-                            switch_id,
-                            intent_routes,
-                            ctx,
-                            get_db_session,
-                            wired_ports=wired_ports.get(switch_id, set()),
-                        )
-                    except TransientUpstreamError as exc:
-                        # Isolated to THIS row (review fix): an inventory 5xx while
-                        # re-validating one switch's intent must never propagate out
-                        # of _reattempt_l3_rows and discard every other reservation's
-                        # already-accumulated by_res entries for the tick.
-                        logger.warning(
-                            "wiring retry: cannot re-validate L3 intent for switch %s, "
-                            "reservation %s (%s); row not driven this tick "
-                            "(unverifiable intent never drives hardware, ADR 0014 "
-                            "addendum X-A)",
-                            switch_id,
-                            res_str,
-                            exc,
-                        )
-                        continue
-                    if reason is not None:
-                        async with get_db_session() as db:
-                            await record_route_failed(
-                                db,
-                                res_str,
-                                switch_id,
-                                None,
-                                1,
-                                reason,
-                                intended="ACTIVE",
-                                row_id=row.id,
-                                claims=claims,
-                            )
-                        continue
-                    entry = {"device_id": switch_id, "routes": clean}
-                elif row.routes:
-                    entry = {"device_id": switch_id, "routes": row.routes}
-                else:
-                    # Issue #1004: a row with no routes is a gate refusal recorded
-                    # before anything was applied, not an applied empty set, so with no
-                    # intent the switch falls back to its configured routes (ADR 0014
-                    # Decision 2), exactly as the reconcile does. Driving the empty list
-                    # used to log in and out around zero route calls and pin it ACTIVE.
-                    try:
-                        detail = await ctx.get_latest_config(switch_id)
-                    except TransientUpstreamError as exc:
-                        logger.warning(
-                            "wiring retry: cannot read the configured routes for L3 "
-                            "switch %s, reservation %s (%s); row not driven this tick",
-                            switch_id,
-                            res_str,
-                            exc,
-                        )
-                        continue
-                    configured = ((detail or {}).get("config") or {}).get("routes") or []
-                    if not configured:
-                        # Nothing installed and nothing due: settle the row (WIRE-L3-4).
-                        async with (
-                            get_db_session() as db,
-                            write_guard(db, RouteAssignment, row.id, claims) as writable,
-                        ):
-                            if writable:
-                                await release_unapplied_route_pin(
-                                    db, res_str, switch_id, row_id=row.id
-                                )
-                        continue
-                    entry = {"device_id": switch_id, "routes": configured}
-                by_res.setdefault(res_str, {"deprovisions": [], "provisions": []})[
-                    "provisions"
-                ].append(entry)
+                entry = {"device_id": switch_id, "routes": configured}
+            by_res.setdefault(res_str, {"deprovisions": [], "provisions": []})["provisions"].append(
+                entry
+            )
 
-        for res_str, sets in by_res.items():
-            try:
-                await _apply_l3_adjacency(
-                    res_str,
-                    sets["deprovisions"],
-                    sets["provisions"],
-                    ctx,
-                    get_db_session,
-                    retry_row_ids=retry_ids_by_res.get(res_str),
-                    claims=claims,
-                )
-            except TransientUpstreamError as exc:
-                if upstream_skips is None:
-                    raise
-                # Issue #1204: this reservation only; the next one is still applied.
-                upstream_failed[res_str] = type(exc).__name__
+    for res_str, sets in by_res.items():
+        try:
+            await _apply_l3_adjacency(
+                res_str,
+                sets["deprovisions"],
+                sets["provisions"],
+                ctx,
+                get_db_session,
+                retry_row_ids=retry_ids_by_res.get(res_str),
+                claims=claims,
+            )
+        except TransientUpstreamError as exc:
+            if upstream_skips is None:
+                raise
+            # Issue #1204: this reservation only; the next one is still applied.
+            upstream_failed[res_str] = type(exc).__name__
 
     async with get_db_session() as db:
         refreshed = (
@@ -1273,7 +1261,12 @@ async def _reattempt_l3_rows(
     return outcomes
 
 
-async def reattempt_reservation(reservation_id: uuid.UUID | str, get_db_session) -> dict:
+async def reattempt_reservation(
+    reservation_id: uuid.UUID | str,
+    get_db_session,
+    *,
+    reader: UpstreamReader | None = None,
+) -> dict:
     """Manual retry: reattempt every hardware-retryable FAILED row of one reservation.
 
     The frozen refusal is direction-scoped (ADR 0009 phase 3, issue #369): on a frozen
@@ -1298,6 +1291,10 @@ async def reattempt_reservation(reservation_id: uuid.UUID | str, get_db_session)
     call loses the per-row compare-and-swap inside the apply and is reported the same way
     from the read-back. Reporting the row rather than omitting it is the issue #817
     decision: an absent row reads to the caller as one that was already fixed.
+
+    Each layer's pass reads through its own UpstreamReader, opened by open_reader from
+    `reader` (None, the route's call, opens a new one per pass; a supplied reader gives
+    each pass a fresh() copy).
     """
     res_str = str(reservation_id)
     async with get_db_session() as db:
@@ -1373,13 +1370,26 @@ async def reattempt_reservation(reservation_id: uuid.UUID | str, get_db_session)
     retryable_l2 = [row for row in retryable_l2 if row.id in free_l2]
     retryable_l3 = [row for row in retryable_l3 if row.id in free_l3]
 
-    results.extend(await _reattempt_rows(retryable, get_db_session, claims))
-    results.extend(await _reattempt_l2_rows(retryable_l2, get_db_session, claims))
-    results.extend(await _reattempt_l3_rows(retryable_l3, get_db_session, claims))
+    # One reader per layer's pass, as the tick opens them (WIRE-ORDER-12). A layer with
+    # no rows opens none: its pass would return [] before any read.
+    if retryable:
+        async with open_reader(reader) as ctx:
+            results.extend(await _reattempt_rows(retryable, get_db_session, claims, ctx=ctx))
+    if retryable_l2:
+        async with open_reader(reader) as ctx:
+            results.extend(await _reattempt_l2_rows(retryable_l2, get_db_session, claims, ctx=ctx))
+    if retryable_l3:
+        async with open_reader(reader) as ctx:
+            results.extend(await _reattempt_l3_rows(retryable_l3, get_db_session, claims, ctx=ctx))
     return {"reservation_id": res_str, "results": results}
 
 
-async def redrive_pinned_releases(reservation_id: uuid.UUID | str, get_db_session) -> dict:
+async def redrive_pinned_releases(
+    reservation_id: uuid.UUID | str,
+    get_db_session,
+    *,
+    reader: UpstreamReader | None = None,
+) -> dict:
     """Admin re-drive: drive once, now, the pinned release rows of an ended reservation.
 
     Issue #1199, owner decision (2026-11-25): option 2, a manual-only operator action.
@@ -1423,6 +1433,10 @@ async def redrive_pinned_releases(reservation_id: uuid.UUID | str, get_db_sessio
     Returns {"reservation_id", "results": [outcome, ...]} in the manual retry's shape;
     the outcomes are `released`, `superseded`, `still_failed`, and `in_progress`.
     A TransientUpstreamError during the apply propagates (the route answers 503).
+
+    Each layer's pass reads through its own UpstreamReader, opened by open_reader from
+    `reader` (None, the route's call, opens a new one per pass; a supplied reader gives
+    each pass a fresh() copy).
     """
     from app.models.vlan_assignment import VlanAssignment
 
@@ -1461,15 +1475,20 @@ async def redrive_pinned_releases(reservation_id: uuid.UUID | str, get_db_sessio
     results.extend(_l2_outcome(r, "in_progress") for r in rows_l2 if r.id not in free_l2)
     results.extend(_l3_outcome(r, "in_progress") for r in rows_l3 if r.id not in free_l3)
 
-    results.extend(
-        await _reattempt_rows([r for r in rows_l1 if r.id in free_l1], get_db_session, claims)
-    )
-    results.extend(
-        await _reattempt_l2_rows([r for r in rows_l2 if r.id in free_l2], get_db_session, claims)
-    )
-    results.extend(
-        await _reattempt_l3_rows([r for r in rows_l3 if r.id in free_l3], get_db_session, claims)
-    )
+    # One reader per layer's pass, as the tick opens them (WIRE-ORDER-12). A layer with
+    # no rows opens none: its pass would return [] before any read.
+    rows_l1 = [r for r in rows_l1 if r.id in free_l1]
+    rows_l2 = [r for r in rows_l2 if r.id in free_l2]
+    rows_l3 = [r for r in rows_l3 if r.id in free_l3]
+    if rows_l1:
+        async with open_reader(reader) as ctx:
+            results.extend(await _reattempt_rows(rows_l1, get_db_session, claims, ctx=ctx))
+    if rows_l2:
+        async with open_reader(reader) as ctx:
+            results.extend(await _reattempt_l2_rows(rows_l2, get_db_session, claims, ctx=ctx))
+    if rows_l3:
+        async with open_reader(reader) as ctx:
+            results.extend(await _reattempt_l3_rows(rows_l3, get_db_session, claims, ctx=ctx))
     return {"reservation_id": res_str, "results": results}
 
 
@@ -1477,7 +1496,10 @@ async def redrive_pinned_releases(reservation_id: uuid.UUID | str, get_db_sessio
 
 
 async def run_wiring_retry_tick(
-    get_db_session, reporter: FrozenUnsettledReporter | None = None
+    get_db_session,
+    reporter: FrozenUnsettledReporter | None = None,
+    *,
+    reader: UpstreamReader | None = None,
 ) -> dict:
     """One sweep of the background auto-retry channel; returns tick stats.
 
@@ -1532,6 +1554,10 @@ async def run_wiring_retry_tick(
     holds, and each row is claimed again by a compare-and-swap immediately before its own
     driver call, so the tick never drives a row the manual endpoint is working on. Such a
     row is simply left alone and counted in the additive `in_progress` stat.
+
+    Each layer's pass reads through its own UpstreamReader, opened by open_reader from
+    `reader` (None, the loop's call, opens a new one per pass; a supplied reader gives
+    each pass a fresh() copy).
     """
     batch = max(1, settings.wiring_retry_batch_size)
     max_attempts = settings.wiring_retry_max_attempts
@@ -1678,7 +1704,10 @@ async def run_wiring_retry_tick(
 
     if to_retry:
         try:
-            outcomes = await _reattempt_rows(to_retry, get_db_session, claims, upstream_skips)
+            async with open_reader(reader) as ctx:
+                outcomes = await _reattempt_rows(
+                    to_retry, get_db_session, claims, upstream_skips, ctx=ctx
+                )
         except Exception:
             # Anything the per-reservation catches do not take (they take only a
             # TransientUpstreamError raised inside one reservation's apply, or in L2's
@@ -1693,9 +1722,10 @@ async def run_wiring_retry_tick(
 
     if to_retry_l2:
         try:
-            outcomes_l2 = await _reattempt_l2_rows(
-                to_retry_l2, get_db_session, claims, upstream_skips
-            )
+            async with open_reader(reader) as ctx:
+                outcomes_l2 = await _reattempt_l2_rows(
+                    to_retry_l2, get_db_session, claims, upstream_skips, ctx=ctx
+                )
         except Exception:
             logger.warning(
                 "wiring retry tick: L2 reattempt failed; rows stay FAILED", exc_info=True
@@ -1706,9 +1736,10 @@ async def run_wiring_retry_tick(
 
     if to_retry_l3:
         try:
-            outcomes_l3 = await _reattempt_l3_rows(
-                to_retry_l3, get_db_session, claims, upstream_skips
-            )
+            async with open_reader(reader) as ctx:
+                outcomes_l3 = await _reattempt_l3_rows(
+                    to_retry_l3, get_db_session, claims, upstream_skips, ctx=ctx
+                )
         except Exception:
             logger.warning(
                 "wiring retry tick: L3 reattempt failed; rows stay FAILED", exc_info=True

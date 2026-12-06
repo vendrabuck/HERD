@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import type { BulkFormat, BulkImportReport } from "@/api/bulk";
 import { importErrorText } from "@/lib/errors";
+import { useModalDialog } from "@/hooks/useModalDialog";
 
 interface BulkImportExportProps {
   // Human label for the resource, e.g. "devices", "templates", "topologies".
@@ -35,13 +36,6 @@ export function BulkImportExport({
   // Per-instance title id (issue #1318), like Modal and ConfirmDialog.
   const titleId = useId();
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [open]);
-
   const reset = () => {
     setFile(null);
     setReport(null);
@@ -53,6 +47,9 @@ export function BulkImportExport({
     setOpen(false);
     reset();
   };
+  // Escape, the platform's close requests, and any native close all reach
+  // close() once each, so the open flag never disagrees with the dialog.
+  const dialogProps = useModalDialog(dialogRef, open, close);
 
   const handleExport = async (fmt: BulkFormat) => {
     try {
@@ -120,7 +117,7 @@ export function BulkImportExport({
         ref={dialogRef}
         className="m-auto rounded-lg shadow-xl border border-gray-200 p-0 backdrop:bg-black/40 max-w-2xl w-full"
         aria-labelledby={titleId}
-        onClose={close}
+        {...dialogProps}
       >
         <div className="p-6">
           <h2 id={titleId} className="text-lg font-semibold text-gray-900 mb-1">

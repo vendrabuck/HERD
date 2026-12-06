@@ -3,6 +3,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from herd_common.cors import add_cors_middleware
+from herd_common.internal_client import internal_client_lifespan
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
 from herd_common.schema_init import create_all_and_stamp
 from herd_common.validation_errors import install_validation_errors
@@ -23,25 +24,28 @@ setup_logging("secrets", level=settings.log_level)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await create_all_and_stamp(
-        engine,
-        Base.metadata,
-        schema=settings.db_schema,
-        script_location=Path(__file__).resolve().parents[1] / "migrations",
-        service="secrets",
-        migrate=settings.db_migrate_on_start,
-    )
-    # Refuse to boot without valid, matching key material (ADR 0003, decision
-    # point 3): bootstrap_keyring raises KekError and startup fails here, before
-    # the service can accept a write it could not encrypt or a read it could
-    # not decrypt.
-    async with AsyncSessionLocal() as session:
-        app.state.keyring = await bootstrap_keyring(
-            session,
-            kek_encoded=settings.secrets_kek,
-            previous_kek_encoded=settings.secrets_kek_previous,
+    # Issue #1346: THE client of every call to a sibling service, open while the
+    # service runs and closed after the last request has finished.
+    async with internal_client_lifespan():
+        await create_all_and_stamp(
+            engine,
+            Base.metadata,
+            schema=settings.db_schema,
+            script_location=Path(__file__).resolve().parents[1] / "migrations",
+            service="secrets",
+            migrate=settings.db_migrate_on_start,
         )
-    yield
+        # Refuse to boot without valid, matching key material (ADR 0003, decision
+        # point 3): bootstrap_keyring raises KekError and startup fails here, before
+        # the service can accept a write it could not encrypt or a read it could
+        # not decrypt.
+        async with AsyncSessionLocal() as session:
+            app.state.keyring = await bootstrap_keyring(
+                session,
+                kek_encoded=settings.secrets_kek,
+                previous_kek_encoded=settings.secrets_kek_previous,
+            )
+        yield
 
 
 app = FastAPI(

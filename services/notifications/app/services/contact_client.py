@@ -25,6 +25,10 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Seconds the contact lookup may take, per phase; kept at its own value (issue
+# #1346: only the calls that took 10 seconds read an upstream timeout setting).
+CONTACT_FETCH_TIMEOUT_SECONDS = 5.0
+
 
 @dataclass(frozen=True)
 class UserContact:
@@ -64,7 +68,7 @@ class ContactClient:
                 self._base_url,
                 "GET",
                 f"/internal/users/{user_id}/contact",
-                timeout=5.0,
+                timeout=CONTACT_FETCH_TIMEOUT_SECONDS,
                 auth=InternalTokenAuth(token=self._token),
             )
         except httpx.HTTPError:

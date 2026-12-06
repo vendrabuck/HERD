@@ -7,7 +7,9 @@ Covers:
 """
 
 import asyncio
+import contextlib
 import uuid
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -20,6 +22,7 @@ from app.services.health_recipients import (
     resolve_health_recipients,
     set_admin_client,
 )
+from herd_common.internal_client import internal_client_lifespan
 
 
 def _mock_resp(*, status_code: int = 200, json_data=None, raise_value_error: bool = False):
@@ -238,65 +241,90 @@ async def test_holders_returns_empty_when_token_missing():
     assert result == []
 
 
+# The holders lookup goes through the service's pooled client (issue #1346):
+# reservations answers on an httpx.MockTransport, so the real call_service builds
+# each request.
+
+
+@contextlib.asynccontextmanager
+async def _reservations_answer(handler) -> AsyncIterator[list[httpx.Request]]:
+    seen: list[httpx.Request] = []
+
+    def _record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    with patch.object(health_recipients.settings, "internal_api_token", "tok"):
+        with patch.object(
+            health_recipients.settings, "reservations_service_url", "http://reservations:8000/"
+        ):
+            async with internal_client_lifespan(transport=httpx.MockTransport(_record)):
+                yield seen
+
+
+def _raise(exc: Exception):
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        raise exc
+
+    return _handler
+
+
 @pytest.mark.asyncio
 async def test_holders_returns_parsed_user_ids_on_200():
     a, b = uuid.uuid4(), uuid.uuid4()
     device_id = uuid.uuid4()
-
-    async def fake_get(url, **kwargs):
-        # The device_id is forwarded as a query param and the internal token set.
-        assert kwargs["params"] == {"device_id": str(device_id)}
-        assert kwargs["headers"]["X-Internal-Token"] == "tok"
-        return _mock_resp(json_data=[str(a), str(b)])
-
-    with patch.object(health_recipients.settings, "internal_api_token", "tok"):
-        with patch("httpx.AsyncClient") as MockClient:
-            instance = MockClient.return_value.__aenter__.return_value
-            instance.get = AsyncMock(side_effect=fake_get)
-            result = await _fetch_active_reservation_holders(device_id)
-    assert set(result) == {a, b}
+    async with _reservations_answer(lambda _r: httpx.Response(200, json=[str(a), str(b)])) as seen:
+        result = await _fetch_active_reservation_holders(device_id)
+    assert result == [a, b]
+    # The device_id is forwarded as a query param and the internal token set,
+    # within 5 seconds a phase.
+    [request] = seen
+    assert request.method == "GET"
+    assert request.url.copy_with(query=None) == "http://reservations:8000/internal/active-users"
+    assert dict(request.url.params) == {"device_id": str(device_id)}
+    assert request.headers["x-internal-token"] == "tok"
+    assert "authorization" not in request.headers
+    assert request.extensions["timeout"] == dict.fromkeys(("connect", "read", "write", "pool"), 5.0)
 
 
 @pytest.mark.asyncio
-async def test_holders_returns_empty_on_http_error():
-    with patch.object(health_recipients.settings, "internal_api_token", "tok"):
-        with patch("httpx.AsyncClient") as MockClient:
-            instance = MockClient.return_value.__aenter__.return_value
-            instance.get = AsyncMock(side_effect=httpx.ConnectError("reservations down"))
-            result = await _fetch_active_reservation_holders(uuid.uuid4())
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectError("reservations down"),
+        httpx.ReadTimeout("reservations slow"),
+        httpx.PoolTimeout("no pooled connection free"),
+    ],
+    ids=["connect-error", "read-timeout", "pool-timeout"],
+)
+async def test_holders_returns_empty_on_http_error(exc):
+    async with _reservations_answer(_raise(exc)) as seen:
+        result = await _fetch_active_reservation_holders(uuid.uuid4())
+    assert len(seen) == 1
     assert result == []
 
 
 @pytest.mark.asyncio
 async def test_holders_returns_empty_on_non_200():
-    with patch.object(health_recipients.settings, "internal_api_token", "tok"):
-        with patch("httpx.AsyncClient") as MockClient:
-            instance = MockClient.return_value.__aenter__.return_value
-            instance.get = AsyncMock(return_value=_mock_resp(status_code=503))
-            result = await _fetch_active_reservation_holders(uuid.uuid4())
+    async with _reservations_answer(lambda _r: httpx.Response(503, json=[str(uuid.uuid4())])):
+        result = await _fetch_active_reservation_holders(uuid.uuid4())
     assert result == []
 
 
 @pytest.mark.asyncio
 async def test_holders_returns_empty_on_malformed_json():
-    with patch.object(health_recipients.settings, "internal_api_token", "tok"):
-        with patch("httpx.AsyncClient") as MockClient:
-            instance = MockClient.return_value.__aenter__.return_value
-            instance.get = AsyncMock(return_value=_mock_resp(raise_value_error=True))
-            result = await _fetch_active_reservation_holders(uuid.uuid4())
+    async with _reservations_answer(lambda _r: httpx.Response(200, content=b"<html>")):
+        result = await _fetch_active_reservation_holders(uuid.uuid4())
     assert result == []
 
 
 @pytest.mark.asyncio
 async def test_holders_skips_unparseable_ids():
     good = uuid.uuid4()
-    with patch.object(health_recipients.settings, "internal_api_token", "tok"):
-        with patch("httpx.AsyncClient") as MockClient:
-            instance = MockClient.return_value.__aenter__.return_value
-            instance.get = AsyncMock(
-                return_value=_mock_resp(json_data=[str(good), "nope", None, 5])
-            )
-            result = await _fetch_active_reservation_holders(uuid.uuid4())
+    async with _reservations_answer(
+        lambda _r: httpx.Response(200, json=[str(good), "nope", None, 5])
+    ):
+        result = await _fetch_active_reservation_holders(uuid.uuid4())
     assert result == [good]
 
 

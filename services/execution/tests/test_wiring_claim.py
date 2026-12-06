@@ -88,6 +88,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._upstream_stub import StubUpstreamReader, always
+
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
     echo=False,
@@ -819,12 +821,11 @@ async def test_a_pass_whose_switch_load_fails_reports_a_held_row_in_progress(lay
     before = await _ledger_state(layer, row_id)
 
     reattempt = {"l1": _reattempt_rows, "l2": _reattempt_l2_rows, "l3": _reattempt_l3_rows}
-    with (
-        patch("app.services.wiring.upstream._fetch_device", AsyncMock(return_value=None)),
-        patch("app.services.nats_consumer._fetch_template", AsyncMock(return_value=None)),
-        patch("app.services.driver_sandbox.execute_driver_method") as driver,
-    ):
-        outcomes = await reattempt[layer](loaded, _db_session_factory(), WiringRowClaims(), set())
+    reader = StubUpstreamReader(devices=always(None), templates=always(None))
+    with patch("app.services.driver_sandbox.execute_driver_method") as driver:
+        outcomes = await reattempt[layer](
+            loaded, _db_session_factory(), WiringRowClaims(), set(), ctx=reader
+        )
 
     assert [o["outcome"] for o in outcomes] == ["in_progress"]
     assert await _ledger_state(layer, row_id) == before
@@ -866,16 +867,22 @@ async def _ledger_row(model, row_id):
         return (await s.execute(select(model).where(model.id == row_id))).scalar_one()
 
 
+def _retry_pass_reader(**tables):
+    """The reads a retry pass makes before its writes: intent is gone (an empty fork)
+    and the switch is gone (nothing reaches a driver); `tables` adds or replaces one."""
+    return StubUpstreamReader(
+        **{
+            "fork_intents": always([]),
+            "devices": always(None),
+            "templates": always(None),
+            **tables,
+        }
+    )
+
+
 def _retry_pass_patches(**extra):
-    """The reads a retry pass makes before its writes: intent is gone (an empty fork),
-    the switch is gone (nothing reaches a driver), and the L3 derivations are empty."""
+    """The L3 derivations are empty."""
     patches = [
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            AsyncMock(return_value=[]),
-        ),
-        patch("app.services.wiring.upstream._fetch_device", AsyncMock(return_value=None)),
-        patch("app.services.nats_consumer._fetch_template", AsyncMock(return_value=None)),
         patch("app.services.nats_consumer._derive_l3_adjacency", AsyncMock(return_value={})),
         patch("app.services.nats_consumer._wired_ports_by_device", lambda wires: {}),
     ]
@@ -883,7 +890,7 @@ def _retry_pass_patches(**extra):
     return patches
 
 
-async def _run_pass(layer, loaded, *patches):
+async def _run_pass(layer, loaded, *patches, reader=None):
     from app.services.wiring_retry_service import (
         _reattempt_l2_rows,
         _reattempt_l3_rows,
@@ -895,7 +902,13 @@ async def _run_pass(layer, loaded, *patches):
         driver = stack.enter_context(patch("app.services.driver_sandbox.execute_driver_method"))
         for p in patches:
             stack.enter_context(p)
-        outcomes = await reattempt[layer](loaded, _db_session_factory(), WiringRowClaims(), set())
+        outcomes = await reattempt[layer](
+            loaded,
+            _db_session_factory(),
+            WiringRowClaims(),
+            set(),
+            ctx=reader if reader is not None else _retry_pass_reader(),
+        )
     assert driver.call_count == 0
     return [o["outcome"] for o in outcomes]
 
@@ -1034,11 +1047,9 @@ async def test_the_l3_unapplied_pin_release_skips_a_row_another_pass_holds(held)
                 "app.services.nats_consumer._derive_l3_adjacency": AsyncMock(
                     return_value={str(SWITCH_ID): set()}
                 ),
-                "app.services.wiring.upstream._fetch_latest_config": AsyncMock(
-                    return_value={"config": {"routes": []}}
-                ),
             }
         ),
+        reader=_retry_pass_reader(latest_configs=always({"config": {"routes": []}})),
     )
 
     after = await _ledger_state("l3", row_id)
@@ -1151,7 +1162,7 @@ async def _drive_l3(row_id, claims, *, provision, routes, failing=()):
     """The holder's own L3 per-switch apply; `failing` names actions or route
     destinations whose driver call fails."""
     import httpx
-    from app.services.nats_consumer import _apply_l3_adjacency, _FetchContext
+    from app.services.nats_consumer import _apply_l3_adjacency
 
     def _driver(driver_path, action, context, **kwargs):
         mk = kwargs.get("method_kwargs") or {}
@@ -1162,15 +1173,6 @@ async def _drive_l3(row_id, claims, *, provision, routes, failing=()):
     item = {"device_id": str(SWITCH_ID), "routes": routes}
     with ExitStack() as stack:
         stack.enter_context(
-            patch("app.services.wiring.upstream._fetch_device", AsyncMock(return_value=L3_SWITCH))
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                AsyncMock(return_value={"id": "t", "sections": []}),
-            )
-        )
-        stack.enter_context(
             patch("app.services.driver_loader.load_driver", AsyncMock(return_value="/tmp/d"))
         )
         stack.enter_context(
@@ -1180,11 +1182,16 @@ async def _drive_l3(row_id, claims, *, provision, routes, failing=()):
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=_driver)
         )
         async with httpx.AsyncClient() as client:
+            reader = StubUpstreamReader(
+                devices=always(L3_SWITCH),
+                templates=always({"id": "t", "sections": []}),
+                client=client,
+            )
             await _apply_l3_adjacency(
                 str(RES_ID),
                 [] if provision else [item],
                 [item] if provision else [],
-                _FetchContext(client),
+                reader,
                 _db_session_factory(),
                 retry_row_ids={str(SWITCH_ID): row_id},
                 claims=claims,
@@ -1641,7 +1648,6 @@ async def _drive_l3_worst_case(
     from app.services.nats_consumer import (
         WIRING_DRIVER_ATTEMPTS,
         _apply_l3_adjacency,
-        _FetchContext,
     )
 
     clock = _VirtualClock()
@@ -1699,20 +1705,6 @@ async def _drive_l3_worst_case(
         _virtual_clock_patches(clock, stack)
         stack.enter_context(
             patch(
-                "app.services.wiring.upstream._fetch_device",
-                AsyncMock(side_effect=lambda *a, **k: _after(DEVICE_READ_S, L3_SWITCH)),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                AsyncMock(
-                    side_effect=lambda *a, **k: _after(TEMPLATE_READ_S, {"id": "t", "sections": []})
-                ),
-            )
-        )
-        stack.enter_context(
-            patch(
                 "app.services.driver_loader.load_driver",
                 AsyncMock(side_effect=lambda *a, **k: _after(DRIVER_LOAD_S, "/tmp/d", "loaded_at")),
             )
@@ -1735,20 +1727,31 @@ async def _drive_l3_worst_case(
         stack.enter_context(
             patch("app.services.execution_service.update_execution_run", side_effect=_update)
         )
-        if through_retry:
-            from app.services.wiring_retry_service import _reattempt_l3_rows
-
-            assert not provision, "the retry drives a build only after an intent fetch"
-            observed["outcomes"] = await _reattempt_l3_rows(
-                await _loaded(RouteAssignment, row_id), _db_session_factory(), holder, set()
+        async with httpx.AsyncClient() as client:
+            reader = StubUpstreamReader(
+                devices=AsyncMock(side_effect=lambda *a, **k: _after(DEVICE_READ_S, L3_SWITCH)),
+                templates=AsyncMock(
+                    side_effect=lambda *a, **k: _after(TEMPLATE_READ_S, {"id": "t", "sections": []})
+                ),
+                client=client,
             )
-        else:
-            async with httpx.AsyncClient() as client:
+            if through_retry:
+                from app.services.wiring_retry_service import _reattempt_l3_rows
+
+                assert not provision, "the retry drives a build only after an intent fetch"
+                observed["outcomes"] = await _reattempt_l3_rows(
+                    await _loaded(RouteAssignment, row_id),
+                    _db_session_factory(),
+                    holder,
+                    set(),
+                    ctx=reader,
+                )
+            else:
                 await _apply_l3_adjacency(
                     str(RES_ID),
                     [] if provision else [item],
                     [item] if provision else [],
-                    _FetchContext(client),
+                    reader,
                     _db_session_factory(),
                     retry_row_ids={str(SWITCH_ID): row_id},
                     claims=holder,

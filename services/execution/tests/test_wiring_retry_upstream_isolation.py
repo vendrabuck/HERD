@@ -54,6 +54,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._upstream_stub import StubUpstreamReader, always
+
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
     echo=False,
@@ -126,7 +128,9 @@ def _recorder():
 def _upstream(layer: str, failing: set[uuid.UUID], exc_type=TransientUpstreamError):
     """Inventory, the driver load, and the sandbox. A device read for an id in
     `failing` raises `exc_type` with UPSTREAM_TEXT; every other switch answers as a
-    switch of the layer's connection type, every other device as a plain server."""
+    switch of the layer's connection type, every other device as a plain server.
+    Yields (calls, reader): the driver actions called, and the stub reader whose
+    device and template reads these are."""
     failing_ids = {str(d) for d in failing}
     execute_fn, calls = _recorder()
 
@@ -148,22 +152,13 @@ def _upstream(layer: str, failing: set[uuid.UUID], exc_type=TransientUpstreamErr
 
     with ExitStack() as stack:
         for p in (
-            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            ),
-            patch(
-                "app.services.wiring.upstream._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            ),
             patch(
                 "app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")
             ),
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         ):
             stack.enter_context(p)
-        yield calls
+        yield calls, StubUpstreamReader(devices=_device, templates=always(TEMPLATE_DATA))
 
 
 @contextmanager
@@ -271,8 +266,8 @@ async def test_failing_reservation_leaves_only_its_own_rows_unchanged(layer, cap
     before = await _snapshot(layer)
 
     caplog.set_level(logging.WARNING, logger="app.services.wiring_retry_service")
-    with _upstream(layer, set(switches_a)) as calls:
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _upstream(layer, set(switches_a)) as (calls, reader):
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     after = await _snapshot(layer)
     assert after[b_id][0] == "RELEASED", "the healthy reservation is driven"
@@ -316,8 +311,8 @@ async def test_isolation_does_not_depend_on_which_reservation_is_applied_first(l
     (b_id,) = await _seed_release_rows(layer, res_b, [GOOD_SWITCH], created_at=b_at, vlan_id=1002)
     before = await _snapshot(layer)
 
-    with _upstream(layer, set(switches_a)) as calls, _apply_order(layer) as order:
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _upstream(layer, set(switches_a)) as (calls, reader), _apply_order(layer) as order:
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     expected = [str(res_a), str(res_b)] if a_first else [str(res_b), str(res_a)]
     assert order == expected, "the applies run in selection order"
@@ -361,7 +356,7 @@ async def _seed_fabric_case():
 def _fabric_failing_for(switch_a: uuid.UUID, exc_type):
     """Inventory as in _upstream("l2"), A's fork intending its build row (so
     revalidation passes and re-resolution runs), and a fabric lookup that raises
-    `exc_type` for A's switch only."""
+    `exc_type` for A's switch only. Yields (calls, reader) as _upstream does."""
     wire = {
         "device_a_id": "dut-1",
         "port_a": "eth0",
@@ -378,14 +373,10 @@ def _fabric_failing_for(switch_a: uuid.UUID, exc_type):
         return uuid.uuid5(uuid.NAMESPACE_URL, str(device_id))
 
     with (
-        _upstream("l2", set()) as calls,
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=[wire]),
-        ),
+        _upstream("l2", set()) as (calls, reader),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(side_effect=_fabric)),
     ):
-        yield calls
+        yield calls, reader.replace(fork_intents=always([wire]))
 
 
 async def test_l2_fabric_lookup_failure_skips_only_that_reservation():
@@ -399,8 +390,8 @@ async def test_l2_fabric_lookup_failure_skips_only_that_reservation():
     async with TestSessionLocal() as s:
         allocations_before = len((await s.execute(select(VlanAssignment))).scalars().all())
 
-    with _fabric_failing_for(switch_a, TransientUpstreamError) as calls:
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _fabric_failing_for(switch_a, TransientUpstreamError) as (calls, reader):
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     after = await _snapshot("l2")
     assert after[b_id][0] == "RELEASED", "the other reservation is driven"
@@ -419,8 +410,8 @@ async def test_l2_fabric_lookup_error_other_than_transient_still_drops_the_layer
     tick and B is not driven."""
     switch_a, _a_release, _a_build, b_id = await _seed_fabric_case()
 
-    with _fabric_failing_for(switch_a, RuntimeError) as calls:
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _fabric_failing_for(switch_a, RuntimeError) as (calls, reader):
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert calls == []
     assert (await _snapshot("l2"))[b_id][0] == "FAILED"
@@ -448,10 +439,10 @@ async def test_rows_driven_before_the_apply_raised_are_not_counted_unchanged(cap
 
     caplog.set_level(logging.WARNING, logger="app.services.wiring_retry_service")
     with (
-        _upstream("l1", set()),
+        _upstream("l1", set()) as (_calls, reader),
         patch.object(nats_consumer, "_apply_wiring_pairs", new=_drive_then_raise),
     ):
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     after = await _snapshot("l1")
     assert [after[i][0] for i in a_ids] == ["RELEASED", "RELEASED"]
@@ -487,10 +478,10 @@ async def test_a_row_the_other_channel_holds_is_in_progress_not_skipped_upstream
         raise TransientUpstreamError(UPSTREAM_TEXT)
 
     with (
-        _upstream("l1", set()) as calls,
+        _upstream("l1", set()) as (calls, reader),
         patch.object(nats_consumer, "_apply_wiring_pairs", new=_claimed_elsewhere_then_raise),
     ):
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert "disconnect_ports" not in calls, "the claim was lost, so the row is not driven"
     assert (stats["in_progress"], stats["still_failed"], stats["skipped_upstream"]) == (1, 0, 0)
@@ -593,8 +584,8 @@ async def test_l2_superseded_allocation_release_failure_keeps_the_outcomes(caplo
 
     caplog.set_level(logging.WARNING, logger="app.services.wiring_retry_service")
     caplog.set_level(logging.WARNING, logger="app.services.nats_consumer")
-    with _upstream("l2", {failing_switch, cleanup_switch}) as calls:
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _upstream("l2", {failing_switch, cleanup_switch}) as (calls, reader):
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     after = await _snapshot("l2")
     assert after[b_id][0] == "RELEASED" and after[c_id][0] == "RELEASED"
@@ -630,14 +621,14 @@ async def test_l2_superseded_release_backstop_keeps_the_outcomes(caplog):
 
     caplog.set_level(logging.WARNING, logger="app.services.wiring_retry_service")
     with (
-        _upstream("l2", {failing_switch}),
+        _upstream("l2", {failing_switch}) as (_calls, reader),
         patch.object(
             nats_consumer,
             "_release_orphaned_allocations",
             new=_release_raising_for(c_alloc),
         ),
     ):
-        stats = await run_wiring_retry_tick(_db_session_factory())
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     after = await _snapshot("l2")
     assert after[b_id][0] == "RELEASED" and after[c_id][0] == "RELEASED"
@@ -660,8 +651,8 @@ async def test_manual_retry_superseded_release_switch_read_failure_reports_the_o
     res_c, c_id = await _seed_superseded_cleanup_case(cleanup_switch)
 
     caplog.set_level(logging.WARNING, logger="app.services.nats_consumer")
-    with _upstream("l2", {cleanup_switch}) as calls:
-        result = await reattempt_reservation(res_c, _db_session_factory())
+    with _upstream("l2", {cleanup_switch}) as (calls, reader):
+        result = await reattempt_reservation(res_c, _db_session_factory(), reader=reader)
 
     assert [r["outcome"] for r in result["results"]] == ["superseded"]
     assert (await _snapshot("l2"))[c_id][0] == "RELEASED"
@@ -681,7 +672,7 @@ async def test_manual_retry_still_propagates_the_superseded_release_failure():
 
     c_alloc = (await _allocation_of(res_c)).id
     with (
-        _upstream("l2", set()),
+        _upstream("l2", set()) as (_calls, reader),
         patch.object(
             nats_consumer,
             "_release_orphaned_allocations",
@@ -689,7 +680,7 @@ async def test_manual_retry_still_propagates_the_superseded_release_failure():
         ),
     ):
         with pytest.raises(TransientUpstreamError):
-            await reattempt_reservation(res_c, _db_session_factory())
+            await reattempt_reservation(res_c, _db_session_factory(), reader=reader)
 
     assert (await _snapshot("l2"))[c_id][0] == "RELEASED"
 
@@ -722,8 +713,8 @@ async def test_l2_apply_tail_delete_read_failure_is_not_a_reservation_skip(caplo
 
     caplog.set_level(logging.WARNING, logger="app.services.wiring_retry_service")
     caplog.set_level(logging.WARNING, logger="app.services.nats_consumer")
-    with _upstream("l2", {transit_a}) as calls:
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _upstream("l2", {transit_a}) as (calls, reader):
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     after = await _snapshot("l2")
     assert after[a_id][0] == "RELEASED" and after[b_id][0] == "RELEASED"
@@ -747,8 +738,9 @@ async def test_l2_apply_tail_delete_read_failure_is_not_a_reservation_skip(caplo
 @contextmanager
 def _blip(once: set[uuid.UUID]):
     """L2 upstream seam where each switch in `once` fails its FIRST device read only
-    (a blip: retryable for whoever saw it). Yields (reads, calls): reads maps a device
-    id to its read count, calls records (action, device_id) of every driver call."""
+    (a blip: retryable for whoever saw it). Yields (reads, calls, reader): reads maps a
+    device id to its read count, calls records (action, device_id) of every driver call,
+    and reader is the stub reader whose device and template reads these are."""
     once_ids = {str(d) for d in once}
     reads: dict[str, int] = {}
     calls: list[tuple[str, str]] = []
@@ -777,22 +769,13 @@ def _blip(once: set[uuid.UUID]):
 
     with ExitStack() as stack:
         for p in (
-            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            ),
-            patch(
-                "app.services.wiring.upstream._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            ),
             patch(
                 "app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")
             ),
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         ):
             stack.enter_context(p)
-        yield reads, calls
+        yield reads, calls, StubUpstreamReader(devices=_device, templates=always(TEMPLATE_DATA))
 
 
 def _deletes(calls) -> list[str]:
@@ -813,8 +796,8 @@ async def test_a_blip_in_one_reservations_apply_does_not_stop_anothers_supersede
     res_c, c_id = await _seed_superseded_cleanup_case(switch_x)
     before = await _snapshot("l2")
 
-    with _blip({switch_x}) as (reads, calls):
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _blip({switch_x}) as (reads, calls, reader):
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert reads[str(switch_x)] == 2, "A's apply read X, then C's release read it again"
     assert _deletes(calls) == [str(switch_x)]
@@ -844,8 +827,8 @@ async def test_a_failure_in_one_release_pass_does_not_reach_a_later_pass_in_the_
         await s.commit()
     res_c, c_id = await _seed_superseded_cleanup_case(switch_x)
 
-    with _blip({switch_x}) as (reads, calls):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _blip({switch_x}) as (reads, calls, reader):
+        await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert reads[str(switch_x)] == 2
     assert _deletes(calls) == sorted([str(member_m), str(switch_x)])
@@ -898,14 +881,10 @@ async def test_a_failed_intent_read_does_not_stop_the_same_reservations_release_
     ]
     before = await _snapshot("l2")
 
-    with (
-        _blip({switch_x}) as (reads, calls),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=wires),
-        ),
-    ):
-        await run_wiring_retry_tick(_db_session_factory())
+    with _blip({switch_x}) as (reads, calls, reader):
+        await run_wiring_retry_tick(
+            _db_session_factory(), reader=reader.replace(fork_intents=always(wires))
+        )
 
     assert reads[str(switch_x)] == 2, "the intent check read X, then the tail read it again"
     assert _deletes(calls) == sorted([str(member_m), str(switch_x)])
@@ -930,8 +909,8 @@ async def test_an_exception_other_than_transient_upstream_still_drops_the_layer(
     await _seed_release_rows(layer, res_a, switches_a, created_at=OLD)
     (b_id,) = await _seed_release_rows(layer, res_b, [GOOD_SWITCH], created_at=NEWER, vlan_id=1002)
 
-    with _upstream(layer, set(switches_a), exc_type=RuntimeError) as calls:
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _upstream(layer, set(switches_a), exc_type=RuntimeError) as (calls, reader):
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
     assert RELEASE_ACTIONS[layer] not in calls
     assert (await _snapshot(layer))[b_id][0] == "FAILED"
@@ -949,9 +928,9 @@ async def test_manual_retry_still_propagates_the_upstream_error(layer):
     a_ids = await _seed_release_rows(layer, res_a, switches_a, created_at=OLD)
     before = await _snapshot(layer)
 
-    with _upstream(layer, set(switches_a)):
+    with _upstream(layer, set(switches_a)) as (_calls, reader):
         with pytest.raises(TransientUpstreamError):
-            await reattempt_reservation(res_a, _db_session_factory())
+            await reattempt_reservation(res_a, _db_session_factory(), reader=reader)
 
     after = await _snapshot(layer)
     assert {i: after[i] for i in a_ids} == {i: before[i] for i in a_ids}

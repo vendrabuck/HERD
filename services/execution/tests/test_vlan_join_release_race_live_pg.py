@@ -88,12 +88,13 @@ from app.services.l2_membership_service import (
 )
 from app.services.nats_consumer import (
     _define_pending_for_allocations,
-    _FetchContext,
     _release_orphaned_allocations,
 )
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -216,7 +217,8 @@ def _device(device_id: str, ctype: str) -> dict:
 
 
 class _Harness:
-    """Own and foreign ids for one test, the patched upstreams, and the call record.
+    """Own and foreign ids for one test, the patched seams and the stub reader, and the
+    call record.
 
     `block` names one (action, switch) driver call that blocks in its worker thread until
     `unblock` is set; `blocked` is set when it starts and `block_returned` once it is
@@ -239,6 +241,7 @@ class _Harness:
         self._fabrics: dict[str, uuid.UUID] = defaultdict(uuid.uuid4)
         for sid in self.switches:
             self._fabrics[sid] = self.fabric
+        self._wires: list[dict] = []
 
     def _execute(self, driver_path, action, context, **kwargs):
         mk = kwargs.get("method_kwargs") or {}
@@ -260,26 +263,18 @@ class _Harness:
     async def _fetch_fabric(self, device_id):
         return self._fabrics[str(device_id)]
 
+    def reader(self):
+        """A new stub reader for this harness's switches and template, and the fork wires
+        the latest `patches(wires=...)` named."""
+        return StubUpstreamReader(
+            devices=self._fetch_device,
+            templates=always(TEMPLATE_DATA),
+            fork_intents=always(self._wires),
+        )
+
     def patches(self, wires=None):
+        self._wires = wires or []
         stack = ExitStack()
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_device",
-                new=AsyncMock(side_effect=self._fetch_device),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_template",
-                new=AsyncMock(return_value=TEMPLATE_DATA),
-            )
-        )
         stack.enter_context(
             patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d"))
         )
@@ -290,12 +285,6 @@ class _Harness:
             patch(
                 "app.services.vlan_service.fetch_fabric_id",
                 new=AsyncMock(side_effect=self._fetch_fabric),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_fork_intended_wires",
-                new=AsyncMock(return_value=wires or []),
             )
         )
         return stack
@@ -517,10 +506,10 @@ async def _seen_waiting(pg_engine, application_name: str, task: asyncio.Task) ->
     pytest.fail(f"{application_name} neither waited on a lock nor finished")
 
 
-def _releaser(caller: str, maker, allocation_id, outcomes: list):
-    """The release under test as a coroutine: the removal pass (WIRE-VLAN-4), or the
-    compare-and-swap called alone with no removal on the allocation (the shape of the
-    reservation-wide check of issue #1497)."""
+def _releaser(caller: str, maker, allocation_id, outcomes: list, *, reader):
+    """The release under test as a coroutine: the removal pass (WIRE-VLAN-4), on
+    `reader`, or the compare-and-swap called alone with no removal on the allocation
+    (the shape of the reservation-wide check of issue #1497)."""
     real = vlan_service.release_allocation_if_orphaned
 
     if caller == "removal_pass":
@@ -532,9 +521,7 @@ def _releaser(caller: str, maker, allocation_id, outcomes: list):
 
         async def _run():
             with patch("app.services.vlan_service.release_allocation_if_orphaned", new=_recorded):
-                await _release_orphaned_allocations(
-                    [allocation_id], _session_ctx(maker), _FetchContext(None)
-                )
+                await _release_orphaned_allocations([allocation_id], _session_ctx(maker), reader)
 
         return _run()
 
@@ -621,6 +608,7 @@ async def test_a_join_holding_its_lock_makes_the_release_wait_and_lose(
                     async_sessionmaker(release_engine, expire_on_commit=False),
                     alloc,
                     outcomes,
+                    reader=h.reader(),
                 )
             )
             waited = await _seen_waiting(pg_engine, release_app, release)
@@ -696,7 +684,9 @@ async def test_a_release_holding_its_lock_makes_the_join_wait_and_lose(
         outcomes: list[bool] = []
         with h.patches():
             release = pending.task(
-                _releaser(caller, _gated_maker(release_engine, gate), alloc, outcomes)
+                _releaser(
+                    caller, _gated_maker(release_engine, gate), alloc, outcomes, reader=h.reader()
+                )
             )
             await asyncio.wait_for(gate.inside.wait(), COORDINATION_TIMEOUT)
             js = pending.session(async_sessionmaker(join_engine, expire_on_commit=False))
@@ -743,11 +733,9 @@ async def test_a_define_whose_create_ran_across_a_release_is_undone(session_fact
         h.block = ("create_vlan", not_yet)
         get_db = _session_ctx(session_factory)
         with h.patches():
-            define = pending.task(
-                _define_pending_for_allocations({alloc}, _FetchContext(None), get_db)
-            )
+            define = pending.task(_define_pending_for_allocations({alloc}, h.reader(), get_db))
             assert await asyncio.to_thread(h.blocked.wait, COORDINATION_TIMEOUT)
-            await _release_orphaned_allocations([alloc], get_db, _FetchContext(None))
+            await _release_orphaned_allocations([alloc], get_db, h.reader())
             define_was_creating = not h.block_returned
             h.unblock.set()
             failures = await asyncio.wait_for(define, COORDINATION_TIMEOUT)
@@ -792,9 +780,7 @@ async def test_a_define_holding_its_append_makes_the_release_wait_and_delete_it(
             patch("app.services.vlan_service.record_allocation_defined", new=_gated_record),
         ):
             define = pending.task(
-                _define_pending_for_allocations(
-                    {alloc}, _FetchContext(None), _session_ctx(session_factory)
-                )
+                _define_pending_for_allocations({alloc}, h.reader(), _session_ctx(session_factory))
             )
             await asyncio.wait_for(gate.inside.wait(), COORDINATION_TIMEOUT)
             release = pending.task(
@@ -803,6 +789,7 @@ async def test_a_define_holding_its_append_makes_the_release_wait_and_delete_it(
                     async_sessionmaker(release_engine, expire_on_commit=False),
                     alloc,
                     outcomes,
+                    reader=h.reader(),
                 )
             )
             waited = await _seen_waiting(pg_engine, release_app, release)
@@ -839,9 +826,7 @@ async def test_a_define_and_a_trim_during_the_winners_deletes(session_factory, p
         h.block = ("delete_vlan", deleted)
         with h.patches():
             release = pending.task(
-                _release_orphaned_allocations(
-                    [alloc], _session_ctx(session_factory), _FetchContext(None)
-                )
+                _release_orphaned_allocations([alloc], _session_ctx(session_factory), h.reader())
             )
             assert await asyncio.to_thread(h.blocked.wait, COORDINATION_TIMEOUT)
             async with session_factory() as s:
@@ -991,7 +976,7 @@ async def test_the_retry_of_a_failed_join_on_a_released_allocation_drives_a_fres
                 .all()
             )
         with h.patches(wires=wires):
-            outcomes = await _reattempt_l2_rows(rows, _session_ctx(session_factory))
+            outcomes = await _reattempt_l2_rows(rows, _session_ctx(session_factory), ctx=h.reader())
 
         allocations = await _own_allocations(session_factory, h)
         (fresh,) = [a for a in allocations.values() if a.status == "ACTIVE"]
@@ -1057,7 +1042,7 @@ async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allo
     async def _retry(get_db):
         async with session_factory() as s:
             rows = [await s.get(L2PortAssignment, rid)]
-        return await _reattempt_l2_rows(rows, get_db)
+        return await _reattempt_l2_rows(rows, get_db, ctx=h.reader())
 
     try:
         alloc = await _seed(session_factory, h, vlan_id, scope=[switch], defined=[switch])
@@ -1071,7 +1056,13 @@ async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allo
             # Pass 1: the join loses to a held release, and its undo fails.
             h.fail = {"remove_from_vlan"}
             release = pending.task(
-                _releaser("no_removal", _gated_maker(release_engine, gate), alloc, outcomes)
+                _releaser(
+                    "no_removal",
+                    _gated_maker(release_engine, gate),
+                    alloc,
+                    outcomes,
+                    reader=h.reader(),
+                )
             )
             await asyncio.wait_for(gate.inside.wait(), COORDINATION_TIMEOUT)
             retry = pending.task(
@@ -1175,7 +1166,7 @@ async def test_a_removal_planned_on_one_number_leaves_a_row_owing_another_on_a_u
             )
         with h.patches(wires=[]):
             await _reattempt_l2_rows(
-                [loaded], _session_ctx(session_factory), claims=WiringRowClaims()
+                [loaded], _session_ctx(session_factory), claims=WiringRowClaims(), ctx=h.reader()
             )
         assert h.of("remove_from_vlan") == [(switch, n1_vlan)]
         row = await _own_row(session_factory, rid)

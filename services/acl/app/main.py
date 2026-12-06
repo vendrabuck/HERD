@@ -3,6 +3,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from herd_common.cors import add_cors_middleware
+from herd_common.internal_client import internal_client_lifespan
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
 from herd_common.schema_init import create_all_and_stamp
 from herd_common.validation_errors import install_validation_errors
@@ -19,15 +20,18 @@ setup_logging("acl", level=settings.log_level)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await create_all_and_stamp(
-        engine,
-        Base.metadata,
-        schema=settings.db_schema,
-        script_location=Path(__file__).resolve().parents[1] / "migrations",
-        service="acl",
-        migrate=settings.db_migrate_on_start,
-    )
-    yield
+    # Issue #1346: THE client of every call to a sibling service, open while the
+    # service runs and closed after the last request has finished.
+    async with internal_client_lifespan():
+        await create_all_and_stamp(
+            engine,
+            Base.metadata,
+            schema=settings.db_schema,
+            script_location=Path(__file__).resolve().parents[1] / "migrations",
+            service="acl",
+            migrate=settings.db_migrate_on_start,
+        )
+        yield
 
 
 app = FastAPI(

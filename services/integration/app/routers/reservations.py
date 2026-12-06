@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import make_auth_dependencies
-from httpx import AsyncClient
+from herd_common.internal_client import ForwardedAuth, call_service
 
 from app.config import settings
 from app.schemas.reservation import (
@@ -36,10 +36,6 @@ get_current_user_payload, _require_admin = make_auth_dependencies(
 router = APIRouter(tags=["v1-reservations"])
 bearer_scheme = HTTPBearer()
 
-# Short timeout: the facade is a synchronous hop in front of reservations; a slow
-# upstream should surface as a 503 rather than hang the external caller.
-UPSTREAM_TIMEOUT = 10.0
-
 
 async def _forward(
     method: str,
@@ -53,13 +49,22 @@ async def _forward(
 
     Forwarding the bearer token (rather than an internal token) is what lets the
     downstream service enforce RBAC and device-group visibility as the real user.
-    On a transport failure (upstream unreachable or timed out), raise 503.
+    On a transport failure (upstream unreachable, timed out, or no pooled
+    connection free within the timeout), raise 503. The timeout is
+    RESERVATIONS_TIMEOUT_SECONDS, short because the facade is a synchronous hop in
+    front of reservations: a slow upstream surfaces as a 503 rather than hanging
+    the external caller.
     """
-    url = f"{settings.reservations_service_url}{path}"
-    headers = {"Authorization": f"Bearer {token}"}
     try:
-        async with AsyncClient(timeout=UPSTREAM_TIMEOUT) as client:
-            return await client.request(method, url, headers=headers, json=json, params=params)
+        return await call_service(
+            settings.reservations_service_url,
+            method,
+            path,
+            json_body=json,
+            params=params,
+            timeout=settings.reservations_timeout_seconds,
+            auth=ForwardedAuth(authorization=f"Bearer {token}"),
+        )
     except httpx.RequestError:
         logger.warning("reservations service unreachable for %s %s", method, path)
         raise HTTPException(status_code=503, detail="Reservations service unavailable")

@@ -922,11 +922,11 @@ async def test_fetch_device_raises_on_transport_error():
 
 @pytest.mark.asyncio
 async def test_fetch_context_memoizes_device_and_config_fetches():
-    """_FetchContext's per-event memoization contract, re-expressed from the retired
+    """UpstreamReader's per-event memoization contract, re-expressed from the retired
     shared-ctx tests: a device (present or 404-None) and a latest-config are fetched at
     most once per event, and a TransientUpstreamError is NOT cached (a NAK retry should
     refetch)."""
-    from app.services.nats_consumer import _FetchContext
+    from app.services.wiring.upstream import UpstreamReader
 
     device = {"id": "dev-1", "connection_type": "Layer 1 Switch"}
     fetch_device = AsyncMock(side_effect=[device, None])
@@ -937,7 +937,7 @@ async def test_fetch_context_memoizes_device_and_config_fetches():
         patch("app.services.wiring.upstream._fetch_device", new=fetch_device),
         patch("app.services.wiring.upstream._fetch_latest_config", new=fetch_config),
     ):
-        ctx = _FetchContext(None)
+        ctx = UpstreamReader(None)
         assert await ctx.get_device("dev-1") == device
         assert await ctx.get_device("dev-1") == device  # cached, no second fetch
         assert await ctx.get_device("dev-2") is None
@@ -948,7 +948,7 @@ async def test_fetch_context_memoizes_device_and_config_fetches():
         assert fetch_config.await_count == 1
 
     with patch("app.services.wiring.upstream._fetch_device", new=boom):
-        ctx = _FetchContext(None)
+        ctx = UpstreamReader(None)
         with pytest.raises(TransientUpstreamError):
             await ctx.get_device("dev-3")
         # The error was not cached as a value: a retry attempts the fetch again.
@@ -970,7 +970,7 @@ async def test_fetch_context_caches_answers_and_never_remembers_a_failure(getter
     """The shared context caches a read that answered and remembers no failure
     (issue #1358 review): after a TransientUpstreamError the next read of the same
     record requests it again, on the same context object."""
-    from app.services.nats_consumer import _FetchContext
+    from app.services.wiring.upstream import UpstreamReader
 
     record = {"id": "ok"}
     calls: list[str] = []
@@ -982,7 +982,7 @@ async def test_fetch_context_caches_answers_and_never_remembers_a_failure(getter
         return record
 
     with patch(f"app.services.wiring.upstream.{fetcher}", new=AsyncMock(side_effect=_fetch)):
-        ctx = _FetchContext(None)
+        ctx = UpstreamReader(None)
         with pytest.raises(TransientUpstreamError):
             await getattr(ctx, getter)("k")
         assert await getattr(ctx, getter)("k") == record
@@ -1001,7 +1001,7 @@ async def test_release_pass_reads_remember_a_failure_for_that_view_only(getter, 
     of the same class with the same arguments, chained to the first. The failure is
     not written to the shared context (its own read requests again) and is not seen
     by a second view over the same context. Answers go through the context's cache."""
-    from app.services.nats_consumer import _FetchContext, _ReleasePassReads
+    from app.services.wiring.upstream import UpstreamReader, _ReleasePassReads
 
     record = {"id": "ok"}
     calls: list[str] = []
@@ -1013,7 +1013,7 @@ async def test_release_pass_reads_remember_a_failure_for_that_view_only(getter, 
         return record
 
     with patch(f"app.services.wiring.upstream.{fetcher}", new=AsyncMock(side_effect=_fetch)):
-        ctx = _FetchContext(None)
+        ctx = UpstreamReader(None)
         view = _ReleasePassReads(ctx)
         with pytest.raises(TransientUpstreamError) as first:
             await getattr(view, getter)("down")
@@ -1041,11 +1041,11 @@ async def test_release_pass_reads_remember_a_failure_for_that_view_only(getter, 
 async def test_release_pass_reads_do_not_remember_other_exceptions():
     """Only TransientUpstreamError is remembered by a release-pass view: any other
     exception from a read is not, so the next read makes a request again."""
-    from app.services.nats_consumer import _FetchContext, _ReleasePassReads
+    from app.services.wiring.upstream import UpstreamReader, _ReleasePassReads
 
     fetch = AsyncMock(side_effect=[RuntimeError("not an upstream outage"), {"id": "d"}])
     with patch("app.services.wiring.upstream._fetch_device", new=fetch):
-        view = _ReleasePassReads(_FetchContext(None))
+        view = _ReleasePassReads(UpstreamReader(None))
         with pytest.raises(RuntimeError):
             await view.get_device("d")
         assert await view.get_device("d") == {"id": "d"}
