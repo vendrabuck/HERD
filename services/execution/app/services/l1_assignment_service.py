@@ -21,8 +21,10 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.services._uuid_utils import as_uuid as _as_uuid
 from app.services.wiring_claim import (
     WiringRowClaims,
+    claim_budget,
     claim_write_clauses,
     direction_guarded_values,
+    teardown_park_stamp,
     unclaimed,
 )
 from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
@@ -973,6 +975,8 @@ async def park_stale_l1_build(
     db: AsyncSession,
     assignment_id: uuid.UUID,
     reason: str,
+    *,
+    hold: bool = False,
 ) -> L1ConnectionAssignment | None:
     """Flip a FAILED intended-ACTIVE row to intended RELEASED: its build intent is gone.
 
@@ -987,6 +991,14 @@ async def park_stale_l1_build(
     untouched: ACTIVE means a concurrent writer proved the pair connects (the #412
     discipline; the widened reconcile release settles it on a later pass), RELEASED means
     it is already settled.
+
+    `hold` (issue #1814) is passed only by the terminal teardown, which drives the
+    row's disconnect itself right after this park, with no claim: the row is then left
+    held for one row's drive (`claimed_until` now plus `wiring_claim.claim_budget()`,
+    `wiring_claim.teardown_park_stamp`) instead of unclaimed, so neither the retry tick's
+    due select nor a claim takes it while the teardown drives it. The teardown's release
+    or failure write clears the stamp. Every other caller hands the row to the release
+    channels and drops the claim (issue #817).
     """
     result = await db.execute(
         select(L1ConnectionAssignment).where(L1ConnectionAssignment.id == assignment_id)
@@ -997,8 +1009,7 @@ async def park_stale_l1_build(
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    # Parking hands the row to the release channel; drop the claim (issue #817).
-    row.claimed_until = None
+    row.claimed_until = teardown_park_stamp(row.claimed_until, claim_budget()) if hold else None
     await db.commit()
     logger.warning(
         "Build intent gone for L1 assignment %s (switch %s pair (%s, %s), reservation %s); "

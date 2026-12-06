@@ -778,7 +778,9 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   the ACTIVE rows keep their status, attempts, and reason (a `FAILED` row intended
   `ACTIVE` is the exception: teardown parks it intended `RELEASED` before it reads the
   switch, issue #1001 for L3 pins and #1501 for L1 and L2 rows with a retryable reason,
-  and the retry tick finishes it). In a retry, the tick leaves the
+  and the retry tick finishes it once the park's hold has expired, one claim budget
+  after the park: 5 minutes at the defaults for an L1 or L2 row, longer for an L3 pin
+  with many routes, issue #1814). In a retry, the tick leaves the
   rows of a reservation whose apply hit the error unchanged and counts them in
   `skipped_upstream`; a build row whose endpoint read fails while the tick re-checks its
   intent reads back `still_failed` only, and a manual retry answers 503. An L3 row that

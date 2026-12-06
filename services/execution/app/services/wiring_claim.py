@@ -254,7 +254,9 @@ def l3_pin_claim_budget(route_operations: int) -> timedelta:
     `herd_common.l3_route_limit.MAX_ROUTES_PER_SWITCH`, 1,000): one provision
     configures at most that many routes. Only a retry pass claims (the reconcile's own
     drives, deltas included, take no claim), and it drives a provision (the residue
-    removals, then its route set) or a deprovision (the row's recorded routes). So at
+    removals, then its route set) or a deprovision (the row's recorded routes); the
+    terminal teardown's park holds a pin for this budget of its recorded routes, a
+    deprovision too (`teardown_park_stamp`, issue #1814). So at
     the defaults a retry provision that removes nothing holds its claim at most 1,530
     minutes (about 25.5 hours), and one that removes a residue of 1,000 routes and
     configures a disjoint 1,000 at most 3,057 minutes (about 51 hours). Removals are not
@@ -282,6 +284,39 @@ def unclaimed(model, now: datetime):
     NOT carry this predicate.
     """
     return or_(model.claimed_until.is_(None), model.claimed_until <= now)
+
+
+def teardown_park_stamp(
+    current: datetime | None, budget: timedelta, now: datetime | None = None
+) -> datetime | None:
+    """The `claimed_until` a terminal teardown's park writes (issue #1814).
+
+    The teardown parks a FAILED intended-ACTIVE row intended RELEASED and then drives
+    its removal itself, with no claim. A park that cleared the stamp left the row, for
+    that whole drive, matching the retry tick's due select and the claim's
+    compare-and-swap (status FAILED, unclaimed, release direction admitted), so the
+    tick could drive the same removal at the same time. So the park keeps the row
+    held: it answers now plus `budget` when the row is unclaimed (`current` null or
+    not after `now`, the `unclaimed` predicate). The teardown's release, or its
+    key-based failure write, clears the stamp as every such write does (WIRE-CLAIM-2),
+    and a teardown that stops before either leaves a stamp that expires by itself,
+    after which the tick drives the row.
+
+    A row another pass holds a live claim on (`current` after `now`) answers None: the
+    park clears that claim, as every park did before #1814. Of the teardown's parks only
+    the L3 one can meet such a row (the L1 and L2 parks run inside `write_guard` with
+    an empty ledger, which admits only an unclaimed row), and this keeps main's
+    handling of a held pin (WIRE-TEARDOWN-6, section 13 of the wiring specification).
+
+    SQLite drops the time zone a Postgres `timestamptz` keeps; both are UTC here.
+    """
+    now = now or datetime.now(timezone.utc)
+    if current is not None:
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        if current > now:
+            return None
+    return now + budget
 
 
 def direction_admits(model, intended: str):

@@ -2173,3 +2173,115 @@ async def test_a_redrive_that_read_the_row_before_the_others_claim_loses_in_the_
     assert [(r["id"], r["outcome"]) for r in first["results"]] == [(str(row_id), "released")]
     assert [(r["id"], r["outcome"]) for r in second["results"]] == [(str(row_id), "in_progress")]
     assert await _foreign_ledger_snapshot(session_factory, reservation_id) == foreign_before
+
+
+# --- Issue #1814: a teardown-parked row is driven by the teardown alone -------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["tick", "manual"])
+@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+async def test_a_retry_inside_the_teardowns_removal_of_a_row_it_parked_drives_nothing(
+    session_factory, layer, retry
+):
+    """Issue #1814, staged with events on a used ledger. A frozen reservation's FAILED
+    intended-ACTIVE row is parked by the real terminal teardown (intended RELEASED,
+    attempts 0, the shape the retry channels drive on a frozen reservation), and the
+    teardown then drives its removal with no claim. The removal's driver call is held
+    by the gated stub while a whole retry runs: the scoped tick finds nothing due, or the
+    manual retry reports the row `in_progress`, because the park left the row held.
+    The removal is driven exactly once and the row ends RELEASED with no claim. Before
+    #1814 the park cleared the claim and the retry drove the same removal a second
+    time. The other frozen reservation's rows, and every other foreign row, are
+    unchanged.
+
+    The park resets attempts to 0, which a stack's own tick would select; the hold
+    keeps it off the row until the teardown releases it a moment later."""
+    from app.services.l1_assignment_service import freeze_reservation_wiring
+    from app.services.nats_consumer import _teardown_from_ledgers
+
+    reservation_id = uuid.uuid4()
+    model = _LEDGER[layer]
+    foreign = await _seed_frozen_foreign(session_factory)
+    foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    frozen_foreign_before = await _every_ledger_row(session_factory, foreign)
+
+    common = {
+        "reservation_id": reservation_id,
+        "status": "FAILED",
+        "intended": "ACTIVE",
+        "attempts": HIDDEN_ATTEMPTS,
+        "last_error": "driver timeout",
+    }
+    async with session_factory() as db:
+        if layer == "l1":
+            row = L1ConnectionAssignment(
+                switch_device_id=SWITCH_ID, port_a="0/0/91", port_b="0/0/92", **common
+            )
+        elif layer == "l2":
+            alloc = VlanAssignment(
+                reservation_id=reservation_id,
+                fabric_id=uuid.uuid4(),
+                vlan_id=19,
+                switch_device_ids=[str(SWITCH_ID)],
+            )
+            db.add(alloc)
+            await db.flush()
+            row = L2PortAssignment(
+                vlan_assignment_id=alloc.id, switch_device_id=SWITCH_ID, port="0/0/93", **common
+            )
+        else:
+            row = RouteAssignment(device_id=SWITCH_ID, routes=[_LATE_ROUTE], **common)
+        db.add(row)
+        await db.commit()
+        row_id = row.id
+        await freeze_reservation_wiring(db, reservation_id)
+
+    execute_fn, calls, entered, release, state = _gated_driver_stub(
+        gate_actions=(_RELEASE_ACTION[layer],)
+    )
+    patches, reader = _patches(execute_fn, reservation_id)
+    patches += [
+        patch("app.services.driver_loader.get_driver_metadata", new=AsyncMock(return_value={}))
+    ]
+
+    async def _teardown():
+        async with httpx.AsyncClient() as client:
+            await _teardown_from_ledgers(
+                str(reservation_id), reader.replace(client=client), _session_ctx(session_factory)
+            )
+
+    def _retry():
+        if retry == "tick":
+            return run_wiring_retry_tick(_session_ctx(session_factory), reader=reader)
+        return reattempt_reservation(reservation_id, _session_ctx(session_factory), reader=reader)
+
+    for p in patches:
+        p.start()
+    try:
+        _none, result = await _loser_inside_holders_drive(
+            _teardown(), _retry, state, entered, release
+        )
+        async with session_factory() as db:
+            final = await db.get(model, row_id)
+            final_state = (final.status, final.intended, final.claimed_until)
+        foreign_after = await _foreign_ledger_snapshot(session_factory, reservation_id)
+        frozen_foreign_after = await _every_ledger_row(session_factory, foreign)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+        await _cleanup(session_factory, reservation_id)
+        await _cleanup(session_factory, foreign)
+
+    assert _row_calls(calls) == [_RELEASE_ACTION[layer]], (
+        f"the parked row's removal must reach the driver once, got {_row_calls(calls)}"
+    )
+    if retry == "tick":
+        assert (result["rows_due"], result["rows_retried"]) == (0, 0)
+    else:
+        assert [(r["id"], r["outcome"]) for r in result["results"]] == [
+            (str(row_id), "in_progress")
+        ]
+    assert final_state == ("RELEASED", "RELEASED", None)
+    assert foreign_after == foreign_before
+    assert frozen_foreign_after == frozen_foreign_before

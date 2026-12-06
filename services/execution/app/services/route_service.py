@@ -25,6 +25,8 @@ from app.services.wiring_claim import (
     WiringRowClaims,
     claim_write_clauses,
     direction_guarded_values,
+    l3_pin_claim_budget,
+    teardown_park_stamp,
     unclaimed,
 )
 from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
@@ -833,6 +835,8 @@ async def park_stale_route_build(
     db: AsyncSession,
     assignment_id: uuid.UUID,
     reason: str,
+    *,
+    hold: bool = False,
 ) -> RouteAssignment | None:
     """Flip a FAILED intended-ACTIVE route pin to intended RELEASED: its intent is gone.
 
@@ -844,16 +848,35 @@ async def park_stale_route_build(
     half-applied. attempts RESET to 0 (the #479 rationale: the release direction has not
     failed yet). A row no longer FAILED is left untouched (ACTIVE: a concurrent writer
     won, the #412 discipline; RELEASED: already settled).
+
+    `hold` (issue #1814) is passed only by the terminal teardown, which deprovisions the
+    pin's routes itself right after this park, with no claim. The row is then read
+    under its lock (nothing on SQLite) and, when no other pass holds a live claim on
+    it, left held for the deprovision's drive (`claimed_until` now plus
+    `wiring_claim.l3_pin_claim_budget` of its recorded routes, the budget a retry's
+    claim of that deprovision takes, `wiring_claim.teardown_park_stamp`), so neither
+    the retry tick's due select nor a claim takes it while the teardown drives it. A pin
+    another pass holds keeps main's handling: its claim is cleared (WIRE-TEARDOWN-6).
+    The teardown's release or failure write clears the stamp. Every other caller hands
+    the row to the release channels and drops the claim (issue #817).
     """
-    result = await db.execute(select(RouteAssignment).where(RouteAssignment.id == assignment_id))
+    stmt = select(RouteAssignment).where(RouteAssignment.id == assignment_id)
+    if hold:
+        # Locked, so a claim cannot land between the stamp's read and this write: the
+        # claim waits, then finds the row held.
+        stmt = stmt.with_for_update()
+    result = await db.execute(stmt)
     row = result.scalar_one_or_none()
     if row is None or row.status != "FAILED":
         return row
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    # Parking hands the row to the release channel; drop the claim (issue #817).
-    row.claimed_until = None
+    row.claimed_until = (
+        teardown_park_stamp(row.claimed_until, l3_pin_claim_budget(len(row.routes or [])))
+        if hold
+        else None
+    )
     await db.commit()
     logger.warning(
         "Build intent gone for L3 route pin %s (switch %s, reservation %s); "
