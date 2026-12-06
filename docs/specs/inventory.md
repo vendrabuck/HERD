@@ -1789,6 +1789,31 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
 `delete_device_checked` in `tests/integration/_device_teardown.py`; that is a test
 convention, not a service rule.
 
+- **INV-DEL-10.** A removal on an inventory page shows its outcome and then what is
+  stored (issue #1782). Every route behind them answers its 4xx and its 503 before it
+  removes anything and removes in one commit (the removal route table,
+  `frontend/src/test/removal/removalRoutes.ts`, gives each route's reason), so a refusal
+  (a 4xx, a 503) shows the server's text in a toast, or the page's fallback when it has
+  none; a removal with no usable answer (no answer, an unreadable one, a 500, a gateway
+  502 or 504) says it may have happened, in a toast that stays until dismissed: the
+  device page's delete (refusals worded by `deleteDeviceErrorMessage`, `No usable answer came back, so the device may have been deleted. Check the list before trying again.`),
+  the ports section's delete (refusals worded by `deletePortErrorText`, `No usable answer came back, so the port may have been deleted. Check the list before trying again.`),
+  and the deletes on the Templates, Drivers, Hypervisors, and Device Groups pages and the
+  device group page (`Failed to delete template`, `driver`, `hypervisor`, `device group`,
+  with the matching lost text), and the device group page's removal of devices and of
+  user groups (`Failed to remove devices`, `Failed to remove user groups`;
+  `No usable answer came back, so the devices may have been removed from the group. Check the list before trying again.`,
+  `No usable answer came back, so the user groups may have been removed from the device group. Check the list before trying again.`). The Inventory page's
+  Delete Selected sends one delete per device and folds each by the same rule: `Deleted
+  N device(s)`; `Deleted N, failed M` for refusals, with `K still cabled: remove their
+  cables first` when any was refused as cabled; and, for rows with no usable answer,
+  `No usable answer came back for K device(s), so it (they) may have been deleted. Check
+  the list before trying again.`, in a toast that stays until dismissed; Delete Selected
+  is disabled while its deletes are out. Whatever the outcome the page's list (and, for
+  the device page, the device) is read again, and no message waits for that read. \
+  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/components/devices/PortsSection.tsx` (`handleDelete`); `frontend/src/pages/TemplatesPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DriversPage.tsx` (`handleDelete`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`handleDelete`, `handleRemoveDevices`, `handleRemovePermissions`); `frontend/src/pages/InventoryPage.tsx` (`handleBulkDelete`, `bulkDeletingRef`); `frontend/src/api/inventory.ts` (`useDeleteDevice`, `useBulkDeleteDevices`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`, `bulkAnswerLostSentence`, `toastBulkOutcome`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`, `the Inventory page's Delete Selected is disabled while its deletes are out, and a repeat sends nothing`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`)
+
 ### 8.14 Dynamic-instance devices
 
 **What it does.** When a booking asks for a virtual instance, execution creates it on a

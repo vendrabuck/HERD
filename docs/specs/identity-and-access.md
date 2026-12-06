@@ -2141,6 +2141,21 @@ page and the `/login/sso` page are in section 8.19.
   own (OPS-REPORT-1 in `operations-and-observability.md`). \
   Enforced in: `frontend/src/lib/adminNav.ts` (`MAIN_NAV`, `ADMIN_NAV`, `visibleMainNav`, `visibleAdminNav`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`) \
   Pinned by: `frontend/src/test/routes.test.tsx` (`header links require exactly what their route's guard requires (issue #1402)`, `visibleMainNav and visibleAdminNav over the role space (issue #1402)`, `MAIN_NAV lists the five main pages in display order, Reporting last and admin only`); `frontend/src/test/components/AppLayout.test.tsx` (`AppLayout main navigation by role (issue #1402)`, `omits Reporting while the account is still loading, and shows it once an admin loads`, `Tab walks a plain user's main navigation without a Reporting stop`, `Tab walks an admin's main navigation through Reporting to the Administration button`); `frontend/src/test/components/AdminGuard.test.tsx` (`guards the /reporting route and redirects a non-admin to /topology`); `tests/e2e/test_register_and_roles.py` (`test_non_admin_has_no_administration_menu`, `test_non_admin_redirected_from_reporting`); `tests/e2e/test_reporting_page.py` (`test_admin_main_navigation_links_to_reporting`)
+- **IAM-UI-18.** A removal on an admin page of this area shows its outcome and then
+  what is stored (issue #1782): the Groups page's delete, the group page's removal of
+  members, the LDAP Directory Sync page's mapping delete, and the Grants page's delete. Each
+  route answers its 4xx before it removes anything, has no 503 of its own, and removes
+  in one commit (the removal route table, `frontend/src/test/removal/removalRoutes.ts`),
+  so a refusal (a 4xx, a 503) shows the server's text in a toast, or `Failed to delete
+  group`, `Failed to remove members`, `Failed to delete mapping`, or `Failed to delete
+  grant` when it has none; a removal with no usable answer (no answer, an unreadable
+  one, a 500, a gateway 502 or 504) says, in a toast that stays until dismissed, `No
+  usable answer came back, so the group may have been deleted. Check the list before
+  trying again.` (`the members may have been removed from the group`, `the mapping`,
+  `the grant`). Whatever the outcome the list is read again, and no message waits for
+  that read. \
+  Enforced in: `frontend/src/pages/admin/GroupsPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`handleUnassign`, `REMOVE_MEMBERS_ANSWER_LOST_TEXT`); `frontend/src/pages/admin/LdapSyncPage.tsx` (`handleDeleteMapping`); `frontend/src/pages/admin/GrantsPage.tsx` (`handleDelete`); `frontend/src/api/groups.ts` (`useDeleteGroup`, `useBulkRemoveMembers`); `frontend/src/api/ldapSync.ts` (`useDeleteMapping`); `frontend/src/api/acl.ts` (`useDeleteGrant`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`)
 
 **Out of scope.** Theming and preferences (`operations-and-observability.md`). How the
 login page adapts to the authentication mode, including hiding the Register link in
