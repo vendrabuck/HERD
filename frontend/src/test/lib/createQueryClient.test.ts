@@ -454,8 +454,9 @@ describe("no QueryClient escapes createQueryClient", () => {
   // not start with the name (`new (0, QueryClient)(`), or `Reflect.construct`.
   const construction = /\bnew(?:\s+|\s*\(\s*)(?:[A-Za-z_$][\w$]*\s*\.\s*)*QueryClient(?![\w$])/;
   const sharingOption = /structuralSharing/;
-  // A method call of either setter by name, after a `.` (or `?.`).
-  const defaultsWrite = /\.\s*(?:setQueryDefaults|setDefaultOptions)\s*\(/;
+  // Any member access of either setter by its whole name, right after a `.`
+  // (or `?.`), whatever follows the name: a call, a generic call, `.call(`.
+  const defaultsWrite = /\.\s*(?:setQueryDefaults|setDefaultOptions)(?![\w$])/;
   const factory = "/src/lib/createQueryClient.ts";
   // This file names all three on purpose; Vite leaves the importing file out
   // of its own glob, so the scan never reads it.
@@ -508,6 +509,10 @@ describe("no QueryClient escapes createQueryClient", () => {
     "client.setDefaultOptions({})",
     "client?.setDefaultOptions({})",
     "queryClient\n  .setQueryDefaults (key, {})",
+    "client.setQueryDefaults<Device>(key, {})",
+    "client.setQueryDefaults.call(client, key, {})",
+    "client.setDefaultOptions.apply(client, [{}])",
+    "const set = client.setDefaultOptions;",
   ])("the setter pattern catches %j", (text) => {
     expect(defaultsWrite.test(text)).toBe(true);
   });

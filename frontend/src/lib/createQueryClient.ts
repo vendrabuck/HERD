@@ -123,12 +123,14 @@ export function shareUnchangedOwnEntries(previous: unknown, next: unknown, depth
  *   qualifiers, then the whole name `QueryClient` (`new QueryClient(`,
  *   `new QueryClient;`, `new RQ.QueryClient(`, `new (QueryClient)(`);
  * - the word `structuralSharing`;
- * - a method call of `setQueryDefaults` or `setDefaultOptions` by name after
- *   a `.` (`client.setQueryDefaults(`, `client?.setDefaultOptions(`).
+ * - the whole name `setQueryDefaults` or `setDefaultOptions` right after a
+ *   `.`, whatever follows it (`client.setQueryDefaults(`,
+ *   `client?.setDefaultOptions(`, `client.setQueryDefaults<Device>(`,
+ *   `client.setQueryDefaults.call(`, `const set = client.setDefaultOptions;`).
  *
  * It does not catch an alias of the class (`const C = QueryClient; new C()`),
  * a parenthesized expression that does not start with the name
- * (`new (0, QueryClient)(`), `Reflect.construct`, or a setter called without
+ * (`new (0, QueryClient)(`), `Reflect.construct`, or a setter reached without
  * a `.` before its name (destructured, or `client["setDefaultOptions"](`).
  */
 export function createQueryClient(config: QueryClientConfig = {}): QueryClient {
