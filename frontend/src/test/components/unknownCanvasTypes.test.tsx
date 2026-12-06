@@ -627,23 +627,27 @@ describe("what each node and line type draws with no data or a null name (issue 
 // by code can hold NaN or an infinity. Exact drawn values, so each fallback is
 // pinned: the count input shows only a finite number, the name shows text, a
 // finite number, or a boolean as its text, and drawing writes nothing back.
+//
+// Each count: `[name, what the count input shows, stored count]`.
+const PLACEHOLDER_COUNTS: ReadonlyArray<[string, string, unknown]> = [
+  ["a whole number", "3", 3],
+  ["zero", "0", 0],
+  ["a fraction", "2.5", 2.5],
+  ["a numeric string", "", "3"],
+  ["an empty string", "", ""],
+  ["NaN", "", Number.NaN],
+  ["Infinity", "", Number.POSITIVE_INFINITY],
+  ["minus Infinity", "", Number.NEGATIVE_INFINITY],
+  ["null", "", null],
+  ["absent", "", MISSING],
+  ["true", "", true],
+  ["false", "", false],
+  ["a list", "", [3]],
+  ["an object", "", { n: 3 }],
+];
+
 describe("what a placeholder draws for each stored count and template name (issue #1784)", () => {
-  it.each<[string, string, unknown]>([
-    ["a whole number", "3", 3],
-    ["zero", "0", 0],
-    ["a fraction", "2.5", 2.5],
-    ["a numeric string", "", "3"],
-    ["an empty string", "", ""],
-    ["NaN", "", Number.NaN],
-    ["Infinity", "", Number.POSITIVE_INFINITY],
-    ["minus Infinity", "", Number.NEGATIVE_INFINITY],
-    ["null", "", null],
-    ["absent", "", MISSING],
-    ["true", "", true],
-    ["false", "", false],
-    ["a list", "", [3]],
-    ["an object", "", { n: 3 }],
-  ])("a count stored as %s draws %j in the input and stays as stored", (_name, shown, count) => {
+  it.each(PLACEHOLDER_COUNTS)("a count stored as %s draws %j in the input and stays as stored", (_name, shown, count) => {
     const stored = shapedNode("dynamicPlaceholderNode", withPart(PLACEHOLDER_DATA, ["count"], count)) as Node<CanvasNodeData>;
     useTopologyStore.setState({ nodes: [stored], edges: [] });
     const { container } = draw([stored]);
@@ -651,8 +655,13 @@ describe("what a placeholder draws for each stored count and template name (issu
     const [kept] = useTopologyStore.getState().nodes;
     expect(kept).toBe(stored);
     expect(Object.is((kept.data as { count?: unknown }).count, count === MISSING ? undefined : count)).toBe(true);
-    // A save leaves every placeholder out (TOPO-UI-7), so no stored count reaches the request.
-    expect(persistableCanvasOf([kept], [], "L2").nodes).toEqual([]);
+  });
+
+  it("a save leaves a placeholder out, whatever its stored count (TOPO-UI-7)", () => {
+    for (const [, , count] of PLACEHOLDER_COUNTS) {
+      const stored = shapedNode("dynamicPlaceholderNode", withPart(PLACEHOLDER_DATA, ["count"], count)) as Node<CanvasNodeData>;
+      expect(persistableCanvasOf([stored], [], "L2").nodes).toEqual([]);
+    }
   });
 
   it.each<[string, string, unknown]>([
@@ -964,6 +973,14 @@ describe("withDrawableNodeFields and withDrawableEdgeFields (issue #1784)", () =
     expect(drawable).not.toHaveProperty(key);
     expect({ ...drawable, [key]: value }).toEqual(stored);
     expect(stored).toHaveProperty(key, value);
+  });
+
+  it("keeps the stored key order in the copy, the fixed position in its own place", () => {
+    const fixed = { id: "n", position: null, type: "deviceNode", data: DEVICE_DATA };
+    expect(Object.keys(withDrawableNodeFields(fixed))).toEqual(["id", "position", "type", "data"]);
+    // With an unusable field too: that key is gone, the others keep their order.
+    const both = { id: "n", position: null, style: "x", type: "deviceNode", data: DEVICE_DATA };
+    expect(Object.keys(withDrawableNodeFields(both))).toEqual(["id", "position", "type", "data"]);
   });
 
   it("hands over a node whose position is not usable at the origin, and only that changes", () => {

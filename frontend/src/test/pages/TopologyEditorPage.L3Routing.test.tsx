@@ -324,6 +324,50 @@ describe("TopologyEditorPage plain save: L3 routing intent (ADR 0014 phase 2, is
     expect(renderedNode?.data.l3ValidationInvalid).toBe(true);
   });
 
+  it("marks a node with a blocking route problem and hands React Flow a usable copy of its stored fields (issue #1784)", async () => {
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(PARENT_TOPOLOGY)),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/validate`, () =>
+        HttpResponse.json({
+          valid: false,
+          invalid_edges: [],
+          device_ids: [],
+          invalid_routes: [
+            { node_id: "n-pos", device_id: "d-1", index: null, reason: "l3_switch_unattached", detail: null },
+            { node_id: "n-style", device_id: "d-2", index: null, reason: "l3_switch_unattached", detail: null },
+          ],
+        }),
+      ),
+    );
+    // Cabling does not judge a node's top-level fields: one stored with a null
+    // position, one with a style that is text.
+    const stored: Record<string, Record<string, unknown>> = {
+      "n-pos": { position: null },
+      "n-style": { position: { x: 300, y: 0 }, style: "color: red" },
+    };
+    await renderPageWithCanvas([
+      { ...l3Node("n-pos", "d-1", [route()]), ...stored["n-pos"] } as Node<CanvasNodeData>,
+      { ...l3Node("n-style", "d-2", [route()]), ...stored["n-style"] } as Node<CanvasNodeData>,
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+
+    const rendered = (id: string) =>
+      (rfProps.current!.nodes as Array<Record<string, unknown>>).find((n) => n.id === id)!;
+    const inStore = (id: string) =>
+      useTopologyStore.getState().nodes.find((n) => n.id === id) as unknown as Record<string, unknown>;
+    for (const [id, deviceId] of [["n-pos", "d-1"], ["n-style", "d-2"]]) {
+      expect((rendered(id).data as DeviceNodeData).l3ValidationInvalid, id).toBe(true);
+      expect(rendered(id).ariaLabel, id).toBe(`Device ${deviceId}`);
+      expect((inStore(id).data as DeviceNodeData).l3ValidationInvalid, id).toBeUndefined();
+      for (const [key, value] of Object.entries(stored[id])) expect(inStore(id)[key], `${id} ${key}`).toEqual(value);
+    }
+    expect(rendered("n-pos").position).toEqual({ x: 0, y: 0 });
+    expect(rendered("n-style").position).toEqual({ x: 300, y: 0 });
+    expect(rendered("n-style")).not.toHaveProperty("style");
+  });
+
   it("opens the Routing panel only for a single-selected Layer 3 Switch node, and shows the per-row reason line (E3/E5)", async () => {
     server.use(
       http.put(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(PARENT_TOPOLOGY)),
