@@ -6,31 +6,34 @@ import os
 import threading
 
 import pytest
+from herd_common import config_loader
 from pydantic_settings import BaseSettings
 from sqlalchemy.engine import make_url
 
-from tests._config_reload import reload_loader
 
+def _loader_reading(monkeypatch, config_path: str):
+    """`config_loader`, reading `config_path` until `monkeypatch` undoes its changes.
 
-def _reload_loader(monkeypatch, config_path: str):
-    """The loader reloaded to read `config_path`; restored at teardown (#1775)."""
-    return reload_loader(monkeypatch, config_path)
+    The loader reads `CONFIG_FILE` at each call, so patching the global is enough; a
+    reload under a patched `HERD_CONFIG_FILE` outlived the test that made it (#1775)."""
+    monkeypatch.setattr(config_loader, "CONFIG_FILE", config_path)
+    return config_loader
 
 
 def test_is_configured_false_without_file(tmp_path, monkeypatch):
-    loader = _reload_loader(monkeypatch, str(tmp_path / "missing.json"))
+    loader = _loader_reading(monkeypatch, str(tmp_path / "missing.json"))
     assert loader.is_configured() is False
 
 
 def test_is_configured_true_when_file_present(tmp_path, monkeypatch):
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({"POSTGRES_USER": "u"}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     assert loader.is_configured() is True
 
 
 def test_source_returns_nothing_when_file_missing(tmp_path, monkeypatch):
-    loader = _reload_loader(monkeypatch, str(tmp_path / "missing.json"))
+    loader = _loader_reading(monkeypatch, str(tmp_path / "missing.json"))
 
     class S(BaseSettings):
         secret_key: str = "default"
@@ -51,7 +54,7 @@ def test_source_maps_auth_keys(tmp_path, monkeypatch):
             }
         )
     )
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     class S(BaseSettings):
         secret_key: str = "default"
@@ -79,7 +82,7 @@ def test_source_builds_database_url_when_postgres_fields_present(tmp_path, monke
             }
         )
     )
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     class S(BaseSettings):
         database_url: str = ""
@@ -100,7 +103,7 @@ def test_source_url_encodes_special_chars_in_password(tmp_path, monkeypatch):
             }
         )
     )
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     class S(BaseSettings):
         database_url: str = ""
@@ -121,7 +124,7 @@ def test_source_url_encodes_special_chars_in_password(tmp_path, monkeypatch):
 def test_source_skips_database_url_when_postgres_incomplete(tmp_path, monkeypatch):
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({"POSTGRES_USER": "herd"}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     class S(BaseSettings):
         database_url: str = "fallback"
@@ -133,7 +136,7 @@ def test_source_skips_database_url_when_postgres_incomplete(tmp_path, monkeypatc
 def test_source_ignores_fields_not_on_model(tmp_path, monkeypatch):
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({"UNRELATED_KEY": "value", "POSTGRES_USER": "u"}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     class S(BaseSettings):
         postgres_user: str = ""
@@ -145,7 +148,7 @@ def test_source_ignores_fields_not_on_model(tmp_path, monkeypatch):
 def test_get_field_value_returns_tuple(tmp_path, monkeypatch):
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({"CORS_ORIGINS": "https://example"}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     class S(BaseSettings):
         cors_origins: str = ""
@@ -165,7 +168,7 @@ def test_source_falls_back_when_config_json_is_corrupt(tmp_path, monkeypatch):
     config_file = tmp_path / "config.json"
     config_file.write_text("{broken")
     (tmp_path / "config.bootstrapped").write_text("marker")
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     class S(BaseSettings):
         secret_key: str = "default"
@@ -299,7 +302,7 @@ def test_unusable_bootstrap_copy_is_ignored_with_one_warning(
     config_file = tmp_path / "config.json"
     config_file.write_bytes(content)
     _mark_bootstrapped(config_file)
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     caplog.set_level(logging.WARNING, logger="herd_common.config_loader")
 
     class S(BaseSettings):
@@ -323,7 +326,7 @@ def test_unusable_bootstrap_copy_leaves_every_key_to_the_environment(
     config_file = tmp_path / "config.json"
     config_file.write_bytes(content)
     _mark_bootstrapped(config_file)
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
     settings = _herd_ordered_settings(loader)()
@@ -339,7 +342,7 @@ def test_unusable_operator_file_refuses_to_start(tmp_path, monkeypatch, caplog, 
     # pydantic unchanged, and nothing is logged in its place.
     config_file = tmp_path / "config.json"
     config_file.write_bytes(content)
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     caplog.set_level(logging.DEBUG, logger="herd_common.config_loader")
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
@@ -361,7 +364,7 @@ def test_unusable_path_state_is_judged_by_who_wrote_it_without_blocking(
     if bootstrapped:
         _mark_bootstrapped(config_file)
     try:
-        loader = _reload_loader(monkeypatch, str(config_file))
+        loader = _loader_reading(monkeypatch, str(config_file))
         caplog.set_level(logging.WARNING, logger="herd_common.config_loader")
         monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
         if bootstrapped:
@@ -387,7 +390,7 @@ def test_readable_file_is_read_whoever_wrote_it(tmp_path, monkeypatch, bootstrap
     config_file.write_text(json.dumps({"LOG_LEVEL": "WARNING"}))
     if bootstrapped:
         _mark_bootstrapped(config_file)
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     assert _herd_ordered_settings(loader)().log_level == "WARNING"
 
@@ -395,7 +398,7 @@ def test_readable_file_is_read_whoever_wrote_it(tmp_path, monkeypatch, bootstrap
 def test_missing_config_file_with_a_marker_logs_nothing(tmp_path, monkeypatch, caplog):
     config_file = tmp_path / "config.json"
     _mark_bootstrapped(config_file)
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     caplog.set_level(logging.DEBUG, logger="herd_common.config_loader")
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
@@ -404,7 +407,7 @@ def test_missing_config_file_with_a_marker_logs_nothing(tmp_path, monkeypatch, c
 
 
 def test_missing_config_file_logs_nothing(tmp_path, monkeypatch, caplog):
-    loader = _reload_loader(monkeypatch, str(tmp_path / "config.json"))
+    loader = _loader_reading(monkeypatch, str(tmp_path / "config.json"))
     caplog.set_level(logging.DEBUG, logger="herd_common.config_loader")
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
@@ -417,7 +420,7 @@ def test_link_to_a_readable_file_is_read(tmp_path, monkeypatch):
     target.write_text(json.dumps({"CORS_ORIGINS": "https://from-file"}))
     config_file = tmp_path / "config.json"
     config_file.symlink_to(target)
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
     assert _herd_ordered_settings(loader)().cors_origins == "https://from-file"
@@ -428,7 +431,7 @@ def test_config_file_is_read_as_utf8_whatever_the_locale(tmp_path, monkeypatch):
     # the loader names the encoding instead of inheriting the container's.
     config_file = tmp_path / "config.json"
     config_file.write_bytes('{"CORS_ORIGINS": "https://café.example"}'.encode())
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     real_open = open
 
     def ascii_default_open(file, mode="r", *args, encoding=None, **kwargs):
@@ -446,7 +449,7 @@ def _derived_url(tmp_path, monkeypatch, parts):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({**_POSTGRES, **parts}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     class S(BaseSettings):
         database_url: str = ""
@@ -563,7 +566,7 @@ def test_herd_sources_file_beats_env(tmp_path, monkeypatch):
     # though compose injects the same key as a container env var.
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({"CORS_ORIGINS": "https://from-file"}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
     settings = _herd_ordered_settings(loader)()
@@ -573,7 +576,7 @@ def test_herd_sources_file_beats_env(tmp_path, monkeypatch):
 def test_herd_sources_env_applies_for_keys_absent_from_file(tmp_path, monkeypatch):
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({"CORS_ORIGINS": "https://from-file"}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
 
     settings = _herd_ordered_settings(loader)()
@@ -583,7 +586,7 @@ def test_herd_sources_env_applies_for_keys_absent_from_file(tmp_path, monkeypatc
 def test_herd_sources_init_kwargs_beat_file(tmp_path, monkeypatch):
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({"CORS_ORIGINS": "https://from-file"}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     settings = _herd_ordered_settings(loader)(cors_origins="https://explicit")
     assert settings.cors_origins == "https://explicit"
@@ -592,7 +595,7 @@ def test_herd_sources_init_kwargs_beat_file(tmp_path, monkeypatch):
 def test_herd_sources_pure_env_when_file_missing(tmp_path, monkeypatch):
     # Unit tests and bare processes have no /etc/herd/config.json; the reorder
     # must be a no-op there.
-    loader = _reload_loader(monkeypatch, str(tmp_path / "missing.json"))
+    loader = _loader_reading(monkeypatch, str(tmp_path / "missing.json"))
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
     settings = _herd_ordered_settings(loader)()
@@ -608,7 +611,7 @@ def test_herd_sources_env_first_while_bootstrap_marker_present(tmp_path, monkeyp
         json.dumps({"CORS_ORIGINS": "https://from-file", "LOG_LEVEL": "WARNING"})
     )
     (tmp_path / "config.bootstrapped").write_text("marker")
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
     settings = _herd_ordered_settings(loader)()
@@ -621,7 +624,7 @@ def test_source_skips_empty_string_values(tmp_path, monkeypatch):
     # to the environment instead of shadowing it, even in file-first mode.
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({"CORS_ORIGINS": "", "LOG_LEVEL": "WARNING"}))
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
     monkeypatch.setenv("CORS_ORIGINS", "https://from-env")
 
     settings = _herd_ordered_settings(loader)()
@@ -637,7 +640,7 @@ def test_source_database_url_yields_to_env_database_url(tmp_path, monkeypatch):
     config_file.write_text(
         json.dumps({"POSTGRES_USER": "herd", "POSTGRES_PASSWORD": "pw", "POSTGRES_DB": "herd"})
     )
-    loader = _reload_loader(monkeypatch, str(config_file))
+    loader = _loader_reading(monkeypatch, str(config_file))
 
     # The settings class must declare database_url: the source emits only
     # declared fields, so over a field-less class the result is empty whether
