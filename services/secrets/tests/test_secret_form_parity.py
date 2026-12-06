@@ -133,9 +133,12 @@ async def test_the_service_accepts_a_sent_create_body_exactly_when_the_table_say
     if case["accepted"] or "known_disagreement" in case:
         assert resp.status_code == 201, resp.text
         assert stored == 1
-        # Stored exactly as sent: the value comes back byte for byte.
+        # Stored exactly as sent: every entry comes back byte for byte, keys named
+        # __proto__, constructor, and prototype included. The service stores the
+        # entries ordered by key (`serialize_data` sorts them), so the order the
+        # page sent them in is not part of the stored value.
         reveal = await client.get(f"/secrets/{resp.json()['id']}/value", headers=_headers())
-        assert reveal.json()["data"] == case["body"]["data"]
+        assert list(reveal.json()["data"].items()) == sorted(case["body"]["data"].items())
         assert resp.json()["name"] == case["body"]["name"]
         assert resp.json()["description"] == case["body"].get("description")
     else:
@@ -173,7 +176,7 @@ async def test_the_service_accepts_a_sent_edit_body_exactly_when_the_table_says(
         assert after.json()["description"] == case["body"].get(
             "description", current["description"]
         )
-        assert value == case["body"].get("data", {"password": "before"})
+        assert list(value.items()) == sorted(case["body"].get("data", {"password": "before"}).items())
     else:
         assert resp.status_code == 422, resp.text
         assert after.json()["type"] == current["type"]

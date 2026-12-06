@@ -53,6 +53,9 @@ type Row = ReturnType<typeof secret>;
 let secrets: Row[] = [];
 let posts: unknown[] = [];
 let puts: { id: string; body: unknown }[] = [];
+// The raw JSON text of each create and each update, as the server received it.
+let postTexts: string[] = [];
+let putTexts: string[] = [];
 let deletes: string[] = [];
 let rotations = 0;
 let reveals = 0;
@@ -107,6 +110,8 @@ beforeEach(() => {
   secrets = [];
   posts = [];
   puts = [];
+  postTexts = [];
+  putTexts = [];
   deletes = [];
   rotations = 0;
   reveals = 0;
@@ -152,11 +157,15 @@ beforeEach(() => {
   server.use(
     http.get("/api/secrets/secrets", () => HttpResponse.json(secrets)),
     http.post("/api/secrets/secrets", async ({ request }) => {
-      posts.push(await request.json());
+      const text = await request.text();
+      postTexts.push(text);
+      posts.push(JSON.parse(text));
       return createAnswer();
     }),
     http.put("/api/secrets/secrets/:id", async ({ request, params }) => {
-      const body = (await request.json()) as Record<string, unknown>;
+      const text = await request.text();
+      putTexts.push(text);
+      const body = JSON.parse(text) as Record<string, unknown>;
       puts.push({ id: String(params.id), body });
       return updateAnswer(String(params.id), body);
     }),
@@ -240,6 +249,41 @@ function fillCreate(
     fireEvent.change(within(dialog).getByLabelText("Entry 1 value"), { target: { value: values.value } });
   }
 }
+
+/**
+ * Fill the entries from the first, adding one with Add entry for each after it.
+ * The dialog starts with one empty entry.
+ */
+function fillEntries(dialog: HTMLElement, entries: readonly (readonly [string, string])[]) {
+  entries.forEach(([key, value], index) => {
+    const number = index + 1;
+    if (index > 0) fireEvent.click(within(dialog).getByRole("button", { name: "Add entry" }));
+    fireEvent.change(within(dialog).getByLabelText(`Entry ${number} key`), { target: { value: key } });
+    fireEvent.change(within(dialog).getByLabelText(`Entry ${number} value`), { target: { value } });
+  });
+}
+
+// Keys an admin may choose that are also names JavaScript objects use, in the
+// order typed, and the JSON text of the entries as the server must receive
+// them: every entry, each value as typed, in the order the page's object holds
+// its keys (array-index keys such as "0" and "1" first, ascending, then the
+// rest in the order typed; the service orders the stored entries by key anyway).
+const OBJECT_NAMED_ENTRIES = [
+  ["b", "v-b"],
+  ["constructor", "v-constructor"],
+  ["toString", "v-toString"],
+  ["__proto__", "v-proto"],
+  ["1", "v-1"],
+  ["0", "v-0"],
+  ["hasOwnProperty", "v-hasOwnProperty"],
+  ["valueOf", "v-valueOf"],
+  ["prototype", "v-prototype"],
+  ["Password", "v-Password"],
+  ["password", "v-password"],
+] as const;
+const OBJECT_NAMED_DATA_TEXT =
+  '{"0":"v-0","1":"v-1","b":"v-b","constructor":"v-constructor","toString":"v-toString","__proto__":"v-proto",' +
+  '"hasOwnProperty":"v-hasOwnProperty","valueOf":"v-valueOf","prototype":"v-prototype","Password":"v-Password","password":"v-password"}';
 
 function hold(answer: () => Response | Promise<Response>): { answer: () => Promise<Response>; release: () => Promise<void> } {
   let release: () => void = () => {};
@@ -368,6 +412,30 @@ describe("SecretsPage create (OPS-SECRET-26, OPS-SECRET-27)", () => {
     expect(within(again).getByLabelText("Entry 1 value")).toHaveValue("");
     expect(within(again).queryByLabelText("Entry 2 value")).not.toBeInTheDocument();
   });
+
+  it("every entry the admin entered is in the JSON text the server receives, keys named like object members included", async () => {
+    renderPage();
+    await screen.findByText("No secrets yet");
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "pve-root" });
+    fillEntries(dialog, OBJECT_NAMED_ENTRIES);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret created"));
+    expect(postTexts).toEqual([`{"name":"pve-root","type":"generic","data":${OBJECT_NAMED_DATA_TEXT}}`]);
+  });
+
+  it.each(["__proto__", "constructor", "prototype"])(
+    "a secret whose only entry is keyed %s is sent with that entry",
+    async (key) => {
+      renderPage();
+      await screen.findByText("No secrets yet");
+      const dialog = await openCreate();
+      fillCreate(dialog, { name: "pve-root", key, value: VALUE });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret created"));
+      expect(postTexts).toEqual([`{"name":"pve-root","type":"generic","data":{"${key}":"${VALUE}"}}`]);
+    },
+  );
 
   it("a value holding characters that markup escapes is held nowhere else either", async () => {
     const value = `a&b<c>"d'e\u00A0f`;
@@ -609,6 +677,17 @@ describe("SecretsPage edit (OPS-SECRET-26, OPS-SECRET-27)", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: 'Edit secret "pve-root"' })).not.toBeInTheDocument());
     expect(document.body.innerHTML).not.toContain(VALUE);
     expect(placesHoldingValue()).toEqual([]);
+  });
+
+  it("Replace sends every entry the admin entered in the JSON text the server receives, keys named like object members included", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+    fillEntries(dialog, OBJECT_NAMED_ENTRIES);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret value replaced"));
+    expect(putTexts).toEqual([`{"data":${OBJECT_NAMED_DATA_TEXT}}`]);
   });
 
   it("turning Replace off drops what was typed, and the save sends no value", async () => {

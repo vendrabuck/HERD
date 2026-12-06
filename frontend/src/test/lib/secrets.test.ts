@@ -58,8 +58,11 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
 
   it.each(CREATE_CASES.map((c) => [c.case, c] as const))("create, %s: sends the body the service judged", (_name, c) => {
     expect(secretCreateBody(c.form)).toEqual(c.body);
-    // As JSON too, so a key such as __proto__ is really in what is sent.
-    expect(JSON.parse(JSON.stringify(secretCreateBody(c.form)))).toEqual(JSON.parse(JSON.stringify(c.body)));
+    // As JSON text too, in the order the body holds its keys: every entry, a key
+    // named __proto__ included, is an own key of the built body. The HTTP client
+    // sends a body as this text (src/api/sendAsBuilt.ts; src/test/api/sendAsBuilt.test.tsx
+    // and the Secrets page tests read what the server receives).
+    expect(JSON.stringify(secretCreateBody(c.form))).toBe(JSON.stringify(c.body));
   });
 
   it.each(EDIT_CASES.map((c) => [c.case, c] as const))(
