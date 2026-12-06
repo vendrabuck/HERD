@@ -1,9 +1,11 @@
 """A local driver-storage write replaces the object atomically (issue #1327 review).
 
 Since #1327 storage reads and writes run in worker threads, so they can overlap. A
-file replace that keeps its file name reuses the storage key, and a write of that
-key in place (``Path.write_bytes``: truncate, then write) let a concurrent download
-return a truncated or mixed archive with a 200. The invariant pinned here: a reader
+file replace that kept its file name reused the storage key until #1811, and a write
+of that key in place (``Path.write_bytes``: truncate, then write) let a concurrent
+download return a truncated or mixed archive with a 200. A replacement now has a key
+of its own, and the storage layer still guarantees, for any key, what is pinned
+here: a reader
 concurrent with any number of writers of the same key always gets exactly one
 complete version, never a mix, and a failed write leaves the previous object and no
 temporary file behind.
