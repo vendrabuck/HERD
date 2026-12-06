@@ -255,23 +255,23 @@ describe("TemplateEditorPage after an update: the baseline is what the server an
     laterReads = "held";
     await openAndEditName("SFP28 v2");
     fireEvent.click(saveButton());
-    // The update settles only after its refetch, so the page is still saving.
+    // The update settles without waiting for its refetch (issue #1799): the
+    // success shows while the refetch is still held.
     await waitFor(() => expect(reads).toBe(2));
-    expect(saveButton()).toHaveTextContent("Saving...");
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
     expect(puts).toHaveLength(1);
     // The update's answer is the baseline already: nothing is unsaved.
     await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
 
-    // Cancel while the refetch is still in flight puts back the stored name,
-    // and an Edit then opens clean.
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    // An Edit while the refetch is still in flight opens on the stored name,
+    // clean, and Cancel puts it back.
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(nameInput()).toHaveValue("SFP28 v2");
     expect(beforeUnloadPrevented()).toBe(false);
-    expect(toastSuccess).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     releaseRead();
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
+    await waitFor(() => expect(reads).toBe(2));
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(nameInput()).toHaveValue("SFP28 v2");
     expect(beforeUnloadPrevented()).toBe(false);

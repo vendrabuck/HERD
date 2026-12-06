@@ -229,7 +229,7 @@ describe("cancel / release reservation hooks", () => {
   it("useReleaseReservation falls back to a generic error message", async () => {
     server.use(
       http.put("/api/reservations/:id/release", () =>
-        HttpResponse.json({}, { status: 500 }),
+        HttpResponse.json({}, { status: 403 }),
       ),
     );
     const { result } = renderHook(() => useReleaseReservation(), { wrapper });

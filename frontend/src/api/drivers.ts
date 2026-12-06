@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import type { DriverPackageInfo, DriverUpdate } from "@/types/driver.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 import { fetchAllPages } from "./paging";
 
@@ -122,6 +123,9 @@ export function useDeleteDriver() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["drivers"] });
     },
+    // Whatever the failure, the list is read again, without making the
+    // caller's message wait for it (issue #1782).
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: ["drivers"] }),
   });
 }
 

@@ -174,7 +174,7 @@ describe("topology mutation error toasts (#135)", () => {
   it("useDeleteTopology toasts on failure", async () => {
     server.use(
       http.delete("/api/cabling/topologies/t1", () =>
-        HttpResponse.json({}, { status: 500 }),
+        HttpResponse.json({}, { status: 403 }),
       ),
     );
     const { result } = renderHook(() => useDeleteTopology(), { wrapper });

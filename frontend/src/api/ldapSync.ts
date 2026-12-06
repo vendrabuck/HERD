@@ -8,6 +8,7 @@ import type {
   LdapSyncRunStart,
   LdapSyncStatus,
 } from "@/types/ldapSync.types";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 
 // Pinned 409 detail strings from services/auth/app/routers/ldap_sync.py's
@@ -118,7 +119,7 @@ export function useCreateMapping() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createMapping,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["ldap-sync", "mappings"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ldap-sync", "mappings"] }),
   });
 }
 
@@ -126,7 +127,10 @@ export function useDeleteMapping() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteMapping,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["ldap-sync", "mappings"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ldap-sync", "mappings"] }),
   });
 }
 
@@ -144,6 +148,6 @@ export function useStartSyncRun() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: startSyncRun,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["ldap-sync", "runs"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ldap-sync", "runs"] }),
   });
 }

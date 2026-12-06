@@ -5,6 +5,7 @@ import type {
   TemplateUpdate,
 } from "@/types/template.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 import { fetchAllPages } from "./paging";
 
@@ -85,7 +86,7 @@ export function useCreateTemplate() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createTemplate,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["templates"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["templates"] }),
   });
 }
 
@@ -100,9 +101,10 @@ export function useUpdateTemplate() {
       // detail reads it whether the refetch below succeeds, fails, or is still
       // in flight; the template editor compares its form with, and Cancel
       // puts back, that detail. The invalidation still refetches it and the
-      // lists, and the update settles after that refetch, as before.
+      // lists; the update settles without waiting for that refetch (issue
+      // #1799).
       queryClient.setQueryData<DeviceTemplate>(["templates", id], updated);
-      return queryClient.invalidateQueries({ queryKey: ["templates"] });
+      readAgainWithoutWaiting(queryClient, { queryKey: ["templates"] });
     },
   });
 }
@@ -111,6 +113,9 @@ export function useDeleteTemplate() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteTemplate,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["templates"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["templates"] }),
   });
 }

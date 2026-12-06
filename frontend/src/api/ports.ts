@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Port, PortCreate, PortUpdate, BulkPortCreate } from "@/types/port.types";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 
 export async function fetchPorts(deviceId: string): Promise<Port[]> {
@@ -64,7 +65,7 @@ export function useCreatePort() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createPort,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["ports"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
   });
 }
 
@@ -72,7 +73,7 @@ export function useUpdatePort() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updatePort,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["ports"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
   });
 }
 
@@ -80,7 +81,7 @@ export function useCreatePortsBulk() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createPortsBulk,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["ports"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
   });
 }
 
@@ -88,6 +89,9 @@ export function useDeletePort() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deletePort,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["ports"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
   });
 }
