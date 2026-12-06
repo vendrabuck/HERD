@@ -126,7 +126,7 @@ while it is still due, so concurrent schedulers and replicas poll disjoint rows
 | POST | `/login` (config) | anyone with the config password, within the attempt limits | 200 | OPS-CONFIG-6, OPS-CONFIG-7, OPS-CONFIG-22 |
 | POST | `/change-password` (config) | config session | 200 | OPS-CONFIG-8 |
 | GET | `/schema` (config) | anyone | 200 | OPS-CONFIG-10 |
-| GET | `/settings` (config) | config session | 200 | OPS-CONFIG-10, OPS-CONFIG-35 |
+| GET | `/settings` (config) | config session | 200, or 409 | OPS-CONFIG-10, OPS-CONFIG-35 |
 | PUT | `/settings` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-11, OPS-CONFIG-12, OPS-CONFIG-23, OPS-CONFIG-31, OPS-CONFIG-35 |
 | POST | `/apply` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-13 to OPS-CONFIG-16, OPS-CONFIG-24, OPS-CONFIG-32 |
 | GET | `/apply/last` (config) | config session | 200 | OPS-CONFIG-32 |
@@ -948,28 +948,39 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   from the environment by OPS-CONFIG-11), so a later `.env` change to such a setting
   takes effect only where the saved value is blank. Before issue #37 the config service
   checked none of these values and its `AUTH_METHOD` dropdown offered only `local` and
-  `ldap`. Every service reads a `config.json` key without case, after renaming
-  `AUTH_SECRET_KEY`, `AUTH_ALGORITHM`, `AUTH_ACCESS_TOKEN_EXPIRE_MINUTES`, and
+  `ldap`. Every service but config renames the exact `config.json` keys `AUTH_SECRET_KEY`,
+  `AUTH_ALGORITHM`, `AUTH_ACCESS_TOKEN_EXPIRE_MINUTES`, and
   `AUTH_REFRESH_TOKEN_EXPIRE_DAYS` to `SECRET_KEY`, `ALGORITHM`,
-  `ACCESS_TOKEN_EXPIRE_MINUTES`, and `REFRESH_TOKEN_EXPIRE_DAYS` (Python's
-  `str.lower`, so a Kelvin sign reads as `k`), and the last key of a name wins; a save
-  writes the keys the page sent before the hand-placed keys it carries over
-  (OPS-CONFIG-12). So while the file holds a key outside the schema that equals a
-  schema key without case, or that one of those four renamed names matches without
-  case (a hand-placed `auth_method` or `SECRET_KEY`), a save answers 422 with one entry
-  per such key, alone and in the file's order, `<SCHEMA_KEY> is also in config.json as
-  <key>, which the services may read in its place; remove <key> from the file by hand`,
-  and writes nothing, and `GET /settings` answers 409 with those entries joined by `; `
-  as its `detail` instead of values the services may not run with (before issue #37's
-  review, a save then wrote the hand-placed key after the judged one, so a hand-placed
-  `"oidc_require_https": "maybe"` stopped auth and a hand-placed `"auth_method":
-  "oidc"` ran OIDC mode under a page that showed `local`). The key is refused by name,
-  whatever its value, a blank one included. The first-boot bootstrap writes only schema
-  keys, and only when there is no file, so it never meets one. A second spelling in the
+  `ACCESS_TOKEN_EXPIRE_MINUTES`, and `REFRESH_TOKEN_EXPIRE_DAYS`, then reads each key
+  into the settings field of its lower-cased name (Python's `str.lower`, so a Kelvin
+  sign reads as `k`), and the last key of a name wins, a `null` value included (the
+  service then falls through to its environment or default; a blank or
+  whitespace-only string is skipped); a save writes the keys the page sent before the hand-placed keys it
+  carries over (OPS-CONFIG-12). A second spelling of a schema key is a key outside the
+  schema that equals a schema key without case, or that equals one of those four
+  renamed names without case (a hand-placed `auth_method` or `SECRET_KEY`). While the
+  file holds one, a save answers 422 with one entry per such key, alone and in the
+  file's order, `<SCHEMA_KEY> is also in config.json as <key>, a second spelling the
+  config service refuses; remove <key> from <path> by hand`, where `<path>` is the
+  config service's own path of the file (`CONFIG_FILE`, `/data/herd-config/config.json`
+  in its container), and writes nothing, and `GET /settings` answers 409 with those
+  entries joined by `; ` as its `detail` instead of values the services may not run
+  with (before issue #37's review, a save then wrote the hand-placed key after the
+  judged one, so a hand-placed `"oidc_require_https": "maybe"` stopped auth and a
+  hand-placed `"auth_method": "oidc"` ran OIDC mode under a page that showed
+  `local`). The key is refused by name, whatever its value, a blank one and a null one
+  included. The rule is by name, so it also refuses second spellings no service reads
+  in place of the schema key: a case variant of `POSTGRES_USER`, `POSTGRES_PASSWORD`,
+  or `POSTGRES_DB` (the `DATABASE_URL` derivation of OPS-SET-5 reads those exact
+  names, and no settings class has such a field), and a case variant of one of the
+  four keys the services rename, such as `auth_secret_key` (the rename applies to the
+  exact key only, and no field has that name). The first-boot bootstrap writes only schema
+  keys, and only when there is no file, so it never meets one.
+  `docs/TROUBLESHOOTING.md` says how to remove such a key. A second spelling in the
   environment's variable names is out of scope: compose passes the services only the
   upper-case names. \
   Enforced in: `services/config/app/oidc_rules.py` (`setting_refusals`, `oidc_setting_errors`, `effective_values`, `load_refusals`, `usability_refusals`, `read_boolean`, `_absolute_url_ok`, `_redirect_uri_ok`, `DEFAULTS`); `services/config/app/config_store.py` (`save_config`, `bootstrap_from_env`, `spelling_conflicts`, `SERVICE_KEY_RENAMES`); `services/config/app/main.py` (`get_settings`) \
-  Pinned by: `services/config/tests/test_oidc_settings.py` (`test_the_rules_judge_exactly_auth_method_and_the_oidc_settings`, `test_the_save_refuses_exactly_what_auth_refuses`, `test_the_bootstrap_refuses_exactly_what_stops_auth_loading`, `test_the_table_reaches_every_verdict`, `test_only_the_ca_certificate_check_is_not_copied`, `test_no_message_holds_a_value`, `test_auth_reads_a_second_spelling_in_place_of_the_key_and_the_save_names_it`, `test_the_renames_are_herd_commons_key_map`); `services/config/tests/test_oidc_settings_routes.py` (`test_a_save_is_refused_while_the_file_holds_a_second_spelling`, `test_the_editor_read_names_a_second_spelling_instead_of_hiding_it`, `test_every_second_spelling_is_named_in_the_files_order`, `test_removing_the_second_spelling_lets_the_read_and_the_save_through`, `test_every_case_variant_of_every_schema_key_is_a_second_spelling`, `test_the_name_the_services_rename_a_schema_key_to_is_a_second_spelling`, `test_keys_that_name_no_schema_setting_are_no_second_spelling`, `test_no_two_schema_keys_share_a_name`, `test_a_complete_oidc_save_writes_every_value_and_reads_back_masked`, `test_a_masked_client_secret_keeps_the_saved_one`, `test_a_masked_client_secret_resolves_from_the_environment`, `test_a_masked_client_secret_with_no_source_is_refused_in_oidc_mode`, `test_an_incomplete_oidc_save_names_every_setting_and_writes_nothing`, `test_a_refused_setting_answer_never_holds_the_secret`, `test_local_and_ldap_saves_never_consult_the_oidc_settings`, `test_a_value_auth_cannot_start_with_is_refused_in_every_mode`, `test_a_blank_saved_value_is_judged_by_the_environment_value`, `test_a_config_file_from_before_the_oidc_group_still_loads_and_saves`, `test_bootstrap_copies_an_incomplete_oidc_configuration`, `test_bootstrap_copies_a_complete_oidc_configuration`, `test_bootstrap_with_a_value_auth_cannot_start_with_writes_nothing`); `frontend/src/test/pages/ConfigPageOidc.test.tsx` (`names every refused setting above the buttons, where it stays, when the save is refused`, `renders a refusal that looks like markup as text`, `clears the refusal when a setting is edited`, `clears the refusal on the next save, and shows the new one if that is refused too`, `clears the refusal when the next save fails another way, which a toast reports`, `clears the refusal when Save and Restart saves`, `names the refused settings on Save and Restart too, and restarts nothing`, `shows the config service's reason, and no form, when the read names a second spelling`, `configSaveRefusalText (OPS-CONFIG-35)`); `frontend/src/test/pages/ConfigPage.test.tsx` (`fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel`, `fails with the generic text, and no apply, when the save fails without a refusal list`); `tests/e2e/test_config_playwright.py` (`test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_choice`)
+  Pinned by: `services/config/tests/test_oidc_settings.py` (`test_the_rules_judge_exactly_auth_method_and_the_oidc_settings`, `test_the_save_refuses_exactly_what_auth_refuses`, `test_the_bootstrap_refuses_exactly_what_stops_auth_loading`, `test_the_table_reaches_every_verdict`, `test_only_the_ca_certificate_check_is_not_copied`, `test_no_message_holds_a_value`, `test_what_auth_runs_with_beside_a_second_spelling_and_the_save_names_each`, `test_the_renames_are_herd_commons_key_map`); `services/config/tests/test_oidc_settings_routes.py` (`test_a_save_is_refused_while_the_file_holds_a_second_spelling`, `test_the_editor_read_names_a_second_spelling_instead_of_hiding_it`, `test_every_second_spelling_is_named_in_the_files_order`, `test_removing_the_second_spelling_lets_the_read_and_the_save_through`, `test_every_case_variant_of_every_schema_key_is_a_second_spelling`, `test_the_name_the_services_rename_a_schema_key_to_is_a_second_spelling`, `test_keys_that_name_no_schema_setting_are_no_second_spelling`, `test_no_two_schema_keys_share_a_name`, `test_a_complete_oidc_save_writes_every_value_and_reads_back_masked`, `test_a_masked_client_secret_keeps_the_saved_one`, `test_a_masked_client_secret_resolves_from_the_environment`, `test_a_masked_client_secret_with_no_source_is_refused_in_oidc_mode`, `test_an_incomplete_oidc_save_names_every_setting_and_writes_nothing`, `test_a_refused_setting_answer_never_holds_the_secret`, `test_local_and_ldap_saves_never_consult_the_oidc_settings`, `test_a_value_auth_cannot_start_with_is_refused_in_every_mode`, `test_a_blank_saved_value_is_judged_by_the_environment_value`, `test_a_config_file_from_before_the_oidc_group_still_loads_and_saves`, `test_bootstrap_copies_an_incomplete_oidc_configuration`, `test_bootstrap_copies_a_complete_oidc_configuration`, `test_bootstrap_with_a_value_auth_cannot_start_with_writes_nothing`); `frontend/src/test/pages/ConfigPageOidc.test.tsx` (`names every refused setting above the buttons, where it stays, when the save is refused`, `renders a refusal that looks like markup as text`, `clears the refusal when a setting is edited`, `clears the refusal on the next save, and shows the new one if that is refused too`, `clears the refusal when the next save fails another way, which a toast reports`, `clears the refusal when Save and Restart saves`, `names the refused settings on Save and Restart too, and restarts nothing`, `shows the config service's reason, and no form, when the read names a second spelling`, `configSaveRefusalText (OPS-CONFIG-35)`); `frontend/src/test/pages/ConfigPage.test.tsx` (`fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel`, `fails with the generic text, and no apply, when the save fails without a refusal list`); `tests/e2e/test_config_playwright.py` (`test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_choice`)
 
 **Out of scope.** The superadmin seed that reads `SUPERADMIN_*` (`identity-and-access.md`,
 IAM-BOOT-1 to IAM-BOOT-5); the meaning of each field (each area's Configuration section).
@@ -2770,7 +2781,7 @@ IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 | 422 | `{"errors": ["Unknown settings: <KEY>, ..."]}` | a config save naming a key outside `CONFIG_SCHEMA` | OPS-CONFIG-12 |
 | 422 | `{"errors": ["AUTH_SECRET_KEY is unset, blank, or still a placeholder; ...", "AUTH_ALGORITHM must be one of HS256, HS384, HS512"]}` (either or both) | a config save with a missing, blank, or placeholder `AUTH_SECRET_KEY`, or a set `AUTH_ALGORITHM` outside the three | OPS-CONFIG-23 |
 | 422 | `{"errors": ["AUTH_METHOD must be one of local, ldap, oidc", "OIDC_ISSUER must be ...", ...]}` | a config save with an `AUTH_METHOD` or `OIDC_*` value auth's settings refuse to load, or, in OIDC mode, an OIDC setting auth would leave single sign-on unavailable for | OPS-CONFIG-35 |
-| 422 | `{"errors": ["<SCHEMA_KEY> is also in config.json as <key>, which the services may read in its place; remove <key> from the file by hand", ...]}` | a config save while `config.json` holds a key outside the schema that the services may read as a schema key's setting | OPS-CONFIG-35 |
+| 422 | `{"errors": ["<SCHEMA_KEY> is also in config.json as <key>, a second spelling the config service refuses; remove <key> from <path> by hand", ...]}`, `<path>` the config service's path of the file | a config save while `config.json` holds a second spelling of a schema key: a key outside the schema equal to a schema key, or to a name the services rename a schema key to, without case | OPS-CONFIG-35 |
 | 409 | the same entries joined by `; ` | a config `GET /settings` while `config.json` holds such a key | OPS-CONFIG-10, OPS-CONFIG-35 |
 | 400 | `No configuration to apply` | config apply with no `config.json` | OPS-CONFIG-15 |
 | 200 | `{"restarted": [...], "errors": [...]}` | config apply; failures are entries in `errors` | OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-24 |

@@ -423,14 +423,20 @@ _SCHEMA_KEY_BY_NAME = {name: f["key"] for f in CONFIG_SCHEMA for name in _settin
 
 
 def spelling_conflicts(values: dict) -> list[str]:
-    """One message for each key of `values` outside the schema that a service may read
-    as a schema key's setting, in the file's order; empty when there is none.
+    """One message for each key of `values` outside the schema that is a second
+    spelling of a schema key, in the file's order; empty when there is none.
 
-    The services read config.json keys without case, after their renames, and the
+    A second spelling is matched by name, whatever its value: a key that equals a
+    schema key without case, or that equals without case the name SERVICE_KEY_RENAMES
+    renames a schema key to. The services rename the exact keys SERVICE_KEY_RENAMES
+    lists, read each key into the settings field of its lower-cased name, and the
     last key of a name wins; update_settings writes the keys the page sent before the
     keys it carries over, so a hand-placed `auth_method` would outrank the
-    `AUTH_METHOD` the page showed and judged. Each message starts with the schema key
-    and names the second spelling, never a value.
+    `AUTH_METHOD` the page showed and judged. Some second spellings are read by no
+    service (a case variant of a POSTGRES_* key, or of a key the services rename,
+    such as `auth_secret_key`); they are refused all the same, by the same rule.
+    Each message starts with the schema key, names the second spelling and this
+    service's path of the file, and never holds a value.
     """
     messages = []
     for key in values:
@@ -440,8 +446,8 @@ def spelling_conflicts(values: dict) -> list[str]:
             schema_key = _SCHEMA_KEY_BY_NAME.get(name)
             if schema_key is not None:
                 messages.append(
-                    f"{schema_key} is also in config.json as {key}, which the services "
-                    f"may read in its place; remove {key} from the file by hand"
+                    f"{schema_key} is also in config.json as {key}, a second spelling the "
+                    f"config service refuses; remove {key} from {CONFIG_FILE} by hand"
                 )
                 break
     return messages
@@ -456,7 +462,7 @@ def save_config(values: dict) -> list[str]:
     generic "is required"; AUTH_METHOD and the OIDC_* settings by app.oidc_rules,
     on the values auth would run with once this file outranks the environment.
 
-    A key outside the schema that a service may read as a schema key's setting
+    A key outside the schema that is a second spelling of a schema key
     (spelling_conflicts) is reported alone: every other check judges the schema
     key's value, which such a key may replace.
     """

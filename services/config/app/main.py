@@ -214,10 +214,9 @@ async def get_settings(_session: dict = Depends(require_config_session)):
     # Only schema keys are shown, so the editor never sends back a key the save
     # refuses (issue #1109); a key placed in the file by hand stays there.
     #
-    # A hand-placed key the services may read as a schema key's setting (a second
-    # spelling, OPS-CONFIG-35) is answered as a 409 naming it, not hidden: the
-    # editor would show the schema key's value while the services run with the
-    # other, and every save is refused until the key is removed.
+    # A hand-placed second spelling of a schema key (OPS-CONFIG-35) is answered as a
+    # 409 naming it, not hidden: the services may run with it in place of the value
+    # the editor would show, and every save is refused until the key is removed.
     saved = load_config()
     conflicts = spelling_conflicts(saved)
     if conflicts:

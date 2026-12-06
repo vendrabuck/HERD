@@ -268,7 +268,7 @@ describe("ConfigPage OIDC settings (ADR 0016 phase 6)", () => {
 
   it("shows the config service's reason, and no form, when the read names a second spelling", async () => {
     const detail =
-      "AUTH_METHOD is also in config.json as auth_method, which the services may read in its place; remove auth_method from the file by hand";
+      "AUTH_METHOD is also in config.json as auth_method, a second spelling the config service refuses; remove auth_method from /data/herd-config/config.json by hand";
     openEditor({}, saved);
     server.use(
       http.get("/api/config/settings", () => HttpResponse.json({ detail }, { status: 409 })),

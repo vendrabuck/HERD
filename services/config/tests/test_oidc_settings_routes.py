@@ -236,15 +236,29 @@ SECOND_SPELLINGS = [
         "AUTH_ACCESS_TOKEN_EXPIRE_MINUTES",
         id="kelvin-sign",
     ),
+    # A second spelling whose value is null, or blank, is refused like any other.
+    pytest.param({"auth_method": None}, "AUTH_METHOD", id="null-value"),
+    pytest.param({"auth_method": ""}, "AUTH_METHOD", id="blank-value"),
+    pytest.param({"secret_key": None}, "AUTH_SECRET_KEY", id="renamed-null-value"),
 ]
 LOCAL = {**BASE, "AUTH_METHOD": "local", "OIDC_REQUIRE_HTTPS": "true"}
 
 
 def _second_spelling_message(schema_key, file_key):
     return (
-        f"{schema_key} is also in config.json as {file_key}, which the services may read "
-        f"in its place; remove {file_key} from the file by hand"
+        f"{schema_key} is also in config.json as {file_key}, a second spelling the config "
+        f"service refuses; remove {file_key} from {config_store.CONFIG_FILE} by hand"
     )
+
+
+def _holds_the_value(hand, answer_text):
+    """Whether the answer holds the hand-placed value outside the file's path (the
+    temporary directory's name may hold any character). A null or blank value has no
+    text to look for: the answer's exact equality covers it."""
+    [value] = hand.values()
+    if value is None or value == "":
+        return False
+    return str(value) in answer_text.replace(config_store.CONFIG_FILE, "")
 
 
 @pytest.mark.parametrize(("hand", "schema_key"), SECOND_SPELLINGS)
@@ -257,7 +271,7 @@ async def test_a_save_is_refused_while_the_file_holds_a_second_spelling(client, 
     assert resp.status_code == 422
     assert resp.json() == {"detail": {"errors": [_second_spelling_message(schema_key, file_key)]}}
     assert _file_text() == before
-    assert str(hand[file_key]) not in resp.text
+    assert not _holds_the_value(hand, resp.text)
 
 
 @pytest.mark.parametrize(("hand", "schema_key"), SECOND_SPELLINGS)
@@ -270,7 +284,7 @@ async def test_the_editor_read_names_a_second_spelling_instead_of_hiding_it(
     [file_key] = hand
     assert resp.status_code == 409
     assert resp.json() == {"detail": _second_spelling_message(schema_key, file_key)}
-    assert str(hand[file_key]) not in resp.text
+    assert not _holds_the_value(hand, resp.text)
 
 
 async def test_every_second_spelling_is_named_in_the_files_order(client):

@@ -281,7 +281,11 @@ login fail. The same limit applies to `SUPERADMIN_PASSWORD`.
 The config page saves only the settings its schema lists (`GET /api/config/schema`): a save
 naming any other key is refused with 422 and writes nothing. A key you place in
 `config.json` by hand outside the schema is not shown in the editor and is carried over
-unchanged by the next save; edit or remove it by hand.
+unchanged by the next save; edit or remove it by hand. The exception is a key that is a
+second spelling of a schema setting (the same name in another case, such as
+`auth_method`, or the name the services rename a setting to, such as `SECRET_KEY`): while
+the file holds one, the editor does not load and every save is refused until it is
+removed (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-config-page-says-a-setting-is-also-in-configjson-under-another-name)).
 
 | Variable | Default | Purpose |
 | --- | --- | --- |

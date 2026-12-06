@@ -10,7 +10,9 @@ reports:
   (AUTH_METHOD and every oidc_* field), with its type and default;
 - for each row of VALUE_TABLE (a config.json and an environment), what auth does when
   it starts with them: the fields its Settings refuse to load, else, in OIDC mode,
-  oidc_configuration_problems.
+  oidc_configuration_problems;
+- herd_common.config_loader._KEY_MAP as auth imported it, the renames every service
+  applies to config.json keys.
 
 The tests pin the schema's OIDC keys equal to auth's oidc_* fields (a new auth
 setting with no schema entry fails, and the reverse), each field's type, default,
@@ -19,7 +21,6 @@ row equal to auth's, apart from the one check it cannot make (OIDC_CA_CERT names
 file inside auth's container).
 """
 
-import ast
 import json
 import os
 import re
@@ -37,7 +38,6 @@ SERVICES_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = SERVICES_DIR.parent
 AUTH_DIR = SERVICES_DIR / "auth"
 AUTH_CONFIG_PY = AUTH_DIR / "app" / "config.py"
-HERD_COMMON_LOADER = SERVICES_DIR / "common" / "herd_common" / "config_loader.py"
 
 SCHEMA = {f["key"]: f for f in CONFIG_SCHEMA}
 SCHEMA_OIDC_KEYS = [f["key"] for f in CONFIG_SCHEMA if f["key"].startswith("OIDC_")]
@@ -58,6 +58,7 @@ os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///unused.db"
 os.environ["SECRET_KEY"] = "0123456789abcdef0123456789abcdef0123456789abcdef"
 from pydantic import ValidationError
 from app.config import Settings, oidc_configuration_problems
+from herd_common import config_loader
 
 fields = {}
 for name, info in Settings.model_fields.items():
@@ -93,7 +94,7 @@ for row in request["rows"]:
         )
     for key in row["env"]:
         del os.environ[key]
-print(json.dumps({"fields": fields, "verdicts": verdicts}))
+print(json.dumps({"fields": fields, "verdicts": verdicts, "key_map": config_loader._KEY_MAP}))
 """
 
 GOOD = {
@@ -434,55 +435,67 @@ def test_no_message_holds_a_value():
         assert "client-secret-value" not in message
 
 
-# --- auth reads a second spelling of a key (OPS-CONFIG-35) ---
+# --- auth beside a second spelling of a key (OPS-CONFIG-35) ---
 
-# A config.json written by a save: the page's keys, then a hand-placed key that
-# differs only in case or is the name auth renames a key to. Each row: the file, and
-# what auth does with it, which differs from what the page showed and judged.
+# A config.json written by a save: the page's keys, then a hand-placed second
+# spelling of one of them. Each row: an id, the file, and what auth runs with.
 SECOND_SPELLING_ROWS = [
-    ({"AUTH_METHOD": "local", "auth_method": "oidc"}, {"method": "oidc"}),
-    ({"AUTH_METHOD": "local", "Auth_Method": "ldap"}, {"method": "ldap"}),
+    ("lower_case", {"AUTH_METHOD": "local", "auth_method": "oidc"}, {"method": "oidc"}),
+    ("mixed_case", {"AUTH_METHOD": "local", "Auth_Method": "ldap"}, {"method": "ldap"}),
     (
+        "unloadable_value",
         {"AUTH_METHOD": "local", "OIDC_REQUIRE_HTTPS": "true", "oidc_require_https": "maybe"},
         {"load": ["OIDC_REQUIRE_HTTPS"]},
     ),
-    ({"AUTH_ACCESS_TOKEN_EXPIRE_MINUTES": 30, "ACCESS_TOKEN_EXPIRE_MINUTES": 5}, {"minutes": 5}),
+    (
+        "renamed",
+        {"AUTH_ACCESS_TOKEN_EXPIRE_MINUTES": 30, "ACCESS_TOKEN_EXPIRE_MINUTES": 5},
+        {"minutes": 5},
+    ),
     # The Kelvin sign lowercases to k.
     (
+        "kelvin_sign",
         {"AUTH_ACCESS_TOKEN_EXPIRE_MINUTES": 30, "access_to\u212aen_expire_minutes": 7},
         {"minutes": 7},
+    ),
+    # A second spelling whose value is null, or blank, is refused like any other.
+    ("null_value", {"AUTH_METHOD": "ldap", "auth_method": None}, {"method": "local"}),
+    ("blank_value", {"AUTH_METHOD": "ldap", "auth_method": ""}, {"method": "ldap"}),
+    # The services rename only the exact key; no settings field has this name.
+    (
+        "renamed_key_lower_case",
+        {"AUTH_ACCESS_TOKEN_EXPIRE_MINUTES": 30, "auth_access_token_expire_minutes": 7},
+        {"minutes": 30},
     ),
 ]
 
 
-def test_auth_reads_a_second_spelling_in_place_of_the_key_and_the_save_names_it():
-    """The premise of the save's refusal, shown on auth's own Settings: the last key of
-    a name wins without case and after the renames, so the page's value is not the
-    one auth runs with. spelling_conflicts names each of these files."""
-    report = _run_auth([{"file": file, "env": {}} for file, _ in SECOND_SPELLING_ROWS])
-    for (file, expected), verdict in zip(SECOND_SPELLING_ROWS, report["verdicts"], strict=True):
+def test_what_auth_runs_with_beside_a_second_spelling_and_the_save_names_each():
+    """What auth's own Settings run with when config.json holds a schema key and a
+    second spelling of it: the last key of a name wins without case and after the
+    renames, a null value included, so the page's value is not always the one auth
+    runs with. spelling_conflicts names each of these files once, whatever the second
+    spelling's value."""
+    report = _run_auth([{"file": file, "env": {}} for _, file, _ in SECOND_SPELLING_ROWS])
+    for (row_id, file, expected), verdict in zip(
+        SECOND_SPELLING_ROWS, report["verdicts"], strict=True
+    ):
         if "load" in expected:
-            assert verdict["load"] == expected["load"], file
+            assert verdict["load"] == expected["load"], row_id
         else:
-            assert verdict["load"] == [], (file, verdict)
+            assert verdict["load"] == [], (row_id, verdict)
             if "method" in expected:
-                assert verdict["method"] == expected["method"], file
+                assert verdict["method"] == expected["method"], row_id
             if "minutes" in expected:
-                assert verdict["access_minutes"] == expected["minutes"], file
-        assert len(config_store.spelling_conflicts(file)) == 1, file
+                assert verdict["access_minutes"] == expected["minutes"], row_id
+        assert len(config_store.spelling_conflicts(file)) == 1, row_id
 
 
-def test_the_renames_are_herd_commons_key_map():
+def test_the_renames_are_herd_commons_key_map(auth_report):
     """config_store.SERVICE_KEY_RENAMES is a copy of herd_common's _KEY_MAP (this
-    service imports no herd_common); read from the source so the copy cannot drift."""
-    tree = ast.parse(HERD_COMMON_LOADER.read_text())
-    [node] = [
-        n
-        for n in tree.body
-        if isinstance(n, ast.Assign)
-        and any(getattr(t, "id", None) == "_KEY_MAP" for t in n.targets)
-    ]
-    assert ast.literal_eval(node.value) == config_store.SERVICE_KEY_RENAMES
+    service imports no herd_common), compared with the mapping as auth's process
+    holds it after import, so a rename added anywhere in herd_common counts."""
+    assert auth_report["key_map"] == config_store.SERVICE_KEY_RENAMES
 
 
 # --- compose and the documents carry every key ---
