@@ -141,6 +141,21 @@ async def test_a_hand_placed_database_url_is_refused_by_the_read_and_every_save(
     assert _file_bytes() == before
 
 
+@pytest.mark.parametrize("key", ["old_database_url", "database_url_backup", "DATABASE_URLS"])
+async def test_a_key_that_only_contains_database_url_is_carried_over(client, key):
+    """Only the exact name, without case, is refused: a key that merely contains it
+    names no settings field, so the read answers it and a save carries it over
+    unchanged, as it does every key outside the schema (OPS-CONFIG-12)."""
+    url = "postgresql+asyncpg://u:p@db:5432/x"
+    _write({**GOOD, key: url})
+    read = await client.get("/settings")
+    assert read.status_code == 200, read.text
+    assert key not in read.json()["values"]
+    resp = await client.put("/settings", json={"values": read.json()["values"]})
+    assert resp.status_code == 200, resp.text
+    assert load_config()[key] == url
+
+
 async def test_removing_the_database_url_lets_the_save_through(client):
     _write({**GOOD, "database_url": "postgresql+asyncpg://u:p@db:5432/x"})
     _write(GOOD)

@@ -1057,12 +1057,13 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   (OPS-CONFIG-35), whatever its value, a blank or null one included: `GET /settings`
   answers 409 and a save 422 with `DATABASE_URL is in config.json as <key>, which the
   config service refuses: the database connection is set in .env only; remove <key>
-  from <path> by hand`, so a save never carries it over. Before issue #1755 the page
+  from <path> by hand`, so a save never carries it over; a key that only contains that
+  name (`old_database_url`, `DATABASE_URLS`) is carried over. Before issue #1755 the page
   offered the three `POSTGRES_*` settings as required and a save stored them, though
   no service connected with them under compose, and a hand-placed `database_url` was
   carried over by every save and outranked compose's `DATABASE_URL`. \
   Enforced in: `services/config/app/config_schema.py` (`CONFIG_SCHEMA`, `REQUIRED_KEYS`); `services/config/app/config_store.py` (`spelling_conflicts`); `docker-compose.yml` (`config`) \
-  Pinned by: `services/config/tests/test_database_settings.py` (`test_the_schema_offers_no_database_setting`, `test_a_save_naming_a_database_setting_is_refused_and_writes_nothing`, `test_a_file_from_before_keeps_its_database_values_unshown_and_unchanged`, `test_the_bootstrap_needs_and_copies_no_database_setting`, `test_a_hand_placed_database_url_is_refused_by_the_read_and_every_save`, `test_removing_the_database_url_lets_the_save_through`, `test_the_refusal_never_holds_the_url`, `test_every_database_service_is_found`, `test_under_compose_every_service_connects_with_the_url_built_from_dot_env`, `test_outside_compose_a_service_derives_the_url_from_the_files_database_values`, `test_no_compose_file_hands_the_config_service_a_database_credential`); `tests/unit/test_compose_settings_wiring.py` (`test_every_database_service_connects_with_the_url_compose_builds_from_dot_env`)
+  Pinned by: `services/config/tests/test_database_settings.py` (`test_the_schema_offers_no_database_setting`, `test_a_save_naming_a_database_setting_is_refused_and_writes_nothing`, `test_a_file_from_before_keeps_its_database_values_unshown_and_unchanged`, `test_the_bootstrap_needs_and_copies_no_database_setting`, `test_a_hand_placed_database_url_is_refused_by_the_read_and_every_save`, `test_a_key_that_only_contains_database_url_is_carried_over`, `test_removing_the_database_url_lets_the_save_through`, `test_the_refusal_never_holds_the_url`, `test_every_database_service_is_found`, `test_under_compose_every_service_connects_with_the_url_built_from_dot_env`, `test_outside_compose_a_service_derives_the_url_from_the_files_database_values`, `test_no_compose_file_hands_the_config_service_a_database_credential`); `tests/unit/test_compose_settings_wiring.py` (`test_every_database_service_connects_with_the_url_compose_builds_from_dot_env`)
 
 **Out of scope.** The superadmin seed that reads `SUPERADMIN_*` (`identity-and-access.md`,
 IAM-BOOT-1 to IAM-BOOT-5); the meaning of each field (each area's Configuration section).

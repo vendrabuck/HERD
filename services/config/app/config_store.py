@@ -435,14 +435,19 @@ def spelling_conflicts(values: dict) -> list[str]:
     last key of a name wins; update_settings writes the keys the page sent before the
     keys it carries over, so a hand-placed `auth_method` would outrank the
     `AUTH_METHOD` the page showed and judged. Some second spellings are read by no
-    service (a case variant of a POSTGRES_* key, or of a key the services rename,
-    such as `auth_secret_key`); they are refused all the same, by the same rule.
-    Each message starts with the schema key, names the second spelling and this
-    service's path of the file, and never holds a value.
+    service (a case variant of a key the services rename, such as
+    `auth_secret_key`); they are refused all the same, by the same rule. Each
+    message starts with the schema key, names the second spelling and this
+    service's path of the file, and never holds a value. The POSTGRES_* keys are
+    not schema keys (OPS-CONFIG-37), so no spelling of them, `postgres_user`
+    included, is a second spelling: they are carried over like any other key
+    outside the schema.
 
-    A `database_url` key in any case is refused the same way (OPS-CONFIG-37): the
-    services read it into their DATABASE_URL in place of the one compose builds
-    from .env, and the database connection is set in .env only.
+    A key whose lower-cased name is exactly `database_url` is refused the same way
+    (OPS-CONFIG-37): the services read it into their DATABASE_URL in place of the
+    one compose builds from .env, and the database connection is set in .env only.
+    A key that only contains that name, such as `old_database_url` or
+    `DATABASE_URLS`, names no settings field and is carried over.
     """
     messages = []
     for key in values:
