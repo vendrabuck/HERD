@@ -106,24 +106,25 @@ def seed_frr_connection(client: httpx.Client, device_ids: list[str]) -> None:
     """Cable frr-r1:eth1 to frr-r2:eth1 so the demo topology has a real path.
 
     The reservation's topology validation walks the physical Connection graph;
-    without this connection the canvas edge r1 -- r2 is rejected as no_path.
-    Idempotent: creates it only when this connection is absent and the stack's
-    rules allow it (ensure_connection); one they refuse prints a WARNING.
+    without this connection the canvas edge r1 to r2 is rejected as no_path.
+    Idempotent: creates it only when this connection is absent, cabling's
+    device-group boundary allows it, and neither port carries another connection
+    (ensure_connection); one the seed does not send prints a WARNING.
     """
     if len(device_ids) < 2:
         return
     r1, r2 = device_ids[0], device_ids[1]
     outcome = ensure_connection(client, r1, "eth1", r2, "eth1")
     if outcome == CREATED:
-        print("  Created FRR cabling: frr-r1:eth1 -- frr-r2:eth1")
+        print("  Created FRR cabling: frr-r1:eth1 to frr-r2:eth1")
     elif outcome == EXISTED:
-        print("  Exists FRR cabling: frr-r1:eth1 -- frr-r2:eth1")
+        print("  Exists FRR cabling: frr-r1:eth1 to frr-r2:eth1")
     else:
-        print(f"  WARNING: FRR cabling frr-r1:eth1 -- frr-r2:eth1 not sent: {outcome}")
+        print(f"  WARNING: FRR cabling frr-r1:eth1 to frr-r2:eth1 not sent: {outcome}")
 
 
 def seed_frr_topology(client: httpx.Client, device_ids: list[str]) -> str | None:
-    """Create the FRR demo topology: frr-r1 -- frr-r2 as a 2-node L3 chain.
+    """Create the FRR demo topology: frr-r1 to frr-r2 as a 2-node L3 chain.
 
     Reuses build_canvas / get_or_create_topology (the same path the bulk topology
     seed uses) so the seeded canvas is indistinguishable from a hand-built one.
@@ -151,7 +152,7 @@ def seed_frr_topology(client: httpx.Client, device_ids: list[str]) -> str | None
 
     # Already exists: the reservation needs the id to BIND the topology (an
     # unbound reservation gets no editable fork). Refresh its canvas so a
-    # re-seed keeps the r1 -- r2 link current.
+    # re-seed keeps the r1 to r2 link current.
     tid = existing[name]
     expect(
         client.put(

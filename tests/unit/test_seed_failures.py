@@ -5,13 +5,17 @@ row it claims was created or found, and a request it could not complete makes it
 exit 1 with one line on stderr naming the phase, how much was left undone, the
 method, the route, and the status, and never the response's body. A rerun after a
 stop at any point completes the population and changes nothing on a complete one.
-A planned connection the stack's own rules refuse (a port that carries another
-connection, or two devices in device groups that share none) is not sent; a rerun
-says so in a WARNING line and under `Done.`, and exits 0.
+A planned connection is not sent when cabling's device-group boundary would refuse
+it (its two devices are in device groups that share none) or when one of its ports
+carries a connection outside the plan (the seed's own choice: cabling does not
+refuse a second connection on a port); a rerun says so in a WARNING line and under
+`Done.`, and exits 0.
 
 Every run here is a small population: the module-scoped `small_catalog` fixture
 shrinks the seed's catalog and its batch and page sizes, so a run is a few hundred
-requests and every batched loop runs more than one batch. What each test pins
+requests, each batched loop runs more than one batch on at least one of its
+calls, and each paged listing reads more than one page once it holds more than
+a page. What each test pins
 does not depend on the population's size; the tests about the full population
 (its digest, the `Done.` counts) are in `tests/unit/test_seed_full_run.py`.
 
@@ -23,7 +27,10 @@ Two guards cover the requests:
   Over a fresh run with the FRR demo and the NOS lab on, and a rerun of it on a
   population damaged so that every repair path runs, the audit fails when a
   response reached the seed and no judge saw it, when the seed read a response's
-  status before a judge saw it, when a judge accepted a status that is neither a
+  status, or anything httpx derives from it, before a judge saw it (every member
+  of `httpx.Response` that reads the status is watched, and
+  `test_the_audit_watches_every_status_derived_member` fails when httpx grows
+  one the audit does not watch), when a judge accepted a status that is neither a
   success (2xx) nor 409, when `best_effort` judged a route `pool.BEST_EFFORT_ROUTES`
   does not list (or a listed one went unjudged), and when a request site in
   `seedtools` (a `client.<method>(` or `send_with_retry(` call) ran in neither
@@ -47,10 +54,12 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import inspect
 import io
 import json
 import re
 import sys
+import textwrap
 import threading
 from pathlib import Path
 
@@ -75,8 +84,13 @@ def small_catalog():
     """The one place this module shrinks the seed: 25 DUTs (PA devices and
     clients), 6 L1 and 6 L2 edge switches (2 a lab) with 2 hubs each, 2 isolated
     devices, 3 admins (2 in Lab Admins) and 6 users, 3 valid and 2 invalid
-    topologies; and batches and pages of a handful, so every batched loop and
-    every listing runs more than once."""
+    topologies; and batches and pages of a handful (a listing page of 3), so each
+    batched loop runs more than one batch on at least one of its calls in a run,
+    and each paged listing (`fetch_all_items`, `users._all_accounts`) reads more
+    than one page once it holds more than a page: the device and user listings on
+    every run; the connection and topology listings and `_all_accounts` on a
+    rerun; and the device-group listing on a rerun that reads the membership (five
+    groups by then)."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(catalog, "NUM_ADMINS", 3)
         patch.setattr(catalog, "NUM_USERS", 6)
@@ -100,7 +114,7 @@ def small_catalog():
         patch.setattr(cabling, "BULK_BATCH", 7)
         patch.setattr(inventory, "PORTS_BULK_MAX", 16)
         patch.setattr(groups, "MEMBERSHIP_BATCH", 4)
-        patch.setattr(seed_client, "PAGE_SIZE", 7)
+        patch.setattr(seed_client, "PAGE_SIZE", 3)
         patch.setattr(users, "ACCOUNTS_PAGE", 4)
         patch.setattr(pool, "_sleep", lambda seconds: None)
         yield
@@ -321,19 +335,83 @@ def test_a_failed_request_only_a_rerun_sends_fails_it_naming_its_phase(
 # -- the response audit: every response is judged, at every site -------------------
 
 
+# Every member of httpx.Response that reads the status, directly or through
+# another such member: `test_the_audit_watches_every_status_derived_member` holds
+# this equal to what `_status_derived_members` finds in the installed httpx.
+STATUS_DERIVED_MEMBERS = (
+    "__repr__",
+    "has_redirect_location",
+    "is_client_error",
+    "is_error",
+    "is_informational",
+    "is_redirect",
+    "is_server_error",
+    "is_success",
+    "raise_for_status",
+    "reason_phrase",
+)
+
+
+def _status_derived_members() -> set[str]:
+    """The members of the installed httpx.Response whose code reads
+    `self.status_code`, or reads another member that does (to a fixpoint)."""
+    reads: dict[str, set[str]] = {}
+    for name, member in vars(httpx.Response).items():
+        code = member.fget if isinstance(member, property) else member
+        if not inspect.isfunction(code):
+            continue
+        tree = ast.parse(textwrap.dedent(inspect.getsource(code)))
+        reads[name] = {
+            node.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, ast.Load)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+        }
+    derived = {"status_code"}
+    while True:
+        more = {name for name, names in reads.items() if names & derived} - derived
+        if not more:
+            return derived - {"status_code"}
+        derived |= more
+
+
 class _AuditedResponse(httpx.Response):
-    """A response whose status read is watched: the seed reading it before a
-    judge saw the response is recorded (`Audit.early_reads`)."""
+    """A response whose status reads are watched: the seed reading the status, or
+    anything httpx derives from it (STATUS_DERIVED_MEMBERS), before a judge saw
+    the response is recorded (`Audit.early_reads`), against the seedtools frame
+    that asked. A read from httpx's own code is not the seed's."""
 
     @property
     def status_code(self) -> int:
-        audit: Audit = self.__dict__["_audit"]
-        audit.status_read(self, sys._getframe(1))
+        self.__dict__["_audit"].status_read(self, sys._getframe(1))
         return self.__dict__["status_code"]
 
     @status_code.setter
     def status_code(self, value: int) -> None:
         self.__dict__["status_code"] = value
+
+
+def _watched(name: str):
+    base = vars(httpx.Response)[name]
+    if isinstance(base, property):
+
+        def getter(self):
+            self.__dict__["_audit"].status_read(self, sys._getframe(1))
+            return base.fget(self)
+
+        return property(getter)
+
+    def method(self, *args, **kwargs):
+        self.__dict__["_audit"].status_read(self, sys._getframe(1))
+        return base(self, *args, **kwargs)
+
+    return method
+
+
+for _name in STATUS_DERIVED_MEMBERS:
+    setattr(_AuditedResponse, _name, _watched(_name))
 
 
 def _seed_frames(frame) -> list[tuple[str, int]]:
@@ -477,6 +555,39 @@ def test_no_status_is_read_before_a_judge_sees_the_response(audited):
     )
 
 
+def test_the_audit_watches_every_status_derived_member():
+    """If httpx grows a member that reads the status, the audit must watch it."""
+    assert _status_derived_members() == set(STATUS_DERIVED_MEMBERS), (
+        "httpx.Response's status-derived members changed: make STATUS_DERIVED_MEMBERS "
+        "equal to _status_derived_members()"
+    )
+
+
+def test_the_audit_sees_a_status_read_through_each_status_derived_member():
+    """Each watched member, asked from a seedtools frame before a judge saw the
+    response, is recorded as an early read; asked after the judge, it is not."""
+    audit = Audit()
+    names = ("status_code", *STATUS_DERIVED_MEMBERS)
+    for name in names:
+        response = httpx.Response(200, request=httpx.Request("GET", f"{BASE}/x/{name}"))
+        # Held, as `Audit.received` holds each, so no later response reuses its id.
+        audit.responses.append((response, []))
+        response.__dict__["_audit"] = audit
+        response.__class__ = _AuditedResponse
+        if name == "__repr__":
+            line = "repr(response)"
+        elif name == "raise_for_status":
+            line = "response.raise_for_status()"
+        else:
+            line = f"response.{name}"
+        # Code compiled under a seedtools file name reads as the seed's own.
+        seed_line = compile(line, str(SEEDTOOLS / "audit_probe.py"), "exec")
+        exec(seed_line, {"response": response})
+        audit.judging(response, frozenset({200}), "expect")
+        exec(seed_line, {"response": response})
+    assert [read.split(" at ")[0] for read in audit.early_reads] == [f"GET /x/{n}" for n in names]
+
+
 def test_every_judge_accepts_only_success_statuses_and_409(audited):
     widened = sorted(
         {
@@ -584,26 +695,39 @@ def test_a_failed_best_effort_request_warns_and_the_seed_finishes(
     assert "injected failure" not in out
 
 
-# -- a rerun skips the rows the stack's rules refuse, and says so ---------------------
+# -- a rerun skips the rows the boundary refuses or a foreign cable holds, says so -----
 
 
 def _seeded(runs: Runs) -> FakeStack:
     return runs.stack.clone()
 
 
-def _cable(stack: FakeStack, *, shared: bool) -> dict:
-    """A seeded fabric cable whose two devices are grouped and do (or do not)
-    share a device group."""
+def _fabric(cable: dict) -> str:
+    """L1 for a cable to an L1 switch port (`0/<slot>/<port>`), else L2."""
+    return "L1" if "/" in cable["port_b"] else "L2"
+
+
+def _cable(stack: FakeStack, *, shared: bool, fabric: str = "L1") -> dict:
+    """The first seeded cable of `fabric` whose two devices are grouped and do
+    (or do not) share a device group."""
     for cable in stack.connections:
         a = stack.device_group_names(cable["device_a_id"])
         b = stack.device_group_names(cable["device_b_id"])
-        if a and b and bool(a & b) == shared:
+        if _fabric(cable) == fabric and a and b and bool(a & b) == shared:
             return cable
     raise AssertionError("the seeded stack holds no such cable")
 
 
 def _fabric_label(cable: dict) -> str:
-    return "L1 connections" if "/" in cable["port_b"] else "L2 connections"
+    return f"{_fabric(cable)} connections"
+
+
+def _move_a_port(stack: FakeStack, cable: dict) -> dict:
+    """A user moves `cable`'s DUT end to another port: the planned row goes
+    missing, and its switch port carries the user's cable."""
+    moved = {**cable, "id": stack._id(), "port_a": "eth30"}
+    stack.connections[stack.connections.index(cable)] = moved
+    return moved
 
 
 def _done(out: str) -> tuple[int, str]:
@@ -618,9 +742,10 @@ def _bulk_creates(stack: FakeStack) -> int:
     return sum(1 for m, p in stack.requests if (m, p) == ("POST", "/cabling/connections/bulk"))
 
 
-def test_a_rerun_skips_a_deleted_cross_group_cable_says_so_and_exits_0(runs, monkeypatch):
+@pytest.mark.parametrize("fabric", ["L1", "L2"])
+def test_a_rerun_skips_a_deleted_cross_group_cable_says_so_and_exits_0(fabric, runs, monkeypatch):
     stack = _seeded(runs)
-    cable = _cable(stack, shared=False)
+    cable = _cable(stack, shared=False, fabric=fabric)
     stack.connections.remove(cable)
     stack.requests.clear()
     code, out, err = _main(stack, monkeypatch)
@@ -670,13 +795,15 @@ def test_a_rerun_cables_no_second_link_beside_a_user_s_and_counts_it(runs, monke
     missing and one of its ports carries the user's cable."""
     stack = _seeded(runs)
     cable = _cable(stack, shared=True)
-    moved = {**cable, "id": stack._id(), "port_a": "eth30"}
-    stack.connections[stack.connections.index(cable)] = moved
+    moved = _move_a_port(stack, cable)
     code, out, err = _main(stack, monkeypatch)
     assert (code, err) == (0, "")
     label = _fabric_label(cable)
     assert f"  WARNING: {label}: 1 planned row(s) not sent: {cabling.PORT_IN_USE}" in out
-    assert f"Not created: 1 planned connection(s): 1 because {cabling.PORT_IN_USE}." in out
+    assert _done(out) == (
+        _done(runs.out)[0] - 1,
+        f"Not created: 1 planned connection(s): 1 because {cabling.PORT_IN_USE}.",
+    )
     end = (cable["device_b_id"], cable["port_b"])
     on_that_port = [
         c
@@ -685,6 +812,63 @@ def test_a_rerun_cables_no_second_link_beside_a_user_s_and_counts_it(runs, monke
     ]
     assert on_that_port == [moved]
     assert _bulk_creates(stack) == 0
+
+
+def test_not_created_sums_both_fabrics_skips_by_reason(runs, monkeypatch):
+    """One cross-group row deleted from each fabric, and one L2 row whose port a
+    user's cable took: `Done.` counts three fewer, and the line after it sums the
+    two fabrics' skips per reason."""
+    stack = _seeded(runs)
+    for fabric in ("L1", "L2"):
+        stack.connections.remove(_cable(stack, shared=False, fabric=fabric))
+    _move_a_port(stack, _cable(stack, shared=True, fabric="L2"))
+    code, out, err = _main(stack, monkeypatch)
+    assert (code, err) == (0, "")
+    for label, reason in (
+        ("L1", cabling.NO_SHARED_GROUP),
+        ("L2", cabling.NO_SHARED_GROUP),
+        ("L2", cabling.PORT_IN_USE),
+    ):
+        assert f"  WARNING: {label} connections: 1 planned row(s) not sent: {reason}" in out
+    assert _done(out) == (
+        _done(runs.out)[0] - 3,
+        f"Not created: 3 planned connection(s): 2 because {cabling.NO_SHARED_GROUP}; "
+        f"1 because {cabling.PORT_IN_USE}.",
+    )
+    assert _bulk_creates(stack) == 0
+
+
+def test_a_rerun_recreates_a_cable_whose_devices_share_only_no_pool(runs, monkeypatch):
+    """No Pool is a device group like any other for the boundary: two devices in
+    different labs that are both in No Pool too share a group, so their deleted
+    cable is created again (the seed predicts it, and the fake allows it)."""
+    stack = _seeded(runs)
+    cable = _cable(stack, shared=False)
+    stack.connections.remove(cable)
+    stack.device_groups["No Pool"]["devices"].update({cable["device_a_id"], cable["device_b_id"]})
+    code, out, err = _main(stack, monkeypatch)
+    assert (code, err) == (0, "")
+    assert "WARNING" not in out and "Not created:" not in out
+    assert _bulk_creates(stack) == 1
+    assert len(stack.connections) == len(runs.stack.connections)
+
+
+def test_the_membership_read_holds_every_group_on_every_page():
+    """Nine groups and No Pool, read three a page (`small_catalog`): every
+    device's groups, No Pool included."""
+    stack = FakeStack()
+    devices = [stack._id() for _ in range(9)]
+    for i, device in enumerate(devices):
+        group = {"id": stack._id(), "devices": {device}, "permissions": set()}
+        stack.device_groups[f"Group {i}"] = group
+    stack.device_groups["No Pool"]["devices"].add(devices[8])
+    membership = cabling.device_group_membership(stack.client())
+    ids = {n: g["id"] for n, g in stack.device_groups.items()}
+    expected = {d: {ids[f"Group {i}"]} for i, d in enumerate(devices)}
+    expected[devices[8]].add(ids["No Pool"])
+    assert membership == expected
+    pages = [p for m, p in stack.requests if p == "/inventory/device-groups"]
+    assert len(pages) == 4
 
 
 def test_a_rejection_the_seed_did_not_predict_still_fails_the_rerun(runs, monkeypatch):
@@ -719,22 +903,48 @@ def test_the_fake_refuses_a_cross_group_row_only_while_the_boundary_is_on():
     a, b, c = (stack._id() for _ in range(3))
     stack.device_groups["Lab A"] = {"id": stack._id(), "devices": {a, c}, "permissions": set()}
     stack.device_groups["Lab B"] = {"id": stack._id(), "devices": {b}, "permissions": set()}
-    rows = [_row(a, "eth1", b, "eth1"), _row(a, "eth2", c, "eth2"), _row(a, "eth3", "x", "e")]
+    no_pool = stack.device_groups["No Pool"]["devices"]
+    no_pool.update({"np1", "np2"})
+    stack.device_groups["Lab B"]["devices"].add("np2")
+    rows = [
+        _row(a, "eth1", b, "eth1"),
+        _row(a, "eth2", c, "eth2"),
+        _row(a, "eth3", "x", "e"),
+        _row("np1", "eth1", "np2", "eth1"),
+        _row("np1", "eth2", b, "eth2"),
+    ]
     report = stack.client().post(f"{BASE}/cabling/connections/bulk", json={"items": rows}).json()
-    assert [r["status"] for r in report["rows"]] == ["rejected", "created", "created"]
+    assert [r["status"] for r in report["rows"]] == [
+        "rejected",
+        "created",
+        "created",
+        "created",
+        "rejected",
+    ]
     stack.enforce_device_group_boundaries = False
     report = stack.client().post(f"{BASE}/cabling/connections/bulk", json={"items": rows}).json()
     assert report["rejected"] == 0
 
 
 def test_boundary_refuses_mirrors_the_route_rule():
-    membership = {"a": {"g1"}, "b": {"g2"}, "c": {"g1", "g2"}}
+    membership = {
+        "a": {"g1"},
+        "b": {"g2"},
+        "c": {"g1", "g2"},
+        "pool-only": {"no-pool"},
+        "a-and-pool": {"g1", "no-pool"},
+        "b-and-pool": {"g2", "no-pool"},
+    }
     cases = {
         ("a", "b"): True,
         ("a", "c"): False,
         ("b", "c"): False,
         ("a", "ungrouped"): False,
         ("ungrouped", "b"): False,
+        # No Pool is a group like any other: sharing it is sharing a group.
+        ("a-and-pool", "b-and-pool"): False,
+        ("pool-only", "a-and-pool"): False,
+        ("pool-only", "b"): True,
     }
     for (x, y), refused in cases.items():
         assert cabling.boundary_refuses(_row(x, "p", y, "q"), membership) is refused, (x, y)
@@ -749,7 +959,7 @@ def test_boundary_refuses_mirrors_the_route_rule():
         ("devices in groups sharing none", cabling.NO_SHARED_GROUP),
     ],
 )
-def test_ensure_connection_sends_only_what_the_rules_allow(setup, outcome):
+def test_ensure_connection_sends_only_what_the_boundary_allows_on_free_ports(setup, outcome):
     stack = FakeStack()
     a, b = stack._id(), stack._id()
     if setup == "listed the other way round":

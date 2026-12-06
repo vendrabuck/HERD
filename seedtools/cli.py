@@ -40,11 +40,13 @@ failing the seed:
       fields (`acl_fixtures`);
     - the FRR and NOS lab driver packages missing from the checkout (nothing to
       upload; `drivers`);
-    - a planned connection, of a fabric or of an opt-in lab, one of whose ports
-      carries another connection, or whose devices are in device groups that
-      share none (`cabling`); a fabric prints one WARNING per class with its
-      count and reason, a lab cable one WARNING of its own, and the line after
-      `Done.` repeats the fabrics' counts.
+    - a planned connection, of a fabric or of an opt-in lab, that the seed does
+      not send: one whose devices are in device groups that share none (cabling's
+      device-group boundary refuses it), or one of whose ports carries a
+      connection outside the plan (the seed's own check; cabling does not refuse
+      a second connection on a port), in `cabling`; a fabric prints one WARNING
+      per class with its count and reason, a lab cable one WARNING of its own,
+      and the line after `Done.` repeats the fabrics' counts.
 """
 
 import argparse
@@ -408,8 +410,9 @@ def _run_full_phases(
     l2_ports = len(all_l2_ids) * L2_PORTS_TOTAL
 
     # Cabling connections (L1). One listing of the stack's connections serves
-    # both fabrics: each sends only its planned rows the listing lacks and the
-    # stack's rules allow (seedtools/cabling.py).
+    # both fabrics: each sends only its planned rows the listing lacks, those
+    # cabling's device-group boundary allows and whose ports carry no connection
+    # outside the plan (seedtools/cabling.py).
     times.lap("L1 Cabling Connections")
     print("\n--- L1 Cabling Connections ---")
     l1_rows = l1_connection_rows(pa_device_ids, client_device_ids, edge_switch_ids, hub_switch_ids)
@@ -628,7 +631,7 @@ def _run_full_phases(
     # Every count below is one the phases above confirmed: each returned only
     # once its rows were created or found (a failure raises before this line).
     # The connections are the planned ones that exist; a planned connection the
-    # stack's rules refuse is counted on the line after, with why.
+    # seed did not send is counted on the line after, with why.
     print(
         f"\nDone. {confirmed_users} users, {driver_count} drivers, "
         f"{template_count} templates, "

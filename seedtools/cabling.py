@@ -23,23 +23,29 @@ with the route and the status. A row the route rejects fails the seed too
 a rejected one means the stack and the plan disagree, and the run must say so
 rather than leave a fabric short.
 
-A fabric is complete when every planned row the stack's own rules allow
-exists (issue #1753). One listing of every connection (`StackCabling`, read once
-and shared by both fabrics) tells which planned rows exist, compared as unordered
-pairs of (device, port) ends, and only the others are considered. So a run
-stopped after some of a fabric's batches gets the rest on the next run, and a
-complete fabric gets no write. Two kinds of missing row are not sent, each
-counted, named in one WARNING line, and reported again under `Done.`:
+A fabric is complete when every planned row exists except the two kinds the
+seed does not send (issue #1753): a row cabling's device-group boundary refuses,
+and a row one of whose ports carries a connection outside the plan. So the rows
+it sends are the ones cabling's device-group boundary allows and whose ports
+carry no connection outside the plan. One listing of every connection
+(`StackCabling`, read once and shared by both fabrics) tells which planned rows
+exist, compared as unordered pairs of (device, port) ends, and only the others
+are considered. So a run stopped after some of a fabric's batches gets the rest
+on the next run, and a complete fabric gets no write. The two kinds of missing
+row not sent are each counted, named in one WARNING line, and reported again
+under `Done.`:
 
-- a row a port of which carries another connection (`PORT_IN_USE`): the cabling
-  routes do not refuse a second connection on a port, so sending it would cable a
-  second link beside one a user made in its place;
+- a row one of whose ports carries a connection outside the plan
+  (`PORT_IN_USE`): this is the seed's own choice, not a rule of the stack's.
+  The cabling routes do not refuse a second connection on a port, so sending it
+  would cable a second link beside one a user made in its place;
 - a row whose two devices are in device groups that share none
   (`NO_SHARED_GROUP`): cabling refuses it while its device-group boundary is on,
   the default. Most of the seed's own DUT-to-edge rows are such rows once its
   lab groups exist (the first run cables before it makes them), so a rerun
-  sending one a user deleted would otherwise fail. The seed reads the membership the boundary reads
-  (`device_group_membership`) only when a fabric has a row it might send.
+  sending one a user deleted would otherwise fail. The seed reads the
+  membership the boundary reads (`device_group_membership`) only when a fabric
+  has a row it might send.
 
 On a fresh stack the listing is one request; on a seeded one it is a page per
 500 connections.
@@ -84,7 +90,7 @@ def connection_key(row: dict) -> frozenset[tuple[str, str]]:
 
 # Why a planned connection was not sent. Each is printed in a WARNING line and
 # counted under `Done.`; neither fails the seed.
-PORT_IN_USE = "a port at one of its ends carries another connection"
+PORT_IN_USE = "a port at one of its ends carries a connection outside the plan"
 NO_SHARED_GROUP = (
     "its two devices are in device groups that share none, which cabling refuses "
     "while its device-group boundary is on (the default)"
@@ -138,9 +144,12 @@ def boundary_refuses(row: dict, membership: dict[str, set[str]]) -> bool:
 def ensure_connection(
     client: httpx.Client, device_a: str, port_a: str, device_b: str, port_b: str
 ) -> str:
-    """Make one connection exist where the stack's rules allow it.
+    """Make one connection exist unless the seed does not send it.
 
-    For the opt-in labs' single cables. Answers EXISTED when the connection is
+    For the opt-in labs' single cables. The seed sends it only when cabling's
+    device-group boundary allows it and neither of its ports carries another
+    connection (the seed's own check; cabling does not refuse a second
+    connection on a port). Answers EXISTED when the connection is
     listed, CREATED when it was created now, or the reason it was not sent
     (PORT_IN_USE, NO_SHARED_GROUP; see the module docstring), which the caller
     prints in a WARNING. One listing of each device's connections; only when the
@@ -355,8 +364,9 @@ def l2_connection_rows(
 def send_missing(
     client: httpx.Client, label: str, rows: list[dict], stack: StackCabling
 ) -> FabricResult:
-    """Send the planned `rows` the stack lacks and its rules allow (see the module
-    docstring); returns what was planned, created, and not sent.
+    """Send the planned `rows` the stack lacks, those cabling's device-group
+    boundary allows and whose ports carry no connection outside the plan (see the
+    module docstring); returns what was planned, created, and not sent.
 
     The device-group membership is read only when a missing row passed the port
     check, so a rerun on a complete fabric reads none. A row the route rejects
