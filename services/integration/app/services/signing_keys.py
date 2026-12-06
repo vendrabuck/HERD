@@ -24,8 +24,10 @@ own reveal routes return it, see below).
   not found"}` (OPS-SECRET-23); any other 404 (a secrets service that has no such
   route answers the framework's `Not Found`) is SigningKeyStoreError, so the
   subscription is never deleted while its key may still exist. A 409 whose detail is
-  `secret_in_use` (a hypervisor was pointed at the key before it was marked managed,
-  OPS-SECRET-13) is SigningKeyInUse; any other 409 (the secret is not managed by this
+  `secret_in_use` (a hypervisor references the key, OPS-SECRET-13: one pointed at it
+  before it was marked managed, by an older inventory during that upgrade, while an
+  older release ran after a downgrade, or by a row changed by hand) is
+  SigningKeyInUse; any other 409 (the secret is not managed by this
   service) is SigningKeyStoreError.
 
 The stored key is a managed secret: an admin sees it in the secrets service's list,
