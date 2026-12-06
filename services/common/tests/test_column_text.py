@@ -226,6 +226,24 @@ def test_an_extra_refuser_counts_as_a_refusal():
     assert request_text_fields(app, refusers=[_own_copy])["_OwnCopyBody.text"].refused
 
 
+class _Tuples(BaseModel):
+    names: tuple[ColumnText, ...] = ()
+    pair: tuple[str, int] = ("a", 1)
+
+
+def test_a_tuple_is_the_leaves_of_its_element_types_and_nothing_for_its_ellipsis():
+    app = FastAPI()
+
+    @app.post("/x")
+    def x(body: _Tuples) -> dict:
+        return {}
+
+    assert {key: (f.kind, f.refused) for key, f in request_text_fields(app).items()} == {
+        "_Tuples.names[]": ("str", True),
+        "_Tuples.pair[]": ("str", False),
+    }
+
+
 def test_one_parameter_name_on_two_routes_is_two_leaves_each_with_its_own_guard():
     app = FastAPI()
 
