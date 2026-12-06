@@ -21,6 +21,7 @@ from app.routers.drivers import router as drivers_router
 from app.routers.hypervisors import router as hypervisors_router
 from app.routers.ports import router as ports_router
 from app.routers.templates import router as templates_router
+from app.services.template_service import report_reserved_field_keys
 from app.storage import init_storage, shutdown_storage_executor
 
 setup_logging("inventory", level=settings.log_level)
@@ -59,6 +60,8 @@ async def lifespan(app: FastAPI):
         migrate=settings.db_migrate_on_start,
     )
     await _seed_no_pool()
+    # Names only, never fails startup (INV-TPL-5, issue #1785).
+    await report_reserved_field_keys(AsyncSessionLocal)
     init_storage()
 
     scheduler_task: asyncio.Task | None = None
