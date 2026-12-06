@@ -201,9 +201,7 @@ describe("ElementAttachDialog with an element type it does not know (issue #1784
   });
 
   it.each(["bogus_kind", ...INHERITED_MEMBER_NAMES])("element type %s shows the generic icon", (name) => {
-    const { container } = render(
-      <ElementAttachDialog {...baseProps({ elementType: name as (typeof NETWORK_ELEMENT_TYPES)[number]["type"] })} />,
-    );
+    const { container } = render(<ElementAttachDialog {...baseProps({ elementType: name })} />);
     expect(screen.getByText("Attach dut-01 to Mgmt VLAN")).toBeInTheDocument();
     expect(container.ownerDocument.querySelector("svg.lucide-shapes")).not.toBeNull();
   });

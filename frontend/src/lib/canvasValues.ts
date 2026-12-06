@@ -17,15 +17,23 @@ import type { XYPosition } from "@xyflow/react";
  * behind that check: no canvas the editor loads from cabling holds one.
  */
 
+/** True for an object that is not an array (null is not an object here). */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** True for a number that is not NaN or an infinity. */
+export function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
 /**
  * `value` itself when it is an object that is not an array, otherwise an empty
  * object: a `data`, `data.element`, or `data.device` that is null, absent, a
  * string, a number, a boolean, or an array reads as holding nothing.
  */
 export function canvasRecord(value: unknown): Readonly<Record<string, unknown>> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+  return isRecord(value) ? value : {};
 }
 
 /**
@@ -35,7 +43,7 @@ export function canvasRecord(value: unknown): Readonly<Record<string, unknown>> 
  */
 export function canvasText(value: unknown, fallback: string): string {
   if (typeof value === "string") return value;
-  if ((typeof value === "number" && Number.isFinite(value)) || typeof value === "boolean") return String(value);
+  if (isFiniteNumber(value) || typeof value === "boolean") return String(value);
   return fallback;
 }
 
@@ -56,7 +64,5 @@ export const UNKNOWN_TEMPLATE_LABEL = "Unknown template";
  */
 export function canvasPosition(value: unknown): XYPosition {
   const at = canvasRecord(value);
-  return typeof at.x === "number" && Number.isFinite(at.x) && typeof at.y === "number" && Number.isFinite(at.y)
-    ? (value as XYPosition)
-    : { x: 0, y: 0 };
+  return isFiniteNumber(at.x) && isFiniteNumber(at.y) ? (value as XYPosition) : { x: 0, y: 0 };
 }

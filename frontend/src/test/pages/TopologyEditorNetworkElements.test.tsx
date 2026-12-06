@@ -431,12 +431,12 @@ describe("TopologyEditorPage stored node and edge types it does not register (is
 // at React Flow's top-level node and line fields. The canvas below holds those,
 // and also a wrong type at a part cabling names (an object as a label or a
 // name), which cabling refuses on write and on read, to pin the second line
-// behind its check. The page loads such a canvas, names each node as the canvas draws it (the accessible
-// name React Flow puts on the node, built by nodeDisplayName), hands React Flow
-// a label its own node can draw, opens the attach dialog with those names, and
-// saves every stored node and line back unchanged. The drawing of each part,
-// through the real React Flow, is pinned in
-// test/components/unknownCanvasTypes.test.tsx.
+// behind its check. The page loads such a canvas, names each node as the
+// canvas draws it (the accessible name React Flow puts on the node, built by
+// nodeDisplayName), hands React Flow a label its own node can draw, opens the
+// attach and wiring dialogs with those names, and saves every stored node and
+// line back unchanged. The drawing of each part, through the real React Flow,
+// is pinned in test/components/unknownCanvasTypes.test.tsx.
 describe("TopologyEditorPage stored nodes and lines of any shape (issue #1784)", () => {
   function storedCanvas() {
     const at = (i: number) => ({ x: 0, y: 60 * i });

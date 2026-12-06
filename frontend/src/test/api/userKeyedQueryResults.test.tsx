@@ -16,9 +16,10 @@ import { INHERITED_MEMBER_NAMES, ownEntries } from "../inheritedMemberNames";
 
 // Issue #1778: every query result that carries an object whose keys a user
 // chose keeps each entry as the server returned it, through a refetch that
-// changes it, whatever the key is named. The structural sharing that once
-// dropped an own `__proto__` entry is the client's (createQueryClient), so it
-// is the same for every query; the rows below are the reads whose data holds
+// changes it, whatever the key is named. The structural sharing, which keeps
+// an own `__proto__` entry the library's would drop, is the client's
+// (createQueryClient), so it is the same for every query; the rows below are
+// the reads whose data holds
 // such an object: a device's or port's template field data (the device detail,
 // list, and batch reads, and the port list), a device config version's
 // config, and the free-form `attrs` of a network element in a canvas (a
