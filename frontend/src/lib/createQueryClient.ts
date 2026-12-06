@@ -35,12 +35,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * It is `replaceEqualDeep` from `@tanstack/query-core` with two differences,
  * both about a key named like a member every object inherits:
  *
- * - it writes each entry of a copied object with `Object.defineProperty`, not
- *   by assignment, so an own `__proto__` entry (which `JSON.parse` makes from
- *   a response) stays an entry; assigning it would set the copy's prototype
- *   and store nothing, and a value saved under a template field keyed
- *   `__proto__` would vanish from the cache on the first refetch that
- *   changed the object;
+ * - it writes an entry keyed `__proto__` into a copied object with
+ *   `Object.defineProperty` (writable, enumerable, configurable, as an
+ *   assigned entry is), not by assignment, so an own `__proto__` entry (which
+ *   `JSON.parse` makes from a response) stays an entry; assigning it would
+ *   set the copy's prototype and store nothing, and a value saved under a
+ *   template field keyed `__proto__` would vanish from the cache on the first
+ *   refetch that changed the object. That one key is special because
+ *   `__proto__` is the only accessor `Object.prototype` holds: assigning any
+ *   other name, the other inherited member names included, to a fresh `{}`
+ *   makes an own enumerable data entry, so every other key is assigned as
+ *   the library assigns it (`src/test/lib/createQueryClient.test.ts` checks
+ *   that on every name the engine's `Object.prototype` holds);
  * - it reads `previous` by own entries only, so a key `previous` does not
  *   hold compares as absent, not as the inherited member (for `__proto__`,
  *   the library compared `Object.prototype`, found it "equal" to an empty
@@ -63,9 +69,16 @@ export function shareUnchangedOwnEntries(previous: unknown, next: unknown, depth
   const nextKeys: PropertyKey[] = array ? [] : Object.keys(curr);
   const nextSize = array ? (next as unknown[]).length : nextKeys.length;
   const copy: Record<PropertyKey, unknown> = array ? (new Array(nextSize) as unknown as Record<number, unknown>) : {};
+  // Only `__proto__` needs defining: it is the one accessor on
+  // `Object.prototype`, so it is the one key whose assignment to a fresh `{}`
+  // does not make an own entry. Assigning every other key is the library's
+  // write and costs no more than it does.
   const put = (key: PropertyKey, value: unknown) => {
-    if (array) copy[key as number] = value;
-    else Object.defineProperty(copy, key, { value, writable: true, enumerable: true, configurable: true });
+    if (key === "__proto__") {
+      Object.defineProperty(copy, key, { value, writable: true, enumerable: true, configurable: true });
+    } else {
+      copy[key] = value;
+    }
   };
 
   let equalItems = 0;
@@ -101,10 +114,22 @@ export function shareUnchangedOwnEntries(previous: unknown, next: unknown, depth
  * structure with `shareUnchangedOwnEntries`. A `structuralSharing` the caller
  * passes in the query defaults is replaced, never kept: a client that shares
  * with the library's own function would drop an own `__proto__` entry again.
- * Every other option passes through as given. `src/test/lib/createQueryClient.test.ts`
- * fails on a `new QueryClient(`, the word `structuralSharing`, or a
- * `setQueryDefaults(` or `setDefaultOptions(` call in any file under `src/`
- * but this one and the test itself.
+ * Every other option passes through as given.
+ *
+ * `src/test/lib/createQueryClient.test.ts` reads every file under `src/` but
+ * this one and the test itself as text, comments included, and fails on any
+ * of three things:
+ * - a construction: the word `new`, then whitespace or `(`, then any dotted
+ *   qualifiers, then the whole name `QueryClient` (`new QueryClient(`,
+ *   `new QueryClient;`, `new RQ.QueryClient(`, `new (QueryClient)(`);
+ * - the word `structuralSharing`;
+ * - a method call of `setQueryDefaults` or `setDefaultOptions` by name after
+ *   a `.` (`client.setQueryDefaults(`, `client?.setDefaultOptions(`).
+ *
+ * It does not catch an alias of the class (`const C = QueryClient; new C()`),
+ * a parenthesized expression that does not start with the name
+ * (`new (0, QueryClient)(`), `Reflect.construct`, or a setter called without
+ * a `.` before its name (destructured, or `client["setDefaultOptions"](`).
  */
 export function createQueryClient(config: QueryClientConfig = {}): QueryClient {
   return new QueryClient({

@@ -12,7 +12,7 @@
 //   installs it (a source scan), and the real client keeps such an entry
 //   through a refetch and a `setQueryData`.
 import { describe, expect, it } from "vitest";
-import { QueryClient, replaceEqualDeep } from "@tanstack/react-query";
+import { MutationCache, QueryCache, QueryClient, replaceEqualDeep } from "@tanstack/react-query";
 import { createQueryClient, shareUnchangedOwnEntries } from "@/lib/createQueryClient";
 import { queryClient as appQueryClient } from "@/queryClient";
 import { INHERITED_MEMBER_NAMES, ownEntries } from "../inheritedMemberNames";
@@ -21,11 +21,18 @@ const hasOwn = (o: object, key: PropertyKey) => Object.prototype.hasOwnProperty.
 const own = (o: unknown, key: PropertyKey): unknown =>
   o !== null && typeof o === "object" && hasOwn(o, key) ? (o as Record<PropertyKey, unknown>)[key] : undefined;
 
+/** The flags of an own entry: what an assigned entry and a defined one could differ in. */
+function flags(o: object, key: PropertyKey) {
+  const d = Object.getOwnPropertyDescriptor(o, key);
+  return d && { writable: d.writable, enumerable: d.enumerable, configurable: d.configurable, accessor: "get" in d || "set" in d };
+}
+
 /**
  * Whether two results of sharing `prev` into `next` are the same: equal
- * values, the same own keys in the same order, the same prototypes, and at
- * every position the same answer to "is this `prev`'s node, `next`'s node, or
- * a new one".
+ * values, the same own keys in the same order with the same property flags
+ * (writable, enumerable, configurable, data or accessor), the same
+ * prototypes, and at every position the same answer to "is this `prev`'s
+ * node, `next`'s node, or a new one".
  */
 function sameSharing(x: unknown, y: unknown, prev: unknown, next: unknown): boolean {
   if (x === prev || y === prev) return x === y;
@@ -36,6 +43,7 @@ function sameSharing(x: unknown, y: unknown, prev: unknown, next: unknown): bool
   const xKeys = Reflect.ownKeys(x);
   const yKeys = Reflect.ownKeys(y);
   if (xKeys.length !== yKeys.length || xKeys.some((k, i) => k !== yKeys[i])) return false;
+  if (xKeys.some((k) => JSON.stringify(flags(x, k)) !== JSON.stringify(flags(y, k)))) return false;
   if (Array.isArray(x) && (x as unknown[]).length !== (y as unknown[]).length) return false;
   return xKeys.every((k) =>
     k === "length" && Array.isArray(x)
@@ -166,6 +174,10 @@ describe("shareUnchangedOwnEntries agrees with the library on ordinary data", ()
     ["null-prototype objects", Object.assign(Object.create(null), { a: { b: 1 } }), Object.assign(Object.create(null), { a: { b: 1 } })],
     ["dates", { d: new Date(1) }, { d: new Date(1) }],
     ["class instances", { i: new Instance(1) }, { i: new Instance(1) }],
+    // Inherits Object's constructor through an arbitrary prototype: only the
+    // prototype check tells it from a plain object.
+    ["objects with an arbitrary prototype", Object.assign(Object.create({}), { a: 1 }), Object.assign(Object.create({}), { a: 1 })],
+    ["nested objects with an arbitrary prototype", { o: Object.assign(Object.create({}), { a: 1 }) }, { o: Object.assign(Object.create({}), { a: 1 }) }],
     ["arrays with holes", { h: holey() }, { h: holey() }],
     ["nested arrays", [[1, [2]], [3]], [[1, [2]], [4]]],
   ];
@@ -211,7 +223,12 @@ describe("shareUnchangedOwnEntries keeps entries keyed like inherited members", 
 
     const shared = shareUnchangedOwnEntries(prev, next) as Record<string, unknown>;
     expect(Object.keys(shared)).toEqual(["__proto__", "hostname"]);
-    expect(Object.getOwnPropertyDescriptor(shared, "__proto__")?.value).toBe("x");
+    expect(Object.getOwnPropertyDescriptor(shared, "__proto__")).toEqual({
+      value: "x",
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
     expect(shared.hostname).toBe("r2");
     expect(Object.getPrototypeOf(shared)).toBe(Object.prototype);
   });
@@ -252,6 +269,15 @@ describe("shareUnchangedOwnEntries keeps entries keyed like inherited members", 
       const shared = shareUnchangedOwnEntries(prev, next) as Record<string, unknown>;
       expect(Object.keys(shared)).toEqual([name, "sibling"]);
       expect(Object.getOwnPropertyDescriptor(shared, name)?.value).toEqual(stored);
+      // The copied entry is an ordinary data entry, as JSON.parse makes it:
+      // a later write, delete, or spread treats it like any other key.
+      expect(Object.getOwnPropertyDescriptor(shared, name)).toEqual({
+        value: own(next, name),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect(Object.getOwnPropertyDescriptor(shared, name)).toEqual(Object.getOwnPropertyDescriptor(next, name));
       expect(Object.getPrototypeOf(shared)).toBe(Object.prototype);
       // An unchanged object under the key keeps its identity.
       if (typeof stored === "object") expect(Object.getOwnPropertyDescriptor(shared, name)?.value).toBe(own(prev, name));
@@ -280,6 +306,33 @@ describe("shareUnchangedOwnEntries keeps entries keyed like inherited members", 
     expect(Object.keys(shared.device.field_data)).toEqual([...INHERITED_MEMBER_NAMES]);
   });
 
+  it("defines only __proto__ because every other inherited name assigns as an own entry", () => {
+    // Why the function assigns every key but `__proto__`: on a fresh `{}`,
+    // assigning each other name Object.prototype holds makes an own,
+    // enumerable, writable, configurable data entry. If a runtime ever adds
+    // another accessor to Object.prototype, this names it.
+    const notOwnEntries = INHERITED_MEMBER_NAMES.filter((name) => name !== "__proto__").filter((name) => {
+      const fresh: Record<string, unknown> = {};
+      fresh[name] = "v";
+      const d = Object.getOwnPropertyDescriptor(fresh, name);
+      return !(
+        d &&
+        d.value === "v" &&
+        d.writable === true &&
+        d.enumerable === true &&
+        d.configurable === true &&
+        Object.keys(fresh).length === 1 &&
+        Object.getPrototypeOf(fresh) === Object.prototype
+      );
+    });
+    expect(notOwnEntries).toEqual([]);
+    // And `__proto__` is the one that does not: assigning it sets the prototype.
+    const fresh: Record<string, unknown> = {};
+    fresh["__proto__"] = { a: 1 };
+    expect(Object.keys(fresh)).toEqual([]);
+    expect(INHERITED_MEMBER_NAMES).toContain("__proto__");
+  });
+
   it("answers equal data with the previous object itself, inherited names included", () => {
     const prev = ownEntries(INHERITED_MEMBER_NAMES, (name) => [name]);
     const next = ownEntries(INHERITED_MEMBER_NAMES, (name) => [name]);
@@ -305,6 +358,39 @@ describe("createQueryClient", () => {
       const client = createQueryClient({ defaultOptions: { queries: { structuralSharing } } });
       expect(client.getDefaultOptions().queries?.structuralSharing).toBe(shareUnchangedOwnEntries);
     }
+  });
+
+  it("passes every other option through as given, while a caller's structuralSharing still loses", async () => {
+    const queryCache = new QueryCache();
+    const mutationCache = new MutationCache();
+    const callersSharing = (_a: unknown, b: unknown) => b;
+    const client = createQueryClient({
+      queryCache,
+      mutationCache,
+      defaultOptions: {
+        queries: { staleTime: 12_345, retry: false, structuralSharing: callersSharing },
+        mutations: { retry: 3 },
+      },
+    });
+
+    expect(client.getQueryCache()).toBe(queryCache);
+    expect(client.getMutationCache()).toBe(mutationCache);
+
+    // A query the client runs lands in the caller's cache with the caller's defaults.
+    await client.fetchQuery({ queryKey: ["k"], queryFn: () => Promise.resolve({ a: 1 }) });
+    const query = queryCache.find({ queryKey: ["k"] });
+    expect(query).toBeDefined();
+    // `staleTime` is an observer option the query keeps from the defaults; QueryOptions does not type it.
+    expect((query?.options as { staleTime?: unknown } | undefined)?.staleTime).toBe(12_345);
+    expect(query?.options.retry).toBe(false);
+    expect(query?.options.structuralSharing).toBe(shareUnchangedOwnEntries);
+
+    // A mutation the client runs lands in the caller's mutation cache with its defaults.
+    await client.getMutationCache().build(client, { mutationFn: () => Promise.resolve("done") }).execute(undefined);
+    const [mutation] = mutationCache.getAll();
+    expect(mutation.options.retry).toBe(3);
+    expect(mutation.state.data).toBe("done");
+    client.clear();
   });
 
   it("is how the app's own client is made", () => {
@@ -360,9 +446,16 @@ const sources = import.meta.glob<string>(["/src/**/*.ts", "/src/**/*.tsx"], {
 });
 
 describe("no QueryClient escapes createQueryClient", () => {
-  const construction = /new\s+QueryClient\s*\(/;
+  // The word `new`, then whitespace or an opening parenthesis, then any number
+  // of dotted qualifiers (a namespace import, `RQ.`), then the whole name
+  // `QueryClient`: `new QueryClient(`, `new QueryClient;`,
+  // `new RQ.QueryClient(`, `new (QueryClient)(`. Not an alias
+  // (`const C = QueryClient; new C()`), a parenthesized expression that does
+  // not start with the name (`new (0, QueryClient)(`), or `Reflect.construct`.
+  const construction = /\bnew(?:\s+|\s*\(\s*)(?:[A-Za-z_$][\w$]*\s*\.\s*)*QueryClient(?![\w$])/;
   const sharingOption = /structuralSharing/;
-  const defaultsWrite = /set(Query)?Defaults?(Options)?\s*\(/;
+  // A method call of either setter by name, after a `.` (or `?.`).
+  const defaultsWrite = /\.\s*(?:setQueryDefaults|setDefaultOptions)\s*\(/;
   const factory = "/src/lib/createQueryClient.ts";
   // This file names all three on purpose; Vite leaves the importing file out
   // of its own glob, so the scan never reads it.
@@ -378,14 +471,62 @@ describe("no QueryClient escapes createQueryClient", () => {
     expect(sharingOption.test(sources[factory])).toBe(true);
   });
 
-  it("the patterns match the forms they guard against", () => {
-    expect(construction.test("const c = new QueryClient({})")).toBe(true);
-    expect(construction.test("new  QueryClient ()")).toBe(true);
-    expect(construction.test("createQueryClient({})")).toBe(false);
+  it.each([
+    "const c = new QueryClient({})",
+    "new  QueryClient ()",
+    "new\n  QueryClient({",
+    "const c = new QueryClient;",
+    "new RQ.QueryClient()",
+    "new RQ . QueryClient ({})",
+    "new tanstack.reactQuery.QueryClient()",
+    "new (QueryClient)()",
+    "new(QueryClient)()",
+    "new ( RQ.QueryClient )({})",
+    "new (QueryClient as typeof X)()",
+  ])("the construction pattern catches %j", (text) => {
+    expect(construction.test(text)).toBe(true);
+  });
+
+  it.each([
+    // The factory and other names that merely contain the class name.
+    "createQueryClient({})",
+    "new createQueryClient()",
+    "new QueryClientProvider({})",
+    "newQueryClient()",
+    "renew QueryClient()",
+    "const client: QueryClient = createQueryClient();",
+    // Forms the scan does not reach, named so the docs can say so.
+    "const C = QueryClient; new C()",
+    "new (0, QueryClient)()",
+    "Reflect.construct(QueryClient, [])",
+  ])("the construction pattern does not catch %j", (text) => {
+    expect(construction.test(text)).toBe(false);
+  });
+
+  it.each([
+    "client.setQueryDefaults(key, {})",
+    "client.setDefaultOptions({})",
+    "client?.setDefaultOptions({})",
+    "queryClient\n  .setQueryDefaults (key, {})",
+  ])("the setter pattern catches %j", (text) => {
+    expect(defaultsWrite.test(text)).toBe(true);
+  });
+
+  it.each([
+    "client.setQueryData(key, v)",
+    "form.setDefaults(values)",
+    "setDefault(1)",
+    "settings.setDefaultOptionsFor(x)",
+    "client.setQueryDefaultsLater(x)",
+    // Forms the scan does not reach, named so the docs can say so.
+    "const { setQueryDefaults } = client; setQueryDefaults(key, {})",
+    'client["setDefaultOptions"]({})',
+  ])("the setter pattern does not catch %j", (text) => {
+    expect(defaultsWrite.test(text)).toBe(false);
+  });
+
+  it("the option pattern catches the option's name", () => {
     expect(sharingOption.test("useQuery({ structuralSharing: false })")).toBe(true);
-    expect(defaultsWrite.test("client.setQueryDefaults(key, {})")).toBe(true);
-    expect(defaultsWrite.test("client.setDefaultOptions({})")).toBe(true);
-    expect(defaultsWrite.test("client.setQueryData(key, v)")).toBe(false);
   });
 
   it("no file but the factory constructs a QueryClient, sets structural sharing, or rewrites the defaults", () => {
