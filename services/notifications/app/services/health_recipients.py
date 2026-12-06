@@ -21,6 +21,11 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Seconds each lookup may take, per phase; kept at their own values (issue #1346:
+# only the calls that took 10 seconds read an upstream timeout setting).
+ADMIN_LIST_TIMEOUT_SECONDS = 5.0
+HOLDERS_FETCH_TIMEOUT_SECONDS = 5.0
+
 
 class AdminListClient:
     """TTL-cached fetcher for the list of admin user-ids.
@@ -69,7 +74,7 @@ class AdminListClient:
                 self._base_url,
                 "GET",
                 "/internal/admins",
-                timeout=5.0,
+                timeout=ADMIN_LIST_TIMEOUT_SECONDS,
                 auth=InternalTokenAuth(token=self._token),
             )
         except httpx.HTTPError:
@@ -123,15 +128,15 @@ async def _fetch_active_reservation_holders(device_id: uuid.UUID) -> list[uuid.U
             extra={"action": "holders_fetch_no_token"},
         )
         return []
-    url = f"{settings.reservations_service_url.rstrip('/')}/internal/active-users"
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(
-                url,
-                params={"device_id": str(device_id)},
-                headers={"X-Internal-Token": settings.internal_api_token},
-                timeout=5.0,
-            )
+        resp = await call_service(
+            settings.reservations_service_url.rstrip("/"),
+            "GET",
+            "/internal/active-users",
+            params={"device_id": str(device_id)},
+            timeout=HOLDERS_FETCH_TIMEOUT_SECONDS,
+            auth=InternalTokenAuth(token=settings.internal_api_token),
+        )
     except httpx.HTTPError:
         logger.warning(
             "Failed to fetch reservation holders from reservations; returning empty",

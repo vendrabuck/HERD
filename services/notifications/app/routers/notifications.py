@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import caller_id as _caller_id
 from herd_common.auth import log_unusable_key, make_auth_dependencies
+from herd_common.internal_client import ForwardedAuth, call_service
 from herd_common.jwt_codec import decode_access_token
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -64,8 +65,8 @@ router = APIRouter(tags=["notifications"])
 PREFERENCES_TOO_LARGE_DETAIL = "The merged notification preferences are too large to store"
 
 
-def _auth_header(credentials: HTTPAuthorizationCredentials) -> dict[str, str]:
-    return {"Authorization": f"Bearer {credentials.credentials}"}
+def _forwarded_auth(credentials: HTTPAuthorizationCredentials) -> ForwardedAuth:
+    return ForwardedAuth(authorization=f"Bearer {credentials.credentials}")
 
 
 @router.get("/notifications", response_model=NotificationList)
@@ -147,16 +148,16 @@ async def put_preferences(
     new_channels = body.channels if body.channels is not None else current.channels
     merged = NotificationPreferences(channels=new_channels, events=new_events)
 
-    url = f"{settings.user_profile_service_url.rstrip('/')}/preferences"
     payload_body = {"extras": {"notifications": merged.model_dump(mode="json")}}
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.patch(
-                url,
-                headers=_auth_header(credentials),
-                json=payload_body,
-                timeout=10.0,
-            )
+        resp = await call_service(
+            settings.user_profile_service_url.rstrip("/"),
+            "PATCH",
+            "/preferences",
+            json_body=payload_body,
+            timeout=settings.user_profile_timeout_seconds,
+            auth=_forwarded_auth(credentials),
+        )
     except httpx.HTTPError as exc:
         logger.warning("Failed to write preferences", exc_info=True)
         raise HTTPException(status_code=503, detail="user-profile unreachable") from exc
@@ -177,10 +178,14 @@ async def put_preferences(
 async def _fetch_prefs_via_jwt(
     credentials: HTTPAuthorizationCredentials,
 ) -> NotificationPreferences:
-    url = f"{settings.user_profile_service_url.rstrip('/')}/preferences"
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(url, headers=_auth_header(credentials), timeout=10.0)
+        resp = await call_service(
+            settings.user_profile_service_url.rstrip("/"),
+            "GET",
+            "/preferences",
+            timeout=settings.user_profile_timeout_seconds,
+            auth=_forwarded_auth(credentials),
+        )
     except httpx.HTTPError as exc:
         logger.warning("Failed to read preferences", exc_info=True)
         raise HTTPException(status_code=503, detail="user-profile unreachable") from exc

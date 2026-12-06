@@ -38,12 +38,16 @@ import uuid
 
 import httpx
 from fastapi import HTTPException
+from herd_common.internal_client import InternalTokenAuth, call_service
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
 UPSTREAM_ERROR_DETAIL = "inventory service returned an error while checking secret references"
+# Seconds the reverse lookup may take, per phase; kept at its own value rather than
+# a setting (issue #1346: only the calls that took 10 seconds read one).
+INVENTORY_TIMEOUT_SECONDS = 5.0
 
 
 async def find_hypervisors_referencing_secret(secret_id: uuid.UUID) -> list[dict]:
@@ -52,13 +56,23 @@ async def find_hypervisors_referencing_secret(secret_id: uuid.UUID) -> list[dict
     Calls inventory's by-secret internal endpoint with X-Internal-Token.
     Raises HTTPException(503) on a transport error, a non-200 response, or a
     200 whose body is not a JSON list of objects, instead of failing open;
-    see the module docstring for why.
+    see the module docstring for why. With INTERNAL_API_TOKEN unset it raises
+    the non-200 answer's 503 without calling inventory, whose internal route
+    refuses an empty token.
     """
-    url = f"{settings.inventory_service_url.rstrip('/')}/hypervisors/by-secret/{secret_id}/internal"
-    headers = {"X-Internal-Token": settings.internal_api_token}
+    if not settings.internal_api_token:
+        # Every internal route refuses an empty token (403), which this guard
+        # answers with its 503 below; call_service refuses to send one at all.
+        logger.error("INTERNAL_API_TOKEN unset while checking secret references")
+        raise HTTPException(status_code=503, detail=UPSTREAM_ERROR_DETAIL)
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(url, headers=headers)
+        resp = await call_service(
+            settings.inventory_service_url.rstrip("/"),
+            "GET",
+            f"/hypervisors/by-secret/{secret_id}/internal",
+            timeout=INVENTORY_TIMEOUT_SECONDS,
+            auth=InternalTokenAuth(token=settings.internal_api_token),
+        )
     except httpx.HTTPError as exc:
         logger.error(
             "inventory service unreachable while checking secret references: %s",

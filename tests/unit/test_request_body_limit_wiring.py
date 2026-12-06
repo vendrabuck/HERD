@@ -522,7 +522,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     (
         "services/integration/app/routers/reservations.py",
         "_forward",
-        'request METHOD f"{settings.reservations_service_url}{path}"',
+        "call_service METHOD path",
     ): ("transport", "the /api/v1 facade's forwarder; its callers are classified"),
     ("services/integration/app/routers/reservations.py", "create_reservation", "_forward POST /"): (
         "envelope",
@@ -558,7 +558,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     (
         "services/notifications/app/routers/notifications.py",
         "put_preferences",
-        'patch PATCH f"{settings.user_profile_service_url.rstrip("/")}/preferences"',
+        "call_service PATCH /preferences",
     ): (
         "envelope",
         [

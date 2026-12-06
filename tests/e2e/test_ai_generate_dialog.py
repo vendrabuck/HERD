@@ -120,11 +120,10 @@ def test_ai_generate_button_disabled_when_prompt_empty(logged_in_browser, base_u
 def test_ai_dialog_closes_via_escape(logged_in_browser, base_url, ai_topology):
     """Pressing Escape dismisses the AI dialog.
 
-    The dialog is a native <dialog> opened with showModal(); the component
-    installs a 'cancel' event handler that maps Escape to onClose. WebDriver
-    clicks on buttons inside the top-layer dialog do not reliably propagate to
-    React in Chrome 147, so we use the keyboard escape instead, which is the
-    documented native behaviour of the underlying <dialog> element.
+    The dialog is a native <dialog> opened with showModal(); the shared Modal
+    maps Escape to onClose on keydown (useModalDialog). WebDriver clicks on
+    buttons inside the top-layer dialog do not reliably propagate to React in
+    Chrome 147, so we use the keyboard escape instead.
     """
     from selenium.webdriver.common.keys import Keys
 

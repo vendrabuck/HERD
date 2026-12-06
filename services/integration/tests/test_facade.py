@@ -1,11 +1,13 @@
 """Facade unit tests.
 
-The reservations upstream is mocked: app.routers.reservations.AsyncClient is
-monkeypatched with a fake client driven by a per-test handler, so no real network is
-touched. The handler also captures the forwarded request so we can assert that the
-caller's Authorization header and the translated body reach the upstream. The facade
-imports AsyncClient by name, so patching it does not clobber the real httpx.AsyncClient
-the test itself uses to drive the ASGI app.
+The reservations upstream is mocked at the transport: every test runs inside the
+service's pooled client (`internal_client_lifespan`, issue #1346) opened on an
+`httpx.MockTransport` that hands each request to a per-test handler, so the real
+`call_service` builds every forwarded request and no real network is touched. The
+handler also captures the forwarded request (method, URL without its query, headers,
+JSON body, query parameters as sent) so we can assert that the caller's Authorization
+header and the translated body reach the upstream. The test's own client drives the
+ASGI app directly and is not routed through the pooled client.
 """
 
 import json
@@ -17,6 +19,7 @@ import jwt
 import pytest
 from app.main import app
 from app.routers import reservations as facade
+from herd_common.internal_client import internal_client_lifespan
 from herd_common.validation_errors import STRING_UNICODE_MSG
 from httpx import ASGITransport, AsyncClient
 
@@ -55,29 +58,45 @@ def _sample_internal(reservation_id: str | None = None) -> dict:
     }
 
 
+# The handler `_install_handler` set for the running test.
+_HANDLER: dict = {}
+
+
+@pytest.fixture(autouse=True)
+async def _reservations_upstream():
+    """Open the pooled client on a transport that answers as reservations."""
+
+    def _dispatch(request: httpx.Request) -> httpx.Response:
+        handler = _HANDLER.get("fn")
+        assert handler is not None, "the test installed no reservations handler"
+        captured = {
+            "method": request.method,
+            "url": str(request.url.copy_with(query=None)),
+            "headers": request.headers,
+            "json": json.loads(request.content) if request.content else None,
+            "params": dict(request.url.params),
+        }
+        CAPTURED.clear()
+        CAPTURED.update(captured)
+        return handler(
+            captured["method"],
+            captured["url"],
+            captured["headers"],
+            captured["json"],
+            captured["params"],
+        )
+
+    async with internal_client_lifespan(transport=httpx.MockTransport(_dispatch)):
+        yield
+
+
 def _install_handler(monkeypatch, handler):
-    """Replace the router's AsyncClient with a fake driven by `handler`.
+    """Answer the test's forwarded requests with `handler`.
 
     `handler(method, url, headers, json, params)` returns an httpx.Response or raises
     an httpx.RequestError (to simulate an unreachable upstream).
     """
-
-    class _FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def request(self, method, url, headers=None, json=None, params=None):
-            CAPTURED.clear()
-            CAPTURED.update(method=method, url=url, headers=headers, json=json, params=params)
-            return handler(method, url, headers, json, params)
-
-    monkeypatch.setattr(facade, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setitem(_HANDLER, "fn", handler)
 
 
 def _client() -> AsyncClient:
@@ -353,7 +372,7 @@ async def test_list_does_not_pass_through_internal_filters(monkeypatch):
         )
 
     assert resp.status_code == 200
-    assert CAPTURED["params"] == {"skip": 5, "limit": 10}
+    assert CAPTURED["params"] == {"skip": "5", "limit": "10"}
     v1_keys = (
         "id",
         "status",
@@ -536,15 +555,55 @@ async def test_upstream_error_is_propagated(monkeypatch, upstream_status):
     assert resp.json()["detail"] == "upstream says no"
 
 
-async def test_upstream_unreachable_is_503(monkeypatch):
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectError("connection refused"),
+        httpx.ReadTimeout("reservations slow"),
+        httpx.PoolTimeout("no pooled connection free"),
+    ],
+    ids=["connect-error", "read-timeout", "pool-timeout"],
+)
+async def test_upstream_unreachable_is_503(monkeypatch, exc):
+    """INTEG-FACADE-14: a transport error or a timeout, a wait for a pooled
+    connection past it included (issue #1346), is 503."""
+
     def handler(method, url, headers, json, params):
-        raise httpx.ConnectError("connection refused")
+        raise exc
 
     _install_handler(monkeypatch, handler)
     async with _client() as c:
         resp = await c.get(f"/reservations/{uuid.uuid4()}", headers=_auth(_token()))
 
     assert resp.status_code == 503
+    assert resp.json() == {"detail": "Reservations service unavailable"}
+
+
+async def test_every_forward_takes_its_timeout_from_reservations_timeout_seconds(monkeypatch):
+    """Issue #1346: RESERVATIONS_TIMEOUT_SECONDS (default 10, the facade's former
+    UPSTREAM_TIMEOUT) bounds every phase of a forward."""
+    assert type(facade.settings).model_fields["reservations_timeout_seconds"].default == 10.0
+    timeouts = []
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(200, json=_sample_internal())
+
+    _install_handler(monkeypatch, handler)
+    for seconds in (10.0, 3.5):
+        monkeypatch.setattr(facade.settings, "reservations_timeout_seconds", seconds)
+
+        def _record(request: httpx.Request) -> httpx.Response:
+            timeouts.append(request.extensions["timeout"])
+            return handler(request.method, str(request.url), request.headers, None, {})
+
+        async with internal_client_lifespan(transport=httpx.MockTransport(_record)):
+            async with _client() as c:
+                resp = await c.get(f"/reservations/{uuid.uuid4()}", headers=_auth(_token()))
+        assert resp.status_code == 200
+    assert timeouts == [
+        dict.fromkeys(("connect", "read", "write", "pool"), 10.0),
+        dict.fromkeys(("connect", "read", "write", "pool"), 3.5),
+    ]
 
 
 # --- reservation id path segment (issue #1105) --------------------------------

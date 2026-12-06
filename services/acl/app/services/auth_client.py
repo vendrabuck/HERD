@@ -2,6 +2,9 @@ import logging
 import uuid
 
 import httpx
+from herd_common.internal_client import ForwardedAuth, InternalTokenAuth, call_service
+
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -9,15 +12,18 @@ logger = logging.getLogger(__name__)
 async def fetch_user_groups(
     auth_service_url: str, user_id: uuid.UUID, token: str
 ) -> list[uuid.UUID]:
-    """Fetch group IDs that a user belongs to from the auth service."""
-    url = f"{auth_service_url}/groups/user/{user_id}"
+    """Fetch group IDs that a user belongs to from the auth service.
+
+    Forwards the caller's JWT; bounded by AUTH_TIMEOUT_SECONDS.
+    """
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=10.0,
-            )
+        resp = await call_service(
+            auth_service_url,
+            "GET",
+            f"/groups/user/{user_id}",
+            timeout=settings.auth_timeout_seconds,
+            auth=ForwardedAuth(authorization=f"Bearer {token}"),
+        )
         if resp.status_code == 200:
             groups = resp.json()
             return [uuid.UUID(g["id"]) for g in groups]
@@ -52,14 +58,14 @@ async def fetch_user_groups_internal(
     """
     if not internal_token:
         return []
-    url = f"{auth_service_url}/internal/users/{user_id}/groups"
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(
-                url,
-                headers={"X-Internal-Token": internal_token},
-                timeout=10.0,
-            )
+        resp = await call_service(
+            auth_service_url,
+            "GET",
+            f"/internal/users/{user_id}/groups",
+            timeout=settings.auth_timeout_seconds,
+            auth=InternalTokenAuth(token=internal_token),
+        )
         if resp.status_code == 200:
             groups = resp.json()
             return [uuid.UUID(g["id"]) for g in groups]

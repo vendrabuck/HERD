@@ -8,7 +8,9 @@ driver child process:
    driver still receives them via the context temp file.
 2. POSIX resource limits (RLIMIT_AS, RLIMIT_CPU) are applied by the child
    wrapper (_runner.py) before it imports any driver code, so a driver that
-   exhausts memory or CPU is killed rather than taking down the host. These
+   exhausts memory or CPU is killed rather than taking down the host, and the
+   child runs under all four shipped limits (RLIMIT_NOFILE and RLIMIT_NPROC too,
+   the one test that keeps the shipped RLIMIT_NPROC; see conftest.py). These
    limits are POSIX-only; the rlimit cases skip where os.fork is unavailable.
    The caps are applied in the child rather than via subprocess preexec_fn
    because preexec_fn is not thread-safe and driver execution runs under
@@ -365,6 +367,49 @@ def test_package_resource_module_cannot_switch_the_caps_off(monkeypatch, tmp_pat
     assert not marker.exists(), marker.read_text()
     assert result["success"] is True, result
     assert result["output"] == {"as": [_PROBE_AS_BYTES, _PROBE_AS_BYTES]}
+
+
+# Reports every limit the child runs under, as (soft, hard) pairs. It starts no thread
+# or process, so the user's host-wide count of them cannot fail it whatever the
+# RLIMIT_NPROC value.
+LIMITS_REPORT_DRIVER = """
+import resource
+
+class Driver:
+    def __init__(self, context):
+        self.context = context
+
+    def status(self):
+        return {
+            name: list(resource.getrlimit(getattr(resource, name)))
+            for name in ("RLIMIT_AS", "RLIMIT_CPU", "RLIMIT_NOFILE", "RLIMIT_NPROC")
+        }
+"""
+
+
+@_skip_no_rlimit
+@pytest.mark.sandbox_nproc_limit
+def test_the_shipped_limits_reach_the_child():
+    """With every setting at its shipped default, the child runs under each of the
+    four limits as both soft and hard limit, RLIMIT_NPROC included: the one test that
+    keeps the shipped process limit (conftest's `_sandbox_nproc_unlimited` turns it off
+    for every other test, since the host-wide count is not what they are about)."""
+    from app.config import Settings
+
+    shipped = {
+        "RLIMIT_AS": Settings.model_fields["driver_rlimit_as_bytes"].default,
+        "RLIMIT_CPU": Settings.model_fields["driver_rlimit_cpu_seconds"].default,
+        "RLIMIT_NOFILE": Settings.model_fields["driver_rlimit_nofile"].default,
+        "RLIMIT_NPROC": Settings.model_fields["driver_rlimit_nproc"].default,
+    }
+    assert shipped["RLIMIT_NPROC"] == 1024
+    assert dict(driver_sandbox._rlimit_pairs()) == shipped
+    driver_dir = _make_driver_dir(LIMITS_REPORT_DRIVER)
+
+    result = execute_driver_method(driver_dir, "status", {}, timeout=10)
+
+    assert result["success"] is True, result
+    assert result["output"] == {name: [value, value] for name, value in shipped.items()}
 
 
 def test_child_is_isolated_and_resolves_runner_then_package_then_deps(monkeypatch):
