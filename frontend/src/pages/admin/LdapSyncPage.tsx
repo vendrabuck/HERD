@@ -13,6 +13,7 @@ import {
 } from "@/api/ldapSync";
 import { useGroups } from "@/api/groups";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState, noItems } from "@/lib/loadState";
 import { Modal } from "@/components/ui/Modal";
@@ -41,6 +42,9 @@ const STALE_RUNNING_TITLE =
   'This run has been "running" for over 30 minutes and may belong to a crashed process; its counts may not be reliable.';
 
 const limit = 50;
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the mapping may have been deleted. Check the list before trying again.";
 
 export function LdapSyncPage() {
   const statusQuery = useLdapSyncStatus();
@@ -166,7 +170,7 @@ export function LdapSyncPage() {
       );
       toast.success("Mapping deleted");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to delete mapping"));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete mapping");
     }
     setDeleteTarget(null);
   };

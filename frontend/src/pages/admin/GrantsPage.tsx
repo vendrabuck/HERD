@@ -7,6 +7,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { Grant, GrantCreate } from "@/types/acl.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 
@@ -14,6 +15,9 @@ const RESOURCE_TYPES: Grant["resource_type"][] = ["device", "topology", "reserva
 const PERMISSIONS: Grant["permission"][] = ["view", "manage"];
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the grant may have been deleted. Check the list before trying again.";
 
 export function GrantsPage() {
   const [skip, setSkip] = useState(0);
@@ -102,7 +106,7 @@ export function GrantsPage() {
       await deleteGrant.mutateAsync(deleteId);
       toast.success("Grant deleted");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to delete grant"));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete grant");
     }
     setDeleteId(null);
   };

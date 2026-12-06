@@ -344,7 +344,7 @@ describe("GroupDetailPage", () => {
     server.use(
       http.get(`/api/auth/groups/${GROUP_ID}`, () => HttpResponse.json(makeGroupDetail())),
       http.post(`/api/auth/groups/${GROUP_ID}/members/bulk-remove`, () =>
-        new HttpResponse(null, { status: 500 }),
+        new HttpResponse(null, { status: 403 }),
       ),
     );
     renderWithProviders(<GroupDetailPage />);

@@ -8,8 +8,12 @@ import { useAllUsers } from "@/api/admin";
 import { TransferList } from "@/components/ui/TransferList";
 import type { TransferItem } from "@/components/ui/TransferList";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+
+const REMOVE_MEMBERS_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the members may have been removed from the group. Check the list before trying again.";
 
 export function GroupDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -140,8 +144,7 @@ export function GroupDetailPage() {
       const result = await bulkRemove.mutateAsync({ groupId: id!, userIds: ids });
       toast.success(`${result.removed} member(s) removed`);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to remove members");
-      toast.error(msg);
+      toastRemovalFailure(err, REMOVE_MEMBERS_ANSWER_LOST_TEXT, "Failed to remove members");
     }
   };
 
