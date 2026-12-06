@@ -59,6 +59,9 @@ let putTexts: string[] = [];
 let deletes: string[] = [];
 let rotations = 0;
 let reveals = 0;
+// Every request under the secrets API that the page is not documented to make
+// (the list, create, update, delete, and rotate routes), as "METHOD path".
+let unexpected: string[] = [];
 let createAnswer: () => Response | Promise<Response>;
 let updateAnswer: (id: string, body: Record<string, unknown>) => Response | Promise<Response>;
 let deleteAnswer: (id: string) => Response | Promise<Response>;
@@ -115,6 +118,7 @@ beforeEach(() => {
   deletes = [];
   rotations = 0;
   reveals = 0;
+  unexpected = [];
   window.localStorage.clear();
   window.sessionStorage.clear();
   createAnswer = () => {
@@ -178,9 +182,17 @@ beforeEach(() => {
       return rotateAnswer();
     }),
     // The reveal route: the page must never call it.
-    http.get("/api/secrets/secrets/:id/value", () => {
+    http.get("/api/secrets/secrets/:id/value", ({ request }) => {
       reveals += 1;
+      unexpected.push(`GET ${new URL(request.url).pathname}`);
       return HttpResponse.json({ id: "x", name: "x", data: { password: VALUE } });
+    }),
+    // Anything else under the secrets API, whatever its method or shape (a
+    // single read, a by-name read, an internal route, a prefetch): last, so
+    // every handler above answers first.
+    http.all("/api/secrets/*", ({ request }) => {
+      unexpected.push(`${request.method} ${new URL(request.url).pathname}`);
+      return HttpResponse.json({ detail: "not a route the page uses" }, { status: 500 });
     }),
   );
   leakWatch = startLeakWatch();
@@ -188,8 +200,10 @@ beforeEach(() => {
 
 afterEach(() => {
   stopLeakWatch(leakWatch);
-  // OPS-SECRET-25: no test, whatever it did, made the page read a value.
+  // OPS-SECRET-25: no test, whatever it did, made the page read a value, or
+  // made any request under the secrets API but the five it is documented to make.
   expect(reveals).toBe(0);
+  expect(unexpected).toEqual([]);
 });
 
 /** Every place OPS-SECRET-27 forbids the typed value that a test can read, read now. */
@@ -1011,10 +1025,40 @@ describe("SecretsPage delete (OPS-SECRET-28)", () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Delete secret pve-root" }));
     fireEvent.click(within(await screen.findByRole("dialog", { name: "Delete secret" })).getByRole("button", { name: "Delete" }));
+    const reads = client.getQueryState(["secrets"])?.dataUpdateCount ?? 0;
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith("inventory service unreachable while checking secret references"),
     );
+    // Refetched whatever the outcome; the row is still there.
+    await waitFor(() => expect(client.getQueryState(["secrets"])?.dataUpdateCount).toBe(reads + 1));
     expect(screen.getByRole("cell", { name: "pve-root" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["a 500", () => new HttpResponse("oops", { status: 500 })],
+    ["a gateway 504", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    ["a network error", () => HttpResponse.error()],
+  ])("a delete with no usable answer (%s) says it may have happened, until dismissed, and refetches the list", async (_case, answer) => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    deleteAnswer = () => {
+      // The delete happened after all: the refetched list shows it.
+      secrets = [];
+      return answer();
+    };
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete secret pve-root" }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Delete secret" })).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(errorToasts()).toEqual([
+        {
+          text: "No usable answer came back, so the secret may have been deleted. Check the list before trying again.",
+          options: UNTIL_DISMISSED,
+        },
+      ]),
+    );
+    expectDismissible(toastError.mock.calls[0][0]);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(await screen.findByText("No secrets yet")).toBeInTheDocument();
   });
 
   it("a 404 (another admin deleted it) shows the server's text and refetches, so the stale row goes", async () => {

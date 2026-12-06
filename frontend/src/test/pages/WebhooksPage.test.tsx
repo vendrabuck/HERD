@@ -994,6 +994,42 @@ describe("WebhooksPage pause, resume, and delete (INTEG-UI-6)", () => {
     expect(screen.getByRole("cell", { name: "billing-receiver" })).toBeInTheDocument();
   });
 
+  it.each([
+    ["a 500", () => new HttpResponse("oops", { status: 500 })],
+    ["a gateway 504", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    ["a network error", () => HttpResponse.error()],
+  ])("a delete with no usable answer (%s) says it may have happened, until dismissed, and refetches the list", async (_case, answer) => {
+    server.use(http.delete("/api/v1/webhooks/:id", answer));
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete webhook billing-receiver" }));
+    // The delete happened after all: the refetched list shows it.
+    webhooks = [];
+    await confirmIn("Delete webhook", "Delete");
+    await waitFor(() =>
+      expect(errorToasts()).toEqual([
+        {
+          text: "No usable answer came back, so the webhook may have been deleted. Check the list before trying again.",
+          options: UNTIL_DISMISSED,
+        },
+      ]),
+    );
+    expectDismissible(toastError.mock.calls[0][0]);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(await screen.findByText("No webhooks yet")).toBeInTheDocument();
+  });
+
+  it("a refused delete refetches the list too", async () => {
+    server.use(
+      http.delete("/api/v1/webhooks/:id", () => HttpResponse.json({ detail: "Secrets service unavailable" }, { status: 503 })),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete webhook billing-receiver" }));
+    const reads = client.getQueryState(["webhooks"])?.dataUpdateCount ?? 0;
+    await confirmIn("Delete webhook", "Delete");
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Secrets service unavailable"));
+    await waitFor(() => expect(client.getQueryState(["webhooks"])?.dataUpdateCount).toBe(reads + 1));
+  });
+
   it("a pause refused by the server shows its text, closes the confirmation, and keeps the row Active", async () => {
     server.use(
       http.patch("/api/v1/webhooks/:id", () => HttpResponse.json({ detail: "integration is down" }, { status: 503 })),

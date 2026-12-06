@@ -9,6 +9,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import { adminSecrets, secretInUseHypervisors, secretTypeLabel } from "@/lib/secrets";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
@@ -23,6 +24,9 @@ const ACTION_CLASS = "text-xs disabled:opacity-50";
  */
 const ROTATE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the encryption key may have been rotated, and the rotation may still be in progress. Reload the page in a moment; rotating again is safe.";
+
+/** The delete failed without a refusal from the server: the secret may be gone. */
+const DELETE_ANSWER_LOST_TEXT = "No usable answer came back, so the secret may have been deleted. Check the list before trying again.";
 
 // Empty when no secret is left once the managed ones are taken out; throws
 // (read as a load error) when the answer is not a list.
@@ -69,7 +73,7 @@ export function SecretsPage() {
       if (hypervisors) {
         toastErrorUntilDismissed(inUseText(deleteTarget, hypervisors), { className: BREAK_ANYWHERE_CLASS });
       } else {
-        toast.error(errorDetail(err, "Failed to delete secret"));
+        toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete secret");
       }
     }
     setDeleteTarget(null);

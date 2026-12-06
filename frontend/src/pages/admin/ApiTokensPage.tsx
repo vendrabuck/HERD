@@ -7,13 +7,17 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { apiTokenStatus, type ApiTokenStatus } from "@/lib/apiTokens";
-import { errorDetail } from "@/lib/errors";
 import { loadState, noEntries } from "@/lib/loadState";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { useAuthStore } from "@/stores/authStore";
 import type { ApiToken } from "@/types/apiToken.types";
 
 // The badge for each derived status: the status key picks the color in
 // StatusBadge, the label is the text.
+/** The revoke failed without a refusal from the server: the token may be revoked. */
+const REVOKE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the API token may have been revoked. Check the list before trying again.";
+
 const STATUS_BADGE: Record<ApiTokenStatus, { status: string; label: string }> = {
   active: { status: "TOKEN_ACTIVE", label: "Active" },
   expired: { status: "TOKEN_EXPIRED", label: "Expired" },
@@ -49,7 +53,7 @@ export function ApiTokensPage() {
       await revoke.mutateAsync(revokeTarget.id);
       toast.success("API token revoked");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to revoke API token"));
+      toastRemovalFailure(err, REVOKE_ANSWER_LOST_TEXT, "Failed to revoke API token");
     }
     setRevokeTarget(null);
   };

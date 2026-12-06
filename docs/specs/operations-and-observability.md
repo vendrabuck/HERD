@@ -2003,14 +2003,19 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`sends what was typed as typed, closes, and holds the value nowhere but its field, before or after close`, `a value holding characters that markup escapes is held nowhere else either`, `does not close while the request is out, asks before leaving, and sends one request`, `does not ask before leaving with a filled form, since nothing is sent yet`, `an answer that lands after the page was left is reported as created but unconfirmed, never as a success`, `Replace sends the new value as typed, and holds it nowhere but its field, before or after close`, `a 404 (another admin deleted it) shows the server's text, and the refetched list drops the row`, `an answer that lands after the page was left is reported as saved but unconfirmed`); `tests/e2e/test_secrets_playwright.py` (`test_secret_create_replace_refused_delete_then_delete`)
 - **OPS-SECRET-28.** Delete asks in a confirm dialog before it sends the delete; while it
   is out, the confirm dialog's buttons and the row's Edit and Delete are disabled, so a
-  double click sends one request. A delete refused because hypervisors reference the
-  secret (OPS-SECRET-13) keeps the row and says, in a toast that stays until dismissed,
-  which hypervisors use it, each name isolated, and to point each at another secret or
-  delete it first; any other refusal (the 503 of OPS-SECRET-14) shows the service's
-  text and keeps the row; a 404 (another admin deleted it) shows the text and refetches
-  the list, so the stale row goes. \
-  Enforced in: `frontend/src/pages/admin/SecretsPage.tsx` (`handleDelete`, `inUseText`); `frontend/src/lib/secrets.ts` (`secretInUseHypervisors`); `frontend/src/api/secrets.ts` (`useDeleteSecret`, `refetchListOnNotFound`) \
-  Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`Delete asks first, and Cancel sends nothing`, `Delete deletes that secret, toasts, and the row is gone; a double click sends one request`, `a delete refused because hypervisors use the secret names them, isolated, and keeps the row`, `one hypervisor is named in the singular`, `a 503 (the reference check could not run) shows the server's text and keeps the row`, `a 404 (another admin deleted it) shows the server's text and refetches, so the stale row goes`); `frontend/src/test/lib/secrets.test.ts` (`reads the hypervisors of an in-use refusal, and nothing else as one`); `tests/e2e/test_secrets_playwright.py` (`test_secret_create_replace_refused_delete_then_delete`)
+  double click sends one request. The list is refetched whatever the outcome. A delete
+  refused because hypervisors reference the secret (OPS-SECRET-13) keeps the row and
+  says, in a toast that stays until dismissed, which hypervisors use it, each name
+  isolated, and to point each at another secret or delete it first; any other refusal
+  (the 503 of OPS-SECRET-14) shows the service's text and keeps the row; a 404 (another
+  admin deleted it) shows the text, and the refetched list drops the stale row. A delete
+  with no usable answer (no answer, an unreadable one, a 500, a gateway 502 or 504) says,
+  in a toast that stays until dismissed, that the secret may have been deleted
+  (`toastRemovalFailure`: the route answers its 4xx and its 503 before the delete). The
+  page's tests fail on any request under the secrets API but the list, create, update,
+  delete, and rotate routes. \
+  Enforced in: `frontend/src/pages/admin/SecretsPage.tsx` (`handleDelete`, `inUseText`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/lib/secrets.ts` (`secretInUseHypervisors`); `frontend/src/api/secrets.ts` (`useDeleteSecret`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`) \
+  Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`Delete asks first, and Cancel sends nothing`, `Delete deletes that secret, toasts, and the row is gone; a double click sends one request`, `a delete refused because hypervisors use the secret names them, isolated, and keeps the row`, `one hypervisor is named in the singular`, `a 503 (the reference check could not run) shows the server's text and keeps the row`, `a 404 (another admin deleted it) shows the server's text and refetches, so the stale row goes`, `a delete with no usable answer (%s) says it may have happened, until dismissed, and refetches the list`); `frontend/src/test/lib/secrets.test.ts` (`reads the hypervisors of an in-use refusal, and nothing else as one`); `tests/e2e/test_secrets_playwright.py` (`test_secret_create_replace_refused_delete_then_delete`)
 - **OPS-SECRET-29.** Rotate Encryption Key asks in a confirm dialog, then sends one
   `POST /keys/rotate` (OPS-SECRET-17) and refetches the list whatever the outcome. The
   confirmation says that it re-encrypts every stored secret, webhook signing keys

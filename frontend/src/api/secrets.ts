@@ -1,6 +1,6 @@
-import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { SecretCreate, SecretRotateResult, SecretSummary, SecretUpdate } from "@/types/secret.types";
-import { hasFields, isString, responseStatus } from "@/lib/errors";
+import { hasFields, isString } from "@/lib/errors";
 import apiClient from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
@@ -87,20 +87,15 @@ export function useUpdateSecret() {
 }
 
 /**
- * Refetch the list when a request about one secret answered 404: another
- * admin deleted it, and the page's row is stale (OPS-SECRET-28).
+ * DELETE /secrets/secrets/{id} (OPS-SECRET-12 to OPS-SECRET-14), then refetch
+ * the list whatever the outcome (OPS-SECRET-28): a 404 means another admin
+ * deleted it, and a failure with no usable answer may have deleted it.
  */
-function refetchListOnNotFound(queryClient: QueryClient, err: unknown): void {
-  if (responseStatus(err) === 404) void queryClient.invalidateQueries({ queryKey: SECRETS_KEY });
-}
-
-/** DELETE /secrets/secrets/{id} (OPS-SECRET-12 to OPS-SECRET-14), then refetch the list. */
 export function useDeleteSecret() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteSecret,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: SECRETS_KEY }),
-    onError: (err) => refetchListOnNotFound(queryClient, err),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: SECRETS_KEY }),
   });
 }
 

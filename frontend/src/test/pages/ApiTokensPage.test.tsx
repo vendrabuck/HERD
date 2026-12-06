@@ -847,6 +847,48 @@ describe("ApiTokensPage revoke (IAM-APITOK-12)", () => {
     expect(screen.getByText("Active")).toBeInTheDocument();
   });
 
+  it.each([
+    ["a 500", () => new HttpResponse("oops", { status: 500 })],
+    ["a gateway 504", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    ["a network error", () => HttpResponse.error()],
+  ])("a revoke with no usable answer (%s) says it may have happened, until dismissed, and refetches the list", async (_case, answer) => {
+    server.use(http.delete("/api/auth/tokens/:id", answer));
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke API token nightly-ci" }));
+    const reads = client.getQueryState(["apiTokens"])?.dataUpdateCount ?? 0;
+    // The revoke happened after all: the refetched list shows it.
+    tokens = [token({ id: "t-1", name: "nightly-ci", is_active: false })];
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "Revoke API token" })).getByRole("button", { name: "Revoke" }),
+    );
+    await waitFor(() =>
+      expect(errorToasts()).toEqual([
+        {
+          text: "No usable answer came back, so the API token may have been revoked. Check the list before trying again.",
+          options: UNTIL_DISMISSED,
+        },
+      ]),
+    );
+    expectDismissible(toastError.mock.calls[0][0]);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    await waitFor(() => expect(client.getQueryState(["apiTokens"])?.dataUpdateCount).toBe(reads + 1));
+    expect(await screen.findByText("Revoked")).toBeInTheDocument();
+  });
+
+  it("a refused revoke refetches the list too", async () => {
+    server.use(
+      http.delete("/api/auth/tokens/:id", () => HttpResponse.json({ detail: "Not enough permissions" }, { status: 403 })),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke API token nightly-ci" }));
+    const reads = client.getQueryState(["apiTokens"])?.dataUpdateCount ?? 0;
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "Revoke API token" })).getByRole("button", { name: "Revoke" }),
+    );
+    await waitFor(() => expect(errorToasts()).toEqual([{ text: "Not enough permissions", options: undefined }]));
+    await waitFor(() => expect(client.getQueryState(["apiTokens"])?.dataUpdateCount).toBe(reads + 1));
+  });
+
   it("a double click on Revoke's confirm sends one request; both buttons wait for the answer", async () => {
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => {
