@@ -18,11 +18,17 @@ whatever ids the fake handed out.
 `fail_on` makes one route fail: a request whose method and path match it, from
 the given count on, answers that status, which is how the tests stop a run part
 way through; the count runs from the stack's first request that matches.
+`refuse_row`, when set, is asked about each connection row after the self-loop
+rule, and a reason it returns rejects that row in the bulk route's report.
+
+`clone()` is a new FakeStack holding a deep copy of this one's population (its
+id counter continues from this one's), so a test that changes a seeded stack
+can start from a shared seeded run without changing it.
 """
 
 from __future__ import annotations
 
-import itertools
+import copy
 import json
 import re
 import threading
@@ -38,7 +44,7 @@ _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 class FakeStack:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.ids = itertools.count(1)
+        self._last_id = 0
         self.users: dict[str, dict] = {}
         self.groups: dict[str, dict] = {}
         self.drivers: dict[str, dict] = {}
@@ -52,6 +58,7 @@ class FakeStack:
         self.in_flight = 0
         self.peak_in_flight = 0
         self.fail_on: tuple[str, str, int, int] | None = None
+        self.refuse_row: Callable[[dict], str | None] | None = None
         self._fail_seen = 0
         self._users_by_id: dict[str, dict] = {}
         self._routes = [(re.compile(pattern), handler) for pattern, handler in self._route_table()]
@@ -70,7 +77,28 @@ class FakeStack:
         }
 
     def _id(self) -> str:
-        return str(uuid.UUID(int=next(self.ids)))
+        self._last_id += 1
+        return str(uuid.UUID(int=self._last_id))
+
+    _POPULATION = (
+        "users",
+        "groups",
+        "drivers",
+        "templates",
+        "devices",
+        "ports",
+        "connections",
+        "topologies",
+        "device_groups",
+    )
+
+    def clone(self) -> FakeStack:
+        other = FakeStack()
+        with self.lock:
+            for name in self._POPULATION:
+                setattr(other, name, copy.deepcopy(getattr(self, name)))
+            other._last_id = self._last_id
+        return other
 
     def client(self) -> httpx.Client:
         client = httpx.Client(transport=httpx.MockTransport(self.handle))
@@ -325,6 +353,8 @@ class FakeStack:
     def _connection_refusal(self, row: dict) -> str | None:
         if row["device_a_id"] == row["device_b_id"] and row["port_a"] == row["port_b"]:
             return "Cannot connect a port to itself"
+        if self.refuse_row is not None:
+            return self.refuse_row(row)
         return None
 
     def _create_connection(self, body, **_):

@@ -5,7 +5,9 @@ Stack-free: `run_bounded` runs plain callables, and `send_with_retry` and
 `tests/unit/seed_fake_stack.py` where a whole population is needed). No test
 reads the wall clock for its verdict: the bound is judged by the worker threads
 the pool starts while every call is held, and a 429 or 503 wait goes through
-`seedtools.pool._sleep`, which the tests replace with a recorder.
+`seedtools.pool._sleep`, one call per slice of at most WAIT_SLICE_SECONDS, which
+the tests replace with a recorder (one that sets `stop` where a test stops a
+waiting request).
 """
 
 from __future__ import annotations
@@ -17,12 +19,14 @@ from pathlib import Path
 import httpx
 import pytest
 
-from seedtools import pool
+from seedtools import pool, users
 from seedtools.pool import (
     USER_POOL_SIZE,
+    WAIT_SLICE_SECONDS,
     BackgroundJob,
     PoolStopped,
     SeedRequestError,
+    WaitTally,
     retry_after_seconds,
     run_bounded,
     send_with_retry,
@@ -217,8 +221,70 @@ def test_a_429_or_503_waits_its_retry_after_once_then_asks_again(
         client, "POST", "https://stack/api/auth/register", accept=frozenset({201, 409})
     )
     assert response.status_code == 201
-    assert sleeps == [waited]
+    assert sleeps == [WAIT_SLICE_SECONDS] * waited
     assert len(seen) == 2
+
+
+def test_the_wait_is_slept_in_slices_of_at_most_one_second():
+    assert WAIT_SLICE_SECONDS == 1
+
+
+def test_each_wait_prints_one_line_naming_the_request_the_attempt_and_the_wait(sleeps, capsys):
+    seen: list[httpx.Request] = []
+    answers = [
+        httpx.Response(503, headers={"Retry-After": "5"}),
+        httpx.Response(429, headers={"Retry-After": "2"}),
+        httpx.Response(201),
+    ]
+    tally = WaitTally()
+    send_with_retry(
+        _client(answers, seen),
+        "POST",
+        "https://stack/api/auth/register",
+        accept=frozenset({201}),
+        tally=tally,
+    )
+    assert capsys.readouterr().out.splitlines() == [
+        "    [seed-wait] POST /api/auth/register: attempt 1 answered 503, waiting 5 s",
+        "    [seed-wait] POST /api/auth/register: attempt 2 answered 429, waiting 2 s",
+    ]
+    assert tally.counts() == {"POST /api/auth/register": 2}
+
+
+def test_an_answer_with_no_wait_prints_nothing_and_counts_zero(sleeps, capsys):
+    tally = WaitTally()
+    send_with_retry(
+        _client([httpx.Response(200)], []),
+        "GET",
+        "https://stack/api/auth/users?skip=0",
+        accept=frozenset({200}),
+        tally=tally,
+    )
+    assert capsys.readouterr().out == ""
+    assert tally.counts() == {"GET /api/auth/users": 0}
+
+
+def test_the_wait_summary_lists_every_route_sent_to_with_ids_folded_and_zero_as_zero():
+    tally = WaitTally()
+    uid_a = "00000000-0000-0000-0000-00000000000a"
+    uid_b = "00000000-0000-0000-0000-00000000000b"
+    tally.sent("POST", "/api/auth/register")
+    tally.sent("PUT", f"/api/auth/users/{uid_a}/role")
+    tally.waited("PUT", f"/api/auth/users/{uid_a}/role")
+    tally.waited("PUT", f"/api/auth/users/{uid_b}/role")
+    tally.sent("POST", "/api/cabling/connections/bulk")
+    tally.waited("POST", "/api/cabling/connections/bulk")
+    assert tally.summary().splitlines() == [
+        "Seed waits on a 429 or 503, per route:",
+        "  POST /api/auth/register: 0",
+        "  PUT /api/auth/users/{id}/role: 2",
+        "  POST /api/cabling/connections/bulk: 1",
+    ]
+    tally.reset()
+    assert tally.summary().splitlines() == [
+        "Seed waits on a 429 or 503, per route:",
+        "  no request went through send_with_retry",
+    ]
 
 
 def test_waiting_stops_at_the_bound_and_then_fails_with_the_route_and_status(sleeps):
@@ -267,6 +333,62 @@ def test_retry_after_reads_whole_seconds_and_never_less_than_one():
         1,
         1,
     ]
+
+
+def _held_503_stop_on_first_slice(monkeypatch) -> tuple[threading.Event, list[float]]:
+    """A `_sleep` that records each slice and sets `stop` during the first one,
+    as a cancel or Ctrl-C that lands while a request waits out a 503."""
+    stop = threading.Event()
+    slices: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slices.append(seconds)
+        stop.set()
+
+    monkeypatch.setattr(pool, "_sleep", sleep)
+    return stop, slices
+
+
+def test_a_stop_ends_a_held_503_wait_within_one_slice(monkeypatch):
+    """Every answer is a 503 asking for 60 seconds. Without the stop checked in
+    the wait the request would sleep 60 slices, ask again 60 times, and fail with
+    a 503; with it, the first slice is the last."""
+    stop, slices = _held_503_stop_on_first_slice(monkeypatch)
+    seen: list[httpx.Request] = []
+    client = _client([httpx.Response(503, headers={"Retry-After": "60"})] * 61, seen)
+    with pytest.raises(PoolStopped) as raised:
+        send_with_retry(
+            client,
+            "POST",
+            "https://stack/api/auth/register",
+            accept=frozenset({201}),
+            stop=stop,
+            tally=WaitTally(),
+        )
+    assert slices == [WAIT_SLICE_SECONDS]
+    assert len(seen) == 1
+    assert str(raised.value) == "POST /api/auth/register: stopped while waiting to ask again"
+
+
+def test_a_stop_ends_the_user_pool_while_a_registration_waits_out_a_503(monkeypatch):
+    """The same through create_users: the stop the pool is given reaches the
+    request its worker is waiting on, and the run ends after one slice."""
+    stop, slices = _held_503_stop_on_first_slice(monkeypatch)
+    stack = FakeStack()
+    registrations: list[httpx.Request] = []
+
+    def held(request: httpx.Request):
+        if request.url.path.endswith("/auth/register"):
+            registrations.append(request)
+            return httpx.Response(503, headers={"Retry-After": "60"})
+        return None
+
+    stack.on_request = held
+    with pytest.raises(PoolStopped):
+        create_users(stack.client(), _specs(1, 3), workers=1, stop=stop)
+    assert slices == [WAIT_SLICE_SECONDS]
+    assert len(registrations) == 1
+    assert not _pool_threads()
 
 
 # --- create_users ------------------------------------------------------------------
@@ -371,9 +493,12 @@ def test_a_second_run_creates_nothing_and_writes_no_role():
     assert not [r for r in stack.requests if r[0] == "PUT"]
 
 
-def test_an_admin_left_without_its_role_by_an_interrupted_run_gets_it_back():
+@pytest.mark.parametrize("page", [users.ACCOUNTS_PAGE, 2], ids=["one page", "pages of 2"])
+def test_an_admin_left_without_its_role_by_an_interrupted_run_gets_it_back(monkeypatch, page):
     """A run stopped between an admin's registration and its role write used to
-    leave that account a plain user for good: the rerun's 409 skipped it."""
+    leave that account a plain user for good: the rerun's 409 skipped it. With
+    pages of 2 the account sits on a later page of the listing."""
+    monkeypatch.setattr(users, "ACCOUNTS_PAGE", page)
     clean, interrupted = FakeStack(), FakeStack()
     specs = _specs(6, 4)
     create_users(clean.client(), specs, workers=1)
@@ -384,6 +509,23 @@ def test_an_admin_left_without_its_role_by_an_interrupted_run_gets_it_back():
     counts = create_users(interrupted.client(), specs, workers=1)
     assert counts["roles_restored"] == 1
     assert interrupted.state() == clean.state()
+
+
+def test_a_failed_account_listing_fails_the_role_restore():
+    """The rerun reads every account to find seed admins without their role; a
+    listing that fails must fail the seed, not hand back a partial list that
+    leaves an admin unrestored."""
+    stack = FakeStack()
+    specs = _specs(3, 2)
+    create_users(stack.client(), specs, workers=1)
+    stack.fail_on = ("GET", "/auth/users", 1, 500)
+    with pytest.raises(SeedRequestError) as raised:
+        create_users(stack.client(), specs, workers=1)
+    assert (raised.value.method, raised.value.route, raised.value.status) == (
+        "GET",
+        "/api/auth/users",
+        500,
+    )
 
 
 # --- the bound's reasoning ------------------------------------------------------------
@@ -399,8 +541,9 @@ def _auth_constant(name: str) -> int:
     raise AssertionError(f"{name} is not a module constant of {PASSWORDS}")
 
 
-def test_the_user_pool_is_as_wide_as_auths_most_hashing_threads():
-    """More workers than auth's hashing threads add only queueing (IAM-HASH-7)."""
+def test_the_user_pool_is_as_wide_as_auths_maximum_automatic_hashing_threads():
+    """Auth runs at most MAX_AUTO_HASH_THREADS hashing threads (fewer below 8
+    CPUs); more workers than that would only queue inside auth (IAM-HASH-7)."""
     assert USER_POOL_SIZE == _auth_constant("MAX_AUTO_HASH_THREADS")
 
 

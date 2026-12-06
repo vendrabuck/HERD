@@ -6,8 +6,10 @@ registered in sys.modules first, which its dataclasses need).
 Unit tests run the parser and the summary over recorded gate output: green.txt is cut
 from a real green `make everything` log (every phase header, every pytest and vitest
 summary line, the seeded e2e exempt block, both locust runs with a periodic table
-before each shutdown), and seeded_e2e_failure_tail.txt from a real red one (a seeded
-e2e failure, make's error lines, the trapped teardown). The other cases (a truncated
+before each shutdown; its unseeded e2e header renamed to the title the recipe
+prints since issue #1307, its counts left as recorded), and
+seeded_e2e_failure_tail.txt from a real red one (a seeded e2e failure, make's error
+lines, the trapped teardown). The other cases (a truncated
 log, a no-load run, a failure in gate-clean or in a sub-step) are built from those
 recorded lines. Times are fed as numbers; no test reads the clock or asserts a
 wall-clock bound.
@@ -95,6 +97,7 @@ GREEN = (_FIXTURES / "green.txt").read_text().splitlines()
 FAILURE_TAIL = (_FIXTURES / "seeded_e2e_failure_tail.txt").read_text().splitlines()
 
 SEEDED = "E2E tests (seeded, no skips allowed)"
+UNSEEDED = "E2E tests (unseeded, empty_stack only)"
 OIDC_MODE = "OIDC-mode stack tests (gate auth switched to OIDC)"
 TAKE_OFF_MOCK = "Taking the stack off the AI mock (the stack left up uses .env's provider)"
 OIDC_LOAD_LINE = (
@@ -182,7 +185,7 @@ GREEN_COUNTS = {
     "Frontend tests in a non-UTC time zone": "4011 0 0 0",
     "Contract tests": "12 0 0 0",
     "Integration tests": "347 0 0 21 3 deselected",
-    "E2E tests": "319 0 0 64",
+    UNSEEDED: "319 0 0 64",
     "LDAP-mode stack tests (gate auth switched to LDAP)": "7 0 0 0",
     OIDC_MODE: "14 0 0 0 2 pytest sessions",
     "Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres)": (
@@ -221,7 +224,7 @@ def test_a_green_run_lists_every_phase_ok_with_the_counts_the_log_holds():
         "Starting ephemeral stack for integration + e2e + load",
         "Contract tests",
         "Integration tests",
-        "E2E tests",
+        UNSEEDED,
         "LDAP-mode stack tests (gate auth switched to LDAP)",
         OIDC_MODE,
         "Postgres-live suites (every services/*/tests/*_live_pg.py, real Postgres)",
@@ -389,21 +392,22 @@ def test_a_failure_in_a_sub_step_names_the_phase_not_the_sub_step():
 
 
 def test_a_pytest_phase_cut_before_its_summary_line_reads_not_found_never_zero():
-    lines = upto(GREEN, header("E2E tests")) + ["=" * 30 + " test session starts " + "=" * 29]
+    lines = upto(GREEN, header(UNSEEDED)) + ["=" * 30 + " test session starts " + "=" * 29]
     interrupted = gs.Outcome(exit_status=143, signal=15, started_at=0.0, ended_at=5.0)
     text = summary(lines, interrupted, {})
     assert text.splitlines()[1] == (
-        '=== Gate summary: everything INTERRUPTED (signal 15, SIGTERM) during "E2E tests" after '
+        "=== Gate summary: everything INTERRUPTED (signal 15, SIGTERM) during "
+        '"E2E tests (unseeded, empty_stack only)" after '
         "0:00:05 (exit 143) ==="
     )
-    assert row_status(text)["E2E tests"] == "INTERRUPTED"
-    assert counts_and_notes(text, "E2E tests") == (
+    assert row_status(text)[UNSEEDED] == "INTERRUPTED"
+    assert counts_and_notes(text, UNSEEDED) == (
         "0:00:05 not found counts not found; 1 pytest session(s) with no result line"
     )
     assert "(no counts for 1 phase(s) that run tests)" in text
     logged = summary(lines)
-    assert row_status(logged)["E2E tests"] == "incomplete"
-    assert "not found counts not found" in counts_and_notes(logged, "E2E tests")
+    assert row_status(logged)[UNSEEDED] == "incomplete"
+    assert "not found counts not found" in counts_and_notes(logged, UNSEEDED)
 
 
 def test_a_multi_session_phase_cut_mid_session_says_one_session_has_no_result():
@@ -1259,7 +1263,7 @@ def test_the_user_count_is_the_first_ramp_target_locust_logs():
 def test_a_log_of_a_killed_gate_reads_interrupted_with_the_signal(reason, signum, name):
     # A group signal to a plain `make everything`: the step dies, the trap tears the
     # stack down, and the gate's own line reports the shell's 128 plus N.
-    lines = upto(GREEN, header("E2E tests")) + [
+    lines = upto(GREEN, header(UNSEEDED)) + [
         "make[1]: *** [Makefile:740: test-e2e] Terminated",
         "Terminated",
         "",
@@ -1268,22 +1272,23 @@ def test_a_log_of_a_killed_gate_reads_interrupted_with_the_signal(reason, signum
     ]
     text = summary(lines)
     assert text.splitlines()[1] == (
-        f'=== Gate summary: everything INTERRUPTED (signal {signum}, {name}) during "E2E tests" '
+        f"=== Gate summary: everything INTERRUPTED (signal {signum}, {name}) during "
+        '"E2E tests (unseeded, empty_stack only)" '
         "(summarized from a log; times and exit status not recorded) ==="
     )
     assert text.splitlines()[2] == "Failing target: test-e2e (Makefile:740, Terminated)"
-    assert row_status(text)["E2E tests"] == "INTERRUPTED"
+    assert row_status(text)[UNSEEDED] == "INTERRUPTED"
 
 
 @pytest.mark.parametrize(
     "reason", ["Error 2", "Error 1", "Error 128", "Error 144", "Aborted (core dumped)"]
 )
 def test_a_gate_line_with_any_other_error_reads_failed(reason):
-    lines = upto(GREEN, header("E2E tests")) + [f"make: *** [Makefile:425: everything] {reason}"]
+    lines = upto(GREEN, header(UNSEEDED)) + [f"make: *** [Makefile:425: everything] {reason}"]
     assert (
         summary(lines)
         .splitlines()[1]
-        .startswith('=== Gate summary: everything FAILED in "E2E tests"')
+        .startswith(f'=== Gate summary: everything FAILED in "{UNSEEDED}"')
     )
 
 
@@ -1294,7 +1299,7 @@ def _lost_child_log(make: str, gate_line: str, lost: str = _LOST) -> list[str]:
     # A group signal reached the e2e phase's make while it waited for its child, the
     # wait found the child already reaped, and make stopped with status 2: its two
     # lines, then the trap's teardown, then the gate's line with the shell's status.
-    return upto(GREEN, header("E2E tests")) + [
+    return upto(GREEN, header(UNSEEDED)) + [
         f"{make}: {lost}",
         f"{make}: *** Waiting for unfinished jobs....",
         f"{make}: {lost}",
@@ -1305,7 +1310,7 @@ def _lost_child_log(make: str, gate_line: str, lost: str = _LOST) -> list[str]:
 
 
 _FAILED_E2E_FROM_A_LOG = (
-    '=== Gate summary: everything FAILED in "E2E tests" '
+    '=== Gate summary: everything FAILED in "E2E tests (unseeded, empty_stack only)" '
     "(summarized from a log; times and exit status not recorded) ==="
 )
 
@@ -1342,14 +1347,14 @@ def test_make_s_lost_child_line_keeps_a_log_failed_and_adds_the_note(make, gate_
     assert text[2] == "Failing target: everything (Makefile:425, Error 2)"
     assert text[3] == gs.MAKE_LOST_CHILD_NOTE
     assert text[4] == ""
-    assert row_status("\n".join(text))["E2E tests"] == "FAILED"
+    assert row_status("\n".join(text))[UNSEEDED] == "FAILED"
 
 
 @pytest.mark.parametrize(
     "lines",
     [
         # No lost-child line: a plain failure.
-        [*upto(GREEN, header("E2E tests")), "make: *** [Makefile:425: everything] Error 2"],
+        [*upto(GREEN, header(UNSEEDED)), "make: *** [Makefile:425: everything] Error 2"],
         # Not make's exact text (one space before `Stop.`, or another make message).
         _lost_child_log(
             "make[1]", "make: *** [Makefile:425: everything] Error 2", _LOST.replace(".  ", ". ")
@@ -1382,7 +1387,7 @@ def _gate_lost_child_log(gate_make: str, lost: str = _LOST) -> list[str]:
     # A group signal reached the gate's own make while it waited for the stack line's
     # shell, the wait found the shell already reaped, and make stopped with status 2
     # after its three lines, printing no line for the gate.
-    return upto(GREEN, header("E2E tests")) + [
+    return upto(GREEN, header(UNSEEDED)) + [
         "make[2]: *** [Makefile:740: test-e2e] Terminated",
         "Terminated",
         "",
@@ -1394,7 +1399,8 @@ def _gate_lost_child_log(gate_make: str, lost: str = _LOST) -> list[str]:
 
 
 _E2E_CUT_FROM_A_LOG = (
-    '=== Gate summary: everything INCOMPLETE: the log ends during "E2E tests" '
+    "=== Gate summary: everything INCOMPLETE: the log ends during "
+    '"E2E tests (unseeded, empty_stack only)" '
     "(summarized from a log; times and exit status not recorded) ==="
 )
 _WRAPPER_ERROR_2 = "make: *** [Makefile:502: everything-withsummary] Error 2"
@@ -1406,7 +1412,7 @@ def test_a_log_ending_in_the_gate_s_own_lost_child_lines_reads_incomplete_with_t
     text = summary(_gate_lost_child_log("make")).splitlines()
     assert text[1] == _E2E_CUT_FROM_A_LOG
     assert text[2:4] == [gs.MAKE_LOST_CHILD_NOTE, ""]
-    assert row_status("\n".join(text))["E2E tests"] == "incomplete"
+    assert row_status("\n".join(text))[UNSEEDED] == "incomplete"
 
 
 def test_a_wrapper_log_whose_only_gate_level_line_is_the_wrapper_s_reads_failed_with_the_note():
@@ -1418,15 +1424,15 @@ def test_a_wrapper_log_whose_only_gate_level_line_is_the_wrapper_s_reads_failed_
         "Failing target: test-e2e (Makefile:740, Terminated)",
         gs.MAKE_LOST_CHILD_NOTE,
     ]
-    assert row_status("\n".join(text))["E2E tests"] == "FAILED"
+    assert row_status("\n".join(text))[UNSEEDED] == "FAILED"
 
 
 @pytest.mark.parametrize(
     "lines",
     [
         # Cut short, with no lost-child line: a gate still running, or killed by SIGKILL.
-        upto(GREEN, header("E2E tests")),
-        [*upto(GREEN, header("E2E tests")), "make[2]: *** [Makefile:740: test-e2e] Terminated"],
+        upto(GREEN, header(UNSEEDED)),
+        [*upto(GREEN, header(UNSEEDED)), "make[2]: *** [Makefile:740: test-e2e] Terminated"],
         # Not make's exact text.
         _gate_lost_child_log("make", _LOST.replace(".  ", ". ")),
         _gate_lost_child_log("make", "*** wait: Interrupted system call.  Stop."),
@@ -1441,7 +1447,7 @@ def test_a_log_cut_short_without_make_s_lost_child_line_reads_incomplete_with_no
 
 
 def test_a_wrapper_log_without_make_s_lost_child_line_reads_failed_with_no_note():
-    lines = [*upto(GREEN, header("E2E tests")), "", _WRAPPER_ERROR_2]
+    lines = [*upto(GREEN, header(UNSEEDED)), "", _WRAPPER_ERROR_2]
     text = summary(lines).splitlines()
     assert text[1] == _FAILED_E2E_FROM_A_LOG
     assert gs.MAKE_LOST_CHILD_NOTE not in text
@@ -1493,11 +1499,11 @@ def test_the_runner_reads_interrupted_when_it_sent_a_signal_on_whatever_the_gate
         sent_as = ", sent to the gate as SIGTERM" if signum == 1 else ""
         assert text[1] == (
             f"=== Gate summary: everything INTERRUPTED (signal {signum}, {name}{sent_as}) "
-            f'during "E2E tests" after 0:01:00 (exit {status}) ==='
+            f'during "E2E tests (unseeded, empty_stack only)" after 0:01:00 (exit {status}) ==='
         )
         assert text[2] == "Failing target: everything (Makefile:425, Error 2)"
         assert text[3] == ""
-        assert row_status("\n".join(text))["E2E tests"] == "INTERRUPTED"
+        assert row_status("\n".join(text))[UNSEEDED] == "INTERRUPTED"
 
 
 STACK_UP = "Starting ephemeral stack for integration + e2e + load"
@@ -1549,11 +1555,12 @@ def test_a_failing_recipe_line_of_the_gate_itself_is_named():
 
 
 def test_a_log_holding_two_runs_is_summarized_for_the_last_one():
-    second = upto(GREEN, header("E2E tests"))
+    second = upto(GREEN, header(UNSEEDED))
     lines = GREEN + ["", "rm -rf frontend/coverage"] + second
     text = summary(lines)
     assert text.splitlines()[1:3] == [
-        '=== Gate summary: everything INCOMPLETE: the log ends during "E2E tests" (summarized '
+        "=== Gate summary: everything INCOMPLETE: the log ends during "
+        '"E2E tests (unseeded, empty_stack only)" (summarized '
         "from a log; times and exit status not recorded) ===",
         "The log holds 2 runs of the gate, one appended after another; this summary is of "
         "the last one.",
@@ -1562,7 +1569,7 @@ def test_a_log_holding_two_runs_is_summarized_for_the_last_one():
         "not recorded 23645 0 0 342 16 pytest sessions"
     )
     statuses = row_status(text)
-    assert statuses["E2E tests"] == "incomplete"
+    assert statuses[UNSEEDED] == "incomplete"
     assert statuses["Load / stress tests"] == "not run"
     assert "Load: not run" in text.splitlines()
 

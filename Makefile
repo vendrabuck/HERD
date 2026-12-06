@@ -444,7 +444,7 @@ master: gate-clean master-quick  ## Full gate: master-quick + live LDAP + live O
 		[ "$$sig" = 0 ] && echo "" && echo "=== Integration tests ===" && \
 		$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== E2E tests ===" && \
-		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
+		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) E2E_MARK_EXPR= && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
 		$(MAKE) _gate-ldap-stack-tests COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== OIDC-mode stack tests (gate auth switched to OIDC) ===" && \
@@ -642,7 +642,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 		$(MAKE) test-contract && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== Integration tests ===" && \
 		$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
-		[ "$$sig" = 0 ] && echo "" && echo "=== E2E tests ===" && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== E2E tests (unseeded, empty_stack only) ===" && \
 		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) E2E_MARK_EXPR=empty_stack && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
 		$(MAKE) _gate-ldap-stack-tests COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
@@ -1110,10 +1110,14 @@ ai-eval:  ## Run the opt-in AI generate wireability measurement (needs a seeded 
 # @pytest.mark.empty_stack (the ones that need an empty stack or take another path
 # on one); every other test runs once, in the seeded pass, against a stack that
 # has everything the unseeded one has and more. A plain `:=` here, so a variable of
-# that name in the environment is never read; only the command line sets it.
-# test-e2e-seeded empties it on its own sub-make, so the seeded pass is always the
-# whole suite. tests/unit/test_e2e_pass_selection.py pins that every e2e test is
-# selected by at least one pass of nightly.yml, everything, and master.
+# that name in the environment is not read unless make runs with -e; the command
+# line sets it, and so does an exported MAKEFLAGS that carries E2E_MARK_EXPR=...,
+# which make reads as command line. So every gate pass names it on its own
+# sub-make (`master` passes E2E_MARK_EXPR= empty), since a value on the command
+# line outranks one MAKEFLAGS carries, and test-e2e-seeded empties it on its own
+# sub-make, so the seeded pass is always the whole suite. A bare `make test-e2e`
+# still reads MAKEFLAGS. tests/unit/test_e2e_pass_selection.py pins that every e2e
+# test is selected by at least one pass of nightly.yml, everything, and master.
 E2E_MARK_EXPR :=
 
 # Shared body for test-e2e and test-e2e-seeded (issue #629), so the two

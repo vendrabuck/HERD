@@ -5,7 +5,7 @@ import threading
 import httpx
 
 from .catalog import SEED_USERS
-from .client import BASE, fetch_all_items
+from .client import BASE
 from .groups import get_user_id
 from .pool import USER_POOL_SIZE, SeedRequestError, run_bounded, send_with_retry
 
@@ -13,13 +13,16 @@ CREATED = "created"
 EXISTED = "existed"
 
 
-def _register(client: httpx.Client, spec: dict) -> tuple[str, str | None]:
+def _register(
+    client: httpx.Client, spec: dict, stop: threading.Event | None = None
+) -> tuple[str, str | None]:
     """Register one seed user: (CREATED, id) or (EXISTED, None).
 
     A 201 is a new account and a 409 one that already exists (by email or
     username, auth answers the same 409 for both). Any other status, after a 429
     or 503 was waited out, raises SeedRequestError. A new admin gets its role
-    right away; the role write must answer 200.
+    right away; the role write must answer 200. `stop` ends a wait for a retry
+    (send_with_retry).
     """
     resp = send_with_retry(
         client,
@@ -27,6 +30,7 @@ def _register(client: httpx.Client, spec: dict) -> tuple[str, str | None]:
         f"{BASE}/auth/register",
         accept=frozenset({201, 409}),
         json={"email": spec["email"], "username": spec["username"], "password": spec["password"]},
+        stop=stop,
     )
     if resp.status_code == 409:
         return EXISTED, None
@@ -38,6 +42,7 @@ def _register(client: httpx.Client, spec: dict) -> tuple[str, str | None]:
             f"{BASE}/auth/users/{uid}/role",
             accept=frozenset({200}),
             json={"role": "admin"},
+            stop=stop,
         )
     return CREATED, uid
 
@@ -60,18 +65,50 @@ def _role_waves(users: list[dict]) -> list[list[dict]]:
     return waves
 
 
-def _restore_admin_roles(client: httpx.Client, admins_existing: list[dict]) -> int:
+# Accounts per page of the listing _restore_admin_roles reads.
+ACCOUNTS_PAGE = 500
+
+
+def _all_accounts(client: httpx.Client, stop: threading.Event | None = None) -> list[dict]:
+    """Every account auth lists, page by page.
+
+    Unlike `fetch_all_items`, which prints and returns what it has on a failed
+    page, a page answered with anything but 200 (after a 429 or 503 was waited
+    out) raises SeedRequestError naming the route and the status: a partial list
+    would leave an admin it missed without its role, and the run would not say so.
+    """
+    accounts: list[dict] = []
+    skip = 0
+    while True:
+        resp = send_with_retry(
+            client,
+            "GET",
+            f"{BASE}/auth/users?skip={skip}&limit={ACCOUNTS_PAGE}",
+            accept=frozenset({200}),
+            stop=stop,
+        )
+        data = resp.json()
+        accounts.extend(data["items"])
+        skip += ACCOUNTS_PAGE
+        if skip >= data["total"]:
+            return accounts
+
+
+def _restore_admin_roles(
+    client: httpx.Client, admins_existing: list[dict], stop: threading.Event | None = None
+) -> int:
     """Give the admin role to every seed admin that exists without it.
 
     A run interrupted between an admin's registration and its role write leaves
     that account a plain user, and the next run's 409 would leave it so. One
-    listing of every account finds them; returns how many roles were written.
+    listing of every account finds them (a failed page fails the seed, see
+    `_all_accounts`); returns how many roles were written.
     """
     if not admins_existing:
         return 0
     wanted = {spec["username"] for spec in admins_existing}
     fixed = 0
-    for account in fetch_all_items(client, f"{BASE}/auth/users"):
+    for account in _all_accounts(client, stop):
         if account["username"] in wanted and account.get("role") not in ("admin", "superadmin"):
             send_with_retry(
                 client,
@@ -79,6 +116,7 @@ def _restore_admin_roles(client: httpx.Client, admins_existing: list[dict]) -> i
                 f"{BASE}/auth/users/{account['id']}/role",
                 accept=frozenset({200}),
                 json={"role": "admin"},
+                stop=stop,
             )
             fixed += 1
     return fixed
@@ -97,7 +135,9 @@ def create_users(
     serial path.
 
     Raises SeedRequestError on the first answer that is neither a new account nor
-    an existing one (the pool stops and waits for the requests in flight first).
+    an existing one (the pool stops and waits for the requests in flight first),
+    and when the listing that restores the seed admins' roles fails. `stop` stops
+    the pool and ends a request's wait for a retry, raising PoolStopped.
     """
     users = SEED_USERS if users is None else users
     workers = USER_POOL_SIZE if workers is None else workers
@@ -107,7 +147,7 @@ def create_users(
     admins_existing: list[dict] = []
 
     def work(spec: dict) -> None:
-        outcome, _uid = _register(client, spec)
+        outcome, _uid = _register(client, spec, stop)
         with lock:
             counts[outcome] += 1
             if outcome == EXISTED and spec["role"] == "admin":
@@ -121,7 +161,7 @@ def create_users(
 
     for wave in _role_waves(users):
         run_bounded(wave, work, workers=workers, stop=stop)
-    restored = _restore_admin_roles(client, admins_existing)
+    restored = _restore_admin_roles(client, admins_existing, stop)
     if restored:
         print(f"  Restored the admin role on {restored} existing seed admin(s)")
     return {**counts, "roles_restored": restored}

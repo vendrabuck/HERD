@@ -234,7 +234,7 @@ GATE_HEADERS: tuple[Header, ...] = (
     Header("Starting ephemeral stack for integration + e2e + load"),
     Header("Contract tests", (PYTEST,)),
     Header("Integration tests", (PYTEST,)),
-    Header("E2E tests", (PYTEST,)),
+    Header("E2E tests (unseeded, empty_stack only)", (PYTEST,)),
     Header("LDAP-mode stack tests (gate auth switched to LDAP)", (PYTEST,)),
     Header(
         "OIDC-mode stack tests (gate auth switched to OIDC)",

@@ -4,18 +4,24 @@ The rows are planned first, by pure functions (`l1_connection_rows`,
 `l2_connection_rows`), then sent through `POST /cabling/connections/bulk` in
 batches of at most `BULK_BATCH` rows (issue #1307). The bulk route applies the
 single create's per-row rules (the self-loop refusal and the device-group
-boundary) and creates every row that passes in one commit, so the rows created
-are the ones the one-request-per-row seed created; about 6,900 requests become
-about 35. Rows of one batch share a `created_at`; the connection listing breaks
-that tie by id (`created_at desc, id`).
+boundary) and creates every row that passes in one commit, so it creates the
+rows the one-request-per-row seed created; about 6,900 requests become about 35.
+Rows of one batch share a `created_at`; the connection listing breaks that tie
+by id (`created_at desc, id`). One difference: when inventory cannot confirm a
+device's group membership, the single create let the row through, and the bulk
+route answers 503 for the whole batch. It looks each distinct device of a batch
+up separately, so a batch is that many inventory calls (about 60 for an L1
+batch, about 130 for an L2 one); the `[seed-wait]` lines and the closing wait
+summary show how often that answer came.
 
 A batch answered 503 (inventory could not confirm device-group membership, and
 nothing was created) is sent again after the answer's `Retry-After`, one second
 when it names none, as `send_with_retry` does for every seed request; a batch
 still refused after that, or answered with any status but 200, fails the seed
-with the route and the status. A row the route rejects is counted and its first
-reason printed, as the one-request-per-row seed created no row for a refused
-create either.
+with the route and the status. A row the route rejects fails the seed too
+(`post_connection_rows`): the seed plans only rows it expects to be created, so
+a rejected one means the stack and the plan disagree, and the run must say so
+rather than leave a fabric short.
 """
 
 import httpx
@@ -27,7 +33,7 @@ from .catalog import (
     L2_PORTS_PER_PA,
 )
 from .client import BASE
-from .pool import send_with_retry
+from .pool import SeedRequestError, send_with_retry
 
 # ConnectionBulkCreate's cap on items per request.
 BULK_BATCH = 200
@@ -58,31 +64,41 @@ def _already_cabled(client: httpx.Client, device_id: str) -> bool:
     return data.get("total", len(data.get("items", []))) > 0
 
 
-def post_connection_rows(client: httpx.Client, rows: list[dict]) -> tuple[int, int]:
-    """Send `rows` in order, BULK_BATCH at a time; returns (created, rejected)."""
+def post_connection_rows(client: httpx.Client, rows: list[dict]) -> int:
+    """Send `rows` in order, BULK_BATCH at a time; returns how many were created.
+
+    The first batch with a rejected row fails the seed: SeedRequestError names
+    the route, how many of that batch's rows were rejected, the first one's
+    reason, and how many rows were created up to then. No later batch is sent.
+    The batch's accepted rows, and every earlier batch's, stay created (the route
+    commits them together). A rerun then creates nothing for that fabric if its
+    first switch already holds a cable, as it does once any of that switch's rows
+    was created (the first batch holds its first rows): the rerun guard,
+    `_already_cabled`, looks at that one switch only (issue #1753).
+    """
     created = 0
-    rejected = 0
-    first_reason = None
+    route = f"{BASE}/cabling/connections/bulk"
     for start in range(0, len(rows), BULK_BATCH):
         batch = rows[start : start + BULK_BATCH]
         resp = send_with_retry(
-            client,
-            "POST",
-            f"{BASE}/cabling/connections/bulk",
-            accept=frozenset({200}),
-            json={"items": batch},
+            client, "POST", route, accept=frozenset({200}), json={"items": batch}
         )
         report = resp.json()
         created += report["created"]
-        rejected += report["rejected"]
-        if first_reason is None:
+        if report["rejected"]:
             first_reason = next(
                 (row.get("error") for row in report["rows"] if row["status"] != "created"),
                 None,
             )
-    if rejected:
-        print(f"    {rejected} row(s) rejected, the first because: {first_reason}")
-    return created, rejected
+            raise SeedRequestError(
+                "POST",
+                resp.request.url.path,
+                resp.status_code,
+                f"{report['rejected']} of {len(batch)} row(s) in the batch from row {start} "
+                f"rejected, the first because: {first_reason}; {created} row(s) created "
+                "so far stay created",
+            )
+    return created
 
 
 def l1_connection_rows(
@@ -209,8 +225,7 @@ def create_connections(
         f"{len(client_device_ids)} client devices, {len(edge_switch_ids)} edge x "
         f"{len(hub_switch_ids)} hub switches) in batches of {BULK_BATCH}..."
     )
-    created, _rejected = post_connection_rows(client, rows)
-    return created
+    return post_connection_rows(client, rows)
 
 
 def create_l2_connections(
@@ -235,5 +250,4 @@ def create_l2_connections(
         f"{len(client_device_ids)} client devices, {len(l2_switch_ids)} edge x "
         f"{len(l2_hub_switch_ids)} hub switches) in batches of {BULK_BATCH}..."
     )
-    created, _rejected = post_connection_rows(client, rows)
-    return created
+    return post_connection_rows(client, rows)

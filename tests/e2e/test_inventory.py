@@ -16,19 +16,32 @@ WAIT = 15
 
 @pytest.mark.empty_stack
 def test_inventory_page_loads(logged_in_browser, base_url):
-    """Inventory page renders (table or empty state)."""
+    """The inventory page shows the admin's empty state when the stack has no
+    devices, and device rows when it has some; the device listing's own `total`
+    says which this stack is.
+
+    The page draws its table either way (with one placeholder row when the list
+    is empty), so waiting for a table judges nothing: on an empty stack the test
+    waits for the no-devices message, otherwise for a device row's expand button,
+    and in either case asserts the other is absent. The listing is read with no
+    filter, as the page reads it when the admin has no saved inventory filter;
+    the e2e tests that save one put back what they found.
+    """
     logged_in_browser.get(f"{base_url}/inventory")
     wait = WebDriverWait(logged_in_browser, WAIT)
-
-    # Wait for either the device table or an empty-state line starting "No devices"
-    wait.until(
-        EC.presence_of_element_located(
-            (
-                By.XPATH,
-                "//table | //*[contains(text(), 'No devices')]",
-            )
-        )
-    )
+    wait.until(EC.presence_of_element_located((By.TAG_NAME, "table")))
+    total = api_request(logged_in_browser, "GET", "/inventory/devices?skip=0&limit=1").json()[
+        "total"
+    ]
+    empty_state = (By.CSS_SELECTOR, "[data-testid='inventory-no-devices']")
+    device_row = (By.XPATH, "//tbody//button[@aria-label='Expand ports']")
+    if total == 0:
+        message = wait.until(EC.visibility_of_element_located(empty_state))
+        assert message.text.startswith("No devices yet."), message.text
+        assert logged_in_browser.find_elements(*device_row) == []
+    else:
+        wait.until(EC.presence_of_element_located(device_row))
+        assert logged_in_browser.find_elements(*empty_state) == []
 
 
 def test_inventory_has_search_input(logged_in_browser, base_url):

@@ -73,7 +73,7 @@ from .inventory import (
     get_or_create_template,
 )
 from .nos_lab import seed_nos_lab
-from .pool import USER_POOL_SIZE, BackgroundJob
+from .pool import USER_POOL_SIZE, WAITS, BackgroundJob
 from .timing import PhaseTimes
 from .topologies import seed_topologies
 from .users import create_users
@@ -117,20 +117,25 @@ def run_full(
     """The standard demo population. Was seed_devices_public.py's main().
 
     Prints one `[seed-time]` line as each phase ends and the phase table at the
-    end (seedtools/timing.py). A failure anywhere, or an interrupt, stops the
-    user pool and waits for its requests in flight before it propagates.
+    end (seedtools/timing.py), then the count of 429 and 503 waits per route
+    (seedtools/pool.py, `WAITS`), which a failed or interrupted run prints too. A
+    failure anywhere, or an interrupt, stops the user pool and waits for its
+    requests in flight before it propagates.
     """
     times = times if times is not None else PhaseTimes()
     times.start()
+    WAITS.reset()
     users_job = start_users(client, times)
     times.on_lap = users_job.raise_if_failed
     try:
         _run_full_phases(client, users_job, times, seed_frr=seed_frr, seed_nos=seed_nos)
     except BaseException:
         users_job.cancel()
+        print("\n" + WAITS.summary())
         raise
     times.finish()
     print("\n" + times.table())
+    print("\n" + WAITS.summary())
 
 
 def _run_full_phases(

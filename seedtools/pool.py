@@ -2,22 +2,34 @@
 
 User creation is the seed's bcrypt-bound phase: every `POST /auth/register`
 hashes one password at cost 12, about a fifth of a second of one core. Auth runs
-that work on at most `MAX_AUTO_HASH_THREADS` (4) worker threads, half the CPUs it
-may use (IAM-HASH-7, `services/auth/app/services/passwords.py`), so a serial seed
-leaves all but one of them idle. `run_bounded` runs the creates on
-`USER_POOL_SIZE` threads, never more:
+that work on `max(1, min(MAX_AUTO_HASH_THREADS, cpus // 2))` worker threads
+unless an operator sets `AUTH_PASSWORD_HASH_THREADS` (IAM-HASH-7,
+`services/auth/app/services/passwords.py`): 4 on a host where auth sees 8 or
+more CPUs, 2 on the nightly's 4-vCPU runner. A serial seed leaves all but one of
+them idle. `run_bounded` runs the creates on `USER_POOL_SIZE` (4) threads, never
+more:
 
-- More workers than auth's hashing threads add no throughput. A request beyond
-  them waits for a hashing slot inside auth, and at most 25 per thread may wait
-  before auth answers 503 (`HASH_MAX_WAITING_PER_THREAD`); four in flight never
-  comes near that bound on any host.
+- The pool is as wide as auth's MAXIMUM automatic thread count, so on a host
+  where auth runs 4 hashing threads every registration in flight has one, and
+  more workers would only queue inside auth. Where auth runs fewer (2 on a 4-vCPU
+  runner), the requests beyond its threads wait for a hashing slot inside auth:
+  two at a time there, each for about one hash, a fifth of a second. Auth answers
+  503 only when a request has waited `HASH_WAIT_SECONDS` (5) for a slot, or when
+  `HASH_MAX_WAITING_PER_THREAD` (25) requests per thread already wait (50 with 2
+  threads); two waiting for a fifth of a second is far under both.
 - The seed registers as the superadmin, and a registration that carries an
   admin's token does not count against the per-source attempt allowance (60 at
   once, one more a second; IAM-LOGIN-7). Should a 429 come anyway (a token that
   no longer verifies), `send_with_retry` waits the answer's `Retry-After`, the
   time until the next attempt refills, and asks once more; it never sends again
-  sooner. A 503 from the hashing pool (`Retry-After: 5`) is waited out the same
-  way.
+  sooner. A 503 (the hashing pool at capacity, `Retry-After: 5`; or the bulk
+  cabling route when inventory could not confirm a device's group) is waited out
+  the same way. Every wait prints one `[seed-wait]` line (see `wait_line`), and
+  `WAITS` counts the waits per route for the summary `run_full` prints at the
+  end of the run, so a nightly log shows how often the real stack said "not
+  now". A wait is slept in slices of `WAIT_SLICE_SECONDS` with `stop` checked
+  before each, so a stop set from outside ends a waiting request within one
+  slice.
 - Every other unexpected answer fails the seed: `SeedRequestError` names the
   method, the route, and the status, and the pool stops handing out work, waits
   for the requests already in flight, and raises it. Nothing is skipped quietly.
@@ -29,6 +41,7 @@ from outside (a seed interrupted while users are still being created).
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -40,21 +53,28 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 # Auth's MAX_AUTO_HASH_THREADS: the most hashing threads auth runs unless an
-# operator raises AUTH_PASSWORD_HASH_THREADS. tests/unit/test_seed_pool.py pins
-# the two equal and below auth's per-thread waiting bound.
+# operator sets AUTH_PASSWORD_HASH_THREADS (it runs fewer on a host with fewer
+# than 8 CPUs). tests/unit/test_seed_pool.py pins the two equal and below auth's
+# per-thread waiting bound.
 USER_POOL_SIZE = 4
 
 # Statuses that mean "not now, ask again after Retry-After": the attempt allowance
-# (429, IAM-LOGIN-7) and the hashing pool at capacity (503, IAM-HASH-7).
+# (429, IAM-LOGIN-7), the hashing pool at capacity (503, IAM-HASH-7), and the bulk
+# cabling route when it cannot confirm device-group membership (503).
 RETRYABLE_STATUSES = frozenset({429, 503})
 # How often one request may be told to wait before the seed gives up on it. At
 # one second a refill and five seconds a busy pool, that is one to five minutes.
 MAX_WAITS_PER_REQUEST = 60
 # The wait when an answer names none, or names something that is not a number.
 DEFAULT_RETRY_AFTER_SECONDS = 1
+# The longest single sleep: a wait is slept in slices this long, with `stop`
+# checked before each.
+WAIT_SLICE_SECONDS = 1
 
 # The one sleep the module calls, a module attribute so a test can replace it.
 _sleep = time.sleep
+
+_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class SeedRequestError(RuntimeError):
@@ -72,7 +92,8 @@ class SeedRequestError(RuntimeError):
 
 
 class PoolStopped(RuntimeError):
-    """The pool was stopped from outside before every item ran."""
+    """The pool was stopped from outside before every item ran, or a request
+    was stopped while it waited out a 429 or 503."""
 
 
 def retry_after_seconds(response: httpx.Response) -> int:
@@ -95,6 +116,66 @@ def _detail(response: httpx.Response) -> str:
     return response.text[:200]
 
 
+def route_of(method: str, path: str) -> str:
+    """`<METHOD> <path>` with every id replaced by `{id}`: one key per route."""
+    return f"{method} {_ID.sub('{id}', path)}"
+
+
+class WaitTally:
+    """How many times the requests to each route were told to wait (429 or 503).
+
+    `send_with_retry` notes every route it sends to, so a route it sent to and
+    never waited on counts zero. `summary()` is the closing block `run_full`
+    prints; `reset()` starts a run's count.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._waits: dict[str, int] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._waits.clear()
+
+    def sent(self, method: str, path: str) -> None:
+        with self._lock:
+            self._waits.setdefault(route_of(method, path), 0)
+
+    def waited(self, method: str, path: str) -> None:
+        key = route_of(method, path)
+        with self._lock:
+            self._waits[key] = self._waits.get(key, 0) + 1
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._waits)
+
+    def summary(self) -> str:
+        """One line per route, in the order the run first sent to each."""
+        lines = ["Seed waits on a 429 or 503, per route:"]
+        counts = self.counts()
+        if not counts:
+            lines.append("  no request went through send_with_retry")
+        lines.extend(f"  {route}: {count}" for route, count in counts.items())
+        return "\n".join(lines)
+
+
+# The run's tally: `send_with_retry` counts into it unless handed another.
+WAITS = WaitTally()
+
+
+def wait_line(method: str, path: str, status: int, attempt: int, seconds: int) -> str:
+    """The line printed for one wait: which request, which attempt, how long."""
+    return (
+        f"    [seed-wait] {method} {path}: attempt {attempt} answered {status}, waiting {seconds} s"
+    )
+
+
+def _raise_if_stopped(stop: threading.Event | None, method: str, path: str) -> None:
+    if stop is not None and stop.is_set():
+        raise PoolStopped(f"{method} {path}: stopped while waiting to ask again")
+
+
 def send_with_retry(
     client: httpx.Client,
     method: str,
@@ -103,25 +184,40 @@ def send_with_retry(
     accept: frozenset[int],
     json: object | None = None,
     max_waits: int = MAX_WAITS_PER_REQUEST,
+    stop: threading.Event | None = None,
+    tally: WaitTally | None = None,
 ) -> httpx.Response:
     """Send one request; wait out a 429 or 503 by its Retry-After, then ask again.
 
     Returns the response when its status is in `accept`. Raises SeedRequestError
     for any other status, and for a 429 or 503 still answered after `max_waits`
-    waits.
+    waits. Each wait prints `wait_line` and counts one in `tally` (`WAITS` by
+    default), and is slept in slices of WAIT_SLICE_SECONDS; when `stop` is set
+    before a slice, or once the wait is over, it raises PoolStopped instead of
+    sleeping on or asking again.
     """
+    tally = WAITS if tally is None else tally
     waits = 0
     while True:
         response = client.request(method, url, json=json)
+        path = response.request.url.path
+        tally.sent(method, path)
         if response.status_code in accept:
             return response
         if response.status_code in RETRYABLE_STATUSES and waits < max_waits:
             waits += 1
-            _sleep(retry_after_seconds(response))
+            seconds = retry_after_seconds(response)
+            print(wait_line(method, path, response.status_code, waits, seconds))
+            tally.waited(method, path)
+            remaining = seconds
+            while remaining > 0:
+                _raise_if_stopped(stop, method, path)
+                piece = min(WAIT_SLICE_SECONDS, remaining)
+                _sleep(piece)
+                remaining -= piece
+            _raise_if_stopped(stop, method, path)
             continue
-        raise SeedRequestError(
-            method, response.request.url.path, response.status_code, _detail(response)
-        )
+        raise SeedRequestError(method, path, response.status_code, _detail(response))
 
 
 def run_bounded(
@@ -188,8 +284,9 @@ def run_bounded(
 class BackgroundJob:
     """Run one callable on a thread of its own; `result()` joins it and re-raises.
 
-    `stop` is handed to the callable's pool so `cancel()` can stop it: the pool
-    finishes the requests in flight and its thread ends.
+    `stop` is handed to the callable's pool and to its requests so `cancel()` can
+    stop it: the pool finishes the requests in flight, a request waiting out a
+    429 or 503 stops within one WAIT_SLICE_SECONDS slice, and its thread ends.
     """
 
     def __init__(self, target: Callable[[threading.Event], R], name: str) -> None:
