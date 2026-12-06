@@ -22,6 +22,7 @@ import { flushPending } from "../flushPending";
 import { MemoryDataRouter } from "../dataRouter";
 import { placesHoldingSecret, startLeakWatch, stopLeakWatch, type LeakWatch } from "../secretLeaks";
 import { WebhooksPage } from "@/pages/admin/WebhooksPage";
+import formCases from "../fixtures/webhookFormCases.json";
 
 const SECRET = "Wq7-webhook-signing-key-shown-exactly-once-3Rv";
 const STAMP = "2030-01-01T00:00:00Z";
@@ -78,9 +79,15 @@ let ledger: Record<string, unknown> = {};
 let registerAnswer: () => Response | Promise<Response>;
 let client: QueryClient;
 
+// The router location as text, its state included: the memory router never
+// writes window.history, so this is where a secret put in router state shows.
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location">{location.pathname + location.search + location.hash}</output>;
+  return (
+    <output data-testid="location">
+      {location.pathname + location.search + location.hash + " " + JSON.stringify(location.state ?? null)}
+    </output>
+  );
 }
 
 // An in-app navigation away from the page, as a nav link would send it.
@@ -249,8 +256,19 @@ function rowOf(urlOrDescription: string): HTMLElement {
   return screen.getByRole("cell", { name: urlOrDescription }).closest("tr") as HTMLElement;
 }
 
+// The name sits between U+2068 and U+2069, the plain-text form of <bdi>.
 const LATE_TEXT =
-  'Webhook "slow-hook" was registered but its signing key could not be shown. Delete it and register it again.';
+  'Webhook "\u2068slow-hook\u2069" was registered but its signing key could not be shown. Delete it and register it again.';
+// The late-answer toast breaks a long name inside the toast.
+const LATE_OPTIONS = { className: "[overflow-wrap:anywhere]" };
+const LOST_TEXT =
+  "No usable answer came back, so the webhook may have been registered without its signing key being shown. Check the list before registering it again, and delete it if it is there.";
+
+/** No link, and nothing the browser would fetch, names the receiver's host anywhere in the document. */
+function expectNoLinkToReceiver() {
+  expect(screen.queryAllByRole("link", { hidden: true })).toEqual([]);
+  expect(document.querySelector(`[href*="receiver.example.com"], [src*="receiver.example.com"]`)).toBe(null);
+}
 
 describe("WebhooksPage list (INTEG-UI-6)", () => {
   it("renders one row per webhook in the route's order, its state, and actions named for it", async () => {
@@ -312,6 +330,61 @@ describe("WebhooksPage list (INTEG-UI-6)", () => {
     expect(receiverHits).toBe(0);
   });
 
+  it("the target URL is never a link in the key summary, the deliveries dialog, the confirm dialogs, or a toast", async () => {
+    // No description, so the URL is the webhook's name wherever one is shown.
+    webhooks = [webhook({ id: "w-a", description: null })];
+    renderPage();
+    await screen.findByRole("table");
+
+    // The register step, the URL in the summary beside the key.
+    const dialog = await openRegister();
+    fillForm(dialog, { url: RECEIVER, events: ["reservation.created"] });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
+    const shown = await screen.findByRole("dialog", { name: "Webhook registered" });
+    expect(summary(shown)["Target URL"]).toBe(RECEIVER);
+    expectNoLinkToReceiver();
+    fireEvent.click(within(shown).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: `Delete webhook ${RECEIVER}` })).toHaveLength(2));
+
+    // The deliveries dialog: its title and its sentence name the URL.
+    fireEvent.click(screen.getAllByRole("button", { name: `Show deliveries of webhook ${RECEIVER}` })[1]);
+    const deliveries = await screen.findByRole("dialog", { name: `Deliveries of ${RECEIVER}` });
+    await within(deliveries).findByText("No deliveries yet");
+    expect(within(deliveries).getAllByText(RECEIVER).length).toBeGreaterThan(0);
+    expectNoLinkToReceiver();
+    fireEvent.click(within(deliveries).getByRole("button", { name: "Close dialog" }));
+
+    // The pause and delete confirmations name it in their descriptions.
+    fireEvent.click(screen.getAllByRole("button", { name: `Pause webhook ${RECEIVER}` })[1]);
+    expect(screen.getByRole("dialog", { name: "Pause webhook" })).toHaveAccessibleDescription(
+      new RegExp(`^Pause "${RECEIVER}"\\?`),
+    );
+    expectNoLinkToReceiver();
+    fireEvent.click(within(screen.getByRole("dialog", { name: "Pause webhook" })).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getAllByRole("button", { name: `Delete webhook ${RECEIVER}` })[1]);
+    expect(screen.getByRole("dialog", { name: "Delete webhook" })).toHaveAccessibleDescription(
+      new RegExp(`^Delete "${RECEIVER}"\\?`),
+    );
+    expectNoLinkToReceiver();
+    await flushPending();
+    expect(receiverHits).toBe(0);
+  });
+
+  it("the late-answer toast that names a webhook by its URL is plain text, never an element", async () => {
+    const release = holdRegister();
+    const view = renderPage();
+    const dialog = await openRegister();
+    fillForm(dialog, { url: RECEIVER, events: ["reservation.created"] });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
+    await within(dialog).findByRole("button", { name: "Registering..." });
+    view.unmount();
+    await release();
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    const [message] = toastError.mock.calls[0];
+    expect(typeof message).toBe("string");
+    expect(message).toContain(`"\u2068${RECEIVER}\u2069"`);
+  });
+
   it("an empty list shows the empty state, not a table", async () => {
     renderPage();
     expect(await screen.findByText("No webhooks yet")).toBeInTheDocument();
@@ -359,6 +432,16 @@ describe("WebhooksPage one-time signing key (INTEG-UI-8)", () => {
     expect(document.body.innerHTML).not.toContain(SECRET);
   });
 
+  it("the summary beside the key says None for a webhook registered without a description", async () => {
+    renderPage();
+    const dialog = await openRegister();
+    fillForm(dialog, { url: RECEIVER, events: ["reservation.updated"] });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
+    const shown = await screen.findByRole("dialog", { name: "Webhook registered" });
+    expect(posts).toEqual([{ target_url: RECEIVER, event_types: ["reservation.updated"] }]);
+    expect(summary(shown)).toEqual({ "Target URL": RECEIVER, Events: "reservation.updated", Description: "None" });
+  });
+
   it.each([
     ["Done", (d: HTMLElement) => fireEvent.click(within(d).getByRole("button", { name: "Done" }))],
     ["the close button", (d: HTMLElement) => fireEvent.click(within(d).getByRole("button", { name: "Close dialog" }))],
@@ -395,6 +478,53 @@ describe("WebhooksPage one-time signing key (INTEG-UI-8)", () => {
     expect(posts).toHaveLength(1);
   });
 
+  it("stays open through repeated Escapes and a native close while the request is out, and shows its answer", async () => {
+    const release = holdRegister();
+    renderPage();
+    const dialog = (await openRegister()) as HTMLDialogElement;
+    fillForm(dialog, { url: RECEIVER, events: ["reservation.created"], description: "slow-hook" });
+    const register = within(dialog).getByRole("button", { name: "Register" });
+    register.focus();
+    fireEvent.click(register);
+    const registering = await within(dialog).findByRole("button", { name: "Registering..." });
+
+    // Chrome moves focus from the clicked Register button to the body once it
+    // is disabled; jsdom keeps it there, so blur() stands in for that. The
+    // dialog takes focus back, and Escape then targets it.
+    expect(document.activeElement).toBe(registering);
+    registering.blur();
+    await flushPending(10);
+    expect(document.activeElement).toBe(dialog);
+    for (let i = 0; i < 3; i += 1) {
+      expect(fireEvent.keyDown(document.activeElement as Element, { key: "Escape" })).toBe(false);
+    }
+    expect(dialog.open).toBe(true);
+    // What Chrome does on a repeated Escape with no click between: it closes
+    // the dialog itself, with no cancelable `cancel` first. jsdom has no close
+    // watcher, so close() from outside stands in for it.
+    dialog.close();
+    await flushPending(10);
+    expect(dialog.open).toBe(true);
+    expect(screen.getByRole("dialog", { name: "Register webhook" })).toBe(dialog);
+
+    await release();
+    const shown = await screen.findByRole("dialog", { name: "Webhook registered" });
+    expect(shown).toBe(dialog);
+    expect(dialog.open).toBe(true);
+    expect(within(shown).getByRole("textbox", { name: "Signing key" })).toHaveValue(SECRET);
+    expect(posts).toHaveLength(1);
+    expect(toastError).not.toHaveBeenCalled();
+
+    // Done closes it, and Register Webhook opens an empty form again.
+    fireEvent.click(within(shown).getByRole("button", { name: "Done" }));
+    await flushPending(10);
+    expect(dialog.open).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Register Webhook" }));
+    const again = await screen.findByRole("dialog", { name: "Register webhook" });
+    expect(again).toBe(dialog);
+    expect(within(again).getByLabelText("Target URL")).toHaveValue("");
+  });
+
   it("an answer that lands after the page unmounted is reported as registered but not shown, never as a success", async () => {
     const release = holdRegister();
     const view = renderPage();
@@ -405,12 +535,181 @@ describe("WebhooksPage one-time signing key (INTEG-UI-8)", () => {
 
     view.unmount();
     await release();
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(LATE_TEXT));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(LATE_TEXT, LATE_OPTIONS));
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(posts).toHaveLength(1);
     // The list is marked for a refetch, so the row shows when the page is back.
     expect(client.getQueryState(["webhooks"])?.isInvalidated).toBe(true);
     expect(placesHoldingKey()).toEqual([]);
+  });
+});
+
+describe("WebhooksPage names a webhook by operator text (INTEG-UI-6)", () => {
+  // A URL with a right-to-left override and no break opportunity for 300 characters.
+  const RLO_URL = "https://rlo.example.com/" + "\u202e" + "x".repeat(300);
+
+  // The <bdi> that holds the name inside `container`, and the text around it.
+  function isolatedName(container: HTMLElement): { bdi: HTMLElement; outside: string } {
+    const bdis = container.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    const bdi = bdis[0] as HTMLElement;
+    const copy = container.cloneNode(true) as HTMLElement;
+    copy.querySelector("bdi")?.remove();
+    return { bdi, outside: copy.textContent ?? "" };
+  }
+
+  it("the confirmations and the deliveries title isolate the name in a <bdi> that breaks anywhere, and cut nothing", async () => {
+    webhooks = [webhook({ id: "w-r", description: null, target_url: RLO_URL })];
+    renderPage();
+    await screen.findByRole("table");
+
+    fireEvent.click(screen.getByRole("button", { name: `Pause webhook ${RLO_URL}` }));
+    const pause = screen.getByRole("dialog", { name: "Pause webhook" });
+    const pauseText = document.getElementById(pause.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    const inPause = isolatedName(pauseText);
+    expect(inPause.bdi.textContent).toBe(RLO_URL);
+    expect(inPause.bdi).toHaveClass("[overflow-wrap:anywhere]");
+    expect(inPause.outside).not.toContain("\u202e");
+    expect(inPause.outside).toMatch(/^Pause ""\? It gets no event from now on/);
+    fireEvent.click(within(pause).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: `Delete webhook ${RLO_URL}` }));
+    const del = screen.getByRole("dialog", { name: "Delete webhook" });
+    const delText = document.getElementById(del.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    const inDelete = isolatedName(delText);
+    expect(inDelete.bdi.textContent).toBe(RLO_URL);
+    expect(inDelete.bdi).toHaveClass("[overflow-wrap:anywhere]");
+    expect(inDelete.outside).toMatch(/^Delete ""\? Its delivery history/);
+    fireEvent.click(within(del).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: `Show deliveries of webhook ${RLO_URL}` }));
+    const deliveries = await screen.findByRole("dialog", { name: `Deliveries of ${RLO_URL}` });
+    const title = document.getElementById(deliveries.getAttribute("aria-labelledby") ?? "") as HTMLElement;
+    const inTitle = isolatedName(title);
+    expect(inTitle.bdi.textContent).toBe(RLO_URL);
+    expect(inTitle.bdi).toHaveClass("[overflow-wrap:anywhere]");
+    expect(inTitle.outside).toBe("Deliveries of ");
+    // The sentence that names the URL holds it in a <bdi> of its own, broken anywhere.
+    const sentence = within(deliveries).getByText(/^One row per event sent to/);
+    const inSentence = isolatedName(sentence);
+    expect(inSentence.bdi.textContent).toBe(RLO_URL);
+    expect(inSentence.bdi).toHaveClass("break-all");
+    expect(inSentence.outside).not.toContain("\u202e");
+  });
+
+  it("each row action's label is plain text that ends with the name, so nothing of it follows the name", async () => {
+    webhooks = [
+      webhook({ id: "w-r", description: null, target_url: RLO_URL }),
+      webhook({ id: "w-d", description: "\u202ebackwards-desc", is_active: false }),
+    ];
+    renderPage();
+    await screen.findByRole("table");
+    const labels = [...document.querySelectorAll("tbody button")].map((b) => b.getAttribute("aria-label") ?? "");
+    expect(labels).toEqual([
+      `Show deliveries of webhook ${RLO_URL}`,
+      `Pause webhook ${RLO_URL}`,
+      `Delete webhook ${RLO_URL}`,
+      "Show deliveries of webhook \u202ebackwards-desc",
+      "Resume webhook \u202ebackwards-desc",
+      "Delete webhook \u202ebackwards-desc",
+    ]);
+  });
+
+  it("the late-answer toast isolates the name between U+2068 and U+2069 and breaks it anywhere", async () => {
+    const release = holdRegister();
+    const view = renderPage();
+    const dialog = await openRegister();
+    fillForm(dialog, { url: RLO_URL, events: ["reservation.created"] });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
+    await within(dialog).findByRole("button", { name: "Registering..." });
+    view.unmount();
+    await release();
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `Webhook "\u2068${RLO_URL}\u2069" was registered but its signing key could not be shown. Delete it and register it again.`,
+        LATE_OPTIONS,
+      ),
+    );
+  });
+});
+
+describe("WebhooksPage register answer lost or unusable (INTEG-UI-8)", () => {
+  // The server registers the webhook, then the page gets no usable answer.
+  function registerThen(answer: () => Response): void {
+    const create = registerAnswer;
+    registerAnswer = async () => {
+      await create();
+      return answer();
+    };
+  }
+
+  const LOST: [string, () => Response][] = [
+    ["a network error", () => HttpResponse.error()],
+    ["a 500 from the service", () => new HttpResponse("Internal Server Error", { status: 500 })],
+    ["a 502 from the gateway", () => new HttpResponse("Bad Gateway", { status: 502 })],
+    ["a 504 from the gateway", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    [
+      "an unreadable 2xx",
+      () => new HttpResponse("<!doctype html><title>x</title>", { status: 201, headers: { "Content-Type": "text/html" } }),
+    ],
+    ["a 201 of {}", () => HttpResponse.json({}, { status: 201 })],
+    [
+      "a 201 whose key is not a string",
+      () => HttpResponse.json({ ...webhooks[0], secret: 42 }, { status: 201 }),
+    ],
+    [
+      "a 201 with the key but events that are not a list",
+      () => HttpResponse.json({ ...webhooks[0], event_types: "reservation.created", secret: SECRET }, { status: 201 }),
+    ],
+  ];
+
+  it.each(LOST)(
+    "after %s the page says it may have been registered, keeps the form, and the refetched list shows the row",
+    async (_case, answer) => {
+      registerThen(answer);
+      renderPage();
+      await screen.findByText("No webhooks yet");
+      const dialog = await openRegister();
+      fillForm(dialog, { url: RECEIVER, events: ["reservation.created"], description: "lost-hook" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
+
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(LOST_TEXT));
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastSuccess).not.toHaveBeenCalled();
+      // Refetched whatever the outcome: the row the server created shows.
+      expect(await screen.findByRole("cell", { name: "lost-hook" })).toBeInTheDocument();
+      // The form stays, as typed, and nothing holds the key.
+      expect(screen.getByRole("dialog", { name: "Register webhook" })).toBe(dialog);
+      expect(within(dialog).getByLabelText("Target URL")).toHaveValue(RECEIVER);
+      expect(within(dialog).getByLabelText("Description (optional)")).toHaveValue("lost-hook");
+      expect(within(dialog).getByRole("button", { name: "Register" })).toBeEnabled();
+      expect(document.body.innerHTML).not.toContain(SECRET);
+      expect(placesHoldingKey()).toEqual([]);
+    },
+  );
+
+  it("a retry after a lost answer is the admin's choice, and the row is on the page before they make it", async () => {
+    registerThen(() => HttpResponse.error());
+    renderPage();
+    await screen.findByText("No webhooks yet");
+    const dialog = await openRegister();
+    fillForm(dialog, { url: RECEIVER, events: ["reservation.created"], description: "lost-hook" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(LOST_TEXT));
+    expect(await screen.findByRole("cell", { name: "lost-hook" })).toBeInTheDocument();
+    expect(posts).toHaveLength(1);
+
+    // The admin registers again anyway: the page sends it, and shows the key.
+    registerAnswer = () => {
+      const created = webhook({ id: "w-second", description: "lost-hook" });
+      webhooks = [created, ...webhooks];
+      return HttpResponse.json({ ...created, secret: SECRET }, { status: 201 });
+    };
+    fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
+    const shown = await screen.findByRole("dialog", { name: "Webhook registered" });
+    expect(within(shown).getByRole("textbox", { name: "Signing key" })).toHaveValue(SECRET);
+    expect(posts).toHaveLength(2);
+    await waitFor(() => expect(screen.getAllByRole("cell", { name: "lost-hook" })).toHaveLength(2));
   });
 });
 
@@ -468,6 +767,26 @@ describe("WebhooksPage register form mirrors the server (INTEG-UI-7)", () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
+  it("a URL with a lone surrogate is sent, and the server's refusal reaches the admin", async () => {
+    // The one case the form sends and the server refuses (webhookFormCases.json):
+    // the form stays as lax as it is, and the server's own answer is shown.
+    const lone = formCases.cases.find((c) => c.case === "a lone surrogate") as {
+      form: { target_url: string };
+      body: unknown;
+      server_answer: { status: number; body: { detail: { loc: string[]; msg: string }[] } };
+    };
+    registerAnswer = () => HttpResponse.json(lone.server_answer.body, { status: lone.server_answer.status });
+    renderPage();
+    const dialog = await openRegister();
+    fillForm(dialog, { url: lone.form.target_url, events: ["reservation.created"] });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
+    const [error] = lone.server_answer.body.detail;
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(`${error.loc.join(".")}: ${error.msg}`));
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(posts).toEqual([lone.body]);
+    expect(screen.getByRole("dialog", { name: "Register webhook" })).toBeInTheDocument();
+  });
+
   it.each([
     [
       "a 422 for a host that is not public",
@@ -483,13 +802,20 @@ describe("WebhooksPage register form mirrors the server (INTEG-UI-7)", () => {
     ],
     ["a 503 when the key cannot be stored", 503, { detail: "Secrets service unavailable" }, "Secrets service unavailable"],
     ["a 403", 403, { detail: "Admin or superadmin role required" }, "Admin or superadmin role required"],
+    ["a 413 with no detail", 413, {}, "Failed to register webhook"],
+    ["a 503 from the gateway with no detail", 503, {}, "Failed to register webhook"],
   ])("%s shows the server's text and keeps the form", async (_case, status, body, text) => {
     registerAnswer = () => HttpResponse.json(body, { status });
     renderPage();
     const dialog = await openRegister();
     fillForm(dialog, { url: "https://kept.example.com", events: ["reservation.created"] });
+    const listReads = client.getQueryState(["webhooks"])?.dataUpdateCount ?? 0;
     fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+    // A refusal the server wrote: never "may have been registered".
+    expect(toastError).toHaveBeenCalledTimes(1);
+    // The list is refetched whatever the outcome.
+    await waitFor(() => expect(client.getQueryState(["webhooks"])?.dataUpdateCount).toBe(listReads + 1));
     expect(screen.getByRole("dialog", { name: "Register webhook" })).toBeInTheDocument();
     expect(within(dialog).getByLabelText("Target URL")).toHaveValue("https://kept.example.com");
     expect(within(dialog).getByRole("checkbox", { name: "reservation.created" })).toBeChecked();
@@ -583,15 +909,111 @@ describe("WebhooksPage pause, resume, and delete (INTEG-UI-6)", () => {
       "The signing key of this subscription is in use elsewhere in the secrets service; release it there first, then delete the subscription again",
     ],
     [503, "Secrets service unavailable"],
-    [404, "Webhook not found"],
-  ])("a delete refused with %s shows the server's text and keeps the row", async (status, detail) => {
+  ])("a delete refused with %s shows the server's text, closes the confirmation, and keeps the row", async (status, detail) => {
     server.use(http.delete("/api/v1/webhooks/:id", () => HttpResponse.json({ detail }, { status })));
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Delete webhook billing-receiver" }));
     await confirmIn("Delete webhook", "Delete");
     await waitFor(() => expect(toastError).toHaveBeenCalledWith(detail));
     expect(toastSuccess).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Delete webhook" })).not.toBeInTheDocument();
+    await flushPending();
     expect(screen.getByRole("cell", { name: "billing-receiver" })).toBeInTheDocument();
+  });
+
+  it("a pause refused by the server shows its text, closes the confirmation, and keeps the row Active", async () => {
+    server.use(
+      http.patch("/api/v1/webhooks/:id", () => HttpResponse.json({ detail: "integration is down" }, { status: 503 })),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Pause webhook billing-receiver" }));
+    await confirmIn("Pause webhook", "Pause");
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("integration is down"));
+    expect(screen.queryByRole("dialog", { name: "Pause webhook" })).not.toBeInTheDocument();
+    expect(screen.getByText("Active")).toBeInTheDocument();
+  });
+
+  // Another admin deleted the webhook after this page listed it: every
+  // request about it answers 404 and the page's row is stale.
+  const STALE: [string, () => Promise<void>][] = [
+    [
+      "pause",
+      async () => {
+        fireEvent.click(await screen.findByRole("button", { name: "Pause webhook billing-receiver" }));
+        await confirmIn("Pause webhook", "Pause");
+      },
+    ],
+    [
+      "resume",
+      async () => {
+        fireEvent.click(await screen.findByRole("button", { name: "Resume webhook billing-receiver" }));
+      },
+    ],
+    [
+      "delete",
+      async () => {
+        fireEvent.click(await screen.findByRole("button", { name: "Delete webhook billing-receiver" }));
+        await confirmIn("Delete webhook", "Delete");
+      },
+    ],
+  ];
+
+  it.each(STALE)("a %s answered 404 shows the server's text and refetches the list, so the stale row goes", async (action, act) => {
+    webhooks = [webhook({ id: "w-1", description: "billing-receiver", is_active: action !== "resume" })];
+    const notFound = () => HttpResponse.json({ detail: "Webhook not found" }, { status: 404 });
+    server.use(http.patch("/api/v1/webhooks/:id", notFound), http.delete("/api/v1/webhooks/:id", notFound));
+    renderPage();
+    await screen.findByRole("cell", { name: "billing-receiver" });
+    webhooks = [];
+    await act();
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Webhook not found"));
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(await screen.findByText("No webhooks yet")).toBeInTheDocument();
+  });
+
+  it("a refusal other than 404 does not refetch the list", async () => {
+    server.use(
+      http.patch("/api/v1/webhooks/:id", () => HttpResponse.json({ detail: "integration is down" }, { status: 503 })),
+    );
+    renderPage();
+    await screen.findByRole("cell", { name: "billing-receiver" });
+    const reads = client.getQueryState(["webhooks"])?.dataUpdateCount;
+    fireEvent.click(screen.getByRole("button", { name: "Pause webhook billing-receiver" }));
+    await confirmIn("Pause webhook", "Pause");
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("integration is down"));
+    await flushPending();
+    expect(client.getQueryState(["webhooks"])?.dataUpdateCount).toBe(reads);
+  });
+
+  it("while a resume is out the row's Resume waits, so a double click sends one request", async () => {
+    webhooks = [webhook({ id: "w-1", description: "billing-receiver", is_active: false })];
+    let release: () => void = () => {};
+    server.use(
+      http.patch("/api/v1/webhooks/:id", async ({ request, params }) => {
+        const body = (await request.json()) as { is_active: boolean };
+        patches.push({ id: String(params.id), body });
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        webhooks = webhooks.map((w) => ({ ...w, is_active: body.is_active }));
+        return HttpResponse.json(webhooks[0]);
+      }),
+    );
+    renderPage();
+    const resume = await screen.findByRole("button", { name: "Resume webhook billing-receiver" });
+    fireEvent.click(resume);
+    fireEvent.click(resume);
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(resume).toBeDisabled();
+    // Deliveries and Delete stay available.
+    expect(screen.getByRole("button", { name: "Show deliveries of webhook billing-receiver" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Delete webhook billing-receiver" })).toBeEnabled();
+    fireEvent.click(resume);
+    await act(async () => {
+      release();
+    });
+    expect(await screen.findByText("Active")).toBeInTheDocument();
+    expect(patches).toEqual([{ id: "w-1", body: { is_active: true } }]);
   });
 });
 
@@ -643,6 +1065,20 @@ describe("WebhooksPage deliveries (INTEG-UI-9)", () => {
     const dialog = await openDeliveries();
     expect(await within(dialog).findByText("No deliveries yet")).toBeInTheDocument();
     expect(within(dialog).queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("a read answered 404 shows the server's reason and refetches the list, so the stale row goes", async () => {
+    renderPage();
+    await screen.findByRole("cell", { name: "billing-receiver" });
+    // Another admin deletes it; this page still lists it.
+    webhooks = [];
+    ledger["w-1"] = HttpResponse.json({ detail: "Webhook not found" }, { status: 404 });
+    const dialog = await openDeliveries();
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Could not load deliveries. Webhook not found");
+    expect(await screen.findByText("No webhooks yet")).toBeInTheDocument();
+    // The list refetch reads the list only, not the ledger again.
+    await flushPending();
+    expect(deliveryReads).toHaveLength(1);
   });
 
   it("a failed read shows the server's reason with Retry, which loads the ledger", async () => {
@@ -744,7 +1180,7 @@ describe("WebhooksPage asks before leaving while a signing key is at stake (INTE
     expect(await screen.findByText("elsewhere page")).toBeInTheDocument();
 
     await release();
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(LATE_TEXT));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(LATE_TEXT, LATE_OPTIONS));
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(document.body.innerHTML).not.toContain(SECRET);
     expect(placesHoldingKey()).toEqual([]);

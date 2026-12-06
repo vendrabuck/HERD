@@ -13,7 +13,16 @@ import formCases from "../fixtures/webhookFormCases.json";
 // Each case's `accepted` was produced by the integration service's own
 // WebhookCreate, and services/integration/tests/test_webhook_form_parity.py
 // holds that schema to it, so the form below is judged against the server.
-type FormCase = { case: string; form: WebhookForm; body: Record<string, unknown>; accepted: boolean };
+// A case marked `known_disagreement` is one the form sends and the server
+// refuses (its `server_answer` is the running app's answer, which the parity
+// test pins and the page test shows): the form is never stricter than the server.
+type FormCase = {
+  case: string;
+  form: WebhookForm;
+  body: Record<string, unknown>;
+  accepted: boolean;
+  known_disagreement?: string;
+};
 const CASES = formCases.cases as FormCase[];
 const NAMED_CASES: (readonly [string, FormCase])[] = CASES.map((c) => [c.case, c] as const);
 
@@ -27,7 +36,13 @@ describe("the register form mirrors the server's schema (INTEG-UI-7)", () => {
   });
 
   it.each(NAMED_CASES)("%s: refused by the form exactly when the server refuses it", (_name, c) => {
-    expect(webhookFormProblem(c.form) === null).toBe(c.accepted);
+    expect(webhookFormProblem(c.form) === null).toBe(c.known_disagreement ? true : c.accepted);
+  });
+
+  it("the only case the form sends and the server refuses is a lone surrogate", () => {
+    expect(CASES.filter((c) => c.known_disagreement).map((c) => [c.case, c.accepted])).toEqual([
+      ["a lone surrogate", false],
+    ]);
   });
 
   it.each(NAMED_CASES)("%s: sends the body the server judged", (_name, c) => {

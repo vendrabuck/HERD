@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
   Webhook,
   WebhookCreate,
@@ -6,6 +6,7 @@ import type {
   WebhookDelivery,
   WebhookUpdate,
 } from "@/types/webhook.types";
+import { hasFields, isString, isStringList, responseStatus } from "@/lib/errors";
 import apiClient from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
@@ -64,6 +65,20 @@ export function useWebhooks() {
 }
 
 /**
+ * Whether a register answer can be shown: a non-empty `secret`, and every
+ * field the dialog renders of the type it renders (INTEG-UI-8). Anything else
+ * is read as a lost answer, never rendered.
+ */
+export function isUsableWebhookCreated(answer: unknown): boolean {
+  return hasFields(answer, {
+    secret: (v) => typeof v === "string" && v !== "",
+    target_url: isString,
+    event_types: isStringList,
+    description: (v) => v === undefined || v === null || typeof v === "string",
+  });
+}
+
+/**
  * Register a webhook and refetch the list. Not a `useMutation`, for the reason
  * `useOneTimeSecretRequest` gives: the answer holds the signing key.
  */
@@ -71,8 +86,18 @@ export function useRegisterWebhook() {
   const { request, isPending } = useOneTimeSecretRequest<WebhookCreate, WebhookCreated>(
     registerWebhook,
     WEBHOOKS_KEY,
+    isUsableWebhookCreated,
   );
   return { register: request, isPending };
+}
+
+/**
+ * Refetch the list (only the list, not the ledgers under its key) when a
+ * request about one subscription answered 404: another admin deleted it, and
+ * the page's row is stale (INTEG-UI-6).
+ */
+function refetchListOnNotFound(queryClient: QueryClient, err: unknown): void {
+  if (responseStatus(err) === 404) void queryClient.invalidateQueries({ queryKey: WEBHOOKS_KEY, exact: true });
 }
 
 /** PATCH /v1/webhooks/{id} with `{is_active}`: pause or resume (INTEG-HOOK-9), then refetch. */
@@ -81,6 +106,7 @@ export function useSetWebhookActive() {
   return useMutation({
     mutationFn: setWebhookActive,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: WEBHOOKS_KEY }),
+    onError: (err) => refetchListOnNotFound(queryClient, err),
   });
 }
 
@@ -93,14 +119,23 @@ export function useDeleteWebhook() {
       queryClient.removeQueries({ queryKey: [...WEBHOOKS_KEY, id, "deliveries"] });
       return queryClient.invalidateQueries({ queryKey: WEBHOOKS_KEY, exact: true });
     },
+    onError: (err) => refetchListOnNotFound(queryClient, err),
   });
 }
 
 /** The newest delivery rows of one subscription; no request while `id` is null. */
 export function useWebhookDeliveries(id: string | null) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: [...WEBHOOKS_KEY, id, "deliveries"],
-    queryFn: () => fetchDeliveries(id as string),
+    queryFn: async () => {
+      try {
+        return await fetchDeliveries(id as string);
+      } catch (err: unknown) {
+        refetchListOnNotFound(queryClient, err);
+        throw err;
+      }
+    },
     enabled: id !== null,
   });
 }

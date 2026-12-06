@@ -3,6 +3,7 @@ import toast from "react-hot-toast";
 import { useDeleteWebhook, useSetWebhookActive, useWebhooks } from "@/api/webhooks";
 import { RegisterWebhookDialog } from "@/components/admin/RegisterWebhookDialog";
 import { WebhookDeliveriesDialog } from "@/components/admin/WebhookDeliveriesDialog";
+import { WebhookName } from "@/components/admin/WebhookName";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -18,7 +19,12 @@ const ACTION_CLASS = "text-xs disabled:opacity-50";
  * only through the AdminGuard route group, so it carries no role check of its
  * own: every subscription route is admin or superadmin only (INTEG-HOOK-1),
  * and both roles may do everything here. A target URL is operator text: it is
- * rendered as text, never as a link, and the browser never requests it.
+ * rendered as text, never as a link, and the browser never requests it. Where
+ * a sentence or a title names a webhook, `WebhookName` isolates the name and
+ * breaks it when long; each per-row action's `aria-label` is plain text and
+ * ends with the name, so no text of the label follows it. A pause, resume, or
+ * delete answered 404 (another admin deleted the webhook) refetches the list,
+ * so the stale row goes.
  */
 export function WebhooksPage() {
   const webhooksQuery = useWebhooks();
@@ -32,12 +38,26 @@ export function WebhooksPage() {
   const [deleteTarget, setDeleteTarget] = useState<Webhook | null>(null);
   const [deliveriesTarget, setDeliveriesTarget] = useState<Webhook | null>(null);
 
+  // The rows whose pause or resume is out: their Pause and Resume wait for
+  // the answer. Held here, set in the click itself, because the mutation's
+  // own pending state reaches the page a tick later, after a double click's
+  // second click.
+  const [changing, setChanging] = useState<ReadonlySet<string>>(() => new Set());
+
   const changeActive = async (webhook: Webhook, isActive: boolean) => {
+    if (changing.has(webhook.id)) return;
+    setChanging((current) => new Set(current).add(webhook.id));
     try {
       await setActive.mutateAsync({ id: webhook.id, isActive });
       toast.success(isActive ? "Webhook resumed" : "Webhook paused");
     } catch (err: unknown) {
       toast.error(errorDetail(err, isActive ? "Failed to resume webhook" : "Failed to pause webhook"));
+    } finally {
+      setChanging((current) => {
+        const next = new Set(current);
+        next.delete(webhook.id);
+        return next;
+      });
     }
   };
 
@@ -57,9 +77,6 @@ export function WebhooksPage() {
     }
     setDeleteTarget(null);
   };
-
-  // The row whose pause or resume is out, so its buttons wait for the answer.
-  const changing = setActive.isPending ? setActive.variables?.id : undefined;
 
   return (
     <div className="h-full overflow-y-auto">
@@ -111,7 +128,7 @@ export function WebhooksPage() {
                 <tbody className="divide-y divide-gray-100">
                   {webhooks.map((webhook) => {
                     const name = webhookName(webhook);
-                    const busy = changing === webhook.id;
+                    const busy = changing.has(webhook.id);
                     return (
                       <tr key={webhook.id} className="hover:bg-gray-50">
                         <td className="px-4 py-3 font-mono text-xs text-gray-900 break-all">{webhook.target_url}</td>
@@ -191,7 +208,12 @@ export function WebhooksPage() {
       <ConfirmDialog
         open={pauseTarget !== null}
         title="Pause webhook"
-        description={`Pause "${pauseTarget ? webhookName(pauseTarget) : ""}"? It gets no event from now on, and nothing is queued: resuming does not send the events it missed. A delivery already under way finishes.`}
+        description={
+          <>
+            Pause &quot;{pauseTarget && <WebhookName webhook={pauseTarget} />}&quot;? It gets no event from now on, and
+            nothing is queued: resuming does not send the events it missed. A delivery already under way finishes.
+          </>
+        }
         confirmLabel="Pause"
         onConfirm={handlePause}
         onCancel={() => setPauseTarget(null)}
@@ -200,7 +222,12 @@ export function WebhooksPage() {
       <ConfirmDialog
         open={deleteTarget !== null}
         title="Delete webhook"
-        description={`Delete "${deleteTarget ? webhookName(deleteTarget) : ""}"? Its delivery history and its signing key are deleted with it, and its receiver gets no further events. This cannot be undone.`}
+        description={
+          <>
+            Delete &quot;{deleteTarget && <WebhookName webhook={deleteTarget} />}&quot;? Its delivery history and its
+            signing key are deleted with it, and its receiver gets no further events. This cannot be undone.
+          </>
+        }
         confirmLabel="Delete"
         destructive
         onConfirm={handleDelete}

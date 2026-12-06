@@ -69,16 +69,33 @@ function newGlobals(watch: LeakWatch): unknown[] {
 
 const storeModules = import.meta.glob<Record<string, unknown>>("/src/stores/*.ts", { eager: true });
 
+// The whole document as markup, except the read-only fields that show the
+// secret itself (`OneTimeSecretPanel`'s field, while it is on screen): the
+// html element's own attributes, the head, and every other element of the body.
+function documentOutsideTheShownField(secret: string): string {
+  const copy = document.documentElement.cloneNode(true) as HTMLElement;
+  for (const field of copy.querySelectorAll("input[readonly]")) {
+    if ((field as HTMLInputElement).value === secret) field.remove();
+  }
+  return copy.outerHTML;
+}
+
 /**
  * Every place the one-time secret rules forbid the secret (IAM-APITOK-13,
  * INTEG-UI-8) that a test can read, read now: the query and mutation caches,
  * every store's state, local and session storage, the window location, the
- * history state, the cookie, a global added since `startLeakWatch`, the
- * router location the test renders in a `data-testid="location"` element,
- * every toast call the test passes in, every console call, and the document
- * title. What it cannot see: a value held in a ref or a closure of a mounted
- * component, or in a module-scope variable that is not exported; those are
- * covered only by reading the code.
+ * history state, `window.name`, the cookie, a global added since
+ * `startLeakWatch`, the router location the test renders in a
+ * `data-testid="location"` element (its path, search, hash, and state, as the
+ * page tests' location probes render them), the document's markup outside the
+ * read-only field that shows the secret (the html element's attributes, such
+ * as its `dataset`, and the head included), every toast call the test passes
+ * in, every console call, and the document title. What it cannot see: a value
+ * held in a ref or a closure of a mounted component, in a module-scope
+ * variable that is not exported, or in a property set on an object that
+ * already existed when the test began (`navigator`, `document`, an element's
+ * own JavaScript property that is not an attribute); those are covered only
+ * by reading the code.
  */
 export function placesHoldingSecret(
   secret: string,
@@ -111,11 +128,13 @@ export function placesHoldingSecret(
   }
   if (window.location.href.includes(secret)) found.push("window location");
   if (JSON.stringify(window.history.state ?? null).includes(secret)) found.push("history state");
+  if (window.name.includes(secret)) found.push("window name");
   if (document.cookie.includes(secret)) found.push("cookie");
   if (holds(newGlobals(watch))) found.push("new global");
   if (screen.queryByTestId("location")?.textContent?.includes(secret)) found.push("router location");
   if (holds(toastCalls)) found.push("toast");
   if (holds(watch.consoleSpies.map((s) => s.mock.calls))) found.push("console");
   if (document.title.includes(secret)) found.push("document title");
+  if (documentOutsideTheShownField(secret).includes(secret)) found.push("document");
   return found;
 }

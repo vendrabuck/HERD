@@ -12,9 +12,11 @@ INTEG-HOOK-25). No delivery is driven: the key's use in a signature is pinned by
 There is no key rotation to drive: the routes offer none (INTEG-HOOK-26).
 
 While the register request is held, Escape is pressed twice: the dialog must stay
-open and then show the key. Chrome may fire a second `cancel` that the page cannot
-block; if this step fails, the shared `Modal` closes natively while its owner still
-holds the request, so the key would be issued out of sight.
+open and then show the key. Chrome closes a modal dialog natively on a repeated
+Escape with no click between, with no `cancel` the page can refuse; the shared
+`Modal` (through `useModalDialog`) takes Escape on keydown and shows the dialog
+again while its owner holds the request. If this step fails, the key would be
+issued out of sight.
 
 The key is never put in an assertion's rendered values or in a Playwright
 expectation: every check that holds it compares first and asserts a boolean with a
@@ -160,6 +162,8 @@ def test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete(pw_
         assert long_enough, "the shown key is shorter than 32 characters"
         expect(dialog.get_by_role("button", name="Copy signing key", exact=True)).to_be_focused()
         expect(dialog.get_by_text("You will not see it again", exact=False)).to_be_visible()
+        # The target URL in the summary is text, never a link.
+        expect(dialog.get_by_role("link")).to_have_count(0)
 
         # --- Effect: the subscription exists as registered, and no read carries the key ---
         row = _row_by_description(pw_page, description)
@@ -233,6 +237,7 @@ def test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete(pw_
         shown_ledger = ledger_resp.json()
         deliveries = pw_page.locator("dialog[open]")
         expect(deliveries).to_have_accessible_name(f"Deliveries of {description}")
+        expect(deliveries.get_by_role("link")).to_have_count(0)
         if shown_ledger:
             expect(deliveries.locator("tbody tr")).to_have_count(len(shown_ledger))
         else:

@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ApiToken, ApiTokenCreate, ApiTokenCreated } from "@/types/apiToken.types";
+import { hasFields, isString, type FieldCheck } from "@/lib/errors";
 import apiClient from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
@@ -32,6 +33,22 @@ export function useApiTokens() {
 }
 
 /**
+ * Whether a create answer can be shown: a non-empty `token`, and every field
+ * the dialog renders of the type it renders (IAM-APITOK-13). Anything else is
+ * read as a lost answer, never rendered.
+ */
+export function isUsableApiTokenCreated(answer: unknown): boolean {
+  const expiresAt: FieldCheck = (v) => v === undefined || v === null || typeof v === "string";
+  return hasFields(answer, {
+    token: (v) => typeof v === "string" && v !== "",
+    name: isString,
+    principal_id: isString,
+    role: isString,
+    expires_at: expiresAt,
+  });
+}
+
+/**
  * Create a token and refetch the list (IAM-APITOK-13). Deliberately NOT a
  * `useMutation`, for the reason `useOneTimeSecretRequest` gives: the answer
  * is the raw token, and a mutation's cache would keep it after the dialog is
@@ -41,6 +58,7 @@ export function useCreateApiToken() {
   const { request, isPending } = useOneTimeSecretRequest<ApiTokenCreate, ApiTokenCreated>(
     createApiToken,
     API_TOKENS_KEY,
+    isUsableApiTokenCreated,
   );
   return { create: request, isPending };
 }

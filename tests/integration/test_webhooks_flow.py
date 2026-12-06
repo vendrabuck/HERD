@@ -642,8 +642,8 @@ async def test_a_webhook_signing_key_is_managed_by_the_integration_service(admin
             await admin_client.delete(f"/v1/webhooks/{webhook_id}")
 
 
-# The keys of each answer the Webhooks page reads, as its types name them
-# (frontend/src/types/webhook.types.ts): a list or single row, and a ledger row.
+# The keys of a subscription as the Webhooks page reads it, a list row or the
+# PATCH answer (`Webhook` in frontend/src/types/webhook.types.ts).
 _PAGE_WEBHOOK_KEYS = {
     "id",
     "target_url",
@@ -654,14 +654,32 @@ _PAGE_WEBHOOK_KEYS = {
     "created_at",
 }
 
+# The keys of a ledger row as the page reads it (`WebhookDelivery` there).
+_PAGE_DELIVERY_KEYS = {
+    "id",
+    "subscription_id",
+    "event_id",
+    "event_type",
+    "status",
+    "attempts",
+    "response_status",
+    "last_error",
+    "created_at",
+    "delivered_at",
+}
+
 
 async def test_the_webhooks_page_calls_answer_no_signing_key(admin_client):
     """Issue #1330 (INTEG-UI-6, INTEG-UI-8, INTEG-HOOK-28), through the gateway: the
     calls the Webhooks page makes, in its order (register, list, pause, resume, the
     ledger, delete), answer the shapes the page reads, and only the register answer
     carries the signing key; every other answer is read as text and holds no part of
-    it. The ledger of a subscription no event reached is an empty list, and after the
-    delete the subscription and its ledger answer 404 `Webhook not found`."""
+    it. One call the page never makes is checked the same way: the single-item
+    GET, which a script reads. The ledger's rows, if any (the subscription listens
+    to `device.health_transition`, which a health poll elsewhere in the stack can
+    fire while the test runs), belong to this subscription and have the fields the
+    page reads. After the delete, the single-item GET and the ledger answer 404
+    `Webhook not found`."""
     description = f"it-1330-page-{uuid.uuid4().hex[:8]}"
     resp = await admin_client.post(
         "/v1/webhooks",
@@ -700,7 +718,11 @@ async def test_the_webhooks_page_calls_answer_no_signing_key(admin_client):
             f"/v1/webhooks/{webhook_id}/deliveries", params={"limit": 100}
         )
         assert ledger.status_code == 200, ledger.text
-        assert ledger.json() == []
+        assert isinstance(ledger.json(), list), ledger.text
+        for delivery in ledger.json():
+            assert set(delivery) == _PAGE_DELIVERY_KEYS
+            assert delivery["subscription_id"] == webhook_id
+            assert delivery["event_type"] == "device.health_transition"
         answers.append(ledger)
 
         single = await admin_client.get(f"/v1/webhooks/{webhook_id}")

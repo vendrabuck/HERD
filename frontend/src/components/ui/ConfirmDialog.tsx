@@ -1,10 +1,11 @@
-import { useId, useRef } from "react";
+import { useId, useRef, type ReactNode } from "react";
 import { useModalDialog } from "@/hooks/useModalDialog";
 
 interface ConfirmDialogProps {
   open: boolean;
   title: string;
-  description: string;
+  /** Text, or text with inline markup (a `<bdi>` around operator text); it describes the dialog. */
+  description: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
   destructive?: boolean;

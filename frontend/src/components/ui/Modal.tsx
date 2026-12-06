@@ -4,7 +4,8 @@ import { useModalDialog } from "@/hooks/useModalDialog";
 interface ModalProps {
   open: boolean;
   onClose: () => void;
-  title: string;
+  /** Text, or text with inline markup (a `<bdi>` around operator text); it names the dialog. */
+  title: React.ReactNode;
   children: React.ReactNode;
   className?: string;
   // Overrides the default "p-6" body padding; wider dialogs (e.g. the wiring

@@ -95,6 +95,18 @@ export function webhookName(webhook: Pick<Webhook, "description" | "target_url">
   return webhook.description && webhook.description.trim() !== "" ? webhook.description : webhook.target_url;
 }
 
+/**
+ * `text` between U+2068 FIRST STRONG ISOLATE and U+2069 POP DIRECTIONAL
+ * ISOLATE: the plain-text form of `<bdi>`, for a toast, which renders a
+ * string. A direction control inside `text` then reorders nothing after it.
+ */
+export function isolated(text: string): string {
+  return `\u2068${text}\u2069`;
+}
+
+/** The class that breaks a long unbroken string (a URL) inside its box rather than letting it overflow. */
+export const BREAK_ANYWHERE_CLASS = "[overflow-wrap:anywhere]";
+
 /** How many of the given ledger rows have each status, in first-seen order of status. */
 export function deliveryCounts(rows: readonly Pick<WebhookDelivery, "status">[]): [string, number][] {
   const counts = new Map<string, number>();

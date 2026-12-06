@@ -3,7 +3,8 @@ import { Modal } from "@/components/ui/Modal";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { loadState, noEntries } from "@/lib/loadState";
-import { deliveryCounts, webhookName } from "@/lib/webhooks";
+import { WebhookName } from "@/components/admin/WebhookName";
+import { deliveryCounts } from "@/lib/webhooks";
 import type { Webhook } from "@/types/webhook.types";
 
 function when(value: string | null, none: string): string {
@@ -16,7 +17,8 @@ function when(value: string | null, none: string): string {
  * holds one row per event, written once its delivery finished, so a failing
  * receiver shows as `dead` or `failed` rows here; the list route says nothing
  * about deliveries. `last_error` is the server's fixed text (INTEG-HOOK-14),
- * shown as text.
+ * shown as text. The target URL is text, never a link, inside a `<bdi>`
+ * in the sentence that names it, as the webhook's name is in the title.
  */
 export function WebhookDeliveriesDialog({
   webhook,
@@ -35,7 +37,15 @@ export function WebhookDeliveriesDialog({
     <Modal
       open={webhook !== null}
       onClose={onClose}
-      title={webhook ? `Deliveries of ${webhookName(webhook)}` : "Deliveries"}
+      title={
+        webhook ? (
+          <>
+            Deliveries of <WebhookName webhook={webhook} />
+          </>
+        ) : (
+          "Deliveries"
+        )
+      }
       className="max-w-5xl"
     >
       {webhook && (
@@ -43,7 +53,7 @@ export function WebhookDeliveriesDialog({
           <div className="flex items-start justify-between gap-4">
             <p className="text-sm text-gray-600">
               One row per event sent to{" "}
-              <span className="font-mono text-xs break-all">{webhook.target_url}</span>, newest first.{" "}
+              <bdi className="font-mono text-xs break-all">{webhook.target_url}</bdi>, newest first.{" "}
               <b>dead</b>: every attempt failed. <b>failed</b>: nothing was sent, because the destination
               was not allowed or the signing key could not be read.
             </p>

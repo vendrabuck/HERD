@@ -60,9 +60,15 @@ let deletes: string[] = [];
 let createAnswer: () => Response | Promise<Response>;
 let client: QueryClient;
 
+// The router location as text, its state included: the memory router never
+// writes window.history, so this is where a secret put in router state shows.
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location">{location.pathname + location.search + location.hash}</output>;
+  return (
+    <output data-testid="location">
+      {location.pathname + location.search + location.hash + " " + JSON.stringify(location.state ?? null)}
+    </output>
+  );
 }
 
 // An in-app navigation away from the page, as a nav link would send it.
@@ -604,16 +610,101 @@ describe("ApiTokensPage create refusals", () => {
       "Token role cannot exceed the principal's role",
     ],
     ["a 404 principal", 404, { detail: "Principal user not found" }, "Principal user not found"],
+    ["a 422 with no detail", 422, {}, "Failed to create API token"],
+    ["a 503 from the gateway with no detail", 503, {}, "Failed to create API token"],
   ])("%s shows the server's text and keeps the form", async (_case, status, body, text) => {
     createAnswer = () => HttpResponse.json(body, { status });
     renderPage();
     const dialog = await openCreate();
     fillForm(dialog, { name: "kept-name", principal: "u-user" });
+    const listReads = client.getQueryState(["apiTokens"])?.dataUpdateCount ?? 0;
     fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+    // A refusal the server wrote: never "may have been created".
+    expect(toastError).toHaveBeenCalledTimes(1);
+    // The list is refetched whatever the outcome.
+    await waitFor(() => expect(client.getQueryState(["apiTokens"])?.dataUpdateCount).toBe(listReads + 1));
     expect(screen.getByRole("dialog", { name: "Create API token" })).toBeInTheDocument();
     expect(within(dialog).getByLabelText("Name")).toHaveValue("kept-name");
     expect(toastSuccess).not.toHaveBeenCalled();
+  });
+});
+
+describe("ApiTokensPage create answer lost or unusable (IAM-APITOK-13)", () => {
+  const LOST_TEXT =
+    "No usable answer came back, so the API token may have been created without being shown. Check the list before creating another, and revoke it if it is there.";
+
+  // The server creates the token, then the page gets no usable answer.
+  function createThen(answer: () => Response): void {
+    const create = createAnswer;
+    createAnswer = async () => {
+      await create();
+      return answer();
+    };
+  }
+
+  const LOST: [string, () => Response][] = [
+    ["a network error", () => HttpResponse.error()],
+    ["a 500 from the service", () => new HttpResponse("Internal Server Error", { status: 500 })],
+    ["a 502 from the gateway", () => new HttpResponse("Bad Gateway", { status: 502 })],
+    ["a 504 from the gateway", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    [
+      "an unreadable 2xx",
+      () => new HttpResponse("<!doctype html><title>x</title>", { status: 201, headers: { "Content-Type": "text/html" } }),
+    ],
+    ["a 201 of {}", () => HttpResponse.json({}, { status: 201 })],
+    ["a 201 whose token is not a string", () => HttpResponse.json({ ...tokens[0], token: 42 }, { status: 201 })],
+    [
+      "a 201 with the token but a name that is an object",
+      () => HttpResponse.json({ ...tokens[0], name: { text: "x" }, token: SECRET }, { status: 201 }),
+    ],
+  ];
+
+  it.each(LOST)(
+    "after %s the page says it may have been created, keeps the form, and the refetched list shows the row",
+    async (_case, answer) => {
+      createThen(answer);
+      renderPage();
+      await screen.findByText("No API tokens yet");
+      const dialog = await openCreate();
+      fillForm(dialog, { name: "lost-bot", principal: "u-user" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(LOST_TEXT));
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastSuccess).not.toHaveBeenCalled();
+      // Refetched whatever the outcome: the row the server created shows.
+      expect(await screen.findByRole("cell", { name: "lost-bot" })).toBeInTheDocument();
+      expect(screen.getByRole("dialog", { name: "Create API token" })).toBe(dialog);
+      expect(within(dialog).getByLabelText("Name")).toHaveValue("lost-bot");
+      expect(within(dialog).getByRole("button", { name: "Create" })).toBeEnabled();
+      expect(document.body.innerHTML).not.toContain(SECRET);
+      expect(placesHoldingToken()).toEqual([]);
+    },
+  );
+
+  it("a retry after a lost answer is the admin's choice, and the row is on the page before they make it", async () => {
+    createThen(() => HttpResponse.error());
+    renderPage();
+    await screen.findByText("No API tokens yet");
+    const dialog = await openCreate();
+    fillForm(dialog, { name: "lost-bot", principal: "u-user" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(LOST_TEXT));
+    expect(await screen.findByRole("cell", { name: "lost-bot" })).toBeInTheDocument();
+    expect(posts).toHaveLength(1);
+
+    createAnswer = () => {
+      const created = token({ id: "t-second", name: "lost-bot" });
+      tokens = [created, ...tokens];
+      const { is_active: _active, last_used_at: _used, created_at: _at, ...answer } = created;
+      return HttpResponse.json({ ...answer, token: SECRET }, { status: 201 });
+    };
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    const shown = await screen.findByRole("dialog", { name: "API token created" });
+    expect(within(shown).getByRole("textbox", { name: "API token" })).toHaveValue(SECRET);
+    expect(posts).toHaveLength(2);
+    await waitFor(() => expect(screen.getAllByRole("cell", { name: "lost-bot" })).toHaveLength(2));
   });
 });
 

@@ -1,5 +1,36 @@
 import { useCallback, useState } from "react";
 import { useQueryClient, type QueryKey } from "@tanstack/react-query";
+import { responseStatus } from "@/lib/errors";
+
+/**
+ * The error `useOneTimeSecretRequest` throws for a 2xx answer its caller
+ * cannot use (no one-time value, or a field the dialog renders of the wrong
+ * type). It carries nothing from the answer.
+ */
+export class UnusableAnswerError extends Error {
+  constructor() {
+    super("The answer did not hold a usable one-time value");
+    this.name = "UnusableAnswerError";
+  }
+}
+
+/**
+ * Whether a failed create request may still have created what it asked for,
+ * so the page must not read the failure as "nothing was created". Both routes
+ * that answer a one-time value (auth's `POST /tokens`, integration's
+ * `POST /webhooks`) refuse with a 4xx before they write anything, and
+ * integration's only 503 (the signing key could not be stored) also stores
+ * nothing; a 503 from the gateway means the request was not passed on. Every
+ * other failure leaves the outcome unknown: no answer at all (a network error,
+ * a timeout, a cancelled request), an answer the client could not read, a 2xx
+ * without a usable value (`UnusableAnswerError`), a 500 (both routes can fail
+ * after their commit), and a 502, 504, or any other 5xx from the gateway.
+ */
+export function mayHaveBeenCreated(err: unknown): boolean {
+  const status = responseStatus(err);
+  if (status === null) return true;
+  return status >= 500 && status !== 503;
+}
 
 /**
  * A request whose answer carries a value the server returns exactly once (the
@@ -11,12 +42,18 @@ import { useQueryClient, type QueryKey } from "@tanstack/react-query";
  * its caller and keeps nothing; the refetch reads the list route, which never
  * carries the secret. `isPending` is true while a request is out.
  *
- * `send` and `listKey` must be stable (a module function and a module
- * constant), as `useCreateApiToken` and `useRegisterWebhook` pass them.
+ * The list is refetched whatever the outcome, a failure included, so a row
+ * the server created behind a lost answer shows before the admin tries
+ * again. An answer `isUsable` refuses is thrown as `UnusableAnswerError`,
+ * never handed back, so the dialog never renders a body of the wrong shape.
+ *
+ * `send`, `listKey`, and `isUsable` must be stable (module functions and a
+ * module constant), as `useCreateApiToken` and `useRegisterWebhook` pass them.
  */
 export function useOneTimeSecretRequest<TBody, TAnswer>(
   send: (body: TBody) => Promise<TAnswer>,
   listKey: QueryKey,
+  isUsable: (answer: unknown) => boolean,
 ) {
   const queryClient = useQueryClient();
   const [isPending, setIsPending] = useState(false);
@@ -25,13 +62,14 @@ export function useOneTimeSecretRequest<TBody, TAnswer>(
       setIsPending(true);
       try {
         const answer = await send(body);
-        void queryClient.invalidateQueries({ queryKey: listKey });
+        if (!isUsable(answer)) throw new UnusableAnswerError();
         return answer;
       } finally {
+        void queryClient.invalidateQueries({ queryKey: listKey });
         setIsPending(false);
       }
     },
-    [queryClient, send, listKey],
+    [queryClient, send, listKey, isUsable],
   );
   return { request, isPending };
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
+import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import { useRegisterWebhook } from "@/api/webhooks";
 import { Modal } from "@/components/ui/Modal";
 import { OneTimeSecretPanel } from "@/components/admin/OneTimeSecretPanel";
@@ -10,12 +11,18 @@ import {
 import { errorDetail } from "@/lib/errors";
 import { UNSAVED_WEBHOOK_KEY_SHOWN_TEXT, UNSAVED_WEBHOOK_REGISTERING_TEXT } from "@/lib/unsavedChanges";
 import {
+  BREAK_ANYWHERE_CLASS,
   WEBHOOK_EVENT_TYPES,
+  isolated,
   webhookCreateBody,
   webhookFormProblem,
   webhookName,
 } from "@/lib/webhooks";
 import type { WebhookCreate, WebhookCreated } from "@/types/webhook.types";
+
+/** The register request failed without a refusal from the server: the webhook may exist. */
+const ANSWER_LOST_TEXT =
+  "No usable answer came back, so the webhook may have been registered without its signing key being shown. Check the list before registering it again, and delete it if it is there.";
 
 const FIELD_CLASS =
   "w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400";
@@ -39,7 +46,10 @@ const FIELD_CLASS =
  * and an answer that lands after the flow unmounted is never reported as a
  * success: the admin gets an error saying the webhook was registered but its
  * key was not shown, to delete it and register it again (a key cannot be
- * rotated otherwise, INTEG-HOOK-26). A navigation the guard cannot hold (the
+ * rotated otherwise, INTEG-HOOK-26). A failure that is not a refusal the
+ * server wrote (`mayHaveBeenCreated`: no answer, an unreadable or unusable
+ * one, a 500, 502, or 504) says the webhook may have been registered, and
+ * the list is refetched either way. A navigation the guard cannot hold (the
  * signed-out redirect, a closed tab) can still leave such a webhook, which
  * the list then shows as Active.
  */
@@ -124,8 +134,10 @@ function RegisterWebhookFlow({
       if (!mounted.current) {
         // The page went away while the request was out: the webhook exists
         // but nobody saw its key. Say so, without the key, instead of a success.
+        // The name is operator text: isolated, and broken anywhere when long.
         toast.error(
-          `Webhook "${webhookName(answer)}" was registered but its signing key could not be shown. Delete it and register it again.`,
+          `Webhook "${isolated(webhookName(answer))}" was registered but its signing key could not be shown. Delete it and register it again.`,
+          { className: BREAK_ANYWHERE_CLASS },
         );
         return;
       }
@@ -134,7 +146,9 @@ function RegisterWebhookFlow({
       toast.success("Webhook registered");
     } catch (err: unknown) {
       onStage("form");
-      toast.error(errorDetail(err, "Failed to register webhook"));
+      // A refusal the server wrote registered nothing; any other failure may
+      // have, and the list (refetched whatever the outcome) shows it.
+      toast.error(mayHaveBeenCreated(err) ? ANSWER_LOST_TEXT : errorDetail(err, "Failed to register webhook"));
     }
   };
 

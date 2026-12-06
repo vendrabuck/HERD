@@ -110,6 +110,15 @@ export function errorDetail(err: unknown, fallback: string): string {
   return detailText(responseDetail(err), fallback);
 }
 
+/**
+ * The HTTP status of a failed request's answer, or null when the failure
+ * carries none (no answer arrived, or the client refused the answer).
+ */
+export function responseStatus(err: unknown): number | null {
+  const status = (err as { response?: { status?: unknown } } | null | undefined)?.response?.status;
+  return typeof status === "number" && Number.isInteger(status) ? status : null;
+}
+
 /** What a failed load says when no response arrived at all (issue #1320). */
 export const LOAD_FAILURE_NO_ANSWER = "The server did not answer.";
 

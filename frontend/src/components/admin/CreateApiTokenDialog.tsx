@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { useAllUsers } from "@/api/admin";
 import { useCreateApiToken } from "@/api/apiTokens";
+import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import { Modal } from "@/components/ui/Modal";
 import { LoadError } from "@/components/ui/LoadError";
 import { OneTimeSecretPanel } from "@/components/admin/OneTimeSecretPanel";
@@ -15,6 +16,10 @@ import { loadState } from "@/lib/loadState";
 import { UNSAVED_API_TOKEN_CREATING_TEXT, UNSAVED_API_TOKEN_SHOWN_TEXT } from "@/lib/unsavedChanges";
 import type { ApiTokenCreate, ApiTokenCreated, ApiTokenRole } from "@/types/apiToken.types";
 import type { User } from "@/types/auth.types";
+
+/** The create request failed without a refusal from the server: the token may exist. */
+const ANSWER_LOST_TEXT =
+  "No usable answer came back, so the API token may have been created without being shown. Check the list before creating another, and revoke it if it is there.";
 
 const FIELD_CLASS =
   "w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400";
@@ -37,7 +42,9 @@ const FIELD_CLASS =
  * before a reload or a tab close (`OneTimeSecretLeaveGuard`); and an answer
  * that lands after the flow unmounted is never reported as a success: the
  * admin gets an error saying the token was created but not shown, to revoke
- * it. A navigation the guard cannot hold (the signed-out redirect, a closed
+ * it. A failure that is not a refusal the server wrote (`mayHaveBeenCreated`:
+ * no answer, an unreadable or unusable one, a 500, 502, or 504) says the
+ * token may have been created, and the list is refetched either way. A navigation the guard cannot hold (the signed-out redirect, a closed
  * tab) can still leave such a token, which the list then shows as Active.
  */
 export function CreateApiTokenDialog({
@@ -183,7 +190,9 @@ function CreateApiTokenFlow({
       toast.success("API token created");
     } catch (err: unknown) {
       onStage("form");
-      toast.error(errorDetail(err, "Failed to create API token"));
+      // A refusal the server wrote created nothing; any other failure may
+      // have, and the list (refetched whatever the outcome) shows it.
+      toast.error(mayHaveBeenCreated(err) ? ANSWER_LOST_TEXT : errorDetail(err, "Failed to create API token"));
     }
   };
 
