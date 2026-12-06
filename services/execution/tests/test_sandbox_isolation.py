@@ -9,8 +9,8 @@ driver child process:
 2. POSIX resource limits (RLIMIT_AS, RLIMIT_CPU) are applied by the child
    wrapper (_runner.py) before it imports any driver code, so a driver that
    exhausts memory or CPU is killed rather than taking down the host, and the
-   child runs under all four shipped limits (RLIMIT_NOFILE and RLIMIT_NPROC too,
-   the one test that keeps the shipped RLIMIT_NPROC; see conftest.py). These
+   child runs under the three shipped limits (RLIMIT_NOFILE too) and under
+   RLIMIT_NPROC only when it is set (off by default, issue #1747). These
    limits are POSIX-only; the rlimit cases skip where os.fork is unavailable.
    The caps are applied in the child rather than via subprocess preexec_fn
    because preexec_fn is not thread-safe and driver execution runs under
@@ -370,8 +370,7 @@ def test_package_resource_module_cannot_switch_the_caps_off(monkeypatch, tmp_pat
 
 
 # Reports every limit the child runs under, as (soft, hard) pairs. It starts no thread
-# or process, so the user's host-wide count of them cannot fail it whatever the
-# RLIMIT_NPROC value.
+# or process, so it runs under any RLIMIT_NPROC value, 1 included.
 LIMITS_REPORT_DRIVER = """
 import resource
 
@@ -388,12 +387,14 @@ class Driver:
 
 
 @_skip_no_rlimit
-@pytest.mark.sandbox_nproc_limit
 def test_the_shipped_limits_reach_the_child():
-    """With every setting at its shipped default, the child runs under each of the
-    four limits as both soft and hard limit, RLIMIT_NPROC included: the one test that
-    keeps the shipped process limit (conftest's `_sandbox_nproc_unlimited` turns it off
-    for every other test, since the host-wide count is not what they are about)."""
+    """With every setting at its shipped default, the child runs under the address
+    space, CPU, and open-file limits as both soft and hard limit, and the runner sets
+    no process limit: the child keeps the RLIMIT_NPROC it inherited from this process
+    (issue #1747; the execution container's process limit bounds processes and
+    threads instead)."""
+    import resource
+
     from app.config import Settings
 
     shipped = {
@@ -402,14 +403,30 @@ def test_the_shipped_limits_reach_the_child():
         "RLIMIT_NOFILE": Settings.model_fields["driver_rlimit_nofile"].default,
         "RLIMIT_NPROC": Settings.model_fields["driver_rlimit_nproc"].default,
     }
-    assert shipped["RLIMIT_NPROC"] == 1024
+    assert shipped["RLIMIT_NPROC"] == 0
     assert dict(driver_sandbox._rlimit_pairs()) == shipped
+    inherited = list(resource.getrlimit(resource.RLIMIT_NPROC))
     driver_dir = _make_driver_dir(LIMITS_REPORT_DRIVER)
 
     result = execute_driver_method(driver_dir, "status", {}, timeout=10)
 
     assert result["success"] is True, result
-    assert result["output"] == {name: [value, value] for name, value in shipped.items()}
+    expected = {name: [value, value] for name, value in shipped.items() if value}
+    assert result["output"] == {**expected, "RLIMIT_NPROC": inherited}
+
+
+@_skip_no_rlimit
+def test_a_set_process_limit_reaches_the_child(monkeypatch):
+    """DRIVER_RLIMIT_NPROC, when set, reaches the child as both soft and hard limit
+    before any driver code runs. 1 is a value below any inherited hard limit, so the
+    runner can always set it; the driver starts nothing, so it runs under it."""
+    monkeypatch.setattr(driver_sandbox.settings, "driver_rlimit_nproc", 1)
+    driver_dir = _make_driver_dir(LIMITS_REPORT_DRIVER)
+
+    result = execute_driver_method(driver_dir, "status", {}, timeout=10)
+
+    assert result["success"] is True, result
+    assert result["output"]["RLIMIT_NPROC"] == [1, 1]
 
 
 def test_child_is_isolated_and_resolves_runner_then_package_then_deps(monkeypatch):

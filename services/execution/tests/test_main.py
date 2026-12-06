@@ -215,6 +215,53 @@ async def test_lifespan_starts_consumer_immediately_when_schema_ready(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_lifespan_starts_the_worker_pool_and_says_the_process_bound_first(monkeypatch):
+    """CFG-SBX-11 and CFG-SBX-12: before the schema step (and with it anything else
+    the lifespan starts), the worker pool runs every thread and is the loop's default
+    executor, and the process bound has been logged once with the settings' values;
+    on the way out the pool's idle threads end."""
+    import threading
+    import time
+
+    from app.services.worker_pool import WORKER_THREAD_PREFIX, worker_pool_size
+    from herd_common.schema_init import SchemaInitOutcome, SchemaInitResult
+
+    def pool_threads():
+        return [t for t in threading.enumerate() if t.name.startswith(WORKER_THREAD_PREFIX)]
+
+    _stub_lifespan_periphery(monkeypatch)
+    monkeypatch.setattr(main_module, "start_nats_consumer", AsyncMock())
+    seen: dict = {}
+
+    def bound(**kwargs):
+        seen["bound"] = kwargs
+
+    async def schema_step(*args, **kwargs):
+        seen["bound_logged_first"] = "bound" in seen
+        seen["default_thread"] = await asyncio.to_thread(lambda: threading.current_thread().name)
+        return SchemaInitOutcome(SchemaInitResult.ALREADY_MANAGED)
+
+    monkeypatch.setattr(main_module, "log_process_bound", bound)
+    monkeypatch.setattr(main_module, "create_all_and_stamp", schema_step)
+
+    app = SimpleNamespace(state=SimpleNamespace())
+    async with main_module.lifespan(app):
+        threads = pool_threads()
+        assert len(threads) == worker_pool_size()
+    assert seen["default_thread"].startswith(WORKER_THREAD_PREFIX)
+    assert seen["bound_logged_first"] is True
+    assert seen["bound"] == {
+        "pids_limit": settings.execution_pids_limit,
+        "nproc": settings.driver_rlimit_nproc,
+    }
+    # One 30-second budget for all of them, so a pool left running fails in 30 s.
+    deadline = time.monotonic() + 30
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    assert pool_threads() == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [True, False])
 async def test_consumer_step_reports_what_the_consumer_start_reported(monkeypatch, outcome):
     """Issue #1592: `_start_consumer_and_streams` answers the schema gate with

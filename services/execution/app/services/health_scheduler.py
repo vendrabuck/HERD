@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import random
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -62,6 +61,7 @@ from app.services.execution_service import (
     run_driver_action,
     status_output_says_unreachable,
 )
+from app.services.worker_pool import worker_pool_size
 
 # ROADMAP #13 iter 2: NATS stream + subject for health-transition events.
 # Publisher mirrors the inline `_publish_nats_event` helper from
@@ -82,14 +82,15 @@ CLAIM_WINDOW = timedelta(minutes=5)
 
 
 def _default_executor_cap() -> int:
-    """asyncio's default ThreadPoolExecutor size on this host.
+    """The default executor's size on this host: the worker pool the lifespan
+    starts (`worker_pool.worker_pool_size`, min(32, cpus + 4)).
 
-    Mirrors the CPython formula (min(32, cpus + 4)). Polls run their driver
-    subprocesses via asyncio.to_thread on that shared pool, so a configured
-    health_poll_max_concurrency above this cap cannot actually run in
-    parallel; run_health_scheduler_loop warns at startup when it is exceeded.
+    Polls run their driver subprocesses via asyncio.to_thread on that shared
+    pool, so a configured health_poll_max_concurrency above this cap cannot
+    actually run in parallel; run_health_scheduler_loop warns at startup when it
+    is exceeded.
     """
-    return min(32, (os.cpu_count() or 1) + 4)
+    return worker_pool_size()
 
 
 def _warn_if_concurrency_exceeds_pool() -> None:

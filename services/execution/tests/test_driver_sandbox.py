@@ -1756,8 +1756,8 @@ def _cleanup(record_path: str) -> None:
 @pytest.fixture
 def group_run(tmp_path):
     """(driver dir, context for a mode, record path); cleans up after the test. The
-    drivers fork: conftest's `_sandbox_nproc_unlimited` keeps the host-wide RLIMIT_NPROC
-    count out of these tests."""
+    drivers fork, which the shipped settings allow whatever the host's process count:
+    RLIMIT_NPROC is off by default (issue #1747)."""
     driver_dir = _make_driver_dir(GROUP_DRIVER)
     record_path = str(tmp_path / "record.json")
 
@@ -1904,9 +1904,9 @@ def test_the_exit_watcher_is_joined_before_the_call_returns(monkeypatch):
     reads a clock."""
     real_watch = driver_sandbox._watch_exit
 
-    def late_watch(pid, exit_w):
+    def late_watch(handoff, exit_w):
         time.sleep(0.5)
-        real_watch(pid, exit_w)
+        real_watch(handoff, exit_w)
 
     def interrupted_collect(proc, exit_r, pgid, deadline):
         raise _Interrupted

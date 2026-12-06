@@ -41,47 +41,6 @@ def _temp_root_in_tmp_path(tmp_path, monkeypatch):
     return root
 
 
-SANDBOX_NPROC_MARKER = "sandbox_nproc_limit"
-
-
-def pytest_configure(config):
-    config.addinivalue_line(
-        "markers",
-        f"{SANDBOX_NPROC_MARKER}: the test keeps the shipped driver_rlimit_nproc "
-        "(see _sandbox_nproc_unlimited)",
-    )
-
-
-@pytest.fixture(autouse=True)
-def _sandbox_nproc_unlimited(request, monkeypatch):
-    """Every test's sandbox children run with RLIMIT_NPROC off, unless the test is
-    marked `sandbox_nproc_limit`.
-
-    It changes ONE setting, `settings.driver_rlimit_nproc`, to 0 (the product's own
-    "leave this limit off"), for the test's duration; nothing else about the sandbox
-    or the child changes, and the other three limits keep their shipped values. Why:
-    Linux counts RLIMIT_NPROC per user across the whole host (every thread of every
-    process of that user), and the shipped 1024 is applied to each sandbox child. On a
-    build host whose user already runs about 900 threads, a child that starts one
-    thread or process fails ("can't start new thread", BlockingIOError) as soon as a
-    few other suites run beside this one, as the release gate runs them
-    (`_gate-backend-coverage`). The count is not what those tests are about.
-
-    The tests that ARE about the limit carry the marker and keep the shipped value:
-    test_sandbox_isolation.py::test_the_shipped_limits_reach_the_child (the child sees
-    each shipped limit as both soft and hard limit). The others set the values they
-    assert themselves, which this fixture does not undo:
-    test_driver_sandbox_edges.py::test_rlimit_pairs_reads_settings_live (444) and
-    ::test_execute_passes_rlimit_policy_to_child_env (0), and the address-space and CPU
-    tests of test_sandbox_isolation.py.
-    """
-    if request.node.get_closest_marker(SANDBOX_NPROC_MARKER) is not None:
-        return
-    from app.services import driver_sandbox
-
-    monkeypatch.setattr(driver_sandbox.settings, "driver_rlimit_nproc", 0)
-
-
 @pytest.fixture
 def private_temp_root(_temp_root_in_tmp_path, monkeypatch):
     """The test's temp root, for sandbox children too, checked for leftovers.

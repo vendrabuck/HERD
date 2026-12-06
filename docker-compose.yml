@@ -844,7 +844,8 @@ services:
       DRIVER_RLIMIT_AS_BYTES: ${DRIVER_RLIMIT_AS_BYTES:-268435456}
       DRIVER_RLIMIT_CPU_SECONDS: ${DRIVER_RLIMIT_CPU_SECONDS:-60}
       DRIVER_RLIMIT_NOFILE: ${DRIVER_RLIMIT_NOFILE:-256}
-      DRIVER_RLIMIT_NPROC: ${DRIVER_RLIMIT_NPROC:-1024}
+      DRIVER_RLIMIT_NPROC: ${DRIVER_RLIMIT_NPROC:-0}
+      EXECUTION_PIDS_LIMIT: ${EXECUTION_PIDS_LIMIT:-1024}
       ALLOW_DRIVER_PIP_INSTALL: ${ALLOW_DRIVER_PIP_INSTALL:-false}
       HEALTH_POLL_SCHEDULER_ENABLED: ${HEALTH_POLL_SCHEDULER_ENABLED:-true}
       HEALTH_POLL_SCHEDULER_TICK_SECONDS: ${HEALTH_POLL_SCHEDULER_TICK_SECONDS:-30}
@@ -880,6 +881,22 @@ services:
       - "traefik.http.routers.execution.middlewares=execution-strip"
     networks:
       - herd-net
+    # Issue #1747 (docs/specs/device-configuration.md, CFG-SBX-4): the kernel counts
+    # this limit for this container alone, every process and thread in it, the driver
+    # children included, so a runaway driver stops here and cannot exhaust the host's
+    # process table. 0 or -1 removes the limit. Sizing, with the worker pool at its
+    # largest, 32 threads (min(32, CPUs + 4)): the service's own (the init, the main
+    # thread, the pool's 32, anyio's pool of at most 40, 6 for a reloader in dev: 80),
+    # the health check and a pip install (8), and as many driver calls at once as the
+    # pool has threads, each its exit watcher thread, its child, and 14 threads or
+    # processes of its own (32 x 16 = 512): 600, with 424 to spare.
+    pids_limit: ${EXECUTION_PIDS_LIMIT:-1024}
+    # Docker's init runs as PID 1 and reaps every process handed to it. A process a
+    # driver started that is still running when the driver's child exits is handed
+    # to PID 1 and then killed with the child's group (CFG-SBX-5); without an init,
+    # PID 1 is the service, which never reaps it, and each such process would hold a
+    # slot of the limit above for the container's life.
+    init: true
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
@@ -975,6 +992,12 @@ services:
     # slot at 25 MiB (500), and the service itself (128): 2036 MiB. The restart policy
     # brings the service back if the kernel kills it at this limit.
     mem_limit: 2048m
+    # Docker's init runs as PID 1 and reaps every process handed to it (issue #1747).
+    # A capped reader child runs in a process group of its own, which is killed once
+    # the child exits (AI-UPLOAD-20); a process it started that is still running then
+    # is handed to PID 1, and without an init PID 1 is the service, which never reaps
+    # it, so it would stay defunct for the container's life.
+    init: true
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]

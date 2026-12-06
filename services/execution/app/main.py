@@ -25,10 +25,12 @@ from app.routers.health import router as health_router
 from app.routers.validation import router as validation_router
 from app.services.health_scheduler import start_health_scheduler, stop_health_scheduler
 from app.services.nats_consumer import start_nats_consumer, stop_nats_consumer
+from app.services.process_bound import log_process_bound
 from app.services.wiring_retry_service import (
     start_wiring_retry_scheduler,
     stop_wiring_retry_scheduler,
 )
+from app.services.worker_pool import start_worker_pool
 
 setup_logging("execution", level=settings.log_level)
 logger = logging.getLogger(__name__)
@@ -189,6 +191,13 @@ async def _start_consumer_and_streams(app: FastAPI) -> bool:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # First, before anything calls asyncio.to_thread: the default executor with
+    # every thread running, so a call it accepts never waits on a thread start the
+    # container's process limit can refuse (CFG-SBX-12). A pool that cannot start
+    # whole fails the startup.
+    worker_pool = await start_worker_pool()
+    # Which process bound is in force, said once (CFG-SBX-11); never refuses.
+    log_process_bound(pids_limit=settings.execution_pids_limit, nproc=settings.driver_rlimit_nproc)
     outcome = await create_all_and_stamp(
         engine,
         Base.metadata,
@@ -220,6 +229,8 @@ async def lifespan(app: FastAPI):
     await stop_health_scheduler(app)
     await stop_consumer_schema_gate(app)
     await stop_nats_consumer(app)
+    # Idle workers leave now; one still running a call finishes it first.
+    worker_pool.shutdown(wait=False)
 
 
 app = FastAPI(
