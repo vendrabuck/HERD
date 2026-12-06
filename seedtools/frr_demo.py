@@ -178,10 +178,11 @@ def ensure_frr_reservation(
     demo path instead of faking the end state. Idempotent: if an ACTIVE/pending
     reservation already covers these devices, reuse it.
 
-    Returns the reservation id, or None when none was created. Best effort (see
-    the module docstring): every answer is judged by `pool.best_effort`, so a
-    failed request prints a WARNING naming the method, the route, and the status,
-    never the response's body, and the seed goes on.
+    Returns the reused or created reservation's id, or None when there are no
+    routers or the create failed. Best effort (see the module docstring): every
+    answer is judged by `pool.best_effort`, so a failed request prints a WARNING
+    naming the method, the route, and the status, never the response's body,
+    and the seed goes on.
     """
     if not device_ids:
         return None

@@ -12,8 +12,10 @@ cabling's device-group boundary does while it is on (its default; issue #1753):
 `enforce_device_group_boundaries` is True unless a test turns it off, and the
 membership is the one the fake tracks (a device in no group may be cabled to
 anything; an id the fake does not hold is in no group, so the fake does not
-model the boundary's existence check). The opt-in labs' routes answer too: a
-device read, a driver package replace, and the reservations (created ACTIVE). It
+model the boundary's existence check). The device-group listing carries each
+group's `device_count`, and a group's read lists its devices, which is how the
+seed reads the membership. The opt-in labs' routes answer too: a device read, a
+driver package replace, and the reservations (created ACTIVE). It
 is not a model of any service's validation beyond that: a device-group add does
 not take the device out of "No Pool" as inventory's does.
 
