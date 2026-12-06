@@ -538,9 +538,11 @@ def bootstrap_from_env() -> bool:
     OIDC_* settings hold no value auth refuses to start with (app.oidc_rules
     without its single sign-on check: auth starts with an incomplete OIDC
     configuration, and the copy ranks below the environment), and every other
-    setting passes app.setting_rules, the rules a save applies (OPS-CONFIG-36), so
-    the copy holds nothing the first save would refuse. When required values are
-    missing or refused the user still reaches the config UI as before.
+    setting passes app.setting_rules at start (OPS-CONFIG-36): the rules a save
+    applies, except that LOG_LEVEL is refused only for a value a service cannot
+    start with, since the services read the environment's LOG_LEVEL in place of the
+    copy's. When required values are missing or refused the user still reaches the
+    config UI as before.
 
     The admin password file is left untouched so the config page keeps its
     default-password gate on first visit.
@@ -561,7 +563,7 @@ def bootstrap_from_env() -> bool:
     refused = (
         auth_setting_errors(values)
         + oidc_setting_errors(values, os.environ, usability=False)
-        + value_errors(values)
+        + value_errors(values, at_start=True)
     )
     if refused:
         logger.warning("Config auto-bootstrap skipped; %s", " ".join(refused))

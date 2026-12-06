@@ -23,6 +23,14 @@ same version (one workspace lock):
   `BASIC_FORMAT` and `_STYLES`, the other upper-case names there), so a value is
   refused unless its upper-case form is a logging level name.
 
+That last rule is the one place a save refuses a value the services start with, so
+its Rule is marked `tolerated_at_start`. The first-boot bootstrap passes
+`at_start=True`: its copy ranks below the environment, which the services read in its
+place, so it refuses only a value some service cannot start with (for LOG_LEVEL, a
+string whose upper-case form names something in `logging` that is not a level
+number: `BASIC_FORMAT` or `_STYLES`). A save, whose file outranks the environment,
+keeps the stricter rule, so the page shows the level the services use.
+
 A value that is missing, null, or a string of white space only is not judged: the
 services' config loader treats it as unset and reads the environment instead, and
 whether a required setting may be unset is the save's own check (OPS-CONFIG-12).
@@ -30,7 +38,8 @@ whether a required setting may be unset is the save's own check (OPS-CONFIG-12).
 AUTH_SECRET_KEY and AUTH_ALGORITHM are judged by app.auth_rules, AUTH_METHOD and the
 OIDC_* settings by app.oidc_rules (OPS-CONFIG-23, OPS-CONFIG-35), so they have no rule
 here. tests/test_setting_rules.py loads each reading service's own Settings on a table
-of values for every schema key and holds the save's verdict equal to theirs.
+of values for every schema key and holds the save's verdict equal to theirs, and the
+bootstrap's verdict equal to whether every reader starts.
 """
 
 import logging
@@ -58,12 +67,18 @@ LOG_LEVEL_MESSAGE = (
 @dataclass(frozen=True)
 class Rule:
     """What a setting's value must be: `kind` is text, integer, boolean, choice, or
-    log_level; `ge` and `le` bound an integer, `options` a choice."""
+    log_level; `ge` and `le` bound an integer, `options` a choice.
+
+    `tolerated_at_start` marks a rule that refuses some values every service still
+    starts with; the bootstrap (`at_start=True`) refuses only the values a service
+    cannot start with for such a rule. Only LOG_LEVEL's rule is marked.
+    """
 
     kind: str
     ge: int | None = None
     le: int | None = None
     options: tuple[str, ...] = ()
+    tolerated_at_start: bool = False
 
     def message(self, key: str) -> str:
         if self.kind == "integer":
@@ -87,7 +102,7 @@ def rule_for(field: Mapping) -> Rule:
     """The rule a schema field's own type, options, and bounds declare."""
     key = field["key"]
     if key == "LOG_LEVEL":
-        return Rule("log_level")
+        return Rule("log_level", tolerated_at_start=True)
     if field["type"] == "number":
         return Rule("integer", field.get("min"), field.get("max"))
     if field["type"] == "dropdown":
@@ -120,13 +135,26 @@ def _unset(value: object) -> bool:
     return value is None or (isinstance(value, str) and value.strip() == "")
 
 
-def value_accepted(key: str, value: object) -> bool:
-    """Whether every service reading `key` starts with `value` saved for it."""
+def _log_level_starts(value: str) -> bool:
+    """Whether setup_logging starts with `value`: it hands
+    `getattr(logging, value.upper(), logging.INFO)` to `Logger.setLevel`, which raises
+    for an attribute that is not a level number (`BASIC_FORMAT`, `_STYLES`)."""
+    return isinstance(getattr(logging, value.upper(), logging.INFO), int)
+
+
+def value_accepted(key: str, value: object, *, at_start: bool = False) -> bool:
+    """Whether `value` saved for `key` passes its rule: by default the save's, a value
+    every service reading `key` starts with and uses as given; with `at_start`, for a
+    rule marked `tolerated_at_start`, only a value every such service starts with."""
     if _unset(value):
         return True
     rule = RULES[key]
     if rule.kind == "log_level":
-        return isinstance(value, str) and value.upper() in LOG_LEVEL_NAMES
+        if not isinstance(value, str):
+            return False
+        if at_start and rule.tolerated_at_start:
+            return _log_level_starts(value)
+        return value.upper() in LOG_LEVEL_NAMES
     try:
         _ADAPTERS[key].validate_python(value)
     except ValidationError:
@@ -134,13 +162,14 @@ def value_accepted(key: str, value: object) -> bool:
     return True
 
 
-def value_errors(values: Mapping) -> list[str]:
-    """One message for each setting of `values` its rule refuses, in schema order.
+def value_errors(values: Mapping, *, at_start: bool = False) -> list[str]:
+    """One message for each setting of `values` its rule refuses, in schema order;
+    `at_start` as value_accepted takes it (the bootstrap passes True).
 
     Each starts with the key and never holds the value.
     """
     return [
         rule.message(key)
         for key, rule in RULES.items()
-        if key in values and not value_accepted(key, values[key])
+        if key in values and not value_accepted(key, values[key], at_start=at_start)
     ]

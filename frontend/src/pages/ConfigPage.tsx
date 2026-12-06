@@ -229,13 +229,21 @@ function FieldInput({
   const [showSecret, setShowSecret] = useState(false);
 
   if (field.type === "dropdown" && field.options) {
+    const selected = String(value ?? field.default ?? "");
+    // A stored value the options do not list (LOG_LEVEL `debug` or `WARN`, which
+    // the services accept, or one from before OPS-CONFIG-36) is shown as itself, so
+    // the page shows what the services use. Only the field's current value gets an
+    // option of its own, and every other pick is a listed option, so the only
+    // unlisted value the page can send is the one it read.
+    const unlisted = selected !== "" && !field.options.includes(selected);
     return (
       <select
-        value={String(value ?? field.default ?? "")}
+        value={selected}
         onChange={(e) => onChange(e.target.value)}
         className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
       >
         <option value="">-- Select --</option>
+        {unlisted && <option value={selected}>{selected}</option>}
         {field.options.map((opt) => (
           <option key={opt} value={opt}>
             {opt}

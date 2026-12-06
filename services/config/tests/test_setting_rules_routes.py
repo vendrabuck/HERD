@@ -223,7 +223,8 @@ def _set_env(monkeypatch, values: dict) -> None:
     [
         ("LDAP_USE_TLS", "maybe", "LDAP_USE_TLS must be true or false"),
         ("AI_GENERATE_MAX_REPAIRS", "9", MAX_REPAIRS_MESSAGE),
-        ("LOG_LEVEL", "verbose", LOG_LEVEL_MESSAGE),
+        ("LOG_LEVEL", "basic_format", LOG_LEVEL_MESSAGE),
+        ("LOG_LEVEL", "_Styles", LOG_LEVEL_MESSAGE),
         ("AUTH_SECRET_KEY", "ssh-ed25519 AAAAC3Nza", auth_rules.SECRET_KEY_UNUSABLE_MESSAGE),
     ],
 )
@@ -244,6 +245,29 @@ def test_bootstrap_with_values_every_service_starts_with_writes(monkeypatch):
     assert bootstrap_from_env() is True
     assert load_config() == env
     assert os.path.exists(_marker())
+
+
+async def test_bootstrap_copies_a_log_level_the_services_start_with_and_the_save_refuses_it(
+    monkeypatch, client
+):
+    """A LOG_LEVEL the services start with at INFO (`verbose`) does not stop the
+    bootstrap (OPS-CONFIG-36): its copy ranks below the environment. The editor shows
+    the copied value, a save that sends it back is refused naming it, since a saved
+    file outranks the environment, and a level name saves."""
+    env = {**BASE, "LOG_LEVEL": "verbose"}
+    _set_env(monkeypatch, env)
+    assert bootstrap_from_env() is True
+    assert load_config() == env
+    assert os.path.exists(_marker())
+    shown = (await client.get("/settings")).json()["values"]
+    assert shown["LOG_LEVEL"] == "verbose"
+    resp = await client.put("/settings", json={"values": {**BASE, "LOG_LEVEL": "verbose"}})
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["errors"] == [LOG_LEVEL_MESSAGE]
+    assert os.path.exists(_marker())
+    resp = await client.put("/settings", json={"values": {**BASE, "LOG_LEVEL": "INFO"}})
+    assert resp.status_code == 200, resp.text
+    assert not os.path.exists(_marker())
 
 
 def test_save_config_judges_the_value_rules_too():

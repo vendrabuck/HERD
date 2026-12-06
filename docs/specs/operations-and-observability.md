@@ -126,8 +126,8 @@ while it is still due, so concurrent schedulers and replicas poll disjoint rows
 | POST | `/login` (config) | anyone with the config password, within the attempt limits | 200 | OPS-CONFIG-6, OPS-CONFIG-7, OPS-CONFIG-22 |
 | POST | `/change-password` (config) | config session | 200 | OPS-CONFIG-8 |
 | GET | `/schema` (config) | anyone | 200 | OPS-CONFIG-10 |
-| GET | `/settings` (config) | config session | 200, or 409 | OPS-CONFIG-10, OPS-CONFIG-35 |
-| PUT | `/settings` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-11, OPS-CONFIG-12, OPS-CONFIG-23, OPS-CONFIG-31, OPS-CONFIG-35 |
+| GET | `/settings` (config) | config session | 200, or 409 | OPS-CONFIG-10, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37 |
+| PUT | `/settings` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-11, OPS-CONFIG-12, OPS-CONFIG-23, OPS-CONFIG-31, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37 |
 | POST | `/apply` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-13 to OPS-CONFIG-16, OPS-CONFIG-24, OPS-CONFIG-32 |
 | GET | `/apply/last` (config) | config session | 200 | OPS-CONFIG-32 |
 | POST | `/secrets` (secrets) | admin | 201 | OPS-SECRET-1, OPS-SECRET-2 |
@@ -514,7 +514,7 @@ usual (IAM-UI-9 in `identity-and-access.md`).
 - **OPS-CONFIG-1.** At startup, when `config.json` does not exist and every required
   field has a non-blank environment value, the access-token settings pass
   OPS-CONFIG-23, no `AUTH_METHOD` or `OIDC_*` value is one auth's settings refuse
-  to load (OPS-CONFIG-35), and every other value passes OPS-CONFIG-36, the service writes the file from the environment values of every schema
+  to load (OPS-CONFIG-35), and every other value passes OPS-CONFIG-36 as the bootstrap applies it (a `LOG_LEVEL` the services start with passes), the service writes the file from the environment values of every schema
   field and writes the `config.bootstrapped` marker beside it; otherwise it logs the
   missing names or the refusal and writes nothing. \
   Enforced in: `services/config/app/config_store.py` (`bootstrap_from_env`, `load_env_values`) \
@@ -736,7 +736,8 @@ usual (IAM-UI-9 in `identity-and-access.md`).
 
 - **OPS-CONFIG-23.** A save through `PUT /settings`, and the first-boot bootstrap, apply
   the services' startup rules for the access-token settings (IAM-JWT-4) through a
-  standard-library copy, since the config service has no `herd_common`: an
+  copy that uses the standard library and PyJWT, since the config service has no
+  `herd_common`: an
   `AUTH_SECRET_KEY` that is missing, not a string, has no printable character other than
   white space, or, trimmed, starts with `<` and ends with `>` is refused with `AUTH_SECRET_KEY is unset, blank, or still a placeholder; set it in .env, or in the config UI if a configuration was saved there, to a random value, for example the output of openssl rand -hex 32`, a
   masked `********` that resolves to such a value included (OPS-CONFIG-11); an
@@ -1000,13 +1001,20 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   <min>`, or ` of at most <max>`. A `dropdown` of `true` and `false` is read as a `bool`
   field reads it (OPS-CONFIG-35's spellings): `<KEY> must be true or false`. Any other
   `dropdown` is exactly one of its options: `<KEY> must be one of <options>`. Every
-  other field is text, a JSON string: `<KEY> must be text`. By decision, `LOG_LEVEL`, a text
-  field to the services, is refused unless its upper-case form names a level in
+  other field is text, a JSON string: `<KEY> must be text`. By decision, a save refuses a
+  `LOG_LEVEL`, a text field to the services, unless its upper-case form names a level in
   Python's `logging` module (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, `NOTSET`,
   `WARN`, `FATAL`): the services read any other text, then run at `INFO` without a word
   (`verbose`) or stop at start (`basic_format`, `_styles`), and a setting the page
   shows must be the one they use. The message is `LOG_LEVEL must be a logging level
-  name in any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, NOTSET, WARN, or FATAL`. A
+  name in any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, NOTSET, WARN, or FATAL`. The
+  bootstrap refuses only a value some service cannot start with: its copy ranks below
+  the environment (OPS-SET-2), which the services read in its place, so it refuses a
+  `LOG_LEVEL` that is not text or whose upper-case form names something in `logging`
+  that is not a level number (`BASIC_FORMAT`, `_STYLES`), with the same message, and
+  copies one such as `verbose`, the services then running at `INFO`; the first save
+  that sends it back is refused. That is the one difference between the save's rules
+  and the bootstrap's (`tolerated_at_start`, marked on `LOG_LEVEL`'s rule only). A
   value that is missing, `null`, or white space only is not judged, since the services
   read the environment in its place (OPS-SET-4); whether a required setting may be
   unset is OPS-CONFIG-12's. Clamps a service applies after loading (the LDAP sync
@@ -1018,13 +1026,20 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   and a save that sends it back is refused naming it, and a secret sent back as
   `********` is judged as the stored value it resolves to (OPS-CONFIG-11), so a refused
   stored secret must be typed anew. The schema carries each `min` and `max`, and the
-  page's number inputs take them with a step of 1; the page shows a refusal as
+  page's number inputs take them with a step of 1. A dropdown shows a stored value
+  its options do not list (a `LOG_LEVEL` of `debug` or `WARN`, which the save accepts,
+  or a value from before this rule) as itself, an extra option for the field's current
+  value only, so a save sends it unchanged unless another option is picked, and the
+  page can send no unlisted value it did not read; the page shows a refusal as
   OPS-CONFIG-35 describes. The rule's own type, options, and bounds are held equal to
   every reading service's settings field, and the save's verdict equal to whether each
   of those services starts with the value, by loading their own settings in a
-  subprocess on a table of values for every schema key. \
-  Enforced in: `services/config/app/setting_rules.py` (`value_errors`, `value_accepted`, `rule_for`, `RULES`, `Rule`, `JUDGED_ELSEWHERE`, `LOG_LEVEL_NAMES`); `services/config/app/config_store.py` (`setting_problems`, `save_config`, `bootstrap_from_env`); `services/config/app/config_schema.py` (`CONFIG_SCHEMA`); `frontend/src/pages/ConfigPage.tsx` (`FieldInput`) \
-  Pinned by: `services/config/tests/test_setting_rules.py` (`test_every_schema_key_is_read_by_some_service`, `test_each_fields_rule_is_what_every_reader_declares`, `test_the_rules_judge_every_key_another_module_does_not`, `test_the_number_bounds_are_on_the_schema_for_the_page`, `test_the_save_refuses_exactly_what_a_reader_cannot_start_with`, `test_the_table_reaches_both_verdicts_for_every_key`, `test_the_table_has_rows_for_every_key`, `test_a_required_key_is_refused_unset`, `test_each_rule_names_what_is_allowed`, `test_no_message_holds_the_value`, `test_the_log_level_names_are_loggings`); `services/config/tests/test_setting_rules_routes.py` (`test_a_value_a_service_cannot_start_with_is_refused_and_nothing_is_written`, `test_the_refusal_never_holds_the_value`, `test_every_refused_setting_is_named_after_the_required_and_auth_messages`, `test_values_every_service_starts_with_save_and_read_back`, `test_a_stored_refused_value_the_editor_sends_back_is_refused_until_changed`, `test_a_masked_secret_resolving_to_a_stored_refused_value_is_refused`, `test_bootstrap_with_a_value_a_service_cannot_start_with_writes_nothing`, `test_bootstrap_with_values_every_service_starts_with_writes`, `test_save_config_judges_the_value_rules_too`); `frontend/src/test/pages/ConfigPageNumbers.test.tsx` (`ConfigPage number settings (issue #1752)`); `tests/e2e/test_config_playwright.py` (`test_config_refuses_a_number_past_its_bound_and_saves_nothing`)
+  subprocess on a table of values for every schema key. Every environment the project
+  ships (`.env.example` as `make init` fills it, only the required keys, the `.env`
+  each workflow writes, and every other compose file layered on the `make up` files)
+  bootstraps, and its first save, the page's read sent straight back, is accepted. \
+  Enforced in: `services/config/app/setting_rules.py` (`value_errors`, `value_accepted`, `_log_level_starts`, `rule_for`, `RULES`, `Rule`, `JUDGED_ELSEWHERE`, `LOG_LEVEL_NAMES`); `services/config/app/config_store.py` (`setting_problems`, `save_config`, `bootstrap_from_env`); `services/config/app/config_schema.py` (`CONFIG_SCHEMA`); `frontend/src/pages/ConfigPage.tsx` (`FieldInput`) \
+  Pinned by: `services/config/tests/test_setting_rules.py` (`test_the_readers_are_every_service_that_imports_herd_common`, `test_every_schema_key_is_read_by_some_service`, `test_each_fields_rule_is_what_every_reader_declares`, `test_the_rules_judge_every_key_another_module_does_not`, `test_the_number_bounds_are_on_the_schema_for_the_page`, `test_the_save_refuses_exactly_what_a_reader_cannot_start_with`, `test_the_bootstrap_refuses_exactly_what_a_reader_cannot_start_with`, `test_the_bootstrap_and_the_save_differ_only_where_a_rule_is_tolerated_at_start`, `test_the_flag_not_the_kind_decides_the_start_rule`, `test_the_table_reaches_both_verdicts_for_every_key`, `test_the_table_has_rows_for_every_key`, `test_a_required_key_is_refused_unset`, `test_each_rule_names_what_is_allowed`, `test_no_message_holds_the_value`, `test_the_log_level_names_are_loggings`); `services/config/tests/test_setting_rules_routes.py` (`test_a_value_a_service_cannot_start_with_is_refused_and_nothing_is_written`, `test_the_refusal_never_holds_the_value`, `test_every_refused_setting_is_named_after_the_required_and_auth_messages`, `test_values_every_service_starts_with_save_and_read_back`, `test_a_stored_refused_value_the_editor_sends_back_is_refused_until_changed`, `test_a_masked_secret_resolving_to_a_stored_refused_value_is_refused`, `test_bootstrap_with_a_value_a_service_cannot_start_with_writes_nothing`, `test_bootstrap_with_values_every_service_starts_with_writes`, `test_bootstrap_copies_a_log_level_the_services_start_with_and_the_save_refuses_it`, `test_save_config_judges_the_value_rules_too`); `services/config/tests/test_shipped_settings.py` (`test_a_shipped_environment_bootstraps_and_its_first_save_is_accepted`, `test_every_schema_setting_a_service_receives_passes_the_saves_rules`, `test_every_overlay_is_a_scenario`, `test_the_overlays_settings_are_judged`, `test_the_renderer_reads_compose_substitutions`); `frontend/src/test/pages/ConfigPageNumbers.test.tsx` (`ConfigPage number settings (issue #1752)`); `frontend/src/test/pages/ConfigPageStoredOption.test.tsx` (`ConfigPage dropdown with a stored value it does not list (issue #1752)`); `tests/e2e/test_config_playwright.py` (`test_config_refuses_a_number_past_its_bound_and_saves_nothing`)
 
 - **OPS-CONFIG-37.** The database credentials are set in `.env` only (issue #1755, by
   decision): the schema has no `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, or
@@ -3038,10 +3053,17 @@ IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 | 422 | `{"errors": ["<KEY> is required", ...]}` | a config save missing a required field, including a masked secret with no source | OPS-CONFIG-11, OPS-CONFIG-12 |
 | 422 | `{"errors": ["Settings must be valid UTF-8 text"]}` | a config save whose values hold a lone surrogate in a key or value (checked first) | OPS-CONFIG-31 |
 | 422 | `{"errors": ["Unknown settings: <KEY>, ..."]}` | a config save naming a key outside `CONFIG_SCHEMA` | OPS-CONFIG-12 |
-| 422 | `{"errors": ["AUTH_SECRET_KEY is unset, blank, or still a placeholder; ...", "AUTH_ALGORITHM must be one of HS256, HS384, HS512"]}` (either or both) | a config save with a missing, blank, or placeholder `AUTH_SECRET_KEY`, or a set `AUTH_ALGORITHM` outside the three | OPS-CONFIG-23 |
+| 422 | `{"errors": ["AUTH_SECRET_KEY is unset, blank, or still a placeholder; ...", "AUTH_ALGORITHM must be one of HS256, HS384, HS512"]}`, or `AUTH_SECRET_KEY cannot be used as an HMAC secret; ...` in place of the first (either or both) | a config save with a missing, blank, or placeholder `AUTH_SECRET_KEY`, one shaped like a key or that PyJWT cannot sign with, or a set `AUTH_ALGORITHM` outside the three | OPS-CONFIG-23 |
 | 422 | `{"errors": ["AUTH_METHOD must be one of local, ldap, oidc", "OIDC_ISSUER must be ...", ...]}` | a config save with an `AUTH_METHOD` or `OIDC_*` value auth's settings refuse to load, or, in OIDC mode, an OIDC setting auth would leave single sign-on unavailable for | OPS-CONFIG-35 |
 | 422 | `{"errors": ["<SCHEMA_KEY> is also in config.json as <key>, a second spelling the config service refuses; remove <key> from <path> by hand", ...]}`, `<path>` the config service's path of the file | a config save while `config.json` holds a second spelling of a schema key: a key outside the schema equal to a schema key, or to a name the services rename a schema key to, without case | OPS-CONFIG-35 |
 | 409 | the same entries joined by `; ` | a config `GET /settings` while `config.json` holds such a key | OPS-CONFIG-10, OPS-CONFIG-35 |
+| 422 | `{"errors": ["<KEY> must be a whole number", ...]}`, or `<KEY> must be a whole number from <min> to <max>`, `<KEY> must be a whole number of at least <min>`, or `<KEY> must be a whole number of at most <max>` where the schema bounds it | a config save with a value for a `number` setting that is not a whole number, or past its `min` or `max` | OPS-CONFIG-36 |
+| 422 | `{"errors": ["<KEY> must be true or false", ...]}` | a config save with a value for a `true` and `false` dropdown setting that pydantic does not read as a boolean | OPS-CONFIG-36 |
+| 422 | `{"errors": ["<KEY> must be one of <option>, <option>, ...", ...]}`, the options in the schema's order | a config save with a value for any other dropdown setting that is not exactly one of its options | OPS-CONFIG-36 |
+| 422 | `{"errors": ["<KEY> must be text", ...]}` | a config save with a value that is not a JSON string for a text setting | OPS-CONFIG-36 |
+| 422 | `{"errors": ["LOG_LEVEL must be a logging level name in any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, NOTSET, WARN, or FATAL"]}` | a config save with a `LOG_LEVEL` whose upper-case form is not a level name in Python's `logging` module | OPS-CONFIG-36 |
+| 422 | `{"errors": ["DATABASE_URL is in config.json as <key>, which the config service refuses: the database connection is set in .env only; remove <key> from <path> by hand", ...]}`, `<path>` the config service's path of the file | a config save while `config.json` holds a key outside the schema whose lower-cased name is `database_url` | OPS-CONFIG-37 |
+| 409 | the same entries joined by `; ` | a config `GET /settings` while `config.json` holds such a key | OPS-CONFIG-10, OPS-CONFIG-37 |
 | 400 | `No configuration to apply` | config apply with no `config.json` | OPS-CONFIG-15 |
 | 200 | `{"restarted": [...], "errors": [...]}` | config apply; failures are entries in `errors` | OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-24 |
 | 503 | `The config data directory is not writable; the config service log names the one-time fix` | a config write (login's first auth file, change-password, save) the data directory refuses | OPS-CONFIG-29 |

@@ -71,6 +71,11 @@ integration's `depends_on` waits for secrets with `condition: service_healthy`.
 docker-compose.yml must carry the entry; another file may leave it out (compose
 merges `depends_on` over the base entry by entry) but may not give one with any
 other condition, the short list form included.
+
+One database pin lives here too (issue #1755): every service whose Settings have a
+`database_url` field has DATABASE_URL wired from the three POSTGRES_* variables and
+never exempt, and the services docker-compose.yml hands a DATABASE_URL are exactly
+those, so a service with no database needs neither.
 """
 
 from __future__ import annotations
@@ -556,15 +561,31 @@ def test_every_database_service_connects_with_the_url_compose_builds_from_dot_en
     POSTGRES_PASSWORD, and POSTGRES_DB, the .env values the postgres container takes
     too, and an environment DATABASE_URL outranks the URL the config loader would
     derive from config.json (OPS-SET-6). So the field is wired for every one of them
-    and never exempt."""
+    and never exempt. A service with no database has neither the field nor a
+    DATABASE_URL line, and is not one of them."""
     database_services = []
     for service in SERVICE_NAMES:
         if "database_url" not in _load_settings_fields(service):
             continue
         database_services.append(service)
-        assert "database_url" not in _EXEMPTIONS.get(service, {}), service
-        assert _is_wired(_service_environment(service), "database_url"), service
-    assert database_services == SERVICE_NAMES
+        assert "database_url" not in _EXEMPTIONS.get(service, {}), (
+            f"{service}: remove its database_url entry from _EXEMPTIONS; a service "
+            "with a database connects with the DATABASE_URL compose builds from .env"
+        )
+        assert _is_wired(_service_environment(service), "database_url"), (
+            f"{service}: give its environment block in docker-compose.yml a "
+            "DATABASE_URL that interpolates ${POSTGRES_USER}, ${POSTGRES_PASSWORD}, "
+            "and ${POSTGRES_DB}, as every other database service's does"
+        )
+    compose_database_services = [
+        service for service in SERVICE_NAMES if "DATABASE_URL" in _service_environment(service)
+    ]
+    assert database_services == compose_database_services, (
+        "the services whose Settings have a database_url field "
+        f"({database_services}) differ from the services docker-compose.yml hands a "
+        f"DATABASE_URL ({compose_database_services}): remove the DATABASE_URL line "
+        "of a service with no database_url field, or give its Settings the field"
+    )
 
 
 def test_no_stale_exemptions():

@@ -102,8 +102,13 @@ _UNUSABLE_SECRETS = [
     "  ssh-rsa AAAAB3NzaC1yc2E",
     "ssh-ed25519 AAAAC3Nza",
     "ecdsa-sha2-nistp256 AAAA",
+    # Each key prefix after leading white space, which PyJWT itself accepts.
+    "\t ssh-ed25519 AAAAC3Nza",
+    "  ecdsa-sha2-nistp256 AAAA",
     '{"kty": "oct", "k": "x"}',
     '[{"kty": 1}]',
+    # A lone surrogate, which cannot be encoded as UTF-8.
+    "\ud800" + "x" * 40,
 ]
 
 

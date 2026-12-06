@@ -9,17 +9,22 @@ tests/test_oidc_settings.py runs auth, reports:
 - for every schema key the service reads (the settings field the config loader maps
   the key to), the field's type, bounds, validators, and default;
 - for each row of the value table that sets such a key, whether the service starts
-  with that config.json: its Settings load, and, where it has LOG_LEVEL, its logging
-  setup sets the level the value names (the LOG_LEVEL decision of OPS-CONFIG-36).
+  with that config.json: its Settings load and, where it has LOG_LEVEL, its logging
+  setup runs; and whether it then uses the value: its logging setup sets the level the
+  value names (the LOG_LEVEL decision of OPS-CONFIG-36), or the verdict holds
+  NOT_HONOURED.
 
-The tests pin each schema field's rule equal to what every reader declares, and the
+The tests pin each schema field's rule equal to what every reader declares; the
 save's verdict on every row (app.auth_rules, app.oidc_rules without its single
 sign-on check, and app.setting_rules, the checks that judge values) equal to the
-readers': refused exactly when some reader cannot start with it.
+readers': refused exactly when some reader cannot start with it or does not use it;
+and the first-boot bootstrap's verdict (the same checks, app.setting_rules at start)
+refused exactly when some reader cannot start with it.
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -46,6 +51,10 @@ BASE = {
 # The environment of each reader: the DATABASE_URL compose always sets, and no
 # schema setting.
 READER_ENV: dict[str, str] = {"DATABASE_URL": "postgresql+asyncpg://herd:pw@postgres:5432/herd"}
+
+# A reader's verdict entry for a LOG_LEVEL it starts with but does not use: every other
+# entry is a setting the reader cannot start with.
+NOT_HONOURED = "log_level (not honoured)"
 
 _READER_SCRIPT = r"""
 import json, logging, os, sys, typing
@@ -118,7 +127,7 @@ for row in request["rows"]:
             setup_logging("parity", level=loaded.log_level)
             named = logging.getLevelName(loaded.log_level.upper())
             if named != logging.getLogger().level:
-                refused.append("log_level (not honoured)")
+                refused.append(request["not_honoured"])
         except Exception as exc:
             refused.append("log_level (" + type(exc).__name__ + ")")
     verdicts.append(refused)
@@ -148,8 +157,13 @@ _SECRETS = [
     "x" * 40 + "-----BEGIN x",
     "  ssh-rsa AAAAB3NzaC1yc2E",
     "ecdsa-sha2-nistp256 AAAA",
+    # Each key prefix after leading white space, which PyJWT itself accepts.
+    "\t ssh-ed25519 AAAAC3Nza",
+    "  ecdsa-sha2-nistp256 AAAA",
     '{"kty": "oct", "k": "x"}',
     '[{"kty": 1}]',
+    # A lone surrogate, which cannot be encoded as UTF-8.
+    "\ud800" + "x" * 40,
     '{"a": 1}' + "x" * 40,
     "<secret key goes here>",
     "​",
@@ -207,6 +221,7 @@ def _run_reader(service: str) -> dict:
             "config_file": os.path.join(tmp, "config.json"),
             "env": READER_ENV,
             "base": BASE,
+            "not_honoured": NOT_HONOURED,
             "keys": list(SCHEMA),
             "rows": [{"key": r["key"], "file": r["file"]} for r in VALUE_TABLE],
         }
@@ -240,11 +255,40 @@ def save_verdict(values: dict) -> list[str]:
     )
 
 
+def bootstrap_verdict(values: dict) -> list[str]:
+    """What the first-boot bootstrap refuses in `values` (config_store.bootstrap_from_env)."""
+    return (
+        auth_rules.auth_setting_errors(values)
+        + oidc_rules.oidc_setting_errors(values, READER_ENV, usability=False)
+        + setting_rules.value_errors(values, at_start=True)
+    )
+
+
 # --- every key has readers, and its rule is what each declares ---
 
 
-def test_the_readers_are_every_service_but_config():
-    assert len(READERS) == 11 and "config" not in READERS
+_IMPORTS_HERD_COMMON = re.compile(r"^\s*(from|import) herd_common\b", re.MULTILINE)
+
+
+def test_the_readers_are_every_service_that_imports_herd_common():
+    """A service reads config.json through herd_common's settings base in its
+    app/config.py, which this test loads; the config service imports no herd_common
+    and writes the file."""
+    importers = sorted(
+        service.name
+        for service in SERVICES_DIR.iterdir()
+        if any(
+            _IMPORTS_HERD_COMMON.search(path.read_text())
+            for path in (service / "app").rglob("*.py")
+        )
+    )
+    assert "config" not in importers, "the config service must not import herd_common"
+    assert READERS == importers, (
+        "every service that imports herd_common reads config.json, and this test "
+        "loads each one's Settings from app/config.py: move a reader's Settings there, "
+        f"or explain here why a service does not read the file (readers {READERS}, "
+        f"herd_common importers {importers})"
+    )
 
 
 def test_every_schema_key_is_read_by_some_service(readers):
@@ -268,7 +312,11 @@ def expected_rule(key: str, field: dict) -> Rule | str:
     if field["kind"] == "literal":
         return Rule("choice", options=tuple(field["options"]))
     if field["kind"] == "str":
-        return Rule("log_level") if key == "LOG_LEVEL" else Rule("text")
+        if key == "LOG_LEVEL":
+            # A reader starts with any text here; the save holds it to a level name
+            # (test_the_bootstrap_and_the_save_differ_only_where_a_rule_is_tolerated_at_start).
+            return Rule("log_level", tolerated_at_start=True)
+        return Rule("text")
     return f"{key}: a field type no rule copies: {field['kind']}"
 
 
@@ -323,8 +371,61 @@ def test_the_save_refuses_exactly_what_a_reader_cannot_start_with(readers, index
     reader_refuses = any(verdicts.values())
     errors = save_verdict(row["file"])
     assert bool(errors) == reader_refuses, (row["key"], row["value"], verdicts, errors)
+    # One message: each row changes one key, and no key is judged by two modules.
+    assert len(errors) <= 1, errors
     for message in errors:
         assert message.startswith(row["key"] + " "), message
+
+
+def _cannot_start(verdicts: dict) -> bool:
+    return any(entry != NOT_HONOURED for verdict in verdicts.values() for entry in verdict)
+
+
+@pytest.mark.parametrize(
+    "index",
+    range(len(VALUE_TABLE)),
+    ids=[f"{r['key']}={r['value']!r}"[:80] for r in VALUE_TABLE],
+)
+def test_the_bootstrap_refuses_exactly_what_a_reader_cannot_start_with(readers, index):
+    """The bootstrap's copy ranks below the environment, so it refuses a value only
+    where some reader cannot start with it (OPS-CONFIG-36): a LOG_LEVEL a reader starts
+    with at INFO is copied, though a save refuses it."""
+    row = VALUE_TABLE[index]
+    verdicts = _reader_verdicts(readers, index)
+    assert verdicts, f"no service reads {row['key']}"
+    errors = bootstrap_verdict(row["file"])
+    assert bool(errors) == _cannot_start(verdicts), (row["key"], row["value"], verdicts, errors)
+    assert len(errors) <= 1, errors
+    for message in errors:
+        assert message.startswith(row["key"] + " "), message
+
+
+def test_the_bootstrap_and_the_save_differ_only_where_a_rule_is_tolerated_at_start(readers):
+    """LOG_LEVEL's is the one rule marked, and the table holds values on each side of
+    the difference: one every reader starts with but does not use, and one a reader
+    cannot start with."""
+    assert {k for k, rule in RULES.items() if rule.tolerated_at_start} == {"LOG_LEVEL"}
+    differ = set()
+    for index, row in enumerate(VALUE_TABLE):
+        if bool(save_verdict(row["file"])) != bool(bootstrap_verdict(row["file"])):
+            differ.add(row["key"])
+    assert differ == {"LOG_LEVEL"}
+    log_rows = [
+        _reader_verdicts(readers, i) for i, r in enumerate(VALUE_TABLE) if r["key"] == "LOG_LEVEL"
+    ]
+    kinds = {
+        "cannot start" if _cannot_start(v) else ("not used" if any(v.values()) else "used")
+        for v in log_rows
+    }
+    assert kinds == {"cannot start", "not used", "used"}
+
+
+def test_the_flag_not_the_kind_decides_the_start_rule(monkeypatch):
+    """A log_level rule without `tolerated_at_start` is judged at start as on save."""
+    assert setting_rules.value_accepted("LOG_LEVEL", "verbose", at_start=True) is True
+    monkeypatch.setitem(setting_rules.RULES, "LOG_LEVEL", Rule("log_level"))
+    assert setting_rules.value_accepted("LOG_LEVEL", "verbose", at_start=True) is False
+    assert setting_rules.value_accepted("LOG_LEVEL", "debug", at_start=True) is True
 
 
 @pytest.mark.parametrize("key", list(SCHEMA))

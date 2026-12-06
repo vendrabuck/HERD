@@ -217,7 +217,18 @@ def _connects_with(service: str, env: dict, file: dict) -> str:
 
 
 def test_every_database_service_is_found():
-    assert len(DATABASE_SERVICES) == 11 and "config" not in DATABASE_SERVICES
+    """DATABASE_SERVICES is every service docker-compose.yml hands a DATABASE_URL;
+    tests/unit/test_compose_settings_wiring.py holds that equal to the services whose
+    settings have a database_url field. Each must be loadable here."""
+    loadable = {p.parent.parent.name for p in SERVICES_DIR.glob("*/app/config.py")}
+    assert DATABASE_SERVICES, "no service in docker-compose.yml has a DATABASE_URL"
+    assert "config" not in DATABASE_SERVICES, (
+        "docker-compose.yml hands the config service a DATABASE_URL: remove it (OPS-CONFIG-37)"
+    )
+    assert set(DATABASE_SERVICES) <= loadable, (
+        "a service with a DATABASE_URL in docker-compose.yml has no app/config.py "
+        f"Settings for this test to load: {sorted(set(DATABASE_SERVICES) - loadable)}"
+    )
 
 
 def test_under_compose_every_service_connects_with_the_url_built_from_dot_env():

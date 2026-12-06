@@ -52,9 +52,12 @@ config loader hand them to each service as `SECRET_KEY` and `ALGORITHM`, so the
 messages name the variable an operator sets. A configuration saved in the config
 UI outranks the environment (`herd_common.config_loader`), so the messages name
 both places. The config service, which has no `herd_common` dependency, keeps a
-standard-library copy of the blank, placeholder, and algorithm rules with the
-same two message strings in `services/config/app/auth_rules.py`; its tests pin
-the copies equal to these.
+copy of these rules in `services/config/app/auth_rules.py`: the blank,
+placeholder, key-shape, and algorithm checks and the signing half of the round
+trip (it imports `jwt`, which that service ships for its own session, but not
+`herd_common.jwt_codec`), with the same three message strings. Its tests pin
+the messages and the algorithm list equal to these, and hold its verdict equal
+to every service's Settings.
 """
 
 import logging
