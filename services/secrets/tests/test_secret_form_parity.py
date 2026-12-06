@@ -9,7 +9,13 @@ an escape), and holds the answer to `accepted`: 201 (create) or 200 (edit) when
 accepted, a 422 that stores and changes nothing when not. So the form never refuses
 what the service accepts and never sends what it refuses.
 
-The one exception is marked `known_disagreement`: a NUL in the description, which the
+A case marked `page_cannot_send` is one the service accepts (`accepted` is its answer, and
+this file holds it to that) but the page's fields cannot hold as typed: a line break in a
+key or a description (one-line fields) or a carriage return in a value (a browser text
+field turns it into a line feed). The form refuses each with a message rather than send
+it changed; such a value is stored through the API.
+
+The one exception the other way is marked `known_disagreement`: a NUL in the description, which the
 schema accepts and the app on this suite's SQLite stores, but PostgreSQL refuses in a
 text column (SQLSTATE 22021, measured for the by-name read in
 `test_secret_names_live_pg.py`), so the real service answers 500 and stores nothing.
@@ -120,6 +126,23 @@ def test_the_only_known_disagreements_are_a_nul_in_the_description():
         if "known_disagreement" in case:
             assert case["accepted"] is False
             assert "\x00" in case["body"]["description"]
+
+
+def test_the_only_cases_the_page_cannot_send_are_line_breaks_in_one_line_fields_and_a_carriage_return_in_a_value():
+    # The service accepts each; the page refuses each because a browser field would change it.
+    marked = [c["case"] for c in CREATE_CASES + EDIT_CASES if "page_cannot_send" in c]
+    assert marked == [
+        "a description holding a line feed",
+        "a multi-line value with CRLF line endings",
+        "a key holding spaces and a line feed",
+        "a new description holding a line feed",
+        "a replaced value with CRLF line endings",
+    ]
+    for case in CREATE_CASES + EDIT_CASES:
+        if "page_cannot_send" in case:
+            assert case["accepted"] is True
+            sent = json.dumps(case["body"])
+            assert "\\n" in sent or "\\r" in sent
 
 
 @pytest.mark.parametrize("case", CREATE_CASES, ids=[c["case"] for c in CREATE_CASES])

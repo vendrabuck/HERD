@@ -5,13 +5,15 @@ import { useUpdateSecret } from "@/api/secrets";
 import { Modal } from "@/components/ui/Modal";
 import { OneTimeSecretLeaveGuard } from "@/components/admin/OneTimeSecretLeaveGuard";
 import { SecretTypeField } from "@/components/admin/CreateSecretDialog";
-import { SecretEntriesFields } from "@/components/admin/SecretEntriesFields";
+import { PasteNotice, SecretEntriesFields } from "@/components/admin/SecretEntriesFields";
+import { PASSWORD_MANAGER_OPT_OUT, describedBy, useOneLinePasteGuard } from "@/components/admin/secretFieldGuards";
 import { SecretName } from "@/components/admin/SecretName";
 import { errorDetail } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import {
   SECRET_DESCRIPTION_MAX,
   emptyEntry,
+  holdsLineBreak,
   isSecretType,
   secretEditProblem,
   secretUpdateBody,
@@ -45,7 +47,9 @@ const NOTHING_CHANGED_TEXT = "No changes to save";
  *
  * Every field starts as the secret's own, a type the page does not know
  * included, and the request carries only the fields the admin changed; with
- * none changed, Save sends no request and closes the dialog.
+ * none changed, Save sends no request and closes the dialog. A stored
+ * description holding a line break is shown read-only: the one-line field
+ * cannot hold it, so an edit there would drop the line break.
  */
 export function EditSecretDialog({ secret, onClose }: { secret: SecretSummary | null; onClose: () => void }) {
   const { update, isPending } = useUpdateSecret();
@@ -107,6 +111,8 @@ function EditSecretFlow({
   const [description, setDescription] = useState(secret.description ?? "");
   const [replaceValue, setReplaceValue] = useState(false);
   const [entries, setEntries] = useState<SecretEntryDraft[]>(() => [emptyEntry()]);
+  const descriptionGuard = useOneLinePasteGuard();
+  const descriptionLocked = holdsLineBreak(secret.description ?? "");
 
   const mounted = useRef(false);
   useEffect(() => {
@@ -164,14 +170,27 @@ function EditSecretFlow({
           id="secret-edit-description"
           type="text"
           value={description}
-          onChange={(e) => setDescription(e.target.value)}
+          onChange={(e) => {
+            descriptionGuard.clear();
+            setDescription(e.target.value);
+          }}
+          onPaste={descriptionGuard.guard}
+          onDrop={descriptionGuard.guard}
           disabled={isPending}
-          aria-describedby="secret-edit-description-hint"
-          autoComplete="off"
-          className={FIELD_CLASS}
+          readOnly={descriptionLocked}
+          aria-describedby={describedBy(
+            "secret-edit-description-hint",
+            "secret-edit-description-notice",
+            descriptionGuard.notice,
+          )}
+          {...PASSWORD_MANAGER_OPT_OUT}
+          className={`${FIELD_CLASS} read-only:bg-gray-100`}
         />
+        <PasteNotice id="secret-edit-description-notice" notice={descriptionGuard.notice} />
         <p id="secret-edit-description-hint" className="mt-1 text-xs text-gray-500">
-          At most {SECRET_DESCRIPTION_MAX} characters. Shown in the list; never put a credential here.
+          {descriptionLocked
+            ? "This description has a line break, which this one-line field cannot hold, so it is kept as it is. Change it through the API."
+            : `At most ${SECRET_DESCRIPTION_MAX} characters. Shown in the list; never put a credential here.`}
         </p>
       </div>
 

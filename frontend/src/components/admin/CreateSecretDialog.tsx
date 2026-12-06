@@ -4,7 +4,13 @@ import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import { useCreateSecret } from "@/api/secrets";
 import { Modal } from "@/components/ui/Modal";
 import { OneTimeSecretLeaveGuard } from "@/components/admin/OneTimeSecretLeaveGuard";
-import { SecretEntriesFields } from "@/components/admin/SecretEntriesFields";
+import { PasteNotice, SecretEntriesFields } from "@/components/admin/SecretEntriesFields";
+import {
+  NO_TEXT_ASSIST,
+  PASSWORD_MANAGER_OPT_OUT,
+  describedBy,
+  useOneLinePasteGuard,
+} from "@/components/admin/secretFieldGuards";
 import { errorDetail } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import {
@@ -90,6 +96,8 @@ function CreateSecretFlow({
   const [type, setType] = useState<SecretType>(DEFAULT_SECRET_TYPE);
   const [description, setDescription] = useState("");
   const [entries, setEntries] = useState<SecretEntryDraft[]>(() => [emptyEntry()]);
+  const nameGuard = useOneLinePasteGuard();
+  const descriptionGuard = useOneLinePasteGuard();
 
   // False once this flow has unmounted: an answer that lands after that has
   // nowhere to be shown.
@@ -136,13 +144,19 @@ function CreateSecretFlow({
           id="secret-name"
           type="text"
           value={name}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => {
+            nameGuard.clear();
+            setName(e.target.value);
+          }}
+          onPaste={nameGuard.guard}
+          onDrop={nameGuard.guard}
           disabled={isPending}
-          aria-describedby="secret-name-hint"
-          autoComplete="off"
-          spellCheck={false}
+          aria-describedby={describedBy("secret-name-hint", "secret-name-notice", nameGuard.notice)}
+          {...PASSWORD_MANAGER_OPT_OUT}
+          {...NO_TEXT_ASSIST}
           className={`${FIELD_CLASS} font-mono`}
         />
+        <PasteNotice id="secret-name-notice" notice={nameGuard.notice} />
         <p id="secret-name-hint" className="mt-1 text-xs text-gray-500">
           1 to {SECRET_NAME_MAX} characters, no control characters or line breaks, unique. It cannot be changed
           later. A name starting with webhook-signing-key- is kept for webhook signing keys.
@@ -159,12 +173,18 @@ function CreateSecretFlow({
           id="secret-description"
           type="text"
           value={description}
-          onChange={(e) => setDescription(e.target.value)}
+          onChange={(e) => {
+            descriptionGuard.clear();
+            setDescription(e.target.value);
+          }}
+          onPaste={descriptionGuard.guard}
+          onDrop={descriptionGuard.guard}
           disabled={isPending}
-          aria-describedby="secret-description-hint"
-          autoComplete="off"
+          aria-describedby={describedBy("secret-description-hint", "secret-description-notice", descriptionGuard.notice)}
+          {...PASSWORD_MANAGER_OPT_OUT}
           className={FIELD_CLASS}
         />
+        <PasteNotice id="secret-description-notice" notice={descriptionGuard.notice} />
         <p id="secret-description-hint" className="mt-1 text-xs text-gray-500">
           At most {SECRET_DESCRIPTION_MAX} characters. Shown in the list; never put a credential here.
         </p>

@@ -1935,17 +1935,20 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   admin changed, and only those are judged: an untouched type, even one the service no
   longer accepts, and an untouched description are never sent. Save with nothing
   changed sends no request (the route would still set `updated_by` and `updated_at`)
-  and closes the dialog with the toast `No changes to save`. Both forms refuse exactly
-  what the service refuses, never more, with one exception: an empty name, a name over
-  255 code points, a name holding a lone surrogate, a control character, U+2028, or
-  U+2029, or starting with `webhook-signing-key-` (case-sensitive); a description over
-  1024 code points or holding a lone surrogate; no entries, a key or value holding a lone
-  surrogate, and two entries with the same key (an object holds a key once). The
-  exception is a NUL in the description, which the schema accepts but PostgreSQL
-  refuses in a text column, so the service answers 500 and stores nothing: the form
-  refuses it. Everything else is sent exactly as typed, nothing trimmed or normalized:
-  an empty key or value, spaces anywhere, a NUL or control character in a value, a line
-  break, and a key named `__proto__`, `constructor`, `prototype`, or like any other
+  and closes the dialog with the toast `No changes to save`. Both forms refuse what the
+  service refuses: an empty name, a name over 255 code points, a name holding a lone
+  surrogate, a control character, U+2028, or U+2029, or starting with
+  `webhook-signing-key-` (case-sensitive); a description over 1024 code points or
+  holding a lone surrogate; no entries, a key or value holding a lone surrogate, and two
+  entries with the same key (an object holds a key once). They refuse more in two
+  recorded kinds of case, never silently: a NUL in the description, which the schema
+  accepts but PostgreSQL refuses in a text column, so the service answers 500 and stores
+  nothing; and text the page's fields cannot hold as typed, which the service accepts:
+  a line break in a key or a description (one-line fields) and a carriage return in a
+  value (a browser text field turns it into a line feed). Such a value is stored through
+  the API, and the refusal says so. Everything else is sent exactly as typed, nothing
+  trimmed or normalized: an empty key or value, spaces anywhere, a NUL or control
+  character in a value, a line feed in a multi-line value, and a key named `__proto__`, `constructor`, `prototype`, or like any other
   member of a JavaScript object: each entry is defined as an own key of the body, never
   assigned, and the HTTP client sends a body exactly as built (`sendBodiesAsBuilt`,
   `docs/specs/CONVENTIONS.md`), so every entry reaches the service, which stores each
@@ -1957,16 +1960,26 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   A value field is a password input with `autocomplete` off and the placeholder
   `password`, and no show control; an entry's Multi-line value turns it into a textarea
   for a key file or certificate, which keeps line feeds byte for byte. A browser changes
-  some text on its way into a field, so a paste or a drop is refused with a notice,
-  never changed, when it holds a line break and goes into a one-line field (which would
-  drop it) or holds a carriage return and goes into the textarea (which would turn it
-  into a line feed); Multi-line value cannot be turned off while the value holds a line
-  break. A value with a carriage return can therefore not be typed on the page and is
-  stored through the API. `frontend/src/test/fixtures/secretFormCases.json` holds forms,
-  the body sent for each, and the service's answer; the frontend test holds the form to
-  it and the backend test sends each body to the running app. \
-  Enforced in: `frontend/src/lib/secrets.ts` (`secretFormProblem`, `secretEditProblem`, `isSecretType`, `secretDescriptionProblem`, `secretEntriesProblem`, `holdsLoneSurrogate`, `holdsRefusedNameCharacter`, `secretCreateBody`, `secretUpdateBody`, `entriesData`, `pasteRefusal`, `RESERVED_SECRET_NAME_PREFIXES`, `SECRET_TYPES`); `frontend/src/api/sendAsBuilt.ts` (`sendBodiesAsBuilt`, `bodyAsBuilt`, `copiedByAxios`); `services/secrets/app/services/keyring.py` (`serialize_data`); `frontend/src/components/admin/SecretEntriesFields.tsx` (`SecretEntriesFields`); `frontend/src/components/admin/CreateSecretDialog.tsx` (`CreateSecretFlow`, `SecretTypeField`); `frontend/src/components/admin/EditSecretDialog.tsx` (`EditSecretFlow`) \
-  Pinned by: `frontend/src/test/lib/secrets.test.ts` (`offers exactly the service's types and reserved prefixes`, `covers both outcomes, so a check too strict or too lax fails a case`, `the only cases the form refuses although the app on SQLite accepts them are a NUL in the description`, `a multi-line value is sent byte for byte: every line feed, carriage return, and trailing space kept`, `two entries with the same key are refused, naming the entries and never the key or a value`, `keys that differ only in case or in spaces are different keys`, `no refusal ever carries a typed name, key, value, or description`, `finds a lone surrogate anywhere and accepts every well-formed pair`, `refuses in a name exactly Cc and the two separators, at the edges of each run`, `the paste guard (OPS-SECRET-26)`); `services/secrets/tests/test_secret_form_parity.py` (`test_the_form_offers_exactly_the_schemas_types_and_reserved_prefixes`, `test_the_cases_cover_both_outcomes_on_every_field`, `test_the_only_known_disagreements_are_a_nul_in_the_description`, `test_the_service_accepts_a_sent_create_body_exactly_when_the_table_says`, `test_the_service_accepts_a_sent_edit_body_exactly_when_the_table_says`); `frontend/src/test/api/sendAsBuilt.test.tsx` (`%s: every user-chosen key arrives with its value, in the order built, at every depth and at the top`, `a body of only __proto__, constructor, or prototype arrives with that entry`, `the token-refresh replay sends the same body as the first attempt`); `frontend/src/test/pages/SecretsPage.test.tsx` (`a multi-line value goes in a textarea and is sent byte for byte`, `every entry the admin entered is in the JSON text the server receives, keys named like object members included`, `a secret whose only entry is keyed %s is sent with that entry`, `Replace sends every entry the admin entered in the JSON text the server receives, keys named like object members included`, `a paste the field would change is refused with a notice, never changed`, `a form the service would refuse is refused before any request, with a message that holds no typed text`, `without Replace it sends only what changed and never a value; the stored value is never shown`, `turning Replace off drops what was typed, and the save sends no value`, `Save with no field changed sends no request and closes the dialog`, `changing only %s sends only that field`, `a secret of a type the page does not know keeps it unless the admin picks another`); `frontend/src/test/lib/secrets.test.ts` (`an untouched field is neither sent nor judged, a type the page does not know included`, `each changed field alone is the only field in the body`)
+  some text on its way into a field, so a paste or a drop is refused with a notice tied
+  to the field through `aria-describedby`, never changed, when it holds a line break and
+  goes into a one-line field (the name, the description, a key, a one-line value: each
+  would drop it) or holds a carriage return and goes into the textarea (which would turn
+  it into a line feed); Multi-line value cannot be turned off while the value holds a
+  line break. A stored description holding a line break is read-only in the edit form,
+  with a hint, and is never sent. Every field carries `autocomplete="off"` (never
+  `new-password`, which invites a generated password) and the password-manager opt-outs
+  `data-1p-ignore`, `data-lpignore="true"`, `data-bwignore`, and
+  `data-form-type="other"`; the name, the keys, and the multi-line value also carry
+  `autocorrect="off"`, `autocapitalize="off"`, and `spellcheck="false"`, and the
+  multi-line value `data-gramm="false"` and `data-enable-grammarly="false"`. A browser
+  may still offer to save a typed value; the admin declines. These attributes are pinned
+  in jsdom only; no test runs a real browser or password manager.
+  `frontend/src/test/fixtures/secretFormCases.json` holds forms, the body sent for each,
+  and the service's answer, with each case the page cannot send marked
+  `page_cannot_send`; the frontend test holds the form to it and the backend test sends
+  each body to the running app. \
+  Enforced in: `frontend/src/lib/secrets.ts` (`secretFormProblem`, `secretEditProblem`, `isSecretType`, `secretDescriptionProblem`, `secretEntriesProblem`, `holdsLoneSurrogate`, `holdsRefusedNameCharacter`, `secretCreateBody`, `secretUpdateBody`, `entriesData`, `pasteRefusal`, `oneLinePasteRefusal`, `RESERVED_SECRET_NAME_PREFIXES`, `SECRET_TYPES`); `frontend/src/api/sendAsBuilt.ts` (`sendBodiesAsBuilt`, `bodyAsBuilt`, `copiedByAxios`); `services/secrets/app/services/keyring.py` (`serialize_data`); `frontend/src/components/admin/SecretEntriesFields.tsx` (`SecretEntriesFields`, `PasteNotice`); `frontend/src/components/admin/secretFieldGuards.ts` (`PASSWORD_MANAGER_OPT_OUT`, `NO_TEXT_ASSIST`, `GRAMMAR_OPT_OUT`, `useOneLinePasteGuard`); `frontend/src/components/admin/CreateSecretDialog.tsx` (`CreateSecretFlow`, `SecretTypeField`); `frontend/src/components/admin/EditSecretDialog.tsx` (`EditSecretFlow`) \
+  Pinned by: `frontend/src/test/lib/secrets.test.ts` (`offers exactly the service's types and reserved prefixes`, `covers both outcomes, so a check too strict or too lax fails a case`, `the only cases the form refuses although the app on SQLite accepts them are a NUL in the description`, `the only cases the page cannot send, though the service accepts them, are line breaks in a one-line field and a carriage return in a value`, `the body builder keeps a multi-line value byte for byte: every line feed, carriage return, and trailing space`, `two entries with the same key are refused, naming the entries and never the key or a value`, `keys that differ only in case or in spaces are different keys`, `no refusal ever carries a typed name, key, value, or description`, `finds a lone surrogate anywhere and accepts every well-formed pair`, `refuses in a name exactly Cc and the two separators, at the edges of each run`, `the paste guard (OPS-SECRET-26)`); `services/secrets/tests/test_secret_form_parity.py` (`test_the_form_offers_exactly_the_schemas_types_and_reserved_prefixes`, `test_the_cases_cover_both_outcomes_on_every_field`, `test_the_only_known_disagreements_are_a_nul_in_the_description`, `test_the_only_cases_the_page_cannot_send_are_line_breaks_in_one_line_fields_and_a_carriage_return_in_a_value`, `test_the_service_accepts_a_sent_create_body_exactly_when_the_table_says`, `test_the_service_accepts_a_sent_edit_body_exactly_when_the_table_says`); `frontend/src/test/api/sendAsBuilt.test.tsx` (`%s: every user-chosen key arrives with its value, in the order built, at every depth and at the top`, `a body of only __proto__, constructor, or prototype arrives with that entry`, `the token-refresh replay sends the same body as the first attempt`); `frontend/src/test/pages/SecretsPage.test.tsx` (`a multi-line value goes in a textarea and is sent byte for byte`, `every entry the admin entered is in the JSON text the server receives, keys named like object members included`, `a secret whose only entry is keyed %s is sent with that entry`, `Replace sends every entry the admin entered in the JSON text the server receives, keys named like object members included`, `a paste the field would change is refused with a notice, never changed`, `a paste or drop with a line break into %s is refused with a notice tied to the field, never changed`, `every field opts out of password managers and of text the browser would rewrite`, `a stored description holding a line break is read-only, kept, and never sent`, `the edit description refuses a pasted line break with a notice, and its fields opt out of password managers`, `a form the service would refuse is refused before any request, with a message that holds no typed text`, `without Replace it sends only what changed and never a value; the stored value is never shown`, `turning Replace off drops what was typed, and the save sends no value`, `Save with no field changed sends no request and closes the dialog`, `changing only %s sends only that field`, `a secret of a type the page does not know keeps it unless the admin picks another`); `frontend/src/test/lib/secrets.test.ts` (`an untouched field is neither sent nor judged, a type the page does not know included`, `each changed field alone is the only field in the body`)
 - **OPS-SECRET-27.** What the admin types is held only in the state of the dialog's
   inner flow (`CreateSecretFlow`, `EditSecretFlow`), mounted while the dialog is open
   and unmounted when it closes: never in the query or mutation cache (the request goes

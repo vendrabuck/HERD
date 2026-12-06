@@ -24,7 +24,7 @@ import { MemoryDataRouter } from "../dataRouter";
 import { placesHoldingSecret, startLeakWatch, stopLeakWatch, type LeakWatch } from "../secretLeaks";
 import { TEST_TOAST, renderedToast, toastText } from "../toastText";
 import { SecretsPage } from "@/pages/admin/SecretsPage";
-import { CARRIAGE_RETURN_NOTICE, LINE_BREAK_NOTICE } from "@/lib/secrets";
+import { CARRIAGE_RETURN_NOTICE, LINE_BREAK_NOTICE, ONE_LINE_FIELD_NOTICE } from "@/lib/secrets";
 
 // The value an admin types. The service never answers it, so the page must
 // hold it in the one field it is typed into and nowhere else.
@@ -495,6 +495,53 @@ describe("SecretsPage create (OPS-SECRET-26, OPS-SECRET-27)", () => {
     expect(fireEvent.drop(multi, { dataTransfer: { getData: () => "a\rb" } })).toBe(false);
   });
 
+  it.each([
+    ["the name", "Name", "secret-name-hint"],
+    ["the description", "Description (optional)", "secret-description-hint"],
+    ["a key", "Entry 1 key", null],
+  ])("a paste or drop with a line break into %s is refused with a notice tied to the field, never changed", async (_name, label, hintId) => {
+    renderPage();
+    const dialog = await openCreate();
+    const field = within(dialog).getByLabelText(label);
+    fireEvent.change(field, { target: { value: "kept" } });
+    for (const text of ["user\n", "a\r\nb", "\rx"]) {
+      expect(fireEvent.paste(field, { clipboardData: { getData: () => text } })).toBe(false);
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(ONE_LINE_FIELD_NOTICE);
+      const describedBy = (field.getAttribute("aria-describedby") ?? "").split(" ");
+      expect(describedBy).toEqual(hintId ? [hintId, describedBy[1]] : [describedBy[0]]);
+      expect(document.getElementById(describedBy[describedBy.length - 1])).toHaveTextContent(ONE_LINE_FIELD_NOTICE);
+      expect(field).toHaveValue("kept");
+    }
+    expect(fireEvent.drop(field, { dataTransfer: { getData: () => "a\nb" } })).toBe(false);
+    // Text without a line break goes in as the browser pastes it, and the notice goes.
+    expect(fireEvent.paste(field, { clipboardData: { getData: () => " a\tb " } })).toBe(true);
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(field.getAttribute("aria-describedby") ?? null).toBe(hintId);
+  });
+
+  it("every field opts out of password managers and of text the browser would rewrite", async () => {
+    renderPage();
+    const dialog = await openCreate();
+    const optOut = { autocomplete: "off", "data-1p-ignore": "true", "data-lpignore": "true", "data-bwignore": "true", "data-form-type": "other" };
+    const noAssist = { autocorrect: "off", autocapitalize: "off", spellcheck: "false" };
+    const expectAttributes = (field: HTMLElement, attributes: Record<string, string>) => {
+      for (const [name, value] of Object.entries(attributes)) expect(field).toHaveAttribute(name, value);
+    };
+    expectAttributes(within(dialog).getByLabelText("Name"), { ...optOut, ...noAssist });
+    expectAttributes(within(dialog).getByLabelText("Description (optional)"), optOut);
+    expectAttributes(within(dialog).getByLabelText("Entry 1 key"), { ...optOut, ...noAssist });
+    const value = within(dialog).getByLabelText("Entry 1 value");
+    expectAttributes(value, { ...optOut, type: "password", placeholder: "password" });
+    expect(value).not.toHaveAttribute("autocomplete", "new-password");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Entry 1 multi-line value" }));
+    expectAttributes(within(dialog).getByLabelText("Entry 1 value"), {
+      ...optOut,
+      ...noAssist,
+      "data-gramm": "false",
+      "data-enable-grammarly": "false",
+    });
+  });
+
   it("a form the service would refuse is refused before any request, with a message that holds no typed text", async () => {
     renderPage();
     const dialog = await openCreate();
@@ -737,6 +784,38 @@ describe("SecretsPage edit (OPS-SECRET-26, OPS-SECRET-27)", () => {
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("No changes to save"));
     expect(puts).toEqual([]);
     expect(placesHoldingValue()).toEqual([]);
+  });
+
+  it("a stored description holding a line break is read-only, kept, and never sent", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", type: "token", description: "line one\nline two" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    const field = within(dialog).getByLabelText("Description (optional)");
+    expect(field).toHaveAttribute("readonly");
+    expect(field).toHaveAccessibleDescription(
+      "This description has a line break, which this one-line field cannot hold, so it is kept as it is. Change it through the API.",
+    );
+    fireEvent.change(within(dialog).getByLabelText("Type"), { target: { value: "api_key" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putTexts).toHaveLength(1));
+    expect(putTexts).toEqual(['{"type":"api_key"}']);
+  });
+
+  it("the edit description refuses a pasted line break with a notice, and its fields opt out of password managers", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", description: "kept" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    const field = within(dialog).getByLabelText("Description (optional)");
+    expect(fireEvent.paste(field, { clipboardData: { getData: () => "a\nb" } })).toBe(false);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(ONE_LINE_FIELD_NOTICE);
+    expect(field).toHaveAccessibleDescription(expect.stringContaining(ONE_LINE_FIELD_NOTICE));
+    expect(field).toHaveValue("kept");
+    expect(field).toHaveAttribute("data-1p-ignore", "true");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+    const key = within(dialog).getByLabelText("Entry 1 key");
+    expect(fireEvent.paste(key, { clipboardData: { getData: () => "user\n" } })).toBe(false);
+    expect(key).toHaveAccessibleDescription(ONE_LINE_FIELD_NOTICE);
+    expect(key).toHaveAttribute("data-lpignore", "true");
   });
 
   it("Save with no field changed sends no request and closes the dialog", async () => {

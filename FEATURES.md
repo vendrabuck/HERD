@@ -74,8 +74,9 @@ one per area; all ten areas are written.
   Secrets) over the secrets service's admin routes: it lists every secret no service
   manages with its name, type, description, key version, and last update; creates one,
   its value typed as key and value entries (masked, or multi-line for a key file or
-  certificate) and refused in the form exactly where the service refuses it; edits its
-  type and description and, when asked, replaces its whole value; deletes behind a
+  certificate) and refused in the form where the service refuses it, or where a browser
+  field cannot hold the text as typed; edits its type and description and, when asked,
+  replaces its whole value, sending only what changed; deletes behind a
   confirm, naming the hypervisors that still use a secret it cannot delete; and rotates
   the encryption key behind a confirm. A value is never shown or read back, and is held
   only in the open dialog (issue #1330; OPS-SECRET-25 to OPS-SECRET-29 in

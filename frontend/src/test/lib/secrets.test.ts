@@ -2,11 +2,13 @@ import { describe, it, expect } from "vitest";
 import {
   CARRIAGE_RETURN_NOTICE,
   LINE_BREAK_NOTICE,
+  ONE_LINE_FIELD_NOTICE,
   RESERVED_SECRET_NAME_PREFIXES,
   SECRET_TYPES,
   adminSecrets,
   holdsLoneSurrogate,
   holdsRefusedNameCharacter,
+  oneLinePasteRefusal,
   pasteRefusal,
   secretCreateBody,
   secretEditProblem,
@@ -24,14 +26,17 @@ import formCases from "../fixtures/secretFormCases.json";
 // services/secrets/tests/test_secret_form_parity.py sends every body to the
 // running app and holds it to that, so the form below is judged against the
 // service. A case marked `known_disagreement` is one the form refuses although
-// the app on SQLite accepts it (PostgreSQL refuses it); the form is never laxer
-// than the service.
+// the app on SQLite accepts it (PostgreSQL refuses it); a case marked
+// `page_cannot_send` is one the service accepts but the page's fields cannot
+// hold as typed, so the form refuses it rather than send it changed. The form
+// is never laxer than the service.
 type CreateCase = {
   case: string;
   form: SecretForm;
   body: Record<string, unknown>;
   accepted: boolean;
   known_disagreement?: string;
+  page_cannot_send?: string;
 };
 type EditCase = Omit<CreateCase, "form"> & { form: SecretEditForm };
 const CREATE_CASES = formCases.cases as CreateCase[];
@@ -50,9 +55,9 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
   });
 
   it.each(CREATE_CASES.map((c) => [c.case, c] as const))(
-    "create, %s: refused by the form exactly when the service refuses it",
+    "create, %s: refused by the form exactly when the service refuses it or the page cannot send it",
     (_name, c) => {
-      expect(secretFormProblem(c.form) === null).toBe(c.accepted);
+      expect(secretFormProblem(c.form) === null).toBe(c.accepted && !c.page_cannot_send);
     },
   );
 
@@ -66,9 +71,9 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
   });
 
   it.each(EDIT_CASES.map((c) => [c.case, c] as const))(
-    "edit, %s: refused by the form exactly when the service refuses it",
+    "edit, %s: refused by the form exactly when the service refuses it or the page cannot send it",
     (_name, c) => {
-      expect(secretEditProblem(c.form, CURRENT) === null).toBe(c.accepted);
+      expect(secretEditProblem(c.form, CURRENT) === null).toBe(c.accepted && !c.page_cannot_send);
     },
   );
 
@@ -85,7 +90,23 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
     ]);
   });
 
-  it("a multi-line value is sent byte for byte: every line feed, carriage return, and trailing space kept", () => {
+  it("the only cases the page cannot send, though the service accepts them, are line breaks in a one-line field and a carriage return in a value", () => {
+    const cannot = [...CREATE_CASES, ...EDIT_CASES].filter((c) => c.page_cannot_send);
+    expect(cannot.map((c) => [c.case, c.accepted])).toEqual([
+      ["a description holding a line feed", true],
+      ["a multi-line value with CRLF line endings", true],
+      ["a key holding spaces and a line feed", true],
+      ["a new description holding a line feed", true],
+      ["a replaced value with CRLF line endings", true],
+    ]);
+    // Each is refused with a message that names the field, sends nothing, and points to the API.
+    for (const c of cannot) {
+      const problem = "name" in c.form ? secretFormProblem(c.form as SecretForm) : secretEditProblem(c.form, CURRENT);
+      expect(problem).toMatch(/cannot be entered on this page; (store|set) it through the API$/);
+    }
+  });
+
+  it("the body builder keeps a multi-line value byte for byte: every line feed, carriage return, and trailing space", () => {
     const value = "-----BEGIN CERTIFICATE-----\r\nMIIB\r\n-----END CERTIFICATE-----\r\n  ";
     const body = secretCreateBody({ name: "c", type: "generic", description: "", entries: [{ key: "k", value }] });
     expect(JSON.parse(JSON.stringify(body)).data.k).toBe(value);
@@ -195,11 +216,15 @@ describe("the paste guard (OPS-SECRET-26)", () => {
     ["a carriage return into a one-line field", "a\rb", false, LINE_BREAK_NOTICE],
     ["a trailing line feed into a one-line field", "secret\n", false, LINE_BREAK_NOTICE],
     ["plain text into a one-line field", "  a b\t ", false, null],
+    ["a line feed into the name, the description, or a key", "a\nb", "one-line", ONE_LINE_FIELD_NOTICE],
+    ["a carriage return into the name, the description, or a key", "a\rb", "one-line", ONE_LINE_FIELD_NOTICE],
+    ["a trailing CRLF into the name, the description, or a key", "user\r\n", "one-line", ONE_LINE_FIELD_NOTICE],
+    ["spaces and a tab into the name, the description, or a key", " a\tb ", "one-line", null],
     ["a line feed into a multi-line field", "a\nb\n", true, null],
     ["a CRLF into a multi-line field", "a\r\nb", true, CARRIAGE_RETURN_NOTICE],
     ["a lone carriage return into a multi-line field", "a\rb", true, CARRIAGE_RETURN_NOTICE],
-  ])("%s", (_name, text, multiline, notice) => {
-    expect(pasteRefusal(text, multiline)).toBe(notice);
+  ])("%s", (_name, text, field, notice) => {
+    expect(typeof field === "boolean" ? pasteRefusal(text, field) : oneLinePasteRefusal(text)).toBe(notice);
   });
 });
 

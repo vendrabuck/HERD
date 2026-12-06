@@ -8,8 +8,13 @@ import type { SecretCreate, SecretSummary, SecretType, SecretUpdate } from "@/ty
  * `RESERVED_NAME_PREFIXES` in `services/secrets/app/schemas/secret.py` and
  * `services/secrets/app/services/managed.py`, plus the shared body check that
  * refuses a lone surrogate anywhere in a body (OPS-VALID-6). The form refuses
- * exactly what the server refuses, never more, with one recorded exception (a
- * NUL in the description, which the schema accepts and PostgreSQL refuses).
+ * exactly what the server refuses, never more, with two recorded kinds of
+ * exception: a NUL in the description, which the schema accepts and
+ * PostgreSQL refuses, and text the page's fields cannot hold as typed (a line
+ * break in a key or a description, which a one-line field drops, and a
+ * carriage return in a value, which a text field turns into a line feed),
+ * which the service accepts and the page leaves to the API rather than send
+ * changed.
  * Lengths count code points (Python `len`), not UTF-16 units. Nothing is
  * trimmed, case-folded, or normalized: a credential's bytes are the admin's.
  * `frontend/src/test/fixtures/secretFormCases.json` holds the cases both sides
@@ -118,13 +123,15 @@ export function holdsRefusedNameCharacter(name: string): boolean {
 }
 
 /**
- * The first reason the server would refuse the entries, or null. At least
- * one entry (`data`'s `min_length=1`); no lone surrogate in a key or a value
- * (the shared body check); no two entries with the same key, since an object
- * holds a key once and the later entry would silently replace the earlier.
- * An empty key and an empty value are accepted, as the server accepts them,
- * and so is every other character: a NUL, a control character, a line break,
- * leading or trailing spaces.
+ * The first reason the entries cannot be sent, or null. At least one entry
+ * (`data`'s `min_length=1`); no lone surrogate in a key or a value (the shared
+ * body check); no two entries with the same key, since an object holds a key
+ * once and the later entry would silently replace the earlier. And what the
+ * page's fields cannot hold as typed, which the server accepts: a line break
+ * in a key (a one-line field) or a carriage return in a value (a text field
+ * turns it into a line feed). An empty key and an empty value are accepted,
+ * as the server accepts them, and so is every other character: a NUL, a
+ * control character, a line feed in a value, leading or trailing spaces.
  */
 export function secretEntriesProblem(entries: readonly SecretEntry[]): string | null {
   if (entries.length === 0) return "Add at least one entry";
@@ -133,6 +140,12 @@ export function secretEntriesProblem(entries: readonly SecretEntry[]): string | 
     const number = index + 1;
     if (holdsLoneSurrogate(entry.key)) return `Entry ${number}: the key holds a character that cannot be stored`;
     if (holdsLoneSurrogate(entry.value)) return `Entry ${number}: the value holds a character that cannot be stored`;
+    if (holdsLineBreak(entry.key)) {
+      return `Entry ${number}: a key with a line break cannot be entered on this page; store it through the API`;
+    }
+    if (entry.value.includes("\r")) {
+      return `Entry ${number}: a value with a carriage return cannot be entered on this page; store it through the API`;
+    }
     const earlier = firstWithKey.get(entry.key);
     if (earlier !== undefined) return `Entries ${earlier} and ${number} have the same key`;
     firstWithKey.set(entry.key, number);
@@ -141,10 +154,11 @@ export function secretEntriesProblem(entries: readonly SecretEntry[]): string | 
 }
 
 /**
- * The first reason the server would refuse the description, or null: over
- * 1024 code points, a lone surrogate, or a NUL. The NUL is the one place the
- * form is stricter than the schema, which accepts it: PostgreSQL refuses a
- * NUL in a text column, so the write fails with a 500 and stores nothing.
+ * The first reason the description cannot be sent, or null: over 1024 code
+ * points, a lone surrogate, a NUL, or a line break. The schema accepts a NUL,
+ * but PostgreSQL refuses one in a text column, so the write fails with a 500
+ * and stores nothing; the schema accepts a line break, but the one-line field
+ * cannot hold one, so the page leaves such a description to the API.
  */
 export function secretDescriptionProblem(description: string): string | null {
   if (codePointLength(description) > SECRET_DESCRIPTION_MAX) {
@@ -152,6 +166,9 @@ export function secretDescriptionProblem(description: string): string | null {
   }
   if (holdsLoneSurrogate(description)) return "Description holds a character that cannot be stored";
   if (description.includes("\u0000")) return "Description must not contain a NUL character";
+  if (holdsLineBreak(description)) {
+    return "A description with a line break cannot be entered on this page; set it through the API";
+  }
   return null;
 }
 
@@ -269,10 +286,12 @@ export interface SecretEntryDraft extends SecretEntry {
   multiline: boolean;
   /** Why the last paste or drop into the value was refused, or null. */
   notice: string | null;
+  /** Why the last paste or drop into the key was refused, or null. */
+  keyNotice: string | null;
 }
 
 export function emptyEntry(): SecretEntryDraft {
-  return { key: "", value: "", multiline: false, notice: null };
+  return { key: "", value: "", multiline: false, notice: null, keyNotice: null };
 }
 
 /** The notice for a line break pasted into a one-line value, which would drop it. */
@@ -282,6 +301,19 @@ export const LINE_BREAK_NOTICE =
 /** The notice for a carriage return pasted into a multi-line value, which would turn it into a line feed. */
 export const CARRIAGE_RETURN_NOTICE =
   "The pasted text has a carriage return (Windows line endings), which a browser text field turns into a line feed. Convert it to LF line endings and paste it again, or store it through the API.";
+
+/** The notice for a line break pasted into a one-line name, description, or key field, which would drop it. */
+export const ONE_LINE_FIELD_NOTICE =
+  "The pasted text has a line break, which this one-line field would drop, so it was not pasted. Paste it without the line break.";
+
+/**
+ * Why a paste or a drop of `text` into the name, the description, or an
+ * entry's key must be refused, or null: each is a one-line field, which
+ * drops every line feed and carriage return.
+ */
+export function oneLinePasteRefusal(text: string): string | null {
+  return holdsLineBreak(text) ? ONE_LINE_FIELD_NOTICE : null;
+}
 
 /**
  * Why a paste or a drop of `text` into a value field must be refused, or

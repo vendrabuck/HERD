@@ -1,13 +1,26 @@
 import { useId, type ClipboardEvent, type DragEvent } from "react";
-import { emptyEntry, holdsLineBreak, pasteRefusal, type SecretEntryDraft } from "@/lib/secrets";
+import {
+  GRAMMAR_OPT_OUT,
+  NO_TEXT_ASSIST,
+  PASSWORD_MANAGER_OPT_OUT,
+  describedBy,
+  pastedText,
+} from "@/components/admin/secretFieldGuards";
+import { emptyEntry, holdsLineBreak, oneLinePasteRefusal, pasteRefusal, type SecretEntryDraft } from "@/lib/secrets";
 
 const FIELD_CLASS =
   "w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400";
 
-function pastedText(event: ClipboardEvent<HTMLElement> | DragEvent<HTMLElement>): string {
-  const data = "clipboardData" in event ? event.clipboardData : event.dataTransfer;
-  return data?.getData("text/plain") ?? data?.getData("text") ?? "";
+/** The refusal notice under a field, tied to it through the field's `aria-describedby`. */
+export function PasteNotice({ id, notice }: { id: string; notice: string | null }) {
+  if (!notice) return null;
+  return (
+    <p id={id} role="alert" className="mt-1 text-xs text-red-700">
+      {notice}
+    </p>
+  );
 }
+
 
 /**
  * The entries of a secret's value (OPS-SECRET-26): each a key and a value,
@@ -19,8 +32,8 @@ function pastedText(event: ClipboardEvent<HTMLElement> | DragEvent<HTMLElement>)
  * textarea, so a pasted key or certificate keeps its line breaks byte for
  * byte. A browser cannot hold every character in those fields, so a paste or
  * a drop that would be changed is refused with a notice, never changed: a
- * line break into the one-line field (which drops it) and a carriage return
- * into the textarea (which turns it into a line feed). Multi-line value
+ * line break into a key or the one-line value (which drop it) and a carriage
+ * return into the textarea (which turns it into a line feed). Multi-line value
  * cannot be turned off while the value holds a line break, for the same
  * reason. Nothing is trimmed.
  */
@@ -43,6 +56,11 @@ export function SecretEntriesFields({
     if (notice) event.preventDefault();
     if (notice !== entry.notice) change(index, { notice });
   };
+  const guardKeyPaste = (index: number, entry: SecretEntryDraft) => (event: ClipboardEvent<HTMLElement> | DragEvent<HTMLElement>) => {
+    const keyNotice = oneLinePasteRefusal(pastedText(event));
+    if (keyNotice) event.preventDefault();
+    if (keyNotice !== entry.keyNotice) change(index, { keyNotice });
+  };
 
   return (
     <fieldset className="space-y-3" disabled={disabled}>
@@ -56,6 +74,7 @@ export function SecretEntriesFields({
         const id = `${baseId}-${index}`;
         const lockedMultiline = entry.multiline && holdsLineBreak(entry.value);
         const onGuard = guardPaste(index, entry);
+        const onKeyGuard = guardKeyPaste(index, entry);
         return (
           <div key={index} className="rounded-lg border border-gray-200 p-3 space-y-2">
             <div className="flex items-center justify-between">
@@ -78,13 +97,16 @@ export function SecretEntriesFields({
                 id={`${id}-key`}
                 type="text"
                 value={entry.key}
-                onChange={(e) => change(index, { key: e.target.value })}
+                onChange={(e) => change(index, { key: e.target.value, keyNotice: null })}
+                onPaste={onKeyGuard}
+                onDrop={onKeyGuard}
                 aria-label={`Entry ${number} key`}
-                autoComplete="off"
-                autoCapitalize="off"
-                spellCheck={false}
+                aria-describedby={describedBy(undefined, `${id}-key-notice`, entry.keyNotice)}
+                {...PASSWORD_MANAGER_OPT_OUT}
+                {...NO_TEXT_ASSIST}
                 className={`${FIELD_CLASS} font-mono`}
               />
+              <PasteNotice id={`${id}-key-notice`} notice={entry.keyNotice} />
             </div>
             <div>
               <label htmlFor={`${id}-value`} className="block text-xs text-gray-600 mb-1">
@@ -99,9 +121,9 @@ export function SecretEntriesFields({
                   onDrop={onGuard}
                   aria-label={`Entry ${number} value`}
                   aria-describedby={entry.notice ? `${id}-notice` : undefined}
-                  autoComplete="off"
-                  autoCapitalize="off"
-                  spellCheck={false}
+                  {...PASSWORD_MANAGER_OPT_OUT}
+                  {...NO_TEXT_ASSIST}
+                  {...GRAMMAR_OPT_OUT}
                   rows={6}
                   className={`${FIELD_CLASS} font-mono`}
                 />
@@ -115,9 +137,8 @@ export function SecretEntriesFields({
                   onDrop={onGuard}
                   aria-label={`Entry ${number} value`}
                   aria-describedby={entry.notice ? `${id}-notice` : undefined}
-                  autoComplete="off"
-                  autoCapitalize="off"
-                  spellCheck={false}
+                  {...PASSWORD_MANAGER_OPT_OUT}
+                  {...NO_TEXT_ASSIST}
                   placeholder="password"
                   className={`${FIELD_CLASS} font-mono`}
                 />
