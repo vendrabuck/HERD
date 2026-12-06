@@ -67,6 +67,16 @@ vi.mock("@/components/topology-editor/ElementAttachDialog", () => ({
   },
 }));
 
+// Stub the wiring dialog the same way: the names it is opened with are what
+// this file pins.
+const wiringProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
+vi.mock("@/components/topology-editor/WiringDialog", () => ({
+  WiringDialog: (props: Record<string, unknown>) => {
+    wiringProps.current = props;
+    return <div data-testid="wiring-dialog" />;
+  },
+}));
+
 import { server } from "../mocks/server";
 import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
@@ -186,6 +196,7 @@ afterEach(() => {
   vi.clearAllMocks();
   rfProps.current = null;
   elementAttachProps.current = null;
+  wiringProps.current = null;
   useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
 });
 
@@ -415,10 +426,12 @@ describe("TopologyEditorPage stored node and edge types it does not register (is
   });
 });
 
-// Issue #1784, the shape-level side: a stored canvas can hold any JSON value
-// where the editor reads an object or a text (cabling accepts null or an
-// absent key at every part it names and does not judge the rest). The page
-// loads such a canvas, names each node as the canvas draws it (the accessible
+// Issue #1784, the shape-level side: cabling stores null or no value at every
+// part it names, any value at a part of `data` it does not judge, and any value
+// at React Flow's top-level node and line fields. The canvas below holds those,
+// and also a wrong type at a part cabling names (an object as a label or a
+// name), which cabling refuses on write and on read, to pin the second line
+// behind its check. The page loads such a canvas, names each node as the canvas draws it (the accessible
 // name React Flow puts on the node, built by nodeDisplayName), hands React Flow
 // a label its own node can draw, opens the attach dialog with those names, and
 // saves every stored node and line back unchanged. The drawing of each part,
@@ -440,12 +453,18 @@ describe("TopologyEditorPage stored nodes and lines of any shape (issue #1784)",
         { id: "ph-null", type: "dynamicPlaceholderNode", position: at(8), data: null },
         { id: "rf-label", type: "bogus_kind", position: at(9), data: { label: { x: 1 } } },
         { id: "type-object", type: { x: 1 }, position: at(10), data: { label: "typed by an object" } },
+        // Shapes cabling stores as sent: null at a part it names, and any value
+        // at a top-level field it does not judge.
+        { id: "dev-null-name", type: "deviceNode", position: null, data: { label: null, device: { id: "d-3", name: null, topology_type: "PHYSICAL", status: null, template_name: null } } },
+        { id: "el-frame", type: "networkElementNode", position: { x: "1", y: 2 }, style: "color: red", handles: {}, extent: "x", origin: "x", initialWidth: "x", data: { element: { id: "e-12", element_type: "subnet", label: null } } },
+        { id: "rf-frame", type: "default", position: { x: 5, y: 6 }, style: ["x"], handles: null, extent: null, data: { label: null } },
       ],
       edges: [
         { id: "line-odd", source: "dev-ok", target: "el-null-data", type: "layerEdge", data: { layer: { x: 1 }, source_port_name: { p: 1 }, pathHopCount: [] } },
         { id: "line-null", source: "dev-odd", target: "el-empty-data", type: "layerEdge", data: null },
         { id: "line-bundle", source: "el-number-label", target: "el-odd-label", type: "bundledEdge", data: { members: "x" } },
         { id: "line-type", source: "dev-ok", target: "rf-label", type: 7, data: { layer: "L2" } },
+        { id: "line-frame", source: "rf-frame", target: "el-frame", type: "bogus_kind", label: { x: 1 }, labelStyle: "x", labelBgStyle: [1], labelBgPadding: null, data: null },
       ],
     };
   }
@@ -462,6 +481,9 @@ describe("TopologyEditorPage stored nodes and lines of any shape (issue #1784)",
     "ph-null": `Dynamic placeholder ${UNKNOWN_TEMPLATE_LABEL}`,
     "rf-label": "Unknown device",
     "type-object": "Unknown device",
+    "dev-null-name": `Device ${UNNAMED_DEVICE_LABEL}`,
+    "el-frame": `Network element ${UNNAMED_ELEMENT_LABEL}`,
+    "rf-frame": "Unknown device",
   };
 
   async function loadStoredCanvas(onPut?: (body: { canvas_data: ReturnType<typeof storedCanvas> }) => void) {
@@ -489,6 +511,65 @@ describe("TopologyEditorPage stored nodes and lines of any shape (issue #1784)",
     }
     expect(drawnNodes.find((n) => n.id === "rf-label")?.data).toEqual({ label: "" });
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
+  });
+
+  it("hands React Flow each top-level field in a shape it can use, and keeps the stored one in the store", async () => {
+    await loadStoredCanvas();
+    const drawnNodes = rfProps.current!.nodes as Array<Record<string, unknown>>;
+    const drawnEdges = rfProps.current!.edges as Array<Record<string, unknown>>;
+    const drawn = (id: string) => drawnNodes.find((n) => n.id === id)!;
+    const stored = (id: string) => useTopologyStore.getState().nodes.find((n) => n.id === id) as unknown as Record<string, unknown>;
+
+    expect(drawn("dev-null-name").position).toEqual({ x: 0, y: 0 });
+    expect(stored("dev-null-name").position).toBeNull();
+    expect(drawn("el-frame").position).toEqual({ x: 0, y: 0 });
+    for (const key of ["style", "handles", "extent", "origin", "initialWidth"]) {
+      expect(drawn("el-frame"), key).not.toHaveProperty(key);
+      expect(stored("el-frame")[key], key).toEqual(storedCanvas().nodes.find((n) => n.id === "el-frame")![key as "style"]);
+    }
+    expect(drawn("rf-frame").position).toEqual({ x: 5, y: 6 });
+    for (const key of ["style", "handles", "extent"]) expect(drawn("rf-frame"), key).not.toHaveProperty(key);
+    // A usable position is handed over as the stored object.
+    expect(drawn("dev-ok").position).toBe(useTopologyStore.getState().nodes.find((n) => n.id === "dev-ok")!.position);
+
+    const line = drawnEdges.find((e) => e.id === "line-frame")!;
+    for (const key of ["label", "labelStyle", "labelBgStyle", "labelBgPadding"]) expect(line, key).not.toHaveProperty(key);
+    expect(useTopologyStore.getState().edges.find((e) => e.id === "line-frame")).toMatchObject({
+      label: { x: 1 },
+      labelStyle: "x",
+      labelBgStyle: [1],
+      labelBgPadding: null,
+    });
+  });
+
+  it("hands React Flow an ordinary node and line as the same object on every render", async () => {
+    await loadStoredCanvas();
+    const before = rfProps.current!;
+    const ordinaryNode = (before.nodes as Array<{ id: string }>).find((n) => n.id === "dev-ok");
+    const ordinaryLine = (before.edges as Array<{ id: string }>).find((e) => e.id === "line-odd");
+    // A new node and a new line: the page builds what it hands React Flow again.
+    act(() => {
+      useTopologyStore.setState((s) => ({
+        nodes: [...s.nodes, elementNode("n-added")],
+        edges: [...s.edges, { id: "e-added", source: "dev-ok", target: "n-added", type: "layerEdge", data: { layer: "L2" } }],
+      }));
+    });
+    await waitFor(() => expect((rfProps.current!.edges as unknown[]).length).toBe(storedCanvas().edges.length + 1));
+    expect((rfProps.current!.nodes as Array<{ id: string }>).find((n) => n.id === "dev-ok")).toBe(ordinaryNode);
+    expect((rfProps.current!.edges as Array<{ id: string }>).find((e) => e.id === "line-odd")).toBe(ordinaryLine);
+  });
+
+  it.each([
+    ["dev-ok", "dev-null-name", "r1", UNNAMED_DEVICE_LABEL],
+    ["dev-null-name", "dev-ok", UNNAMED_DEVICE_LABEL, "r1"],
+  ])("connecting %s to %s opens the wiring dialog with the names the canvas draws", async (source, target, sourceName, targetName) => {
+    await loadStoredCanvas();
+    const connection = { source, target, sourceHandle: null, targetHandle: null };
+    act(() => {
+      (rfProps.current?.onConnect as (c: typeof connection) => void)(connection);
+    });
+    expect(await screen.findByTestId("wiring-dialog")).toBeInTheDocument();
+    expect(wiringProps.current).toMatchObject({ sourceDeviceName: sourceName, targetDeviceName: targetName });
   });
 
   it.each(["el-null-data", "el-null-element", "el-odd-label"])(

@@ -22,8 +22,9 @@ export function DynamicPlaceholderNode({
   selected,
 }: NodeProps<DynamicPlaceholderNodeType>) {
   const setDynamicPlaceholderCount = useTopologyStore((s) => s.setDynamicPlaceholderCount);
-  // Issue #1784: a stored canvas can carry a node of this type with any JSON
-  // value as `data` or as each field (canvasRecord, canvasText): an icon that
+  // Issue #1784: a stored canvas can carry a node of this type with `data`
+  // null or absent and any JSON value as each field, which cabling does not
+  // judge (canvasRecord, canvasText): an icon that
   // is not text draws the plain box, a name that is not text draws
   // UNKNOWN_TEMPLATE_LABEL, and a count that is not a number draws empty.
   const fields = canvasRecord(data);

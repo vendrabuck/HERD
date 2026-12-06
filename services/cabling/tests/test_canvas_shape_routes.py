@@ -371,7 +371,8 @@ async def test_a_good_canvas_is_still_stored_by_every_body_route(client):
 async def test_kinds_the_editor_does_not_list_are_stored_as_sent(client):
     """A node, element, line, and topology kind the editor does not list is stored
     and answered as sent (TOPO-SHAPE-10): an older canvas or a shared template may
-    carry one, and the editor draws any string."""
+    carry one, and the editor draws any string, and a node or line of any JSON
+    value as its type."""
     canvas = _good_canvas()
     canvas["nodes"][0]["type"] = "constructor"
     canvas["nodes"][1]["data"]["topologyType"] = "__proto__"
@@ -382,6 +383,11 @@ async def test_kinds_the_editor_does_not_list_are_stored_as_sent(client):
             "data": {"element": {"id": "el-1", "label": "x", "element_type": "toString"}},
         }
     )
+    for index, kind in enumerate([{"x": 1}, ["deviceNode"], 7, True, None]):
+        canvas["nodes"].append({"id": f"typed-{index}", "type": kind, "data": {"label": "typed"}})
+        canvas["edges"].append(
+            {"id": f"typed-line-{index}", "source": "n3", "target": f"typed-{index}", "type": kind}
+        )
     canvas["edges"][0]["type"] = "valueOf"
     canvas["edges"][0]["data"]["layer"] = "bogus_kind"
     topology_id = await _seed_topology("lab", USER_A, None)

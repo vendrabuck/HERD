@@ -54,6 +54,7 @@ import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { CanvasNodeData, DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
+import { UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
 
 const TOPO_ID = "topo-l3-1";
 
@@ -363,6 +364,16 @@ describe("TopologyEditorPage plain save: L3 routing intent (ADR 0014 phase 2, is
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(await screen.findByText("l3_unknown_interface")).toBeTruthy();
+  });
+
+  it("the Routing panel names a device stored with no name as the canvas draws it (issue #1784)", async () => {
+    const nameless = l3Node("n1", "d-1", [route()], true);
+    const data = nameless.data as DeviceNodeData;
+    nameless.data = { ...data, label: null, device: { ...data.device, name: null } } as unknown as CanvasNodeData;
+    await renderPageWithCanvas([nameless]);
+    expect(await screen.findByText("Routing")).toBeTruthy();
+    expect(screen.getByText(UNNAMED_DEVICE_LABEL)).toBeTruthy();
+    expect((rfProps.current!.nodes as Array<{ ariaLabel?: string }>)[0].ariaLabel).toBe(`Device ${UNNAMED_DEVICE_LABEL}`);
   });
 
   // Review fix F1 (issue #34): l3_duplicate_route is informational, not a

@@ -955,6 +955,26 @@ describe("TopologyEditorPage toolbar handlers and misc branches", () => {
   });
 });
 
+describe("TopologyEditorPage reservation prefill from stored placeholders (issue #1784)", () => {
+  it("leaves out a placeholder whose template id is not text or whose count is not a number", async () => {
+    server.use(...baseHandlers());
+    const odd = (id: string, data: unknown) =>
+      ({ id, type: "dynamicPlaceholderNode", position: { x: 0, y: 0 }, data }) as unknown as Node<CanvasNodeData>;
+    await renderPageWithCanvas([
+      placeholderNode("n-ph", "dt-1", 2),
+      odd("n-id-number", { templateId: 7, templateName: "A", count: 3 }),
+      odd("n-id-null", { templateId: null, templateName: "B", count: 3 }),
+      odd("n-count-text", { templateId: "dt-2", templateName: "C", count: "3" }),
+      odd("n-count-null", { templateId: "dt-3", templateName: "D", count: null }),
+      odd("n-no-data", null),
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
+    expect(await screen.findByLabelText("Instance count 1")).toHaveValue(2);
+    expect(screen.queryByLabelText("Instance count 2")).toBeNull();
+  });
+});
+
 describe("TopologyEditorPage isValidConnection branches", () => {
   it("returns false with no toast when either endpoint node is missing", async () => {
     server.use(...baseHandlers());

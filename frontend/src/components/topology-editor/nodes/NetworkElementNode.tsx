@@ -12,9 +12,10 @@ import type { NetworkElementNode as NetworkElementNodeType } from "@/types/topol
 // (the placeholder). Gray is also the herd-design neutral, reserving color
 // (blue/purple) for what it already means elsewhere on the canvas.
 export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElementNodeType>) {
-  // Issue #1784: the stored `data` and `data.element` can be any JSON value
+  // Issue #1784: the stored `data` and `data.element` can be null or absent
   // (canvasRecord): one that is not an object draws as an element of unknown
-  // type, and a label that is not text draws as UNNAMED_ELEMENT_LABEL.
+  // type, and a label that is not text draws as UNNAMED_ELEMENT_LABEL (a
+  // wrong type at either is a second line behind cabling's check).
   const nodeData = canvasRecord(data);
   const element = canvasRecord(nodeData.element);
   const isProposal = !!nodeData.isProposal;
@@ -50,8 +51,9 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
     if (editEndedRef.current) return;
     editEndedRef.current = true;
     const trimmed = draft.trim();
-    // An empty draft keeps the stored label, whatever it is.
-    if (trimmed.length > 0) setNetworkElementLabel(id, trimmed);
+    // An empty draft keeps the stored label, whatever it is, and so does a
+    // draft equal to the stored label's text (a stored number stays a number).
+    if (trimmed.length > 0 && trimmed !== storedLabel) setNetworkElementLabel(id, trimmed);
     setEditing(false);
   };
 

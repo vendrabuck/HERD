@@ -58,8 +58,9 @@ function KnownDeviceNode({
   const isProposal = !!data.isProposal;
   const { l3ValidationInvalid } = data;
   // Issue #1784: a stored device that inventory did not answer for keeps its
-  // stored fields, and a stored canvas can hold any JSON value in each; a
-  // field that is not text draws as the fallback below, never as itself.
+  // stored fields, each text or null as cabling stores it; a field that is not
+  // text draws as the fallback below, never as itself (for another type, a
+  // second line behind cabling's check).
   const name = canvasText(device.name, UNNAMED_DEVICE_LABEL);
   const templateName = canvasText(device.template_name, "");
   const templateIcon = typeof device.template_icon === "string" ? device.template_icon : "";

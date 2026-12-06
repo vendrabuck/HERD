@@ -157,9 +157,10 @@ export function l3IsMalformed(data: DeviceNodeData | undefined): boolean {
 // id that turns out to be absent from the canvas (a stale result naming a
 // node no longer there) can still fall back to that id.
 //
-// Issue #1784: a stored label or device name can be any JSON value; each is
-// taken only as text (canvasText), so the result is always a string a
-// component can draw, and one that is not text falls through to the next.
+// Issue #1784: a stored label or device name is text or null (cabling refuses
+// any other type); each is taken only as text (canvasText), so the result is
+// always a string a component can draw, and one that is not text falls
+// through to the next.
 export function canvasNodeLabel(
   node: { data?: unknown } | undefined,
   fallbackId: string,

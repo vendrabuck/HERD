@@ -59,7 +59,9 @@ import {
 import {
   REACT_FLOW_EDGE_TYPES,
   REACT_FLOW_NODE_TYPES,
+  withDrawableEdgeFields,
   withDrawableLabel,
+  withDrawableNodeFields,
   withDrawableType,
 } from "@/lib/canvasRenderTypes";
 import { canvasRecord, canvasText } from "@/lib/canvasValues";
@@ -450,12 +452,16 @@ function TopologyEditorInner() {
   // on copies, so a bundle containing one goes red through BundledEdge's
   // any-member rule and the store's edges never carry the reason.
   // Issue #1784: a stored edge type React Flow would look up as an inherited
-  // object member is handed over as no type (withDrawableType).
+  // object member is handed over as no type (withDrawableType), and a stored
+  // top-level field React Flow's own line cannot draw is left out
+  // (withDrawableEdgeFields).
   const { renderEdges, bundleMembers } = useMemo(() => {
     const grouped = groupEdgesForRender(withServerEdgeProblems(edges, serverEdgeProblems), isReadOnly);
     return {
       ...grouped,
-      renderEdges: grouped.renderEdges.map((e) => withDrawableType(e, CANVAS_EDGE_TYPES, REACT_FLOW_EDGE_TYPES)),
+      renderEdges: grouped.renderEdges.map((e) =>
+        withDrawableEdgeFields(withDrawableType(e, CANVAS_EDGE_TYPES, REACT_FLOW_EDGE_TYPES)),
+      ),
     };
   }, [edges, serverEdgeProblems, isReadOnly]);
 
@@ -621,19 +627,22 @@ function TopologyEditorInner() {
   // object for every other node on every frame.
   const [labelledNodeCache] = useState(() => new WeakMap<Node<CanvasNodeData>, Node<CanvasNodeData>>());
   // Issue #1784: a stored node type React Flow would look up as an inherited
-  // object member is handed over as no type (withDrawableType), and a stored
+  // object member is handed over as no type (withDrawableType), a stored
   // `data.label` React Flow's own node could not draw as the empty label
-  // (withDrawableLabel).
+  // (withDrawableLabel), and a stored position or other top-level field React
+  // Flow could not use as its default (withDrawableNodeFields).
   const renderNodes = useMemo(
     () =>
       nodes.map((n) => {
         if (isDeviceNode(n) && blockingRouteProblemNodeIds.has(n.id)) {
-          return withDrawableLabel({ ...n, ariaLabel: nodeAccessibleName(n), data: { ...n.data, l3ValidationInvalid: true } });
+          return withDrawableNodeFields(
+            withDrawableLabel({ ...n, ariaLabel: nodeAccessibleName(n), data: { ...n.data, l3ValidationInvalid: true } }),
+          );
         }
         let labelled = labelledNodeCache.get(n);
         if (!labelled) {
           labelled = {
-            ...withDrawableLabel(withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES)),
+            ...withDrawableNodeFields(withDrawableLabel(withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES))),
             ariaLabel: nodeAccessibleName(n),
           };
           labelledNodeCache.set(n, labelled);
@@ -959,8 +968,9 @@ function TopologyEditorInner() {
 
   // One entry per placeholder node: the reserve modal prefills its dynamic
   // requests from these (count expands into repeated {template_id} items).
-  // Issue #1784: a stored canvas can carry a node of this type with any JSON
-  // value as `data`; one with no template id as text or no count as a number
+  // Issue #1784: a stored canvas can carry a node of this type with `data`
+  // null or absent and any JSON value as its template id and count, which
+  // cabling does not judge; one with no template id as text or no count as a number
   // holds nothing to reserve and is left out (the node draws its count empty).
   const dynamicPrefill = useMemo(
     () =>
@@ -1156,9 +1166,10 @@ function TopologyEditorInner() {
         if (isNetworkElement(sourceNode) && isNetworkElement(targetNode)) return;
         const elementNode = isNetworkElement(sourceNode) ? sourceNode : targetNode;
         const deviceNode = isNetworkElement(sourceNode) ? targetNode : sourceNode;
-        // Issue #1784: the stored element can be any JSON value, and the
-        // device's stored fields too when inventory did not answer for it;
-        // the dialog names each node as the canvas draws it (nodeDisplayName).
+        // Issue #1784: the stored element and its fields can be null or absent,
+        // and the device keeps its stored fields when inventory did not answer
+        // for it; the dialog names each node as the canvas draws it
+        // (nodeDisplayName).
         const element = canvasRecord(canvasRecord(elementNode.data).element);
         const device = (deviceNode.data as DeviceNodeData).device;
         setPendingElementAttach({
@@ -1649,12 +1660,15 @@ function TopologyEditorInner() {
       // Issue #1007: a line the save could not wire on its chosen ports is
       // named in the toast by device name, and such a toast stays until
       // dismissed so the warning is not lost to the auto-hide timer.
-      const deviceLabels: Record<string, string> = {};
-      for (const node of persistableCanvas.nodes) {
-        if (!isDeviceNode(node)) continue;
-        const device = (node.data as DeviceNodeData).device;
-        if (device.name) deviceLabels[device.id] = device.name;
-      }
+      // Issue #1784: each device is named as the canvas draws it
+      // (nodeDisplayName), so one stored with no name reads "Unnamed device".
+      // Built with Object.fromEntries, which defines each entry, so a device
+      // id named like an inherited member is an own key (issue #1772).
+      const deviceLabels: Record<string, string> = Object.fromEntries(
+        persistableCanvas.nodes
+          .filter(isDeviceNode)
+          .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
+      );
       const hasSkippedLines = (result.constrained_edges_skipped?.length ?? 0) > 0;
       toast.custom(
         (t) => (

@@ -113,7 +113,9 @@ export function BundledEdge({
                 const targetName = canvasText(memberData.target_port_name, "?");
                 return (
                   <div
-                    key={typeof member.id === "string" ? member.id : idx}
+                    // Issue #1784: the index keeps the key unique when a
+                    // member has no id or two share one.
+                    key={`${idx}:${typeof member.id === "string" ? member.id : ""}`}
                     className="flex flex-col gap-0.5 px-2 py-1 border-b border-gray-100 last:border-b-0 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">

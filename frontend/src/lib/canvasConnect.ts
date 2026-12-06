@@ -5,6 +5,7 @@ import {
   UNKNOWN_TEMPLATE_LABEL,
   UNNAMED_DEVICE_LABEL,
   UNNAMED_ELEMENT_LABEL,
+  canvasPosition,
   canvasRecord,
   canvasText,
 } from "@/lib/canvasValues";
@@ -115,7 +116,10 @@ export interface FacingHandles {
 
 function nodeCentre(node: Node<CanvasNodeData>): { x: number; y: number } {
   const { width, height } = nodeFootprint(node);
-  return { x: node.position.x + width / 2, y: node.position.y + height / 2 };
+  // Issue #1784: a stored position React Flow cannot use is read as React Flow
+  // draws it (canvasPosition).
+  const at = canvasPosition(node.position);
+  return { x: at.x + width / 2, y: at.y + height / 2 };
 }
 
 /**
@@ -154,8 +158,9 @@ export function facingHandles(source: Node<CanvasNodeData>, target: Node<CanvasN
 
 // The name a node shows on the canvas: its device's name, its element's
 // label, or its placeholder's template name. Issue #1784: read as the node
-// components read them (canvasRecord, canvasText), so a stored `data`,
-// `element`, or name of any JSON value names the node as the canvas draws it.
+// components read them (canvasRecord, canvasText), so a node whose `data`,
+// `element`, or name is null or absent, or of a type cabling refuses, is named
+// as the canvas draws it.
 export function nodeDisplayName(node: Node<CanvasNodeData>): string {
   const data = canvasRecord(node.data);
   if (isDeviceNode(node)) return canvasText(canvasRecord(data.device).name, UNNAMED_DEVICE_LABEL);

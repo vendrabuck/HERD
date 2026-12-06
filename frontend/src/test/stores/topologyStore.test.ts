@@ -482,6 +482,41 @@ describe("topologyStore", () => {
       );
     });
 
+    it("setNetworkElementLabel keeps every other stored value of the node, its data, and its element (issue #1784)", () => {
+      const stored = {
+        id: "e1",
+        type: "networkElementNode",
+        position: { x: 3, y: 4 },
+        selected: true,
+        data: {
+          isProposal: false,
+          extra: { kept: [1, 2] },
+          element: { id: "elem-e1", element_type: "subnet", label: "Original", attrs: { cidr: "10.0.0.0/24" }, note: "n" },
+        },
+      } as unknown as Node<NetworkElementNodeData>;
+      useTopologyStore.getState().addDeviceNode(stored);
+      useTopologyStore.getState().setNetworkElementLabel("e1", "Renamed");
+      expect(useTopologyStore.getState().nodes[0]).toEqual({
+        ...stored,
+        data: { ...stored.data, element: { ...stored.data.element, label: "Renamed" } },
+      });
+    });
+
+    it.each([null, "text", 7, ["x"]])(
+      "setNetworkElementLabel over a stored element of %j writes an element holding the label and keeps the rest of data (issue #1784)",
+      (element) => {
+        const stored = {
+          id: "e1",
+          type: "networkElementNode",
+          position: { x: 0, y: 0 },
+          data: { element, extra: "kept" },
+        } as unknown as Node<NetworkElementNodeData>;
+        useTopologyStore.getState().addDeviceNode(stored);
+        useTopologyStore.getState().setNetworkElementLabel("e1", "Renamed");
+        expect(useTopologyStore.getState().nodes[0].data).toEqual({ element: { label: "Renamed" }, extra: "kept" });
+      },
+    );
+
     it("setNetworkElementLabel is a no-op for a non-element node id", () => {
       useTopologyStore.getState().addDeviceNode(makeNode("dev"));
       const before = useTopologyStore.getState().nodes;

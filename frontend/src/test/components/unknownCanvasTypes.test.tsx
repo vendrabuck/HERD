@@ -1,14 +1,19 @@
-import { fireEvent, render, within } from "@testing-library/react";
-import { Position, ReactFlow, ReactFlowProvider, type Edge, type Node } from "@xyflow/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import { MiniMap, Position, ReactFlow, ReactFlowProvider, type Edge, type Node } from "@xyflow/react";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CANVAS_EDGE_TYPES, CANVAS_NODE_TYPES } from "@/components/topology-editor/canvasTypes";
 import {
+  EDGE_FIELD_CHECKS,
+  NODE_FIELD_CHECKS,
   REACT_FLOW_EDGE_TYPES,
   REACT_FLOW_NODE_TYPES,
+  withDrawableEdgeFields,
   withDrawableLabel,
+  withDrawableNodeFields,
   withDrawableType,
 } from "@/lib/canvasRenderTypes";
+import { persistableCanvasOf } from "@/lib/canvasPersist";
 import { UNKNOWN_TEMPLATE_LABEL, UNNAMED_DEVICE_LABEL, UNNAMED_ELEMENT_LABEL } from "@/lib/canvasValues";
 import {
   ELEMENT_LABELS,
@@ -51,17 +56,28 @@ function elementNode(id: string, elementType: unknown): Node {
   });
 }
 
-/** The canvas as the editor hands it to React Flow: every item through withDrawableType. */
+/**
+ * The canvas as the editor hands it to React Flow (the page's renderNodes and
+ * renderEdges): every node through withDrawableType, withDrawableLabel, and
+ * withDrawableNodeFields, every line through withDrawableType and
+ * withDrawableEdgeFields, with the page's fitView and MiniMap, which read
+ * every node's position and size.
+ */
 function draw(nodes: Node[], edges: Edge[] = []) {
   return render(
     <div style={{ width: 800, height: 600 }}>
       <ReactFlowProvider>
         <ReactFlow
-          nodes={nodes.map((n) => withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES))}
-          edges={edges.map((e) => withDrawableType(e, CANVAS_EDGE_TYPES, REACT_FLOW_EDGE_TYPES))}
+          nodes={nodes.map((n) =>
+            withDrawableNodeFields(withDrawableLabel(withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES))),
+          )}
+          edges={edges.map((e) => withDrawableEdgeFields(withDrawableType(e, CANVAS_EDGE_TYPES, REACT_FLOW_EDGE_TYPES)))}
           nodeTypes={CANVAS_NODE_TYPES}
           edgeTypes={CANVAS_EDGE_TYPES}
-        />
+          fitView
+        >
+          <MiniMap />
+        </ReactFlow>
       </ReactFlowProvider>
     </div>,
   );
@@ -180,12 +196,12 @@ describe("a network element whose stored type the editor does not know (issue #1
   });
 });
 
-// Issue #1784, the shape-level side: no stored canvas value, of any JSON type,
-// at any part a node or line component reads, breaks the render. Cabling
-// accepts null or an absent key at every part it names and does not judge the
-// rest (a placeholder's template fields, a line's `members`, the editor-only
-// keys), and a canvas imported or written before a check existed may hold
-// anything. Each registered node and line type is drawn here through the real
+// Issue #1784, the shape-level side: no stored canvas value at any part a node
+// or line component reads breaks the render. Cabling stores null or no value
+// at every part it names and any value at the parts it does not judge (a
+// placeholder's template fields, a line's `members`, the editor-only keys); it
+// refuses a wrong type at a part it names, and the cases below draw those too,
+// as the second line behind its check. Each registered node and line type is drawn here through the real
 // React Flow with the editor's tables: its whole `data` as each shape below,
 // and each part it reads as each value below, starting from data that draws
 // normally. Every case draws the item with no console error (afterEach) and
@@ -341,9 +357,9 @@ function shapedNode(type: string, data: unknown): Node {
   return item;
 }
 
-/** The canvas as the editor hands it to React Flow, labels included. */
+/** The canvas as the editor hands it to React Flow (draw). */
 function drawShaped(nodes: Node[], edges: Edge[] = []) {
-  return draw(nodes.map((n) => withDrawableLabel(n)), edges);
+  return draw(nodes, edges);
 }
 
 function expectDrawnAsText(element: HTMLElement) {
@@ -518,5 +534,414 @@ describe("a stored line of any shape draws (issue #1784)", () => {
     const container = drawLine("layerEdge", { ...LINE_DATA, source_port_name: name, target_port_name: name });
     expect(container.textContent).not.toContain("eth9");
     expect(container.textContent).not.toContain(" - ");
+  });
+});
+
+// Issue #1784: what each node and line type draws for the shapes that reach
+// the editor from cabling: no `data` at all, and a null name (cabling accepts
+// null at every part it names). Exact text, so each fallback is pinned.
+describe("what each node and line type draws with no data or a null name (issue #1784)", () => {
+  it.each<[string, unknown, string]>([
+    ["deviceNode", MISSING, "Unknown deviceNo device on this node"],
+    ["deviceNode", { device: { id: "d-1", name: null } }, UNNAMED_DEVICE_LABEL],
+    // A device with every drawn field null: the name falls back, the template
+    // name and the status (not AVAILABLE, so drawn) are empty, and the
+    // topology badge draws nothing.
+    [
+      "deviceNode",
+      { label: "r1", device: { id: "d-1", name: null, template_name: null, status: null, topology_type: null } },
+      UNNAMED_DEVICE_LABEL,
+    ],
+    ["dynamicPlaceholderNode", MISSING, `DYNAMIC${UNKNOWN_TEMPLATE_LABEL}InstancesCreated at activation`],
+    [
+      "dynamicPlaceholderNode",
+      { templateId: "tpl-1", templateName: null, templateIcon: null, count: 2 },
+      `DYNAMIC${UNKNOWN_TEMPLATE_LABEL}InstancesCreated at activation`,
+    ],
+    ["networkElementNode", MISSING, `${UNKNOWN_ELEMENT_LABEL}${UNNAMED_ELEMENT_LABEL}`],
+    ["networkElementNode", { element: { id: "e-1", element_type: "subnet", label: null } }, `Subnet${UNNAMED_ELEMENT_LABEL}`],
+    ["bogus_kind", MISSING, ""],
+    ["bogus_kind", { label: null }, ""],
+    ["default", MISSING, ""],
+    ["default", { label: null }, ""],
+    ["input", MISSING, ""],
+    ["input", { label: null }, ""],
+    ["output", MISSING, ""],
+    ["output", { label: null }, ""],
+  ])("a %s node with data %j draws %j", (type, data, shown) => {
+    const { container } = drawShaped([shapedNode(type, data === MISSING ? undefined : data)]);
+    expect(drawnNode(container, "a").textContent).toBe(shown);
+  });
+
+  it.each<[string, unknown, string]>([
+    ["layerEdge", MISSING, "L2"],
+    ["layerEdge", { layer: "L2", source_port_name: null, target_port_name: null }, "L2"],
+    // A hop count with no text shows as 0.
+    ["layerEdge", { layer: "L2", portsCabled: true, pathValid: true, pathHopCount: null }, "L20 hops"],
+    ["bundledEdge", MISSING, "0 connections"],
+    [
+      "bundledEdge",
+      { members: [{ id: "m-1", data: { layer: "L2", source_port_name: null, target_port_name: null } }] },
+      "1 connections? to ?L2",
+    ],
+  ])("a %s line with data %j draws %j", (type, data, shown) => {
+    const container = drawLine(type, data);
+    expect(container.querySelector(".react-flow__edgelabel-renderer")?.textContent).toBe(shown);
+  });
+
+  it.each([{ i: 1 }, ["/icons/vm.svg"], 7, true])("a placeholder icon stored as %j draws the plain box", (icon) => {
+    const { container } = drawShaped([shapedNode("dynamicPlaceholderNode", { ...PLACEHOLDER_DATA, templateIcon: icon })]);
+    const drawn = drawnNode(container, "a");
+    expect(drawn.querySelector("img")).toBeNull();
+    expect(drawn.querySelector("span.bg-gray-300")).not.toBeNull();
+  });
+
+  it("a placeholder icon stored as text draws the icon", () => {
+    const { container } = drawShaped([shapedNode("dynamicPlaceholderNode", PLACEHOLDER_DATA)]);
+    expect(drawnNode(container, "a").querySelector("img")?.getAttribute("src")).toBe("/icons/vm.svg");
+  });
+
+  it("a bundle member with no id and one whose id is \"0\" each get their own row", () => {
+    const container = drawLine(
+      "bundledEdge",
+      withPart(BUNDLE_DATA, ["members"], [
+        { data: { ...LINE_DATA, source_port_name: "eth7" } },
+        { id: "0", data: { ...LINE_DATA, source_port_name: "eth8" } },
+        { id: "m-dup", data: { ...LINE_DATA, source_port_name: "eth9" } },
+        { id: "m-dup", data: { ...LINE_DATA, source_port_name: "eth10" } },
+      ]),
+    );
+    for (const port of ["eth7", "eth8", "eth9", "eth10"]) {
+      expect(within(container).getByText(`${port} to eth1`)).toBeInTheDocument();
+    }
+  });
+});
+
+describe("renaming a network element (issue #1784)", () => {
+  function seedAndDraw(data: unknown) {
+    const stored = shapedNode("networkElementNode", data) as Node<CanvasNodeData>;
+    useTopologyStore.setState({ nodes: [stored], edges: [] });
+    const { container } = drawShaped([stored]);
+    return { stored, container };
+  }
+
+  function rename(container: HTMLElement, name: string, typed: string | null) {
+    fireEvent.doubleClick(within(drawnNode(container, "a")).getByRole("button", { name: `Edit label for ${name}` }));
+    const input = within(drawnNode(container, "a")).getByRole("textbox") as HTMLInputElement;
+    if (typed !== null) fireEvent.change(input, { target: { value: typed } });
+    fireEvent.blur(input);
+    return input;
+  }
+
+  it.each(["", "   "])("an empty draft %j changes nothing in the store or in the saved canvas", (typed) => {
+    for (const label of ["net a", null]) {
+      const { stored, container } = seedAndDraw(withPart(ELEMENT_DATA, ["element", "label"], label));
+      const savedBefore = persistableCanvasOf([stored], [], "L2");
+      rename(container, label ?? UNNAMED_ELEMENT_LABEL, typed);
+      const { nodes } = useTopologyStore.getState();
+      expect(nodes[0]).toBe(stored);
+      expect(persistableCanvasOf(nodes, [], "L2")).toEqual(savedBefore);
+      expect(JSON.stringify(persistableCanvasOf(nodes, [], "L2"))).not.toContain(UNNAMED_ELEMENT_LABEL);
+      cleanup();
+    }
+  });
+
+  it("a stored number label left as it is stays a number", () => {
+    const { stored, container } = seedAndDraw(withPart(ELEMENT_DATA, ["element", "label"], 7));
+    const input = rename(container, "7", null);
+    expect(input.value).toBe("7");
+    expect(useTopologyStore.getState().nodes[0]).toBe(stored);
+    expect((useTopologyStore.getState().nodes[0].data as { element: { label: unknown } }).element.label).toBe(7);
+  });
+
+  it("a draft that differs from the stored text is written, trimmed", () => {
+    const { container } = seedAndDraw(ELEMENT_DATA);
+    rename(container, "net a", "  core net  ");
+    expect(useTopologyStore.getState().nodes[0].data).toEqual({
+      ...ELEMENT_DATA,
+      element: { ...ELEMENT_DATA.element, label: "core net" },
+    });
+  });
+});
+
+// Issue #1784: React Flow's own top-level node and line fields. Cabling does
+// not judge them, and React Flow fails its render on some values of these
+// (withDrawableNodeFields and withDrawableEdgeFields hand each over usable).
+// Every top-level field React Flow 13 declares on a node (NodeBase and Node)
+// and on a line (EdgeBase and Edge) is drawn here with each JSON value: the
+// canvas draws with no console error. Not enumerated: `id`, `source`, and
+// `target` (cabling holds each to a string or null), `type` and `data`
+// (above), and `ariaRole`, `domAttributes`, `interactionWidth`, and
+// `labelBgBorderRadius`, which React Flow draws for every value but with a
+// React development warning for some (a boolean, or `domAttributes` as text).
+const TOP_LEVEL_VALUES: ReadonlyArray<[string, unknown]> = [
+  ["null", null],
+  ["a string", "x"],
+  ["a number", 7],
+  ["a boolean", true],
+  ["a list", [1]],
+  ["an object", { a: 1 }],
+  ["an empty object", {}],
+];
+const NODE_TOP_LEVEL_KEYS = [
+  "position",
+  "sourcePosition",
+  "targetPosition",
+  "hidden",
+  "selected",
+  "dragging",
+  "draggable",
+  "selectable",
+  "connectable",
+  "deletable",
+  "dragHandle",
+  "width",
+  "height",
+  "initialWidth",
+  "initialHeight",
+  "parentId",
+  "zIndex",
+  "extent",
+  "expandParent",
+  "ariaLabel",
+  "origin",
+  "handles",
+  "measured",
+  "resizing",
+  "style",
+  "className",
+  "focusable",
+];
+const EDGE_TOP_LEVEL_KEYS = [
+  "sourceHandle",
+  "targetHandle",
+  "animated",
+  "hidden",
+  "deletable",
+  "selectable",
+  "selected",
+  "markerStart",
+  "markerEnd",
+  "zIndex",
+  "ariaLabel",
+  "label",
+  "labelStyle",
+  "labelShowBg",
+  "labelBgStyle",
+  "labelBgPadding",
+  "style",
+  "className",
+  "reconnectable",
+  "focusable",
+  "pathOptions",
+];
+const TOP_LEVEL_NODE_TYPES: ReadonlyArray<[string, Record<string, unknown>]> = [
+  ["deviceNode", DEVICE_DATA],
+  ["dynamicPlaceholderNode", PLACEHOLDER_DATA],
+  ["networkElementNode", ELEMENT_DATA],
+  ["bogus_kind", { label: "stored" }],
+];
+const TOP_LEVEL_EDGE_TYPES: ReadonlyArray<[string, Record<string, unknown>]> = [
+  ["layerEdge", LINE_DATA],
+  ["bundledEdge", BUNDLE_DATA],
+  ["bogus_kind", {}],
+  ["smoothstep", {}],
+];
+
+describe("a stored top-level node or line field React Flow reads (issue #1784)", () => {
+  // jsdom has no SVG layout; React Flow's own line measures its label's box.
+  beforeAll(() => {
+    (SVGElement.prototype as unknown as { getBBox: () => DOMRect }).getBBox = () =>
+      ({ x: 0, y: 0, width: 20, height: 10 }) as DOMRect;
+  });
+  afterAll(() => {
+    delete (SVGElement.prototype as unknown as { getBBox?: unknown }).getBBox;
+  });
+
+  const nodeCases = TOP_LEVEL_NODE_TYPES.flatMap(([type, data]) =>
+    NODE_TOP_LEVEL_KEYS.flatMap((key) => TOP_LEVEL_VALUES.map(([kind, value]) => [type, key, kind, data, value] as const)),
+  );
+  it.each(nodeCases)("a %s node whose %s is %s draws", (type, key, _kind, data, value) => {
+    const item = { ...shapedNode(type, data), [key]: value } as Node;
+    const { container } = draw([item, node("b", "default")]);
+    expect(container.querySelector(".react-flow__node[data-id=\"b\"]")).not.toBeNull();
+    expectDrawnAsText(container);
+  });
+
+  // React Flow sizes a node it has not measured from `width`, `height`,
+  // `initialWidth`, and `initialHeight`, so each is drawn on a node without
+  // the fixed size the cases above give it.
+  const sizeCases = ["width", "height", "initialWidth", "initialHeight"].flatMap((key) =>
+    TOP_LEVEL_VALUES.map(([kind, value]) => [key, kind, value] as const),
+  );
+  it.each(sizeCases)("an unmeasured node whose %s is %s draws", (key, _kind, value) => {
+    const item = { id: "a", type: "networkElementNode", position: { x: 0, y: 0 }, data: ELEMENT_DATA, [key]: value } as Node;
+    const { container } = draw([item]);
+    expectDrawnAsText(drawnNode(container, "a"));
+  });
+
+  const edgeCases = TOP_LEVEL_EDGE_TYPES.flatMap(([type, data]) =>
+    EDGE_TOP_LEVEL_KEYS.flatMap((key) => TOP_LEVEL_VALUES.map(([kind, value]) => [type, key, kind, data, value] as const)),
+  );
+  it.each(edgeCases)("a %s line whose %s is %s draws", (type, key, _kind, data, value) => {
+    const line = { id: "e", source: "a", target: "b", type, label: "stored", data, [key]: value } as Edge;
+    const { container } = draw([node("a", "default"), node("b", "default")], [line]);
+    // React Flow leaves out a hidden line and one whose handle it cannot find.
+    expect(drawnEdges(container).length).toBeLessThanOrEqual(1);
+    expect(drawnNode(container, "a")).not.toBeNull();
+    expectDrawnAsText(container);
+  });
+
+  /** Where React Flow draws a node stored at `position`. */
+  function drawnAt(position: unknown): string {
+    const { position: _stored, ...rest } = shapedNode("networkElementNode", ELEMENT_DATA);
+    const item = (position === MISSING ? rest : { ...rest, position }) as unknown as Node;
+    const { container, unmount } = draw([item]);
+    const transform = drawnNode(container, "a").style.transform;
+    unmount();
+    return transform;
+  }
+
+  it.each<[string, unknown]>([
+    ["null", null],
+    ["text", "x"],
+    ["a number", 7],
+    ["a list", [0, 0]],
+    ["an object without y", { x: 5 }],
+    ["text coordinates", { x: "1", y: "2" }],
+    ["absent", MISSING],
+  ])("a node whose position is %s is drawn at the origin", (_name, position) => {
+    expect(drawnAt(position)).toBe(drawnAt({ x: 0, y: 0 }));
+  });
+
+  it("a node whose position is usable is drawn there", () => {
+    expect(drawnAt({ x: 40, y: 80 })).toBe("translate(40px, 80px)");
+  });
+
+  it.each<[string, unknown]>([
+    ["an object", { x: 1 }],
+    ["a list", ["lbl"]],
+    ["a number", 7],
+    ["a boolean", true],
+  ])("a line label stored as %s is not drawn; a text label is", (_name, label) => {
+    const lines: Edge[] = [
+      { id: "e1", source: "a", target: "b", label: label as unknown as string },
+      { id: "e2", source: "b", target: "a", label: "stored text" },
+    ];
+    const { container } = draw([node("a", "default"), node("b", "default")], lines);
+    const texts = Array.from(container.querySelectorAll(".react-flow__edge-text")).map((t) => t.textContent);
+    expect(texts).toEqual(["stored text"]);
+  });
+});
+
+describe("withDrawableNodeFields and withDrawableEdgeFields (issue #1784)", () => {
+  const ORDINARY_NODES: Node[] = [
+    // As the editor stores and loads it.
+    { id: "n", type: "deviceNode", position: { x: 12.5, y: 40 }, data: DEVICE_DATA },
+    // As React Flow hands it back after measuring and a selection.
+    {
+      id: "n",
+      type: "networkElementNode",
+      position: { x: 0, y: 0 },
+      data: ELEMENT_DATA,
+      width: 160,
+      height: 110,
+      initialWidth: 160,
+      initialHeight: 110,
+      measured: { width: 160, height: 110 },
+      selected: true,
+      dragging: false,
+      handles: [],
+      style: { opacity: 0.5 },
+      extent: "parent",
+      origin: [0.5, 0.5],
+      className: "x",
+      zIndex: 2,
+    },
+    { id: "n", position: { x: 0, y: 0 }, data: {}, extent: [[0, 0], [100, 100]], style: undefined },
+  ];
+  const ORDINARY_EDGES: Edge[] = [
+    { id: "e", source: "a", target: "b", type: "layerEdge", data: LINE_DATA, sourceHandle: "top", targetHandle: null },
+    { id: "e", source: "a", target: "b", label: "text", style: { stroke: "red" }, labelStyle: {}, labelBgStyle: {}, labelBgPadding: [2, 4] },
+  ];
+
+  it("hands back an ordinary node or line itself", () => {
+    for (const item of ORDINARY_NODES) expect(withDrawableNodeFields(item)).toBe(item);
+    for (const item of ORDINARY_EDGES) expect(withDrawableEdgeFields(item)).toBe(item);
+  });
+
+  it("checks exactly the fields its docstring names", () => {
+    expect(NODE_FIELD_CHECKS.map(([key]) => key)).toEqual([
+      "style",
+      "handles",
+      "extent",
+      "origin",
+      "width",
+      "height",
+      "initialWidth",
+      "initialHeight",
+    ]);
+    expect(EDGE_FIELD_CHECKS.map(([key]) => key)).toEqual(["label", "style", "labelStyle", "labelBgStyle", "labelBgPadding"]);
+  });
+
+  it.each<[string, unknown]>([
+    ["style", "color: red"],
+    ["style", ["x"]],
+    ["style", null],
+    ["handles", {}],
+    ["handles", null],
+    ["extent", "x"],
+    ["extent", null],
+    ["extent", [0, 0]],
+    ["extent", [[0, 0], [1, "1"]]],
+    ["origin", "x"],
+    ["origin", [0]],
+    ["origin", [0, null]],
+    ["width", "100"],
+    ["height", Number.NaN],
+    ["initialWidth", {}],
+    ["initialHeight", true],
+  ])("leaves out a node's %s stored as %j, and only it", (key, value) => {
+    const stored = { id: "n", type: "deviceNode", position: { x: 1, y: 2 }, data: DEVICE_DATA, [key]: value };
+    const drawable = withDrawableNodeFields(stored);
+    expect(drawable).not.toBe(stored);
+    expect(drawable).not.toHaveProperty(key);
+    expect({ ...drawable, [key]: value }).toEqual(stored);
+    expect(stored).toHaveProperty(key, value);
+  });
+
+  it("hands over a node whose position is not usable at the origin, and only that changes", () => {
+    const stored = { id: "n", type: "deviceNode", position: null, data: DEVICE_DATA, style: "x" };
+    const drawable = withDrawableNodeFields(stored);
+    expect(drawable).toEqual({ id: "n", type: "deviceNode", position: { x: 0, y: 0 }, data: DEVICE_DATA });
+    expect(stored.position).toBeNull();
+    expect(stored.style).toBe("x");
+  });
+
+  it.each<[string, unknown]>([
+    ["label", { x: 1 }],
+    ["label", 7],
+    ["label", null],
+    ["style", "stroke: red"],
+    ["style", [1]],
+    ["labelStyle", "x"],
+    ["labelBgStyle", 7],
+    ["labelBgPadding", null],
+    ["labelBgPadding", [2]],
+  ])("leaves out a line's %s stored as %j, and only it", (key, value) => {
+    const stored = { id: "e", source: "a", target: "b", data: LINE_DATA, [key]: value };
+    const drawable = withDrawableEdgeFields(stored);
+    expect(drawable).not.toBe(stored);
+    expect(drawable).not.toHaveProperty(key);
+    expect({ ...drawable, [key]: value }).toEqual(stored);
+  });
+
+  it("keeps a stored key named __proto__ as an own entry of the copy", () => {
+    const stored = JSON.parse('{"id": "n", "position": null, "style": "x", "__proto__": {"k": 1}}') as Node;
+    const drawable = withDrawableNodeFields(stored);
+    expect(Object.prototype.hasOwnProperty.call(drawable, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf(drawable)).toBe(Object.prototype);
+    const line = JSON.parse('{"id": "e", "source": "a", "target": "b", "label": {}, "__proto__": {"k": 1}}') as Edge;
+    expect(Object.prototype.hasOwnProperty.call(withDrawableEdgeFields(line), "__proto__")).toBe(true);
   });
 });

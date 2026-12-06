@@ -190,6 +190,16 @@ describe("facingHandles (issue #1323: a Connect selected line joins facing sides
     return { ...node, position: { x, y } };
   }
 
+  it.each<[string, unknown]>([
+    ["null", null],
+    ["absent", undefined],
+    ["text coordinates", { x: "300", y: "0" }],
+  ])("reads a stored position of %s as React Flow draws it, at the origin (issue #1784)", (_name, position) => {
+    const stored = { ...device("a"), position } as unknown as Node<CanvasNodeData>;
+    expect(facingHandles(stored, at(device("b"), 300, 40))).toEqual({ sourceHandle: "right", targetHandle: "left" });
+    expect(facingHandles(at(device("b"), 0, -300), stored)).toEqual({ sourceHandle: "bottom", targetHandle: "top" });
+  });
+
   it("target to the right: source right, target left", () => {
     expect(facingHandles(at(device("a"), 0, 0), at(device("b"), 300, 40))).toEqual({
       sourceHandle: "right",
