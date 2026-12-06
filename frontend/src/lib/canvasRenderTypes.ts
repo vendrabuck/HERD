@@ -88,16 +88,15 @@ export const EDGE_FIELD_CHECKS: ReadonlyArray<readonly [string, (value: unknown)
 function withoutUnusableFields<T extends object>(
   item: T,
   checks: ReadonlyArray<readonly [string, (value: unknown) => boolean]>,
-  copy: Record<string, unknown> | null,
 ): T {
   const fields = item as Record<string, unknown>;
   const unusable = checks
     .filter(([key, usable]) => fields[key] !== undefined && !usable(fields[key]))
     .map(([key]) => key);
-  if (unusable.length === 0) return (copy ?? item) as T;
+  if (unusable.length === 0) return item;
   // Object.fromEntries defines each entry, so a stored key named like an
   // inherited member stays an own entry of the copy.
-  return Object.fromEntries(Object.entries(copy ?? fields).filter(([key]) => !unusable.includes(key))) as T;
+  return Object.fromEntries(Object.entries(fields).filter(([key]) => !unusable.includes(key))) as T;
 }
 
 /**
@@ -116,10 +115,11 @@ function withoutUnusableFields<T extends object>(
  * every stored value, so a save writes each back as it was loaded.
  */
 export function withDrawableNodeFields<T extends object>(node: T): T {
+  const kept = withoutUnusableFields(node, NODE_FIELD_CHECKS);
   const { position } = node as { position?: unknown };
   const at = canvasPosition(position);
-  const copy = at === position ? null : { ...(node as Record<string, unknown>), position: at };
-  return withoutUnusableFields(node, NODE_FIELD_CHECKS, copy);
+  // A spread defines each own entry, `__proto__` included, as fromEntries does.
+  return at === position ? kept : { ...kept, position: at };
 }
 
 /**
@@ -133,5 +133,5 @@ export function withDrawableNodeFields<T extends object>(node: T): T {
  * keeps every stored value.
  */
 export function withDrawableEdgeFields<T extends object>(edge: T): T {
-  return withoutUnusableFields(edge, EDGE_FIELD_CHECKS, null);
+  return withoutUnusableFields(edge, EDGE_FIELD_CHECKS);
 }
