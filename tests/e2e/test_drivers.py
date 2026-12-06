@@ -101,6 +101,9 @@ def test_drivers_delete_confirmation_rendered(admin_browser, base_url, transient
         f"//tr[td[normalize-space()='{transient_driver['name']}']]",
     )
     delete_btn = row.find_element(By.XPATH, ".//button[normalize-space()='Delete']")
+    # A held Delete (issue #1799: after a delete, until the list read it started
+    # lands) is aria-disabled and ignores the click, JavaScript clicks included.
+    wait.until(lambda d: delete_btn.get_attribute("aria-disabled") is None)
     admin_browser.execute_script("arguments[0].scrollIntoView({block: 'center'});", delete_btn)
     admin_browser.execute_script("arguments[0].click();", delete_btn)
 
