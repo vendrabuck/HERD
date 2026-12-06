@@ -1105,16 +1105,21 @@ and `frontend/src/lib/apiTokens.ts`; the exchange has no user interface.
   again. It is held only in the state of the dialog's inner flow, which unmounts when the
   dialog closes (Done, the close button, or Escape), so closing drops it; the dialog
   does not close while the create request is in flight, and its Create button is
-  disabled then. While the request is in flight or the token is shown, the page asks
-  before an in-app navigation leaves it and the browser asks before a reload or a tab
-  close (`useUnsavedChangesGuard`). An answer that lands after the flow unmounted (Leave,
-  a sign-out) is never shown and never toasted as a success: an error toast names the
-  token as created but not shown, to be revoked; the list is still refetched. Create
-  is not a TanStack mutation, so the token never enters the query or mutation cache,
-  and the page puts it in no store, web storage, history state, cookie, URL, toast, or
-  console line. \
-  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`, `LeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`) \
-  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`, `an answer that lands after the page unmounted is reported as created but not shown, never as a success`, `asks while the request is out and while the token is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as created but not shown`, `does not ask %s`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
+  disabled then. That holds whatever the browser does natively: focus stays in the
+  dialog when its Create button disables itself, so Escape pressed any number of times
+  reaches the shared `Modal` as a close request the dialog refuses, and a close the
+  browser makes by itself (Chrome closes a dialog on a repeated Escape with no click
+  between, without a cancelable `cancel` event) is undone by `Modal`, which shows the
+  dialog again while its owner keeps it open. While the request is in flight or the
+  token is shown, the page asks before an in-app navigation leaves it and the browser
+  asks before a reload or a tab close (`useUnsavedChangesGuard`). An answer that lands after
+  the flow unmounted (Leave, a sign-out) is never shown and never toasted as a success:
+  an error toast names the token as created but not shown, to be revoked; the list is
+  still refetched. Create is not a TanStack mutation, so the token never enters the
+  query or mutation cache, and the page puts it in no store, web storage, history state,
+  cookie, URL, toast, or console line. \
+  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`, `LeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`); `frontend/src/components/ui/Modal.tsx` (`Modal`); `frontend/src/hooks/useModalDialog.ts` (`useModalDialog`) \
+  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`, `stays open through repeated Escapes and a native close while the request is out, and shows its answer`, `an answer that lands after the page unmounted is reported as created but not shown, never as a success`, `asks while the request is out and while the token is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as created but not shown`, `does not ask %s`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `frontend/src/test/components/ModalNativeClose.test.tsx` (`an Escape asks the owner once and cancels the key's default action; a refusing owner keeps it open`, `%i Escapes in a row with a refusing owner: one request each, still open, focus kept`, `with an allowing owner the first Escape closes it, focus returns to the opener, and it stays closed`, `a native close while open is true reopens it, puts focus back where it was, and asks once`, `%i native closes in a row with a refusing owner: reopened each time, one request each`, `a native close with an allowing owner asks once and ends closed; the opener opens it again`, `a cancel the page cannot refuse, then the native close, asks once in all`, `focus that falls from a control in the dialog to the body comes back to the dialog, and the next Escape is a close request`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
 - **IAM-APITOK-14.** The create form offers exactly what the server accepts: as
   principals, every account (active or not) whose role is not above the viewer's
   (IAM-APITOK-2); as roles, those above neither the viewer's nor the chosen principal's
