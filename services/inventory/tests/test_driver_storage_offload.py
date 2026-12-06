@@ -29,6 +29,7 @@ import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.services import driver_service
 from httpx import ASGITransport, AsyncClient
@@ -208,7 +209,12 @@ async def test_file_replace_parses_stores_and_deletes_off_the_event_loop(client,
     assert resp.json()["supports_vrf"] is True
     assert recorder.names() >= {"sha256", "parse", "upload", "delete"}
     assert recorder.on_loop() == []
-    assert list(_storage) == [f"{driver_id}/new.zip"]
+    # Only the replacement is left, under the key the row names (issue #1811).
+    async with TestSessionLocal() as db:
+        row = await db.get(DriverPackage, uuid.UUID(driver_id))
+    assert list(_storage) == [row.storage_key]
+    assert row.storage_key.startswith(f"{driver_id}/")
+    assert row.storage_key.endswith("-new.zip")
 
 
 async def test_both_download_routes_read_storage_off_the_event_loop(client, recorder):

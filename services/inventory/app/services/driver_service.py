@@ -17,7 +17,7 @@ from herd_common.bounded_tar import (
     TarReadLimitError,
 )
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.driver_package import VALID_CONNECTION_TYPES, ConnectionType, DriverPackage
@@ -411,7 +411,10 @@ async def replace_driver_file(
 
     package = await get_driver(db, driver_id)
 
-    storage_key = f"{driver_id}/{filename}"
+    # A key of its own for every replacement (issue #1811): the new archive never
+    # overwrites the one the committed row names, even under the same file name, so
+    # until the commit the row and its archive are left exactly as they were.
+    storage_key = replacement_storage_key(driver_id, filename)
     old_storage_key = package.storage_key
     # Read before anything is stored: a package refused for its size (issue #1180)
     # must leave the stored file and the row as they were.
@@ -419,14 +422,7 @@ async def replace_driver_file(
         _inspect_package, filename, file_data
     )
 
-    # Upload new file first, then delete old one (create-then-delete)
     await run_on_storage_thread(upload_object, storage_key, file_data)
-
-    if old_storage_key != storage_key:
-        try:
-            await run_on_storage_thread(delete_object, old_storage_key)
-        except Exception:
-            pass
 
     package.filename = filename
     package.storage_key = storage_key
@@ -435,9 +431,45 @@ async def replace_driver_file(
     package.uploaded_by = username
     package.supports_dry_run = bool(replacement_metadata.get("supports_dry_run", False))
     package.supports_vrf = bool(replacement_metadata.get("supports_vrf", False))
-    await db.commit()
+    try:
+        await db.commit()
+    except (IntegrityError, DataError):
+        # The database refused the change, so the row still names the old archive:
+        # the new one is removed again, as a refused upload's is (INV-DRV-20). Any
+        # other commit failure (a lost connection) may have committed, so the new
+        # archive is kept: at worst an orphan, never a row naming a removed archive.
+        await db.rollback()
+        await _remove_archive(storage_key, driver_id, "a refused file replace")
+        raise
+    # Only now is the old archive unnamed (INV-DRV-12).
+    await _remove_archive(old_storage_key, driver_id, "a file replace")
     await db.refresh(package)
     return package
+
+
+def replacement_storage_key(driver_id: uuid.UUID, filename: str) -> str:
+    """The storage key of a replacement archive: ``<driver id>/<32 hex>-<file name>``,
+    whose 32 hex digits are a fresh random 128-bit value for every call, so it does
+    not name an archive already stored. An upload keeps ``<driver id>/<file name>``
+    (``create_driver``); every reader takes the key from the row as written, so a row
+    with either shape downloads, replaces, and deletes alike, with no migration."""
+    return f"{driver_id}/{uuid.uuid4().hex}-{filename}"
+
+
+async def _remove_archive(key: str, driver_id: uuid.UUID, after: str) -> None:
+    """Remove an archive no committed row names; a storage failure leaves it stored
+    as an orphan and is logged with its class name only, never the storage's text
+    (INV-DRV-12, INV-DRV-13)."""
+    try:
+        await run_on_storage_thread(delete_object, key)
+    except Exception as exc:
+        logger.warning(
+            "Driver archive not removed after %s: %s (%s)",
+            after,
+            driver_id,
+            type(exc).__name__,
+            extra={"action": "driver_archive_orphaned", "driver_id": str(driver_id)},
+        )
 
 
 async def download_driver(db: AsyncSession, driver_id: uuid.UUID) -> tuple[DriverPackage, bytes]:
@@ -451,6 +483,10 @@ async def download_driver(db: AsyncSession, driver_id: uuid.UUID) -> tuple[Drive
     return package, data
 
 
+# The 409 detail of a driver delete while a template references the driver.
+DRIVER_IN_USE_DETAIL = "Cannot delete driver: templates still reference it"
+
+
 async def delete_driver(db: AsyncSession, driver_id: uuid.UUID) -> None:
     package = await get_driver(db, driver_id)
 
@@ -462,14 +498,17 @@ async def delete_driver(db: AsyncSession, driver_id: uuid.UUID) -> None:
     )
     ref_count = count_result.scalar()
     if ref_count and ref_count > 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Cannot delete driver: templates still reference it",
-        )
+        raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL)
 
-    try:
-        await run_on_storage_thread(delete_object, package.storage_key)
-    except Exception:
-        pass
+    # The row goes first, the archive only after the commit (issue #1811), so a
+    # commit that fails leaves the row and its archive together.
+    storage_key = package.storage_key
     await db.delete(package)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # A template committed after the count above: the foreign key refuses the
+        # delete, and the answer is the count check's.
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL)
+    await _remove_archive(storage_key, driver_id, "a driver delete")
