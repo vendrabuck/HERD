@@ -1,8 +1,8 @@
 """The config service's copy of the access-token setting rules.
 
-app/auth_rules.py is a standard-library copy of two of
-herd_common.auth_settings' rules (the config image has no herd_common). The
-first tests pin the copy's messages and algorithm list to the shared module on
+app/auth_rules.py is a copy of herd_common.auth_settings' rules (the config
+image has no herd_common). The first tests pin the copy's messages and
+algorithm list to the shared module, and its verdicts to the shared rule's, on
 the host, where both are importable, so the two cannot drift. The rest pin what
 the config UI save and the first-boot bootstrap do with a refused value: report
 the shared message and write nothing.

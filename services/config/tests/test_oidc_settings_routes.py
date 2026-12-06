@@ -16,7 +16,6 @@ from app.config_store import bootstrap_from_env, load_config, spelling_conflicts
 from app.main import app
 from httpx import ASGITransport, AsyncClient
 
-CFG_PASSWORD = "test-config-pass"
 CLIENT_SECRET = "oidc-client-secret-7f3a9c"
 
 BASE = {
@@ -41,14 +40,6 @@ OIDC = {
     "OIDC_CA_CERT": "/etc/ssl/private-ca.pem",
     "OIDC_BREAK_GLASS_LOCAL_SUPERADMIN": "false",
 }
-
-
-@pytest.fixture
-async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        resp = await c.post("/login", json={"password": CFG_PASSWORD})
-        c.headers["Authorization"] = f"Bearer {resp.json()['token']}"
-        yield c
 
 
 def _file_text() -> str | None:

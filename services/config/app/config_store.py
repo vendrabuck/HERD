@@ -8,7 +8,7 @@ from collections.abc import Mapping
 import bcrypt
 
 from app.auth_rules import auth_setting_errors
-from app.config_schema import CONFIG_SCHEMA, REQUIRED_KEYS, SCHEMA_KEYS
+from app.config_schema import CONFIG_SCHEMA, REQUIRED_KEYS, SCHEMA_KEYS, is_unset
 from app.oidc_rules import oidc_setting_errors
 from app.setting_rules import value_errors
 
@@ -479,8 +479,7 @@ def setting_problems(values: Mapping, env: Mapping[str, str]) -> list[str]:
     for key in REQUIRED_KEYS:
         if key == "AUTH_SECRET_KEY":
             continue
-        val = values.get(key)
-        if val is None or (isinstance(val, str) and val.strip() == ""):
+        if is_unset(values.get(key)):
             errors.append(f"{key} is required")
     errors += auth_setting_errors(values)
     errors += oidc_setting_errors(values, env)

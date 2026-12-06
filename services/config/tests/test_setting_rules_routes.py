@@ -11,10 +11,7 @@ import os
 import pytest
 from app import auth_rules, config_store
 from app.config_store import bootstrap_from_env, load_config, save_config
-from app.main import app
-from httpx import ASGITransport, AsyncClient
 
-CFG_PASSWORD = "test-config-pass"
 GOOD_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef"
 BASE = {
     "LDAP_BIND_DN": "herd",
@@ -28,14 +25,6 @@ LOG_LEVEL_MESSAGE = (
     "LOG_LEVEL must be a logging level name in any case: DEBUG, INFO, WARNING, ERROR, "
     "CRITICAL, NOTSET, WARN, or FATAL"
 )
-
-
-@pytest.fixture
-async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        resp = await c.post("/login", json={"password": CFG_PASSWORD})
-        c.headers["Authorization"] = f"Bearer {resp.json()['token']}"
-        yield c
 
 
 def _marker() -> str:
