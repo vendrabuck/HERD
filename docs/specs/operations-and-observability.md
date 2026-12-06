@@ -1999,12 +1999,22 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   Enforced in: `frontend/src/pages/admin/SecretsPage.tsx` (`handleDelete`, `inUseText`); `frontend/src/lib/secrets.ts` (`secretInUseHypervisors`); `frontend/src/api/secrets.ts` (`useDeleteSecret`, `refetchListOnNotFound`) \
   Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`Delete asks first, and Cancel sends nothing`, `Delete deletes that secret, toasts, and the row is gone; a double click sends one request`, `a delete refused because hypervisors use the secret names them, isolated, and keeps the row`, `one hypervisor is named in the singular`, `a 503 (the reference check could not run) shows the server's text and keeps the row`, `a 404 (another admin deleted it) shows the server's text and refetches, so the stale row goes`); `frontend/src/test/lib/secrets.test.ts` (`reads the hypervisors of an in-use refusal, and nothing else as one`); `tests/e2e/test_secrets_playwright.py` (`test_secret_create_replace_refused_delete_then_delete`)
 - **OPS-SECRET-29.** Rotate Encryption Key asks in a confirm dialog, then sends one
-  `POST /keys/rotate` (OPS-SECRET-17) and refetches the list whatever the outcome, so
-  each row's key version shows what happened. A success names the new version and the
-  count re-encrypted; a refusal (the 409 of OPS-SECRET-18, a 503) shows the service's
-  text; any other failure says the key may have been rotated. \
-  Enforced in: `frontend/src/pages/admin/SecretsPage.tsx` (`handleRotate`); `frontend/src/api/secrets.ts` (`useRotateSecretKeys`) \
-  Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`asks first; Cancel sends nothing; Rotate sends one request and the list shows the new version`)
+  `POST /keys/rotate` (OPS-SECRET-17) and refetches the list whatever the outcome. The
+  confirmation says that it re-encrypts every stored secret, webhook signing keys
+  included, under a new data key; that no value changes and `SECRETS_KEK` stays as it is
+  (`rotate_dek` wraps the new data key under the running `SECRETS_KEK`); that it is not
+  the answer to a leaked credential (replace that value) or to a leaked `SECRETS_KEK`
+  (the `SECRETS_KEK_PREVIOUS` steps in `docs/OPERATIONS.md`); and that with more than one
+  secrets replica it must not run while the replicas run different `SECRETS_KEK` values
+  (a replica whose `SECRETS_KEK` did not wrap the new data key cannot load it). A success
+  names the new version and the count re-encrypted; a refusal (the 409 of OPS-SECRET-18,
+  a 503) shows the service's text; any other failure (no answer, a 500, a gateway 504)
+  says, in a toast that stays until dismissed, that the key may have been rotated and the
+  rotation may still be in progress, to reload the page in a moment, and that rotating
+  again is safe: the rotation commits in one transaction or changes nothing, a second
+  one waits on the advisory lock and moves to the next version, and no value changes. \
+  Enforced in: `frontend/src/pages/admin/SecretsPage.tsx` (`handleRotate`, `ROTATE_ANSWER_LOST_TEXT`); `frontend/src/api/secrets.ts` (`useRotateSecretKeys`); `services/secrets/app/services/keyring.py` (`rotate_dek`) \
+  Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`asks first; Cancel sends nothing; Rotate sends one request and the list shows the new version`, `after %s it shows the service's text and refetches the list`, `after %s it says the rotation may have happened or be in progress, until dismissed, and refetches`)
 
 **Out of scope.** Granting `view` and `manage` (`identity-and-access.md`); hypervisor
 registration and its secret check (`inventory.md`); how execution uses a hypervisor

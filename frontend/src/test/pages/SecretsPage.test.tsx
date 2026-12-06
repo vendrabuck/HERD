@@ -226,6 +226,13 @@ const BROKEN_UNTIL_DISMISSED = { className: "[overflow-wrap:anywhere]", duration
 const CREATE_LOST_TEXT =
   "No usable answer came back, so the secret may have been created. Check the list before creating it again.";
 const EDIT_LOST_TEXT = "No usable answer came back, so the change may have been saved. Check the list before trying again.";
+const ROTATE_LOST_TEXT =
+  "No usable answer came back, so the encryption key may have been rotated, and the rotation may still be in progress. Reload the page in a moment; rotating again is safe.";
+const ROTATE_CONFIRMATION_TEXT =
+  "Re-encrypt every stored secret, webhook signing keys included, under a new data key. No value changes, and SECRETS_KEK stays as it is. " +
+  "This is not the answer to a leaked credential (replace that secret's value) or to a leaked SECRETS_KEK (follow the SECRETS_KEK_PREVIOUS " +
+  "steps in docs/OPERATIONS.md, Secrets-service key rotation). With more than one secrets replica, do not run it while the replicas run " +
+  "different SECRETS_KEK values.";
 const SAVING_TEXT =
   "A secret is being stored. If you leave now, it may be stored anyway, and this page will not confirm it.";
 
@@ -956,6 +963,7 @@ describe("SecretsPage key rotation (OPS-SECRET-29)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Rotate Encryption Key" }));
     confirm = await screen.findByRole("dialog", { name: "Rotate encryption key" });
+    expect(confirm).toHaveAccessibleDescription(ROTATE_CONFIRMATION_TEXT);
     const rotate = within(confirm).getByRole("button", { name: "Rotate" });
     fireEvent.click(rotate);
     fireEvent.click(rotate);
@@ -981,17 +989,7 @@ describe("SecretsPage key rotation (OPS-SECRET-29)", () => {
       () => HttpResponse.json({ detail: "Secret key material is unavailable to this service" }, { status: 503 }),
       "Secret key material is unavailable to this service",
     ],
-    [
-      "a 500",
-      () => new HttpResponse("oops", { status: 500 }),
-      "No usable answer came back, so the key may have been rotated. The Key version column shows the outcome.",
-    ],
-    [
-      "a network error",
-      () => HttpResponse.error(),
-      "No usable answer came back, so the key may have been rotated. The Key version column shows the outcome.",
-    ],
-  ])("after %s it says so and refetches the list", async (_case, answer, text) => {
+  ])("after %s it shows the service's text and refetches the list", async (_case, answer, text) => {
     secrets = [secret({ id: "s-1", name: "pve-root" })];
     rotateAnswer = answer;
     renderPage();
@@ -1001,6 +999,25 @@ describe("SecretsPage key rotation (OPS-SECRET-29)", () => {
       within(await screen.findByRole("dialog", { name: "Rotate encryption key" })).getByRole("button", { name: "Rotate" }),
     );
     await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+    expect(toastSuccess).not.toHaveBeenCalled();
+    await waitFor(() => expect(client.getQueryState(["secrets"])?.dataUpdateCount).toBe(2));
+  });
+
+  it.each([
+    ["a 500", () => new HttpResponse("oops", { status: 500 })],
+    ["a 504 from the gateway", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    ["a network error", () => HttpResponse.error()],
+  ])("after %s it says the rotation may have happened or be in progress, until dismissed, and refetches", async (_case, answer) => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    rotateAnswer = answer;
+    renderPage();
+    await screen.findByRole("cell", { name: "pve-root" });
+    fireEvent.click(screen.getByRole("button", { name: "Rotate Encryption Key" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Rotate encryption key" })).getByRole("button", { name: "Rotate" }),
+    );
+    await waitFor(() => expect(errorToasts()).toEqual([{ text: ROTATE_LOST_TEXT, options: UNTIL_DISMISSED }]));
+    expectDismissible(toastError.mock.calls[0][0]);
     expect(toastSuccess).not.toHaveBeenCalled();
     await waitFor(() => expect(client.getQueryState(["secrets"])?.dataUpdateCount).toBe(2));
   });

@@ -16,9 +16,13 @@ import type { SecretSummary } from "@/types/secret.types";
 
 const ACTION_CLASS = "text-xs disabled:opacity-50";
 
-/** The rotation failed without a refusal from the server: it may have happened. */
+/**
+ * The rotation failed without a refusal from the server: it may have
+ * committed, or may still be running behind a gateway timeout. A second
+ * rotation waits for the first (an advisory lock) and changes no value.
+ */
 const ROTATE_ANSWER_LOST_TEXT =
-  "No usable answer came back, so the key may have been rotated. The Key version column shows the outcome.";
+  "No usable answer came back, so the encryption key may have been rotated, and the rotation may still be in progress. Reload the page in a moment; rotating again is safe.";
 
 // Empty when no secret is left once the managed ones are taken out; throws
 // (read as a load error) when the answer is not a list.
@@ -80,7 +84,7 @@ export function SecretsPage() {
           : "Encryption key rotated",
       );
     } catch (err: unknown) {
-      if (mayHaveBeenCreated(err)) toast.error(ROTATE_ANSWER_LOST_TEXT);
+      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(ROTATE_ANSWER_LOST_TEXT);
       else toast.error(errorDetail(err, "Failed to rotate the encryption key"));
     }
     setConfirmRotate(false);
@@ -210,7 +214,15 @@ export function SecretsPage() {
       <ConfirmDialog
         open={confirmRotate}
         title="Rotate encryption key"
-        description="Make a new encryption key version and re-encrypt every stored secret with it, webhook signing keys included. No value changes. Earlier key versions are retired, not deleted."
+        description={
+          <>
+            Re-encrypt every stored secret, webhook signing keys included, under a new data key. No value changes, and{" "}
+            <code>SECRETS_KEK</code> stays as it is. This is not the answer to a leaked credential (replace that
+            secret&apos;s value) or to a leaked <code>SECRETS_KEK</code> (follow the <code>SECRETS_KEK_PREVIOUS</code>{" "}
+            steps in docs/OPERATIONS.md, Secrets-service key rotation). With more than one secrets replica, do not run it
+            while the replicas run different <code>SECRETS_KEK</code> values.
+          </>
+        }
         confirmLabel="Rotate"
         onConfirm={handleRotate}
         onCancel={() => setConfirmRotate(false)}

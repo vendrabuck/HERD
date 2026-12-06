@@ -106,7 +106,7 @@ export function useDeleteSecret() {
 
 /**
  * POST /secrets/keys/rotate (OPS-SECRET-17), then refetch the list whatever
- * the outcome, so each row's key version shows what the rotation did.
+ * the outcome (OPS-SECRET-29).
  */
 export function useRotateSecretKeys() {
   const queryClient = useQueryClient();
