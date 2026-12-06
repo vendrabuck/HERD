@@ -305,8 +305,10 @@ def test_waiting_stops_at_the_bound_and_then_fails_with_the_route_and_status(sle
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 422, 500, 502])
 def test_any_other_unexpected_status_fails_at_once_naming_the_route(sleeps, status: int):
+    """The error names the method, route, and status, and never the body (issue
+    #1753): a refusal's body can echo what the request sent."""
     seen: list[httpx.Request] = []
-    client = _client([httpx.Response(status, json={"detail": "nope"})], seen)
+    client = _client([httpx.Response(status, json={"detail": "echoed-input"})], seen)
     with pytest.raises(SeedRequestError) as raised:
         send_with_retry(
             client,
@@ -315,7 +317,7 @@ def test_any_other_unexpected_status_fails_at_once_naming_the_route(sleeps, stat
             accept=frozenset({200}),
             json={"role": "admin"},
         )
-    assert str(raised.value) == f"PUT /api/auth/users/u1/role answered {status}: nope"
+    assert str(raised.value) == f"PUT /api/auth/users/u1/role answered {status}"
     assert (raised.value.method, raised.value.status) == ("PUT", status)
     assert sleeps == []
     assert len(seen) == 1
@@ -465,7 +467,7 @@ def test_a_failed_registration_fails_the_seed_with_the_route_and_status(sleeps):
     with pytest.raises(SeedRequestError) as raised:
         create_users(stack.client(), _specs(2, 30), workers=USER_POOL_SIZE)
     assert (raised.value.route, raised.value.status) == ("/api/auth/register", 500)
-    assert "injected failure" in str(raised.value)
+    assert str(raised.value) == "POST /api/auth/register answered 500"
     assert not _pool_threads()
     assert len(stack.users) <= 1 + 6  # the superadmin and the six registrations before it
 

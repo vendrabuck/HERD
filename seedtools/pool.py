@@ -31,8 +31,10 @@ more:
   before each, so a stop set from outside ends a waiting request within one
   slice.
 - Every other unexpected answer fails the seed: `SeedRequestError` names the
-  method, the route, and the status, and the pool stops handing out work, waits
-  for the requests already in flight, and raises it. Nothing is skipped quietly.
+  method, the route, and the status (never the response's body), and the pool
+  stops handing out work, waits for the requests already in flight, and raises
+  it. Nothing is skipped quietly. The seed's other requests, sent once with no
+  wait, are judged the same way by `expect` (issue #1753).
 
 The pool keeps no thread alive past its return: `run_bounded` joins every worker
 before it returns or raises, on success, on a failure, and when `stop` is set
@@ -44,7 +46,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import TypeVar
 
 import httpx
@@ -78,17 +80,74 @@ _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
 class SeedRequestError(RuntimeError):
-    """A seed request answered with a status the seed does not accept."""
+    """A seed request answered with a status the seed does not accept.
 
-    def __init__(self, method: str, route: str, status: int, detail: str = "") -> None:
+    The message names the method, the route, and the status, plus a `detail`
+    the seed wrote itself; it never carries the response's body, which can echo
+    what the request sent. `count` and `unit` say how much the failure left
+    undone (one request unless the raiser knows more, such as the rows of a bulk
+    cabling request), and `phase` is the seed phase it happened in, set by
+    whoever knows it (`cli.run_full`, or `cli.main` for a subcommand), for
+    `failure_line`.
+    """
+
+    def __init__(
+        self,
+        method: str,
+        route: str,
+        status: int,
+        detail: str = "",
+        *,
+        count: int = 1,
+        unit: str = "request",
+    ) -> None:
         self.method = method
         self.route = route
         self.status = status
         self.detail = detail
+        self.count = count
+        self.unit = unit
+        self.phase: str | None = None
         message = f"{method} {route} answered {status}"
         if detail:
             message += f": {detail}"
         super().__init__(message)
+
+
+def failure_line(error: SeedRequestError) -> str:
+    """The one line `python -m seedtools` prints when a request failed the seed."""
+    unit = error.unit if error.count == 1 else f"{error.unit}s"
+    return (
+        f"Seed failed in phase {error.phase or 'unknown'!r}: "
+        f"{error.count} {unit} not completed; {error}"
+    )
+
+
+def not_listed(response: httpx.Response, what: str) -> SeedRequestError:
+    """The error for a create answered 409 ("already exists") whose row the
+    listing read next does not hold: `<method> <route> answered 409: but no <what>
+    is listed`."""
+    return SeedRequestError(
+        response.request.method,
+        response.request.url.path,
+        response.status_code,
+        f"but no {what} is listed",
+    )
+
+
+def expect(response: httpx.Response, accept: Collection[int], detail: str = "") -> httpx.Response:
+    """Return `response` when its status is in `accept`, else raise SeedRequestError.
+
+    For the requests the seed sends once, with no wait on a 429 or 503 (they
+    never were waited on, and a wait would only lengthen a failing run). The
+    error names the request's method, route, and status, and `detail` when given;
+    never the body.
+    """
+    if response.status_code in accept:
+        return response
+    raise SeedRequestError(
+        response.request.method, response.request.url.path, response.status_code, detail
+    )
 
 
 class PoolStopped(RuntimeError):
@@ -104,16 +163,6 @@ def retry_after_seconds(response: httpx.Response) -> int:
     except ValueError:
         return DEFAULT_RETRY_AFTER_SECONDS
     return max(DEFAULT_RETRY_AFTER_SECONDS, seconds)
-
-
-def _detail(response: httpx.Response) -> str:
-    try:
-        body = response.json()
-    except ValueError:
-        return response.text[:200]
-    if isinstance(body, dict) and "detail" in body:
-        return str(body["detail"])[:200]
-    return response.text[:200]
 
 
 def route_of(method: str, path: str) -> str:
@@ -217,7 +266,7 @@ def send_with_retry(
                 remaining -= piece
             _raise_if_stopped(stop, method, path)
             continue
-        raise SeedRequestError(method, path, response.status_code, _detail(response))
+        raise SeedRequestError(method, path, response.status_code)
 
 
 def run_bounded(

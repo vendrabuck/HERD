@@ -104,6 +104,11 @@ class PhaseTimes:
             self._order.append(name)
         self._lap = (name, now)
 
+    @property
+    def current(self) -> str | None:
+        """The sequential phase under way, or None between phases."""
+        return self._lap[0] if self._lap is not None else None
+
     def finish(self, now: float | None = None) -> None:
         """End the current sequential phase, if any."""
         if self._lap is None:

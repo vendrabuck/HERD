@@ -27,11 +27,21 @@ SANTA_CLARA_DEVICE_COUNT = 3
 
 
 def seed_acl_test_fixtures(client: httpx.Client) -> None:
-    """Stage the Santa Clara ACL demo: scoped user, unscoped admin, one device group."""
+    """Stage the Santa Clara ACL demo: scoped user, unscoped admin, one device group.
+
+    Every request must succeed (a failed one raises SeedRequestError, issue
+    #1753), with one documented skip: a stack with no device template that
+    declares the seeded device fields (`pick_dut_template` answers None, possible
+    only for `python -m seedtools acl` on a stack the full seed never ran on)
+    gets no fixtures and a WARNING line, since there is no template to build
+    them on.
+    """
     print("\n--- ACL Test Fixtures (Santa Clara) ---")
     template_id = pick_dut_template(client)
     if not template_id:
-        print("  No device template available; skipping ACL fixtures")
+        print(
+            "  WARNING: no device template declares the seeded device fields; ACL fixtures skipped"
+        )
         return
 
     # Dedicated devices, grouped only under Santa Clara, so scuser sees exactly these.
@@ -51,14 +61,9 @@ def seed_acl_test_fixtures(client: httpx.Client) -> None:
     )
     bulk_add_permissions_to_device_group(client, dg_id, [ug_id])
 
-    scuser_id = None
-    for spec in ACL_TEST_USERS:
-        uid = register_acl_user(client, spec)
-        if uid and spec["username"] == "scuser":
-            scuser_id = uid
-    if scuser_id:
-        add_group_member(client, ug_id, scuser_id)
-        print(f"  Added scuser to {SANTA_CLARA_USER_GROUP}")
+    user_ids = {spec["username"]: register_acl_user(client, spec) for spec in ACL_TEST_USERS}
+    add_group_member(client, ug_id, user_ids["scuser"])
+    print(f"  scuser is a member of {SANTA_CLARA_USER_GROUP}")
     print(
         "  ACL fixtures ready. Login by email: scuser@herd.dev / scuser123 "
         f"(sees only {SANTA_CLARA_DEVICE_GROUP}); scadmin@herd.dev / scadmin123 (admin, sees all)."

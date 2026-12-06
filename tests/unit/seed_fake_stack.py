@@ -176,6 +176,7 @@ class FakeStack:
             (r"POST /cabling/connections/bulk", self._create_connections_bulk),
             (r"GET /cabling/topologies", self._list_topologies),
             (r"POST /cabling/topologies", self._create_topology),
+            (r"GET /cabling/topologies/(?P<tid>[^/]+)", self._get_topology),
             (r"PUT /cabling/topologies/(?P<tid>[^/]+)", self._save_topology),
             (
                 r"POST /cabling/topologies/(?P<tid>[^/]+)/validate",
@@ -392,6 +393,11 @@ class FakeStack:
         topology = {"id": self._id(), "name": body["name"]}
         self.topologies[topology["id"]] = topology
         return httpx.Response(201, json=topology)
+
+    def _get_topology(self, tid, **_):
+        if tid not in self.topologies:
+            return httpx.Response(404, json={"detail": "Topology not found"})
+        return httpx.Response(200, json=self.topologies[tid])
 
     def _save_topology(self, body, tid, **_):
         self.topologies[tid].update(body)

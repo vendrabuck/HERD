@@ -16,8 +16,9 @@ tests compare what two runs CREATED, not the order they created it in:
   leaves no seed thread running;
 - connections go out through the bulk route in batches of at most 200; a row the
   route rejects fails the run, naming the route, the count, and the first
-  reason, with the rejected batch's accepted rows left created; a 503 on a batch
-  is waited out and shown;
+  rejected row (never the route's reason, which is response text), with the
+  rejected batch's accepted rows left created; a 503 on a batch is waited out
+  and shown;
 - the per-phase timing table and the per-route wait counts are printed.
 
 One clean run (the module-scoped `seeded`) is shared by every test that only
@@ -168,7 +169,8 @@ def test_a_failed_registration_fails_the_run_with_the_route_and_status():
     stack.fail_on = ("POST", "/auth/register", 5, 502)
     with pytest.raises(SeedRequestError) as raised:
         cli.run_full(stack.client())
-    assert str(raised.value) == "POST /api/auth/register answered 502: injected failure"
+    assert str(raised.value) == "POST /api/auth/register answered 502"
+    assert raised.value.phase == "Users"
     assert not _seed_threads()
 
 
@@ -273,9 +275,11 @@ def test_a_row_the_bulk_route_rejects_fails_the_seed_and_the_batch_s_accepted_ro
         cabling.post_connection_rows(stack.client(), rows)
     assert str(raised.value) == (
         "POST /api/cabling/connections/bulk answered 200: 1 of 200 row(s) in the batch "
-        "from row 0 rejected, the first because: Cannot connect a port to itself; "
+        "from row 0 rejected, the first row 1 (eth2 to eth2); "
         "199 row(s) created so far stay created"
     )
+    assert "itself" not in str(raised.value), "the route's reason (response text) is quoted"
+    assert (raised.value.count, raised.value.unit) == (len(rows) - 199, "row")
     assert len(stack.connections) == 199
     assert [p for m, p in stack.requests if p == "/cabling/connections/bulk"] == [
         "/cabling/connections/bulk"
@@ -293,7 +297,9 @@ def test_rows_the_bulk_route_rejects_in_the_full_run_fail_it():
         cli.run_full(stack.client())
     message = str(raised.value)
     assert message.startswith("POST /api/cabling/connections/bulk answered 200: ")
-    assert "rejected, the first because: Port 0/3/5 is in use;" in message
+    assert " to 0/3/5); " in message
+    assert "in use" not in message, "the route's reason (response text) is quoted"
+    assert raised.value.phase == "L1 Cabling Connections"
     rejected = int(message.split(": ", 1)[1].split(" of ")[0])
     assert rejected > 0
     batches = [p for m, p in stack.requests if p == "/cabling/connections/bulk"]

@@ -22,6 +22,15 @@ with the route and the status. A row the route rejects fails the seed too
 (`post_connection_rows`): the seed plans only rows it expects to be created, so
 a rejected one means the stack and the plan disagree, and the run must say so
 rather than leave a fabric short.
+
+A fabric is complete when every row its plan names exists (issue #1753). One
+listing of every connection (`existing_connection_keys`, read once and shared
+by both fabrics) tells which planned rows exist, compared as unordered pairs of
+(device, port) ends, and only the others are sent. So a run stopped after some
+of a fabric's batches gets the rest on the next run, and a complete fabric gets
+no write. The cabling routes do not refuse a second connection on a port, so the
+listing is what keeps a rerun from doubling a row. On a fresh stack the listing
+is one request; on a seeded one it is a page per 500 connections.
 """
 
 import httpx
@@ -32,8 +41,8 @@ from .catalog import (
     L2_PORTS_PER_CLIENT,
     L2_PORTS_PER_PA,
 )
-from .client import BASE
-from .pool import SeedRequestError, send_with_retry
+from .client import BASE, fetch_all_items
+from .pool import SeedRequestError, expect, send_with_retry
 
 # ConnectionBulkCreate's cap on items per request.
 BULK_BATCH = 200
@@ -52,29 +61,51 @@ def _row(device_a: str, port_a: str, device_b: str, port_b: str) -> dict:
     }
 
 
-def _already_cabled(client: httpx.Client, device_id: str) -> bool:
-    """The re-runnability guard: whether the fabric's first switch has a cable."""
-    resp = client.get(
-        f"{BASE}/cabling/connections",
-        params={"device_id": device_id, "limit": 1},
+def connection_key(row: dict) -> frozenset[tuple[str, str]]:
+    """A connection's identity: its two (device, port) ends, in either order."""
+    return frozenset(
+        {(str(row["device_a_id"]), row["port_a"]), (str(row["device_b_id"]), row["port_b"])}
     )
-    if resp.status_code != 200:
+
+
+def existing_connection_keys(
+    client: httpx.Client, device_id: str | None = None
+) -> set[frozenset[tuple[str, str]]]:
+    """The `connection_key` of every connection the stack lists (of one device's
+    when `device_id` is given); a failed page raises SeedRequestError."""
+    params = {"device_id": device_id} if device_id is not None else None
+    return {
+        connection_key(row)
+        for row in fetch_all_items(client, f"{BASE}/cabling/connections", params=params)
+    }
+
+
+def ensure_connection(
+    client: httpx.Client, device_a: str, port_a: str, device_b: str, port_b: str
+) -> bool:
+    """Make one connection exist; True when it was created now, False when it existed.
+
+    For the opt-in labs' single cables: one read of `device_a`'s connections, then
+    `POST /cabling/connections` only when this one is absent. Any answer but 200 to
+    the read or 201 to the create raises SeedRequestError.
+    """
+    row = _row(device_a, port_a, device_b, port_b)
+    if connection_key(row) in existing_connection_keys(client, device_a):
         return False
-    data = resp.json()
-    return data.get("total", len(data.get("items", []))) > 0
+    expect(client.post(f"{BASE}/cabling/connections", json=row), {201})
+    return True
 
 
 def post_connection_rows(client: httpx.Client, rows: list[dict]) -> int:
     """Send `rows` in order, BULK_BATCH at a time; returns how many were created.
 
     The first batch with a rejected row fails the seed: SeedRequestError names
-    the route, how many of that batch's rows were rejected, the first one's
-    reason, and how many rows were created up to then. No later batch is sent.
-    The batch's accepted rows, and every earlier batch's, stay created (the route
-    commits them together). A rerun then creates nothing for that fabric if its
-    first switch already holds a cable, as it does once any of that switch's rows
-    was created (the first batch holds its first rows): the rerun guard,
-    `_already_cabled`, looks at that one switch only (issue #1753).
+    the route, how many of that batch's rows were rejected, the first rejected
+    row's place in `rows` and its two ports, and how many rows were created up to
+    then; its count is the rows of `rows` left uncreated. It does not quote the
+    route's reason, which is response text. No later batch is sent. The batch's
+    accepted rows, and every earlier batch's, stay created (the route commits
+    them together); a rerun sends only the rows still absent (issue #1753).
     """
     created = 0
     route = f"{BASE}/cabling/connections/bulk"
@@ -86,17 +117,17 @@ def post_connection_rows(client: httpx.Client, rows: list[dict]) -> int:
         report = resp.json()
         created += report["created"]
         if report["rejected"]:
-            first_reason = next(
-                (row.get("error") for row in report["rows"] if row["status"] != "created"),
-                None,
-            )
+            first = next(row["index"] for row in report["rows"] if row["status"] != "created")
+            first_row = batch[first]
             raise SeedRequestError(
                 "POST",
                 resp.request.url.path,
                 resp.status_code,
                 f"{report['rejected']} of {len(batch)} row(s) in the batch from row {start} "
-                f"rejected, the first because: {first_reason}; {created} row(s) created "
-                "so far stay created",
+                f"rejected, the first row {start + first} ({first_row['port_a']} to "
+                f"{first_row['port_b']}); {created} row(s) created so far stay created",
+                count=len(rows) - created,
+                unit="row",
             )
     return created
 
@@ -205,27 +236,35 @@ def l2_connection_rows(
     return rows
 
 
+def _send_missing(
+    client: httpx.Client, label: str, rows: list[dict], existing: set | None
+) -> tuple[int, int]:
+    """Send the planned `rows` the stack lacks; returns (planned, created)."""
+    if existing is None:
+        existing = existing_connection_keys(client)
+    missing = [row for row in rows if connection_key(row) not in existing]
+    print(
+        f"  {label}: {len(rows)} planned, {len(rows) - len(missing)} already present, "
+        f"creating {len(missing)} in batches of {BULK_BATCH}"
+    )
+    return len(rows), post_connection_rows(client, missing)
+
+
 def create_connections(
     client: httpx.Client,
     pa_device_ids: list[str],
     client_device_ids: list[str],
     edge_switch_ids: list[str],
     hub_switch_ids: list[str],
-) -> int:
-    """Create the L1 fabric (see l1_connection_rows); returns the rows created.
+    existing: set | None = None,
+) -> tuple[int, int]:
+    """Make the L1 fabric (see l1_connection_rows) exist; returns (planned, created).
 
-    Skips everything when the first edge switch already has a connection.
+    `existing` is `existing_connection_keys`' answer, read here when not given.
+    On return every planned row exists.
     """
-    if edge_switch_ids and _already_cabled(client, edge_switch_ids[0]):
-        print("  Connections already exist, skipping cabling")
-        return 0
     rows = l1_connection_rows(pa_device_ids, client_device_ids, edge_switch_ids, hub_switch_ids)
-    print(
-        f"  Creating {len(rows)} L1 connections ({len(pa_device_ids)} PA devices, "
-        f"{len(client_device_ids)} client devices, {len(edge_switch_ids)} edge x "
-        f"{len(hub_switch_ids)} hub switches) in batches of {BULK_BATCH}..."
-    )
-    return post_connection_rows(client, rows)
+    return _send_missing(client, "L1 connections", rows, existing)
 
 
 def create_l2_connections(
@@ -234,20 +273,12 @@ def create_l2_connections(
     client_device_ids: list[str],
     l2_switch_ids: list[str],
     l2_hub_switch_ids: list[str],
-) -> int:
-    """Create the L2 fabric (see l2_connection_rows); returns the rows created.
+    existing: set | None = None,
+) -> tuple[int, int]:
+    """Make the L2 fabric (see l2_connection_rows) exist; returns (planned, created).
 
-    Skips everything when the first L2 edge switch already has a connection.
+    `existing` is `existing_connection_keys`' answer, read here when not given.
+    On return every planned row exists.
     """
-    if not l2_switch_ids:
-        return 0
-    if _already_cabled(client, l2_switch_ids[0]):
-        print("  L2 connections already exist, skipping")
-        return 0
     rows = l2_connection_rows(pa_device_ids, client_device_ids, l2_switch_ids, l2_hub_switch_ids)
-    print(
-        f"  Creating {len(rows)} L2 connections ({len(pa_device_ids)} PA devices, "
-        f"{len(client_device_ids)} client devices, {len(l2_switch_ids)} edge x "
-        f"{len(l2_hub_switch_ids)} hub switches) in batches of {BULK_BATCH}..."
-    )
-    return post_connection_rows(client, rows)
+    return _send_missing(client, "L2 connections", rows, existing)

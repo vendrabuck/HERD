@@ -12,7 +12,22 @@ Subcommands:
         scripts/seed_nos_lab.sh --full did.
 
 Every subcommand is re-runnable: the seed is get-or-create throughout, so
-existing resources are skipped.
+existing resources are skipped, and a run stopped part way is completed by the
+next (each phase's definition of complete is written beside it: ports in
+`inventory.ensure_ports`, cabling in `cabling`, memberships and permissions in
+`groups`, admin roles in `users`, topology canvases in
+`topologies.get_or_create_topology`).
+
+A request the seed could not complete fails it (issue #1753): `main` prints one
+line on stderr naming the phase, how much was left undone, the method, the
+route, and the status (`pool.failure_line`; never a response body), prints no
+`Done.`, and exits 1. `Done.` comes only after every phase has confirmed its
+population, and its counts are the ones the phases confirmed. What stays best
+effort, each with a WARNING line naming the route and the status where a request
+is involved: the FRR demo's reservation (it needs the external slice1 lab and
+execution's provisioning; `frr_demo`), the ACL fixtures on a stack with no
+device template declaring the seeded fields (`acl_fixtures`), and the FRR and
+NOS lab driver packages missing from the checkout (nothing to upload).
 """
 
 import argparse
@@ -22,7 +37,7 @@ import sys
 import httpx
 
 from .acl_fixtures import seed_acl_test_fixtures
-from .cabling import create_connections, create_l2_connections
+from .cabling import create_connections, create_l2_connections, existing_connection_keys
 from .catalog import (
     DEFAULT_PORT_COUNT,
     DEVICE_TEMPLATES,
@@ -36,7 +51,6 @@ from .catalog import (
     NUM_EDGE_SWITCHES,
     NUM_HUB_SWITCHES,
     NUM_ISOLATED_DEMO_DEVICES,
-    NUM_L1_SWITCHES,
     NUM_L2_HUB_SWITCHES,
     NUM_L2_SWITCHES,
     NUM_USERS,
@@ -45,7 +59,6 @@ from .catalog import (
     SECTIONS,
     SEED_USERS,
     TEMPLATE_PORT_COUNTS,
-    TOTAL_DEVICES,
 )
 from .client import BASE, EMAIL, login
 from .drivers import (
@@ -73,10 +86,10 @@ from .inventory import (
     get_or_create_template,
 )
 from .nos_lab import seed_nos_lab
-from .pool import USER_POOL_SIZE, WAITS, BackgroundJob
+from .pool import USER_POOL_SIZE, WAITS, BackgroundJob, SeedRequestError, failure_line
 from .timing import PhaseTimes
 from .topologies import seed_topologies
-from .users import create_users
+from .users import CREATED, EXISTED, create_users
 
 
 def connect() -> httpx.Client:
@@ -103,7 +116,11 @@ def start_users(client: httpx.Client, times: PhaseTimes) -> BackgroundJob:
 
     def target(stop):
         with times.phase("Users", note="beside the inventory phases"):
-            return create_users(client, stop=stop)
+            try:
+                return create_users(client, stop=stop)
+            except SeedRequestError as exc:
+                exc.phase = "Users"
+                raise
 
     return BackgroundJob(target, name="seed-users")
 
@@ -120,7 +137,8 @@ def run_full(
     end (seedtools/timing.py), then the count of 429 and 503 waits per route
     (seedtools/pool.py, `WAITS`), which a failed or interrupted run prints too. A
     failure anywhere, or an interrupt, stops the user pool and waits for its
-    requests in flight before it propagates.
+    requests in flight before it propagates; a SeedRequestError leaves with the
+    phase it happened in (`phase`).
     """
     times = times if times is not None else PhaseTimes()
     times.start()
@@ -129,7 +147,9 @@ def run_full(
     times.on_lap = users_job.raise_if_failed
     try:
         _run_full_phases(client, users_job, times, seed_frr=seed_frr, seed_nos=seed_nos)
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, SeedRequestError) and exc.phase is None:
+            exc.phase = times.current
         users_job.cancel()
         print("\n" + WAITS.summary())
         raise
@@ -233,7 +253,7 @@ def _run_full_phases(
     )
 
     # Cisco Catalyst 6509 demo template (non-exclusive: shared infrastructure)
-    cisco_6509_template_id = get_or_create_template(  # noqa: F841
+    cisco_6509_template_id = get_or_create_template(
         client,
         "Cisco-Catalyst-6509",
         "device",
@@ -272,6 +292,12 @@ def _run_full_phases(
         if i % 100 == 0 or i == total_devs:
             print(f"  Devices: {i}/{total_devs}")
     print(f"  PA devices: {len(pa_device_ids)}, client devices: {len(client_device_ids)}")
+    driver_count = len(
+        {network_driver_id, endpoint_driver_id, l1_driver_id, l2_driver_id, cisco_6509_driver_id}
+    )
+    template_count = len(set(template_ids.values())) + len(
+        {l1_template_id, l2_template_id, cisco_6509_template_id, port_template_id}
+    )
 
     # L1 Switch Devices
     times.lap("L1 Switch Devices")
@@ -333,12 +359,16 @@ def _run_full_phases(
         isolated_device_ids.append(did)
     print(f"  Created {len(isolated_device_ids)} isolated demo devices")
 
+    # Ports. Each helper returns once every port it names exists on the device
+    # (inventory.ensure_ports), creating only the missing ones.
     # DUT Ports (variable count per template type)
     times.lap("DUT Ports")
     print("\n--- DUT Ports ---")
+    dut_ports = 0
     for i, (did, dev) in enumerate(zip(device_ids, DEVICES), 1):
         port_count = TEMPLATE_PORT_COUNTS.get(dev["template"], DEFAULT_PORT_COUNT)
         create_ports(client, did, port_template_id, count=port_count, prefix="eth")
+        dut_ports += port_count
         if i % 100 == 0 or i == len(device_ids):
             print(f"  Ports: {i}/{len(device_ids)} devices processed")
 
@@ -349,6 +379,7 @@ def _run_full_phases(
         create_l1_switch_ports(client, sw_id, port_template_id)
         if i % 10 == 0 or i == len(all_l1_ids):
             print(f"  L1 switch ports: {i}/{len(all_l1_ids)} switches processed")
+    l1_ports = len(all_l1_ids) * L1_PORTS_TOTAL
 
     # L2 Switch Ports (48 ports per switch: edges + hubs)
     times.lap("L2 Switch Ports")
@@ -356,27 +387,36 @@ def _run_full_phases(
     for i, sw_id in enumerate(all_l2_ids, 1):
         create_ports(client, sw_id, port_template_id, count=L2_PORTS_TOTAL, prefix="eth")
         print(f"  L2 switch ports: {i}/{len(all_l2_ids)} switches processed")
+    l2_ports = len(all_l2_ids) * L2_PORTS_TOTAL
 
-    # Cabling connections (L1)
+    # Cabling connections (L1). One listing of the stack's connections serves
+    # both fabrics: each sends only its planned rows the listing lacks.
     times.lap("L1 Cabling Connections")
     print("\n--- L1 Cabling Connections ---")
-    num_l1_connections = create_connections(
-        client, pa_device_ids, client_device_ids, edge_switch_ids, hub_switch_ids
+    existing_connections = existing_connection_keys(client)
+    l1_planned, l1_created = create_connections(
+        client,
+        pa_device_ids,
+        client_device_ids,
+        edge_switch_ids,
+        hub_switch_ids,
+        existing=existing_connections,
     )
-    print(f"  Total L1 connections created: {num_l1_connections}")
+    print(f"  L1 connections created: {l1_created}")
 
     # Cabling connections (L2)
     times.lap("L2 Cabling Connections")
     print("\n--- L2 Cabling Connections ---")
-    num_l2_connections = create_l2_connections(
+    l2_planned, l2_created = create_l2_connections(
         client,
         pa_device_ids,
         client_device_ids,
         l2_switch_ids,
         l2_hub_switch_ids,
+        existing=existing_connections,
     )
-    print(f"  Total L2 connections created: {num_l2_connections}")
-    num_connections = num_l1_connections + num_l2_connections
+    print(f"  L2 connections created: {l2_created}")
+    num_connections = l1_planned + l2_planned
 
     # Lab topologies (demo/testing): requires the cabling fabric to exist
     times.lap("Lab Topologies")
@@ -459,41 +499,47 @@ def _run_full_phases(
     # Every phase from here on reads the seed users: wait for the pool. The lap
     # is the time the inventory phases above did not cover.
     times.lap("Waiting for users")
-    users_job.result()
+    user_counts = users_job.result()
+    confirmed_users = user_counts[CREATED] + user_counts[EXISTED]
 
-    # Add members
+    # Add members. Every seed account must be listed (the pool confirmed each
+    # one, 201 or 409), and every membership exists after its add (201, or 409
+    # for one that did); a missing account fails the phase rather than being
+    # skipped.
     times.lap("Group Members")
     print("\n--- Group Members ---")
     user_map = get_all_user_ids(client)
 
-    # Admins 1-40 in Lab Admins, admins 41-50 in Lab Managers
-    lab_admin_count = 0
-    for i in range(1, 41):
-        uid = user_map.get(f"admin{i}")
-        if uid:
-            add_group_member(client, lab_admins_id, uid)
-            lab_admin_count += 1
-    print(f"  Added {lab_admin_count} admins to Lab Admins")
+    def member_id(username: str) -> str:
+        uid = user_map.get(username)
+        if uid is None:
+            raise SeedRequestError(
+                "GET",
+                httpx.URL(f"{BASE}/auth/users").path,
+                200,
+                f"no account named {username!r} is listed",
+            )
+        return uid
 
-    lab_manager_count = 0
-    for i in range(41, NUM_ADMINS + 1):
-        uid = user_map.get(f"admin{i}")
-        if uid:
-            add_group_member(client, lab_managers_id, uid)
-            lab_manager_count += 1
-    print(f"  Added {lab_manager_count} admins to Lab Managers")
+    def add_members(group_id: str, usernames: list[str]) -> int:
+        """Make each user a member; returns how many were added now."""
+        return sum(add_group_member(client, group_id, member_id(u)) for u in usernames)
 
-    # Split 1000 users evenly across 3 tier 1 groups (334, 333, 333)
-    tier1_counts = [0, 0, 0]
-    for i in range(1, NUM_USERS + 1):
-        uid = user_map.get(f"user{i}")
-        if uid:
-            group_idx = (i - 1) % 3
-            add_group_member(client, tier1_groups[group_idx], uid)
-            tier1_counts[group_idx] += 1
+    # Admins 1-40 in Lab Admins, admins 41-50 in Lab Managers; 1000 users split
+    # evenly across 3 tier 1 groups (334, 333, 333)
+    memberships = [
+        ("Lab Admins", lab_admins_id, [f"admin{i}" for i in range(1, 41)]),
+        ("Lab Managers", lab_managers_id, [f"admin{i}" for i in range(41, NUM_ADMINS + 1)]),
+    ]
     tier1_names = ["Lab Alpha Tier 1", "Lab Bravo Tier 1", "Lab Charlie Tier 1"]
-    for name, count in zip(tier1_names, tier1_counts):
-        print(f"  Added {count} users to {name}")
+    for idx, (name, group_id) in enumerate(zip(tier1_names, tier1_groups)):
+        members = [f"user{i}" for i in range(1, NUM_USERS + 1) if (i - 1) % 3 == idx]
+        memberships.append((name, group_id, members))
+    num_memberships = 0
+    for name, group_id, members in memberships:
+        added = add_members(group_id, members)
+        num_memberships += len(members)
+        print(f"  {name}: {len(members)} members, {added} added now")
 
     # Remove all assigned users from "Not Grouped" (idempotent for re-runs)
     times.lap("Remove from Not Grouped")
@@ -533,6 +579,7 @@ def _run_full_phases(
         "Bravo": plano_id,
         "Charlie": almere_id,
     }
+    num_permissions = 0
     for i, (dg_id, dg_name) in enumerate(zip(dg_ids, dg_names)):
         matched_user_group_ids = []
         for keyword, ug_id in keyword_map.items():
@@ -541,6 +588,7 @@ def _run_full_phases(
         if matched_user_group_ids:
             print(f"  {dg_name}: assigning {len(matched_user_group_ids)} user group(s)")
             bulk_add_permissions_to_device_group(client, dg_id, matched_user_group_ids)
+            num_permissions += len(matched_user_group_ids)
         else:
             print(f"  {dg_name}: no matching user groups")
 
@@ -562,19 +610,19 @@ def _run_full_phases(
         seed_nos_lab(client)
     times.finish()
 
-    total_dut_ports = sum(
-        TEMPLATE_PORT_COUNTS.get(d["template"], DEFAULT_PORT_COUNT) for d in DEVICES
-    )
-    total_l1_ports = NUM_L1_SWITCHES * L1_PORTS_TOTAL
-    total_l2_ports = NUM_L2_SWITCHES * L2_PORTS_TOTAL
+    # Every count below is one the phases above confirmed: each returned only
+    # once its rows were created or found (a failure raises before this line).
     print(
-        f"\nDone. {NUM_ADMINS + NUM_USERS} users, 4 drivers, "
-        f"{len(DEVICE_TEMPLATES) + 4} templates, "
-        f"{TOTAL_DEVICES} DUT devices + {NUM_L1_SWITCHES} L1 + {NUM_L2_SWITCHES} L2 switches "
-        f"+ {len(isolated_device_ids)} isolated demo devices, "
-        f"{total_dut_ports} DUT ports + {total_l1_ports} L1 ports + {total_l2_ports} L2 ports, "
+        f"\nDone. {confirmed_users} users, {driver_count} drivers, "
+        f"{template_count} templates, "
+        f"{len(set(device_ids))} DUT devices + {len(set(all_l1_ids))} L1 + "
+        f"{len(set(all_l2_ids))} L2 switches "
+        f"+ {len(set(isolated_device_ids))} isolated demo devices, "
+        f"{dut_ports} DUT ports + {l1_ports} L1 ports + {l2_ports} L2 ports, "
         f"{num_connections} connections, "
-        f"3 device groups, 5 user groups, 3 device group permissions, "
+        f"{len(set(dg_ids))} device groups, "
+        f"{len({lab_admins_id, lab_managers_id, *tier1_groups})} user groups "
+        f"with {num_memberships} memberships, {num_permissions} device group permissions, "
         f"{num_valid_topos} valid + {num_invalid_topos} invalid topologies."
     )
 
@@ -621,12 +669,40 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# The phase a failure outside run_full is reported in (run_full names its own).
+SUBCOMMAND_PHASES = {
+    "full": "full",
+    "acl": "ACL Test Fixtures",
+    "frr": "FRR live-config demo",
+    "nos": "NOS test lab",
+}
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Run one subcommand; 0 when it finished, 1 when a request failed it.
+
+    A SeedRequestError ends the run with one line on stderr (`failure_line`): the
+    phase (the subcommand's own name outside `full`), how much was left undone,
+    the method, the route, and the status. Any other exception propagates.
+    """
     # One line at a time even into a pipe (make, CI), so every line of the log
     # carries the time it was printed at (issue #1307).
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     args = build_parser().parse_args(argv)
+    try:
+        _dispatch(args)
+    except SeedRequestError as exc:
+        if exc.phase is None:
+            login = exc.route.endswith("/auth/login")
+            exc.phase = "Login" if login else SUBCOMMAND_PHASES[args.command]
+        sys.stdout.flush()
+        print(failure_line(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _dispatch(args: argparse.Namespace) -> None:
     command = args.command
     layered = getattr(args, "full", False)
 
@@ -647,12 +723,12 @@ def main(argv: list[str] | None = None) -> int:
             f"devices, demo topologies){suffix} as {EMAIL}"
         )
         run_full(connect(), seed_frr=env_frr, seed_nos=env_nos)
-        return 0
+        return
 
     if command == "acl":
         print(f"Seeding {BASE} with the Santa Clara ACL fixtures as {EMAIL}")
         seed_acl_test_fixtures(connect())
-        return 0
+        return
 
     if command == "frr":
         if layered:
@@ -664,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Seeding {BASE} with the FRR live-config demo as {EMAIL}")
             seed_frr_demo(connect())
-        return 0
+        return
 
     if command == "nos":
         if layered:
@@ -673,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Seeding {BASE} with the NOS test lab as {EMAIL}")
             seed_nos_lab(connect())
-        return 0
+        return
 
     raise AssertionError(f"unhandled subcommand {command!r}")  # pragma: no cover
 
