@@ -3,10 +3,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import toast from "react-hot-toast";
 
 import { fetchForkVersion, forkVersionKey, useForkVersion, useRestoreForkVersion } from "@/api/reservations";
-import type { ForkVersionSummary } from "@/types/reservation.types";
+import type { ForkVersionDetail, ForkVersionSummary } from "@/types/reservation.types";
 import type { CanvasData, DeviceNodeData, LayerEdgeData } from "@/types/topology.types";
 import { buildForkDiffOverlayCanvas, diffForkCanvases, type ForkCanvasDiff } from "@/lib/forkDiff";
 import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
+import { errorDetail } from "@/lib/errors";
 
 export type ForkHistoryViewMode = "idle" | "preview" | "diff";
 
@@ -218,11 +219,27 @@ export function useForkVersionPreview({
       // is ForkCanvasUpdateResponse-shaped); the version's own canvas_data is
       // immutable, so fetching (or reusing the cached) version detail gives the
       // exact payload the restore just copied onto the draft.
-      const detail = await queryClient.fetchQuery({
-        queryKey: forkVersionKey(reservationId, version.id),
-        queryFn: () => fetchForkVersion(reservationId, version.id),
-      });
-      await restoreMutation.mutateAsync(version.id);
+      //
+      // A failure is shown here or by the mutation's own `onError`, and never
+      // passed on: the caller confirmed and moved on, so a rejection would
+      // reach nobody. The draft and the view stay as they were.
+      let detail: ForkVersionDetail;
+      try {
+        detail = await queryClient.fetchQuery({
+          queryKey: forkVersionKey(reservationId, version.id),
+          queryFn: () => fetchForkVersion(reservationId, version.id),
+        });
+      } catch (err: unknown) {
+        // The restore was never sent.
+        toast.error(errorDetail(err, "Failed to restore version"));
+        return;
+      }
+      try {
+        await restoreMutation.mutateAsync(version.id);
+      } catch {
+        // `useRestoreForkVersion`'s onError has shown the refusal.
+        return;
+      }
       // Clear the history-view state directly (not via exit(), which would
       // load the stale preservedCanvas onto the store first) so the ONLY
       // visible canvas write here is the restored version itself; a null

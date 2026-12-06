@@ -495,3 +495,90 @@ describe("useForkVersionPreview when the inventory batch never answers (issue #1
     }
   });
 });
+
+// TOPO-UIFORK-6: ForkHistoryPanel confirms a Restore and does not wait for
+// it, so a failed restore is shown by the hook and never passed on: the
+// promise always fulfils, which is what keeps it from being reported as an
+// unhandled rejection.
+describe("useForkVersionPreview restore that fails", () => {
+  type LoadCanvas = (canvas: CanvasData) => void;
+
+  function renderPreview(loadCanvas: LoadCanvas) {
+    return renderHook(
+      () =>
+        useForkVersionPreview({
+          reservationId: RES_ID,
+          currentCanvas: canvasWithNode("current"),
+          loadCanvas,
+          flushAutosave: vi.fn(),
+        }),
+      { wrapper },
+    );
+  }
+
+  let restores = 0;
+  beforeEach(() => {
+    toastSuccess.mockClear();
+    restores = 0;
+  });
+
+  function answerRestore(answer: () => Response) {
+    server.use(
+      http.post(`/api/reservations/${RES_ID}/fork/versions/${V1.id}/restore`, () => {
+        restores += 1;
+        return answer();
+      }),
+    );
+  }
+
+  it.each([
+    ["refused with a 404", () => HttpResponse.json({ detail: "Version not found" }, { status: 404 }), "Version not found"],
+    ["answered with a 500", () => new HttpResponse("Internal Server Error", { status: 500 }), "Failed to restore version"],
+    ["lost to a network error", () => HttpResponse.error(), "Failed to restore version"],
+  ])(
+    "a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils",
+    async (_case, fetchAnswer, text) => {
+      server.use(http.get(`/api/reservations/${RES_ID}/fork/versions/${V1.id}`, fetchAnswer));
+      answerRestore(() => HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }));
+      const loadCanvas = vi.fn<LoadCanvas>();
+      const { result } = renderPreview(loadCanvas);
+
+      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+
+      expect(toastError.mock.calls).toEqual([[text]]);
+      expect(toastSuccess).not.toHaveBeenCalled();
+      expect(restores).toBe(0);
+      expect(loadCanvas).not.toHaveBeenCalled();
+      expect(result.current.mode).toBe("idle");
+    },
+  );
+
+  it.each([
+    [
+      "refused while the reservation is not ACTIVE (409)",
+      () => HttpResponse.json({ detail: { error: "reservation_not_active" } }, { status: 409 }),
+      "Failed to restore version",
+    ],
+    ["refused with a text of its own", () => HttpResponse.json({ detail: "Fork not found" }, { status: 404 }), "Fork not found"],
+    ["lost to a network error", () => HttpResponse.error(), "Failed to restore version"],
+  ])("a restore %s shows the failure once, keeps the preview on screen, and fulfils", async (_case, answer, text) => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    answerRestore(answer);
+    const loadCanvas = vi.fn<LoadCanvas>();
+    const { result } = renderPreview(loadCanvas);
+    act(() => result.current.startPreview(V1));
+    await waitFor(() => expect(loadCanvas).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+    });
+
+    expect(restores).toBe(1);
+    expect(toastError.mock.calls).toEqual([[text]]);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    // Only the preview's own load: the restore loaded nothing and left the view.
+    expect(loadCanvas).toHaveBeenCalledTimes(1);
+    expect(result.current.mode).toBe("preview");
+    expect(result.current.previewVersion).toEqual(V1);
+  });
+});
