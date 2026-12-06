@@ -1,7 +1,8 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer";
-import type { SectionDefinition } from "@/types/template.types";
+import type { FieldDefinition, SectionDefinition } from "@/types/template.types";
+import { INHERITED_MEMBER_NAMES, ownEntries } from "../inheritedMemberNames";
 
 const sections: SectionDefinition[] = [
   {
@@ -125,5 +126,110 @@ describe("DynamicFieldRenderer", () => {
     );
     const input = screen.getByLabelText(/Location/) as HTMLInputElement;
     expect(input.value).toBe("Rack A");
+  });
+});
+
+// Issue #1772: a field keyed like a member every object inherits (`toString`,
+// `constructor`, `__proto__`, ...) reads only the device's own value, so a
+// device with no value under that key shows the field empty, never the
+// inherited member, and a value typed into it is stored as data under the key.
+describe("DynamicFieldRenderer fields keyed like inherited members", () => {
+  function memberSections(type: FieldDefinition["type"], extra: Partial<FieldDefinition> = {}): SectionDefinition[] {
+    return [
+      {
+        name: "Members",
+        fields: INHERITED_MEMBER_NAMES.map((name) => ({ key: name, label: `Field ${name}`, type, ...extra })),
+      },
+    ];
+  }
+
+  const field = (name: string) => screen.getByLabelText(`Field ${name}`) as HTMLInputElement & HTMLSelectElement;
+
+  // Number and dropdown inputs are left out here: an inherited member read
+  // into them shows empty anyway (NaN, or no matching option), so a row for
+  // them could not tell a fixed read from a broken one.
+  it.each(["string", "password"] as const)("a %s field with no stored value shows empty", (type) => {
+    render(<DynamicFieldRenderer sections={memberSections(type)} fieldData={{}} onChange={() => {}} />);
+    for (const name of INHERITED_MEMBER_NAMES) expect(field(name).value).toBe("");
+  });
+
+  it("a boolean field with no stored value shows unchecked", () => {
+    render(<DynamicFieldRenderer sections={memberSections("boolean")} fieldData={{}} onChange={() => {}} />);
+    for (const name of INHERITED_MEMBER_NAMES) expect(field(name).checked).toBe(false);
+  });
+
+  it("a field with no stored value starts from its template default", () => {
+    render(
+      <DynamicFieldRenderer
+        sections={memberSections("string", { default: "from-default" })}
+        fieldData={{}}
+        onChange={() => {}}
+      />,
+    );
+    for (const name of INHERITED_MEMBER_NAMES) expect(field(name).value).toBe("from-default");
+  });
+
+  it("a read-only string field with no stored value shows empty", () => {
+    render(<DynamicFieldRenderer sections={memberSections("string")} fieldData={{}} readOnly />);
+    for (const name of INHERITED_MEMBER_NAMES) expect(field(name).value).toBe("");
+  });
+
+  it("a string field shows the value stored under its key", () => {
+    const fieldData = ownEntries(INHERITED_MEMBER_NAMES, (name) => `v-${name}`);
+    render(<DynamicFieldRenderer sections={memberSections("string")} fieldData={fieldData} onChange={() => {}} />);
+    for (const name of INHERITED_MEMBER_NAMES) expect(field(name).value).toBe(`v-${name}`);
+  });
+
+  it("number, boolean, and dropdown fields show the value stored under their key", () => {
+    const { unmount } = render(
+      <DynamicFieldRenderer
+        sections={memberSections("number")}
+        fieldData={ownEntries(INHERITED_MEMBER_NAMES, () => 7)}
+        onChange={() => {}}
+      />,
+    );
+    for (const name of INHERITED_MEMBER_NAMES) expect(field(name).value).toBe("7");
+    unmount();
+    const second = render(
+      <DynamicFieldRenderer
+        sections={memberSections("boolean")}
+        fieldData={ownEntries(INHERITED_MEMBER_NAMES, () => true)}
+        onChange={() => {}}
+      />,
+    );
+    for (const name of INHERITED_MEMBER_NAMES) expect(field(name).checked).toBe(true);
+    second.unmount();
+    render(
+      <DynamicFieldRenderer
+        sections={memberSections("dropdown", { options: ["alpha", "beta"] })}
+        fieldData={ownEntries(INHERITED_MEMBER_NAMES, () => "beta")}
+        onChange={() => {}}
+      />,
+    );
+    for (const name of INHERITED_MEMBER_NAMES) expect(field(name).value).toBe("beta");
+  });
+
+  it.each(INHERITED_MEMBER_NAMES)("typing into the field keyed %s stores the text as an own entry", async (name) => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(
+      <DynamicFieldRenderer sections={memberSections("string")} fieldData={{ hostname: "r1" }} onChange={onChange} />,
+    );
+    await user.type(field(name), "A");
+    const next = onChange.mock.lastCall?.[0] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(next)).toBe(Object.prototype);
+    expect(Object.keys(next)).toEqual(["hostname", name]);
+    expect(JSON.parse(JSON.stringify(next))).toEqual(JSON.parse(`{"hostname":"r1",${JSON.stringify(name)}:"A"}`));
+  });
+
+  it.each(INHERITED_MEMBER_NAMES)("checking the boolean field keyed %s stores true as an own entry", async (name) => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<DynamicFieldRenderer sections={memberSections("boolean")} fieldData={{}} onChange={onChange} />);
+    await user.click(field(name));
+    const next = onChange.mock.lastCall?.[0] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(next)).toBe(Object.prototype);
+    expect(Object.keys(next)).toEqual([name]);
+    expect(Object.getOwnPropertyDescriptor(next, name)?.value).toBe(true);
   });
 });

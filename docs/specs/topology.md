@@ -1694,9 +1694,13 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handlePreviewVersion`, `handleExitPreview`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.preview.test.tsx` (`TopologyEditorPage parent-topology preview that never loads`, `a preview exited before its late hydration lands keeps nothing: an edit made after the Exit survives the next preview's Exit`, `TopologyEditorPage parent-topology preview: an edit made while it loads`, `discards a late hydration result once Exit preview has already run`, `a preview asked for while another is on screen keeps the canvas the first kept: Exit puts back the live canvas`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`edits made before a preview are still at stake while it shows`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`the preview lands with the version's stored data once HYDRATION_TIMEOUT_MS passes, not before`)
 - **TOPO-UI-12.** The template page derives a template's roles from its canvas and
-  refuses to instantiate until every role has a device. \
-  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`TopologyTemplatesPage`) \
-  Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`derives unique roles from canvas_data nodes, filtering out nodes with no role`, `blocks submit with a toast when a role has no device assigned`, `submits name and role_assignments once every role has a device, then navigates`)
+  refuses to instantiate until every role has a device. A role's device is read only
+  from the dialog's own assignments, so a role named like a member every JavaScript
+  object inherits (`toString`, `constructor`, `__proto__`), which a caller-authored
+  template canvas may carry, shows an empty picker and blocks instantiation until a
+  device is picked, and the picked device is sent under the role's name (issue #1772). \
+  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`TopologyTemplatesPage`); `frontend/src/lib/ownValue.ts` (`ownValue`) \
+  Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`derives unique roles from canvas_data nodes, filtering out nodes with no role`, `blocks submit with a toast when a role has no device assigned`, `submits name and role_assignments once every role has a device, then navigates`); `frontend/src/test/pages/TopologyTemplatesRoleKeys.test.tsx` (`TopologyTemplatesPage instantiate roles named like inherited members (issue #1772)`)
 - **TOPO-UI-23.** The topology templates page is reached and left by clicking: the
   Topologies page header carries a `Topology templates` link to `/topology-templates`
   beside New Topology in every load state, and the templates page header carries a `Back

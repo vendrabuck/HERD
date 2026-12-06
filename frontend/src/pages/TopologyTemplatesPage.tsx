@@ -17,6 +17,7 @@ import toast from "react-hot-toast";
 import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { ownValue } from "@/lib/ownValue";
 import {
   BACK_TO_TOPOLOGIES_LABEL,
   NO_TOPOLOGY_TEMPLATES_LEAD,
@@ -208,7 +209,7 @@ function InstantiateTemplateDialog({
     e.preventDefault();
     if (!name.trim()) return;
     for (const role of uniqueRoles) {
-      if (!assignments[role]) {
+      if (!ownValue(assignments, role)) {
         toast.error(`Pick a device for role ${role}`);
         return;
       }
@@ -267,7 +268,7 @@ function InstantiateTemplateDialog({
               <div key={role} className="flex items-center gap-2">
                 <span className="text-xs text-gray-700 w-32 truncate">{role}</span>
                 <select
-                  value={assignments[role] ?? ""}
+                  value={ownValue(assignments, role) ?? ""}
                   onChange={(e) =>
                     setAssignments({ ...assignments, [role]: e.target.value })
                   }
