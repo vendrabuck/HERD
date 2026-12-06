@@ -15,6 +15,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import toast from "react-hot-toast";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
@@ -25,6 +26,9 @@ import {
   NO_TOPOLOGY_TEMPLATES_REST,
   TOPOLOGIES_PATH,
 } from "@/lib/topologyTemplateLinks";
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the template may have been deleted. Check the list before trying again.";
 
 export function TopologyTemplatesPage() {
   const user = useAuthStore((s) => s.user);
@@ -42,6 +46,18 @@ export function TopologyTemplatesPage() {
   const deleteTemplate = useDeleteTopologyTemplate();
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [useTemplateId, setUseTemplateId] = useState<string | null>(null);
+
+  // A refused or failed delete is shown and handled here, so the promise
+  // `ConfirmDialog` waits on always fulfils; the dialog closes either way.
+  const handleDelete = async () => {
+    if (!deleteId) return;
+    try {
+      await deleteTemplate.mutateAsync(deleteId);
+    } catch (err: unknown) {
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
+    }
+    setDeleteId(null);
+  };
 
   return (
     <div className="h-full overflow-y-auto">
@@ -117,11 +133,7 @@ export function TopologyTemplatesPage() {
           description="This permanently deletes the template definition. Existing topologies are unaffected."
           confirmLabel="Delete"
           destructive
-          onConfirm={async () => {
-            if (!deleteId) return;
-            await deleteTemplate.mutateAsync(deleteId);
-            setDeleteId(null);
-          }}
+          onConfirm={handleDelete}
           onCancel={() => setDeleteId(null)}
         />
 

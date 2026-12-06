@@ -1712,6 +1712,22 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   #1328). \
   Enforced in: `frontend/src/pages/TopologyPage.tsx` (`TOPOLOGY_TEMPLATES_LINK_LABEL`); `frontend/src/pages/TopologyTemplatesPage.tsx` (`BACK_TO_TOPOLOGIES_LABEL`, `NO_TOPOLOGY_TEMPLATES_LEAD`); `frontend/src/lib/topologyTemplateLinks.ts` (`TOPOLOGY_TEMPLATES_PATH`, `TOPOLOGIES_PATH`, `NO_TOPOLOGY_TEMPLATES_REST`) \
   Pinned by: `frontend/src/test/pages/TopologyPage.test.tsx` (`TopologyPage link to the topology templates page (issue #1328)`); `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`shows the exact empty-state text with the how-to-create hint`, `the empty state is not shown while loading, on an error, or with rows (issue #1328)`, `TopologyTemplatesPage way back (issue #1328)`, `shows the exact error text on a failed fetch`); `frontend/src/test/pages/topologyTemplatesReachable.test.tsx` (`the topology templates page is reachable by clicking (issue #1328)`); `tests/e2e/test_topology_templates_ui.py` (`test_topology_templates_page_reached_by_clicking_and_back`, `test_topology_templates_page_shows_list_or_empty`)
+- **TOPO-UI-34.** A template delete confirmed on the topology templates page shows any
+  failure and leaves no unhandled rejection: the handler catches every failure, so the
+  promise `ConfirmDialog` waits on always fulfils. A refusal (a 4xx that reaches the page,
+  or a 503) shows the server's text through `errorDetail` in a toast (`Failed to delete
+  template` when it has none, a 422 list as `field: message`); any other failure (no
+  answer, an unreadable one, a 500, a gateway 502 or 504) says, in a toast that stays
+  until dismissed, `No usable answer came back, so the template may have been deleted.
+  Check the list before trying again.` (`toastRemovalFailure`: the route answers its 401,
+  403, 404, and 422 before the delete, and a 503 comes only from the gateway). A delete
+  the server takes shows no toast. While the request is out the confirmation stays open
+  with both buttons disabled; it closes once the answer is in, whatever the outcome, as
+  on the device templates page. The list is refetched whatever the outcome, so a refused
+  row stays and a template already gone (a 404, another tab deleted it) or deleted
+  behind a lost answer leaves the list (issue #1765). \
+  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/api/topologyTemplates.ts` (`useDeleteTopologyTemplate`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`) \
+  Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.delete.test.tsx` (`a delete the server takes removes the row, shows no error, and leaves no unhandled rejection`, `the confirmation stays open, its buttons waiting, until the server answers, and closes after`, `a delete refused with %s shows the server's text, closes the confirmation, keeps the row, and leaves no unhandled rejection`, `a refusal with no text of its own (%s) shows the fallback and keeps the row`, `a 404 (another tab deleted it) shows the server's text and refetches the list, so the stale row goes`, `a refused delete refetches the list too`, `a delete with no usable answer (%s) says it may have happened, until dismissed, refetches the list, and leaves no unhandled rejection`)
 - **TOPO-UI-24.** The plain editor counts its canvas as unsaved exactly when Save would
   store something the user changed in it: `canvasHasUnsavedEdits` finds the canvas a save
   would send differs from the stored one by a node added or removed (by id); a line added
@@ -2082,9 +2098,20 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`renders read-only when the fork is archived (ended reservation as-built)`, `previewing a fork version shows the history banner and locks editing (issue #622)`)
 - **TOPO-UIFORK-6.** Restore is shown only for an `ACTIVE` reservation and asks for
   confirmation; a draft restored and not yet saved shows a chip from the fork's restore
-  marker. \
-  Enforced in: `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`) \
-  Pinned by: `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`)
+  marker. The confirmation closes at once and nothing waits on the restore, so a failure
+  is shown and never passed on (`restoreVersion` always fulfils, and leaves no unhandled
+  rejection). The restore takes the version's canvas from the query cache when the cache
+  holds it (a preview or diff of that version loaded it), and otherwise fetches it by a
+  request of its own that leaves the cache as it was, so a failed fetch is never read as the open view's own failed load
+  (TOPO-UIFORK-7), and a restore confirmed while the view's own fetch of that version is
+  still out does not share that fetch. A version fetch that fails shows its text through
+  `errorDetail` (`Failed to restore version` when it has none), once, and sends no
+  restore; a restore that fails is shown by `useRestoreForkVersion`'s `onError` with the
+  same fallback, once. A failed restore changes nothing: the canvas, any preview or diff,
+  and the view stay as they were (a view whose own load fails still exits as
+  TOPO-UIFORK-7 says) (issue #1765). \
+  Enforced in: `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`); `frontend/src/api/reservations.ts` (`useRestoreForkVersion`) \
+  Pinned by: `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils`, `a restore %s shows the failure once, keeps the preview on screen, and fulfils`, `a restore of the version on preview uses the canvas the preview holds and fetches nothing`, `a version fetch that fails while another version is on preview shows one toast and keeps that preview`, `a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands`)
 - **TOPO-UIFORK-7.** Preview flushes the autosave, loads the version as a hydrated ghost
   canvas, and exit restores the live draft; closing the panel exits the preview, and a
   failed fetch exits with a toast. \
