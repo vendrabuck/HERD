@@ -95,6 +95,7 @@ LEAKY_ENV = (
     "E2E_BASE_URL",
     "MAKEFLAGS",
     "MFLAGS",
+    "MAKELEVEL",
 )
 
 
@@ -261,7 +262,7 @@ def _stub_docker(
     volumes: list[tuple[str, str, str]] = (),
     networks: list[tuple[str, str, str]] = (),
     images: list[tuple[str, str, str, str]] = (),
-    publish: dict[str, list[tuple[str, str]]] | None = None,
+    publish: dict[str, list[tuple[str, ...]]] | None = None,
     fail: str | None = None,
     down_clears: bool = True,
 ):
@@ -273,10 +274,12 @@ def _stub_docker(
     `docker image ls` prints `<id>|<repository:tag>` for those matching EVERY label
     filter (Docker ANDs them), and `docker image rm <ref>` removes the one named by
     reference or id. `docker ps --filter publish=<port>` answers from `publish` (port
-    to (project, name)). `docker compose config` prints `name: $COMPOSE_PROJECT_NAME`,
-    so a test sees the project make exported, and `docker compose ps` lists the
-    running containers (every one with `-a`) of that project, or of the one `-p`
-    names. A `compose ... down` empties the
+    to (project, name[, compose service])) in the guard script's field order
+    (`<project>|<name>|<service>|<working dir>`). `docker compose config` prints
+    `name: $COMPOSE_PROJECT_NAME`, so a test sees the project make exported, and
+    `docker compose ps` lists, after a header line unless quiet (`-q`, `--quiet`),
+    the running containers (every one with `-a`, `--all`; `-aq` and `-qa` count as
+    both) of that project, or of the one `-p` names. A `compose ... down` empties the
     containers, volumes, and networks (never the images: `down` without `--rmi`
     keeps them) unless down_clears is false. `fail` names a subcommand (ps, volume,
     network, image) that exits 1. Every call is recorded in calls.log as its
@@ -290,7 +293,8 @@ def _stub_docker(
     (stub_dir / "networks").write_text("".join(f"{n}|{p}|{v}\n" for n, p, v in networks))
     (stub_dir / "images").write_text("".join(f"{i}|{r}|{p}|{v}\n" for i, r, p, v in images))
     for port, held in (publish or {}).items():
-        (stub_dir / f"publish-{port}").write_text("".join(f"{p}|{n}|\n" for p, n in held))
+        rows = [(*row, "")[:3] for row in held]
+        (stub_dir / f"publish-{port}").write_text("".join(f"{p}|{n}|{s}|\n" for p, n, s in rows))
     clear = ': > "$d/containers"; : > "$d/volumes"; : > "$d/networks"' if down_clears else ":"
     stub = bin_dir / "docker"
     stub.write_text(
@@ -354,12 +358,17 @@ def _stub_docker(
                         *" config "*) echo "name: $COMPOSE_PROJECT_NAME"; exit 0 ;;
                         *" down "*) {clear} ;;
                         *" ps "*)
-                            project="$COMPOSE_PROJECT_NAME"; all=no; prev=""
+                            project="$COMPOSE_PROJECT_NAME"; all=no; quiet=no; prev=""
                             for arg in "$@"; do
                                 [ "$prev" = -p ] && project="$arg"
-                                case "$arg" in -a|-aq|-qa|--all) all=yes ;; esac
+                                case "$arg" in
+                                    -a|--all) all=yes ;;
+                                    -q|--quiet) quiet=yes ;;
+                                    -aq|-qa) all=yes; quiet=yes ;;
+                                esac
                                 prev="$arg"
                             done
+                            [ "$quiet" = yes ] || echo "NAME  IMAGE  SERVICE  STATUS"
                             while IFS='|' read -r p n v s; do
                                 [ "$p" = "$project" ] || continue
                                 [ "$all" = yes ] || [ "$s" = running ] || continue
@@ -993,9 +1002,9 @@ STACK_FILES = (
 # The gate stack on 80 and 443 and another extra stack on herd-x's own gateway port:
 # what `make logs` would follow without STACK, were herd-x the default stack.
 OTHER_HOLDERS = {
-    "80": [("herd-public-gate", "herd-public-gate-traefik-1")],
-    "443": [("herd-public-gate", "herd-public-gate-traefik-1")],
-    "10443": [("herd-y", "herd-y-traefik-1")],
+    "80": [("herd-public-gate", "herd-public-gate-traefik-1", "traefik")],
+    "443": [("herd-public-gate", "herd-public-gate-traefik-1", "traefik")],
+    "10443": [("herd-y", "herd-y-traefik-1", "traefik")],
 }
 
 
@@ -1003,14 +1012,18 @@ OTHER_HOLDERS = {
 @pytest.mark.parametrize(
     ("args", "services"), [((), ""), (("SERVICE=reservations",), " reservations")]
 )
-def test_logs_under_stack_follows_the_stacks_own_project(tmp_path, args, services):
+@pytest.mark.parametrize("state", ["running", "exited"])
+def test_logs_under_stack_follows_the_stacks_own_project(tmp_path, state, args, services):
+    """A container of the stack, running or stopped: its logs, and nothing printed."""
     root = _checkout(tmp_path)
     env, calls = _stub_docker(
-        tmp_path, containers=[("herd-x", "herd-x-traefik-1", MARKED)], publish=OTHER_HOLDERS
+        tmp_path,
+        containers=[("herd-x", "herd-x-traefik-1", MARKED, state)],
+        publish=OTHER_HOLDERS,
     )
     result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", *args, "logs")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout == ""
+    assert result.stdout == "" and result.stderr == ""
     assert _compose_calls(calls) == ["compose ps -aq", f"compose logs -f{services}"]
     recorded = (calls.parent / "env.log").read_text().splitlines()
     assert recorded[-1] == f"herd-x|{STACK_FILES}|compose logs -f{services}"
@@ -1037,7 +1050,8 @@ def test_logs_under_stack_with_no_container_stops_and_never_looks_elsewhere(
     )
     result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", *args, "logs")
     assert result.returncode != 0
-    assert result.stdout == (
+    assert result.stdout == ""
+    assert result.stderr.startswith(
         "Compose project herd-x has no containers; under STACK make logs follows only that "
         "project. Start it with: make stack-up STACK=herd-x STACK_PORT_BASE=10000\n"
     )
@@ -1223,12 +1237,23 @@ def _compose_globals(words: list[str]) -> tuple[str | None, list[str], list[str]
 
 
 def _stray_call(line: str, project: str) -> str | None:
-    """None when one recorded docker call (`<COMPOSE_PROJECT_NAME>|<COMPOSE_FILE>|
-    <arguments>`) only reads (a compose call only `project`: `logs` or `ps` of
-    another project would show the wrong stack, issue #1745), or changes state
-    only in `project` with the marker file among its compose files; otherwise the
-    reason it does not. A compose option the judge cannot read fails the call
-    (fail closed)."""
+    """The reason one recorded docker call (`<COMPOSE_PROJECT_NAME>|<COMPOSE_FILE>|
+    <arguments>`) is stray, or None when it is not.
+
+    - A docker-level call whose subcommand is in READ_ONLY_DOCKER (`ps`, `inspect`,
+      `version`, `info`, `images`) or READ_ONLY_SUBCOMMAND (`volume ls` and the
+      like) passes, whatever it names. Any other docker-level call fails as not
+      scoped to a compose project, a read included: `docker logs <container>`
+      fails closed that way.
+    - A compose call whose subcommand is in READ_ONLY_COMPOSE (`logs`, `ps`,
+      `config`, ...) passes only when the project it names with `-p` or
+      `--project-name`, or else inherits from COMPOSE_PROJECT_NAME, is `project`
+      (issue #1745: `logs` of another project would show the wrong stack).
+    - Any other compose call passes only when it acts on `project`, with the marker
+      file among the files it names or inherits, and passes no `--env-file` or
+      `--project-directory`.
+    - A compose global option the judge does not know, or one without its value,
+      fails the call (fail closed)."""
     env_project, env_files, args = line.split("|", 2)
     words = args.split()
     if not words:
@@ -1352,6 +1377,9 @@ def test_every_target_under_stack_is_refused_or_acts_only_on_the_stack(tmp_path)
         ("herd-x|a.yml:docker-compose.stack.yml|image prune -f", True),
         ("herd-x|a.yml:docker-compose.stack.yml|image rm herd-x-auth", True),
         ("herd-x|a.yml:docker-compose.stack.yml|run --rm alpine true", True),
+        # A docker-level read outside the read-only lists is not scoped: it fails.
+        ("herd-x|a.yml:docker-compose.stack.yml|logs -f herd-x-traefik-1", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|inspect herd-public-gate-traefik-1", False),
         ("herd-x|a.yml:docker-compose.stack.yml|network connect n c", True),
         # Every form of -p: another project fails though the environment names the
         # stack; the stack's own passes though the environment names another.
