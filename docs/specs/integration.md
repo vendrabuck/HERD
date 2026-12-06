@@ -1287,11 +1287,10 @@ the signing key is shown once, at registration.
   delivered, with a count per status above them. The route answers no total, so when 100
   rows come back the dialog says older ones, if any, are not listed. It shows `No
   deliveries yet` for an empty ledger, `LoadError` with Retry for a failed read (a 404
-  `Webhook not found` included, which also refetches the list, the list alone and not
-  the ledger, so the stale row goes), and keeps the rows under `LoadErrorNotice` when a
-  Refresh fails. The target URL in its sentence is text in a `<bdi>`, broken at any
-  character (`break-all`). The list route says nothing about deliveries, so a failing receiver is
-  seen here only. \
+  `Webhook not found` included, which also refetches the list, so the stale row goes),
+  and keeps the rows under `LoadErrorNotice` when a Refresh fails. The target URL in its
+  sentence is text in a `<bdi>`, broken at any character (`break-all`). The list route
+  says nothing about deliveries, so a failing receiver is seen here only. \
   Enforced in: `frontend/src/components/admin/WebhookDeliveriesDialog.tsx` (`WebhookDeliveriesDialog`); `frontend/src/api/webhooks.ts` (`useWebhookDeliveries`, `DELIVERIES_LIMIT`, `refetchListOnNotFound`); `frontend/src/lib/webhooks.ts` (`deliveryCounts`) \
   Pinned by: `frontend/src/test/pages/WebhooksPage.test.tsx` (`lists the ledger the route answers, newest first as served, with each failure's text`, `an empty ledger shows the empty state`, `a read answered 404 shows the server's reason and refetches the list, so the stale row goes`, `a failed read shows the server's reason with Retry, which loads the ledger`, `an answer of %i rows says older ones are not listed: %s`, `Refresh reads the ledger again; a failed refresh keeps the rows and says so`); `frontend/src/test/api/webhooks.test.tsx` (`deliveries reads the newest rows with the route's default limit, and nothing without an id`); `tests/e2e/test_webhooks_playwright.py` (`test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete`)
 

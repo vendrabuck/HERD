@@ -1076,7 +1076,7 @@ describe("WebhooksPage deliveries (INTEG-UI-9)", () => {
     const dialog = await openDeliveries();
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Could not load deliveries. Webhook not found");
     expect(await screen.findByText("No webhooks yet")).toBeInTheDocument();
-    // The list refetch reads the list only, not the ledger again.
+    // The ledger is read once: the 404 starts no further reads of it.
     await flushPending();
     expect(deliveryReads).toHaveLength(1);
   });
