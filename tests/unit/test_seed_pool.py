@@ -56,11 +56,14 @@ def sleeps(monkeypatch) -> list[float]:
 @pytest.mark.parametrize("workers", [1, 2, USER_POOL_SIZE])
 def test_the_pool_never_runs_more_calls_at_once_than_its_workers(workers: int):
     """Every call is held until the test releases it, so all the calls the pool
-    lets run at once are running together: there must be exactly `workers`."""
+    lets run at once are running together: there must be exactly `workers`. Once
+    `workers` calls run, the test waits HOLD_SHORT seconds for one more before it
+    releases them; a pool that allows one more starts it in that time."""
     active = 0
     peak = 0
     lock = threading.Lock()
     all_started = threading.Event()
+    over_bound = threading.Event()
     release = threading.Event()
 
     def work(item: int) -> int:
@@ -70,6 +73,8 @@ def test_the_pool_never_runs_more_calls_at_once_than_its_workers(workers: int):
             peak = max(peak, active)
             if active == workers:
                 all_started.set()
+            if active > workers:
+                over_bound.set()
         release.wait(HOLD_SECONDS)
         with lock:
             active -= 1
@@ -82,6 +87,7 @@ def test_the_pool_never_runs_more_calls_at_once_than_its_workers(workers: int):
     runner.start()
     try:
         assert all_started.wait(HOLD_SECONDS), "the pool never ran its workers at once"
+        assert not over_bound.wait(HOLD_SHORT), "the pool ran more calls than its workers"
         assert len(_pool_threads()) == workers
         with lock:
             assert active == workers
