@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { Node } from "@xyflow/react";
 
 import {
+  canvasNodeLabel,
   collectCanvasDeviceIds,
   hasDeviceObject,
   isDeviceNode,
@@ -254,5 +255,31 @@ describe("isDeviceShapedNode and hasDeviceObject (issue #1653)", () => {
     ["text", false],
   ])("hasDeviceObject(%j) is %s", (data, expected) => {
     expect(hasDeviceObject(data)).toBe(expected);
+  });
+});
+
+// Issue #1784: the label the routing problems and the fork history name a node
+// by is always text. A stored label or device name of any other JSON type
+// falls through to the next source, so a component never draws an object.
+describe("canvasNodeLabel reads only text", () => {
+  it.each([
+    [{ label: "r1", device: { name: "dev" } }, "r1"],
+    [{ label: "", device: { name: "dev" } }, "dev"],
+    [{ label: { x: 1 }, device: { name: "dev" } }, "dev"],
+    [{ label: ["x"], device: { name: { n: 1 } } }, "node-1"],
+    [{ label: 7 }, "7"],
+    [{ device: "text" }, "node-1"],
+    [{ device: null, label: null }, "node-1"],
+    [null, "node-1"],
+    ["text", "node-1"],
+    [7, "node-1"],
+    [[{ label: "x" }], "node-1"],
+    [undefined, "node-1"],
+  ])("data %j is named %j", (data, expected) => {
+    expect(canvasNodeLabel({ data }, "node-1")).toBe(expected);
+  });
+
+  it("names an absent node by the id it was asked for", () => {
+    expect(canvasNodeLabel(undefined, "gone")).toBe("gone");
   });
 });

@@ -6,7 +6,6 @@ import { PortColumn, type PortRowVisual, type Side } from "./wiring/PortColumn";
 import { filterPorts } from "./wiring/filterPorts";
 import { ElementTypeIcon } from "./ElementTypeIcon";
 import type { TopologyType } from "@/types/device.types";
-import type { NetworkElementType } from "@/types/topology.types";
 import type { Port } from "@/types/port.types";
 
 export interface ElementAttachSelection {
@@ -20,7 +19,9 @@ export interface ElementAttachDialogProps {
   deviceName: string;
   deviceTopologyType: TopologyType;
   elementLabel: string;
-  elementType: NetworkElementType;
+  // The element's stored type, any value (issue #1784): drawn through
+  // ElementTypeIcon, which falls back to the generic icon.
+  elementType: unknown;
   // Ports already used by an existing canvas edge touching this device
   // (WiringDialog's cross-session duplicate-prevention rule, ADR 0012
   // "Editing surface": a port already wired on the canvas to ANY node,

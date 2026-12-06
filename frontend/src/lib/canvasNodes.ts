@@ -1,6 +1,7 @@
 import type { Node } from "@xyflow/react";
 import type { Device } from "@/types/device.types";
 import type { CanvasNodeData, DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
+import { canvasRecord, canvasText } from "@/lib/canvasValues";
 
 // Canvas node type predicates, factored out of TopologyEditorPage.tsx (review
 // fix) so collectCanvasDeviceIds is importable and unit-testable without
@@ -155,12 +156,16 @@ export function l3IsMalformed(data: DeviceNodeData | undefined): boolean {
 // separately rather than read off `node.id` so a caller resolving a node by
 // id that turns out to be absent from the canvas (a stale result naming a
 // node no longer there) can still fall back to that id.
+//
+// Issue #1784: a stored label or device name can be any JSON value; each is
+// taken only as text (canvasText), so the result is always a string a
+// component can draw, and one that is not text falls through to the next.
 export function canvasNodeLabel(
   node: { data?: unknown } | undefined,
   fallbackId: string,
 ): string {
-  const data = node?.data as DeviceNodeData | undefined;
-  return data?.label || data?.device?.name || fallbackId;
+  const data = canvasRecord(node?.data);
+  return canvasText(data.label, "") || canvasText(canvasRecord(data.device).name, "") || fallbackId;
 }
 
 // ADR 0014 phase 2 (issue #34), E5: true when any device node on the canvas

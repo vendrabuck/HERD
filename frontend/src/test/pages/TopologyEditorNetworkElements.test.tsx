@@ -73,6 +73,7 @@ import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { CanvasNodeData, NetworkElementNodeData } from "@/types/topology.types";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
+import { UNKNOWN_TEMPLATE_LABEL, UNNAMED_DEVICE_LABEL, UNNAMED_ELEMENT_LABEL } from "@/lib/canvasValues";
 
 const TOPO_ID = "topo-1";
 
@@ -411,5 +412,123 @@ describe("TopologyEditorPage stored node and edge types it does not register (is
       expect(sent.nodes.find((n) => n.id === `n-${i}`)?.type).toBe(name);
       expect(sent.edges.find((e) => e.id === `e-${i}`)?.type).toBe(name);
     });
+  });
+});
+
+// Issue #1784, the shape-level side: a stored canvas can hold any JSON value
+// where the editor reads an object or a text (cabling accepts null or an
+// absent key at every part it names and does not judge the rest). The page
+// loads such a canvas, names each node as the canvas draws it (the accessible
+// name React Flow puts on the node, built by nodeDisplayName), hands React Flow
+// a label its own node can draw, opens the attach dialog with those names, and
+// saves every stored node and line back unchanged. The drawing of each part,
+// through the real React Flow, is pinned in
+// test/components/unknownCanvasTypes.test.tsx.
+describe("TopologyEditorPage stored nodes and lines of any shape (issue #1784)", () => {
+  function storedCanvas() {
+    const at = (i: number) => ({ x: 0, y: 60 * i });
+    return {
+      nodes: [
+        { id: "dev-ok", type: "deviceNode", position: at(0), data: { label: "r1", device: { id: "d-1", name: "r1", topology_type: "PHYSICAL", status: "AVAILABLE" } } },
+        { id: "dev-odd", type: "deviceNode", position: at(1), data: { label: { x: 1 }, device: { id: "d-2", name: { x: 1 }, topology_type: ["PHYSICAL"], status: 7, template_name: { t: 1 }, template_icon: { i: 1 } } } },
+        { id: "dev-null", type: "deviceNode", position: at(2), data: null },
+        { id: "el-null-data", type: "networkElementNode", position: at(3), data: null },
+        { id: "el-empty-data", type: "networkElementNode", position: at(4), data: {} },
+        { id: "el-null-element", type: "networkElementNode", position: at(5), data: { element: null } },
+        { id: "el-odd-label", type: "networkElementNode", position: at(6), data: { element: { id: "e-6", element_type: { k: 1 }, label: ["x"], attrs: "a" } } },
+        { id: "el-number-label", type: "networkElementNode", position: at(7), data: { element: { id: "e-7", element_type: "subnet", label: 7 } } },
+        { id: "ph-null", type: "dynamicPlaceholderNode", position: at(8), data: null },
+        { id: "rf-label", type: "bogus_kind", position: at(9), data: { label: { x: 1 } } },
+        { id: "type-object", type: { x: 1 }, position: at(10), data: { label: "typed by an object" } },
+      ],
+      edges: [
+        { id: "line-odd", source: "dev-ok", target: "el-null-data", type: "layerEdge", data: { layer: { x: 1 }, source_port_name: { p: 1 }, pathHopCount: [] } },
+        { id: "line-null", source: "dev-odd", target: "el-empty-data", type: "layerEdge", data: null },
+        { id: "line-bundle", source: "el-number-label", target: "el-odd-label", type: "bundledEdge", data: { members: "x" } },
+        { id: "line-type", source: "dev-ok", target: "rf-label", type: 7, data: { layer: "L2" } },
+      ],
+    };
+  }
+
+  const EXPECTED_NAMES: Record<string, string> = {
+    "dev-ok": "Device r1",
+    "dev-odd": `Device ${UNNAMED_DEVICE_LABEL}`,
+    "dev-null": "Unknown device",
+    "el-null-data": `Network element ${UNNAMED_ELEMENT_LABEL}`,
+    "el-empty-data": `Network element ${UNNAMED_ELEMENT_LABEL}`,
+    "el-null-element": `Network element ${UNNAMED_ELEMENT_LABEL}`,
+    "el-odd-label": `Network element ${UNNAMED_ELEMENT_LABEL}`,
+    "el-number-label": "Network element 7",
+    "ph-null": `Dynamic placeholder ${UNKNOWN_TEMPLATE_LABEL}`,
+    "rf-label": "Unknown device",
+    "type-object": "Unknown device",
+  };
+
+  async function loadStoredCanvas(onPut?: (body: { canvas_data: ReturnType<typeof storedCanvas> }) => void) {
+    server.use(
+      http.get(`/api/cabling/topologies/${TOPO_ID}`, () =>
+        HttpResponse.json({ ...PARENT_TOPOLOGY, canvas_data: storedCanvas() }),
+      ),
+      ...baseHandlers(),
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
+        onPut?.(JSON.parse(await request.text()) as { canvas_data: ReturnType<typeof storedCanvas> });
+        return HttpResponse.json(PARENT_TOPOLOGY);
+      }),
+    );
+    renderPage();
+    await screen.findByText("Parent topology");
+    await waitForCanvasReady();
+    await waitFor(() => expect(useTopologyStore.getState().nodes).toHaveLength(storedCanvas().nodes.length));
+  }
+
+  it("names each node as the canvas draws it and hands React Flow a label it can draw", async () => {
+    await loadStoredCanvas();
+    const drawnNodes = rfProps.current!.nodes as Array<{ id: string; ariaLabel?: string; data?: unknown }>;
+    for (const [id, name] of Object.entries(EXPECTED_NAMES)) {
+      expect(drawnNodes.find((n) => n.id === id)?.ariaLabel, id).toBe(name);
+    }
+    expect(drawnNodes.find((n) => n.id === "rf-label")?.data).toEqual({ label: "" });
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
+  });
+
+  it.each(["el-null-data", "el-null-element", "el-odd-label"])(
+    "connecting a device to the element %s opens the attach dialog with the names the canvas draws",
+    async (elementId) => {
+      await loadStoredCanvas();
+      const connection = { source: "dev-odd", target: elementId, sourceHandle: null, targetHandle: null };
+      act(() => {
+        (rfProps.current?.onConnect as (c: typeof connection) => void)(connection);
+      });
+      expect(await screen.findByTestId("element-attach-dialog")).toBeInTheDocument();
+      expect(elementAttachProps.current).toMatchObject({
+        deviceId: "d-2",
+        deviceName: UNNAMED_DEVICE_LABEL,
+        deviceTopologyType: "",
+        elementLabel: UNNAMED_ELEMENT_LABEL,
+      });
+    },
+  );
+
+  it("saves every stored node and line back unchanged", async () => {
+    let putBody: { canvas_data: ReturnType<typeof storedCanvas> } | null = null;
+    await loadStoredCanvas((body) => {
+      putBody = body;
+    });
+    act(() => {
+      useTopologyStore.setState((s) => ({ nodes: [...s.nodes, elementNode("n-added")] }));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putBody).not.toBeNull());
+    const sent = putBody!.canvas_data;
+    const stored = storedCanvas();
+    // A dynamic placeholder is never saved (it stands for instances that do not
+    // exist yet), whatever its data; every other stored node is sent as stored.
+    for (const node of stored.nodes.filter((n) => n.type !== "dynamicPlaceholderNode")) {
+      expect(sent.nodes.find((n) => n.id === node.id), node.id).toEqual(node);
+    }
+    expect(sent.nodes.map((n) => n.id)).not.toContain("ph-null");
+    for (const edge of stored.edges) {
+      expect(sent.edges.find((e) => e.id === edge.id), edge.id).toEqual(edge);
+    }
   });
 });

@@ -52,10 +52,17 @@ import {
   facingHandles,
   multiSelectionKey,
   nodeAccessibleName,
+  nodeDisplayName,
   nodeKeyboardHelp,
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
-import { REACT_FLOW_EDGE_TYPES, REACT_FLOW_NODE_TYPES, withDrawableType } from "@/lib/canvasRenderTypes";
+import {
+  REACT_FLOW_EDGE_TYPES,
+  REACT_FLOW_NODE_TYPES,
+  withDrawableLabel,
+  withDrawableType,
+} from "@/lib/canvasRenderTypes";
+import { canvasRecord, canvasText } from "@/lib/canvasValues";
 import { findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
 import {
@@ -170,7 +177,9 @@ interface PendingElementAttach {
   elementNodeId: string;
   elementId: string;
   elementLabel: string;
-  elementType: NetworkElementType;
+  // The stored element_type, any value (issue #1784); the dialog draws it
+  // through ElementTypeIcon.
+  elementType: unknown;
 }
 
 // Issue #1323: React Flow's multi-selection key, passed explicitly so the key
@@ -612,16 +621,21 @@ function TopologyEditorInner() {
   // object for every other node on every frame.
   const [labelledNodeCache] = useState(() => new WeakMap<Node<CanvasNodeData>, Node<CanvasNodeData>>());
   // Issue #1784: a stored node type React Flow would look up as an inherited
-  // object member is handed over as no type (withDrawableType).
+  // object member is handed over as no type (withDrawableType), and a stored
+  // `data.label` React Flow's own node could not draw as the empty label
+  // (withDrawableLabel).
   const renderNodes = useMemo(
     () =>
       nodes.map((n) => {
         if (isDeviceNode(n) && blockingRouteProblemNodeIds.has(n.id)) {
-          return { ...n, ariaLabel: nodeAccessibleName(n), data: { ...n.data, l3ValidationInvalid: true } };
+          return withDrawableLabel({ ...n, ariaLabel: nodeAccessibleName(n), data: { ...n.data, l3ValidationInvalid: true } });
         }
         let labelled = labelledNodeCache.get(n);
         if (!labelled) {
-          labelled = { ...withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES), ariaLabel: nodeAccessibleName(n) };
+          labelled = {
+            ...withDrawableLabel(withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES)),
+            ariaLabel: nodeAccessibleName(n),
+          };
           labelledNodeCache.set(n, labelled);
         }
         return labelled;
@@ -945,11 +959,16 @@ function TopologyEditorInner() {
 
   // One entry per placeholder node: the reserve modal prefills its dynamic
   // requests from these (count expands into repeated {template_id} items).
+  // Issue #1784: a stored canvas can carry a node of this type with any JSON
+  // value as `data`; one with no template id as text or no count as a number
+  // holds nothing to reserve and is left out (the node draws its count empty).
   const dynamicPrefill = useMemo(
     () =>
-      nodes.filter(isDynamicPlaceholder).map((n) => {
-        const data = n.data as DynamicPlaceholderNodeData;
-        return { templateId: data.templateId, count: data.count };
+      nodes.filter(isDynamicPlaceholder).flatMap((n) => {
+        const data = canvasRecord(n.data);
+        const { templateId, count } = data;
+        if (typeof templateId !== "string" || typeof count !== "number" || !Number.isFinite(count)) return [];
+        return [{ templateId, count }];
       }),
     [nodes]
   );
@@ -1137,16 +1156,19 @@ function TopologyEditorInner() {
         if (isNetworkElement(sourceNode) && isNetworkElement(targetNode)) return;
         const elementNode = isNetworkElement(sourceNode) ? sourceNode : targetNode;
         const deviceNode = isNetworkElement(sourceNode) ? targetNode : sourceNode;
-        const element = (elementNode.data as NetworkElementNodeData).element;
+        // Issue #1784: the stored element can be any JSON value, and the
+        // device's stored fields too when inventory did not answer for it;
+        // the dialog names each node as the canvas draws it (nodeDisplayName).
+        const element = canvasRecord(canvasRecord(elementNode.data).element);
         const device = (deviceNode.data as DeviceNodeData).device;
         setPendingElementAttach({
           connection,
           deviceId: device.id,
-          deviceName: device.name,
-          deviceTopologyType: device.topology_type,
+          deviceName: nodeDisplayName(deviceNode),
+          deviceTopologyType: canvasText(device.topology_type, "") as TopologyType,
           elementNodeId: elementNode.id,
-          elementId: element.id,
-          elementLabel: element.label,
+          elementId: canvasText(element.id, ""),
+          elementLabel: nodeDisplayName(elementNode),
           elementType: element.element_type,
         });
         return;
@@ -1158,11 +1180,11 @@ function TopologyEditorInner() {
       setPendingConnection({
         connection,
         sourceDeviceId: sourceDevice.id,
-        sourceDeviceName: sourceDevice.name,
-        sourceTopologyType: sourceDevice.topology_type,
+        sourceDeviceName: nodeDisplayName(sourceNode),
+        sourceTopologyType: canvasText(sourceDevice.topology_type, "") as TopologyType,
         targetDeviceId: targetDevice.id,
-        targetDeviceName: targetDevice.name,
-        targetTopologyType: targetDevice.topology_type,
+        targetDeviceName: nodeDisplayName(targetNode),
+        targetTopologyType: canvasText(targetDevice.topology_type, "") as TopologyType,
         surface: quickConnectMode ? "quick" : "dialog",
       });
     },

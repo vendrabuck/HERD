@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { elementTypeLabel } from "@/lib/networkElements";
+import { UNNAMED_ELEMENT_LABEL, canvasRecord, canvasText } from "@/lib/canvasValues";
 import { ElementTypeIcon } from "../ElementTypeIcon";
 import type { NetworkElementNode as NetworkElementNodeType } from "@/types/topology.types";
 
@@ -11,10 +12,18 @@ import type { NetworkElementNode as NetworkElementNodeType } from "@/types/topol
 // (the placeholder). Gray is also the herd-design neutral, reserving color
 // (blue/purple) for what it already means elsewhere on the canvas.
 export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElementNodeType>) {
-  const { element, isProposal } = data;
+  // Issue #1784: the stored `data` and `data.element` can be any JSON value
+  // (canvasRecord): one that is not an object draws as an element of unknown
+  // type, and a label that is not text draws as UNNAMED_ELEMENT_LABEL.
+  const nodeData = canvasRecord(data);
+  const element = canvasRecord(nodeData.element);
+  const isProposal = !!nodeData.isProposal;
+  const label = canvasText(element.label, UNNAMED_ELEMENT_LABEL);
+  // The rename input starts from the stored label only when it is text.
+  const storedLabel = canvasText(element.label, "");
   const setNetworkElementLabel = useTopologyStore((s) => s.setNetworkElementLabel);
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(element.label);
+  const [draft, setDraft] = useState(storedLabel);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Enter (commit) and Escape (cancel) both end the edit by unmounting the
@@ -41,13 +50,14 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
     if (editEndedRef.current) return;
     editEndedRef.current = true;
     const trimmed = draft.trim();
-    setNetworkElementLabel(id, trimmed.length > 0 ? trimmed : element.label);
+    // An empty draft keeps the stored label, whatever it is.
+    if (trimmed.length > 0) setNetworkElementLabel(id, trimmed);
     setEditing(false);
   };
 
   const cancel = () => {
     editEndedRef.current = true;
-    setDraft(element.label);
+    setDraft(storedLabel);
     setEditing(false);
   };
 
@@ -95,15 +105,15 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
           <button
             type="button"
             onDoubleClick={() => {
-              setDraft(element.label);
+              setDraft(storedLabel);
               editEndedRef.current = false;
               setEditing(true);
             }}
-            aria-label={`Edit label for ${element.label}`}
+            aria-label={`Edit label for ${label}`}
             title="Double-click to rename"
             className="nodrag text-sm font-semibold text-center leading-tight bg-transparent border-none p-0 cursor-text hover:underline"
           >
-            {element.label}
+            {label}
           </button>
         )}
       </div>

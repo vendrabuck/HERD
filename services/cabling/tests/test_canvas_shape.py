@@ -222,6 +222,19 @@ def test_any_string_passes_as_a_kind(path):
         assert stored_shape_problem(_set(_base(), path, text)) is None, text
 
 
+# A node's and an edge's `type` is not one of the parts the check names, so it
+# may be any JSON value, not only a string (TOPO-SHAPE-10); the editor draws a
+# node or line of any type (TOPO-UI-35).
+@pytest.mark.parametrize(
+    "path", [("nodes", 0, "type"), ("edges", 0, "type")], ids=lambda p: ".".join(str(x) for x in p)
+)
+@pytest.mark.parametrize("value_id", list(VALUES))
+def test_any_json_value_passes_as_a_node_or_edge_type(path, value_id):
+    value = copy.deepcopy(VALUES[value_id])
+    assert canvas_problem(_set(_base(), path, value)) is None
+    assert stored_shape_problem(_set(_base(), path, value)) is None
+
+
 @pytest.mark.parametrize(
     "value_id", [k for k in VALUES if k not in ("object", "object_with_a_key")]
 )

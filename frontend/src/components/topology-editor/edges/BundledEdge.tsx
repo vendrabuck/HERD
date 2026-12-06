@@ -13,6 +13,7 @@ import {
 } from "./edgeStatus";
 import { LAYER_STYLES } from "./layerStyles";
 import { ownValue } from "@/lib/ownValue";
+import { canvasRecord, canvasText } from "@/lib/canvasValues";
 
 const NEUTRAL_STROKE = "#4b5563";
 
@@ -42,7 +43,19 @@ export function BundledEdge({
 }: EdgeProps<Edge<BundledEdgeData>>) {
   const [expanded, setExpanded] = useState(false);
   const removeEdge = useTopologyStore((s) => s.removeEdge);
-  const members = useMemo(() => data?.members ?? [], [data?.members]);
+  // Issue #1784: groupEdgesForRender builds `members` for a bundle it makes,
+  // but a stored line typed bundledEdge reaches here with its own stored
+  // `data`: `members` that is not a list draws as no members, and a member
+  // that is not an object as one with no id and no data.
+  const storedMembers = canvasRecord(data).members;
+  const members = useMemo(
+    () =>
+      (Array.isArray(storedMembers) ? (storedMembers as unknown[]) : []).map((m) => {
+        const member = canvasRecord(m);
+        return { id: member.id, data: member.data as BundledEdgeData["members"][number]["data"] };
+      }),
+    [storedMembers],
+  );
   // Memoized (issue #517 review item 10c): recomputing every member's
   // stroke on every render (e.g. purely from the expand/collapse toggle,
   // which does not change `data` at all) is wasted work.
@@ -91,15 +104,16 @@ export function BundledEdge({
             >
               {members.map((member, idx) => {
                 const status = memberStrokes[idx];
-                const layer = member.data?.layer ?? "L2";
+                const memberData = canvasRecord(member.data);
+                const layer = canvasText(memberData.layer, "L2");
                 // Issue #1323: the layer pill keeps the layer's own color;
                 // the member's status shows in its status line below.
                 const layerText = (ownValue(LAYER_STYLES, layer) ?? LAYER_STYLES.L2).labelText;
-                const sourceName = member.data?.source_port_name ?? "?";
-                const targetName = member.data?.target_port_name ?? "?";
+                const sourceName = canvasText(memberData.source_port_name, "?");
+                const targetName = canvasText(memberData.target_port_name, "?");
                 return (
                   <div
-                    key={member.id}
+                    key={typeof member.id === "string" ? member.id : idx}
                     className="flex flex-col gap-0.5 px-2 py-1 border-b border-gray-100 last:border-b-0 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -126,10 +140,10 @@ export function BundledEdge({
                           elementsSelectable/deleteKeyCode read-only gating
                           the way bundle-level Delete does; an archived
                           fork's as-built canvas must stay non-editable. */}
-                      {!data?.isReadOnly && (
+                      {!canvasRecord(data).isReadOnly && (
                         <button
                           type="button"
-                          onClick={() => removeEdge(member.id)}
+                          onClick={() => removeEdge(member.id as string)}
                           aria-label={`Remove ${sourceName} to ${targetName}`}
                           className="p-0.5 rounded text-gray-400 hover:text-red-600 hover:bg-red-50 shrink-0"
                         >

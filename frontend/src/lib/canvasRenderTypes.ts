@@ -31,3 +31,22 @@ export function withDrawableType<T extends { type?: unknown }>(
   if (typeof type === "string" && (ownValue(registered, type) !== undefined || builtIn.includes(type))) return item;
   return { ...item, type: undefined };
 }
+
+/**
+ * A canvas node whose `data.label` React Flow's own node components can draw
+ * (issue #1784). React Flow's default, input, and output nodes, which draw a
+ * node of a type the editor does not register, render `data.label` as a React
+ * child, so a stored label that is an object or a list failed the render;
+ * cabling refuses such a label only on a node it judges, and the editor draws
+ * a canvas from any source. `node` itself when its `data` is not an object or
+ * its `data.label` is anything else; otherwise a copy whose `data.label` is
+ * the empty string, drawn as React Flow draws a node with no label. The store
+ * keeps the stored label, so a save writes it back as it was loaded.
+ */
+export function withDrawableLabel<T extends { data?: unknown }>(node: T): T {
+  const { data } = node;
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return node;
+  const label: unknown = (data as { label?: unknown }).label;
+  if (typeof label !== "object" || label === null) return node;
+  return { ...node, data: { ...data, label: "" } };
+}
