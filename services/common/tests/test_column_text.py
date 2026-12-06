@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import enum
 import uuid
+from collections import deque
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal, Optional, Union
 
 import pytest
@@ -241,6 +243,28 @@ def test_a_tuple_is_the_leaves_of_its_element_types_and_nothing_for_its_ellipsis
     assert {key: (f.kind, f.refused) for key, f in request_text_fields(app).items()} == {
         "_Tuples.names[]": ("str", True),
         "_Tuples.pair[]": ("str", False),
+    }
+
+
+class _OtherIterables(BaseModel):
+    seq: Sequence[ColumnText, ...] = ()
+    dq: deque[ColumnText, ...] = deque()
+
+
+def test_an_ellipsis_in_an_iterable_that_is_no_list_tuple_or_set_is_an_unguarded_leaf():
+    """Only a list, tuple, set, or frozenset reads its Ellipsis as "the element type
+    repeats". Any other iterable generic written with one keeps the Ellipsis as an
+    argument, which the walk reports as a leaf of another kind that nothing refuses,
+    so the leaf as a whole is unguarded although its named element type refuses."""
+    app = FastAPI()
+
+    @app.post("/x")
+    def x(body: _OtherIterables) -> dict:
+        return {}
+
+    assert {key: (f.kind, f.refused) for key, f in request_text_fields(app).items()} == {
+        "_OtherIterables.seq[]": ("other", False),
+        "_OtherIterables.dq[]": ("other", False),
     }
 
 

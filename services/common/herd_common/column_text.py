@@ -225,10 +225,13 @@ def _walk(
         _walk(value_type, f"{key}{{value}}", refused, refusers, found, seen_models)
         return
     if isinstance(origin, type) and issubclass(origin, Iterable):
-        # A list, set, tuple (`tuple[str, ...]` names its element type once), or any
-        # other iterable: its elements are its leaves.
+        # A list, set, tuple, or any other iterable: its elements are its leaves. In a
+        # list, tuple, set, or frozenset an Ellipsis only says the element type repeats
+        # (`tuple[str, ...]`), so it is no leaf; in any other iterable it is walked like
+        # any argument and reads as a leaf of another kind, which no refusal guards.
+        plain = issubclass(origin, (list, tuple, set, frozenset))
         for arg in args or (Any,):
-            if arg is not Ellipsis:
+            if arg is not Ellipsis or not plain:
                 _walk(arg, f"{key}[]", refused, refusers, found, seen_models)
         return
     if annotation in (dict, list, tuple, set, frozenset):
