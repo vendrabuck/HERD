@@ -24,9 +24,10 @@ without a stack and without a Docker daemon:
   beating the environment, the command line, and --eval, the refusals (a malformed
   name or base, a goal not in STACK_TARGETS, a project the marker does not cover, a
   blank STACK given in any form, a MAKECMDGOALS make did not set, an --eval) before
-  any compose call, the exact calls of stack-up and stack-down, and, over EVERY
-  target the Makefile defines, that none makes a state-changing docker or compose
-  call outside the stack's project;
+  any compose call, the exact calls of stack-up and stack-down, `make logs`
+  following the stack's own project or stopping, never another (issue #1745), and,
+  over EVERY target the Makefile defines, that none makes a state-changing docker or
+  compose call, nor a compose read, outside the stack's project;
 - `.env` lines in every shape compose reads give the URL make derives the port
   compose publishes (against real `docker compose config`);
 - the base-to-port mapping covers every port the stack's files publish (the
@@ -273,7 +274,9 @@ def _stub_docker(
     filter (Docker ANDs them), and `docker image rm <ref>` removes the one named by
     reference or id. `docker ps --filter publish=<port>` answers from `publish` (port
     to (project, name)). `docker compose config` prints `name: $COMPOSE_PROJECT_NAME`,
-    so a test sees the project make exported. A `compose ... down` empties the
+    so a test sees the project make exported, and `docker compose ps` lists the
+    running containers (every one with `-a`) of that project, or of the one `-p`
+    names. A `compose ... down` empties the
     containers, volumes, and networks (never the images: `down` without `--rmi`
     keeps them) unless down_clears is false. `fail` names a subcommand (ps, volume,
     network, image) that exits 1. Every call is recorded in calls.log as its
@@ -350,6 +353,20 @@ def _stub_docker(
                     case " $* " in
                         *" config "*) echo "name: $COMPOSE_PROJECT_NAME"; exit 0 ;;
                         *" down "*) {clear} ;;
+                        *" ps "*)
+                            project="$COMPOSE_PROJECT_NAME"; all=no; prev=""
+                            for arg in "$@"; do
+                                [ "$prev" = -p ] && project="$arg"
+                                case "$arg" in -a|-aq|-qa|--all) all=yes ;; esac
+                                prev="$arg"
+                            done
+                            while IFS='|' read -r p n v s; do
+                                [ "$p" = "$project" ] || continue
+                                [ "$all" = yes ] || [ "$s" = running ] || continue
+                                echo "$n"
+                            done < "$d/containers"
+                            exit 0
+                            ;;
                     esac
                     exit 0
                     ;;
@@ -969,6 +986,68 @@ def test_stack_down_fails_when_an_image_of_the_stack_is_left(tmp_path):
     assert "removed" not in result.stdout
 
 
+STACK_FILES = (
+    "docker-compose.yml:docker-compose.override.yml:docker-compose.ai-mock.yml:"
+    "docker-compose.stack.yml"
+)
+# The gate stack on 80 and 443 and another extra stack on herd-x's own gateway port:
+# what `make logs` would follow without STACK, were herd-x the default stack.
+OTHER_HOLDERS = {
+    "80": [("herd-public-gate", "herd-public-gate-traefik-1")],
+    "443": [("herd-public-gate", "herd-public-gate-traefik-1")],
+    "10443": [("herd-y", "herd-y-traefik-1")],
+}
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("args", "services"), [((), ""), (("SERVICE=reservations",), " reservations")]
+)
+def test_logs_under_stack_follows_the_stacks_own_project(tmp_path, args, services):
+    root = _checkout(tmp_path)
+    env, calls = _stub_docker(
+        tmp_path, containers=[("herd-x", "herd-x-traefik-1", MARKED)], publish=OTHER_HOLDERS
+    )
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", *args, "logs")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert _compose_calls(calls) == ["compose ps -aq", f"compose logs -f{services}"]
+    recorded = (calls.parent / "env.log").read_text().splitlines()
+    assert recorded[-1] == f"herd-x|{STACK_FILES}|compose logs -f{services}"
+    assert _asked_ports(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("args", "services"), [((), ""), (("SERVICE=reservations",), " reservations")]
+)
+def test_logs_under_stack_with_no_container_stops_and_never_looks_elsewhere(
+    tmp_path, args, services
+):
+    """The stack's project is empty while the gate stack and another extra stack
+    hold gateway ports: make fails naming the stack and how to start it, asks
+    Docker about no port, and follows no project (issue #1745: a command line that
+    names STACK acts on that stack or stops). The gate's containers are not the
+    stack's."""
+    root = _checkout(tmp_path)
+    env, calls = _stub_docker(
+        tmp_path,
+        containers=[("herd-public-gate", "herd-public-gate-traefik-1", "")],
+        publish=OTHER_HOLDERS,
+    )
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=10000", *args, "logs")
+    assert result.returncode != 0
+    assert result.stdout == (
+        "Compose project herd-x has no containers; under STACK make logs follows only that "
+        "project. Start it with: make stack-up STACK=herd-x STACK_PORT_BASE=10000\n"
+    )
+    assert _compose_calls(calls) == ["compose ps -aq"]
+    assert _asked_ports(calls) == []
+    recorded = (calls.parent / "env.log").read_text().splitlines()
+    assert recorded[-1] == f"herd-x|{STACK_FILES}|compose ps -aq"
+    assert not [c for c in recorded if _stray_call(c, "herd-x")], recorded
+
+
 def _rule(target: str) -> tuple[list[str], list[str]]:
     lines = MAKEFILE.read_text().splitlines()
     for i, line in enumerate(lines):
@@ -1145,9 +1224,11 @@ def _compose_globals(words: list[str]) -> tuple[str | None, list[str], list[str]
 
 def _stray_call(line: str, project: str) -> str | None:
     """None when one recorded docker call (`<COMPOSE_PROJECT_NAME>|<COMPOSE_FILE>|
-    <arguments>`) only reads, or changes state only in `project` with the marker
-    file among its compose files; otherwise the reason it does not. A compose
-    option the judge cannot read fails the call (fail closed)."""
+    <arguments>`) only reads (a compose call only `project`: `logs` or `ps` of
+    another project would show the wrong stack, issue #1745), or changes state
+    only in `project` with the marker file among its compose files; otherwise the
+    reason it does not. A compose option the judge cannot read fails the call
+    (fail closed)."""
     env_project, env_files, args = line.split("|", 2)
     words = args.split()
     if not words:
@@ -1160,11 +1241,13 @@ def _stray_call(line: str, project: str) -> str | None:
         named_project, files, unreadable, subcommand = _compose_globals(words[1:])
     except ValueError as error:
         return f"`docker {args}`: {error}"
+    acted_on = env_project if named_project is None else named_project
     if subcommand in READ_ONLY_COMPOSE:
+        if acted_on != project:
+            return f"`docker {args}` reads project {acted_on or '(none)'}"
         return None
     if unreadable:
         return f"`docker {args}` passes {unreadable}, which can name another project"
-    acted_on = env_project if named_project is None else named_project
     file_list = files or [f for f in env_files.split(":") if f]
     if acted_on != project:
         return f"`docker {args}` acts on project {acted_on or '(none)'}"
@@ -1217,7 +1300,8 @@ def test_every_target_under_stack_is_refused_or_acts_only_on_the_stack(tmp_path)
     added later is covered without editing this test), run under STACK through
     real make with a stub docker: it is refused at parse time, with no docker call
     at all, or every state-changing docker or compose call it makes names the
-    stack's project and the marker file. The targets that run are exactly
+    stack's project and the marker file, and every compose read it makes is of
+    that project. The targets that run are exactly
     ALLOWED_UNDER_STACK, so a new target is refused until someone lists it."""
     targets = _every_target(tmp_path)
     root = _checkout(tmp_path / "run", dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
@@ -1253,6 +1337,14 @@ def test_every_target_under_stack_is_refused_or_acts_only_on_the_stack(tmp_path)
         ("herd-x|a.yml:docker-compose.stack.yml|compose --profile e2e down", False),
         ("|a.yml|compose -p herd-x -f a.yml -f docker-compose.stack.yml up -d", False),
         ("herd-x|a.yml:docker-compose.stack.yml|compose config", False),
+        # A read of the stack passes; a read of another project fails, named or
+        # inherited (issue #1745: `make logs` must not follow another stack).
+        ("herd-x|a.yml:docker-compose.stack.yml|compose logs -f auth", False),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose -p herd-x ps -aq", False),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose -p herd-public-gate logs -f", True),
+        ("herd-x|a.yml:docker-compose.stack.yml|compose --project-name=herd-y ps", True),
+        ("herd-public-gate|a.yml:docker-compose.stack.yml|compose logs -f", True),
+        ("|a.yml:docker-compose.stack.yml|compose logs -f", True),
         ("herd-x|a.yml:docker-compose.stack.yml|compose -p herd-public-gate down -v", True),
         ("herd-x|a.yml:docker-compose.stack.yml|compose -f docker-compose.yml up -d", True),
         ("herd-public-gate|a.yml:docker-compose.stack.yml|compose exec auth sh", True),

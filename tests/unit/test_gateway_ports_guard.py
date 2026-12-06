@@ -27,9 +27,14 @@ These tests pin both fixes without a stack and without a Docker daemon:
   and is the only static configuration source;
 - the gateway address follows HERD_GATEWAY_BIND (issue #1256): the Makefile
   derives GATEWAY_HOST from the environment or `.env` the way compose does,
-  `make gateway-url` prints it, and the guard's remedies, the `make logs` note,
+  `make gateway-url` prints it, and the guard's remedies, the `make logs` line,
   the `make everything` banner, the gate's health wait, and the load test's
   host all name it, proven through real `make` with a scratch `.env`;
+- `make logs` (issue #1745) follows the stack that is running: this checkout's
+  project when it has a container, else the one compose project holding this
+  stack's gateway ports after a line naming it, else nothing, listing each holder
+  and failing; SERVICE narrows every follow and is refused unless it is service
+  names; the follow is exec'd, so Ctrl-C reaches docker as before;
 - the gateway's host ports are HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT
   (default 80 and 443): the guard asks Docker about exactly the two ports THIS
   stack is about to bind, so a stack on other ports beside a holder of 80 and 443
@@ -40,9 +45,11 @@ These tests pin both fixes without a stack and without a Docker daemon:
 
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -106,6 +113,7 @@ def _stub_docker(
     compose_name: str | None = None,
     forward_compose_config: bool = False,
     traefik_mounts: str | None = None,
+    own_containers: bool = False,
 ):
     """A fake `docker`.
 
@@ -116,6 +124,8 @@ def _stub_docker(
       or fails when neither is given.
     - `docker compose ps -q traefik` prints a container id when `traefik_mounts`
       is given, and `docker inspect` prints `traefik_mounts`.
+    - `docker compose ps -aq` (the checkout's own project) prints a container id
+      when `own_containers`, else nothing.
     - Everything else is recorded, one line per call, in calls.log and exits 0.
     """
     stub_dir = tmp_path / "stub"
@@ -133,6 +143,8 @@ def _stub_docker(
         (stub_dir / "compose_name").write_text(compose_name)
     if traefik_mounts is not None:
         (stub_dir / "mounts").write_text(traefik_mounts)
+    if own_containers:
+        (stub_dir / "own").write_text("cafe0002\n")
     calls = stub_dir / "calls.log"
     forward = f'exec "{REAL_DOCKER}" "$@"' if forward_compose_config else "exit 1"
     stub = bin_dir / "docker"
@@ -172,6 +184,7 @@ def _stub_docker(
                         exit 0
                         ;;
                     *" ps -aq "*)
+                        if [ -f "$d/own" ]; then cat "$d/own"; fi
                         exit 0
                         ;;
                 esac
@@ -657,24 +670,306 @@ def test_restart_only_restarts_a_current_traefik(tmp_path, mounts):
     assert [c for c in _calls(calls) if c.startswith("compose")] == ["compose restart"]
 
 
+# -- make logs (issue #1745) ---------------------------------------------------
+
+# The `make logs` lines for this checkout (compose project herd-public) on the
+# default ports and bind.
+LOGS_FOLLOW = (
+    "Compose project herd-public has no containers; following compose project {project}, "
+    "the one holder of gateway port 80 or 443 (https://localhost): "
+    "docker compose -p {project} logs -f{services}\n"
+)
+LOGS_NOTHING = (
+    "Compose project herd-public has no containers and no other container holds gateway "
+    "port 80 or 443 (https://localhost): no stack to follow. Start this checkout's with "
+    "'make up'; 'docker compose ls' lists the projects that are running.\n"
+)
+LOGS_NOT_ONE = (
+    "Compose project herd-public has no containers, and the holders of gateway port 80 or "
+    "443 (https://localhost) are not exactly one compose project, so make logs follows "
+    "none of them. Follow one with:\n"
+)
+GATE = [("herd-public-gate", "herd-public-gate-traefik-1")]
+# SERVICE as given on the command line, and what it appends to `logs -f`.
+SERVICE_ARGS = [
+    ((), ""),
+    (("SERVICE=reservations",), " reservations"),
+    (("SERVICE=auth  traefik",), " auth traefik"),
+]
+SERVICE_REFUSED = (
+    "SERVICE takes compose service names: letters and digits and . _ - only and none "
+    "starting with -; got '{service}'"
+)
+
+
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(("args", "services"), SERVICE_ARGS)
+@pytest.mark.parametrize("holders", [{}, {"80": GATE, "443": GATE}])
+def test_logs_follows_the_own_project_when_it_has_containers(tmp_path, holders, args, services):
+    """Unchanged from before #1745: a container of this checkout's project, and
+    `make logs` follows it, whoever holds the gateway ports, without asking."""
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(tmp_path, holders, compose_name="herd-public", own_containers=True)
+    result = _make(root, "logs", env, *args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert _calls(calls) == [f"compose logs -f{services}"]
+    assert not (tmp_path / "stub" / "ps.log").exists()
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(("args", "services"), SERVICE_ARGS)
 @pytest.mark.parametrize(
-    "holders",
+    ("holders", "project"),
     [
-        {"443": [("", "unlabelled-proxy"), ("herd-public-gate", "t")]},
-        {"80": [("herd-public-gate", "t")]},
+        ({"80": GATE, "443": GATE}, "herd-public-gate"),
+        ({"443": GATE}, "herd-public-gate"),
+        ({"80": GATE}, "herd-public-gate"),
+        # Our own project on the ports does not count (it has no containers here, so
+        # the row is stale, but the script excludes it by name either way).
+        ({"443": [("herd-public", "herd-public-traefik-1"), ("herd-other", "t")]}, "herd-other"),
     ],
 )
-def test_logs_hints_at_the_stack_that_is_serving(tmp_path, holders):
+def test_logs_follows_the_one_other_project_holding_the_gateway_ports(
+    tmp_path, holders, project, args, services
+):
+    """No container of our own, one compose project on port 80 or 443: one line
+    names it and why, then its logs are followed, with the same services."""
     root = _checkout(tmp_path, "herd-public")
     env, calls = _stub_docker(tmp_path, holders, compose_name="herd-public")
+    result = _make(root, "logs", env, *args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == LOGS_FOLLOW.format(project=project, services=services)
+    assert _calls(calls) == [f"compose -p {project} logs -f{services}"]
+    assert _asked_ports(tmp_path) == ["443", "80"]
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_logs_stops_when_nothing_holds_the_gateway_ports(tmp_path):
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(tmp_path, {}, compose_name="herd-public")
     result = _make(root, "logs", env)
-    assert result.returncode == 0, result.stderr
-    assert (
-        "compose project herd-public has no containers; https://localhost is served by "
-        "compose project herd-public-gate" in result.stdout
+    assert result.returncode != 0
+    assert result.stdout == LOGS_NOTHING
+    assert "Error 1" in result.stderr
+    assert _calls(calls) == []
+    assert _asked_ports(tmp_path) == ["443", "80"]
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(("args", "services"), SERVICE_ARGS[:2])
+@pytest.mark.parametrize(
+    ("holders", "listed"),
+    [
+        (
+            {"80": [("herd-a", "a")], "443": [("herd-b", "b")]},
+            [
+                "  compose project herd-a: docker compose -p herd-a logs -f{services}",
+                "  compose project herd-b: docker compose -p herd-b logs -f{services}",
+            ],
+        ),
+        (
+            {"443": [("", "unlabelled-proxy"), ("herd-public-gate", "t")]},
+            [
+                "  container unlabelled-proxy, which compose did not start: "
+                "docker logs -f unlabelled-proxy",
+                "  compose project herd-public-gate: "
+                "docker compose -p herd-public-gate logs -f{services}",
+            ],
+        ),
+        (
+            {"80": [("", "unlabelled-proxy")]},
+            [
+                "  container unlabelled-proxy, which compose did not start: "
+                "docker logs -f unlabelled-proxy"
+            ],
+        ),
+    ],
+)
+def test_logs_does_not_guess_between_holders(tmp_path, holders, listed, args, services):
+    """More than one holder, or a holder that is not a compose project: nothing
+    is followed; each is listed with the command that follows it, and make fails."""
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(tmp_path, holders, compose_name="herd-public")
+    result = _make(root, "logs", env, *args)
+    assert result.returncode != 0
+    expected = LOGS_NOT_ONE + "".join(line.format(services=services) + "\n" for line in listed)
+    assert result.stdout == expected
+    assert _calls(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_logs_fails_with_the_scripts_message_when_docker_cannot_be_asked(tmp_path):
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(tmp_path, {}, compose_name="herd-public", ps_rc=1)
+    result = _make(root, "logs", env)
+    assert result.returncode != 0
+    assert "Could not ask Docker which containers publish port 80." in result.stderr
+    assert result.stdout == ""
+    assert _calls(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_logs_on_a_checkout_compose_cannot_name_leaves_the_error_to_compose(tmp_path):
+    """compose config fails, so compose's own `logs` error is the one the user
+    sees; nothing else is asked or followed."""
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(tmp_path, {"443": GATE})
+    result = _make(root, "logs", env)
+    assert _calls(calls) == ["compose logs -f"]
+    assert not (tmp_path / "stub" / "ps.log").exists()
+    assert result.stdout == ""
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    "service", ["-p herd-public-gate", "auth;true", "auth --tail=5", "`id`", "a/b", "a,b"]
+)
+def test_logs_refuses_a_service_that_is_not_a_compose_service_name(tmp_path, service):
+    """SERVICE reaches the shell unquoted, so make stops on anything but service
+    names before the recipe asks Docker anything (not even `compose config`); an
+    option or a second project cannot ride in on it."""
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(tmp_path, {"443": GATE}, compose_name="herd-public")
+    stub = calls.parent / "bin" / "docker"
+    stub.write_text(
+        stub.read_text().replace('d="', 'echo "$*" >> "$(dirname "$0")/../any.log"\nd="', 1)
     )
-    assert "compose logs -f" in _calls(calls)
+    result = _make(root, "logs", env, f"SERVICE={service}")
+    assert result.returncode != 0
+    assert SERVICE_REFUSED.format(service=service) in result.stderr
+    assert not (calls.parent / "any.log").exists()
+    # The probe records calls: without SERVICE the same stub is asked.
+    assert _make(root, "logs", env).returncode == 0
+    assert (calls.parent / "any.log").read_text().splitlines()[0] == "compose config"
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_logs_asks_about_this_stacks_gateway_ports_and_names_its_url(tmp_path):
+    """The --list call gets the ports make derives (here from `.env`, which the
+    script never reads), as the start guard does."""
+    root = _checkout(tmp_path, "herd-public", dotenv=PORTS_DOTENV)
+    env, calls = _stub_docker(
+        tmp_path, {"80": GATE, "443": GATE, "10443": [("herd-y", "t")]}, compose_name="herd-public"
+    )
+    result = _make(root, "logs", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _asked_ports(tmp_path) == ["10080", "10443"]
+    assert result.stdout == (
+        "Compose project herd-public has no containers; following compose project herd-y, "
+        f"the one holder of gateway port 10080 or 10443 (https://{BOUND}:10443): "
+        "docker compose -p herd-y logs -f\n"
+    )
+    assert _calls(calls) == ["compose -p herd-y logs -f"]
+
+
+def _follow_until_interrupted(tmp_path: Path, docker_on_sigint: str, holders, own: bool):
+    """Run `make logs` in a session of its own with a stub docker whose `logs`
+    follows until interrupted (`docker_on_sigint` is what it does on SIGINT: `die`
+    by the signal, or exit with a status), then send SIGINT to make's whole process
+    group, as a terminal's Ctrl-C does, once the stub is following."""
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(
+        tmp_path, holders or {}, compose_name="herd-public", own_containers=own
+    )
+    stub = calls.parent / "bin" / "docker"
+    following = calls.parent / "following"
+    if docker_on_sigint == "die":
+        follow = f': > "{following}"; exec sleep 600'
+    else:
+        follow = (
+            f"trap 'exit {docker_on_sigint}' INT; sleep 600 > /dev/null 2>&1 & "
+            f': > "{following}"; wait'
+        )
+    marker = 'echo "$*" >> "$d/calls.log"\nexit 0'
+    text = stub.read_text()
+    assert text.count(marker) == 1
+    stub.write_text(
+        text.replace(
+            marker,
+            f'echo "$*" >> "$d/calls.log"\ncase " $* " in *" logs "*) {follow} ;; esac\nexit 0',
+        )
+    )
+    proc = subprocess.Popen(
+        ["make", "-C", str(root), "logs"],
+        env={**env, "HERD_BUILD": "test", "HERD_BUILD_DATE": ""},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(600):
+            if following.exists() or proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        assert following.exists(), "the stub never started following"
+        os.killpg(proc.pid, signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+    finally:
+        # The trapping stub's `sleep 600 &` ignores SIGINT (a background job of a
+        # non-interactive shell) and outlives it, in make's process group.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.poll() is None:
+            proc.communicate()
+    return proc.returncode, out, err, _calls(calls)
+
+
+# GNU make 4.3, reached by SIGINT while it waits for a child that the wait finds
+# already reaped, prints these lines and stops with status 2 instead of dying by the
+# signal (docs/specs/DEVELOPMENT.md, the gate summary). It is make's own race,
+# independent of the recipe (the recipe before #1745, which make ran directly with no
+# shell, loses it as often on one core), so the test below tries again on it.
+MAKE_WAIT_RACE = {
+    "make: *** wait: No child processes.  Stop.",
+    "make: *** Waiting for unfinished jobs....",
+}
+MAKE_WAIT_RACE_ATTEMPTS = 12
+
+
+def _lost_its_child(rc: int, err: str) -> bool:
+    lines = [line for line in err.splitlines() if line.startswith("make: ***")]
+    return rc == 2 and bool(lines) and set(lines) <= MAKE_WAIT_RACE
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("own", "holders", "call"),
+    [
+        (True, None, "compose logs -f"),
+        (False, {"443": GATE}, "compose -p herd-public-gate logs -f"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("docker_on_sigint", "make_says"),
+    [("die", "logs] Interrupt"), ("0", None), ("130", "logs] Error 130")],
+)
+def test_ctrl_c_reaches_docker_and_make_reports_what_docker_did(
+    tmp_path, own, holders, call, docker_on_sigint, make_says
+):
+    """The follow is exec'd, so make waits on docker itself, as when it ran the
+    command directly before #1745: Ctrl-C ends make by the signal, and make's
+    only line is the one docker's own exit calls for (none when docker exits 0 on
+    SIGINT). A shell left waiting between them would die by the signal itself and
+    make would say `Interrupt` whatever docker did."""
+    for attempt in range(MAKE_WAIT_RACE_ATTEMPTS):
+        rc, out, err, recorded = _follow_until_interrupted(
+            tmp_path / f"try{attempt}", docker_on_sigint, holders=holders, own=own
+        )
+        if not _lost_its_child(rc, err):
+            break
+    else:
+        pytest.skip(f"make lost its child on all {MAKE_WAIT_RACE_ATTEMPTS} attempts")
+    assert rc == -signal.SIGINT, (rc, out, err)
+    assert recorded == [call]
+    errors = [line for line in err.splitlines() if line.startswith("make: ***")]
+    if make_says is None:
+        assert errors == [], err
+    else:
+        assert len(errors) == 1 and errors[0].endswith(make_says), err
 
 
 def test_everything_banner_says_make_up_is_refused_while_the_gate_runs():
@@ -851,9 +1146,10 @@ def test_bound_address_reaches_every_operator_message_through_real_make(tmp_path
 
     logs = _make(root, "logs", env)
     assert logs.returncode == 0, logs.stderr
-    assert (
-        f"compose project herd-public has no containers; {url} is served by "
-        "compose project herd-public-gate" in logs.stdout
+    assert logs.stdout == (
+        "Compose project herd-public has no containers; following compose project "
+        f"herd-public-gate, the one holder of gateway port 80 or 443 ({url}): "
+        "docker compose -p herd-public-gate logs -f\n"
     )
 
     _, everything = _rule("everything")
