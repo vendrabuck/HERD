@@ -33,7 +33,7 @@ The config page's own login password is set by `CONFIG_ADMIN_PASSWORD`. When you
 
 The wrench-icon config editor shows every schema field that is present in the config container's environment even when `config.json` is missing the key; secrets sourced from env are still rendered as `********`. If a field is set both in `config.json` and in the environment, the file value wins in the editor (it represents an explicit save), and the services resolve it the same way at runtime, so what the editor shows is what the stack runs with.
 
-For the config service to see these env vars, `docker-compose.yml` maps them into the container via the `environment:` block with one `${KEY}` or `${KEY:-default}` line for every schema field (the `POSTGRES_*`, `AUTH_*`, `LDAP_*`, `OIDC_*`, `SUPERADMIN_*`, `INTERNAL_API_TOKEN`, `CORS_ORIGINS`, `NATS_URL`, `AI_*`, `ANTHROPIC_API_KEY`, and `LOG_LEVEL` passthroughs), each default equal to the schema's; `services/config/tests/test_oidc_settings.py` pins the pairing.
+For the config service to see these env vars, `docker-compose.yml` maps them into the container via the `environment:` block with one line for every schema field (the `POSTGRES_*`, `AUTH_*`, `LDAP_*`, `OIDC_*`, `SUPERADMIN_*`, `INTERNAL_API_TOKEN`, `CORS_ORIGINS`, `NATS_URL`, `AI_*`, `ANTHROPIC_API_KEY`, and `LOG_LEVEL` passthroughs): `${KEY:-default}` with the schema's default where the schema has one, and `${KEY}` or `${KEY:-}` where it has none. For `AUTH_METHOD` and every `OIDC_*` key the config service's line equals auth's, in every compose file that sets one of them for either service, so the config page judges the values auth runs with. `services/config/tests/test_oidc_settings.py` pins both.
 
 ## Required
 
@@ -174,8 +174,9 @@ are consulted only when `AUTH_METHOD=oidc`, and incomplete
 or invalid values of them in that mode never stop auth from booting: auth logs one
 startup warning naming the variables (never their values), and single sign-on
 answers unavailable until they are fixed. The config page judges them the same way
-before it writes them: in every mode it refuses the three values that stop auth
-(and any value that is not text), and in OIDC mode a save that would leave single
+before it writes them: in every mode it refuses a value that stops auth, in any of
+four settings (`AUTH_METHOD`, `OIDC_ID_TOKEN_ALGORITHM`, and the two booleans), and an
+`OIDC_*` text setting whose value is not text, and in OIDC mode a save that would leave single
 sign-on unavailable, naming each setting, except that it cannot check
 `OIDC_CA_CERT`, a path in the auth container; its first-boot bootstrap copies an
 incomplete OIDC configuration, which auth starts with. Once a save through the page has

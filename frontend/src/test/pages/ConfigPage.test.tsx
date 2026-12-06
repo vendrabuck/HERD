@@ -18,6 +18,7 @@ import { server } from "../mocks/server";
 import { ConfigPage } from "@/pages/ConfigPage";
 import { useConfigStore } from "@/stores/configStore";
 import { TOAST_CLEARANCE_CLASS } from "@/lib/toastClearance";
+import { CONFIG_SAVE_REFUSED_TOAST } from "@/lib/errors";
 import {
   expectAuthorCredit,
   expectCreditStackedUnderCard,
@@ -615,8 +616,13 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
     });
     await waitFor(() => expect(panelHeading()).toBe(lastHeading(OLD_FINISHED)));
     await clickSaveAndRestart(opened.calls);
-    // The refusal names the setting, as Save shows it (OPS-CONFIG-35).
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("LOG_LEVEL is required"));
+    // The refusal names the setting above the buttons, as Save shows it (OPS-CONFIG-35).
+    await waitFor(() =>
+      expect(screen.getByTestId("save-refusal").textContent).toBe(
+        "Configuration not saved" + "LOG_LEVEL is required",
+      ),
+    );
+    expect(toastError).toHaveBeenCalledWith(CONFIG_SAVE_REFUSED_TOAST);
     expect(opened.calls.apply).toBe(0);
     // Nothing was applied, so the panel still says which earlier run it is.
     expect(panelHeading()).toBe(lastHeading(OLD_FINISHED));

@@ -16,7 +16,7 @@ vi.mock("react-hot-toast", () => ({
 import { server } from "../mocks/server";
 import { ConfigPage } from "@/pages/ConfigPage";
 import { useConfigStore } from "@/stores/configStore";
-import { configSaveRefusalText } from "@/lib/errors";
+import { CONFIG_SAVE_REFUSED_TOAST, configSaveRefusalText } from "@/lib/errors";
 
 // ADR 0016 phase 6 (issue #37): the config page renders the schema as it comes,
 // so the OIDC group and the oidc method appear with no page code of their own.
@@ -154,16 +154,94 @@ describe("ConfigPage OIDC settings (ADR 0016 phase 6)", () => {
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Configuration saved"));
   });
 
-  it("names every refused setting when the save is refused", async () => {
-    const errors = [
-      "OIDC_ISSUER must be an absolute https URL",
-      "OIDC_CLIENT_ID is required when AUTH_METHOD is oidc",
-    ];
-    openEditor({ AUTH_METHOD: "oidc" }, () =>
-      HttpResponse.json({ detail: { errors } }, { status: 422 }),
-    );
+  // Seven refused settings, as the config service words them: about 800 characters
+  // joined, too long to read in a toast's few seconds.
+  const SEVEN = [
+    "OIDC_ISSUER must be an absolute https URL (http when OIDC_REQUIRE_HTTPS is false) with a host, in printable ASCII, with no user name or password, no query or fragment, and no .. path segment when AUTH_METHOD is oidc",
+    "OIDC_CLIENT_ID is required when AUTH_METHOD is oidc",
+    "OIDC_CLIENT_SECRET is required when AUTH_METHOD is oidc",
+    "OIDC_REDIRECT_URI must be an absolute https URL (http when OIDC_REQUIRE_HTTPS is false) with a host, in printable ASCII, with no user name or password, no query or fragment, and no .. path segment, whose path ends in /oidc/callback and holds only letters, digits, and - . _ ~ / % when AUTH_METHOD is oidc",
+    "OIDC_SCOPES must include openid when AUTH_METHOD is oidc",
+    "OIDC_USERNAME_CLAIM is required when AUTH_METHOD is oidc",
+    "OIDC_EMAIL_CLAIM is required when AUTH_METHOD is oidc",
+  ];
+  const refusedWith = (errors: string[]) => () =>
+    HttpResponse.json({ detail: { errors } }, { status: 422 });
+  const refusal = () => screen.queryByTestId("save-refusal");
+
+  it("names every refused setting above the buttons, where it stays, when the save is refused", async () => {
+    openEditor({ AUTH_METHOD: "oidc" }, refusedWith(SEVEN));
     fireEvent.click(await screen.findByRole("button", { name: "Save" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(errors.join("; ")));
+    const shown = await screen.findByRole("alert");
+    expect(shown).toBe(refusal());
+    expect(shown.textContent).toBe("Configuration not saved" + SEVEN.join("; "));
+    for (const message of SEVEN) expect(shown.textContent).toContain(message);
+    // The text comes through as text, never markup.
+    expect(shown.querySelectorAll("p")).toHaveLength(2);
+    // It sits above the Save buttons, not over them.
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(shown.compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastError).toHaveBeenCalledWith(CONFIG_SAVE_REFUSED_TOAST);
+  });
+
+  it("renders a refusal that looks like markup as text", async () => {
+    const hostile = "OIDC_ISSUER <b>bold</b> <img src=x onerror=alert(1)>";
+    openEditor({ AUTH_METHOD: "oidc" }, refusedWith([hostile]));
+    fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+    const shown = await screen.findByRole("alert");
+    expect(shown.textContent).toBe("Configuration not saved" + hostile);
+    expect(shown.querySelector("b, img")).toBeNull();
+  });
+
+  it("clears the refusal when a setting is edited", async () => {
+    openEditor({ AUTH_METHOD: "oidc" }, refusedWith(SEVEN));
+    fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+    await screen.findByRole("alert");
+    fireEvent.change(control("Client ID"), { target: { value: "herd" } });
+    expect(refusal()).toBeNull();
+  });
+
+  it("clears the refusal on the next save, and shows the new one if that is refused too", async () => {
+    const answers = [refusedWith(SEVEN), refusedWith([SEVEN[1]]), saved];
+    openEditor({ AUTH_METHOD: "oidc" }, () => answers.shift()!());
+    const save = await screen.findByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    await waitFor(() => expect(refusal()?.textContent).toContain(SEVEN[0]));
+    fireEvent.click(save);
+    await waitFor(() => expect(refusal()?.textContent).toBe("Configuration not saved" + SEVEN[1]));
+    fireEvent.click(save);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Configuration saved"));
+    expect(refusal()).toBeNull();
+  });
+
+  it("clears the refusal when the next save fails another way, which a toast reports", async () => {
+    const answers = [
+      refusedWith(SEVEN),
+      () => HttpResponse.json({ detail: "Internal Server Error" }, { status: 500 }),
+    ];
+    openEditor({ AUTH_METHOD: "oidc" }, () => answers.shift()!());
+    const save = await screen.findByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    await screen.findByRole("alert");
+    fireEvent.click(save);
+    await waitFor(() => expect(toastError).toHaveBeenLastCalledWith("Internal Server Error"));
+    expect(refusal()).toBeNull();
+  });
+
+  it("clears the refusal when Save and Restart saves", async () => {
+    server.use(
+      http.post("/api/config/apply", () => HttpResponse.json({ restarted: ["auth"], errors: [] })),
+    );
+    const answers = [refusedWith(SEVEN), saved];
+    openEditor({ AUTH_METHOD: "oidc" }, () => answers.shift()!());
+    fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+    await screen.findByRole("alert");
+    fireEvent.click(screen.getByRole("button", { name: "Save and Restart" }));
+    await waitFor(() =>
+      expect(toastSuccess).toHaveBeenCalledWith("Configuration saved, restarting services..."),
+    );
+    expect(refusal()).toBeNull();
   });
 
   it("names the refused settings on Save and Restart too, and restarts nothing", async () => {
@@ -174,20 +252,30 @@ describe("ConfigPage OIDC settings (ADR 0016 phase 6)", () => {
         return HttpResponse.json({ restarted: [], errors: [] });
       }),
     );
-    openEditor({ AUTH_METHOD: "oidc" }, () =>
-      HttpResponse.json(
-        { detail: { errors: ["OIDC_SCOPES must include openid when AUTH_METHOD is oidc"] } },
-        { status: 422 },
-      ),
+    openEditor(
+      { AUTH_METHOD: "oidc" },
+      refusedWith(["OIDC_SCOPES must include openid when AUTH_METHOD is oidc"]),
     );
     fireEvent.click(await screen.findByRole("button", { name: "Save and Restart" }));
-    await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith(
-        "OIDC_SCOPES must include openid when AUTH_METHOD is oidc",
-      ),
+    const shown = await screen.findByRole("alert");
+    expect(shown.textContent).toBe(
+      "Configuration not saved" + "OIDC_SCOPES must include openid when AUTH_METHOD is oidc",
     );
+    expect(toastError).toHaveBeenCalledWith(CONFIG_SAVE_REFUSED_TOAST);
     expect(applied).toBe(0);
     expect(within(document.body).queryByTestId("restart-result")).toBeNull();
+  });
+
+  it("shows the config service's reason, and no form, when the read names a second spelling", async () => {
+    const detail =
+      "AUTH_METHOD is also in config.json as auth_method, which the services may read in its place; remove auth_method from the file by hand";
+    openEditor({}, saved);
+    server.use(
+      http.get("/api/config/settings", () => HttpResponse.json({ detail }, { status: 409 })),
+    );
+    const shown = await screen.findByRole("alert");
+    expect(shown.textContent).toContain(`Could not load the saved configuration. ${detail}`);
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
 });
 

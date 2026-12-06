@@ -24,6 +24,7 @@ from app.config_store import (
     load_config,
     load_env_values,
     save_config,
+    spelling_conflicts,
     verify_password,
 )
 from app.docker_ctl import IN_PROGRESS_ERROR, restart_services
@@ -212,10 +213,17 @@ async def get_settings(_session: dict = Depends(require_config_session)):
     # herd_common.config_loader.herd_settings_sources; keep the two in sync.
     # Only schema keys are shown, so the editor never sends back a key the save
     # refuses (issue #1109); a key placed in the file by hand stays there.
+    #
+    # A hand-placed key the services may read as a schema key's setting (a second
+    # spelling, OPS-CONFIG-35) is answered as a 409 naming it, not hidden: the
+    # editor would show the schema key's value while the services run with the
+    # other, and every save is refused until the key is removed.
+    saved = load_config()
+    conflicts = spelling_conflicts(saved)
+    if conflicts:
+        raise HTTPException(status.HTTP_409_CONFLICT, "; ".join(conflicts))
     merged = {
-        key: value
-        for key, value in {**load_env_values(), **load_config()}.items()
-        if key in SCHEMA_KEYS
+        key: value for key, value in {**load_env_values(), **saved}.items() if key in SCHEMA_KEYS
     }
     secret_keys = {f["key"] for f in CONFIG_SCHEMA if f.get("secret")}
     redacted = {}

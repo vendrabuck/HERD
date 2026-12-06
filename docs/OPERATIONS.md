@@ -373,9 +373,14 @@ unless `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN=true`. Use whichever of these you have
 - A superadmin API token minted earlier (`POST /api/auth/tokens` with `"role": "superadmin"`): `TOKEN=$(curl -sS -X POST "$GW/api/auth/tokens/exchange" -H 'Content-Type: application/json' -d '{"token": "<api token>"}' | jq -r .access_token)`
 - A superadmin session that is still signed in (its refresh token works in every mode).
 
-With none of them, set `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN=true` in `.env`, recreate
-auth, and use the first line. Set it back to `false` and recreate auth again when you
-are done; auth logs a WARNING at startup and at every such sign-in while it is on. An
+With none of them, set `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN=true` where the deployment
+keeps its OIDC settings: on the config page (OIDC group, Save and Restart) once a save
+there has made `config.json` outrank the environment, which is the case when the page
+switched the stack to OIDC mode, since the page saves every field it shows; otherwise in
+`.env`, then recreate auth. The config page has its own password, so it works while no
+one can sign in to HERD. Then use the first line. Set it back to `false` the same way
+when you are done; auth logs a WARNING at startup and at every such sign-in while it is
+on. An
 access token lasts `AUTH_ACCESS_TOKEN_EXPIRE_MINUTES` (default 30); fetch a new one the
 same way when it expires.
 

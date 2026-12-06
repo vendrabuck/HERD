@@ -648,6 +648,13 @@ export function configChangePasswordErrorText(err: unknown): string {
  * entry, in order, joined by "; ", so a save refused for several settings names
  * them all; null for any other failure, or a 422 with no such entry.
  */
+/**
+ * The toast for a refused config save: the page lists the refused settings
+ * themselves in its own alert above the Save buttons, where they stay readable
+ * until the next save or edit, so the toast only says that nothing was saved.
+ */
+export const CONFIG_SAVE_REFUSED_TOAST = "Configuration not saved; the reasons are above the Save buttons";
+
 export function configSaveRefusalText(err: unknown): string | null {
   const refused = structuredDetail<{ errors: unknown[] }>(err, 422, (d) =>
     Array.isArray(d.errors),

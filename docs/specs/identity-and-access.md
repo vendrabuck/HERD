@@ -2618,12 +2618,15 @@ skip list). Recovery: `POST /admin/federated-identities/rewrite-issuer` and
   and `OIDC_CLIENT_SECRET` as the group's one secret (a password input, answered as
   `********`, OPS-CONFIG-10 and OPS-CONFIG-11). A setting added to either side alone
   fails the comparison, which runs auth's own Settings in a subprocess. Compose passes
-  every schema key to the config service through an explicit `${KEY}` or `${KEY:-default}`
-  line whose default is the schema's, so its first-boot copy and its editor see the
-  OIDC values `.env` sets; `.env.example` and `docs/ENV_VARS.md` carry each key with that
-  default. \
+  every schema key to the config service through an explicit line: `${KEY:-default}`
+  with the schema's default where the schema has one, and `${KEY}` or `${KEY:-}` (both
+  pass an empty value) where it has none. In every compose file of the repository that
+  sets `AUTH_METHOD` or an `OIDC_*` key for the config service or auth, the config
+  service's line for each of those keys equals auth's. So the first-boot copy and the
+  editor see the values `.env` sets, and OPS-CONFIG-35 judges the values auth runs with;
+  `.env.example` and `docs/ENV_VARS.md` carry each OIDC key with the schema's default. \
   Enforced in: `services/config/app/config_schema.py` (`CONFIG_SCHEMA`); `docker-compose.yml` (`OIDC_ISSUER`, `OIDC_CLIENT_SECRET`, `OIDC_BREAK_GLASS_LOCAL_SUPERADMIN`) \
-  Pinned by: `services/config/tests/test_oidc_settings.py` (`test_the_schema_oidc_keys_are_exactly_auths_oidc_settings`, `test_auth_method_offers_exactly_auths_methods`, `test_each_oidc_field_has_auths_type_default_and_secret_marking`, `test_the_client_secret_is_the_one_secret_oidc_field`, `test_compose_passes_every_schema_key_to_the_config_service`, `test_env_example_and_env_vars_document_each_oidc_key_with_its_default`); `services/config/tests/test_oidc_settings_routes.py` (`test_the_schema_offers_oidc_and_the_oidc_group`, `test_every_secret_field_reads_back_masked`); `frontend/src/test/pages/ConfigPageOidc.test.tsx` (`offers oidc as a method and renders the OIDC group after LDAP's`, `renders the client secret as a password input that shows the mask, never a value`, `submits the chosen method, every OIDC value, the defaults, and the untouched mask`); `tests/e2e/test_config_playwright.py` (`test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_choice`)
+  Pinned by: `services/config/tests/test_oidc_settings.py` (`test_the_schema_oidc_keys_are_exactly_auths_oidc_settings`, `test_auth_method_offers_exactly_auths_methods`, `test_each_oidc_field_has_auths_type_default_and_secret_marking`, `test_the_client_secret_is_the_one_secret_oidc_field`, `test_compose_passes_every_schema_key_to_the_config_service`, `test_the_compose_default_check_refuses_each_wrong_shape`, `test_the_compose_scan_finds_the_base_file`, `test_compose_passes_the_config_service_auths_line_for_each_judged_key`, `test_the_sharing_check_refuses_a_line_that_differs_from_auths`, `test_env_example_and_env_vars_document_each_oidc_key_with_its_default`); `services/config/tests/test_oidc_settings_routes.py` (`test_the_schema_offers_oidc_and_the_oidc_group`, `test_every_secret_field_reads_back_masked`); `frontend/src/test/pages/ConfigPageOidc.test.tsx` (`offers oidc as a method and renders the OIDC group after LDAP's`, `renders the client secret as a password input that shows the mask, never a value`, `submits the chosen method, every OIDC value, the defaults, and the untouched mask`); `tests/e2e/test_config_playwright.py` (`test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_choice`)
 
 **Out of scope.** The live and stack-level tests (phase 5a's live service suite against
 the Dex lab; phase 5b's integration, load, and browser tests against a stack whose auth

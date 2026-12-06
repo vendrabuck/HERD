@@ -12,7 +12,7 @@ import logging
 import pytest
 from app import config_store
 from app.config_schema import CONFIG_SCHEMA
-from app.config_store import bootstrap_from_env, load_config
+from app.config_store import bootstrap_from_env, load_config, spelling_conflicts
 from app.main import app
 from httpx import ASGITransport, AsyncClient
 
@@ -216,6 +216,138 @@ async def test_a_config_file_from_before_the_oidc_group_still_loads_and_saves(cl
     resp = await client.put("/settings", json={"values": {**back, **BASE}})
     assert resp.status_code == 200, resp.text
     assert load_config() == old
+
+
+# --- a second spelling of a schema key in the file (OPS-CONFIG-35) ---
+
+# The services read config.json keys without case and the last one wins, and a save
+# writes the keys the page sent before the hand-placed ones it carries over. Each
+# shape: what sits in the file by hand, the schema key it shadows, and the value the
+# page would otherwise send and judge.
+SECOND_SPELLINGS = [
+    pytest.param({"oidc_require_https": "maybe"}, "OIDC_REQUIRE_HTTPS", id="stops-auth"),
+    pytest.param({"auth_method": "oidc"}, "AUTH_METHOD", id="page-local-auth-oidc"),
+    pytest.param({"Auth_Method": "ldap"}, "AUTH_METHOD", id="mixed-case"),
+    pytest.param({"SECRET_KEY": "x" * 48}, "AUTH_SECRET_KEY", id="renamed"),
+    pytest.param({"algorithm": "none"}, "AUTH_ALGORITHM", id="renamed-lowercase"),
+    # The Kelvin sign lowercases to k, as the services' str.lower reads it.
+    pytest.param(
+        {"ACCESS_TO\u212aEN_EXPIRE_MINUTES": 5},
+        "AUTH_ACCESS_TOKEN_EXPIRE_MINUTES",
+        id="kelvin-sign",
+    ),
+]
+LOCAL = {**BASE, "AUTH_METHOD": "local", "OIDC_REQUIRE_HTTPS": "true"}
+
+
+def _second_spelling_message(schema_key, file_key):
+    return (
+        f"{schema_key} is also in config.json as {file_key}, which the services may read "
+        f"in its place; remove {file_key} from the file by hand"
+    )
+
+
+@pytest.mark.parametrize(("hand", "schema_key"), SECOND_SPELLINGS)
+async def test_a_save_is_refused_while_the_file_holds_a_second_spelling(client, hand, schema_key):
+    with open(config_store.CONFIG_FILE, "w") as f:
+        json.dump({**LOCAL, **hand}, f)
+    before = _file_text()
+    resp = await client.put("/settings", json={"values": LOCAL})
+    [file_key] = hand
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": {"errors": [_second_spelling_message(schema_key, file_key)]}}
+    assert _file_text() == before
+    assert str(hand[file_key]) not in resp.text
+
+
+@pytest.mark.parametrize(("hand", "schema_key"), SECOND_SPELLINGS)
+async def test_the_editor_read_names_a_second_spelling_instead_of_hiding_it(
+    client, hand, schema_key
+):
+    with open(config_store.CONFIG_FILE, "w") as f:
+        json.dump({**LOCAL, **hand}, f)
+    resp = await client.get("/settings")
+    [file_key] = hand
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": _second_spelling_message(schema_key, file_key)}
+    assert str(hand[file_key]) not in resp.text
+
+
+async def test_every_second_spelling_is_named_in_the_files_order(client):
+    hand = {"oidc_require_https": "maybe", "MAX_REQUEST_BODY_BYTES": "65536", "auth_method": "x"}
+    with open(config_store.CONFIG_FILE, "w") as f:
+        json.dump({**LOCAL, **hand}, f)
+    expected = [
+        _second_spelling_message("OIDC_REQUIRE_HTTPS", "oidc_require_https"),
+        _second_spelling_message("AUTH_METHOD", "auth_method"),
+    ]
+    put = await client.put("/settings", json={"values": LOCAL})
+    assert put.json() == {"detail": {"errors": expected}}
+    get = await client.get("/settings")
+    assert get.json() == {"detail": "; ".join(expected)}
+
+
+async def test_removing_the_second_spelling_lets_the_read_and_the_save_through(client):
+    with open(config_store.CONFIG_FILE, "w") as f:
+        json.dump({**LOCAL, "auth_method": "oidc", "MAX_REQUEST_BODY_BYTES": "65536"}, f)
+    assert (await client.put("/settings", json={"values": LOCAL})).status_code == 422
+    with open(config_store.CONFIG_FILE, "w") as f:
+        json.dump({**LOCAL, "MAX_REQUEST_BODY_BYTES": "65536"}, f)
+    assert (await client.get("/settings")).status_code == 200
+    resp = await client.put("/settings", json={"values": LOCAL})
+    assert resp.status_code == 200, resp.text
+    assert load_config() == {**LOCAL, "MAX_REQUEST_BODY_BYTES": "65536"}
+
+
+def _case_variants(key):
+    return {key.lower(), key.title(), key.swapcase(), key[0] + key[1:].lower()} - {key}
+
+
+@pytest.mark.parametrize("field", CONFIG_SCHEMA, ids=lambda f: f["key"])
+def test_every_case_variant_of_every_schema_key_is_a_second_spelling(field):
+    key = field["key"]
+    for variant in _case_variants(key):
+        assert spelling_conflicts({key: "a", variant: "b"}) == [
+            _second_spelling_message(key, variant)
+        ], variant
+    assert spelling_conflicts({key: "a"}) == []
+
+
+@pytest.mark.parametrize(
+    ("schema_key", "renamed"),
+    [
+        ("AUTH_SECRET_KEY", "SECRET_KEY"),
+        ("AUTH_ALGORITHM", "ALGORITHM"),
+        ("AUTH_ACCESS_TOKEN_EXPIRE_MINUTES", "ACCESS_TOKEN_EXPIRE_MINUTES"),
+        ("AUTH_REFRESH_TOKEN_EXPIRE_DAYS", "REFRESH_TOKEN_EXPIRE_DAYS"),
+    ],
+)
+def test_the_name_the_services_rename_a_schema_key_to_is_a_second_spelling(schema_key, renamed):
+    for spelling in (renamed, renamed.lower(), renamed.title()):
+        assert spelling_conflicts({spelling: "v"}) == [
+            _second_spelling_message(schema_key, spelling)
+        ]
+
+
+def test_keys_that_name_no_schema_setting_are_no_second_spelling():
+    hand = {
+        "MAX_REQUEST_BODY_BYTES": "65536",
+        "database_url": "postgresql://x",
+        "AUTH_METHODS": "oidc",
+        "OIDC_ISSUER ": "https://x",
+        "oidc-issuer": "https://x",
+        "\ud800": "x",
+    }
+    assert spelling_conflicts(hand) == []
+
+
+def test_no_two_schema_keys_share_a_name():
+    # Otherwise a schema key would be a second spelling of another, unseen by the check.
+    owners = {}
+    for field in CONFIG_SCHEMA:
+        for name in config_store._setting_names(field["key"]):
+            owners.setdefault(name, set()).add(field["key"])
+    assert all(len(keys) == 1 for keys in owners.values()), owners
 
 
 # --- the first-boot bootstrap ---

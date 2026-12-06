@@ -126,7 +126,7 @@ while it is still due, so concurrent schedulers and replicas poll disjoint rows
 | POST | `/login` (config) | anyone with the config password, within the attempt limits | 200 | OPS-CONFIG-6, OPS-CONFIG-7, OPS-CONFIG-22 |
 | POST | `/change-password` (config) | config session | 200 | OPS-CONFIG-8 |
 | GET | `/schema` (config) | anyone | 200 | OPS-CONFIG-10 |
-| GET | `/settings` (config) | config session | 200 | OPS-CONFIG-10 |
+| GET | `/settings` (config) | config session | 200 | OPS-CONFIG-10, OPS-CONFIG-35 |
 | PUT | `/settings` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-11, OPS-CONFIG-12, OPS-CONFIG-23, OPS-CONFIG-31, OPS-CONFIG-35 |
 | POST | `/apply` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-13 to OPS-CONFIG-16, OPS-CONFIG-24, OPS-CONFIG-32 |
 | GET | `/apply/last` (config) | config session | 200 | OPS-CONFIG-32 |
@@ -575,7 +575,9 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   byte that is not UTF-8, nesting deeper than the parser allows, an integer over
   Python's digit limit, and a path that cannot be opened or is a directory (the middle
   three were a 500 on `/status`, login, save, and change-password before the issue
-  #1427 review). A file that parses but
+  #1427 review). Each read of such a file logs one ERROR naming the path and the
+  error's class only, never its text, which for a byte that is not UTF-8 quotes the
+  byte; the file is read as UTF-8 whatever the container's locale. A file that parses but
   holds no usable hash (not an object, the key missing, not a string, or a value bcrypt
   cannot read) denies every login the same way, with a 401 and one ERROR log naming the
   class only, never the value (before issue #1355 most of these were a 500). That ERROR
@@ -589,7 +591,7 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   store is unusable; the config service log names the cause` and leaves the file as it
   was (before issue #1427 it was a 500). \
   Enforced in: `services/config/app/config_store.py` (`load_auth`, `verify_password`, `ConfigAuthError`, `_check_password`, `UNUSABLE_HASH_MESSAGE`, `STORE_UNUSABLE_DETAIL`); `services/config/app/main.py` (`config_store_unusable`) \
-  Pinned by: `services/config/tests/test_config.py` (`test_verify_password_fails_closed`, `test_default_password_not_regenerated_on_corrupt`, `test_login_with_corrupt_auth_file`); `services/config/tests/test_config_passwords.py` (`test_an_unusable_auth_file_refuses_login_without_raising`, `test_login_against_an_unusable_auth_file_is_401_not_500`, `test_a_hostile_client_password_against_a_good_auth_file_never_blames_the_file`, `test_a_non_string_client_password_is_refused_by_the_schema_without_blaming_the_file`, `test_check_password_logs_nothing_for_a_hostile_password_and_a_good_hash`, `test_an_unusable_stored_hash_is_reported_exactly_once_whatever_the_password`, `test_a_change_password_that_is_refused_keeps_the_file_and_blames_nothing`, `test_a_hostile_password_never_matches_a_hash_of_the_empty_password`, `test_the_refused_set_is_the_non_strings_the_non_encodable_nul_and_empty`); `services/config/tests/test_config.py` (`test_load_auth_refuses_a_file_that_is_not_an_object`, `test_change_password_from_an_old_session_never_rewrites_an_unusable_file`, `test_load_auth_raises_config_auth_error`, `test_every_route_fails_closed_on_an_unreadable_auth_file`)
+  Pinned by: `services/config/tests/test_config.py` (`test_verify_password_fails_closed`, `test_default_password_not_regenerated_on_corrupt`, `test_login_with_corrupt_auth_file`); `services/config/tests/test_config_passwords.py` (`test_an_unusable_auth_file_refuses_login_without_raising`, `test_login_against_an_unusable_auth_file_is_401_not_500`, `test_a_hostile_client_password_against_a_good_auth_file_never_blames_the_file`, `test_a_non_string_client_password_is_refused_by_the_schema_without_blaming_the_file`, `test_check_password_logs_nothing_for_a_hostile_password_and_a_good_hash`, `test_an_unusable_stored_hash_is_reported_exactly_once_whatever_the_password`, `test_a_change_password_that_is_refused_keeps_the_file_and_blames_nothing`, `test_a_hostile_password_never_matches_a_hash_of_the_empty_password`, `test_the_refused_set_is_the_non_strings_the_non_encodable_nul_and_empty`); `services/config/tests/test_config.py` (`test_load_auth_refuses_a_file_that_is_not_an_object`, `test_change_password_from_an_old_session_never_rewrites_an_unusable_file`, `test_load_auth_raises_config_auth_error`, `test_load_auth_logs_the_error_class_and_nothing_from_the_file`, `test_an_undecodable_auth_file_is_logged_by_class_only`, `test_every_route_fails_closed_on_an_unreadable_auth_file`)
 - **OPS-CONFIG-8.** `POST /change-password` needs a session and a new password of 8 to 32
   characters, counted as code points, not bytes, and marks the password rotated. One
   character rule, `password_problem`, decides which strings can be a config password at
@@ -626,7 +628,8 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   A `config.json` that is not a JSON object, or that OPS-CONFIG-7 would call unreadable,
   is logged at WARNING and read as empty: the editor shows the environment's values and
   a save writes a new file (the non-UTF-8, too-deep, and over-long-integer cases were a
-  500 on `GET /settings` and `PUT /settings` before the issue #1427 review). \
+  500 on `GET /settings` and `PUT /settings` before the issue #1427 review). A file that
+  holds a second spelling of a schema key answers 409 instead (OPS-CONFIG-35). \
   Enforced in: `services/config/app/main.py` (`get_schema`, `get_settings`, `SCHEMA_KEYS`); `services/config/app/config_store.py` (`load_config`) \
   Pinned by: `services/config/tests/test_config.py` (`test_schema`, `test_get_settings_includes_env_values_when_no_file`, `test_get_settings_file_overrides_env`, `test_get_settings_redacts_env_secrets`, `test_settings_unauthenticated`, `test_get_settings_answers_schema_keys_only`, `test_get_settings_with_corrupt_config_file`, `test_load_config_ignores_it`, `test_the_settings_routes_treat_an_unreadable_config_file_as_corrupt`)
 - **OPS-CONFIG-11.** A secret field sent back as `********` keeps the file's value, else
@@ -927,7 +930,11 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   `OIDC_EMAIL_CLAIM` not blank; `OIDC_SCOPES` naming `openid`. Each refused setting
   is one message that starts with its key and never holds a value; a save answers 422
   `{"errors": [...]}` with them after OPS-CONFIG-23's and writes nothing, and the
-  bootstrap logs them and writes nothing. In local and LDAP modes the `OIDC_*` values
+  bootstrap logs them and writes nothing. The config page shows a refused save's
+  messages, joined by `; `, as text in an alert above its Save buttons, which stays
+  until the next edit or save, with a toast that says only that nothing was saved
+  (before issue #37's review the joined messages were the toast, gone after four
+  seconds). In local and LDAP modes the `OIDC_*` values
   are only type-checked, as auth only type-checks them. Two differences from auth, by
   decision: `OIDC_CA_CERT` names a path in the auth container, which the config service
   cannot see, so a path that is not a file there is reported only by auth's startup
@@ -941,9 +948,28 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   from the environment by OPS-CONFIG-11), so a later `.env` change to such a setting
   takes effect only where the saved value is blank. Before issue #37 the config service
   checked none of these values and its `AUTH_METHOD` dropdown offered only `local` and
-  `ldap`. \
-  Enforced in: `services/config/app/oidc_rules.py` (`setting_refusals`, `oidc_setting_errors`, `effective_values`, `load_refusals`, `usability_refusals`, `read_boolean`, `_absolute_url_ok`, `_redirect_uri_ok`, `DEFAULTS`); `services/config/app/config_store.py` (`save_config`, `bootstrap_from_env`) \
-  Pinned by: `services/config/tests/test_oidc_settings.py` (`test_the_rules_judge_exactly_auth_method_and_the_oidc_settings`, `test_the_save_refuses_exactly_what_auth_refuses`, `test_the_bootstrap_refuses_exactly_what_stops_auth_loading`, `test_the_table_reaches_every_verdict`, `test_only_the_ca_certificate_check_is_not_copied`, `test_no_message_holds_a_value`); `services/config/tests/test_oidc_settings_routes.py` (`test_a_complete_oidc_save_writes_every_value_and_reads_back_masked`, `test_a_masked_client_secret_keeps_the_saved_one`, `test_a_masked_client_secret_resolves_from_the_environment`, `test_a_masked_client_secret_with_no_source_is_refused_in_oidc_mode`, `test_an_incomplete_oidc_save_names_every_setting_and_writes_nothing`, `test_a_refused_setting_answer_never_holds_the_secret`, `test_local_and_ldap_saves_never_consult_the_oidc_settings`, `test_a_value_auth_cannot_start_with_is_refused_in_every_mode`, `test_a_blank_saved_value_is_judged_by_the_environment_value`, `test_a_config_file_from_before_the_oidc_group_still_loads_and_saves`, `test_bootstrap_copies_an_incomplete_oidc_configuration`, `test_bootstrap_copies_a_complete_oidc_configuration`, `test_bootstrap_with_a_value_auth_cannot_start_with_writes_nothing`); `frontend/src/test/pages/ConfigPageOidc.test.tsx` (`names every refused setting when the save is refused`, `names the refused settings on Save and Restart too, and restarts nothing`, `configSaveRefusalText (OPS-CONFIG-35)`); `frontend/src/test/pages/ConfigPage.test.tsx` (`fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel`, `fails with the generic text, and no apply, when the save fails without a refusal list`); `tests/e2e/test_config_playwright.py` (`test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_choice`)
+  `ldap`. Every service reads a `config.json` key without case, after renaming
+  `AUTH_SECRET_KEY`, `AUTH_ALGORITHM`, `AUTH_ACCESS_TOKEN_EXPIRE_MINUTES`, and
+  `AUTH_REFRESH_TOKEN_EXPIRE_DAYS` to `SECRET_KEY`, `ALGORITHM`,
+  `ACCESS_TOKEN_EXPIRE_MINUTES`, and `REFRESH_TOKEN_EXPIRE_DAYS` (Python's
+  `str.lower`, so a Kelvin sign reads as `k`), and the last key of a name wins; a save
+  writes the keys the page sent before the hand-placed keys it carries over
+  (OPS-CONFIG-12). So while the file holds a key outside the schema that equals a
+  schema key without case, or that one of those four renamed names matches without
+  case (a hand-placed `auth_method` or `SECRET_KEY`), a save answers 422 with one entry
+  per such key, alone and in the file's order, `<SCHEMA_KEY> is also in config.json as
+  <key>, which the services may read in its place; remove <key> from the file by hand`,
+  and writes nothing, and `GET /settings` answers 409 with those entries joined by `; `
+  as its `detail` instead of values the services may not run with (before issue #37's
+  review, a save then wrote the hand-placed key after the judged one, so a hand-placed
+  `"oidc_require_https": "maybe"` stopped auth and a hand-placed `"auth_method":
+  "oidc"` ran OIDC mode under a page that showed `local`). The key is refused by name,
+  whatever its value, a blank one included. The first-boot bootstrap writes only schema
+  keys, and only when there is no file, so it never meets one. A second spelling in the
+  environment's variable names is out of scope: compose passes the services only the
+  upper-case names. \
+  Enforced in: `services/config/app/oidc_rules.py` (`setting_refusals`, `oidc_setting_errors`, `effective_values`, `load_refusals`, `usability_refusals`, `read_boolean`, `_absolute_url_ok`, `_redirect_uri_ok`, `DEFAULTS`); `services/config/app/config_store.py` (`save_config`, `bootstrap_from_env`, `spelling_conflicts`, `SERVICE_KEY_RENAMES`); `services/config/app/main.py` (`get_settings`) \
+  Pinned by: `services/config/tests/test_oidc_settings.py` (`test_the_rules_judge_exactly_auth_method_and_the_oidc_settings`, `test_the_save_refuses_exactly_what_auth_refuses`, `test_the_bootstrap_refuses_exactly_what_stops_auth_loading`, `test_the_table_reaches_every_verdict`, `test_only_the_ca_certificate_check_is_not_copied`, `test_no_message_holds_a_value`, `test_auth_reads_a_second_spelling_in_place_of_the_key_and_the_save_names_it`, `test_the_renames_are_herd_commons_key_map`); `services/config/tests/test_oidc_settings_routes.py` (`test_a_save_is_refused_while_the_file_holds_a_second_spelling`, `test_the_editor_read_names_a_second_spelling_instead_of_hiding_it`, `test_every_second_spelling_is_named_in_the_files_order`, `test_removing_the_second_spelling_lets_the_read_and_the_save_through`, `test_every_case_variant_of_every_schema_key_is_a_second_spelling`, `test_the_name_the_services_rename_a_schema_key_to_is_a_second_spelling`, `test_keys_that_name_no_schema_setting_are_no_second_spelling`, `test_no_two_schema_keys_share_a_name`, `test_a_complete_oidc_save_writes_every_value_and_reads_back_masked`, `test_a_masked_client_secret_keeps_the_saved_one`, `test_a_masked_client_secret_resolves_from_the_environment`, `test_a_masked_client_secret_with_no_source_is_refused_in_oidc_mode`, `test_an_incomplete_oidc_save_names_every_setting_and_writes_nothing`, `test_a_refused_setting_answer_never_holds_the_secret`, `test_local_and_ldap_saves_never_consult_the_oidc_settings`, `test_a_value_auth_cannot_start_with_is_refused_in_every_mode`, `test_a_blank_saved_value_is_judged_by_the_environment_value`, `test_a_config_file_from_before_the_oidc_group_still_loads_and_saves`, `test_bootstrap_copies_an_incomplete_oidc_configuration`, `test_bootstrap_copies_a_complete_oidc_configuration`, `test_bootstrap_with_a_value_auth_cannot_start_with_writes_nothing`); `frontend/src/test/pages/ConfigPageOidc.test.tsx` (`names every refused setting above the buttons, where it stays, when the save is refused`, `renders a refusal that looks like markup as text`, `clears the refusal when a setting is edited`, `clears the refusal on the next save, and shows the new one if that is refused too`, `clears the refusal when the next save fails another way, which a toast reports`, `clears the refusal when Save and Restart saves`, `names the refused settings on Save and Restart too, and restarts nothing`, `shows the config service's reason, and no form, when the read names a second spelling`, `configSaveRefusalText (OPS-CONFIG-35)`); `frontend/src/test/pages/ConfigPage.test.tsx` (`fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel`, `fails with the generic text, and no apply, when the save fails without a refusal list`); `tests/e2e/test_config_playwright.py` (`test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_choice`)
 
 **Out of scope.** The superadmin seed that reads `SUPERADMIN_*` (`identity-and-access.md`,
 IAM-BOOT-1 to IAM-BOOT-5); the meaning of each field (each area's Configuration section).
@@ -2741,6 +2767,8 @@ IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 | 422 | `{"errors": ["Unknown settings: <KEY>, ..."]}` | a config save naming a key outside `CONFIG_SCHEMA` | OPS-CONFIG-12 |
 | 422 | `{"errors": ["AUTH_SECRET_KEY is unset, blank, or still a placeholder; ...", "AUTH_ALGORITHM must be one of HS256, HS384, HS512"]}` (either or both) | a config save with a missing, blank, or placeholder `AUTH_SECRET_KEY`, or a set `AUTH_ALGORITHM` outside the three | OPS-CONFIG-23 |
 | 422 | `{"errors": ["AUTH_METHOD must be one of local, ldap, oidc", "OIDC_ISSUER must be ...", ...]}` | a config save with an `AUTH_METHOD` or `OIDC_*` value auth's settings refuse to load, or, in OIDC mode, an OIDC setting auth would leave single sign-on unavailable for | OPS-CONFIG-35 |
+| 422 | `{"errors": ["<SCHEMA_KEY> is also in config.json as <key>, which the services may read in its place; remove <key> from the file by hand", ...]}` | a config save while `config.json` holds a key outside the schema that the services may read as a schema key's setting | OPS-CONFIG-35 |
+| 409 | the same entries joined by `; ` | a config `GET /settings` while `config.json` holds such a key | OPS-CONFIG-10, OPS-CONFIG-35 |
 | 400 | `No configuration to apply` | config apply with no `config.json` | OPS-CONFIG-15 |
 | 200 | `{"restarted": [...], "errors": [...]}` | config apply; failures are entries in `errors` | OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-24 |
 | 503 | `The config data directory is not writable; the config service log names the one-time fix` | a config write (login's first auth file, change-password, save) the data directory refuses | OPS-CONFIG-29 |

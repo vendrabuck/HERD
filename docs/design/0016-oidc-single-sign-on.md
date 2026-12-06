@@ -1478,8 +1478,14 @@ the first draft left recovery outside v1 (D4).
   Settings in a subprocess and pins the schema's keys, types, defaults, and secret
   marking, and the copy's verdict on a table of values, equal to auth's (IAM-OIDC-41).
   The config page also names the refused settings on Save and Restart, which had shown
-  only `Failed to save or restart` for any refused save. `README.md` lists the third
-  method.
+  only `Failed to save or restart` for any refused save, and shows a refusal above the
+  Save buttons until the next edit or save rather than in a toast. A save is also
+  refused, and the editor's read answers 409, while `config.json` holds a hand-placed
+  key that the services may read in place of a schema key (a different case, or the
+  name a key is renamed to), since such a key would decide what auth runs with.
+  `docs/ADMIN_HANDBOOK.md`'s walk-through has the operator arrange a superadmin path
+  (break-glass on, or a superadmin API token minted in local mode) before the save
+  that switches to OIDC mode. `README.md` lists the third method.
 
 ### Parallel work
 

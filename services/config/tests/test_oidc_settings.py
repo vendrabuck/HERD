@@ -19,6 +19,7 @@ row equal to auth's, apart from the one check it cannot make (OIDC_CA_CERT names
 file inside auth's container).
 """
 
+import ast
 import json
 import os
 import re
@@ -29,13 +30,14 @@ from pathlib import Path
 
 import pytest
 import yaml
-from app import oidc_rules
+from app import config_store, oidc_rules
 from app.config_schema import CONFIG_SCHEMA
 
 SERVICES_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = SERVICES_DIR.parent
 AUTH_DIR = SERVICES_DIR / "auth"
 AUTH_CONFIG_PY = AUTH_DIR / "app" / "config.py"
+HERD_COMMON_LOADER = SERVICES_DIR / "common" / "herd_common" / "config_loader.py"
 
 SCHEMA = {f["key"]: f for f in CONFIG_SCHEMA}
 SCHEMA_OIDC_KEYS = [f["key"] for f in CONFIG_SCHEMA if f["key"].startswith("OIDC_")]
@@ -81,7 +83,14 @@ for row in request["rows"]:
         verdicts.append({"load": refused, "problems": []})
     else:
         problems = oidc_configuration_problems(loaded) if loaded.auth_method == "oidc" else []
-        verdicts.append({"load": [], "problems": problems})
+        verdicts.append(
+            {
+                "load": [],
+                "problems": problems,
+                "method": loaded.auth_method,
+                "access_minutes": loaded.access_token_expire_minutes,
+            }
+        )
     for key in row["env"]:
         del os.environ[key]
 print(json.dumps({"fields": fields, "verdicts": verdicts}))
@@ -169,6 +178,12 @@ _URLS = [
     "",
     "   ",
 ]
+# The edges of the printable-ASCII rule (0x20 < ord(ch) < 0x7F, ASCII only): each
+# character on either side of each bound, and the two controls a URL parser strips or
+# stops at, in the path and in the host. "!" and "~" are inside; the rest are out.
+_EDGE_CHARACTERS = ["\x00", "\t", "\x1f", " ", "!", "~", "\x7f", "\x80"]
+_URLS += [f"https://idp.example.com/a{ch}b" for ch in _EDGE_CHARACTERS]
+_URLS += [f"https://idp{ch}.example.com/x" for ch in _EDGE_CHARACTERS]
 _REDIRECTS = [
     "https://herd.example.com/api/auth/oidc/callback",
     "https://herd.example.com/oidc/callback",
@@ -183,6 +198,8 @@ _REDIRECTS = [
     "http://herd.example.com/api/auth/oidc/callback",
     "https://herd.example.com/api/auth/oidc/callback?x",
     "https://herd.example.com/api/../oidc/callback",
+    # The path rule refuses every edge character in the path, so the host carries them.
+    *[f"https://herd{ch}.example.com/api/auth/oidc/callback" for ch in _EDGE_CHARACTERS],
 ] + _URLS
 
 VALUE_TABLE = (
@@ -289,10 +306,9 @@ VALUE_TABLE = (
 )
 
 
-@pytest.fixture(scope="module")
-def auth_report():
+def _run_auth(rows):
     with tempfile.TemporaryDirectory() as tmp:
-        request = {"config_file": os.path.join(tmp, "config.json"), "rows": VALUE_TABLE}
+        request = {"config_file": os.path.join(tmp, "config.json"), "rows": rows}
         result = subprocess.run(
             [sys.executable, "-c", _AUTH_SCRIPT],
             cwd=AUTH_DIR,
@@ -303,6 +319,11 @@ def auth_report():
         )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.fixture(scope="module")
+def auth_report():
+    return _run_auth(VALUE_TABLE)
 
 
 # --- the schema offers exactly what auth reads ---
@@ -413,28 +434,227 @@ def test_no_message_holds_a_value():
         assert "client-secret-value" not in message
 
 
+# --- auth reads a second spelling of a key (OPS-CONFIG-35) ---
+
+# A config.json written by a save: the page's keys, then a hand-placed key that
+# differs only in case or is the name auth renames a key to. Each row: the file, and
+# what auth does with it, which differs from what the page showed and judged.
+SECOND_SPELLING_ROWS = [
+    ({"AUTH_METHOD": "local", "auth_method": "oidc"}, {"method": "oidc"}),
+    ({"AUTH_METHOD": "local", "Auth_Method": "ldap"}, {"method": "ldap"}),
+    (
+        {"AUTH_METHOD": "local", "OIDC_REQUIRE_HTTPS": "true", "oidc_require_https": "maybe"},
+        {"load": ["OIDC_REQUIRE_HTTPS"]},
+    ),
+    ({"AUTH_ACCESS_TOKEN_EXPIRE_MINUTES": 30, "ACCESS_TOKEN_EXPIRE_MINUTES": 5}, {"minutes": 5}),
+    # The Kelvin sign lowercases to k.
+    (
+        {"AUTH_ACCESS_TOKEN_EXPIRE_MINUTES": 30, "access_to\u212aen_expire_minutes": 7},
+        {"minutes": 7},
+    ),
+]
+
+
+def test_auth_reads_a_second_spelling_in_place_of_the_key_and_the_save_names_it():
+    """The premise of the save's refusal, shown on auth's own Settings: the last key of
+    a name wins without case and after the renames, so the page's value is not the
+    one auth runs with. spelling_conflicts names each of these files."""
+    report = _run_auth([{"file": file, "env": {}} for file, _ in SECOND_SPELLING_ROWS])
+    for (file, expected), verdict in zip(SECOND_SPELLING_ROWS, report["verdicts"], strict=True):
+        if "load" in expected:
+            assert verdict["load"] == expected["load"], file
+        else:
+            assert verdict["load"] == [], (file, verdict)
+            if "method" in expected:
+                assert verdict["method"] == expected["method"], file
+            if "minutes" in expected:
+                assert verdict["access_minutes"] == expected["minutes"], file
+        assert len(config_store.spelling_conflicts(file)) == 1, file
+
+
+def test_the_renames_are_herd_commons_key_map():
+    """config_store.SERVICE_KEY_RENAMES is a copy of herd_common's _KEY_MAP (this
+    service imports no herd_common); read from the source so the copy cannot drift."""
+    tree = ast.parse(HERD_COMMON_LOADER.read_text())
+    [node] = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.Assign)
+        and any(getattr(t, "id", None) == "_KEY_MAP" for t in n.targets)
+    ]
+    assert ast.literal_eval(node.value) == config_store.SERVICE_KEY_RENAMES
+
+
 # --- compose and the documents carry every key ---
+
+
+def _environment(service: dict | None) -> dict:
+    """A compose service's environment as a mapping, from either of compose's forms."""
+    environment = (service or {}).get("environment") or {}
+    if isinstance(environment, list):
+        pairs = (entry.split("=", 1) if "=" in entry else (entry, None) for entry in environment)
+        environment = dict(pairs)
+    return environment
 
 
 def _config_environment() -> dict:
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
-    return compose["services"]["config"]["environment"]
+    return _environment(compose["services"]["config"])
 
 
 _WIRED = re.compile(r"^\$\{(?P<var>[A-Z0-9_]+)(?::-(?P<default>[^$]*))?\}$")
+
+
+def compose_default_problem(key: str, line: object) -> str | None:
+    """Why the config service's compose line for `key` is not `${KEY}` or
+    `${KEY:-default}` with the schema's default, or None when it is.
+
+    Compose passes an empty string for an unset variable with no default, so `${KEY}`
+    and `${KEY:-}` both pass an empty value: either is right exactly when the schema
+    has no default, and `${KEY:-default}` with the schema's default is the only right
+    line when it has one. A missing default where the schema has one would hand the
+    first-boot copy and the editor an empty value while the other services run with
+    their own default; a default the schema lacks would show the page a value the
+    schema says is unset.
+    """
+    if not isinstance(line, str):
+        return f"{key} has no line in the config service's environment"
+    match = _WIRED.match(line)
+    if not (match and match["var"] == key):
+        return f"{key}: {line!r} is not ${{{key}}} or ${{{key}:-...}}"
+    schema_default = SCHEMA[key].get("default")
+    expected = "" if schema_default is None else str(schema_default)
+    if (match["default"] or "") != expected:
+        return f"{key}: compose passes default {match['default']!r}, the schema's is {expected!r}"
+    return None
 
 
 @pytest.mark.parametrize("key", list(SCHEMA))
 def test_compose_passes_every_schema_key_to_the_config_service(key):
     """bootstrap_from_env and GET /settings read a key only from the config
     container's environment, which compose fills only through an explicit line."""
-    value = _config_environment().get(key)
-    assert isinstance(value, str), f"{key} has no line in the config service's environment"
-    match = _WIRED.match(value)
-    assert match and match["var"] == key, f"{key}: {value!r} is not ${{{key}}} or ${{{key}:-...}}"
-    default = SCHEMA[key].get("default")
-    if match["default"] is not None and default is not None:
-        assert match["default"] == str(default), key
+    assert compose_default_problem(key, _config_environment().get(key)) is None
+
+
+@pytest.mark.parametrize(
+    ("key", "line", "wrong"),
+    [
+        ("OIDC_REQUIRE_HTTPS", "${OIDC_REQUIRE_HTTPS:-true}", False),
+        ("OIDC_REQUIRE_HTTPS", "${OIDC_REQUIRE_HTTPS}", True),
+        ("OIDC_REQUIRE_HTTPS", "${OIDC_REQUIRE_HTTPS:-}", True),
+        ("OIDC_REQUIRE_HTTPS", "${OIDC_REQUIRE_HTTPS:-false}", True),
+        ("OIDC_ISSUER", "${OIDC_ISSUER:-}", False),
+        ("OIDC_ISSUER", "${OIDC_ISSUER}", False),
+        ("OIDC_ISSUER", "${OIDC_ISSUER:-https://idp.example.com}", True),
+        ("AUTH_ACCESS_TOKEN_EXPIRE_MINUTES", "${AUTH_ACCESS_TOKEN_EXPIRE_MINUTES:-30}", False),
+        ("AUTH_ACCESS_TOKEN_EXPIRE_MINUTES", "${AUTH_ACCESS_TOKEN_EXPIRE_MINUTES}", True),
+        ("OIDC_ISSUER", "${OIDC_CLIENT_ID:-}", True),
+        ("OIDC_ISSUER", "https://idp.example.com", True),
+        ("OIDC_ISSUER", None, True),
+    ],
+)
+def test_the_compose_default_check_refuses_each_wrong_shape(key, line, wrong):
+    assert (compose_default_problem(key, line) is not None) is wrong
+
+
+# The keys whose value the config service judges for auth (OPS-CONFIG-35): its
+# verdict holds only when compose hands both containers the same line for each.
+SHARED_WITH_AUTH = ["AUTH_METHOD", *SCHEMA_OIDC_KEYS]
+_COMPOSE_NAME = re.compile(r"(docker-)?compose[\w.-]*\.ya?ml")
+
+
+def _compose_files() -> list[Path]:
+    """Every compose file of the repo, found as tests/unit/test_image_pins.py's
+    compose_files finds them: the tracked files when git can list them, else a walk
+    that skips dot directories and node_modules."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "-z"], capture_output=True, check=True
+        ).stdout.decode()
+        paths = [REPO_ROOT / p for p in sorted(out.split("\0")) if p]
+    except (OSError, subprocess.CalledProcessError):
+        paths = []
+        for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d != "node_modules"
+            )
+            paths += [Path(dirpath) / name for name in sorted(filenames)]
+    return [p for p in paths if _COMPOSE_NAME.fullmatch(p.name) and p.is_file()]
+
+
+def auth_sharing_problems(compose: dict) -> list[str]:
+    """The keys of SHARED_WITH_AUTH whose config line differs from auth's in one
+    compose file, where either service's environment sets any of them."""
+    services = (compose or {}).get("services") or {}
+    config_env = _environment(services.get("config"))
+    auth_env = _environment(services.get("auth"))
+    if not any(k in config_env or k in auth_env for k in SHARED_WITH_AUTH):
+        return []
+    return [
+        f"{key}: config {config_env.get(key)!r}, auth {auth_env.get(key)!r}"
+        for key in SHARED_WITH_AUTH
+        if config_env.get(key) != auth_env.get(key)
+    ]
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """SafeLoader that reads compose's merge tags (`!override`, `!reset`) as their
+    plain values, as tests/unit/test_compose_ports.py's loader does."""
+
+
+def _construct_merge_tag(loader: yaml.SafeLoader, node: yaml.Node):
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    return None if node.tag == "!reset" else loader.construct_scalar(node)
+
+
+for _tag in ("!override", "!reset"):
+    _ComposeLoader.add_constructor(_tag, _construct_merge_tag)
+
+
+def _files_sharing_with_auth() -> dict[str, dict]:
+    found = {}
+    for path in _compose_files():
+        compose = yaml.load(path.read_text(), Loader=_ComposeLoader)
+        services = (compose or {}).get("services") or {} if isinstance(compose, dict) else {}
+        envs = [_environment(services.get(name)) for name in ("config", "auth")]
+        if any(k in env for env in envs for k in SHARED_WITH_AUTH):
+            found[str(path.relative_to(REPO_ROOT))] = compose
+    return found
+
+
+def test_the_compose_scan_finds_the_base_file():
+    assert "docker-compose.yml" in _files_sharing_with_auth()
+
+
+@pytest.mark.parametrize("name", sorted(_files_sharing_with_auth()))
+def test_compose_passes_the_config_service_auths_line_for_each_judged_key(name):
+    """OPS-CONFIG-35 judges the value auth will run with from the config container's
+    own environment: in every compose file that sets AUTH_METHOD or an OIDC_* key
+    for either service, the two lines are equal, key by key."""
+    assert auth_sharing_problems(_files_sharing_with_auth()[name]) == []
+
+
+def test_the_sharing_check_refuses_a_line_that_differs_from_auths():
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+    assert auth_sharing_problems(compose) == []
+    for key in SHARED_WITH_AUTH:
+        for service, line in (
+            ("config", f"${{{key}:-other}}"),
+            ("auth", f"${{{key}:-other}}"),
+            ("config", None),
+        ):
+            edited = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+            env = edited["services"][service]["environment"]
+            if line is None:
+                del env[key]
+            else:
+                env[key] = line
+            assert auth_sharing_problems(edited) != [], (key, service, line)
+    # An override that sets a key for auth alone differs from config's absent line.
+    assert auth_sharing_problems({"services": {"auth": {"environment": ["AUTH_METHOD=oidc"]}}})
 
 
 @pytest.mark.parametrize("key", SCHEMA_OIDC_KEYS)
