@@ -34,6 +34,9 @@ from .seed_fake_stack import FakeStack
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PASSWORDS = REPO_ROOT / "services" / "auth" / "app" / "services" / "passwords.py"
 HOLD_SECONDS = 10
+# How long a test holds one request for another that, when the code is right,
+# never comes; the test passes after it either way.
+HOLD_SHORT = 1
 
 
 def _pool_threads() -> list[threading.Thread]:
@@ -288,8 +291,23 @@ def test_the_pooled_path_creates_exactly_what_the_serial_path_creates():
 
 
 def test_every_admin_is_created_before_every_user():
-    """Auth lists accounts oldest first; the admins stay ahead of the users."""
+    """Auth lists accounts oldest first; the admins stay ahead of the users.
+
+    The last admin's registration is held until the first user's arrives, or for
+    HOLD_SHORT seconds when it never does: a pool that let a user start before the
+    last admin ended would register that user first."""
     stack = FakeStack()
+    first_user_seen = threading.Event()
+
+    def hold_the_last_admin(request: httpx.Request):
+        if request.url.path.endswith("/auth/register"):
+            if b'"user1"' in request.content:
+                first_user_seen.set()
+            elif b'"admin10"' in request.content:
+                first_user_seen.wait(HOLD_SHORT)
+        return None
+
+    stack.on_request = hold_the_last_admin
     create_users(stack.client(), _specs(10, 40), workers=USER_POOL_SIZE)
     order = [name for name in stack.users if name != "admin"]
     assert {n for n in order[:10]} == {f"admin{i}" for i in range(1, 11)}

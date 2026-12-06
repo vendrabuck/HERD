@@ -147,6 +147,28 @@ def test_a_failed_registration_fails_the_run_with_the_route_and_status():
     assert not _seed_threads()
 
 
+def test_a_failed_user_pool_stops_the_run_at_the_next_phase():
+    """The drivers phase is held until the pool has failed and its thread ended;
+    the run must then stop at the next phase, not carry on through the inventory
+    phases and fail only when it waits for the users."""
+    stack = FakeStack()
+    stack.fail_on = ("POST", "/auth/register", 3, 500)
+
+    def hold_drivers_until_the_pool_ends(request):
+        if request.url.path.endswith("/inventory/drivers") and request.method == "POST":
+            for _ in range(500):
+                if "seed-users" not in _seed_threads():
+                    break
+                threading.Event().wait(0.01)
+        return None
+
+    stack.on_request = hold_drivers_until_the_pool_ends
+    with pytest.raises(SeedRequestError):
+        cli.run_full(stack.client())
+    assert stack.drivers, "the drivers phase never ran"
+    assert not stack.templates, "the run went on to the templates after the pool failed"
+
+
 def test_a_failure_in_the_main_phases_stops_the_user_pool(monkeypatch):
     """Registrations are held until the main thread fails, so the pool is still
     working when run_full cancels it: it must stop, not finish the 1,050."""
