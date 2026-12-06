@@ -102,11 +102,6 @@ def refuse_nul_deep(value: Any) -> Any:
 # character is refused with one 422 item of type `text_holds_nul`.
 ColumnText = Annotated[str, AfterValidator(refuse_nul)]
 
-# The refusers the walk knows: a string refuser counts only on a `str`, a deep one on
-# any type (see `_metadata_refuses`).
-STRING_REFUSERS: frozenset[Callable[..., Any]] = frozenset({refuse_nul})
-DEEP_REFUSERS: frozenset[Callable[..., Any]] = frozenset({refuse_nul_deep})
-
 
 @dataclass(frozen=True)
 class TextField:
@@ -153,10 +148,9 @@ _PARSED_TYPES = (
 )
 
 
-@dataclass(frozen=True)
-class _Refusers:
-    string: frozenset[Callable[..., Any]]
-    deep: frozenset[Callable[..., Any]]
+# The string refusers a walk counts: `refuse_nul` and a service's own copies of it.
+# `refuse_nul_deep` is the one deep refuser.
+_Refusers = frozenset[Callable[..., Any]]
 
 
 def _metadata_refuses(metadata: Iterable[Any], annotated: Any, refusers: _Refusers) -> bool:
@@ -178,7 +172,7 @@ def _metadata_refuses(metadata: Iterable[Any], annotated: Any, refusers: _Refuse
     for item in metadata:
         if not isinstance(item, AfterValidator):
             continue
-        if item.func in refusers.deep or (on_str and item.func in refusers.string):
+        if item.func is refuse_nul_deep or (on_str and item.func in refusers):
             return True
     return False
 
@@ -217,23 +211,18 @@ def _walk(
     if isinstance(annotation, type) and issubclass(annotation, str):
         _record(found, key, "str", refused)
         return
-    if origin is not None:
-        container = origin if isinstance(origin, type) else None
-        if container is not None and issubclass(container, Mapping):
-            key_type, value_type = (args + (Any, Any))[:2] if args else (Any, Any)
-            _walk(key_type, f"{key}{{key}}", refused, refusers, found, seen_models)
-            _walk(value_type, f"{key}{{value}}", refused, refusers, found, seen_models)
-            return
-        if container is not None and issubclass(container, (list, tuple, set, frozenset)):
-            for arg in args or (Any,):
-                if arg is Ellipsis:
-                    continue
+    if isinstance(origin, type) and issubclass(origin, Mapping):
+        key_type, value_type = (args + (Any, Any))[:2]
+        _walk(key_type, f"{key}{{key}}", refused, refusers, found, seen_models)
+        _walk(value_type, f"{key}{{value}}", refused, refusers, found, seen_models)
+        return
+    if isinstance(origin, type) and issubclass(origin, Iterable):
+        # A list, set, tuple (`tuple[str, ...]` names its element type once), or any
+        # other iterable: its elements are its leaves.
+        for arg in args or (Any,):
+            if arg is not Ellipsis:
                 _walk(arg, f"{key}[]", refused, refusers, found, seen_models)
-            return
-        if container is not None and issubclass(container, Iterable):
-            for arg in args or (Any,):
-                _walk(arg, f"{key}[]", refused, refusers, found, seen_models)
-            return
+        return
     if annotation in (dict, list, tuple, set, frozenset):
         _record(found, key, "any", refused)
         return
@@ -328,7 +317,7 @@ def request_text_fields(
     """
     from fastapi.routing import APIRoute, iter_route_contexts
 
-    all_refusers = _Refusers(string=STRING_REFUSERS | frozenset(refusers), deep=DEEP_REFUSERS)
+    all_refusers = frozenset({refuse_nul, *refusers})
     leaves: dict[str, tuple[str, bool]] = {}
     routes: dict[str, set[str]] = {}
     # The same walk the OpenAPI generator takes: a route of an included router
