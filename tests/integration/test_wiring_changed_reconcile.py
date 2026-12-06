@@ -52,8 +52,19 @@ import pytest
 
 from ._device_teardown import delete_device_checked
 from ._nats_helpers import fetch_events_for_reservation, probe_nats, publish_raw
+from ._stale_writer import (
+    ARMED_LOGIN_PROOF_SECONDS,
+    GIVE_UP,
+    STALE_REFIRE_WINDOW,
+    WINNER_REFIRE_WINDOW,
+    Timeline,
+    format_runs,
+    retry_answer_text,
+    run_winner,
+    watch_for_armed_login,
+)
 from ._topology_teardown import delete_topology_checked
-from ._wiring_retry import matching_retry_rows, poll_wiring_retry
+from ._wiring_retry import poll_wiring_retry
 from .conftest import _psql
 
 pytestmark = pytest.mark.asyncio
@@ -260,10 +271,16 @@ async def _wiring_status(client, reservation_id: str) -> dict:
     return resp.json()
 
 
-async def _poll_wiring_conn(client, reservation_id: str, predicate, *, timeout: float = 15.0):
+async def _poll_wiring_conn(
+    client, reservation_id: str, predicate, *, timeout: float = 15.0, record=None
+):
+    """The first connection `predicate` accepts on a wiring-status read, or None on
+    timeout; `record(status)`, when given, sees every read first."""
     deadline = asyncio.get_event_loop().time() + timeout
     while asyncio.get_event_loop().time() < deadline:
         status = await _wiring_status(client, reservation_id)
+        if record is not None:
+            record(status)
         for conn in status.get("connections", []):
             if predicate(conn):
                 return conn
@@ -315,11 +332,11 @@ async def _poll_active(client, reservation_id: str, *, timeout: float = 12.0) ->
 _TERMINAL_RUN_STATUSES = {"SUCCESS", "FAILED"}
 
 
-async def _find_in_flight_run(
+async def _in_flight_runs(
     client, reservation_id: str, device_id: str, action: str | None = None
-) -> dict | None:
-    """Most recent execution run for (reservation, device) that has not yet reached a
-    terminal status, optionally restricted to a single `action`, or None.
+) -> list[dict]:
+    """Every execution run for (reservation, device) that has not yet reached a
+    terminal status, newest first, optionally restricted to a single `action`.
 
     GET /execution/runs has no `action` filter, so it is applied client-side,
     mirroring `_count_success_runs` above. "In flight" means not yet SUCCESS/FAILED,
@@ -329,43 +346,38 @@ async def _find_in_flight_run(
     returns; there is no separate RUNNING marker on this path (unlike
     execution_service.run_driver_action's ad-hoc driver-execute path, which does set
     RUNNING). Checking "not terminal" rather than hardcoding PENDING keeps this
-    honest if that ever changes.
+    honest if that ever changes. A non-200 answer reads as no run.
     """
     resp = await client.get(
         "/execution/runs",
         params={"reservation_id": reservation_id, "device_id": device_id, "limit": 50},
     )
     if resp.status_code != 200:
-        return None
-    for run in resp.json().get("items", []):
-        if run["status"] in _TERMINAL_RUN_STATUSES:
-            continue
-        if action is not None and run["action"] != action:
-            continue
-        return run
-    return None
+        return []
+    return [
+        run
+        for run in resp.json().get("items", [])
+        if run["status"] not in _TERMINAL_RUN_STATUSES
+        and (action is None or run["action"] == action)
+    ]
 
 
-# Issue #1238: how long after the first stale-writer retry a re-fire may still be
-# sent. It covers one claim window of a background tick that fetched the switch
-# before the arming PUT: an instant login, then three fast failing connect_ports
-# attempts. In the 600-run soak of 2026-11-09 that claim was released 0.25 to 0.6 s
-# after the manual retry answered, so 10 s is wide margin, not a measured bound.
-_STALE_REFIRE_WINDOW = 10.0
-# The answer `_stale_retry_answer` gives for a call that drove nothing because
-# another channel held the row's claim (issue #817).
-_IN_PROGRESS_ANSWER = "200 in_progress"
+async def _find_in_flight_run(
+    client, reservation_id: str, device_id: str, action: str | None = None
+) -> dict | None:
+    """The most recent run `_in_flight_runs` lists, or None."""
+    runs = await _in_flight_runs(client, reservation_id, device_id, action)
+    return runs[0] if runs else None
 
 
 def _stale_retry_answer(task: asyncio.Task, row_id: str) -> str:
     """One stale-writer retry call's answer for one ledger row, as short text.
 
     "pending" while the POST has not answered, "cancelled", "raised <class>", or
-    "<HTTP status> <outcomes>", where the outcomes are those the retry answer reports
-    for the row with id `row_id`, comma-joined, or "-" when the answer does not name
-    the row (any non-200 answer included). The re-fire decision and the canary's
-    failure message both read this one function, so the message shows exactly what
-    the decision saw.
+    `_stale_writer.retry_answer_text` of the answer ("<HTTP status> <outcomes>", the
+    outcomes the answer reports for the row with id `row_id`, or "-"). The re-fire
+    decision, the timeline, and the failure messages all read this one function, so
+    a message shows exactly what the decision saw.
     """
     if not task.done():
         return "pending"
@@ -376,11 +388,28 @@ def _stale_retry_answer(task: asyncio.Task, row_id: str) -> str:
         return f"raised {type(exc).__name__}"
     resp = task.result()
     body = resp.json() if resp.status_code == 200 else None
-    rows = matching_retry_rows(
-        resp.status_code, body, lambda row: str(row.get("id")) == str(row_id)
-    )
-    outcomes = ",".join(str(row.get("outcome")) for row in rows) or "-"
-    return f"{resp.status_code} {outcomes}"
+    return retry_answer_text(resp.status_code, body, row_id)
+
+
+def _fire_stale_retry(
+    client, reservation_id: str, row_id: str, writers: list[asyncio.Task], timeline: Timeline
+) -> None:
+    """Send one stale-writer retry, unawaited, append it to `writers`, and mark its
+    sending and (from a done callback) its answer on `timeline` (issue #1754)."""
+    loop = asyncio.get_event_loop()
+    number = len(writers) + 1
+
+    def _answered(task: asyncio.Task) -> None:
+        try:
+            answer = _stale_retry_answer(task, row_id)
+        except Exception as exc:  # the timeline must never break the test
+            answer = f"unreadable ({type(exc).__name__})"
+        timeline.mark(loop.time(), f"retry-1 call {number} answered: {answer}")
+
+    timeline.mark(loop.time(), f"retry-1 call {number} sent")
+    task = asyncio.create_task(client.post(f"/reservations/{reservation_id}/wiring/retry"))
+    task.add_done_callback(_answered)
+    writers.append(task)
 
 
 async def _poll_login_refiring_stale_retry(
@@ -389,16 +418,21 @@ async def _poll_login_refiring_stale_retry(
     switch_id: str,
     row_id: str,
     writers: list[asyncio.Task],
+    timeline: Timeline,
     *,
     login_timeout: float = 6.0,
-    refire_window: float = _STALE_REFIRE_WINDOW,
+    refire_window: float = STALE_REFIRE_WINDOW,
     interval: float = 0.25,
+    proof_seconds: float = ARMED_LOGIN_PROOF_SECONDS,
 ) -> dict | None:
-    """Poll for an in-flight (non-terminal) per-switch `login` run, re-firing the
-    stale-writer retry while the background tick holds the row's claim.
+    """Poll until an ARMED writer is proven inside its per-switch `login` run,
+    re-firing the stale-writer retry while another channel holds the row's claim.
+    Returns that login run, or None when step 2 gives up.
 
     `writers` holds the retry tasks already fired, the first one by the caller; it is
-    appended to in place, so the caller can await every task this fired.
+    appended to in place, so the caller can await every task this fired. The poll is
+    `_stale_writer.watch_for_armed_login` (each poll read by `LoginWatch` and acted on
+    by `stale_step`), unit-tested in `tests/unit/test_stale_writer_steps.py`.
 
     Issue #817: since the background retry tick can claim a FAILED row's
     `claimed_until` stamp before a concurrent manual retry call does, WHICHEVER
@@ -415,10 +449,20 @@ async def _poll_login_refiring_stale_retry(
     this call started and the LATEST task in `writers` answered "in_progress" for
     `row_id`, one more retry is fired, unawaited (a call that does drive holds the
     armed context for seconds), and the login watch restarts: it ends
-    `login_timeout` seconds after the last call fired. The poll therefore returns
-    None no later than `refire_window + login_timeout` seconds after it starts, plus
-    the one poll that notices, and sends at most one re-fire per `interval`, never
-    while the previous call is unanswered.
+    `login_timeout` seconds after the last call fired. At most one re-fire is sent
+    per `interval`, never while the previous call is unanswered.
+
+    Issue #1754: an in-flight login is not proof of the ARMED writer. That same
+    unarmed tick can still be inside its login at the first poll (CI run
+    47584451157: the tick read the switch 13 ms before the arming PUT, and its login
+    was PENDING when step 2 first polled), and taking it for the armed writer sent
+    step 3 in while the tick held the claim. So a login counts only when the same run
+    is still in flight on a poll sent at least `proof_seconds` after the poll that
+    first saw it: an armed login sleeps 4 s, an unarmed one ends far inside 1 s.
+    While a login is in flight but unproven, the poll waits and sends no re-fire; a
+    login that ends unproven is forgotten and the #1238 rule applies again. The poll
+    returns None no later than `refire_window + login_timeout + proof_seconds`
+    seconds after it starts, plus one `interval` and the poll's own request time.
 
     Re-firing on the "in_progress" answer, rather than waiting for the row's
     `attempts` (the tick's failure write adds to it in the same UPDATE that clears
@@ -428,23 +472,70 @@ async def _poll_login_refiring_stale_retry(
     which would race the very write it waits for.
     """
     loop = asyncio.get_event_loop()
-    refire_deadline = loop.time() + refire_window
-    login_deadline = loop.time() + login_timeout
-    while True:
-        run = await _find_in_flight_run(client, reservation_id, switch_id, "login")
-        if run is not None:
-            return run
-        now = loop.time()
-        if now < refire_deadline and _stale_retry_answer(writers[-1], row_id) == (
-            _IN_PROGRESS_ANSWER
-        ):
-            writers.append(
-                asyncio.create_task(client.post(f"/reservations/{reservation_id}/wiring/retry"))
-            )
-            login_deadline = now + login_timeout
-        elif now >= login_deadline:
-            return None
-        await asyncio.sleep(interval)
+    return await watch_for_armed_login(
+        lambda: _in_flight_runs(client, reservation_id, switch_id, "login"),
+        lambda: _stale_retry_answer(writers[-1], row_id),
+        lambda: _fire_stale_retry(client, reservation_id, row_id, writers, timeline),
+        clock=loop.time,
+        sleep=asyncio.sleep,
+        timeline=timeline,
+        login_timeout=login_timeout,
+        refire_window=refire_window,
+        interval=interval,
+        proof_seconds=proof_seconds,
+    )
+
+
+async def _wiring_row(client, reservation_id: str, row_id: str) -> dict | None:
+    """The wiring-status row with id `row_id`, or None (absent, or a non-200)."""
+    resp = await client.get(f"/reservations/{reservation_id}/wiring-status")
+    if resp.status_code != 200:
+        return None
+    for conn in resp.json().get("connections", []):
+        if str(conn.get("id")) == str(row_id):
+            return conn
+    return None
+
+
+async def _stale_writer_report(
+    client,
+    reservation_id: str,
+    switch_id: str,
+    row_id: str,
+    timeline: Timeline,
+    stale_writers: list[asyncio.Task],
+    winner_answers: list[str],
+) -> str:
+    """Everything the next failure of the stale-writer test needs, as text (issue
+    #1754): the step timeline, every retry-1 and winner answer in firing order, the
+    row as wiring-status shows it now, and the switch's runs for the reservation,
+    oldest first. Runs do not record their channel, so a tick and a manual retry are
+    told apart by timing. A read that fails is reported, never raised."""
+    lines = [
+        "timeline (loop clock):",
+        timeline.render(),
+        f"retry-1 answers for row {row_id} in firing order: "
+        f"{[_stale_retry_answer(task, row_id) for task in stale_writers]}",
+        f"winner answers in firing order: {winner_answers}",
+    ]
+    try:
+        row = await _wiring_row(client, reservation_id, row_id)
+        lines.append(f"row now: {row}")
+    except Exception as exc:
+        lines.append(f"row read raised {type(exc).__name__}")
+    try:
+        resp = await client.get(
+            "/execution/runs",
+            params={"reservation_id": reservation_id, "device_id": switch_id, "limit": 50},
+        )
+        if resp.status_code == 200:
+            lines.append("switch runs, oldest first:")
+            lines.append(format_runs(resp.json().get("items", [])))
+        else:
+            lines.append(f"switch runs read answered {resp.status_code}")
+    except Exception as exc:
+        lines.append(f"switch runs read raised {type(exc).__name__}")
+    return "\n".join(lines)
 
 
 async def test_failed_build_surfaces_and_manual_retry_recovers(
@@ -694,16 +785,43 @@ async def test_stale_wiring_writer_does_not_clobber_concurrent_winner(
     has answered "in_progress" for the FAILED row, it fires retry-1 again,
     unawaited, at most once per 0.25 s poll and only within 10 s of the
     first call; every call restarts the 6 s login watch, so step 2 gives up
-    about 16 s after the first call at the latest. The first call after the
+    about 17 s after the first call at the latest. The first call after the
     tick's failure write clears the claim is the one that drives, with the
     armed context. Step 4 awaits every retry-1 call, and on an earlier
     failure the finally cancels and awaits any still pending. The login
-    check stays the final word: the test still fails there, now naming every
-    retry-1 answer for the row in firing order, if the claim outlasts the
-    10 s window, if retry-1 answers anything but "in_progress" without a
-    login appearing (no re-fire is sent for that), or if no writer reaches
-    its login for any other reason. Which channel's login it saw is not
-    recorded.
+    check stays the final word: the test still fails there if the claim
+    outlasts the 10 s window, if retry-1 answers anything but "in_progress"
+    without a login appearing (no re-fire is sent for that), or if no writer
+    reaches its login for any other reason.
+
+    Issue #1754: the same early tick can still be inside its fast login when
+    step 2 first polls, and step 2 used to take ANY in-flight login for the
+    armed writer; the winner then landed while the tick held the claim,
+    answered "in_progress" without driving, and nothing drove the row inside
+    the 10 s convergence poll. So step 2 takes a login only once the same run
+    is still in flight on a poll sent at least 1 s after the poll that first
+    saw it (an armed login sleeps 4 s; the tick's whole unarmed pass took
+    0.77 s in that run) and otherwise keeps polling under the #1238 rule; and
+    step 3 reads the winner's answer for the row and re-fires the winner while
+    it answers "in_progress", the documented "try again" (WIRE-RETRY-11), for
+    at most 10 s, never once wiring-status shows the row ACTIVE or the winner
+    answered anything else. The two loops and their decisions live in
+    `_stale_writer.py` (`watch_for_armed_login`, `run_winner`), unit-tested
+    stack-free against scripted stacks. Every failure
+    from step 2 on prints a timeline of every step (loop clock), every
+    retry-1 and winner answer, the row, and the switch's runs, oldest first.
+
+    What catches the issue #412 defect (a stale writer's FAILED write over
+    the winner's ACTIVE row): the step 4 check that no row is FAILED once
+    every retry-1 call has returned, then the check that exactly one
+    connect_ports run succeeded for the reservation. A winner re-fire cannot
+    hide a clobber: it is sent only after an "in_progress" answer, which a
+    call gives only when it drove nothing, and never after the row has been
+    seen ACTIVE; and if a clobber fell between two reads and a re-fire drove
+    the row ACTIVE again, that drive is a second successful connect_ports
+    run, since a row is claimed and driven only while FAILED and no write
+    this test causes, other than the defect itself, turns an ACTIVE row
+    FAILED.
     """
     nats_err = await probe_nats()
     if nats_err:
@@ -720,6 +838,11 @@ async def test_stale_wiring_writer_does_not_clobber_concurrent_winner(
     topology_id = None
     # Every retry-1 call step 2 fires (issue #1238), in firing order.
     stale_writers: list[asyncio.Task] = []
+    # Issue #1754: every step on the loop clock, and the winner's answers, for the
+    # failure messages from step 2 on.
+    loop = asyncio.get_event_loop()
+    timeline = Timeline()
+    winner_answers: list[str] = []
     try:
         connections.append(await _connect(admin_client, dut_a["id"], switch["id"], "p1"))
         connections.append(await _connect(admin_client, dut_b["id"], switch["id"], "p2"))
@@ -756,9 +879,20 @@ async def test_stale_wiring_writer_does_not_clobber_concurrent_winner(
             },
         )
         assert upd.status_code == 200, upd.text
-        stale_writers.append(
-            asyncio.create_task(admin_client.post(f"/reservations/{reservation_id}/wiring/retry"))
-        )
+        timeline.mark(loop.time(), "arming PUT answered")
+        _fire_stale_retry(admin_client, reservation_id, failed["id"], stale_writers, timeline)
+
+        async def report() -> str:
+            return await _stale_writer_report(
+                admin_client,
+                reservation_id,
+                switch["id"],
+                failed["id"],
+                timeline,
+                stale_writers,
+                winner_answers,
+            )
+
         # Wait for a writer to actually be mid-drive before the knobs change
         # under it, WITHOUT waiting so long that it has already claimed the
         # connect_ports row: issue #817's claim is taken immediately before
@@ -767,22 +901,23 @@ async def test_stale_wiring_writer_does_not_clobber_concurrent_winner(
         # unclaimed while that login is in flight. Watch specifically for the
         # per-switch "login" run (issue #817: this may be retry-1's own call,
         # or the background tick if it wins the race to start first) going
-        # non-terminal: that proves a writer has fetched the armed context and
-        # is blocked in it, while leaving the connect_ports row's claim still
-        # open for the winner below to take. Issue #1238: while retry-1 keeps
-        # answering "in_progress" (a tick holding the claim with the unarmed
-        # context), the poll fires retry-1 again; see the docstring for the
-        # bounds.
+        # non-terminal: that proves a writer is blocked in its login, while
+        # leaving the connect_ports row's claim still open for the winner below
+        # to take. Issue #1754: only a login still in flight 1 s after it was
+        # first seen counts: an armed login (4 s) passes that, an unarmed one
+        # (well under 1 s) does not.
+        # Issue #1238: while retry-1 keeps answering "in_progress" (a tick
+        # holding the claim with the unarmed context), the poll fires retry-1
+        # again; see the helper's docstring for the bounds.
         in_flight = await _poll_login_refiring_stale_retry(
-            admin_client, reservation_id, switch["id"], failed["id"], stale_writers
+            admin_client, reservation_id, switch["id"], failed["id"], stale_writers, timeline
         )
-        assert in_flight is not None, (
-            "no writer (retry-1's own call or the background tick, issue #817) "
-            "ever entered its per-switch login before the knobs changed; the "
-            "interleaving never got set up; retry-1 answers for row "
-            f"{failed['id']} in firing order (issue #1238): "
-            f"{[_stale_retry_answer(task, failed['id']) for task in stale_writers]}"
-        )
+        if in_flight is None:
+            pytest.fail(
+                "no writer (retry-1's own call or the background tick, issue #817) "
+                "was proven inside an armed per-switch login before the knobs "
+                "changed; the interleaving never got set up\n" + await report()
+            )
 
         # Step 3: clear the knobs and run the winner to completion mid-window.
         upd = await admin_client.put(
@@ -790,24 +925,77 @@ async def test_stale_wiring_writer_does_not_clobber_concurrent_winner(
             json={"field_data": {"model": "test"}},
         )
         assert upd.status_code == 200, upd.text
-        winner_resp = await admin_client.post(f"/reservations/{reservation_id}/wiring/retry")
-        assert winner_resp.status_code == 200, winner_resp.text
+        timeline.mark(loop.time(), "clearing PUT answered")
+
+        # Issue #1754: a winner that lands while another channel holds the row's
+        # claim answers "in_progress" and drives nothing (WIRE-RETRY-11: try
+        # again). Re-fire it on that answer only, for at most 10 s, and never
+        # once the row reads ACTIVE; see `_stale_writer.run_winner`.
+        async def row_status() -> str | None:
+            row = await _wiring_row(admin_client, reservation_id, failed["id"])
+            return row.get("status") if row else None
+
+        step, winner_resp = await run_winner(
+            lambda: admin_client.post(f"/reservations/{reservation_id}/wiring/retry"),
+            row_status,
+            failed["id"],
+            clock=loop.time,
+            sleep=asyncio.sleep,
+            timeline=timeline,
+            answers=winner_answers,
+        )
+        if step == GIVE_UP:
+            pytest.fail(
+                f"the winner answered in_progress for {WINNER_REFIRE_WINDOW:.0f} s; another "
+                "channel held the row's claim throughout\n" + await report()
+            )
+        if winner_resp.status_code != 200:
+            pytest.fail(f"the winner's retry answered {winner_resp.text}\n" + await report())
 
         # Vacuity canary (issue #817-aware, see the docstring above): prove a
         # writer was STILL mid-drive (login or, by now, its own connect_ports
-        # attempt) when the winner landed via the run ledger, channel-agnostic
-        # and action-agnostic, rather than `stale_writer.done()`, which only
-        # proves retry-1's own HTTP call was pending and would misread a
-        # tick-driven attempt as a collapsed race.
+        # attempt) when the winner's last call answered, via the run ledger,
+        # channel-agnostic and action-agnostic, rather than `stale_writer.done()`,
+        # which only proves retry-1's own HTTP call was pending and would misread
+        # a tick-driven attempt as a collapsed race. A manual retry drives inside
+        # its own call, so no run of the winner's is still in flight here.
         still_in_flight = await _find_in_flight_run(admin_client, reservation_id, switch["id"])
-        assert still_in_flight is not None, (
-            "the concurrent writer's drive finished before the winner ran; the "
-            "interleaving collapsed and this test is not exercising the race"
+        timeline.mark(
+            loop.time(),
+            "canary: "
+            + (
+                f"{still_in_flight['action']} run {still_in_flight['id']} in flight"
+                if still_in_flight
+                else "no run in flight"
+            ),
         )
+        if still_in_flight is None:
+            pytest.fail(
+                "the concurrent writer's drive finished before the winner ran; the "
+                "interleaving collapsed and this test is not exercising the race\n" + await report()
+            )
+
+        def record_poll(status: dict) -> None:
+            for conn in status.get("connections", []):
+                if str(conn.get("id")) == str(failed["id"]):
+                    timeline.mark(
+                        loop.time(),
+                        f"convergence poll: {conn.get('status')} attempts {conn.get('attempts')}",
+                    )
+
         won = await _poll_wiring_conn(
-            admin_client, reservation_id, lambda c: c["status"] == "ACTIVE", timeout=10.0
+            admin_client,
+            reservation_id,
+            lambda c: c["status"] == "ACTIVE",
+            timeout=10.0,
+            record=record_poll,
         )
-        assert won is not None, "the winning retry never flipped the row ACTIVE"
+        if won is None:
+            pytest.fail(
+                "the winning retry never flipped the row ACTIVE; the winner's last "
+                f"answer: {winner_answers[-1]} after {len(winner_answers)} call(s)\n"
+                + await report()
+            )
         attempts_after_win = won["attempts"]
 
         # Step 4: every retry-1 call completes; whatever each reports (a real
@@ -821,13 +1009,27 @@ async def test_stale_wiring_writer_does_not_clobber_concurrent_winner(
 
         final = await _wiring_status(admin_client, reservation_id)
         rows = final["connections"]
-        assert rows and all(c["status"] != "FAILED" for c in rows), (
-            f"stale writer clobbered the winner's ACTIVE row (issue #412): {rows}"
-        )
+        if not (rows and all(c["status"] != "FAILED" for c in rows)):
+            pytest.fail(
+                f"stale writer clobbered the winner's ACTIVE row (issue #412): {rows}\n"
+                + await report()
+            )
         survivor = next(c for c in rows if c["status"] == "ACTIVE")
         assert survivor["attempts"] == attempts_after_win, (
             "stale writer inflated attempts on the ACTIVE row"
         )
+        # Issue #1754: the row was driven to ACTIVE exactly once. Every connect
+        # before step 3 ran with the fail knob armed, and a row is claimed and
+        # driven only while FAILED, so a second successful connect_ports means
+        # the row went back to FAILED after converging and was driven again:
+        # a clobber that a later drive covered up.
+        connects = await _count_success_runs(admin_client, reservation_id, "connect_ports")
+        if connects != 1:
+            pytest.fail(
+                f"expected exactly one successful connect_ports run, found {connects}; "
+                "a second one means the row left ACTIVE after converging and was "
+                "driven again (issue #412)\n" + await report()
+            )
     finally:
         # Issue #1238: on a failure before step 4, no retry-1 call outlives the
         # test. Cancelling a finished task does nothing.
