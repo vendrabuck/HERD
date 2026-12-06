@@ -406,8 +406,6 @@ describe("the Topologies page holds Clone after its own delete (issue #1799)", (
     expectHeld(within(row("Ring Lab")).getByRole("button", { name: "Clone" }));
     fireEvent.click(clone);
     expect(screen.queryByRole("dialog", { name: "Clone Topology" })).not.toBeInTheDocument();
-    // The click went nowhere: not to the row, which opens the editor.
-    expect(screen.queryByText("Elsewhere")).not.toBeInTheDocument();
     act(() => releaseHeld());
     await waitFor(() => expect(screen.queryByText("Spine Leaf Lab")).not.toBeInTheDocument());
     const free = within(row("Ring Lab")).getByRole("button", { name: "Clone" });

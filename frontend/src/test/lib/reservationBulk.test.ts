@@ -113,6 +113,28 @@ describe("partitionSelection eligibility matrix", () => {
     expect(release.skipped.map((s) => s.reason)).toEqual(["finished", "not_active", "not_yours"]);
   });
 
+  it("skips a locked row as already sent, whatever its status or owner, and names it first (issue #1799)", () => {
+    const rows = [res("1", "ACTIVE"), res("2", "ACTIVE"), res("3", "CANCELLED"), res("4", "ACTIVE", OTHER)];
+    const locked = new Set(["2", "3", "4"]);
+    for (const action of ["cancel", "release"] as const) {
+      const part = partitionSelection(action, rows, OWNER, (id) => locked.has(id));
+      expect(part.eligible.map((r) => r.id)).toEqual(["1"]);
+      expect(part.skipped.map((s) => [s.reservation.id, s.reason])).toEqual([
+        ["2", "sent"],
+        ["3", "sent"],
+        ["4", "sent"],
+      ]);
+    }
+    const mixed = partitionSelection("cancel", rows, OWNER, (id) => id === "2");
+    expect(describeSkipped(mixed.skipped)).toBe("1 already sent, 1 already finished, 1 not yours");
+    expect(confirmLabel("cancel", mixed)).toBe("Cancel 1 reservation");
+    expect(noneEligibleMessage("cancel", partitionSelection("cancel", [rows[1]], OWNER, () => true).skipped)).toBe(
+      "None of the selected reservations can be cancelled: 1 already sent.",
+    );
+    // No predicate: nothing is locked.
+    expect(partitionSelection("cancel", [rows[1]], OWNER).eligible.map((r) => r.id)).toEqual(["2"]);
+  });
+
   it("lets an admin cancel across owners but release only their own", () => {
     const rows = [res("1", "ACTIVE", OTHER), res("2", "ACTIVE", ADMIN.id)];
     expect(partitionSelection("cancel", rows, ADMIN).eligible.map((r) => r.id)).toEqual(["1", "2"]);

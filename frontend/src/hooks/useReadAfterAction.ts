@@ -18,19 +18,20 @@ export interface ReadableQuery {
  *
  * The mutation hooks read the list again on a success without waiting for
  * that read, so from the success until the read lands the view still shows
- * the old rows; when the read lands its `dataUpdatedAt` is later than the
- * success and the view is not waiting any more, and when it fails the query
- * stops fetching and the view is not waiting either (the page shows its load
- * error). A fetch with no success reported before it (a window-focus or
- * reconnect refetch, a mount over a stale cache, a page or filter change, an
- * invalidation by another component) never makes the view wait, and neither
- * does a fetch after the read that followed the success has landed. Two
- * cases make it wait wider, never narrower: a later fetch while the data is
- * still the one from before the success (the read after it failed) waits
- * too, since the view still shows the old rows; and a page or filter change
- * after a success, whose new query has no data of its own yet, waits until
- * its first read lands. Equal times count as before the success, so a read
- * that lands in the same millisecond as a success errs toward waiting.
+ * the old rows. When the read lands the query stops fetching, so the view is
+ * not waiting, and its `dataUpdatedAt` is later than the success, so no later
+ * fetch makes it wait; when the read fails the query stops fetching too, and
+ * the view is not waiting (the page shows its load error). A fetch with no
+ * success reported before it (a window-focus or reconnect refetch, a mount
+ * over a stale cache, a page or filter change, an invalidation by another
+ * component) never makes the view wait. Three cases make it wait wider,
+ * never narrower: a later fetch while the data is still the one from before
+ * the success (the read after it failed) waits too, since the view still
+ * shows the old rows; a page or filter change after a success, whose new
+ * query has no data of its own yet, waits until its first read lands; and
+ * equal times count as before the success, so after a read that landed in
+ * the same millisecond as the success (or under a clock that does not move)
+ * a later fetch waits until it lands.
  */
 export function isWaitingForRead(query: ReadableQuery, succeededAt: number | null): boolean {
   return succeededAt !== null && query.isFetching && query.dataUpdatedAt <= succeededAt;
