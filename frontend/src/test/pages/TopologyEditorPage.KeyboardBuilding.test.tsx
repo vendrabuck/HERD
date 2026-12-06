@@ -1,7 +1,8 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { Routes, Route } from "react-router-dom";
 import { MemoryDataRouter } from "../dataRouter";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -140,7 +141,7 @@ function device(id: string, name: string): Device {
 }
 
 function renderPage() {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(

@@ -1,11 +1,14 @@
 import type { Node } from "@xyflow/react";
-import type {
-  CanvasNodeData,
-  DeviceNodeData,
-  DynamicPlaceholderNodeData,
-  NetworkElementNodeData,
-} from "@/types/topology.types";
+import type { CanvasNodeData, DeviceNodeData } from "@/types/topology.types";
 import { isDeviceNode, isDynamicPlaceholder, isNetworkElement } from "@/lib/canvasNodes";
+import {
+  UNKNOWN_TEMPLATE_LABEL,
+  UNNAMED_DEVICE_LABEL,
+  UNNAMED_ELEMENT_LABEL,
+  canvasPosition,
+  canvasRecord,
+  canvasText,
+} from "@/lib/canvasValues";
 import { nodeFootprint } from "@/lib/canvasPlacement";
 
 // Issue #989: the refusal shown when a connection touches a node with no device.
@@ -113,7 +116,10 @@ export interface FacingHandles {
 
 function nodeCentre(node: Node<CanvasNodeData>): { x: number; y: number } {
   const { width, height } = nodeFootprint(node);
-  return { x: node.position.x + width / 2, y: node.position.y + height / 2 };
+  // Issue #1784: a stored position React Flow cannot use is read as React Flow
+  // draws it (canvasPosition).
+  const at = canvasPosition(node.position);
+  return { x: at.x + width / 2, y: at.y + height / 2 };
 }
 
 /**
@@ -151,11 +157,15 @@ export function facingHandles(source: Node<CanvasNodeData>, target: Node<CanvasN
 }
 
 // The name a node shows on the canvas: its device's name, its element's
-// label, or its placeholder's template name.
+// label, or its placeholder's template name. Issue #1784: read as the node
+// components read them (canvasRecord, canvasText), so a node whose `data`,
+// `element`, or name is null or absent, or of a type cabling refuses, is named
+// as the canvas draws it.
 export function nodeDisplayName(node: Node<CanvasNodeData>): string {
-  if (isDeviceNode(node)) return (node.data as DeviceNodeData).device.name;
-  if (isDynamicPlaceholder(node)) return (node.data as DynamicPlaceholderNodeData).templateName;
-  if (isNetworkElement(node)) return (node.data as NetworkElementNodeData).element.label;
+  const data = canvasRecord(node.data);
+  if (isDeviceNode(node)) return canvasText(canvasRecord(data.device).name, UNNAMED_DEVICE_LABEL);
+  if (isDynamicPlaceholder(node)) return canvasText(data.templateName, UNKNOWN_TEMPLATE_LABEL);
+  if (isNetworkElement(node)) return canvasText(canvasRecord(data.element).label, UNNAMED_ELEMENT_LABEL);
   return "Unknown device";
 }
 

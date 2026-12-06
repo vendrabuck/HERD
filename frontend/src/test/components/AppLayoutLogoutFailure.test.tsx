@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
 
@@ -27,7 +28,7 @@ function user(overrides: Partial<User> = {}): User {
 }
 
 function renderLayout(initialEntry = "/inventory") {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false, refetchInterval: false } },
   });
   // The app wires this once at startup (main.tsx); without it the signed-out

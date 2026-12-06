@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { renderHook, waitFor, act } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
@@ -16,7 +17,7 @@ import {
 import type { LdapSyncRun } from "@/types/ldapSync.types";
 
 function wrapper({ children }: { children: ReactNode }) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
@@ -28,7 +29,7 @@ function wrapper({ children }: { children: ReactNode }) {
 // mutation's onSuccess invalidation can actually be observed against the
 // query it targets.
 function makeSharedWrapper() {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   function SharedWrapper({ children }: { children: ReactNode }) {

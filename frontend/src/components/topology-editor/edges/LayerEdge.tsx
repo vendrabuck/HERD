@@ -43,8 +43,9 @@ export function LayerEdge({
     isProposal || diffStatus === "removed" ? "4 3" : baseStyle.strokeDasharray;
   const edgeOpacity = isProposal ? 0.6 : 1;
 
-  const sourceName = data?.source_port_name;
-  const targetName = data?.target_port_name;
+  // Issue #1784: a stored port name that is not text is not drawn.
+  const sourceName = typeof data?.source_port_name === "string" ? data.source_port_name : undefined;
+  const targetName = typeof data?.target_port_name === "string" ? data.target_port_name : undefined;
   let portLabel: string | null = null;
   if (sourceName && targetName) {
     portLabel = `${sourceName} - ${targetName}`;

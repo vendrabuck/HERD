@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Route, Routes, createMemoryRouter, RouterProvider, useLocation } from "react-router-dom";
 import { act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -32,7 +33,7 @@ function user(overrides: Partial<User> = {}): User {
 }
 
 function renderLayout(initialEntry = "/inventory") {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false, refetchInterval: false } },
   });
   return render(
@@ -56,7 +57,7 @@ function LocationProbe() {
 }
 
 function renderLayoutWithLocationProbe(initialEntry = "/inventory") {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false, refetchInterval: false } },
   });
   return render(
@@ -248,7 +249,7 @@ describe("AppLayout", () => {
   it("logs out, clears preferences, and navigates to /login", async () => {
     // resetOnSignOut owns the preferences clear on every sign-out edge, and the
     // app wires it once at startup; without it here the clear is never observed.
-    const client = new QueryClient({
+    const client = createQueryClient({
       defaultOptions: { queries: { retry: false, refetchInterval: false } },
     });
     const stopReset = resetOnSignOut(client);
@@ -341,7 +342,7 @@ describe("AppLayout", () => {
 });
 
 function renderLayoutInDataRouter(initialEntry = "/inventory") {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false, refetchInterval: false } },
   });
   const router = createMemoryRouter(

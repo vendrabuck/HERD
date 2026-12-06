@@ -4,6 +4,7 @@ import { TopoBadge } from "@/components/ui/TopoBadge";
 import { l3RoutesOf } from "@/lib/canvasNodes";
 import { cn } from "@/lib/cn";
 import { ownValue } from "@/lib/ownValue";
+import { UNNAMED_DEVICE_LABEL, canvasText } from "@/lib/canvasValues";
 
 const TOPOLOGY_COLORS: Record<string, string> = {
   PHYSICAL: "bg-blue-100 border-blue-400 text-blue-900",
@@ -54,8 +55,18 @@ function KnownDeviceNode({
   device: DeviceNodeType["data"]["device"];
   selected?: boolean;
 }) {
-  const { isProposal, l3ValidationInvalid } = data;
-  const colorClass = ownValue(TOPOLOGY_COLORS, device.topology_type) ?? "bg-gray-100 border-gray-400";
+  const isProposal = !!data.isProposal;
+  const { l3ValidationInvalid } = data;
+  // Issue #1784: a stored device that inventory did not answer for keeps its
+  // stored fields, each text or null as cabling stores it; a field that is not
+  // text draws as the fallback below, never as itself (for another type, a
+  // second line behind cabling's check).
+  const name = canvasText(device.name, UNNAMED_DEVICE_LABEL);
+  const templateName = canvasText(device.template_name, "");
+  const templateIcon = typeof device.template_icon === "string" ? device.template_icon : "";
+  const topologyType = canvasText(device.topology_type, "");
+  const status: unknown = device.status;
+  const colorClass = ownValue(TOPOLOGY_COLORS, topologyType) ?? "bg-gray-100 border-gray-400";
   // Review fix F6 (issue #34): l3RoutesOf never throws on a malformed
   // persisted/imported `data.l3` ({} or {routes: null}); it reads [] instead
   // of crashing this node into the ErrorBoundary with no way back into the
@@ -102,20 +113,20 @@ function KnownDeviceNode({
       <Handle type="source" id="right" position={Position.Right} className="!bg-gray-500" />
 
       <div className="flex flex-col items-center gap-1">
-        {device.template_icon ? (
+        {templateIcon ? (
           <img
-            src={device.template_icon}
-            alt={device.template_name ?? ""}
+            src={templateIcon}
+            alt={templateName}
             className="w-8 h-8 object-contain"
           />
         ) : (
           <span className="inline-block w-8 h-8 bg-gray-300 rounded" />
         )}
-        <span className="text-sm font-semibold text-center leading-tight">{device.name}</span>
-        <TopoBadge type={device.topology_type} variant="onCanvas" />
-        <span className="text-xs text-gray-500">{device.template_name ?? ""}</span>
-        {device.status !== "AVAILABLE" && (
-          <span className="text-xs text-red-600 font-medium">{device.status}</span>
+        <span className="text-sm font-semibold text-center leading-tight">{name}</span>
+        <TopoBadge type={topologyType} variant="onCanvas" />
+        <span className="text-xs text-gray-500">{templateName}</span>
+        {status !== "AVAILABLE" && (
+          <span className="text-xs text-red-600 font-medium">{canvasText(status, "")}</span>
         )}
       </div>
 

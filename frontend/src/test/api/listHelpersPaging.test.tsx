@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
+import { QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect } from "vitest";
 
@@ -22,7 +23,7 @@ import { ListPagingLimitError } from "@/api/paging";
 // every page) is what is checked, not a mock of the walker.
 
 function wrapper({ children }: { children: ReactNode }) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 

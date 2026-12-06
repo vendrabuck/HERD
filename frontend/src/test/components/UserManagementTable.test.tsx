@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const { toastError, toastSuccess } = vi.hoisted(() => ({
@@ -41,7 +42,7 @@ const USERS = [
 function renderTable(client?: QueryClient) {
   const qc =
     client ??
-    new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    createQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
       <UserManagementTable currentUserId="admin-1" showRoleControls={false} />
@@ -156,7 +157,7 @@ describe("UserManagementTable profile column (issue #1252)", () => {
 
   it("an admin editing their own row also refreshes the cached current user", async () => {
     const self = user({ id: "admin-1", username: "adm", full_name: "Adm", role: "admin" });
-    const client = new QueryClient({
+    const client = createQueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     client.setQueryData(["currentUser"], self);

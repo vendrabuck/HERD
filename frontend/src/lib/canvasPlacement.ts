@@ -1,4 +1,5 @@
 import type { Node, XYPosition } from "@xyflow/react";
+import { canvasPosition } from "@/lib/canvasValues";
 
 // Issue #1323: where a node added without a pointer (the equipment browser's
 // "Add to canvas" button) lands. A drop puts the node where the pointer is; a
@@ -77,7 +78,9 @@ export function findFreeCanvasPosition(
   const origin = { x: centre.x - size.width / 2, y: centre.y - size.height / 2 };
   const stepX = size.width + PLACEMENT_GAP;
   const stepY = size.height + PLACEMENT_GAP;
-  const boxes = nodes.map((n) => ({ at: n.position, size: nodeFootprint(n) }));
+  // Issue #1784: a stored position React Flow cannot use is read as React
+  // Flow draws it (canvasPosition), never as null or text.
+  const boxes = nodes.map((n) => ({ at: canvasPosition(n.position), size: nodeFootprint(n) }));
   for (let r = 0; r <= PLACEMENT_MAX_RINGS; r++) {
     for (const [i, j] of ringCells(r)) {
       const at = { x: origin.x + i * stepX, y: origin.y + j * stepY };

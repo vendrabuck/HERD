@@ -9,10 +9,12 @@ import {
   facingHandles,
   multiSelectionKey,
   nodeAccessibleName,
+  nodeDisplayName,
   nodeKeyboardHelp,
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
 import type { CanvasNodeData } from "@/types/topology.types";
+import { UNKNOWN_TEMPLATE_LABEL, UNNAMED_DEVICE_LABEL, UNNAMED_ELEMENT_LABEL } from "@/lib/canvasValues";
 
 function device(id: string, topology: "PHYSICAL" | "CLOUD" = "PHYSICAL", selected = false): Node<CanvasNodeData> {
   return {
@@ -188,6 +190,16 @@ describe("facingHandles (issue #1323: a Connect selected line joins facing sides
     return { ...node, position: { x, y } };
   }
 
+  it.each<[string, unknown]>([
+    ["null", null],
+    ["absent", undefined],
+    ["text coordinates", { x: "300", y: "0" }],
+  ])("reads a stored position of %s as React Flow draws it, at the origin (issue #1784)", (_name, position) => {
+    const stored = { ...device("a"), position } as unknown as Node<CanvasNodeData>;
+    expect(facingHandles(stored, at(device("b"), 300, 40))).toEqual({ sourceHandle: "right", targetHandle: "left" });
+    expect(facingHandles(at(device("b"), 0, -300), stored)).toEqual({ sourceHandle: "bottom", targetHandle: "top" });
+  });
+
   it("target to the right: source right, target left", () => {
     expect(facingHandles(at(device("a"), 0, 0), at(device("b"), 300, 40))).toEqual({
       sourceHandle: "right",
@@ -254,5 +266,45 @@ describe("facingHandles (issue #1323: a Connect selected line joins facing sides
       sourceHandle: "element",
       targetHandle: "right",
     });
+  });
+});
+
+// Issue #1784: a stored node's data, element, device, or name can be any JSON
+// value; the name the page gives the node is always the text the canvas draws.
+describe("nodeDisplayName reads a stored node of any shape", () => {
+  const typed = (type: string, data: unknown) =>
+    ({ id: "n", type, position: { x: 0, y: 0 }, data }) as unknown as Node<CanvasNodeData>;
+  const ODD: unknown[] = [undefined, null, "text", 7, true, [], [{ label: "x" }], {}];
+
+  it.each(ODD)("an element node whose data is %j is named as the unnamed element", (data) => {
+    expect(nodeDisplayName(typed("networkElementNode", data))).toBe(UNNAMED_ELEMENT_LABEL);
+  });
+
+  it.each(ODD)("an element node whose element is %j is named as the unnamed element", (element) => {
+    expect(nodeDisplayName(typed("networkElementNode", { element }))).toBe(UNNAMED_ELEMENT_LABEL);
+  });
+
+  it.each([
+    [undefined, UNNAMED_ELEMENT_LABEL],
+    [null, UNNAMED_ELEMENT_LABEL],
+    [{ x: 1 }, UNNAMED_ELEMENT_LABEL],
+    [["x"], UNNAMED_ELEMENT_LABEL],
+    [7, "7"],
+    ["", ""],
+    ["core", "core"],
+  ])("an element label stored as %j is named %j", (label, name) => {
+    expect(nodeDisplayName(typed("networkElementNode", { element: { label } }))).toBe(name);
+  });
+
+  it.each(ODD)("a placeholder whose data is %j is named as the unknown template", (data) => {
+    expect(nodeDisplayName(typed("dynamicPlaceholderNode", data))).toBe(UNKNOWN_TEMPLATE_LABEL);
+  });
+
+  it.each([undefined, null, { x: 1 }, ["x"]])("a device name stored as %j is named as the unnamed device", (name) => {
+    expect(nodeDisplayName(typed("deviceNode", { device: { id: "d", name } }))).toBe(UNNAMED_DEVICE_LABEL);
+  });
+
+  it.each(ODD)("a device node whose data is %j is the unknown device", (data) => {
+    expect(nodeDisplayName(typed("deviceNode", data))).toBe("Unknown device");
   });
 });

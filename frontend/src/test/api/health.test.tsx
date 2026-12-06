@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 
@@ -7,7 +8,7 @@ import { server } from "../mocks/server";
 import { useDeviceHealth, useDeviceHealthList } from "@/api/health";
 
 function Wrapper({ children }: { children: React.ReactNode }) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;

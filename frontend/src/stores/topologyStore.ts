@@ -18,6 +18,7 @@ import type {
 } from "@/types/topology.types";
 import { genId } from "@/lib/id";
 import { isDeviceNode } from "@/lib/canvasNodes";
+import { canvasRecord } from "@/lib/canvasValues";
 import { useAuthStore } from "@/stores/authStore";
 
 // Shared by addEnrichedEdge and addEnrichedEdges (issue #517 review round 3
@@ -200,8 +201,14 @@ export const useTopologyStore = create<TopologyState>()((set) => ({
     set((state) => ({
       nodes: state.nodes.map((n) => {
         if (n.id !== nodeId || n.type !== "networkElementNode") return n;
-        const data = n.data as NetworkElementNodeData;
-        return { ...n, data: { ...data, element: { ...data.element, label } } };
+        // Issue #1784: a stored `data` or `element` that is not an object
+        // reads as an empty one, so a rename of such an element writes an
+        // element holding the new label instead of failing.
+        const data = canvasRecord(n.data);
+        return {
+          ...n,
+          data: { ...data, element: { ...canvasRecord(data.element), label } } as NetworkElementNodeData,
+        };
       }),
     })),
 

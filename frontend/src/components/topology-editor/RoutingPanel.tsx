@@ -8,13 +8,14 @@ import { useTopologyStore } from "@/stores/topologyStore";
 import { useDeviceConfigVersions, useDeviceConfigVersion } from "@/api/deviceConfig";
 import { errorDetail } from "@/lib/errors";
 import { l3IsMalformed, l3RoutesOf } from "@/lib/canvasNodes";
+import { nodeDisplayName } from "@/lib/canvasConnect";
 import {
   matchRouteProblems,
   routeProblemFields,
   type ResolvedRouteProblem,
   type RouteProblemField,
 } from "@/lib/l3";
-import type { DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
+import type { CanvasNodeData, DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
 
 export interface RoutingPanelProps {
   node: Node<DeviceNodeData>;
@@ -146,7 +147,8 @@ function ReasonLine({ problem }: { problem: ResolvedRouteProblem }) {
 export function RoutingPanel({ node, problems }: RoutingPanelProps) {
   const setNodeL3Routes = useTopologyStore((s) => s.setNodeL3Routes);
   const deviceId = node.data.device.id;
-  const deviceName = node.data.device.name;
+  // Issue #1784: the heading names the node as the canvas draws it.
+  const deviceName = nodeDisplayName(node as Node<CanvasNodeData>);
 
   // Review fix F6: a malformed `data.l3` (present, but `routes` is not an
   // array) gets its own repair affordance instead of being read as "no

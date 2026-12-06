@@ -2,7 +2,8 @@ import { http, HttpResponse } from "msw";
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from "axios";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 
 import { server } from "../mocks/server";
@@ -181,7 +182,7 @@ describe("apiClient with the guard (issue #1320)", () => {
 
   it("the config client refuses a 200 HTML page too", async () => {
     server.use(http.get("/api/config/schema", () => HttpResponse.html(SPA_PAGE)));
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );

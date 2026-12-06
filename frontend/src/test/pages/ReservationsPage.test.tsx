@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import { renderInCountingRouter, tabTo } from "../rowNavigationHarness";
@@ -82,7 +83,7 @@ function setRole(role: string | null, id = "1") {
 
 function renderWithProviders(
   node: ReactNode,
-  client = new QueryClient({
+  client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   }),
 ) {
@@ -909,7 +910,7 @@ describe("ReservationsPage", () => {
             : new HttpResponse(null, { status: 204 }),
         ),
       );
-      const client = new QueryClient({
+      const client = createQueryClient({
         defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
       });
       const invalidate = vi.spyOn(client, "invalidateQueries");

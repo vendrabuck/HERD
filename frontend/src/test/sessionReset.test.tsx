@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
@@ -111,7 +112,7 @@ beforeEach(() => {
     lastSubject: null,
   });
   useAuthStore.getState().setTokens(ALICE, "RA");
-  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
   stopReset = resetOnSignOut(client);
   cacheSizeAtSignOut = [];
   stopWatch = useAuthStore.subscribe((s, prev) => {
