@@ -232,7 +232,8 @@ function summary(shown: HTMLElement): Record<string, string> {
   return facts;
 }
 
-// Hold the next create answer until the returned function is called.
+// Hold every later create answer; the returned function answers the latest
+// request to arrive.
 function holdCreate(): () => Promise<void> {
   let release: () => void = () => {};
   const answer = createAnswer;
