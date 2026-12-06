@@ -258,6 +258,12 @@ Register an HTTP endpoint and HERD will POST a signed JSON payload to it wheneve
 a subscribed event occurs. Subscription management is admin-only and
 lives under `/api/v1/webhooks`.
 
+The web UI does the same on **Administration, Webhooks** (`/admin/webhooks`, admin and
+superadmin only): it registers a subscription with a generated signing key, shown once
+with a copy button and discarded when the dialog closes, and lists, pauses, resumes,
+and deletes subscriptions and shows each one's newest 100 delivery ledger rows. It
+never sends `secret`; a receiver that needs a key of its own registers through the API.
+
 ### Registering an endpoint
 
 `POST /api/v1/webhooks` (admin).

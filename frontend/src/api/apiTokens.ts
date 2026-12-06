@@ -1,7 +1,8 @@
-import { useCallback, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ApiToken, ApiTokenCreate, ApiTokenCreated } from "@/types/apiToken.types";
+import { hasFields, isString, type FieldCheck } from "@/lib/errors";
 import apiClient from "./client";
+import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
 // The auth service's API token routes (`services/auth/app/routers/tokens.py`),
 // admin and superadmin only. GET /tokens answers a plain list, every token
@@ -32,30 +33,34 @@ export function useApiTokens() {
 }
 
 /**
+ * Whether a create answer can be shown: a non-empty `token`, and every field
+ * the dialog renders of the type it renders (IAM-APITOK-13). Anything else is
+ * read as a lost answer, never rendered.
+ */
+export function isUsableApiTokenCreated(answer: unknown): boolean {
+  const expiresAt: FieldCheck = (v) => v === undefined || v === null || typeof v === "string";
+  return hasFields(answer, {
+    token: (v) => typeof v === "string" && v !== "",
+    name: isString,
+    principal_id: isString,
+    role: isString,
+    expires_at: expiresAt,
+  });
+}
+
+/**
  * Create a token and refetch the list (IAM-APITOK-13). Deliberately NOT a
- * `useMutation`: TanStack Query keeps a mutation's result in its mutation
- * cache (`state.data`) until the mutation is garbage collected, minutes after
- * the dialog closed, and the result here is the raw token. This hook hands the
- * answer straight back to its caller and keeps nothing; the list refetch reads
- * GET /tokens, which never carries the token.
+ * `useMutation`, for the reason `useOneTimeSecretRequest` gives: the answer
+ * is the raw token, and a mutation's cache would keep it after the dialog is
+ * gone. The list refetch reads GET /tokens, which never carries the token.
  */
 export function useCreateApiToken() {
-  const queryClient = useQueryClient();
-  const [isPending, setIsPending] = useState(false);
-  const create = useCallback(
-    async (body: ApiTokenCreate): Promise<ApiTokenCreated> => {
-      setIsPending(true);
-      try {
-        const created = await createApiToken(body);
-        void queryClient.invalidateQueries({ queryKey: API_TOKENS_KEY });
-        return created;
-      } finally {
-        setIsPending(false);
-      }
-    },
-    [queryClient],
+  const { request, isPending } = useOneTimeSecretRequest<ApiTokenCreate, ApiTokenCreated>(
+    createApiToken,
+    API_TOKENS_KEY,
+    isUsableApiTokenCreated,
   );
-  return { create, isPending };
+  return { create: request, isPending };
 }
 
 /** DELETE /auth/tokens/{id}: revoke (IAM-APITOK-7), then refetch the list. */

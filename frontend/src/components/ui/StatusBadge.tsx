@@ -45,6 +45,16 @@ const STATUS_COLORS: Record<string, string> = {
   TOKEN_ACTIVE: "bg-green-100 text-green-800",
   TOKEN_EXPIRED: "bg-amber-100 text-amber-800",
   TOKEN_REVOKED: "bg-gray-100 text-gray-600",
+
+  // Webhook subscription state (issue #1330), from its is_active flag, so the
+  // keys carry a prefix and the page passes a label.
+  WEBHOOK_ACTIVE: "bg-green-100 text-green-800",
+  WEBHOOK_PAUSED: "bg-gray-100 text-gray-600",
+
+  // Webhook delivery ledger status (issue #1330), lowercase as the integration
+  // service stores it and rendered verbatim; `failed` is the entry above.
+  delivered: "bg-green-100 text-green-800",
+  dead: "bg-red-100 text-red-800",
 };
 
 const FALLBACK = "bg-gray-100 text-gray-600";

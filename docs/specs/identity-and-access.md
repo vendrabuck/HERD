@@ -1031,8 +1031,11 @@ can revoke it.
 `POST /tokens/exchange` (`services/auth/app/routers/tokens.py`). User interface
 `frontend/src/pages/admin/ApiTokensPage.tsx` at `/admin/api-tokens` (Administration,
 API Tokens; issue #1330) with `frontend/src/components/admin/CreateApiTokenDialog.tsx`,
-`frontend/src/components/admin/OneTimeSecretPanel.tsx`, `frontend/src/api/apiTokens.ts`,
-and `frontend/src/lib/apiTokens.ts`; the exchange has no user interface.
+`frontend/src/components/admin/OneTimeSecretPanel.tsx`,
+`frontend/src/components/admin/OneTimeSecretLeaveGuard.tsx`, `frontend/src/api/apiTokens.ts`,
+`frontend/src/api/oneTimeSecret.ts`, and `frontend/src/lib/apiTokens.ts` (the panel, the
+leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 in
+`integration.md`); the exchange has no user interface.
 
 **Rules.**
 
@@ -1096,9 +1099,13 @@ and `frontend/src/lib/apiTokens.ts`; the exchange has no user interface.
   exchange also refuses an Active token whose principal is inactive (IAM-APITOK-8), so
   the principal cell adds "(account inactive)" when the account list shows the account
   inactive, whatever the status. Every row that is not Revoked has a Revoke action,
-  which asks in a confirm dialog before it sends the delete. \
-  Enforced in: `frontend/src/routes.tsx` (`ApiTokensPage`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/apiTokens.ts` (`apiTokenStatus`); `frontend/src/pages/admin/ApiTokensPage.tsx` (`ApiTokensPage`) \
-  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/lib/apiTokens.test.ts` (`is expired exactly at now and before it, as the exchange judges (expires_at <= now)`, `is revoked whenever is_active is false, expired or not`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`renders one row per token with principal, role, and status, and Revoke only on rows not revoked`, `marks the principal of a token whose account is inactive, which the exchange refuses whatever the status`, `asks first, and Cancel sends nothing`, `Revoke revokes that token, toasts, and the row turns Revoked with no action`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
+  which asks in a confirm dialog before it sends the delete. While that delete is out,
+  the dialog's Revoke and Cancel are disabled and the dialog refuses Escape and every
+  other close request (`ConfirmDialog` waits for the promise its handler returns), so a
+  double click, or a second Enter or Space, sends one request; it closes once the answer
+  is in. \
+  Enforced in: `frontend/src/routes.tsx` (`ApiTokensPage`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/apiTokens.ts` (`apiTokenStatus`); `frontend/src/pages/admin/ApiTokensPage.tsx` (`ApiTokensPage`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`) \
+  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/lib/apiTokens.test.ts` (`is expired exactly at now and before it, as the exchange judges (expires_at <= now)`, `is revoked whenever is_active is false, expired or not`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`renders one row per token with principal, role, and status, and Revoke only on rows not revoked`, `marks the principal of a token whose account is inactive, which the exchange refuses whatever the status`, `asks first, and Cancel sends nothing`, `Revoke revokes that token, toasts, and the row turns Revoked with no action`, `a double click on Revoke's confirm sends one request; both buttons wait for the answer`); `frontend/src/test/components/ConfirmDialog.test.tsx` (`a double click calls onConfirm once, and both buttons wait for the answer`, `two activations in one task, before the next render, call onConfirm once`, `pressing %s twice on Confirm calls onConfirm once`, `Cancel, Escape, and the cancel event do not reach onCancel while it is out, and do once it settled`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
 - **IAM-APITOK-13.** The page shows the raw token from the create answer once, in the
   create dialog, read-only, with a copy action and a note that it will not be shown
   again. It is held only in the state of the dialog's inner flow, which unmounts when the
@@ -1111,14 +1118,32 @@ and `frontend/src/lib/apiTokens.ts`; the exchange has no user interface.
   between, without a cancelable `cancel` event) is undone by `Modal`, which shows the
   dialog again while its owner keeps it open. While the request is in flight or the
   token is shown, the page asks before an in-app navigation leaves it and the browser
-  asks before a reload or a tab close (`useUnsavedChangesGuard`). An answer that lands after
-  the flow unmounted (Leave, a sign-out) is never shown and never toasted as a success:
-  an error toast names the token as created but not shown, to be revoked; the list is
-  still refetched. Create is not a TanStack mutation, so the token never enters the
-  query or mutation cache, and the page puts it in no store, web storage, history state,
-  cookie, URL, toast, or console line. \
-  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`, `LeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`); `frontend/src/components/ui/Modal.tsx` (`Modal`); `frontend/src/hooks/useModalDialog.ts` (`useModalDialog`) \
-  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `does not close while the create request is in flight, so its answer is still shown`, `stays open through repeated Escapes and a native close while the request is out, and shows its answer`, `an answer that lands after the page unmounted is reported as created but not shown, never as a success`, `asks while the request is out and while the token is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as created but not shown`, `does not ask %s`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `frontend/src/test/components/ModalNativeClose.test.tsx` (`an Escape asks the owner once and cancels the key's default action; a refusing owner keeps it open`, `%i Escapes in a row with a refusing owner: one request each, still open, focus kept`, `with an allowing owner the first Escape closes it, focus returns to the opener, and it stays closed`, `a native close while open is true reopens it, puts focus back where it was, and asks once`, `%i native closes in a row with a refusing owner: reopened each time, one request each`, `a native close with an allowing owner asks once and ends closed; the opener opens it again`, `a cancel the page cannot refuse, then the native close, asks once in all`, `focus that falls from a control in the dialog to the body comes back to the dialog, and the next Escape is a close request`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
+  asks before a reload or a tab close (`useUnsavedChangesGuard`). The list is
+  refetched after every create request, whatever its outcome. A failure the server
+  answered with a 4xx or a 503 created nothing (the create route refuses with a 4xx
+  before it writes anything, it never answers 503 itself, and the
+  gateway's 503 means the request was not passed on): its text is shown through
+  `errorDetail` in a toast. Any other failure may have created the token
+  (`mayHaveBeenCreated`): no answer at all (a network error, a timeout), an answer the
+  client cannot read, a 500 (the route can fail after its commit), a 502, 504, or any
+  other 5xx, any other status that reaches the page as a failure (a 1xx or a 3xx, which
+  the route never answers), and a 2xx whose body has no non-empty string `token` or a
+  field the dialog renders of another type (`isUsableApiTokenCreated`; such a body is
+  never rendered). The toast then says no usable answer came back, so the token may
+  have been created without being shown, to check the list before creating another and
+  to revoke it if it is there. Either way the form stays as typed, so creating again is
+  the admin's choice, made with the refetched list on the page. An answer that lands
+  after the flow unmounted (Leave, a sign-out) is never shown and never toasted as a
+  success: an error toast names the token as created but not shown, to be revoked; the
+  name is operator text, held between U+2068 and U+2069 (`isolated`) and broken
+  anywhere (`BREAK_ANYWHERE_CLASS`). That toast and the may-have-been-created one stay
+  until the admin closes them with their Dismiss button (`toastErrorUntilDismissed`).
+  Create is
+  not a TanStack mutation, so the token never enters the query or mutation cache, and
+  the page puts it in no store, web storage, history state, router state,
+  `window.name`, attribute of the document, cookie, URL, toast, or console line. \
+  Enforced in: `frontend/src/api/apiTokens.ts` (`useCreateApiToken`, `isUsableApiTokenCreated`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`, `mayHaveBeenCreated`, `UnusableAnswerError`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenDialog`, `CreateApiTokenFlow`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/lib/toastUntilDismissed.ts` (`toastErrorUntilDismissed`); `frontend/src/components/ui/DismissibleToastText.tsx` (`DismissibleToastText`); `frontend/src/components/admin/OneTimeSecretLeaveGuard.tsx` (`OneTimeSecretLeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`); `frontend/src/components/ui/Modal.tsx` (`Modal`); `frontend/src/hooks/useModalDialog.ts` (`useModalDialog`) \
+  Pinned by: `frontend/src/test/pages/ApiTokensPage.test.tsx` (`shows the token once with copy and the warning, and holds it nowhere else, before or after close`, `a token holding characters that markup escapes is held nowhere else either`, `does not close while the create request is in flight, so its answer is still shown`, `stays open through repeated Escapes and a native close while the request is out, and shows its answer`, `after %s the page says it may have been created, keeps the form, and the refetched list shows the row`, `the may-have-been-created toast stays until dismissed, and its Dismiss button closes it`, `a retry after a lost answer is the admin's choice, and the row is on the page before they make it`, `%s shows the server's text and keeps the form`, `an answer that lands after the page unmounted is reported as created but not shown, never as a success`, `the late-answer toast stays until dismissed, and its Dismiss button closes it`, `the late-answer toast isolates the name between U+2068 and U+2069 and breaks it anywhere`, `asks while the request is out and while the token is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as created but not shown`, `does not ask %s`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default error duration, in the polite status region, until its Dismiss button closes it`); `frontend/src/test/api/apiTokens.test.tsx` (`create keeps the raw token out of the query client entirely (IAM-APITOK-13)`); `frontend/src/test/api/oneTimeSecret.test.ts` (`a %i is a refusal: nothing was created`, `a %i leaves the outcome unknown`, `a %i, neither a 4xx nor a 503, leaves the outcome unknown`, `%s leaves the outcome unknown`, `accept a full answer, an expiry string, and an absent description`, `a token answer with %s is refused`); `frontend/src/test/components/OneTimeSecretPanel.test.tsx` (`copies the exact value and announces it in the status region`, `moves focus to the copy button, which the note also describes`); `frontend/src/test/components/ModalNativeClose.test.tsx` (`an Escape asks the owner once and cancels the key's default action; a refusing owner keeps it open`, `%i Escapes in a row with a refusing owner: one request each, still open, focus kept`, `with an allowing owner the first Escape closes it, focus returns to the opener, and it stays closed`, `a native close while open is true reopens it, puts focus back where it was, and asks once`, `%i native closes in a row with a refusing owner: reopened each time, one request each`, `a native close with an allowing owner asks once and ends closed; the opener opens it again`, `a cancel the page cannot refuse, then the native close, asks once in all`, `focus that falls from a control in the dialog to the body comes back to the dialog, and the next Escape is a close request`); `tests/e2e/test_api_tokens_playwright.py` (`test_api_token_create_shows_secret_once_then_revoke`)
 - **IAM-APITOK-14.** The create form offers exactly what the server accepts: as
   principals, every account (active or not) whose role is not above the viewer's
   (IAM-APITOK-2); as roles, those above neither the viewer's nor the chosen principal's
@@ -1975,8 +2000,8 @@ page and the `/login/sso` page are in section 8.19.
   one at `AuthGuard`, never fetches the page's chunk. \
   Enforced in: `frontend/src/components/guards.tsx` (`AdminGuard`) \
   Pinned by: `frontend/src/test/components/AdminGuard.test.tsx` (`redirects a non-admin user to /topology and renders nothing`, `renders children for an admin user`, `renders children for a superadmin user`, `renders nothing without crashing while unauthenticated`); `frontend/src/test/lazyRoutes.test.tsx` (`a lazy route in the real route table (issue #1340)`)
-- **IAM-UI-7.** Exactly sixteen paths sit behind `AdminGuard` (the fifteen `/admin/*`
-  pages and `/reporting`), all inside `AuthGuard`. \
+- **IAM-UI-7.** Exactly eighteen paths sit behind `AdminGuard` (the seventeen `/admin/*`
+  paths and `/reporting`), all inside `AuthGuard`. \
   Enforced in: `frontend/src/routes.tsx` (`appRouteElements`) \
   Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`, `every AdminGuard-guarded path also sits under AuthGuard`, `the only unguarded /admin-prefixed path is the bare /admin redirect`); `tests/e2e/test_admin_guard_redirect_playwright.py` (`test_non_admin_redirected_from_remaining_admin_guarded_paths`)
 - **IAM-UI-8.** `isAdminRole` is true only for the exact strings `admin` and

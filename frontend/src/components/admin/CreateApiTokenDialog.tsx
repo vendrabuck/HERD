@@ -2,17 +2,26 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { useAllUsers } from "@/api/admin";
 import { useCreateApiToken } from "@/api/apiTokens";
+import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import { Modal } from "@/components/ui/Modal";
 import { LoadError } from "@/components/ui/LoadError";
 import { OneTimeSecretPanel } from "@/components/admin/OneTimeSecretPanel";
-import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
-import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
+import {
+  OneTimeSecretLeaveGuard,
+  type OneTimeSecretStage,
+} from "@/components/admin/OneTimeSecretLeaveGuard";
 import { canMintForPrincipal, expiryChoice, mintableRoles } from "@/lib/apiTokens";
 import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
+import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { UNSAVED_API_TOKEN_CREATING_TEXT, UNSAVED_API_TOKEN_SHOWN_TEXT } from "@/lib/unsavedChanges";
 import type { ApiTokenCreate, ApiTokenCreated, ApiTokenRole } from "@/types/apiToken.types";
 import type { User } from "@/types/auth.types";
+
+/** The create request failed without a refusal from the server: the token may exist. */
+const ANSWER_LOST_TEXT =
+  "No usable answer came back, so the API token may have been created without being shown. Check the list before creating another, and revoke it if it is there.";
 
 const FIELD_CLASS =
   "w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400";
@@ -32,11 +41,16 @@ const FIELD_CLASS =
  * page (Back, a sign-out, a reload) still drops it, and the server may mint
  * the token anyway. So, while a request is in flight or a token is on screen,
  * the page asks before an in-app navigation leaves it and the browser asks
- * before a reload or a tab close (`useUnsavedChangesGuard`); and an answer
+ * before a reload or a tab close (`OneTimeSecretLeaveGuard`); and an answer
  * that lands after the flow unmounted is never reported as a success: the
  * admin gets an error saying the token was created but not shown, to revoke
- * it. A navigation the guard cannot hold (the signed-out redirect, a closed
- * tab) can still leave such a token, which the list then shows as Active.
+ * it. A failure that is not a refusal the server wrote (`mayHaveBeenCreated`:
+ * no answer, an unreadable or unusable one, a 500, 502, or 504, any status
+ * that is neither a 4xx nor a 503) says the token may have been created, and
+ * the list is refetched either way. That toast and the late answer's stay
+ * until the admin dismisses them. A navigation the guard cannot hold (the
+ * signed-out redirect, a closed tab) can still leave such a token, which the
+ * list then shows as Active.
  */
 export function CreateApiTokenDialog({
   open,
@@ -49,7 +63,7 @@ export function CreateApiTokenDialog({
   callerRole: string | null | undefined;
 }) {
   const { create, isPending } = useCreateApiToken();
-  const [stage, setStage] = useState<CreateStage>("form");
+  const [stage, setStage] = useState<OneTimeSecretStage>("form");
 
   const close = () => {
     if (isPending) return;
@@ -75,31 +89,14 @@ export function CreateApiTokenDialog({
           />
         )}
       </Modal>
-      {open && <LeaveGuard stage={stage} />}
+      {open && (
+        <OneTimeSecretLeaveGuard
+          stage={stage}
+          creatingText={UNSAVED_API_TOKEN_CREATING_TEXT}
+          shownText={UNSAVED_API_TOKEN_SHOWN_TEXT}
+        />
+      )}
     </>
-  );
-}
-
-/**
- * What a navigation away would lose: nothing on the form, a token the server
- * may be minting while the request is out, or the token on screen.
- */
-type CreateStage = "form" | "creating" | "shown";
-
-/**
- * The leave question while something is at stake (see the dialog's
- * docstring). Mounted only while the dialog is open, so the page holds no
- * blocker otherwise.
- */
-function LeaveGuard({ stage }: { stage: CreateStage }) {
-  const guard = useUnsavedChangesGuard(stage !== "form");
-  return (
-    <UnsavedChangesDialog
-      blocker={guard.blocker}
-      description={
-        stage === "creating" ? UNSAVED_API_TOKEN_CREATING_TEXT : UNSAVED_API_TOKEN_SHOWN_TEXT
-      }
-    />
   );
 }
 
@@ -122,7 +119,7 @@ function CreateApiTokenFlow({
    * block as the state change it reports, so the two land in one render and
    * the leave guard never reads a render with a token on screen as clean.
    */
-  onStage: (stage: CreateStage) => void;
+  onStage: (stage: OneTimeSecretStage) => void;
   onClose: () => void;
 }) {
   const usersQuery = useAllUsers();
@@ -188,8 +185,11 @@ function CreateApiTokenFlow({
       if (!mounted.current) {
         // The page went away while the request was out: the token exists but
         // nobody saw it. Say so, without the token, instead of a success.
-        toast.error(
-          `API token "${answer.name}" was created but could not be shown. Revoke it and create another.`,
+        // The name is operator text: isolated, and broken anywhere when long.
+        // It asks for an action, so it stays until dismissed.
+        toastErrorUntilDismissed(
+          `API token "${isolated(answer.name)}" was created but could not be shown. Revoke it and create another.`,
+          { className: BREAK_ANYWHERE_CLASS },
         );
         return;
       }
@@ -198,7 +198,11 @@ function CreateApiTokenFlow({
       toast.success("API token created");
     } catch (err: unknown) {
       onStage("form");
-      toast.error(errorDetail(err, "Failed to create API token"));
+      // A refusal the server wrote created nothing; any other failure may
+      // have, and the list (refetched whatever the outcome) shows it. That
+      // toast asks for an action, so it stays until dismissed.
+      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(ANSWER_LOST_TEXT);
+      else toast.error(errorDetail(err, "Failed to create API token"));
     }
   };
 

@@ -53,6 +53,7 @@ const GrantsPage = lazyPage("GrantsPage", () => import("@/pages/admin/GrantsPage
 const LdapSyncPage = lazyPage("LdapSyncPage", () => import("@/pages/admin/LdapSyncPage"));
 const PurposeReviewPage = lazyPage("PurposeReviewPage", () => import("@/pages/admin/PurposeReviewPage"));
 const ApiTokensPage = lazyPage("ApiTokensPage", () => import("@/pages/admin/ApiTokensPage"));
+const WebhooksPage = lazyPage("WebhooksPage", () => import("@/pages/admin/WebhooksPage"));
 const AboutPage = lazyPage("AboutPage", () => import("@/pages/admin/AboutPage"));
 
 export const appRouteElements = (
@@ -125,6 +126,7 @@ export const appRouteElements = (
         <Route path="/admin/ldap-sync" element={<LdapSyncPage />} />
         <Route path="/admin/purpose-review" element={<PurposeReviewPage />} />
         <Route path="/admin/api-tokens" element={<ApiTokensPage />} />
+        <Route path="/admin/webhooks" element={<WebhooksPage />} />
         <Route path="/admin/about" element={<AboutPage />} />
       </Route>
     </Route>

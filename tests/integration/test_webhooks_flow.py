@@ -640,3 +640,105 @@ async def test_a_webhook_signing_key_is_managed_by_the_integration_service(admin
             await admin_client.delete(f"/inventory/hypervisors/{hypervisor_id}")
         if not deleted:
             await admin_client.delete(f"/v1/webhooks/{webhook_id}")
+
+
+# The keys of a subscription as the Webhooks page reads it, a list row or the
+# PATCH answer (`Webhook` in frontend/src/types/webhook.types.ts).
+_PAGE_WEBHOOK_KEYS = {
+    "id",
+    "target_url",
+    "event_types",
+    "is_active",
+    "description",
+    "created_by",
+    "created_at",
+}
+
+# The keys of a ledger row as the page reads it (`WebhookDelivery` there).
+_PAGE_DELIVERY_KEYS = {
+    "id",
+    "subscription_id",
+    "event_id",
+    "event_type",
+    "status",
+    "attempts",
+    "response_status",
+    "last_error",
+    "created_at",
+    "delivered_at",
+}
+
+
+async def test_the_webhooks_page_calls_answer_no_signing_key(admin_client):
+    """Issue #1330 (INTEG-UI-6, INTEG-UI-8, INTEG-HOOK-28), through the gateway: the
+    calls the Webhooks page makes, in its order (register, list, pause, resume, the
+    ledger, delete), answer the shapes the page reads, and only the register answer
+    carries the signing key; every other answer is read as text and holds no part of
+    it. One call the page never makes is checked the same way: the single-item
+    GET, which a script reads. The ledger's rows, if any (the subscription listens
+    to `device.health_transition`, which a health poll elsewhere in the stack can
+    fire while the test runs), belong to this subscription and have the fields the
+    page reads. After the delete, the single-item GET and the ledger answer 404
+    `Webhook not found`."""
+    description = f"it-1330-page-{uuid.uuid4().hex[:8]}"
+    resp = await admin_client.post(
+        "/v1/webhooks",
+        json={
+            "target_url": ECHO_TARGET,
+            "event_types": ["device.health_transition"],
+            "description": description,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    created = resp.json()
+    webhook_id = created["id"]
+    key = created["secret"]
+    assert set(created) == _PAGE_WEBHOOK_KEYS | {"secret"}
+    deleted = False
+    try:
+        answers = []
+        listed = await admin_client.get("/v1/webhooks")
+        assert listed.status_code == 200, listed.text
+        [row] = [w for w in listed.json() if w["id"] == webhook_id]
+        assert set(row) == _PAGE_WEBHOOK_KEYS
+        assert row["description"] == description
+        assert row["is_active"] is True
+        answers.append(listed)
+
+        for is_active in (False, True):
+            patched = await admin_client.patch(
+                f"/v1/webhooks/{webhook_id}", json={"is_active": is_active}
+            )
+            assert patched.status_code == 200, patched.text
+            assert set(patched.json()) == _PAGE_WEBHOOK_KEYS
+            assert patched.json()["is_active"] is is_active
+            answers.append(patched)
+
+        ledger = await admin_client.get(
+            f"/v1/webhooks/{webhook_id}/deliveries", params={"limit": 100}
+        )
+        assert ledger.status_code == 200, ledger.text
+        assert isinstance(ledger.json(), list), ledger.text
+        for delivery in ledger.json():
+            assert set(delivery) == _PAGE_DELIVERY_KEYS
+            assert delivery["subscription_id"] == webhook_id
+            assert delivery["event_type"] == "device.health_transition"
+        answers.append(ledger)
+
+        single = await admin_client.get(f"/v1/webhooks/{webhook_id}")
+        assert single.status_code == 200, single.text
+        answers.append(single)
+
+        holding = [a.request.url.path for a in answers if key in a.text]
+        assert holding == [], "an answer other than the register answer carries the key"
+
+        gone = await admin_client.delete(f"/v1/webhooks/{webhook_id}")
+        assert gone.status_code == 204, gone.text
+        deleted = True
+        for path in (f"/v1/webhooks/{webhook_id}", f"/v1/webhooks/{webhook_id}/deliveries"):
+            after = await admin_client.get(path)
+            assert after.status_code == 404, after.text
+            assert after.json() == {"detail": "Webhook not found"}
+    finally:
+        if not deleted:
+            await admin_client.delete(f"/v1/webhooks/{webhook_id}")

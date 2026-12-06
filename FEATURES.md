@@ -61,6 +61,15 @@ one per area; all ten areas are written.
   keeps it nowhere after the dialog closes; and revokes a token behind a confirm
   (issue #1330; IAM-APITOK-12 to IAM-APITOK-14 in
   [docs/specs/identity-and-access.md](docs/specs/identity-and-access.md)).
+- **Webhooks page** (Shipped): an admin-only page (`/admin/webhooks`,
+  Administration, Webhooks) over the integration service's webhook routes: it lists
+  every subscription with its target URL (shown as text, never followed), description,
+  events, and Active or Paused state; registers one, refusing in the form exactly what
+  the server's schema refuses; shows the generated signing key once, with a copy
+  action, and keeps it nowhere after the dialog closes; pauses (behind a confirm) and
+  resumes; deletes behind a confirm; and shows each subscription's newest 100 delivery
+  ledger rows with their status, attempts, and last error (issue #1330; INTEG-UI-6 to
+  INTEG-UI-9 in [docs/specs/integration.md](docs/specs/integration.md)).
 - **Encrypted-at-rest credential store** (Shipped): a dedicated secrets service
   holding named secrets whose payloads are AES-GCM envelope-encrypted (an
   environment-supplied key-encryption key wraps per-version data-encryption

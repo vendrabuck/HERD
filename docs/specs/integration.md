@@ -43,7 +43,7 @@ routes (#1080). Rules beyond role are numbered in section 8.
 | Actor | May | May not |
 |---|---|---|
 | User | Call every `/api/v1/reservations` route with their own access token or an exchanged API token (INTEG-FACADE-1); read, mark read, and delete their own notifications (INTEG-INAPP-2); read and change their own notification preferences (INTEG-PREFS-1) | Register, read, or delete a webhook (INTEG-HOOK-1); see another user's notifications; reach any reservation route the facade does not expose (INTEG-FACADE-11) |
-| Admin | Everything a user may; register, list, read, pause, resume, and delete webhook subscriptions and read their delivery ledgers (INTEG-HOOK-1, INTEG-HOOK-9); receive every device health notification (INTEG-HEALTH-1) | Change a subscription's URL, event names, or secret (INTEG-HOOK-9) |
+| Admin | Everything a user may; register, list, read, pause, resume, and delete webhook subscriptions and read their delivery ledgers, through the API or the Webhooks page (INTEG-HOOK-1, INTEG-HOOK-9, INTEG-UI-6); receive every device health notification (INTEG-HEALTH-1) | Change a subscription's URL, event names, or secret (INTEG-HOOK-9) |
 | Superadmin | Same as admin | Same as admin |
 | Another service (internal token) | Nothing: neither service serves an internal route | |
 | External receiver | Receive signed POSTs for the event names a subscription lists (INTEG-HOOK-11, INTEG-HOOK-12) | Call anything back; the delivery is one-way |
@@ -318,7 +318,7 @@ and read each one's delivery history.
 
 **Surfaces.** The six `/api/v1/webhooks` routes (section 5),
 `services/integration/app/routers/webhooks.py`; validation in
-`services/integration/app/schemas/webhook.py`.
+`services/integration/app/schemas/webhook.py`. The admin page over them is section 8.14.
 
 **Rules.**
 
@@ -1178,6 +1178,133 @@ kinds on the Settings page.
 
 **Out of scope.** The header layout around the bell (`frontend/src/components/layout/AppLayout.tsx`).
 
+### 8.14 Webhooks page
+
+**What it does.** An admin registers, lists, pauses, resumes, and deletes webhook
+subscriptions and reads each one's delivery ledger from Administration, Webhooks
+(`/admin/webhooks`, issue #1330), over the routes of section 8.3 with no backend change;
+the signing key is shown once, at registration.
+
+**Surfaces.** `frontend/src/pages/admin/WebhooksPage.tsx`,
+`frontend/src/components/admin/RegisterWebhookDialog.tsx`,
+`frontend/src/components/admin/WebhookDeliveriesDialog.tsx`,
+`frontend/src/components/admin/WebhookName.tsx`,
+`frontend/src/components/admin/OneTimeSecretPanel.tsx`,
+`frontend/src/components/admin/OneTimeSecretLeaveGuard.tsx`, `frontend/src/api/webhooks.ts`,
+`frontend/src/api/oneTimeSecret.ts`, `frontend/src/lib/webhooks.ts`,
+`frontend/src/types/webhook.types.ts`.
+
+**Rules.**
+
+- **INTEG-UI-6.** The Webhooks page sits in the AdminGuard route group, so only an admin
+  or superadmin reaches it (any other viewer is sent to `/topology`), and it has no role
+  check of its own: both roles may do everything on it, as every subscription route
+  allows them (INTEG-HOOK-1). It lists every subscription the list route answers, in its
+  order, with the target URL, the description, the event names, Active or Paused (from
+  `is_active`), and the creation date. A target URL is rendered as text, never as a link
+  (in the list, in the summary beside a new key, in the deliveries dialog, and in the
+  confirm dialogs and the toast that name a subscription by it), and the page never
+  requests it. Each row's actions are named for the subscription: its description when
+  that holds more than spaces, else its target URL (`Show deliveries of webhook <name>`,
+  `Pause webhook <name>`, `Resume webhook <name>`, `Delete webhook <name>`); each such
+  label is plain text that ends with the name. Where a sentence or a title names a
+  subscription (the two confirm dialogs, the deliveries dialog's title), the whole name
+  is in a `<bdi>` (`WebhookName`) whose `[overflow-wrap:anywhere]` breaks a long unbroken
+  name inside its box, so a direction control inside the name (a right-to-left override)
+  reorders no text outside it and nothing is cut; the late-answer toast of INTEG-UI-8,
+  whose text is a string, holds the name between U+2068 and U+2069 (`isolated`) and
+  breaks anywhere. An active row offers Pause, which asks in a confirm dialog before it
+  sends `{"is_active": false}`; a paused row offers Resume, which sends
+  `{"is_active": true}` without asking. While a row's pause or resume is out, that row's
+  Pause and Resume are disabled, so a second click sends nothing. Delete asks in a
+  confirm dialog before it sends the delete. While the pause or delete a confirm dialog
+  sent is out, its Pause or Delete and its Cancel are disabled and the dialog refuses
+  Escape and every other close request (`ConfirmDialog` waits for the promise its
+  handler returns), so a double click, or a second Enter or Space, sends one request and
+  the dialog never reads as cancelled while the request is carried out; it closes once
+  the answer is in. A refusal (the 409 of INTEG-HOOK-25 or
+  INTEG-HOOK-26, a 503) is shown through `errorDetail` in a toast, the confirm dialog
+  closes, and the row stays as it was. A 404 (another admin deleted the subscription
+  after the page listed it) is shown the same way and refetches the list, so the stale
+  row goes; a refusal of any other status does not refetch it. The page offers no
+  change of URL, events, or description and no key rotation, since no route does
+  (section 8.3, Out of scope). \
+  Enforced in: `frontend/src/routes.tsx` (`WebhooksPage`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/webhooks.ts` (`webhookName`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/components/admin/WebhookName.tsx` (`WebhookName`); `frontend/src/pages/admin/WebhooksPage.tsx` (`WebhooksPage`, `changeActive`, `handlePause`, `handleDelete`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`); `frontend/src/api/webhooks.ts` (`useSetWebhookActive`, `useDeleteWebhook`, `refetchListOnNotFound`) \
+  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/pages/WebhooksPage.test.tsx` (`renders one row per webhook in the route's order, its state, and actions named for it`, `renders a target URL as text, never as a link, and never requests it`, `Pause asks first, and Cancel sends nothing`, `Pause sends is_active false, toasts, and the row turns Paused with Resume`, `Resume sends is_active true without asking, toasts, and the row turns Active`, `a resume refused for a webhook with no signing key shows the server's text and stays Paused`, `Delete asks first, and Cancel sends nothing`, `Delete deletes that webhook, toasts, and the row is gone`, `a delete refused with %s shows the server's text, closes the confirmation, and keeps the row`, `a pause refused by the server shows its text, closes the confirmation, and keeps the row Active`, `a %s answered 404 shows the server's text and refetches the list, so the stale row goes`, `a refusal other than 404 does not refetch the list`, `while a resume is out the row's Resume waits, so a double click sends one request`, `a double click on %s's confirm sends one request; both buttons wait for the answer`, `the target URL is never a link in the key summary, the deliveries dialog, the confirm dialogs, or a toast`, `the late-answer toast that names a webhook by its URL holds it as text, never a link`, `the confirmations and the deliveries title isolate the name in a <bdi> that breaks anywhere, and cut nothing`, `each row action's label is plain text that ends with the name, so nothing of it follows the name`, `the late-answer toast isolates the name between U+2068 and U+2069 and breaks it anywhere`); `frontend/src/test/components/ConfirmDialog.test.tsx` (`a double click calls onConfirm once, and both buttons wait for the answer`, `two activations in one task, before the next render, call onConfirm once`, `pressing %s twice on Confirm calls onConfirm once`, `is enabled again after a rejection, which stays the owner's: one left unhandled is still reported`, `Cancel, Escape, and the cancel event do not reach onCancel while it is out, and do once it settled`, `a Confirm that disables itself gives focus to the dialog, where Escape is still the dialog's to answer`, `an owner that closes the dialog before its promise settles finds it enabled when it opens again`, `a handler that returns nothing is unchanged: every click calls it and nothing waits`); `frontend/src/test/api/webhooks.test.tsx` (`setting active to %s sends exactly {is_active} and refetches the list`); `tests/e2e/test_webhooks_playwright.py` (`test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete`)
+- **INTEG-UI-7.** The register form refuses exactly what `WebhookCreate` refuses, never
+  more (INTEG-HOOK-2, INTEG-HOOK-3): an empty target URL, one over 2048 characters, or
+  one that does not start with `http://` or `https://` (case-sensitive); no event; and a
+  description over 1024 characters, each length counted in code points as the schema
+  counts it, not in UTF-16 units. It offers the seven event names of
+  `KNOWN_EVENT_TYPES` as checkboxes, sends the ticked ones in that order, sends the URL
+  and the description as typed, leaves `description` out when it is empty, and never
+  sends a `secret`, so the server generates the key (INTEG-HOOK-5). A refusal is a
+  toast before any request. Whether the host resolves to a public address is decided
+  by the server only; its refusal, and any other (422, 403, 413, 503), is shown through
+  `errorDetail` in a toast and the form stays as typed.
+  `frontend/src/test/fixtures/webhookFormCases.json` holds forms, the body sent for
+  each, and whether the schema accepts it; the frontend test holds the form to it and
+  the integration test holds the schema to it. One case is a known disagreement, the
+  only one the table allows: a URL holding a lone surrogate passes the form and is
+  sent, and the server refuses the body with a 422 (`string_unicode` at `body`); the
+  table carries that answer, the integration test holds the running app to it, and the
+  page shows its message, so the form is never stricter than the server. \
+  Enforced in: `frontend/src/lib/webhooks.ts` (`WEBHOOK_EVENT_TYPES`, `webhookFormProblem`, `webhookCreateBody`, `codePointLength`); `frontend/src/components/admin/RegisterWebhookDialog.tsx` (`RegisterWebhookFlow`) \
+  Pinned by: `frontend/src/test/lib/webhooks.test.ts` (`offers exactly the server's event names`, `%s: refused by the form exactly when the server refuses it`, `%s: sends the body the server judged`, `counts length in code points, as Python does, not UTF-16 units`, `the only case the form sends and the server refuses is a lone surrogate`); `services/integration/tests/test_webhook_form_parity.py` (`test_the_form_offers_exactly_the_known_event_types`, `test_the_cases_cover_both_outcomes_on_every_field`, `test_the_server_schema_accepts_the_sent_body_exactly_when_the_table_says`, `test_the_only_known_disagreement_is_a_lone_surrogate`, `test_the_running_app_answers_a_known_disagreement_as_the_table_says`); `frontend/src/test/pages/WebhooksPage.test.tsx` (`offers the seven event names, none ticked, and sends no description when it is empty`, `%s is refused in a toast, with no request`, `a URL of 2048 code points in 4086 UTF-16 units is sent, since the server counts code points`, `%s shows the server's text and keeps the form`, `a URL with a lone surrogate is sent, and the server's refusal reaches the admin`)
+- **INTEG-UI-8.** The page shows the signing key from the register answer once, in the
+  register dialog, read-only (`autocomplete` off), with a copy action, a note that it
+  will not be shown again, and how a receiver checks `X-HERD-Signature`. It is held only
+  in the state of the dialog's inner flow, which unmounts when the dialog closes (Done,
+  the close button, or Escape), so closing drops it; the dialog does not close while
+  the register request is in flight, and its Register button is disabled then. That
+  holds whatever the browser does natively: focus stays in the dialog when its Register
+  button disables itself, so Escape pressed any number of times reaches the shared
+  `Modal` as a close request the dialog refuses, and a close the browser makes by itself
+  is undone by `Modal`, which shows the dialog again while its owner keeps it open. The
+  summary beside the key shows the target URL, the events, and the description, or
+  `None` when there is none. While the request is in flight or the key is shown, the
+  page asks before an in-app navigation leaves it and the browser asks before a reload
+  or a tab close. The list is refetched after every register request, whatever its
+  outcome. A failure the server answered with a 4xx or a 503 registered nothing
+  (integration's route refuses with a 4xx before it stores anything, its 503 means the
+  key could not be stored and nothing was, and the gateway's 503 means the request was
+  not passed on): its text is shown through `errorDetail` in a toast. Any other failure
+  may have registered the webhook (`mayHaveBeenCreated`): no answer at all (a network
+  error, a timeout), an answer the client cannot read, a 500 (the route can fail after
+  its commit), a 502, 504, or any other 5xx, any other status that reaches the page as a
+  failure (a 1xx or a 3xx, which the route never answers), and a 2xx whose body has no
+  non-empty string `secret` or a field the dialog renders of another type
+  (`isUsableWebhookCreated`; such a body is never rendered). The toast then says no
+  usable answer came back, so the webhook may have been registered without its key
+  being shown, to check the list before registering it again and to delete it if it is
+  there; it stays until the admin closes it with its Dismiss button
+  (`toastErrorUntilDismissed`), as does the late-answer toast below. Either way the form
+  stays as typed, so registering again is the admin's choice, made with the refetched
+  list on the page. An answer that lands after the flow unmounted (Leave, a sign-out)
+  is never shown and never toasted as a success: an error toast names the webhook as
+  registered but its key not shown, to delete it and register it again. Register is
+  not a TanStack mutation, so the key never enters the query or mutation cache, and the
+  page puts it in no store, web storage, history state, router state, `window.name`,
+  attribute of the document, cookie, URL, toast, or console line. \
+  Enforced in: `frontend/src/api/webhooks.ts` (`useRegisterWebhook`, `isUsableWebhookCreated`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`, `mayHaveBeenCreated`, `UnusableAnswerError`); `frontend/src/components/admin/RegisterWebhookDialog.tsx` (`RegisterWebhookDialog`, `RegisterWebhookFlow`); `frontend/src/lib/toastUntilDismissed.ts` (`toastErrorUntilDismissed`); `frontend/src/components/ui/DismissibleToastText.tsx` (`DismissibleToastText`); `frontend/src/components/admin/OneTimeSecretLeaveGuard.tsx` (`OneTimeSecretLeaveGuard`); `frontend/src/components/admin/OneTimeSecretPanel.tsx` (`OneTimeSecretPanel`); `frontend/src/components/ui/Modal.tsx` (`Modal`); `frontend/src/hooks/useModalDialog.ts` (`useModalDialog`) \
+  Pinned by: `frontend/src/test/pages/WebhooksPage.test.tsx` (`shows the key once with copy and the warning, and holds it nowhere else, before or after close`, `a key holding characters that markup escapes is held nowhere else either`, `the summary beside the key says None for a webhook registered without a description`, `does not close while the register request is in flight, so its answer is still shown`, `stays open through repeated Escapes and a native close while the request is out, and shows its answer`, `after %s the page says it may have been registered, keeps the form, and the refetched list shows the row`, `the may-have-been-registered toast stays until dismissed, and its Dismiss button closes it`, `a retry after a lost answer is the admin's choice, and the row is on the page before they make it`, `%s shows the server's text and keeps the form`, `an answer that lands after the page unmounted is reported as registered but not shown, never as a success`, `the late-answer toast stays until dismissed, and its Dismiss button closes it`, `asks while the request is out and while the key is shown; Keep editing stays`, `Leave while the request is out goes, and the late answer is reported as registered but not shown`, `does not ask %s`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default error duration, in the polite status region, until its Dismiss button closes it`, `passes a class to the toast's box and returns the toast's id`); `frontend/src/test/api/webhooks.test.tsx` (`register keeps the signing key out of the query client entirely (INTEG-UI-8)`); `frontend/src/test/api/oneTimeSecret.test.ts` (`a %i is a refusal: nothing was created`, `a 503 is a refusal: the key store refused, or the gateway did not pass the request on`, `a %i leaves the outcome unknown`, `a %i, neither a 4xx nor a 503, leaves the outcome unknown`, `%s leaves the outcome unknown`, `a webhook answer with %s is refused`); `tests/integration/test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`); `tests/e2e/test_webhooks_playwright.py` (`test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete`)
+- **INTEG-UI-9.** The deliveries dialog of a subscription reads its newest 100 ledger
+  rows (`limit=100`, the route's default) and shows them in the route's order with the
+  event name and id, the status as stored (`delivered`, `dead`, `failed`), the attempt
+  count, the last answer's status, `last_error` as text, and when the row was written and
+  delivered, with a count per status above them. The route answers no total, so when 100
+  rows come back the dialog says older ones, if any, are not listed. It shows `No
+  deliveries yet` for an empty ledger, `LoadError` with Retry for a failed read (a 404
+  `Webhook not found` included, which also refetches the list, so the stale row goes),
+  and keeps the rows under `LoadErrorNotice` when a Refresh fails. The target URL in its
+  sentence is text in a `<bdi>`, broken at any character (`break-all`). The list route
+  says nothing about deliveries, so a failing receiver is seen here only. \
+  Enforced in: `frontend/src/components/admin/WebhookDeliveriesDialog.tsx` (`WebhookDeliveriesDialog`); `frontend/src/api/webhooks.ts` (`useWebhookDeliveries`, `DELIVERIES_LIMIT`, `refetchListOnNotFound`); `frontend/src/lib/webhooks.ts` (`deliveryCounts`) \
+  Pinned by: `frontend/src/test/pages/WebhooksPage.test.tsx` (`lists the ledger the route answers, newest first as served, with each failure's text`, `an empty ledger shows the empty state`, `a read answered 404 shows the server's reason and refetches the list, so the stale row goes`, `a failed read shows the server's reason with Retry, which loads the ledger`, `an answer of %i rows says older ones are not listed: %s`, `Refresh reads the ledger again; a failed refresh keeps the rows and says so`); `frontend/src/test/api/webhooks.test.tsx` (`deliveries reads the newest rows with the route's default limit, and nothing without an id`); `tests/e2e/test_webhooks_playwright.py` (`test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete`)
+
+**Out of scope.** The routes and their rules (sections 8.3 and 8.4); the Settings
+page's Webhook toggle, which is the unrelated notification channel (section 8.13).
+
 ## 9. Errors
 
 | Status | Error key or detail | When | Rule |
@@ -1263,11 +1390,11 @@ calls in notifications; the 20-item bell list and its 30 second unread poll.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhook_signing_keys.py`, `test_signing_key_migration.py`, `test_webhooks_router_direct.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `services/common/tests/test_durable_consumer_runtime.py` (the shared consumer runtime); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in section 8.13 | In-memory SQLite, except `test_webhook_signing_keys.py`, which uses a file-backed SQLite database with a connection per session because its fan-out tests run two deliveries at once; upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
+| Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhook_signing_keys.py`, `test_signing_key_migration.py`, `test_webhooks_router_direct.py`, `test_webhook_form_parity.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `services/common/tests/test_durable_consumer_runtime.py` (the shared consumer runtime); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in sections 8.13 and 8.14 (vitest with MSW) | In-memory SQLite, except `test_webhook_signing_keys.py`, which uses a file-backed SQLite database with a connection per session because its fan-out tests run two deliveries at once; upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
 | Functional (through the service API) | the httpx-against-the-app tests in `test_facade.py`, `test_webhooks.py`, `test_webhook_signing_keys.py`, and `services/notifications/tests/test_router.py`; `services/notifications/tests/test_functional_dispatch_path.py`; each service's `test_nats_connect_real_client.py` (the real NATS client against a closed port, then a listener on it, with `/health` asked through the app while the start is retried) | The facade's upstream is a stubbed transport; the secrets service is the in-memory `FakeSecretsService` of `services/integration/tests/conftest.py` |
-| Integration (running stack) | `tests/integration/test_v1_facade.py`, `test_webhooks_flow.py`, `test_webhook_slow_receiver_live.py`, `test_notifications_flow.py`, `test_notification_channels_flow.py`, `test_reservation_failed_notification.py`, `test_health_alerting_flow.py`, `test_nats_consumer_configs_live.py`, `test_consumer_start_retry_live.py`; `tests/contract/test_openapi_schema.py` | The health tests publish the event straight to `HERD_HEALTH` with a fresh `event_id` rather than driving the poller. The slow-receiver test binds a peer consumer and flakes on a stack other sessions use |
+| Integration (running stack) | `tests/integration/test_v1_facade.py`, `test_webhooks_flow.py`, `test_webhook_slow_receiver_live.py`, `test_notifications_flow.py`, `test_notification_channels_flow.py`, `test_reservation_failed_notification.py`, `test_health_alerting_flow.py`, `test_nats_consumer_configs_live.py`, `test_consumer_start_retry_live.py`; `tests/contract/test_openapi_schema.py` | The health tests publish the event straight to `HERD_HEALTH` with a fresh `event_id` rather than driving the poller. The slow-receiver test binds a peer consumer and flakes on a stack other sessions use. `test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`) walks the Webhooks page's calls in its order |
 | Stress and load | `tests/load/locustfile.py` (`NotificationUser`: unread count, list, preference reads and writes) | Nothing loads the facade, webhook fan-out, or the consumers |
-| Browser end-to-end | `tests/e2e/test_notifications_bell.py`, `tests/e2e/test_settings_page.py` | `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`) clicks mark read; nothing clicks delete in a browser; the facade and webhooks have no interface |
+| Browser end-to-end | `tests/e2e/test_notifications_bell.py`, `tests/e2e/test_settings_page.py`, `tests/e2e/test_webhooks_playwright.py` | `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`) clicks mark read; nothing clicks a notification's delete in a browser; the facade has no interface; the webhooks e2e drives no delivery, so its deliveries view is read empty or as the stack has it |
 
 Not run for this document: nothing here was checked against a running stack. The unit,
 functional, integration, contract, load, and browser suites were read, not run; only
@@ -1275,7 +1402,9 @@ functional, integration, contract, load, and browser suites were read, not run; 
 `docs/api/v1-openapi.json` by building the app in-process. The shared consumer runtime
 (issue #1350) was written with its unit tests, both services' suites, and the real-client
 tests run; `tests/integration/test_consumer_start_retry_live.py` runs in CI's
-`integration` job, not on the host that wrote it.
+`integration` job, not on the host that wrote it. The Webhooks page (issue #1330, section 8.14) was written
+with its vitest suites and the parity test run; its integration and browser tests were
+read against their fixtures, not run.
 
 ## 13. Known limits and gaps
 

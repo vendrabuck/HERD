@@ -33,6 +33,7 @@ const EXPECTED_ADMIN_GUARDED_PATHS = [
   "/admin/ldap-sync",
   "/admin/purpose-review",
   "/admin/api-tokens",
+  "/admin/webhooks",
   "/admin/about",
 ];
 

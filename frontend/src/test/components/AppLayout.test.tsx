@@ -83,6 +83,7 @@ const ADMIN_DROPDOWN_ENTRIES: [string, string][] = [
   ["/admin/ldap-sync", "LDAP Sync"],
   ["/admin/users", "Users"],
   ["/admin/api-tokens", "API Tokens"],
+  ["/admin/webhooks", "Webhooks"],
   ["/admin/about", "About"],
 ];
 
