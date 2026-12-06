@@ -849,7 +849,7 @@ def _stage_pre_claim_failure(layer: str, site: str, before_write, stack: ExitSta
 
     async def _define(*args, **kwargs):
         await _seam()
-        return False, 1, "boom"
+        return False, 1, "boom", False
 
     async def _resolve(*args, **kwargs):
         await _seam()

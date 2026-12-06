@@ -1,3 +1,4 @@
+import { ownValue } from "@/lib/ownValue";
 import type { SectionDefinition } from "@/types/template.types";
 
 interface DynamicFieldRendererProps {
@@ -25,7 +26,7 @@ export function DynamicFieldRenderer({
             {section.name}
           </legend>
           {section.fields.map((field) => {
-            const value = fieldData[field.key] ?? field.default ?? "";
+            const value = ownValue(fieldData, field.key) ?? field.default ?? "";
             return (
               <div key={field.key}>
                 <label

@@ -284,6 +284,11 @@
             ],
             "title": "Created By"
           },
+          "delete_pending": {
+            "default": false,
+            "title": "Delete Pending",
+            "type": "boolean"
+          },
           "description": {
             "anyOf": [
               {
@@ -430,6 +435,11 @@
               }
             ],
             "title": "Created By"
+          },
+          "delete_pending": {
+            "default": false,
+            "title": "Delete Pending",
+            "type": "boolean"
           },
           "description": {
             "anyOf": [

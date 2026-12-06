@@ -56,7 +56,7 @@ routes (#1080). Rules beyond role are numbered in section 8.
 | Contract version | The fixed `1.0.0` in the facade's OpenAPI `info.version`; not the product version | integration | `services/integration/app/main.py` |
 | Published contract | The hand-maintained OpenAPI document external clients read | integration | `docs/api/v1-openapi.json` |
 | Contract snapshot | The method, path, and schema-signature record the contract test compares against | tests | `tests/contract/snapshots/v1.json` |
-| Webhook subscription | An admin-registered target URL, the event names it wants, the id of its HMAC signing key in the secrets service (`signing_key_id`, bare, no foreign key; never the key), an `is_active` flag, and the creator's user id (bare, no foreign key) | integration | `webhook_subscriptions` (`WebhookSubscription` in `services/integration/app/models/webhook.py`) |
+| Webhook subscription | An admin-registered target URL, the event names it wants, the id of its HMAC signing key in the secrets service (`signing_key_id`, bare, no foreign key; never the key), an `is_active` flag, the creator's user id (bare, no foreign key), and `delete_started_at`, set when a delete began and kept until a delete finishes (INTEG-HOOK-25) | integration | `webhook_subscriptions` (`WebhookSubscription` in `services/integration/app/models/webhook.py`) |
 | Webhook signing key | The shared HMAC key a receiver verifies deliveries with, stored as a secret named `webhook-signing-key-<subscription id>` whose data is `{"hmac_key": <key>}`, managed by the integration service (`managed_by` `integration`, OPS-SECRET-20) | secrets (stored), integration (writes, reads, deletes) | the secrets service's encrypted store (`operations-and-observability.md`) |
 | Delivery ledger row | One row per (subscription, source event): status, attempts, last response status, last error text, timestamps. It is the redelivery dedupe record and the dead-letter record | integration | `webhook_deliveries` (`WebhookDelivery`), unique on `(subscription_id, event_id)`, foreign key to the subscription with `ON DELETE CASCADE` |
 | Event id | The producer-stamped `event_id` in an event payload, else the JetStream `<stream>:<sequence>`; the idempotency key both services use | the producing service; read here | the event payload |
@@ -82,6 +82,21 @@ Two small state machines live in this area. The rules the tables cite are in sec
 | (none) | `failed` | webhook consumer (`deliver_one`) | the destination is not allowed, or the signing key is gone or cannot be read | nothing | INTEG-HOOK-23, INTEG-HOOK-27 |
 | `dead` or `failed` | `delivered`, `dead`, or `failed` | a redelivered or republished event (`deliver_one`) | none | nothing | INTEG-HOOK-15, INTEG-HOOK-23, INTEG-HOOK-27 |
 | `delivered` | anything | nothing | none | nothing | INTEG-HOOK-17 |
+
+**States of a webhook subscription.** Live (`delete_started_at` null; active or paused by
+`is_active`, INTEG-HOOK-9), delete pending (`delete_started_at` set; it is left out of
+every event whose targets are loaded after the mark commits, it cannot be resumed, and its
+signing key may or may not still exist), and gone. A row is never gone while its key may
+still exist, and nothing makes a row live again once a delete has begun, so a delete never
+leaves a subscription that goes on receiving events without its key: only a fan-out that
+loaded its targets before the mark committed still finishes, and records `signing key not
+found` (INTEG-HOOK-27) when the key is already gone (INTEG-HOOK-25).
+
+| From | To | Performed by | Guard | Stages | Rule |
+|---|---|---|---|---|---|
+| (none) | live, active | `POST /webhooks` | the key was stored | nothing | INTEG-HOOK-24 |
+| live | delete pending | `DELETE /webhooks/{id}`, its first write | the row has a `signing_key_id` | nothing | INTEG-HOOK-25 |
+| live or delete pending | gone | `DELETE /webhooks/{id}`, its last write | the secrets service answered 204 or its own `Secret not found`, or the row has no `signing_key_id` | nothing | INTEG-HOOK-25 |
 
 **Statuses of a notification.** Unread (`read_at` null) and read (`read_at` set).
 
@@ -357,9 +372,11 @@ and read each one's delivery history.
   Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_principal_id`); `services/integration/app/schemas/webhook.py` (`WebhookCreated`) \
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_create_generates_secret_when_omitted`, `test_create_accepts_explicit_secret`); `services/integration/tests/test_webhooks_router_direct.py` (`test_create_webhook_direct_sets_created_by_from_sub`, `test_principal_id_none_on_malformed_sub`)
 - **INTEG-HOOK-6.** The list (newest first) and the single read never carry the secret;
-  an unknown id is 404 `Webhook not found`. \
-  Enforced in: `services/integration/app/routers/webhooks.py` (`list_webhooks`, `get_webhook`); `services/integration/app/schemas/webhook.py` (`WebhookResponse`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_list_omits_secret_and_get_404`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_webhooks_direct_orders_newest_first`)
+  an unknown id is 404 `Webhook not found`. Every subscription answer (the list, the
+  single read, the PATCH answer, and the registration's 201) carries `delete_pending`,
+  true exactly when `delete_started_at` is set (INTEG-HOOK-25). \
+  Enforced in: `services/integration/app/routers/webhooks.py` (`list_webhooks`, `get_webhook`); `services/integration/app/schemas/webhook.py` (`WebhookResponse`); `services/integration/app/models/webhook.py` (`delete_pending`) \
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_list_omits_secret_and_get_404`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_webhooks_direct_orders_newest_first`); `services/integration/tests/test_webhook_signing_keys.py` (`test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`); `tests/integration/test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
 - **INTEG-HOOK-7.** A delete answers 204; an unknown id is 404 `Webhook not found`. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`) \
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_delete_returns_204`); `services/integration/tests/test_webhooks_router_direct.py` (`test_delete_webhook_direct_404_raises_http_exception`)
@@ -379,9 +396,13 @@ and read each one's delivery history.
   delivery whose targets were loaded before the pause is not interrupted: it makes its
   remaining attempts and records its row. The change is logged with action
   `webhook_active_changed`. A resume of a subscription with no signing key is refused
-  with 409 (INTEG-HOOK-26). \
-  Enforced in: `services/integration/app/routers/webhooks.py` (`update_webhook`); `services/integration/app/schemas/webhook.py` (`WebhookUpdate`); `services/integration/app/services/delivery.py` (`load_matching_targets`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_patch_pauses_and_resumes_a_subscription`, `test_patch_requires_admin`, `test_patch_unknown_webhook_is_404`, `test_patch_refuses_anything_but_a_boolean_is_active`, `test_patch_keeps_the_delivery_ledger`, `test_paused_subscription_gets_no_new_event_and_nothing_queued`, `test_delivery_loaded_before_a_pause_finishes_its_attempts`); `services/integration/tests/test_webhooks_router_direct.py` (`test_create_webhook_direct_sets_created_by_from_sub`, `test_update_webhook_direct_toggles_is_active`, `test_update_webhook_direct_404_raises_http_exception`); `tests/integration/test_webhooks_flow.py` (`test_paused_webhook_receives_nothing_until_resumed`)
+  with 409 (INTEG-HOOK-26). A resume of a subscription whose delete began and has not
+  finished (`delete_started_at` set, INTEG-HOOK-25) is refused with 409 `A delete of this
+  subscription has not finished, so its signing key may be gone; delete it again`, logged
+  with action `webhook_resume_refused`, before anything changes; pausing it is allowed and
+  changes no delivery. \
+  Enforced in: `services/integration/app/routers/webhooks.py` (`update_webhook`, `DELETE_PENDING_DETAIL`); `services/integration/app/schemas/webhook.py` (`WebhookUpdate`); `services/integration/app/services/delivery.py` (`load_matching_targets`) \
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_patch_pauses_and_resumes_a_subscription`, `test_patch_requires_admin`, `test_patch_unknown_webhook_is_404`, `test_patch_refuses_anything_but_a_boolean_is_active`, `test_patch_keeps_the_delivery_ledger`, `test_paused_subscription_gets_no_new_event_and_nothing_queued`, `test_delivery_loaded_before_a_pause_finishes_its_attempts`); `services/integration/tests/test_webhooks_router_direct.py` (`test_create_webhook_direct_sets_created_by_from_sub`, `test_update_webhook_direct_toggles_is_active`, `test_update_webhook_direct_404_raises_http_exception`); `services/integration/tests/test_webhook_signing_keys.py` (`test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`); `tests/integration/test_webhooks_flow.py` (`test_paused_webhook_receives_nothing_until_resumed`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
 - **INTEG-HOOK-10.** The delivery history of a subscription is returned newest first;
   `limit` defaults to 100 and is clamped into 1 to 500 rather than refused; an unknown
   subscription is 404 `Webhook not found`. \
@@ -420,31 +441,53 @@ and read each one's delivery history.
   container. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_run_to_completion`, `_settle_unwritten_registration`, `_remove_orphaned_key`); `services/integration/app/services/signing_keys.py` (`store_signing_key`, `delete_signing_key`, `signing_key_name`, `SIGNING_KEY_FIELD`, `MANAGED_BY`) \
   Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_registration_stores_the_key_in_secrets_and_only_its_id_in_the_row`, `test_no_table_of_the_integration_schema_holds_the_key`, `test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_stored`, `test_a_row_that_cannot_be_written_removes_the_stored_key`, `test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_name`, `test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key`, `test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key`, `test_a_request_cancelled_at_the_commit_still_removes_the_stored_key`, `test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_and_propagates`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_store_without_an_internal_token_stores_nothing_and_sends_nothing`, `test_store_refuses_every_answer_but_a_201_with_an_id`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
-- **INTEG-HOOK-25.** A delete removes the subscription's signing key from the secrets
-  service before it deletes the row: one `DELETE
-  /internal/secrets/{signing_key_id}?managed_by=integration` with `INTERNAL_API_TOKEN`
-  (OPS-SECRET-23; the admin's token never reaches the secrets service), where a 204, or
-  a 404 whose body is the secrets service's own `{"detail": "Secret not found"}` (the key
-  is already gone), counts as removed; any other 404 (a bare one, the framework's `Not
-  Found` that a secrets service without the internal delete answers, or a body that is
-  not that JSON object) is the 503 below, so the row is never deleted while its key may
-  still exist. A 409 whose detail's `error` is
+- **INTEG-HOOK-25.** A delete of a subscription with a `signing_key_id` makes three
+  writes, in order (issue #1771). First it sets `delete_started_at` and commits, unless an
+  earlier attempt set it (the first attempt's time is kept); from then on the
+  subscription is left out of every event whose targets are loaded after the mark
+  commits (INTEG-HOOK-11) and its resume is refused (INTEG-HOOK-9), and nothing clears
+  the mark. A fan-out that loaded its targets before the mark committed is not
+  interrupted: its delivery to the subscription finishes, and records `signing key not
+  found` (INTEG-HOOK-27) when the key is gone by the time it reads it, or delivers as
+  usual when its read finds the key. Second it removes the signing key from the
+  secrets service: one `DELETE /internal/secrets/{signing_key_id}?managed_by=integration`
+  with `INTERNAL_API_TOKEN` (OPS-SECRET-23; the admin's token never reaches the secrets
+  service), where a 204, or a 404 whose body is the secrets service's own `{"detail":
+  "Secret not found"}` (the key is already gone), counts as removed; any other 404 (a bare
+  one, the framework's `Not Found` that a secrets service without the internal delete
+  answers, or a body that is not that JSON object) is the 503 below. Third it deletes the
+  row, its ledger with it (INTEG-HOOK-8), and answers 204. A 409 whose detail's `error` is
   `secret_in_use` (a hypervisor references the secret, OPS-SECRET-13; since issue #1650
   only a hypervisor pointed at the key before the key was marked managed, or by an
-  inventory still running an older release during an upgrade, INV-HYP-17)
-  answers 409 `The
-  signing key of this subscription is in use elsewhere in the secrets service; release
-  it there first, then delete the subscription again`, nothing is deleted, the log
-  action is `webhook_signing_key_in_use`, and the secrets service's detail is not
-  relayed. When the key cannot be removed for any other reason (unreachable, timed out,
-  no internal token configured, or any other answer, a 401, a 403, every 5xx, the
-  secrets service's OPS-SECRET-14 refusal, every other 404, and any other 409, such as
-  `This secret is not managed by the calling service` or a `detail` that is the bare
-  string `secret_in_use`, included), the answer is 503 `Secrets service unavailable`, nothing is
-  deleted, and the log action is `webhook_signing_key_delete_failed`. A row with no
-  `signing_key_id` (INTEG-HOOK-26) is deleted without a call. \
-  Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`, `SIGNING_KEY_IN_USE_DETAIL`); `services/integration/app/services/signing_keys.py` (`delete_signing_key`, `_is_in_use_refusal`, `_is_secret_not_found`, `SECRET_NOT_FOUND_DETAIL`, `SigningKeyInUse`, `MANAGED_BY`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delete_removes_the_key_then_the_row`, `test_delete_of_a_key_already_gone_still_deletes_the_row`, `test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed`, `test_delete_of_a_key_in_use_is_409_and_deletes_nothing`, `test_delete_of_a_row_without_a_key_id_calls_no_secrets_route`, `test_delete_direct_503_raises_with_the_fixed_detail`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`, `test_delete_without_an_internal_token_removes_nothing_and_sends_nothing`, `test_delete_refuses_every_other_answer`, `test_delete_of_a_key_not_managed_here_is_503_and_deletes_nothing`, `test_the_not_found_detail_is_the_one_the_secrets_internal_delete_answers`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
+  inventory still running an older release during an upgrade, INV-HYP-17) answers 409
+  `The signing key of this subscription is in use elsewhere in the secrets service;
+  release it there first, then delete the subscription again`, the log action is
+  `webhook_signing_key_in_use`, and the secrets service's detail is not relayed. When the
+  key cannot be removed for any other reason (unreachable, timed out, no internal token
+  configured, or any other answer, a 401, a 403, every 5xx, the secrets service's
+  OPS-SECRET-14 refusal, every other 404, and any other 409, such as `This secret is not
+  managed by the calling service` or a `detail` that is the bare string `secret_in_use`,
+  included), the answer is 503 `Secrets service unavailable` and the log action is
+  `webhook_signing_key_delete_failed`. What a delete can leave behind: after a 409 or a
+  503, or when the request stops after the first write (a commit that fails, a
+  cancellation, a process that stops), the row is kept with the mark, `delete_pending`
+  true in every answer that lists it (INTEG-HOOK-6), and its key may or may not still
+  exist: a timeout, a dropped connection, or a 5xx does not say whether the secrets
+  service removed it. When the first write itself fails, nothing is sent and the row is
+  unchanged. So the row is never deleted while its key may still exist, and no event
+  whose targets are loaded after the mark commits is delivered to the subscription.
+  Deleting it again repairs it: the key's removal is safe to repeat, since a key already
+  removed answers `Secret not found`, which counts as removed. The mark is forward-only
+  because a refusal that cleared it could make a row live again while an earlier
+  attempt, whose answer was lost, had removed its key. A row with no `signing_key_id`
+  (INTEG-HOOK-26) is deleted without a call and without the mark. Migration 0005 adds
+  `delete_started_at`, null on every existing row; its downgrade pauses every row whose
+  delete had begun, then drops the column, so the older release does not deliver to a
+  row whose key may be gone. The mark does not survive a downgrade followed by an
+  upgrade: such a row comes back paused with `delete_started_at` null, so a resume of it
+  is allowed although its key may be gone; delete it instead. \
+  Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`, `SIGNING_KEY_IN_USE_DETAIL`); `services/integration/app/models/webhook.py` (`delete_started_at`, `delete_pending`); `services/integration/migrations/versions/0005_webhook_delete_started_at.py` (`upgrade`, `downgrade`); `services/integration/app/services/signing_keys.py` (`delete_signing_key`, `_is_in_use_refusal`, `_is_secret_not_found`, `SECRET_NOT_FOUND_DETAIL`, `SigningKeyInUse`, `MANAGED_BY`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delete_removes_the_key_then_the_row`, `test_delete_of_a_key_already_gone_still_deletes_the_row`, `test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed`, `test_delete_of_a_key_in_use_is_409_and_deletes_nothing`, `test_delete_of_a_row_without_a_key_id_calls_no_secrets_route`, `test_delete_direct_503_raises_with_the_fixed_detail`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`, `test_delete_without_an_internal_token_removes_nothing_and_sends_nothing`, `test_delete_refuses_every_other_answer`, `test_delete_of_a_key_not_managed_here_is_503_and_deletes_nothing`, `test_the_not_found_detail_is_the_one_the_secrets_internal_delete_answers`, `test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_fan_out_loaded_before_the_mark_finishes_its_delivery_to_the_marked_row`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`, `test_a_refusal_after_an_unconfirmed_removal_never_makes_the_row_live_again`, `test_a_mark_that_cannot_be_committed_sends_nothing_and_leaves_the_row_live`, `test_a_row_that_cannot_be_deleted_after_its_key_went_stays_marked_until_deleted_again`, `test_a_delete_cancelled_after_the_key_went_stays_marked_until_deleted_again`, `test_a_live_row_whose_key_is_already_gone_is_recorded_failed_and_deleted_on_request`); `services/integration/tests/test_delete_started_at_migration.py` (`test_upgrade_adds_delete_started_at_null_on_every_row_and_changes_no_row`, `test_downgrade_pauses_exactly_the_rows_whose_delete_began_and_drops_the_column`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
 - **INTEG-HOOK-26.** Migration 0003 removes the keys stored in the integration schema
   before issue #1106: it overwrites every stored key with an empty string, sets every
   existing subscription's `is_active` to false, adds the nullable `signing_key_id`, and
@@ -476,10 +519,15 @@ and then recorded as dead without holding up anyone else.
 
 **Rules.**
 
-- **INTEG-HOOK-11.** An event is delivered to every subscription that is active and lists
-  the payload's `event` value; a subscription for other names receives nothing. \
+- **INTEG-HOOK-11.** An event is delivered to every subscription that, when the event's
+  targets are loaded, is active, lists the payload's `event` value, and has no delete
+  under way (`delete_started_at` null, INTEG-HOOK-25); a subscription for other names, or
+  one whose delete began before the targets are loaded, receives nothing and gains no
+  ledger row. A fan-out that loaded a subscription before its mark committed is not
+  interrupted: its delivery finishes, and records `signing key not found`
+  (INTEG-HOOK-27) when the key is gone by the time it reads it. \
   Enforced in: `services/integration/app/services/delivery.py` (`load_matching_targets`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_load_matching_targets_filters_by_event_and_active`); `services/integration/tests/test_nats_consumer.py` (`test_handle_event_routes_health_transition_to_matching_subscription`, `test_handle_event_health_transition_not_delivered_to_reservation_only_subscription`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_for_health_transition`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_load_matching_targets_filters_by_event_and_active`, `test_load_matching_targets_leaves_out_a_subscription_whose_delete_began`); `services/integration/tests/test_webhook_signing_keys.py` (`test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_fan_out_loaded_before_the_mark_finishes_its_delivery_to_the_marked_row`, `test_a_refusal_after_an_unconfirmed_removal_never_makes_the_row_live_again`); `tests/integration/test_webhooks_flow.py` (`test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`); `services/integration/tests/test_nats_consumer.py` (`test_handle_event_routes_health_transition_to_matching_subscription`, `test_handle_event_health_transition_not_delivered_to_reservation_only_subscription`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_for_health_transition`)
 - **INTEG-HOOK-12.** The POST body is the consumed message's exact bytes, with
   `Content-Type: application/json` and `X-HERD-Signature: sha256=<hex>`, the lowercase
   hex HMAC-SHA256 of those bytes keyed by the subscription's signing key, read from the
@@ -573,7 +621,7 @@ and then recorded as dead without holding up anyone else.
   delete each use a timeout of `SECRETS_TIMEOUT_SECONDS` (10 seconds by default, issue
   #1346) for every phase (connect, read, write, and the wait for a pooled connection). \
   Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`, `SIGNING_KEY_NOT_FOUND`, `SIGNING_KEY_UNAVAILABLE`, `KEY_UNAVAILABLE`); `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `SigningKeyMissing`, `SigningKeyUnavailable`, `secrets_timeout_seconds`); `services/integration/app/config.py` (`secrets_timeout_seconds`); `services/integration/app/services/nats_consumer.py` (`handle_event`, `SigningKeyRetry`, `NATS_NAK_BACKOFF_SECONDS`, `NATS_MAX_DELIVER`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it`, `test_a_key_that_is_gone_fails_the_delivery_without_sending`, `test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_for_a_retry`, `test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_what_is_owed`, `test_a_key_still_unavailable_at_the_last_delivery_is_dead_lettered`, `test_a_missing_key_does_not_nak_the_event`, `test_a_refused_destination_reads_no_key`, `test_fetch_reads_the_internal_route_with_the_internal_token_only`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_fetch_without_a_key_id_is_missing_and_sends_nothing`, `test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`, `test_every_secrets_call_takes_its_timeout_from_secrets_timeout_seconds`); `tests/integration/test_webhooks_flow.py` (`test_signing_key_lives_in_the_secrets_service`)
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delivery_reads_the_key_over_the_internal_route_and_signs_with_it`, `test_a_key_that_is_gone_fails_the_delivery_without_sending`, `test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_for_a_retry`, `test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_what_is_owed`, `test_a_key_still_unavailable_at_the_last_delivery_is_dead_lettered`, `test_a_missing_key_does_not_nak_the_event`, `test_a_live_row_whose_key_is_already_gone_is_recorded_failed_and_deleted_on_request`, `test_a_fan_out_loaded_before_the_mark_finishes_its_delivery_to_the_marked_row`, `test_a_refused_destination_reads_no_key`, `test_fetch_reads_the_internal_route_with_the_internal_token_only`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_fetch_without_a_key_id_is_missing_and_sends_nothing`, `test_fetch_without_an_internal_token_is_unavailable_and_sends_nothing`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`, `test_every_secrets_call_takes_its_timeout_from_secrets_timeout_seconds`); `tests/integration/test_webhooks_flow.py` (`test_signing_key_lives_in_the_secrets_service`)
 - **INTEG-HOOK-28.** No log line, ledger row, or exception message of the integration
   service, and no answer of it other than the registration's 201, carries a signing key
   (the secrets service's internal reveals do, INTEG-HOOK-24): a failure to store, read, or
@@ -1201,7 +1249,10 @@ the signing key is shown once, at registration.
   check of its own: both roles may do everything on it, as every subscription route
   allows them (INTEG-HOOK-1). It lists every subscription the list route answers, in its
   order, with the target URL, the description, the event names, Active or Paused (from
-  `is_active`), and the creation date. A target URL is rendered as text, never as a link
+  `is_active`), and the creation date. A subscription whose delete did not finish
+  (`delete_pending`, INTEG-HOOK-25) shows `Delete unfinished` instead, with `It receives
+  no events. Delete it again to finish.` beside it, and offers Deliveries and Delete but
+  neither Pause nor Resume. A target URL is rendered as text, never as a link
   (in the list, in the summary beside a new key, in the deliveries dialog, and in the
   confirm dialogs and the toast that name a subscription by it), and the page never
   requests it. Each row's actions are named for the subscription: its description when
@@ -1224,7 +1275,8 @@ the signing key is shown once, at registration.
   the dialog never reads as cancelled while the request is carried out; it closes once
   the answer is in. A refusal (the 409 of INTEG-HOOK-25 or
   INTEG-HOOK-26, a 503) is shown through `errorDetail` in a toast, the confirm dialog
-  closes, and the row stays as it was. A 404 (another admin deleted the subscription
+  closes, and the row stays; after a refused delete the refetched list shows it as
+  `Delete unfinished`. A 404 (another admin deleted the subscription
   after the page listed it) is shown the same way and refetches the list, so the stale
   row goes; a pause or resume refused with any other status does not refetch it. A
   delete refetches the list whatever the outcome, and a delete with no usable answer
@@ -1233,8 +1285,8 @@ the signing key is shown once, at registration.
   the route answers its 4xx and its 503 with the subscription kept). The page offers no
   change of URL, events, or description and no key rotation, since no route does
   (section 8.3, Out of scope). \
-  Enforced in: `frontend/src/routes.tsx` (`WebhooksPage`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/webhooks.ts` (`webhookName`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/components/admin/WebhookName.tsx` (`WebhookName`); `frontend/src/pages/admin/WebhooksPage.tsx` (`WebhooksPage`, `changeActive`, `handlePause`, `handleDelete`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`); `frontend/src/api/webhooks.ts` (`useSetWebhookActive`, `useDeleteWebhook`, `refetchListOnNotFound`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`) \
-  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/pages/WebhooksPage.test.tsx` (`renders one row per webhook in the route's order, its state, and actions named for it`, `renders a target URL as text, never as a link, and never requests it`, `Pause asks first, and Cancel sends nothing`, `Pause sends is_active false, toasts, and the row turns Paused with Resume`, `Resume sends is_active true without asking, toasts, and the row turns Active`, `a resume refused for a webhook with no signing key shows the server's text and stays Paused`, `Delete asks first, and Cancel sends nothing`, `Delete deletes that webhook, toasts, and the row is gone`, `a delete refused with %s shows the server's text, closes the confirmation, and keeps the row`, `a pause refused by the server shows its text, closes the confirmation, and keeps the row Active`, `a %s answered 404 shows the server's text and refetches the list, so the stale row goes`, `a refusal other than 404 does not refetch the list`, `while a resume is out the row's Resume waits, so a double click sends one request`, `a double click on %s's confirm sends one request; both buttons wait for the answer`, `the target URL is never a link in the key summary, the deliveries dialog, the confirm dialogs, or a toast`, `the late-answer toast that names a webhook by its URL holds it as text, never a link`, `the confirmations and the deliveries title isolate the name in a <bdi> that breaks anywhere, and cut nothing`, `each row action's label is plain text that ends with the name, so nothing of it follows the name`, `the late-answer toast isolates the name between U+2068 and U+2069 and breaks it anywhere`, `a delete with no usable answer (%s) says it may have happened, until dismissed, and refetches the list`, `a refused delete refetches the list too`); `frontend/src/test/components/ConfirmDialog.test.tsx` (`a double click calls onConfirm once, and both buttons wait for the answer`, `two activations in one task, before the next render, call onConfirm once`, `pressing %s twice on Confirm calls onConfirm once`, `is enabled again after a rejection, which stays the owner's: one left unhandled is still reported`, `Cancel, Escape, and the cancel event do not reach onCancel while it is out, and do once it settled`, `a Confirm that disables itself gives focus to the dialog, where Escape is still the dialog's to answer`, `an owner that closes the dialog before its promise settles finds it enabled when it opens again`, `a handler that returns nothing is unchanged: every click calls it and nothing waits`); `frontend/src/test/api/webhooks.test.tsx` (`setting active to %s sends exactly {is_active} and refetches the list`); `tests/e2e/test_webhooks_playwright.py` (`test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete`)
+  Enforced in: `frontend/src/routes.tsx` (`WebhooksPage`); `frontend/src/types/webhook.types.ts` (`Webhook`); `frontend/src/components/ui/StatusBadge.tsx` (`WEBHOOK_DELETE_PENDING`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/webhooks.ts` (`webhookName`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/components/admin/WebhookName.tsx` (`WebhookName`); `frontend/src/pages/admin/WebhooksPage.tsx` (`WebhooksPage`, `changeActive`, `handlePause`, `handleDelete`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`); `frontend/src/api/webhooks.ts` (`useSetWebhookActive`, `useDeleteWebhook`, `refetchListOnNotFound`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`) \
+  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/pages/WebhooksPage.test.tsx` (`renders one row per webhook in the route's order, its state, and actions named for it`, `renders a target URL as text, never as a link, and never requests it`, `Pause asks first, and Cancel sends nothing`, `Pause sends is_active false, toasts, and the row turns Paused with Resume`, `Resume sends is_active true without asking, toasts, and the row turns Active`, `a resume refused for a webhook with no signing key shows the server's text and stays Paused`, `Delete asks first, and Cancel sends nothing`, `Delete deletes that webhook, toasts, and the row is gone`, `a delete refused with %s shows the server's text, closes the confirmation, and keeps the row`, `a pause refused by the server shows its text, closes the confirmation, and keeps the row Active`, `a %s answered 404 shows the server's text and refetches the list, so the stale row goes`, `a refusal other than 404 does not refetch the list`, `while a resume is out the row's Resume waits, so a double click sends one request`, `a double click on %s's confirm sends one request; both buttons wait for the answer`, `the target URL is never a link in the key summary, the deliveries dialog, the confirm dialogs, or a toast`, `the late-answer toast that names a webhook by its URL holds it as text, never a link`, `the confirmations and the deliveries title isolate the name in a <bdi> that breaks anywhere, and cut nothing`, `each row action's label is plain text that ends with the name, so nothing of it follows the name`, `the late-answer toast isolates the name between U+2068 and U+2069 and breaks it anywhere`, `a delete with no usable answer (%s) says it may have happened, until dismissed, and refetches the list`, `a refused delete refetches the list too`, `a webhook whose delete did not finish (is_active %s) shows Delete unfinished and what to do, and offers only Delete`, `a delete refused with 503 leaves the row Delete unfinished in the refetched list, and Delete again removes it`); `frontend/src/test/components/ConfirmDialog.test.tsx` (`a double click calls onConfirm once, and both buttons wait for the answer`, `two activations in one task, before the next render, call onConfirm once`, `pressing %s twice on Confirm calls onConfirm once`, `is enabled again after a rejection, which stays the owner's: one left unhandled is still reported`, `Cancel, Escape, and the cancel event do not reach onCancel while it is out, and do once it settled`, `a Confirm that disables itself gives focus to the dialog, where Escape is still the dialog's to answer`, `an owner that closes the dialog before its promise settles finds it enabled when it opens again`, `a handler that returns nothing is unchanged: every click calls it and nothing waits`); `frontend/src/test/api/webhooks.test.tsx` (`setting active to %s sends exactly {is_active} and refetches the list`); `tests/e2e/test_webhooks_playwright.py` (`test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete`)
 - **INTEG-UI-7.** The register form refuses exactly what `WebhookCreate` refuses, never
   more (INTEG-HOOK-2, INTEG-HOOK-3): an empty target URL, one over 2048 characters, or
   one that does not start with `http://` or `https://` (case-sensitive); no event; and a
@@ -1296,15 +1348,17 @@ the signing key is shown once, at registration.
   rows (`limit=100`, the route's default) and shows them in the route's order with the
   event name and id, the status as stored (`delivered`, `dead`, `failed`), the attempt
   count, the last answer's status, `last_error` as text, and when the row was written and
-  delivered, with a count per status above them. The route answers no total, so when 100
+  delivered, with a count per status above them. Beside a `last_error` of `signing key
+  not found` (INTEG-HOOK-27), which does not recover on its own, the row says `Its signing
+  key is gone: delete this webhook and register it again.` The route answers no total, so when 100
   rows come back the dialog says older ones, if any, are not listed. It shows `No
   deliveries yet` for an empty ledger, `LoadError` with Retry for a failed read (a 404
   `Webhook not found` included, which also refetches the list, so the stale row goes),
   and keeps the rows under `LoadErrorNotice` when a Refresh fails. The target URL in its
   sentence is text in a `<bdi>`, broken at any character (`break-all`). The list route
   says nothing about deliveries, so a failing receiver is seen here only. \
-  Enforced in: `frontend/src/components/admin/WebhookDeliveriesDialog.tsx` (`WebhookDeliveriesDialog`); `frontend/src/api/webhooks.ts` (`useWebhookDeliveries`, `DELIVERIES_LIMIT`, `refetchListOnNotFound`); `frontend/src/lib/webhooks.ts` (`deliveryCounts`) \
-  Pinned by: `frontend/src/test/pages/WebhooksPage.test.tsx` (`lists the ledger the route answers, newest first as served, with each failure's text`, `an empty ledger shows the empty state`, `a read answered 404 shows the server's reason and refetches the list, so the stale row goes`, `a failed read shows the server's reason with Retry, which loads the ledger`, `an answer of %i rows says older ones are not listed: %s`, `Refresh reads the ledger again; a failed refresh keeps the rows and says so`); `frontend/src/test/api/webhooks.test.tsx` (`deliveries reads the newest rows with the route's default limit, and nothing without an id`); `tests/e2e/test_webhooks_playwright.py` (`test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete`)
+  Enforced in: `frontend/src/components/admin/WebhookDeliveriesDialog.tsx` (`WebhookDeliveriesDialog`, `SIGNING_KEY_NOT_FOUND_HINT`); `frontend/src/api/webhooks.ts` (`useWebhookDeliveries`, `DELIVERIES_LIMIT`, `refetchListOnNotFound`); `frontend/src/lib/webhooks.ts` (`deliveryCounts`) \
+  Pinned by: `frontend/src/test/pages/WebhooksPage.test.tsx` (`lists the ledger the route answers, newest first as served, with each failure's text`, `beside a delivery whose signing key is gone, the row says to delete the webhook and register it again`, `an empty ledger shows the empty state`, `a read answered 404 shows the server's reason and refetches the list, so the stale row goes`, `a failed read shows the server's reason with Retry, which loads the ledger`, `an answer of %i rows says older ones are not listed: %s`, `Refresh reads the ledger again; a failed refresh keeps the rows and says so`); `frontend/src/test/api/webhooks.test.tsx` (`deliveries reads the newest rows with the route's default limit, and nothing without an id`); `tests/e2e/test_webhooks_playwright.py` (`test_webhook_register_shows_key_once_then_pause_resume_deliveries_delete`)
 
 **Out of scope.** The routes and their rules (sections 8.3 and 8.4); the Settings
 page's Webhook toggle, which is the unrelated notification channel (section 8.13).
@@ -1319,9 +1373,10 @@ page's Webhook toggle, which is the unrelated notification channel (section 8.13
 | 403 | `Admin or superadmin role required` | a webhook route without an admin role | INTEG-HOOK-1 |
 | 404 | `Webhook not found` | unknown subscription on read, pause or resume, delete, or deliveries | INTEG-HOOK-6, INTEG-HOOK-7, INTEG-HOOK-9, INTEG-HOOK-10 |
 | 409 | `This subscription has no signing key; delete it and register it again` | a webhook PATCH resuming a subscription with no signing key | INTEG-HOOK-26 |
-| 409 | `The signing key of this subscription is in use elsewhere in the secrets service; release it there first, then delete the subscription again` | a webhook delete whose key the secrets service refused to remove with 409 `secret_in_use` | INTEG-HOOK-25 |
+| 409 | `A delete of this subscription has not finished, so its signing key may be gone; delete it again` | a webhook PATCH resuming a subscription whose delete began and did not finish | INTEG-HOOK-9, INTEG-HOOK-25 |
+| 409 | `The signing key of this subscription is in use elsewhere in the secrets service; release it there first, then delete the subscription again` | a webhook delete whose key the secrets service refused to remove with 409 `secret_in_use`; the subscription is kept with `delete_pending` true | INTEG-HOOK-25 |
 | 422 | `target_url must resolve to a public address` | a webhook destination whose host is not public, not allowlisted, or does not resolve | INTEG-HOOK-2 |
-| 503 | `Secrets service unavailable` | a webhook registration whose signing key the secrets service did not store, or a webhook delete whose key it did not remove for any reason but a 409 `secret_in_use` (every 404 but its own `Secret not found` included) | INTEG-HOOK-24, INTEG-HOOK-25 |
+| 503 | `Secrets service unavailable` | a webhook registration whose signing key the secrets service did not store, or a webhook delete whose key it did not confirm removed for any reason but a 409 `secret_in_use` (every 404 but its own `Secret not found` included); the subscription is kept with `delete_pending` true | INTEG-HOOK-24, INTEG-HOOK-25 |
 | 404 | `Notification not found` | unknown or foreign notification on mark read or delete | INTEG-INAPP-6, INTEG-INAPP-9 |
 | 422 | validation list, each item exactly `{type, loc, msg}` | a facade body that fails `V1ReservationRequest`; a facade reservation id that is not a UUID; a webhook body with a bad URL, unknown or empty event types, or an over-long field; a webhook PATCH body that is not exactly a boolean `is_active`; a facade list or notification list parameter out of range | INTEG-FACADE-4, INTEG-FACADE-6, INTEG-FACADE-15, INTEG-HOOK-2, INTEG-HOOK-3, INTEG-HOOK-9, INTEG-INAPP-3 |
 | upstream status | upstream `detail`, body, or text | reservations refused a facade call | INTEG-FACADE-12, INTEG-FACADE-13 |
@@ -1351,7 +1406,7 @@ the log action.
 | Out (integration) | reservations | `POST /`, `GET /`, `GET /{id}`, `DELETE /{id}`, `PUT /{id}/release`, `GET /{id}/wiring-status` (caller's JWT, `RESERVATIONS_TIMEOUT_SECONDS`, 10 s by default) | every facade route | Fail closed: 503 (INTEG-FACADE-14); a refusal is relayed (INTEG-FACADE-12) |
 | Out (integration) | external receiver | `POST <target_url>` (`WEBHOOK_DELIVERY_TIMEOUT_SECONDS` per attempt, redirects not followed) | deliver an event | Retried, then a `dead` row; never fails the message (INTEG-HOOK-14, INTEG-HOOK-19); a destination not allowed is a `failed` row with no POST (INTEG-HOOK-23) |
 | Out (integration) | DNS | resolve the `target_url` host at registration and before each delivery | the destination rule | Fail closed: 422 at registration, a `failed` row at delivery (INTEG-HOOK-2, INTEG-HOOK-23) |
-| Out (integration) | secrets | `POST /internal/secrets`, `DELETE /internal/secrets/{id}?managed_by=integration` (internal token, `SECRETS_TIMEOUT_SECONDS`, 10 s by default) | store and remove a webhook signing key, a secret this service manages | Fail closed: nothing stored or deleted; 503, or 409 with fixed wording for a delete the secrets service refuses with 409 `secret_in_use`; only its 404 `Secret not found` counts as already removed (INTEG-HOOK-24, INTEG-HOOK-25) |
+| Out (integration) | secrets | `POST /internal/secrets`, `DELETE /internal/secrets/{id}?managed_by=integration` (internal token, `SECRETS_TIMEOUT_SECONDS`, 10 s by default) | store and remove a webhook signing key, a secret this service manages | Fail closed: a registration stores no row; a delete keeps the row, marked `delete_pending` and left out of every event whose targets are loaded after the mark, until the removal is confirmed; 503, or 409 with fixed wording for a delete the secrets service refuses with 409 `secret_in_use`; only its 404 `Secret not found` counts as already removed (INTEG-HOOK-24, INTEG-HOOK-25) |
 | Out (integration) | secrets | `GET /internal/secrets/{id}/value` (internal token, `SECRETS_TIMEOUT_SECONDS`, 10 s by default), not cached | read a signing key for one delivery | Fail closed: nothing sent; a key that is gone is a `failed` row, a key that cannot be read is a `failed` row and a NAK (INTEG-HOOK-27) |
 | Out (notifications) | auth | `GET /internal/admins` (internal token, 5 s), cached | health recipients | Fail open: no admin recipients for that event, not cached (INTEG-HEALTH-4, INTEG-HEALTH-5) |
 | Out (notifications) | reservations | `GET /internal/active-users?device_id` (internal token, 5 s) | health recipients | Fail open: no holder recipients (INTEG-HEALTH-6) |
@@ -1394,7 +1449,7 @@ calls in notifications; the 20-item bell list and its 30 second unread poll.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhook_signing_keys.py`, `test_signing_key_migration.py`, `test_webhooks_router_direct.py`, `test_webhook_form_parity.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `services/common/tests/test_durable_consumer_runtime.py` (the shared consumer runtime); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in sections 8.13 and 8.14 (vitest with MSW) | In-memory SQLite, except `test_webhook_signing_keys.py`, which uses a file-backed SQLite database with a connection per session because its fan-out tests run two deliveries at once; upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
+| Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhook_signing_keys.py`, `test_signing_key_migration.py`, `test_delete_started_at_migration.py`, `test_webhooks_router_direct.py`, `test_webhook_form_parity.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `services/common/tests/test_durable_consumer_runtime.py` (the shared consumer runtime); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in sections 8.13 and 8.14 (vitest with MSW) | In-memory SQLite, except `test_webhook_signing_keys.py`, which uses a file-backed SQLite database with a connection per session because its fan-out tests run two deliveries at once; upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
 | Functional (through the service API) | the httpx-against-the-app tests in `test_facade.py`, `test_webhooks.py`, `test_webhook_signing_keys.py`, and `services/notifications/tests/test_router.py`; `services/notifications/tests/test_functional_dispatch_path.py`; each service's `test_nats_connect_real_client.py` (the real NATS client against a closed port, then a listener on it, with `/health` asked through the app while the start is retried) | The facade's upstream is a stubbed transport; the secrets service is the in-memory `FakeSecretsService` of `services/integration/tests/conftest.py` |
 | Integration (running stack) | `tests/integration/test_v1_facade.py`, `test_webhooks_flow.py`, `test_webhook_slow_receiver_live.py`, `test_notifications_flow.py`, `test_notification_channels_flow.py`, `test_reservation_failed_notification.py`, `test_health_alerting_flow.py`, `test_nats_consumer_configs_live.py`, `test_consumer_start_retry_live.py`; `tests/contract/test_openapi_schema.py` | The health tests publish the event straight to `HERD_HEALTH` with a fresh `event_id` rather than driving the poller. The slow-receiver test binds a peer consumer and flakes on a stack other sessions use. `test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`) walks the Webhooks page's calls in its order |
 | Stress and load | `tests/load/locustfile.py` (`NotificationUser`: unread count, list, preference reads and writes) | Nothing loads the facade, webhook fan-out, or the consumers |
@@ -1469,6 +1524,12 @@ None at present.
 - A webhook delete and the cleanup of a failed registration need the secrets service,
   and through its delete guard (OPS-SECRET-14) the inventory service, to be reachable
   (INTEG-HOOK-25). Recorded in the docstring of `delete_webhook`.
+- The mark of an unfinished webhook delete does not survive a downgrade below migration
+  0005 followed by an upgrade: the downgrade pauses the row and drops the column, so the
+  row comes back paused and unmarked, and a resume of it is allowed although its key may
+  be gone (INTEG-HOOK-25). The downgrade keeps `signing_key_id`, because clearing it
+  would make a later delete skip a key that may still exist. Recorded in the docstring
+  of migration 0005.
 - Chat and the outbound webhook are instance-level destinations with no per-user
   credentials. Recorded in `FEATURES.md` (Notifications and dispatch channels).
 

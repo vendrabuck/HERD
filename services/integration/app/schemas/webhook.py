@@ -64,6 +64,11 @@ class WebhookResponse(BaseModel):
     description: str | None = None
     created_by: uuid.UUID | None = None
     created_at: datetime
+    # Issue #1771: a delete began and has not finished (its signing key may be
+    # gone). Such a subscription is left out of every event whose targets are
+    # loaded after the mark and cannot be resumed; deleting it again finishes the
+    # delete.
+    delete_pending: bool = False
 
     model_config = {"from_attributes": True}
 

@@ -80,6 +80,7 @@ def make_row(layer: str, reservation: uuid.UUID, status: str, intended="ACTIVE",
             vlan_id=100 + n,
             switch_device_ids=[str(SWITCH["l2"])],
             defined_switch_ids=[str(SWITCH["l2"])],
+            created_switch_ids=[str(SWITCH["l2"])],
             **common,
             **cols,
         )

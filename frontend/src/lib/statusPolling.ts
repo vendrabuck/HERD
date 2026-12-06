@@ -1,4 +1,5 @@
 import type { Reservation, WiringStatusResponse } from "@/types/reservation.types";
+import { ownValue } from "@/lib/ownValue";
 
 /**
  * Status polling for a reservation the user is looking at (issue #1331): its
@@ -68,7 +69,7 @@ export function reservationInFlightSince(
   reservation: Pick<Reservation, "status" | "start_time" | "end_time" | "updated_at">,
   now: number = Date.now(),
 ): number | null {
-  const rest = RESERVATION_STATUSES_AT_REST[reservation.status];
+  const rest = ownValue(RESERVATION_STATUSES_AT_REST, reservation.status);
   if (rest === undefined) return Date.parse(reservation.updated_at ?? reservation.start_time);
   if (rest === "final") return null;
   // A time that does not parse is NaN, and NaN <= now is false: at rest.

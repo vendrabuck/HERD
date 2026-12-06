@@ -98,6 +98,16 @@ TEMPLATE_DATA = {"id": "tmpl-1", "name": "L2 Template", "sections": []}
 SUCCESS_RESULT = {"success": True, "output": {"result": True}, "error": None, "duration_ms": 5}
 
 
+def _create_result(created):
+    """A successful create_vlan run whose driver answered `created` (issue #1769); with
+    `created` None the answer carries no created key, as a driver written before the key
+    existed answers."""
+    output = {"result": True}
+    if created is not None:
+        output["created"] = created
+    return {"success": True, "output": output, "error": None, "duration_ms": 5}
+
+
 def _dev(device_id, ctype, name="d"):
     return {
         "id": device_id,
@@ -148,13 +158,17 @@ async def _device_fetch(device_id, client=None):
     return DEVICES.get(str(device_id))
 
 
-def _recorder(fail=None, fail_on_switch=None):
+def _recorder(fail=None, fail_on_switch=None, created=None):
     """(execute_fn, calls): calls records (action, device_id, port, vlan_id).
 
     `fail` fails every call whose action is in the set; `fail_on_switch` restricts the
     failure to calls whose context HERD_device_id matches the given switch id.
+    `created` maps a switch id to what its successful create_vlan answers for
+    `created` (True, False, or None for no key); a switch it does not name answers
+    True, the driver created the VLAN (issue #1769).
     """
     fail = fail or set()
+    created = created or {}
     calls = []
 
     def execute_fn(driver_path, action, context, **kwargs):
@@ -163,6 +177,8 @@ def _recorder(fail=None, fail_on_switch=None):
         calls.append((action, device_id, mk.get("port"), mk.get("vlan_id")))
         if action in fail and (fail_on_switch is None or device_id == fail_on_switch):
             return {"success": False, "output": None, "error": "boom", "duration_ms": 1}
+        if action == "create_vlan":
+            return _create_result(created.get(device_id, True))
         return SUCCESS_RESULT
 
     return execute_fn, calls
@@ -376,6 +392,7 @@ async def test_delete_skipped_when_vlan_reallocated_on_fabric(caplog):
             vlan_id=100,
             switch_device_ids=[SW_L2],
             defined_switch_ids=[SW_L2],
+            created_switch_ids=[SW_L2],
             status="ACTIVE",
         )
         s.add(mine)
@@ -444,7 +461,9 @@ def _fabric_map(mapping):
     return AsyncMock(side_effect=_fetch)
 
 
-async def _seed_allocation(reservation_id, fabric_id, vlan_id, switches, defined):
+async def _seed_allocation(reservation_id, fabric_id, vlan_id, switches, defined, created=None):
+    """An ACTIVE allocation; `created` (the switches HERD's create_vlan created the VLAN
+    on, issue #1769) defaults to every switch in `defined`."""
     async with TestSessionLocal() as s:
         row = VlanAssignment(
             reservation_id=uuid.UUID(reservation_id),
@@ -452,6 +471,7 @@ async def _seed_allocation(reservation_id, fabric_id, vlan_id, switches, defined
             vlan_id=vlan_id,
             switch_device_ids=list(switches),
             defined_switch_ids=list(defined),
+            created_switch_ids=list(defined if created is None else created),
             status="ACTIVE",
         )
         s.add(row)
@@ -1209,6 +1229,7 @@ async def test_release_loser_never_touches_a_reallocation_of_the_same_number(cap
             vlan_id=100,
             switch_device_ids=[SW_L2],
             defined_switch_ids=[SW_L2],
+            created_switch_ids=[SW_L2],
             status="ACTIVE",
         )
         db.add(row)
@@ -1241,7 +1262,7 @@ async def test_release_deletes_from_the_row_as_released_not_the_copy_read_before
         await db.execute(
             update(VlanAssignment)
             .where(VlanAssignment.id == allocation_id)
-            .values(defined_switch_ids=[SW_L2, SW_L2_B])
+            .values(defined_switch_ids=[SW_L2, SW_L2_B], created_switch_ids=[SW_L2, SW_L2_B])
             .execution_options(synchronize_session=False)
         )
 
@@ -1376,10 +1397,10 @@ def _release_before_recording(on_switch: str):
 
     real = vlan_service.record_allocation_defined
 
-    async def _record(db, allocation_id, switch_id):
+    async def _record(db, allocation_id, switch_id, **kwargs):
         if switch_id == on_switch:
             await _release_now(allocation_id)
-        return await real(db, allocation_id, switch_id)
+        return await real(db, allocation_id, switch_id, **kwargs)
 
     return patch("app.services.vlan_service.record_allocation_defined", new=_record)
 
@@ -1539,11 +1560,31 @@ async def test_record_allocation_defined_appends_once_in_order_while_active():
 
     alloc = await _seed_allocation(RES_ID, FABRIC, 100, [SW_L2, SW_L2_B], [SW_L2_B])
     async with TestSessionLocal() as s:
-        assert await record_allocation_defined(s, alloc, SW_L2) is True
+        assert await record_allocation_defined(s, alloc, SW_L2, created=True) is True
     async with TestSessionLocal() as s:
-        assert await record_allocation_defined(s, alloc, SW_L2) is True
+        assert await record_allocation_defined(s, alloc, SW_L2, created=True) is True
     row = (await _allocations_by_id([alloc]))[alloc]
     assert row.defined_switch_ids == [SW_L2, SW_L2_B]
+    assert row.created_switch_ids == [SW_L2, SW_L2_B]
+
+
+# Every pair of answers two defines of one switch can record, in order (issue #1769):
+# the switch is listed defined once either way, and listed created exactly when either
+# define reported that it created the VLAN. A later "already present" never removes it.
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("second", [True, False, None])
+async def test_record_allocation_defined_only_adds_to_the_created_switches(first, second):
+    from app.services.vlan_service import record_allocation_defined
+
+    alloc = await _seed_allocation(RES_ID, FABRIC, 100, [SW_L2, SW_L2_B], [SW_L2_B], [])
+    async with TestSessionLocal() as s:
+        assert await record_allocation_defined(s, alloc, SW_L2, created=first) is True
+    if second is not None:
+        async with TestSessionLocal() as s:
+            assert await record_allocation_defined(s, alloc, SW_L2, created=second) is True
+    row = (await _allocations_by_id([alloc]))[alloc]
+    assert row.defined_switch_ids == [SW_L2, SW_L2_B]
+    assert row.created_switch_ids == ([SW_L2] if first or second else [])
 
 
 @pytest.mark.parametrize("state", ["RELEASED", "absent"])
@@ -1557,9 +1598,10 @@ async def test_record_allocation_defined_refuses_an_allocation_that_is_not_activ
     else:
         target = uuid.uuid4()
     async with TestSessionLocal() as s:
-        assert await record_allocation_defined(s, target, SW_L2) is False
+        assert await record_allocation_defined(s, target, SW_L2, created=True) is False
     row = (await _allocations_by_id([alloc]))[alloc]
     assert row.defined_switch_ids == [SW_L2_B]
+    assert row.created_switch_ids == [SW_L2_B]
 
 
 async def test_record_allocation_defined_appends_to_the_row_as_it_stands_not_a_stale_copy():
@@ -1572,11 +1614,12 @@ async def test_record_allocation_defined_appends_to_the_row_as_it_stands_not_a_s
         # Held, so the session's weak-referencing identity map keeps the copy.
         copy = await stale.get(VlanAssignment, alloc)
         async with TestSessionLocal() as other:
-            assert await record_allocation_defined(other, alloc, SW_L2_B) is True
+            assert await record_allocation_defined(other, alloc, SW_L2_B, created=True) is True
         assert copy.defined_switch_ids == [], "the session still holds the copy from before"
-        assert await record_allocation_defined(stale, alloc, SW_L2) is True
+        assert await record_allocation_defined(stale, alloc, SW_L2, created=True) is True
     row = (await _allocations_by_id([alloc]))[alloc]
     assert row.defined_switch_ids == [SW_L2, SW_L2_B]
+    assert row.created_switch_ids == [SW_L2, SW_L2_B]
 
 
 async def test_trim_removes_only_the_deleted_switches_from_the_row_as_it_stands():
@@ -1590,13 +1633,17 @@ async def test_trim_removes_only_the_deleted_switches_from_the_row_as_it_stands(
             await other.execute(
                 update(VlanAssignment)
                 .where(VlanAssignment.id == alloc)
-                .values(defined_switch_ids=[SW_L2, SW_MID, SW_L2_B])
+                .values(
+                    defined_switch_ids=[SW_L2, SW_MID, SW_L2_B],
+                    created_switch_ids=[SW_L2, SW_MID, SW_L2_B],
+                )
             )
             await other.commit()
         assert copy.defined_switch_ids == [SW_L2, SW_MID], "the copy from before"
         await trim_allocation_definitions(stale, alloc, [SW_L2])
     row = (await _allocations_by_id([alloc]))[alloc]
     assert row.defined_switch_ids == [SW_MID, SW_L2_B]
+    assert row.created_switch_ids == [SW_MID, SW_L2_B]
 
 
 async def test_trim_of_an_absent_allocation_is_a_no_op():
@@ -1621,7 +1668,7 @@ async def test_release_trim_keeps_a_switch_listed_after_the_winners_re_read():
             await s.execute(
                 update(VlanAssignment)
                 .where(VlanAssignment.id == alloc)
-                .values(defined_switch_ids=[SW_L2, SW_L2_B])
+                .values(defined_switch_ids=[SW_L2, SW_L2_B], created_switch_ids=[SW_L2, SW_L2_B])
             )
             await s.commit()
         return found
@@ -1633,6 +1680,7 @@ async def test_release_trim_keeps_a_switch_listed_after_the_winners_re_read():
     assert [(c[0], c[1]) for c in calls if c[0] == "delete_vlan"] == [("delete_vlan", SW_L2)]
     row = (await _allocations_by_id([alloc]))[alloc]
     assert (row.status, row.defined_switch_ids) == ("RELEASED", [SW_L2_B])
+    assert row.created_switch_ids == [SW_L2_B]
 
 
 # --- A VLAN definition op is audited and called exactly (WIRE-DRIVER-5) -----
@@ -1830,3 +1878,213 @@ async def test_vlan_definition_op_writes_one_run_matching_its_sandbox_call(op, f
             ("0/0/1", "FAILED", f"create_vlan failed: {login}{DRIVER_RAISED_ERROR}")
         ]
     await assert_text_stored_nowhere(TestSessionLocal)
+
+
+# --- the release deletes a VLAN only where HERD created it (issue #1769) -----
+#
+# The invariant: HERD removes from a switch only what HERD put there. create_vlan's
+# answer decides it per switch: `created` true means the VLAN was not there before;
+# false, absent, or anything else means it was already there or the driver cannot tell,
+# and the VLAN is then left on the switch at release, with its other memberships.
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"success": True, "output": {"created": True}}, True),
+        ({"success": True, "output": {"created": True, "output": {"vlan_id": 7}}}, True),
+        ({"success": True, "output": {"created": False}}, False),
+        ({"success": True, "output": {}}, False),
+        ({"success": True, "output": {"result": True}}, False),
+        ({"success": True, "output": {"created": None}}, False),
+        ({"success": True, "output": {"created": 1}}, False),
+        ({"success": True, "output": {"created": "true"}}, False),
+        ({"success": True, "output": {"created": "True"}}, False),
+        ({"success": True, "output": {"created": [True]}}, False),
+        ({"success": True, "output": {"output": {"created": True}}}, False),
+        ({"success": True, "output": None}, False),
+        ({"success": True, "output": "created"}, False),
+        ({"success": True, "output": [True]}, False),
+        ({"success": True}, False),
+        (None, False),
+        ("created", False),
+    ],
+)
+def test_vlan_create_reported_created_reads_only_a_literal_true(result, expected):
+    from app.services.execution_service import vlan_create_reported_created
+
+    assert vlan_create_reported_created(result) is expected
+
+
+# Each switch of the chain answers its create_vlan with one value; the release deletes
+# the VLAN on exactly the switches that answered created true, and every other switch
+# stays listed as defined and is named in one `vlan_delete_skipped_not_created` line.
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {SW_L2: True, SW_MID: True, SW_L2_B: True},
+        {SW_L2: False, SW_MID: False, SW_L2_B: False},
+        {SW_L2: None, SW_MID: None, SW_L2_B: None},
+        {SW_L2: True, SW_MID: False, SW_L2_B: None},
+        {SW_L2: False, SW_MID: True, SW_L2_B: False},
+        {SW_L2: None, SW_MID: None, SW_L2_B: True},
+    ],
+    ids=["all_created", "all_present", "all_unknown", "mixed_1", "mixed_2", "mixed_3"],
+)
+async def test_release_deletes_the_vlan_only_where_create_reported_created(answers, caplog):
+    execute_fn, calls = _recorder(created=answers)
+    await _reconcile(CHAIN_WIRES, fork_version=1, execute_fn=execute_fn, calls=calls)
+    created = sorted(sid for sid, answer in answers.items() if answer is True)
+    kept = sorted(sid for sid, answer in answers.items() if answer is not True)
+    (active,) = await _allocation("ACTIVE")
+    assert active.defined_switch_ids == sorted(answers)
+    assert active.created_switch_ids == created
+
+    with caplog.at_level(logging.INFO, logger="app.services.nats_consumer"):
+        calls = await _reconcile([], fork_version=2)
+
+    assert sorted(c[1] for c in calls if c[0] == "delete_vlan") == created
+    (released,) = await _allocation("RELEASED")
+    assert released.defined_switch_ids == kept, "a VLAN left in place stays listed"
+    assert released.created_switch_ids == []
+    skipped = [
+        r for r in caplog.records if getattr(r, "action", None) == "vlan_delete_skipped_not_created"
+    ]
+    if kept:
+        (record,) = skipped
+        assert record.vlan_assignment_id == str(released.id)
+        assert record.switch_ids == kept
+    else:
+        assert skipped == []
+    # The memberships HERD added are removed either way; only the definition is kept.
+    assert {r.status for r in await _membership_rows()} == {"RELEASED"}
+
+
+async def test_a_driver_that_reports_neither_is_never_asked_to_delete():
+    """A driver written before the created key existed answers only success: it is
+    treated as unable to tell, so the release drives no delete_vlan at all."""
+    execute_fn, calls = _recorder(created={SW_L2: None, SW_MID: None, SW_L2_B: None})
+    await _reconcile(CHAIN_WIRES, fork_version=1, execute_fn=execute_fn, calls=calls)
+    calls = await _reconcile([], fork_version=2)
+
+    assert "remove_from_vlan" in [c[0] for c in calls], "the memberships were removed"
+    assert [c for c in calls if c[0] == "delete_vlan"] == []
+    (released,) = await _allocation("RELEASED")
+    assert released.defined_switch_ids == sorted([SW_L2, SW_MID, SW_L2_B])
+
+
+@pytest.mark.parametrize("created", [[], [SW_L2]], ids=["not_created", "created"])
+async def test_a_release_with_no_switch_herd_created_asks_cabling_nothing(created):
+    """Another ACTIVE allocation holds the same number elsewhere, so a release with a
+    delete target asks cabling where its switch is now; a release whose switches HERD
+    did not create the VLAN on has no target, asks nothing, and deletes nothing."""
+    mine = await _seed_allocation(RES_ID, uuid.uuid4(), 100, [SW_L2], [SW_L2], created)
+    await _seed_allocation(OTHER_RES, uuid.uuid4(), 100, [SW_L2_C], [SW_L2_C])
+    fetch = _fabric_map({SW_L2: uuid.uuid4(), SW_L2_C: uuid.uuid4()})
+
+    calls = await _release([mine], fetch)
+
+    assert [c[1] for c in calls if c[0] == "delete_vlan"] == created
+    assert (fetch.await_count > 0) is bool(created)
+    row = (await _allocations_by_id([mine]))[mine]
+    assert row.status == "RELEASED"
+    assert row.defined_switch_ids == ([] if created else [SW_L2])
+
+
+# The allocation was defined on SW_L2 (HERD created the VLAN there) and SW_MID (the
+# VLAN was already there); a cable removed since splits them into components F_CREATED
+# and F_PRESENT. Another ACTIVE allocation holds the same number in the component named
+# by `winner_in`. Supersession is asked about the delete targets only, so a winner that
+# reaches only the switch HERD did not create the VLAN on cannot stop the delete on the
+# switch it did: that winner's definition is not on SW_L2.
+@pytest.mark.parametrize(
+    ("winner_in", "deleted"),
+    [("present", [SW_L2]), ("created", []), ("neither", [SW_L2])],
+    ids=["reaches_only_the_present_switch", "reaches_the_created_switch", "reaches_neither"],
+)
+async def test_supersession_is_judged_on_the_delete_targets_only(winner_in, deleted):
+    f_created, f_present, f_elsewhere = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    winner_fabric = {"present": f_present, "created": f_created, "neither": f_elsewhere}[winner_in]
+    mine = await _seed_allocation(
+        RES_ID, uuid.uuid4(), 100, [SW_L2, SW_MID], [SW_L2, SW_MID], [SW_L2]
+    )
+    await _seed_allocation(OTHER_RES, winner_fabric, 100, [SW_L2_C], [SW_L2_C])
+    fetch = _fabric_map({SW_L2: f_created, SW_MID: f_present, SW_L2_C: winner_fabric})
+
+    calls = await _release([mine], fetch)
+
+    assert [c[1] for c in calls if c[0] == "delete_vlan"] == deleted
+    row = (await _allocations_by_id([mine]))[mine]
+    assert row.status == "RELEASED"
+    if deleted:
+        assert (row.defined_switch_ids, row.created_switch_ids) == ([SW_MID], [])
+    else:
+        assert (row.defined_switch_ids, row.created_switch_ids) == ([SW_L2, SW_MID], [SW_L2])
+
+
+async def test_a_redelivered_define_does_not_turn_already_present_into_created():
+    """The first define of SW_L2 found the VLAN present. A later pass over the same
+    allocation (a redelivery, a heal, a retry), whose driver would now answer created
+    true, drives no second create_vlan on SW_L2, since it is already defined, so the
+    record stays "present" and the release leaves the VLAN on SW_L2."""
+    wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1")]
+    execute_fn, calls = _recorder(created={SW_L2: False})
+    await _reconcile(wires, fork_version=1, execute_fn=execute_fn, calls=calls)
+    (row,) = await _allocation("ACTIVE")
+
+    execute_fn, again = _recorder(created={SW_L2: True})
+    failures, again = await _define([row.id], execute_fn=execute_fn, calls=again)
+    healed = await _reconcile(wires, fork_version=2, execute_fn=execute_fn, calls=again)
+
+    assert failures == {}
+    assert [c for c in healed if c[0] == "create_vlan"] == []
+    (row,) = await _allocation("ACTIVE")
+    assert (row.defined_switch_ids, row.created_switch_ids) == ([SW_L2], [])
+
+    released = await _reconcile([], fork_version=3)
+    assert [c for c in released if c[0] == "delete_vlan"] == []
+    assert ("remove_from_vlan", SW_L2, "0/0/1") in [(c[0], c[1], c[2]) for c in released]
+
+
+@pytest.mark.parametrize("answer", [False, None], ids=["present", "unknown"])
+async def test_a_define_that_lost_to_a_release_leaves_a_vlan_it_did_not_create(answer, caplog):
+    """The define of SW_MID lost to the release after its create_vlan answered that the
+    VLAN was already there (or could not tell): nothing is undone on SW_MID, one line
+    says so, and the joins are parked as for any define that lost."""
+    from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
+
+    alloc = await _seed_allocation(RES_ID, FABRIC, 100, [SW_L2, SW_MID, SW_L2_B], [])
+    execute_fn, calls = _recorder(created={SW_MID: answer})
+    fetch = AsyncMock(return_value=FABRIC)
+
+    with caplog.at_level(logging.INFO, logger="app.services.nats_consumer"):
+        failures, calls = await _define(
+            [alloc],
+            _release_before_recording(SW_MID),
+            execute_fn=execute_fn,
+            calls=calls,
+            fetch=fetch,
+        )
+
+    assert [(c[0], c[1]) for c in calls if c[0] in ("create_vlan", "delete_vlan")] == [
+        ("create_vlan", SW_L2),
+        ("create_vlan", SW_MID),
+    ]
+    assert fetch.await_count == 0, "no supersession question for a create HERD did not make"
+    assert failures == {
+        SW_MID: (0, JOIN_LOST_ALLOCATION_RELEASED),
+        SW_L2_B: (0, JOIN_LOST_ALLOCATION_RELEASED),
+    }
+    (record,) = [
+        r
+        for r in caplog.records
+        if getattr(r, "action", None) == "vlan_define_undo_skipped_not_created"
+    ]
+    assert record.vlan_assignment_id == str(alloc)
+    assert SW_MID in record.getMessage()
+    row = (await _allocations_by_id([alloc]))[alloc]
+    assert (row.status, row.defined_switch_ids, row.created_switch_ids) == (
+        "RELEASED",
+        [SW_L2],
+        [SW_L2],
+    )

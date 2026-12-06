@@ -55,6 +55,22 @@ class WebhookSubscription(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+    # When a delete of this subscription first began (issue #1771): the delete
+    # route commits it before it asks the secrets service to remove the signing
+    # key, and nothing ever clears it; only the row's own delete ends it. A row
+    # with it set is left out of every fan-out that loads its targets after the
+    # mark commits (load_matching_targets) and cannot be resumed, because its key
+    # may already be gone; a fan-out loaded earlier finishes, and records
+    # `signing key not found` if the key is gone by then. Null on every other row.
+    delete_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    @property
+    def delete_pending(self) -> bool:
+        """A delete began and has not finished: the row awaits a delete that
+        completes (WebhookResponse.delete_pending)."""
+        return self.delete_started_at is not None
 
 
 def _fk_target(table: str) -> str:

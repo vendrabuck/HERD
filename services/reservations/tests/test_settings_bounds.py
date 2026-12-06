@@ -11,11 +11,17 @@ provisioning timeout). Each is now bounded in `Settings`, so `settings = Setting
 in `app/config.py` raises and the service does not start.
 
 `_BOUNDS` is the class: one row per numeric setting, with the values it refuses and
-the values at and just above its lower bound that it takes. `_LEFT_UNBOUNDED` names
-the four settings this change leaves as they were, with the reason, and
-`test_the_settings_left_unbounded_keep_their_type_and_default` pins their declared type
-and literal default. `test_every_numeric_setting_is_classified` fails on a numeric
-setting in neither table, so a new one cannot arrive without a decision.
+the values at and just above its lower bound that it takes, then, for a setting with an
+upper bound, the value at it. `test_every_numeric_setting_is_classified`
+fails on a numeric setting not in it, so a new one cannot arrive without a decision.
+
+Four of the rows are settings execution reads from the same variables
+(`NATS_STREAM_MAX_AGE_SECONDS` and the three `OUTBOX_*` numbers, issue #1762): their
+types are herd_common's, which execution's Settings declare too
+(`tests/unit/test_outbox_settings_wiring.py` pins that), and their rows list every
+refused shape (each side of each bound, NaN, both infinities, text that is not a
+number, the empty string), since those types are new here. Execution's own
+`tests/test_outbox_settings_bounds.py` enumerates the same values against its class.
 
 What `_numeric_settings` counts as numeric: a field whose declared type, after
 unwrapping `Annotated` (so an alias such as `UpstreamTimeoutSeconds`), a union (so
@@ -67,8 +73,11 @@ from app.database import get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.routers.reservations import bearer_scheme
+from herd_common import config_loader
 from herd_common.base_settings import HerdBaseSettings
 from herd_common.internal_client import UpstreamTimeoutSeconds
+from herd_common.jetstream import MAX_STREAM_MAX_AGE_SECONDS
+from herd_common.outbox import MAX_OUTBOX_RETENTION_SECONDS, _check_relay_arguments
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
@@ -76,10 +85,23 @@ from tests._harness import override_bearer, override_get_db
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 
+
+@pytest.fixture(autouse=True)
+def _environment_only(monkeypatch, tmp_path):
+    """Every `Settings` here reads the environment the test set: `_env_file=None` at
+    each call, every spelling of each `_BOUNDS` name removed first, and the HERD config
+    file pointed at a path that does not exist, so a file another test left
+    `config_loader.CONFIG_FILE` naming is not read."""
+    monkeypatch.setattr(config_loader, "CONFIG_FILE", str(tmp_path / "absent.json"))
+    _scrub(monkeypatch)
+
+
 # Non-integer and non-number text is refused by the field's type alone; the rows list
 # the values each bound adds.
 _NON_NEGATIVE = (["-1", "-86400"], [("0", 0), ("1", 1)])
 _POSITIVE = (["0", "-1"], [("1", 1), ("2", 2)])
+# The shared types of issue #1762 list every refused shape.
+_NOT_A_NUMBER = ["nan", "inf", "-inf", "ten", ""]
 
 # setting: (refused env values, [(accepted env value, loaded value), ...], default)
 _BOUNDS: dict[str, tuple[list[str], list[tuple[str, object]], object]] = {
@@ -99,15 +121,26 @@ _BOUNDS: dict[str, tuple[list[str], list[tuple[str, object]], object]] = {
         [("0.001", 0.001), ("0.5", 0.5), ("30", 30.0)],
         30.0,
     ),
-}
-
-# Read by execution too, from the same variable (docs/ENV_VARS.md): a bound here alone
-# would make one .env value stop reservations and not execution.
-_LEFT_UNBOUNDED = {
-    "nats_stream_max_age_seconds": "shared with execution",
-    "outbox_relay_tick_seconds": "shared with execution",
-    "outbox_batch_size": "shared with execution",
-    "outbox_retention_seconds": "shared with execution",
+    "nats_stream_max_age_seconds": (
+        ["-1", "-5", "1.5", str(MAX_STREAM_MAX_AGE_SECONDS + 1), *_NOT_A_NUMBER],
+        [("0", 0), ("1", 1), (str(MAX_STREAM_MAX_AGE_SECONDS), MAX_STREAM_MAX_AGE_SECONDS)],
+        7 * 24 * 3600,
+    ),
+    "outbox_relay_tick_seconds": (
+        ["0.009999", "1e-9", "5e-324", "0", "-0.0", "-1", *_NOT_A_NUMBER],
+        [("0.01", 0.01), ("5", 5.0)],
+        5.0,
+    ),
+    "outbox_batch_size": (["0", "-1", "1.5", *_NOT_A_NUMBER], [("1", 1), ("2", 2)], 100),
+    "outbox_retention_seconds": (
+        ["-1", "-0.001", str(MAX_OUTBOX_RETENTION_SECONDS + 1), *_NOT_A_NUMBER],
+        [
+            ("0", 0.0),
+            ("0.001", 0.001),
+            (str(MAX_OUTBOX_RETENTION_SECONDS), float(MAX_OUTBOX_RETENTION_SECONDS)),
+        ],
+        float(7 * 24 * 3600),
+    ),
 }
 
 _REFUSED = [(name, raw) for name, (refused, _, _) in _BOUNDS.items() for raw in refused]
@@ -158,8 +191,7 @@ def _numeric_settings(cls: type = Settings) -> set[str]:
 
 
 def test_every_numeric_setting_is_classified():
-    assert set(_BOUNDS).isdisjoint(_LEFT_UNBOUNDED)
-    assert _numeric_settings() == set(_BOUNDS) | set(_LEFT_UNBOUNDED)
+    assert _numeric_settings() == set(_BOUNDS)
 
 
 # Throwaway subclasses for the guard's self-tests; config.py is never edited.
@@ -244,56 +276,58 @@ def test_a_redeclared_base_field_loses_the_base_constraint(monkeypatch):
     """Why the guard counts a redeclaration: the subclass's field replaces the base
     field, `ge=1` included."""
     monkeypatch.delenv("DB_POOL_SIZE", raising=False)
-    assert _ProbeRedeclared().db_pool_size == -3
+    assert _ProbeRedeclared(_env_file=None).db_pool_size == -3
     monkeypatch.setenv("DB_POOL_SIZE", "0")
     with pytest.raises(ValidationError):
-        Settings()
+        Settings(_env_file=None)
 
 
 # -- Unit: each bound, on both sides ---------------------------------------------------
 
 
 @pytest.mark.parametrize(("name", "raw"), _REFUSED)
-def test_a_value_below_the_bound_stops_settings_from_loading(monkeypatch, name, raw):
+def test_a_value_outside_the_bound_stops_settings_from_loading(monkeypatch, name, raw):
     monkeypatch.setenv(name.upper(), raw)
     with pytest.raises(ValidationError) as excinfo:
-        Settings()
+        Settings(_env_file=None)
     assert [e["loc"] for e in excinfo.value.errors()] == [(name,)]
 
 
 @pytest.mark.parametrize(("name", "raw", "value"), _ACCEPTED)
-def test_a_value_at_or_above_the_bound_is_taken_as_written(monkeypatch, name, raw, value):
+def test_a_value_inside_the_bound_is_taken_as_written(monkeypatch, name, raw, value):
     monkeypatch.setenv(name.upper(), raw)
-    assert getattr(Settings(), name) == value
+    assert getattr(Settings(_env_file=None), name) == value
 
 
 @pytest.mark.parametrize("name", list(_BOUNDS))
 def test_the_default_is_inside_the_bound(monkeypatch, name):
+    """Settings validate their defaults (pydantic-settings sets `validate_default`),
+    so loading with the variable unset proves the default is inside the bound."""
+    default = _BOUNDS[name][2]
     monkeypatch.delenv(name.upper(), raising=False)
-    assert getattr(Settings(), name) == _BOUNDS[name][2]
+    loaded = getattr(Settings(_env_file=None), name)
+    assert loaded == default
+    assert type(loaded) is type(default)
 
 
-# The four settings left unbounded, as main declares them and compose defaults them.
-_UNBOUNDED_DEFAULTS = {
-    "nats_stream_max_age_seconds": (int, 604800),
-    "outbox_relay_tick_seconds": (float, 5.0),
-    "outbox_batch_size": (int, 100),
-    "outbox_retention_seconds": (float, 604800.0),
+_RELAY_ARGUMENTS = {
+    "batch_size": "outbox_batch_size",
+    "tick_seconds": "outbox_relay_tick_seconds",
+    "retention_seconds": "outbox_retention_seconds",
 }
 
 
-def test_the_unbounded_table_names_the_same_four():
-    assert set(_UNBOUNDED_DEFAULTS) == set(_LEFT_UNBOUNDED)
-
-
-@pytest.mark.parametrize("name", sorted(_UNBOUNDED_DEFAULTS))
-def test_the_settings_left_unbounded_keep_their_type_and_default(monkeypatch, name):
-    kind, default = _UNBOUNDED_DEFAULTS[name]
-    monkeypatch.delenv(name.upper(), raising=False)
-    loaded = getattr(Settings(), name)
-    assert Settings.model_fields[name].annotation is kind
-    assert type(loaded) is kind
-    assert loaded == default
+@pytest.mark.parametrize("end", [None, 0, -1], ids=["defaults", "first accepted", "last accepted"])
+def test_the_loaded_values_pass_the_relays_strict_check(monkeypatch, end):
+    """`app/main.py` hands these three Settings values to `run_outbox_relay`, which
+    checks their types strictly; Settings deliver them as the types it takes."""
+    if end is not None:
+        for name in _RELAY_ARGUMENTS.values():
+            monkeypatch.setenv(name.upper(), _BOUNDS[name][1][end][0])
+    loaded = Settings(_env_file=None)
+    _check_relay_arguments(
+        **{argument: getattr(loaded, name) for argument, name in _RELAY_ARGUMENTS.items()}
+    )
 
 
 # -- Startup: the service does not start, and says which setting ---------------------
@@ -304,9 +338,11 @@ _STARTUP = "import app.main\nprint('STARTED', flush=True)\n"
 
 
 def _start(tmp_path: Path, values: dict[str, str]) -> subprocess.CompletedProcess:
-    env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
-    for name in list(_BOUNDS) + list(_LEFT_UNBOUNDED):
-        env.pop(name.upper(), None)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "VIRTUAL_ENV" and key.lower() not in _BOUNDS
+    }
     env.update(
         {
             "DATABASE_URL": f"postgresql+asyncpg://probe:{_DSN_SENTINEL}@127.0.0.1:9/probe",
@@ -339,6 +375,43 @@ def test_the_service_does_not_start_and_names_every_refused_setting(tmp_path):
 def test_the_service_starts_with_every_setting_at_its_lower_bound(tmp_path):
     lowest = {name: accepted[0][0] for name, (_, accepted, _) in _BOUNDS.items()}
     result = _start(tmp_path, lowest)
+    assert result.returncode == 0, (result.stdout + result.stderr)[-3000:]
+    assert result.stdout.splitlines()[-1] == "STARTED"
+
+
+def test_the_service_starts_with_every_setting_at_its_last_accepted_value(tmp_path):
+    """The last accepted value of each row: the upper bound where a setting has one
+    (`NATS_STREAM_MAX_AGE_SECONDS`, `OUTBOX_RETENTION_SECONDS`)."""
+    highest = {name: accepted[-1][0] for name, (_, accepted, _) in _BOUNDS.items()}
+    result = _start(tmp_path, highest)
+    assert result.returncode == 0, (result.stdout + result.stderr)[-3000:]
+    assert result.stdout.splitlines()[-1] == "STARTED"
+
+
+def _scrub(monkeypatch) -> None:
+    """Remove every spelling of each `_BOUNDS` name from the environment: Settings
+    read names case-insensitively, so a lowercase `outbox_batch_size` is read too."""
+    for key in list(os.environ):
+        if key.lower() in _BOUNDS:
+            monkeypatch.delenv(key)
+
+
+def test_the_scrub_removes_every_spelling_of_a_setting(monkeypatch):
+    for spelling in ("outbox_batch_size", "Outbox_Batch_Size", "OUTBOX_BATCH_SIZE"):
+        monkeypatch.setenv(spelling, "0")
+    _scrub(monkeypatch)
+    assert Settings(_env_file=None).outbox_batch_size == 100
+
+
+def test_the_start_helper_ignores_every_spelling_of_a_setting(tmp_path, monkeypatch):
+    for spelling in ("outbox_batch_size", "Outbox_Batch_Size", "OUTBOX_BATCH_SIZE"):
+        monkeypatch.setenv(spelling, "0")
+    result = _start(tmp_path, {})
+    assert result.returncode == 0, (result.stdout + result.stderr)[-3000:]
+
+
+def test_the_service_starts_with_the_defaults(tmp_path):
+    result = _start(tmp_path, {})
     assert result.returncode == 0, (result.stdout + result.stderr)[-3000:]
     assert result.stdout.splitlines()[-1] == "STARTED"
 
@@ -394,7 +467,7 @@ async def client():
 def _load(monkeypatch, name: str, raw: str) -> None:
     """Load `raw` through Settings() and put the loaded value where the routes read it."""
     monkeypatch.setenv(name.upper(), raw)
-    monkeypatch.setattr(settings, name, getattr(Settings(), name))
+    monkeypatch.setattr(settings, name, getattr(Settings(_env_file=None), name))
 
 
 @contextmanager
