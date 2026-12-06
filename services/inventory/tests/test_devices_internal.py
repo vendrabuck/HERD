@@ -270,6 +270,23 @@ async def test_internal_create_allows_unknown_field_data(client):
 
 
 @pytest.mark.asyncio
+async def test_internal_create_keeps_recipe_keys_named_like_driver_context_names(client):
+    """DYN-CREATE-21 (#1785): a recipe's result is driver-produced, not a template
+    author's field, so a key named like a reserved driver-context name is stored as
+    given, never refused; build_context then writes the metadata over it."""
+    tid = await _create_dynamic_template(client)
+    returned = {"image": "ubuntu", "device_id": "recipe-value", "TRANSCRIPT_PATH": "x"}
+    resp = await client.post(
+        "/devices/internal",
+        headers=_TOKEN,
+        json={"template_id": tid, "reservation_id": str(uuid.uuid4()), "field_data": returned},
+    )
+    assert resp.status_code == 201, resp.text
+    stored = resp.json()["field_data"]
+    assert {key: stored[key] for key in returned} == returned
+
+
+@pytest.mark.asyncio
 async def test_internal_create_rejects_non_dynamic_template_422(client):
     tid = await _create_device_template(client)
     resp = await client.post(

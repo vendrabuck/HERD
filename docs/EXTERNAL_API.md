@@ -345,12 +345,13 @@ Other subscription endpoints (all admin):
 - `DELETE /api/v1/webhooks/{id}`: delete a subscription, its delivery ledger, and
   its signing key. When the secrets service refuses to remove the key because a
   hypervisor uses it as a credential (possible only for a hypervisor pointed at the
-  key before signing keys became service-managed, or while inventory still ran an
-  older release during that upgrade), the answer is `409` with `{"detail": "The
-  signing key of this subscription is in use elsewhere in the secrets service;
-  release it there first, then delete the subscription again"}`; the hypervisor
-  keeps it until it is pointed at another secret or deleted (see
-  `docs/TROUBLESHOOTING.md`). When the secrets service cannot remove the key for any
+  key before signing keys became service-managed, while inventory still ran an older
+  release during that upgrade, while an older release ran after a downgrade, or by a
+  database row changed by hand), the answer is `409` with `{"detail": "The
+  signing key of this subscription is the credential of at least one hypervisor in
+  inventory; point each such hypervisor at another secret or delete it, then delete
+  the subscription again"}`; the hypervisor keeps it until it is pointed at another
+  secret or deleted (see `docs/TROUBLESHOOTING.md`). When the secrets service cannot remove the key for any
   other reason, the answer is `503` `Secrets service unavailable`. Either way the subscription is kept with
   `delete_pending` true: it receives no event handled after the delete began and
   cannot be resumed, and its key may already be gone (a timeout or a lost answer

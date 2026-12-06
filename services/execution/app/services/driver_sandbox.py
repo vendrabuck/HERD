@@ -1,6 +1,7 @@
 """Driver sandbox: execute driver methods in an isolated subprocess."""
 
 import contextlib
+import copy
 import errno
 import json
 import logging
@@ -319,24 +320,124 @@ def _run_child(
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
+class DriverContext(dict):
+    """A driver's context as its builder returned it, with the keys the builder wrote.
+
+    The builders (`execution_service.build_context`, `nats_consumer._build_recipe_context`)
+    write the template's fields first, as `HERD_<key>`, and then names of their own.
+    `written` holds the names of their own that a builder wrote on this call, secret
+    entries excepted: under each of them the context holds the builder's value, never
+    a field's, so the password exclusion (`withheld_context_keys`) never removes one
+    (issue #1785). A plain dict, or a context built anywhere else, has none.
+
+    `written` means written by the builder and untouched since: every method that
+    writes or removes an entry (`__setitem__`, `update`, `|=`, `setdefault` when it
+    inserts, `__delitem__`, `pop`, `popitem`, `clear`, and `__init__` called again)
+    drops the keys it touched from `written`, so a value written after the builder
+    returned meets the password exclusion like any field's. `.copy()`, `{**ctx}`, and `ctx | other`
+    give a plain dict, which has no `written`; `copy.copy`, `copy.deepcopy`, and a
+    pickle round trip keep it.
+    """
+
+    written: frozenset[str] = frozenset()
+
+    def __init__(self, entries=(), /, *, written=()):
+        super().__init__(entries)
+        self.written = frozenset(written)
+
+    def _touched(self, *keys) -> None:
+        if self.written.intersection(keys):
+            self.written = self.written.difference(keys)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._touched(key)
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._touched(key)
+
+    def update(self, *args, **kwargs):
+        incoming = dict(*args, **kwargs)
+        super().update(incoming)
+        self._touched(*incoming)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def pop(self, key, *default):
+        present = key in self
+        value = super().pop(key, *default)
+        if present:
+            self._touched(key)
+        return value
+
+    def popitem(self):
+        key, value = super().popitem()
+        self._touched(key)
+        return key, value
+
+    def clear(self):
+        super().clear()
+        self.written = frozenset()
+
+    def __copy__(self):
+        return type(self)(self, written=self.written)
+
+    def __deepcopy__(self, memo):
+        return type(self)(copy.deepcopy(dict(self), memo), written=self.written)
+
+
+def written_context_keys(context: dict) -> frozenset[str]:
+    """The keys the context's builder wrote over the fields (empty for a plain dict)."""
+    return context.written if isinstance(context, DriverContext) else frozenset()
+
+
+def withheld_context_keys(context: dict, password_keys) -> set[str]:
+    """The context keys kept out of the driver child's environment and masked in a
+    run's stored input.
+
+    `password_keys` are the HERD_-prefixed keys of the template's password-typed
+    fields and a recipe's secret entries. An entry is withheld when its key matches
+    one of them in any case (the environment carries every key upper-cased, so
+    `HERD_Password` and `HERD_password` are one variable there), unless the context's
+    builder wrote it (`DriverContext.written`): that entry holds the builder's own
+    value (issue #1785).
+    """
+    folded = {key.upper() for key in password_keys or ()}
+    written = written_context_keys(context)
+    return {key for key in context if key not in written and key.upper() in folded}
+
+
 def context_to_env_vars(context: dict, exclude: set[str] | None = None) -> dict[str, str]:
     """Convert HERD context dict to uppercase env-var strings.
 
     All keys are uppercased (e.g. HERD_ip becomes HERD_IP). Values are
     coerced to strings so they are valid OS environment variable values.
 
-    Keys in `exclude` are dropped from the env copy (matched
-    case-insensitively, since context keys are HERD_password but env keys are
-    HERD_PASSWORD). The driver still receives those values via the context temp
+    The entries `withheld_context_keys(context, exclude)` names are dropped from the
+    env copy: the password exclusion matches a field's entry in any case and never
+    removes a value the context builder wrote. The builder's entries are copied
+    after every other entry, so a variable two entries share holds the builder's
+    value (issue #1785). The driver still receives every value via the context temp
     file; this only prevents secrets from being duplicated into the child
     environment, where they would be readable via /proc/<pid>/environ.
     """
-    excluded_upper = {k.upper() for k in (exclude or set())}
+    withheld = withheld_context_keys(context, exclude)
+    written = written_context_keys(context)
+    entries = [(k, v) for k, v in context.items() if k not in written]
+    entries += [(k, v) for k, v in context.items() if k in written]
     env_vars: dict[str, str] = {}
-    for key, value in context.items():
-        env_key = key.upper()
-        if env_key in excluded_upper:
+    for key, value in entries:
+        if key in withheld:
             continue
+        env_key = key.upper()
         if value is None:
             env_vars[env_key] = ""
         elif isinstance(value, bool):
@@ -500,7 +601,9 @@ def execute_driver_method(
             DEFAULT_DRIVER_METADATA when absent). Required when dry_run=True;
             ignored otherwise.
         password_keys: HERD_-prefixed context keys that hold secrets (from the
-            template's password-typed fields). These are stripped from the child
+            template's password-typed fields, and a recipe's secret entries). The
+            entries they match in any case, except those the context's builder
+            wrote (`withheld_context_keys`), are stripped from the child
             environment so credentials are not duplicated into /proc/<pid>/environ;
             the driver still receives them via the context temp file.
         install_dependencies: True (the default) runs `prepare_driver_dependencies`
@@ -570,8 +673,7 @@ def execute_driver_method(
     # Inject dry_run into context using the unprefixed key the driver contract
     # specifies. Use a shallow copy so callers' dicts are not mutated.
     if dry_run:
-        context = dict(context)
-        context["dry_run"] = True
+        context = DriverContext({**context, "dry_run": True}, written=written_context_keys(context))
 
     # Write context to a temp file (not CLI args, to avoid exposing passwords in process list)
     context_file = None
@@ -621,22 +723,22 @@ def execute_driver_method(
                 kwargs_file = f.name
             cmd.append(kwargs_file)
 
-        # No PYTHONPATH or PYTHONDONTWRITEBYTECODE: the child runs with `-I`,
-        # which ignores both, so setting them would only mislead a reader.
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HERD_TRANSCRIPT_PATH": transcript_file,
-        }
         # Inject HERD_ context values as env vars for debugging/observability,
-        # but strip password-typed keys so device credentials are not duplicated
+        # but strip password-typed entries so device credentials are not duplicated
         # into the child environment (readable via /proc/<pid>/environ). The
         # driver still receives every value, secrets included, via the context
         # temp file written above.
-        env.update(context_to_env_vars(context, exclude=password_keys or set()))
+        env = context_to_env_vars(context, exclude=password_keys or set())
 
+        # The sandbox's own variables are set after the context's, so a context
+        # key never replaces a variable the sandbox itself sets for the child
+        # (issue #1785).
+        # No PYTHONPATH or PYTHONDONTWRITEBYTECODE: the child runs with `-I`,
+        # which ignores both, so setting them would only mislead a reader.
+        env["PATH"] = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env["HERD_TRANSCRIPT_PATH"] = transcript_file
         # Hand the rlimit policy to the child wrapper, which applies it before
-        # importing any driver code. Set after the context env update so a
-        # context key can never clobber it.
+        # importing any driver code.
         env[_RLIMITS_ENV_KEY] = json.dumps(_rlimit_pairs())
 
         # Install a driver's requirements.txt when that is due and enabled

@@ -397,9 +397,12 @@ goes live.
   `field_data` is stored as given, keys the template does not declare included
   (INV-DYN-3), and reads redact only the template's `password` keys, so a recipe must
   return a credential only under a declared password key or keep it in the secrets
-  service ([DRIVERS.md](../DRIVERS.md), Credentials in returned field_data; issue #1056). \
+  service ([DRIVERS.md](../DRIVERS.md), Credentials in returned field_data; issue #1056).
+  A returned key named like a reserved driver-context name (INV-TPL-5) is stored too: it
+  is driver-produced, not a template author's field, and in the instance's later driver
+  calls `build_context` writes its metadata over it (issue #1785). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_create_dynamic_device`, `_provision_one_instance`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_provision_happy_path_records_runs_ledger_device_and_callback`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_provision_happy_path_records_runs_ledger_device_and_callback`); `services/inventory/tests/test_devices_internal.py` (`test_internal_create_keeps_recipe_keys_named_like_driver_context_names`)
 - **DYN-CREATE-22.** A 5xx or transport error from that call raises
   `TransientUpstreamError`; a 201 returns the device, whether inventory created it or
   returned the one the request id already has (`inventory.md`, INV-DYN-4); any other
@@ -472,18 +475,26 @@ the credentials leaking into the process environment or the run records.
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_build_recipe_context_carries_hypervisor_and_ids`, `test_build_recipe_context_skips_field_with_no_key`)
 - **DYN-CTX-2.** The context carries `HERD_hypervisor_endpoint`,
   `HERD_hypervisor_type`, `HERD_request_id`, `HERD_reservation_id`, and `HERD_user_id`
-  (the event's `user_id`, the reservation owner). \
+  (the event's `user_id`, the reservation owner). These and the `HERD_secret_<key>`
+  entries of DYN-CTX-3 are written after the fields, so a field stored spelled exactly
+  like one of those keys (INV-TPL-5 refuses adding one) reaches the recipe as the
+  metadata or secret value; `docs/DRIVERS.md`, Execution metadata, states every other
+  case (issue #1785). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_build_recipe_context`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_build_recipe_context_carries_hypervisor_and_ids`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_build_recipe_context_carries_hypervisor_and_ids`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_field_keyed_like_recipe_metadata_reaches_the_recipe_as_the_metadata`, `test_the_recipe_context_writes_a_secret_entry_per_secret_key`, `test_a_secret_named_field_reaches_the_recipe_with_its_own_value_without_that_secret_key`)
 - **DYN-CTX-3.** Every key of the hypervisor's secret value becomes
   `HERD_secret_<key>` and is passed as a password key, so it reaches the recipe through
   the context file and never through the child process environment. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_build_recipe_context`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_recipe_context_secret_keys_excluded_from_child_env`)
-- **DYN-CTX-4.** Run records store the context with every secret key and every
-  template field of type `password` replaced by `***REDACTED***`. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`, `extract_password_keys`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_full_recipe_cycle_never_stores_secret_plaintext`)
+- **DYN-CTX-4.** Run records store the context with every entry the password exclusion
+  withholds replaced by `***REDACTED***` (CFG-SBX-3): an entry whose key matches a secret
+  key or the key of a template field of type `password` in any case, except an entry the
+  recipe context's builder wrote (the password exclusion matches a field's entry in any
+  case and never removes a value the context builder wrote, issue #1785). A secret entry
+  is never among the keys the builder reports as written. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`, `_build_recipe_context`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`, `extract_password_keys`); `services/execution/app/services/driver_sandbox.py` (`withheld_context_keys`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_full_recipe_cycle_never_stores_secret_plaintext`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_password_field_named_like_recipe_metadata_keeps_the_metadata_in_the_child`, `test_another_spelling_of_a_secret_entry_is_kept_out_of_the_environment`, `test_a_recipe_never_reports_a_secret_entry_as_written`, `test_the_recipe_builders_exclusion_only_adds_protection_to_main`, `test_the_recipe_builders_exclusion_only_adds_protection_to_main_for_odd_inputs`); `services/execution/tests/test_password_exclusion_call_sites.py` (`test_a_recipe_provision_keeps_password_fields_named_like_device_keys_out`, `test_a_recipe_teardown_keeps_password_fields_named_like_device_keys_out`)
 - **DYN-CTX-5.** Teardown and the compensating destroy build the same context, so the
   keyed destroy receives `HERD_request_id`; teardown reads the template by the row's
   `template_id` and the hypervisor by the row's `hypervisor_id`. \

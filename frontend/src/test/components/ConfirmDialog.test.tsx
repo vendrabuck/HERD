@@ -253,8 +253,10 @@ describe("ConfirmDialog while the promise onConfirm returned is out", () => {
     confirm.focus();
     fireEvent.click(confirm);
     // Chrome moves focus from a focused control that turns disabled to the
-    // body, with a focusout toward nothing; jsdom does the same at its next
-    // rendering update (its focus fixup, on a timer about 16 ms later).
+    // body, with a focusout toward nothing; jsdom does the same in its focus
+    // fixup, at the next tick of its rendering-update timer (a 1000/60 ms
+    // setInterval that runs while a fixup or an animation frame callback is
+    // pending).
     await waitFor(() => expect(document.activeElement).toBe(dialog));
     // The dialog's keydown handler takes the Escape (its default is
     // cancelled, so the browser does not close the dialog), and refuses it.

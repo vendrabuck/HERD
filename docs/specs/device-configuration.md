@@ -909,11 +909,15 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   body is read, before the token check, and nothing runs. \
   Enforced in: `services/execution/app/routers/executions.py` (`internal_execute`, `_require_internal_token`, `INTERNAL_EXECUTE_ACTION_DETAIL`) \
   Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_internal_execute_uses_internal_token`, `test_internal_execute_rejects_non_configure_action`, `test_internal_execute_with_a_lone_surrogate_action_is_422_and_runs_nothing`, `test_require_internal_token_rejects_missing`, `test_require_internal_token_errors_when_not_configured`)
-- **CFG-EXEC-7.** The run's `input_params` is the driver context with every key of a
-  `password`-typed template field replaced by `***REDACTED***`, plus the keys CFG-EXEC-8
-  and CFG-RUN-6 add. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `redact_context_for_logging`, `extract_password_keys`) \
-  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`); `services/execution/tests/test_execution_service.py` (`test_redact_context`, `test_extract_password_keys`)
+- **CFG-EXEC-7.** The run's `input_params` is the driver context with every entry the
+  password exclusion withholds replaced by `***REDACTED***`: an entry whose key matches
+  the key of a `password`-typed template field in any case, except an entry the context's
+  builder wrote (the password exclusion matches a field's entry in any case and never
+  removes a value the context builder wrote; `build_context` reports the keys it wrote
+  on that call, issue #1785), plus the keys CFG-EXEC-8 and CFG-RUN-6 add. The run's log
+  record carries the context's key names only (issue #905). \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `redact_context_for_logging`, `extract_password_keys`, `build_context`); `services/execution/app/services/driver_sandbox.py` (`withheld_context_keys`, `DriverContext`) \
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`); `services/execution/tests/test_execution_service.py` (`test_redact_context`, `test_extract_password_keys`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_password_field_named_like_device_metadata_keeps_the_metadata_in_the_child`, `test_a_device_field_spelled_otherwise_than_its_password_template_field_stays_out_of_the_child`, `test_the_device_builders_exclusion_only_adds_protection_to_main`, `test_the_device_builders_exclusion_only_adds_protection_to_main_for_odd_inputs`, `test_a_builder_without_its_optional_inputs_excludes_every_name_it_did_not_write`); `services/execution/tests/test_password_exclusion_call_sites.py` (`test_run_driver_action_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l2_membership_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_out`)
 - **CFG-EXEC-8.** A non-empty `method_kwargs` is stored in `input_params` under
   `method_kwargs` only as a masked copy, for every action, and the copy holds no value
   the mask recognizes; a value it does not recognize is stored as sent (the limits are
@@ -1438,12 +1442,23 @@ the child entry point `services/execution/app/services/_runner.py`;
   Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_connect_ports_via_method_kwargs`, `test_execute_connect_ports`)
 - **CFG-SBX-3.** The child's environment holds `PATH`, `HERD_TRANSCRIPT_PATH`, the
   rlimit policy, and every context key upper-cased as a string (booleans in lower case,
-  null as empty, lists and objects as JSON) except the keys of `password`-typed fields,
-  which reach the driver through the context file only. It holds no `PYTHONPATH` and no
-  `PYTHONDONTWRITEBYTECODE`: the child runs with `-I`, which ignores every `PYTHON*`
-  variable (issue #1180). \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `context_to_env_vars`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_context_to_env_vars_string`, `test_context_to_env_vars_bool`, `test_context_to_env_vars_none`, `test_context_to_env_vars_dict`, `test_context_to_env_vars_keys_uppercased`, `test_context_to_env_vars_exclude_strips_secrets`, `test_env_vars_visible_in_subprocess`, `test_password_keys_stripped_from_env_but_kept_in_context`, `test_child_spawn_starts_a_new_session_without_preexec_fn`); `services/execution/tests/test_sandbox_isolation.py` (`test_no_secret_key_leaks_into_env`, `test_child_command_is_isolated_and_env_carries_no_pythonpath`)
+  null as empty, lists and objects as JSON) except the entries the password exclusion
+  withholds, which reach the driver through the context file only: an entry whose key
+  matches a password key (a `password`-typed field's, or a recipe's secret entry) in any
+  case, unless the context's builder wrote it. The password exclusion matches a field's
+  entry in any case and never removes a value the context builder wrote: each builder
+  returns its context as a `DriverContext` naming the keys it wrote on that call, every
+  later write or removal of an entry of that context drops its key from the list (so the
+  list names only entries the builder wrote and nothing changed since), the sandbox
+  copies those entries after every other entry, so a variable one of them shares with a
+  field holds the builder's value, and a copy the sandbox makes for a dry run keeps the
+  list (issue #1785). It holds no `PYTHONPATH` and no `PYTHONDONTWRITEBYTECODE`: the
+  child runs with `-I`, which ignores every `PYTHON*` variable (issue #1180). The
+  sandbox's own variables are set after the context's keys, so a context key never
+  replaces a variable the sandbox itself sets for the child; the driver still finds that
+  key in its context file (issue #1785). \
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `context_to_env_vars`, `withheld_context_keys`, `DriverContext`); `services/execution/app/services/execution_service.py` (`build_context`, `extract_password_keys`); `services/execution/app/services/nats_consumer.py` (`_build_recipe_context`) \
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_context_to_env_vars_string`, `test_context_to_env_vars_bool`, `test_context_to_env_vars_none`, `test_context_to_env_vars_dict`, `test_context_to_env_vars_keys_uppercased`, `test_context_to_env_vars_exclude_strips_secrets`, `test_env_vars_visible_in_subprocess`, `test_password_keys_stripped_from_env_but_kept_in_context`, `test_child_spawn_starts_a_new_session_without_preexec_fn`); `services/execution/tests/test_sandbox_isolation.py` (`test_no_secret_key_leaks_into_env`, `test_child_command_is_isolated_and_env_carries_no_pythonpath`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_context_key_named_like_a_sandbox_variable_never_replaces_it`, `test_a_field_keyed_like_a_sandbox_variable_keeps_its_value_in_the_context`, `test_a_password_field_named_like_device_metadata_keeps_the_metadata_in_the_child`, `test_a_password_field_named_like_recipe_metadata_keeps_the_metadata_in_the_child`, `test_a_password_field_the_builder_does_not_write_stays_out_of_the_child`, `test_another_spelling_of_a_secret_entry_is_kept_out_of_the_environment`, `test_the_metadata_holds_the_variable_when_an_exact_field_is_followed_by_another_spelling`, `test_a_device_field_spelled_otherwise_than_its_password_template_field_stays_out_of_the_child`, `test_a_recipe_field_spelled_like_a_password_field_or_a_secret_stays_out_of_the_child`, `test_a_builder_without_its_optional_inputs_excludes_every_name_it_did_not_write`, `test_a_recipe_never_reports_a_secret_entry_as_written`, `test_a_dry_run_copy_keeps_what_the_builder_wrote`, `test_every_method_that_changes_a_dict_is_one_the_context_overrides`, `test_a_write_after_the_builder_returns_drops_the_key_from_written`, `test_a_call_that_writes_nothing_keeps_written`, `test_a_copy_is_plain_or_keeps_written_as_documented`, `test_the_device_builders_exclusion_only_adds_protection_to_main`, `test_the_recipe_builders_exclusion_only_adds_protection_to_main`, `test_the_device_builders_exclusion_only_adds_protection_to_main_for_odd_inputs`, `test_the_recipe_builders_exclusion_only_adds_protection_to_main_for_odd_inputs`); `services/execution/tests/test_password_exclusion_call_sites.py` (`test_the_own_names_are_each_builders_in_another_case`, `test_run_driver_action_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l2_membership_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_a_recipe_provision_keeps_password_fields_named_like_device_keys_out`, `test_a_recipe_teardown_keeps_password_fields_named_like_device_keys_out`)
 - **CFG-SBX-4.** The child applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, and
   `RLIMIT_NPROC` from the `DRIVER_RLIMIT_*` settings as both soft and hard limits before
   it imports the driver; 0 leaves a limit off, and a limit that cannot be set is
