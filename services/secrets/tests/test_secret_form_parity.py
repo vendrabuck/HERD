@@ -128,7 +128,7 @@ def test_the_only_known_disagreements_are_a_nul_in_the_description():
             assert "\x00" in case["body"]["description"]
 
 
-def test_the_only_cases_the_page_cannot_send_are_line_breaks_in_one_line_fields_and_a_carriage_return_in_a_value():
+def test_the_only_cases_the_page_cannot_send_are_line_breaks_and_carriage_returns():
     # The service accepts each; the page refuses each because a browser field would change it.
     marked = [c["case"] for c in CREATE_CASES + EDIT_CASES if "page_cannot_send" in c]
     assert marked == [
@@ -199,7 +199,9 @@ async def test_the_service_accepts_a_sent_edit_body_exactly_when_the_table_says(
         assert after.json()["description"] == case["body"].get(
             "description", current["description"]
         )
-        assert list(value.items()) == sorted(case["body"].get("data", {"password": "before"}).items())
+        assert list(value.items()) == sorted(
+            case["body"].get("data", {"password": "before"}).items()
+        )
     else:
         assert resp.status_code == 422, resp.text
         assert after.json()["type"] == current["type"]
