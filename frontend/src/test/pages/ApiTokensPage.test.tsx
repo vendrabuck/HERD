@@ -7,10 +7,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 // The toast surface, spied so the tests can read every text a toast was given.
 const toastSuccess = vi.fn();
 const toastError = vi.fn();
+const toastDismiss = vi.fn();
 vi.mock("react-hot-toast", () => ({
   default: {
     success: (...args: unknown[]) => toastSuccess(...args),
     error: (...args: unknown[]) => toastError(...args),
+    dismiss: (...args: unknown[]) => toastDismiss(...args),
   },
 }));
 
@@ -21,6 +23,7 @@ import { server } from "../mocks/server";
 import { flushPending } from "../flushPending";
 import { MemoryDataRouter } from "../dataRouter";
 import { placesHoldingSecret, startLeakWatch, stopLeakWatch, type LeakWatch } from "../secretLeaks";
+import { TEST_TOAST, renderedToast, toastText } from "../toastText";
 import { ApiTokensPage } from "@/pages/admin/ApiTokensPage";
 
 const SECRET = "Zq9-raw-api-token-value-shown-exactly-once-7Kp";
@@ -113,6 +116,7 @@ let leakWatch: LeakWatch;
 beforeEach(() => {
   toastSuccess.mockClear();
   toastError.mockClear();
+  toastDismiss.mockClear();
   tokens = [];
   posts = [];
   deletes = [];
@@ -158,12 +162,37 @@ afterEach(() => {
  * Every place IAM-APITOK-13 forbids the raw token that a test can read, read
  * now (the shared check in ../secretLeaks.ts says what it cannot see).
  */
-function placesHoldingToken(): string[] {
-  return placesHoldingSecret(SECRET, {
+function placesHoldingToken(secret = SECRET): string[] {
+  return placesHoldingSecret(secret, {
     client,
     toastCalls: [...toastSuccess.mock.calls, ...toastError.mock.calls],
     watch: leakWatch,
+    shownField: "API token",
   });
+}
+
+/** Each error toast's text (a render function's rendered text, its Dismiss left out) and options. */
+function errorToasts(): { text: string; options: unknown }[] {
+  return toastError.mock.calls.map(([message, options]) => ({ text: toastText(message), options }));
+}
+
+// The toasts that say a token may exist unseen never time out.
+const UNTIL_DISMISSED = { duration: Infinity };
+// The late-answer toast names the token between U+2068 and U+2069, the
+// plain-text form of <bdi>, and breaks a long name inside the toast.
+const LATE_OPTIONS = { className: "[overflow-wrap:anywhere]", duration: Infinity };
+const LATE_TOAST = {
+  text: 'API token "\u2068slow-bot\u2069" was created but could not be shown. Revoke it and create another.',
+  options: LATE_OPTIONS,
+};
+
+/** The toast's message renders a button named Dismiss, which dismisses that toast. */
+function expectDismissible(message: unknown) {
+  const view = render(<>{renderedToast(message)}</>);
+  toastDismiss.mockClear();
+  fireEvent.click(within(view.container).getByRole("button", { name: "Dismiss" }));
+  expect(toastDismiss.mock.calls).toEqual([[TEST_TOAST.id]]);
+  view.unmount();
 }
 
 async function openCreate() {
@@ -351,6 +380,26 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     expect(placesHoldingToken()).toEqual([]);
   });
 
+  it("a token holding characters that markup escapes is held nowhere else either", async () => {
+    // Serialized markup writes & < > and " as entities, so only the escaped
+    // form of this value is in the document's markup.
+    const MARKUP_SECRET = 'Zq9&token<with>"markup"-7Kp';
+    const answer = createAnswer;
+    createAnswer = async () => {
+      const body = (await (await answer()).json()) as Record<string, unknown>;
+      return HttpResponse.json({ ...body, token: MARKUP_SECRET }, { status: 201 });
+    };
+    renderPage();
+    const shown = await createToken();
+    expect(within(shown).getByRole("textbox", { name: "API token" })).toHaveValue(MARKUP_SECRET);
+    expect(document.documentElement.outerHTML).not.toContain(MARKUP_SECRET);
+    expect(document.documentElement.outerHTML).toContain("Zq9&amp;token&lt;with&gt;&quot;markup&quot;-7Kp");
+    expect(placesHoldingToken(MARKUP_SECRET)).toEqual([]);
+    fireEvent.click(within(shown).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "API token created" })).not.toBeInTheDocument());
+    expect(placesHoldingToken(MARKUP_SECRET)).toEqual([]);
+  });
+
   it("does not close while the create request is in flight, so its answer is still shown", async () => {
     const release = holdCreate();
     renderPage();
@@ -428,16 +477,53 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
 
     view.unmount();
     await release();
-    await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith(
-        'API token "slow-bot" was created but could not be shown. Revoke it and create another.',
-      ),
-    );
+    await waitFor(() => expect(errorToasts()).toEqual([LATE_TOAST]));
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(posts).toHaveLength(1);
     // The list is marked for a refetch, so the row shows when the page is back.
     expect(client.getQueryState(["apiTokens"])?.isInvalidated).toBe(true);
     expect(placesHoldingToken()).toEqual([]);
+  });
+
+  it("the late-answer toast stays until dismissed, and its Dismiss button closes it", async () => {
+    const release = holdCreate();
+    const view = renderPage();
+    const dialog = await openCreate();
+    fillForm(dialog, { name: "slow-bot", principal: "u-user" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await within(dialog).findByRole("button", { name: "Creating..." });
+    view.unmount();
+    await release();
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    const [message, options] = toastError.mock.calls[0];
+    expect(options).toEqual(LATE_OPTIONS);
+    expectDismissible(message);
+  });
+
+  it("the late-answer toast isolates the name between U+2068 and U+2069 and breaks it anywhere", async () => {
+    // A name with a right-to-left override and no break opportunity, at the
+    // route's limit of 100 characters.
+    const RLO_NAME = "\u202e" + "x".repeat(99);
+    const release = holdCreate();
+    const view = renderPage();
+    const dialog = await openCreate();
+    fillForm(dialog, { name: RLO_NAME, principal: "u-user" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await within(dialog).findByRole("button", { name: "Creating..." });
+    view.unmount();
+    await release();
+    await waitFor(() =>
+      expect(errorToasts()).toEqual([
+        {
+          text: `API token "\u2068${RLO_NAME}\u2069" was created but could not be shown. Revoke it and create another.`,
+          options: LATE_OPTIONS,
+        },
+      ]),
+    );
+    // The name is text in the toast, never an element of its own.
+    const shown = render(<>{renderedToast(toastError.mock.calls[0][0])}</>);
+    expect(shown.container.textContent).toContain(RLO_NAME);
+    expect(shown.container.querySelector("bdi, a, [href]")).toBe(null);
   });
 
   it("sends the expiry as the instant the local field names", async () => {
@@ -670,8 +756,7 @@ describe("ApiTokensPage create answer lost or unusable (IAM-APITOK-13)", () => {
       fillForm(dialog, { name: "lost-bot", principal: "u-user" });
       fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
 
-      await waitFor(() => expect(toastError).toHaveBeenCalledWith(LOST_TEXT));
-      expect(toastError).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(errorToasts()).toEqual([{ text: LOST_TEXT, options: UNTIL_DISMISSED }]));
       expect(toastSuccess).not.toHaveBeenCalled();
       // Refetched whatever the outcome: the row the server created shows.
       expect(await screen.findByRole("cell", { name: "lost-bot" })).toBeInTheDocument();
@@ -683,6 +768,20 @@ describe("ApiTokensPage create answer lost or unusable (IAM-APITOK-13)", () => {
     },
   );
 
+  it("the may-have-been-created toast stays until dismissed, and its Dismiss button closes it", async () => {
+    createThen(() => HttpResponse.error());
+    renderPage();
+    await screen.findByText("No API tokens yet");
+    const dialog = await openCreate();
+    fillForm(dialog, { name: "lost-bot", principal: "u-user" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    const [message, options] = toastError.mock.calls[0];
+    expect(options).toEqual(UNTIL_DISMISSED);
+    expect(toastText(message)).toBe(LOST_TEXT);
+    expectDismissible(message);
+  });
+
   it("a retry after a lost answer is the admin's choice, and the row is on the page before they make it", async () => {
     createThen(() => HttpResponse.error());
     renderPage();
@@ -690,7 +789,7 @@ describe("ApiTokensPage create answer lost or unusable (IAM-APITOK-13)", () => {
     const dialog = await openCreate();
     fillForm(dialog, { name: "lost-bot", principal: "u-user" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(LOST_TEXT));
+    await waitFor(() => expect(errorToasts()).toEqual([{ text: LOST_TEXT, options: UNTIL_DISMISSED }]));
     expect(await screen.findByRole("cell", { name: "lost-bot" })).toBeInTheDocument();
     expect(posts).toHaveLength(1);
 
@@ -750,6 +849,41 @@ describe("ApiTokensPage revoke (IAM-APITOK-12)", () => {
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Not enough permissions"));
     expect(screen.getByText("Active")).toBeInTheDocument();
   });
+
+  it("a double click on Revoke's confirm sends one request; both buttons wait for the answer", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.delete("/api/auth/tokens/:id", async ({ params }) => {
+        deletes.push(String(params.id));
+        await held;
+        tokens = tokens.map((t) => (t.id === params.id ? { ...t, is_active: false } : t));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke API token nightly-ci" }));
+    const confirm = screen.getByRole("dialog", { name: "Revoke API token" });
+    const button = within(confirm).getByRole("button", { name: "Revoke" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(deletes).toHaveLength(1));
+    expect(button).toBeDisabled();
+    expect(within(confirm).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    // Neither Escape nor a third click while it is out reads as a cancel or sends again.
+    fireEvent.keyDown(confirm, { key: "Escape" });
+    fireEvent.click(button);
+    await flushPending();
+    expect(screen.getByRole("dialog", { name: "Revoke API token" })).toBe(confirm);
+    await act(async () => {
+      release();
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Revoke API token" })).not.toBeInTheDocument());
+    expect(deletes).toEqual(["t-1"]);
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("ApiTokensPage asks before leaving while a token is at stake (IAM-APITOK-13)", () => {
@@ -798,11 +932,7 @@ describe("ApiTokensPage asks before leaving while a token is at stake (IAM-APITO
     expect(await screen.findByText("elsewhere page")).toBeInTheDocument();
 
     await release();
-    await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith(
-        'API token "slow-bot" was created but could not be shown. Revoke it and create another.',
-      ),
-    );
+    await waitFor(() => expect(errorToasts()).toEqual([LATE_TOAST]));
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(document.body.innerHTML).not.toContain(SECRET);
     expect(placesHoldingToken()).toEqual([]);

@@ -9,15 +9,10 @@ import {
   type OneTimeSecretStage,
 } from "@/components/admin/OneTimeSecretLeaveGuard";
 import { errorDetail } from "@/lib/errors";
+import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { UNSAVED_WEBHOOK_KEY_SHOWN_TEXT, UNSAVED_WEBHOOK_REGISTERING_TEXT } from "@/lib/unsavedChanges";
-import {
-  BREAK_ANYWHERE_CLASS,
-  WEBHOOK_EVENT_TYPES,
-  isolated,
-  webhookCreateBody,
-  webhookFormProblem,
-  webhookName,
-} from "@/lib/webhooks";
+import { WEBHOOK_EVENT_TYPES, webhookCreateBody, webhookFormProblem, webhookName } from "@/lib/webhooks";
 import type { WebhookCreate, WebhookCreated } from "@/types/webhook.types";
 
 /** The register request failed without a refusal from the server: the webhook may exist. */
@@ -48,10 +43,11 @@ const FIELD_CLASS =
  * key was not shown, to delete it and register it again (a key cannot be
  * rotated otherwise, INTEG-HOOK-26). A failure that is not a refusal the
  * server wrote (`mayHaveBeenCreated`: no answer, an unreadable or unusable
- * one, a 500, 502, or 504) says the webhook may have been registered, and
- * the list is refetched either way. A navigation the guard cannot hold (the
- * signed-out redirect, a closed tab) can still leave such a webhook, which
- * the list then shows as Active.
+ * one, a 500, 502, or 504, any status that is neither a 4xx nor a 503) says
+ * the webhook may have been registered, and the list is refetched either
+ * way. That toast and the late answer's stay until the admin dismisses them.
+ * A navigation the guard cannot hold (the signed-out redirect, a closed tab)
+ * can still leave such a webhook, which the list then shows as Active.
  */
 export function RegisterWebhookDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { register, isPending } = useRegisterWebhook();
@@ -135,7 +131,8 @@ function RegisterWebhookFlow({
         // The page went away while the request was out: the webhook exists
         // but nobody saw its key. Say so, without the key, instead of a success.
         // The name is operator text: isolated, and broken anywhere when long.
-        toast.error(
+        // It asks for an action, so it stays until dismissed.
+        toastErrorUntilDismissed(
           `Webhook "${isolated(webhookName(answer))}" was registered but its signing key could not be shown. Delete it and register it again.`,
           { className: BREAK_ANYWHERE_CLASS },
         );
@@ -147,8 +144,10 @@ function RegisterWebhookFlow({
     } catch (err: unknown) {
       onStage("form");
       // A refusal the server wrote registered nothing; any other failure may
-      // have, and the list (refetched whatever the outcome) shows it.
-      toast.error(mayHaveBeenCreated(err) ? ANSWER_LOST_TEXT : errorDetail(err, "Failed to register webhook"));
+      // have, and the list (refetched whatever the outcome) shows it. That
+      // toast asks for an action, so it stays until dismissed.
+      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(ANSWER_LOST_TEXT);
+      else toast.error(errorDetail(err, "Failed to register webhook"));
     }
   };
 

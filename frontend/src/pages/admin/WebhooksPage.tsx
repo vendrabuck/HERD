@@ -38,14 +38,14 @@ export function WebhooksPage() {
   const [deleteTarget, setDeleteTarget] = useState<Webhook | null>(null);
   const [deliveriesTarget, setDeliveriesTarget] = useState<Webhook | null>(null);
 
-  // The rows whose pause or resume is out: their Pause and Resume wait for
-  // the answer. Held here, set in the click itself, because the mutation's
-  // own pending state reaches the page a tick later, after a double click's
-  // second click.
+  // The rows whose pause or resume is out: their Pause and Resume are
+  // disabled until the answer, so a second click on Resume sends nothing.
+  // Held per row because one mutation serves every row. A confirmed Pause or
+  // Delete waits in `ConfirmDialog`, whose Confirm is disabled while the
+  // promise its handler returned is out.
   const [changing, setChanging] = useState<ReadonlySet<string>>(() => new Set());
 
   const changeActive = async (webhook: Webhook, isActive: boolean) => {
-    if (changing.has(webhook.id)) return;
     setChanging((current) => new Set(current).add(webhook.id));
     try {
       await setActive.mutateAsync({ id: webhook.id, isActive });

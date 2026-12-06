@@ -24,12 +24,15 @@ export class UnusableAnswerError extends Error {
  * other failure leaves the outcome unknown: no answer at all (a network error,
  * a timeout, a cancelled request), an answer the client could not read, a 2xx
  * without a usable value (`UnusableAnswerError`), a 500 (both routes can fail
- * after their commit), and a 502, 504, or any other 5xx from the gateway.
+ * after their commit), a 502, 504, or any other 5xx from the gateway, and any
+ * other status that reaches the caller as a failure (a 1xx or a 3xx, which
+ * neither route answers, or a status outside 100 to 599).
  */
 export function mayHaveBeenCreated(err: unknown): boolean {
   const status = responseStatus(err);
   if (status === null) return true;
-  return status >= 500 && status !== 503;
+  const refused = (status >= 400 && status <= 499) || status === 503;
+  return !refused;
 }
 
 /**

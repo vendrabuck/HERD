@@ -33,6 +33,16 @@ describe("mayHaveBeenCreated", () => {
     expect(mayHaveBeenCreated(answered(status))).toBe(true);
   });
 
+  // Only a 4xx or a 503 is a refusal; a status outside 4xx and 5xx that
+  // reaches the caller as a failure is not one either route answers, so it
+  // proves nothing was created. The edges of the 4xx range are here too.
+  it.each([100, 101, 103, 199, 200, 204, 299, 300, 301, 302, 304, 307, 308, 399, 600, 0])(
+    "a %i, neither a 4xx nor a 503, leaves the outcome unknown",
+    (status) => {
+      expect(mayHaveBeenCreated(answered(status))).toBe(true);
+    },
+  );
+
   it.each([
     ["a network error", new AxiosError("Network Error", "ERR_NETWORK")],
     ["a timeout", new AxiosError("timeout", "ECONNABORTED")],

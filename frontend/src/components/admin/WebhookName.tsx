@@ -1,4 +1,5 @@
-import { BREAK_ANYWHERE_CLASS, webhookName } from "@/lib/webhooks";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { webhookName } from "@/lib/webhooks";
 import type { Webhook } from "@/types/webhook.types";
 
 /**

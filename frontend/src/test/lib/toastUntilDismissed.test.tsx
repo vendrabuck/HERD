@@ -1,0 +1,87 @@
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import toast, { Toaster } from "react-hot-toast";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
+
+// The REAL react-hot-toast Toaster, so the test sees what the admin sees: a
+// toast that outlives the default four seconds, and a Dismiss that removes it.
+
+// jsdom has no matchMedia; react-hot-toast reads prefers-reduced-motion
+// through it while positioning a toast (the same stub as App.test.tsx).
+beforeAll(() => {
+  vi.stubGlobal(
+    "matchMedia",
+    (query: string) =>
+      ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }) as MediaQueryList,
+  );
+});
+
+afterAll(() => {
+  vi.unstubAllGlobals();
+});
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  act(() => {
+    toast.remove();
+  });
+  vi.useRealTimers();
+});
+
+const TEXT = "No usable answer came back, so the webhook may have been registered without its signing key being shown.";
+
+function advance(ms: number) {
+  act(() => {
+    vi.advanceTimersByTime(ms);
+  });
+}
+
+describe("toastErrorUntilDismissed", () => {
+  it("stays past the default error duration, in the polite status region, until its Dismiss button closes it", () => {
+    render(<Toaster />);
+    act(() => {
+      toastErrorUntilDismissed(TEXT);
+      // A plain error toast beside it, which the same Toaster times out.
+      toast.error("plain error");
+    });
+    expect(screen.getByText("plain error")).toBeInTheDocument();
+    // The timeout marks a toast dismissed; the render that follows schedules
+    // its removal, which the second advance runs.
+    advance(60_000);
+    advance(5_000);
+    expect(screen.queryByText("plain error")).not.toBeInTheDocument();
+    const status = screen.getByText(TEXT).closest('[role="status"]') as HTMLElement;
+    expect(status).toHaveAttribute("aria-live", "polite");
+
+    fireEvent.click(within(status).getByRole("button", { name: "Dismiss" }));
+    advance(5_000);
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
+  });
+
+  it("passes a class to the toast's box and returns the toast's id", () => {
+    render(<Toaster />);
+    let id = "";
+    act(() => {
+      id = toastErrorUntilDismissed(TEXT, { className: "[overflow-wrap:anywhere]" });
+    });
+    expect(screen.getByText(TEXT).closest(".\\[overflow-wrap\\:anywhere\\]")).not.toBeNull();
+    act(() => {
+      toast.dismiss(id);
+    });
+    advance(5_000);
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
+  });
+});

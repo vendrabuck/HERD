@@ -13,6 +13,8 @@ import {
 import { canMintForPrincipal, expiryChoice, mintableRoles } from "@/lib/apiTokens";
 import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
+import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { UNSAVED_API_TOKEN_CREATING_TEXT, UNSAVED_API_TOKEN_SHOWN_TEXT } from "@/lib/unsavedChanges";
 import type { ApiTokenCreate, ApiTokenCreated, ApiTokenRole } from "@/types/apiToken.types";
 import type { User } from "@/types/auth.types";
@@ -43,9 +45,12 @@ const FIELD_CLASS =
  * that lands after the flow unmounted is never reported as a success: the
  * admin gets an error saying the token was created but not shown, to revoke
  * it. A failure that is not a refusal the server wrote (`mayHaveBeenCreated`:
- * no answer, an unreadable or unusable one, a 500, 502, or 504) says the
- * token may have been created, and the list is refetched either way. A navigation the guard cannot hold (the signed-out redirect, a closed
- * tab) can still leave such a token, which the list then shows as Active.
+ * no answer, an unreadable or unusable one, a 500, 502, or 504, any status
+ * that is neither a 4xx nor a 503) says the token may have been created, and
+ * the list is refetched either way. That toast and the late answer's stay
+ * until the admin dismisses them. A navigation the guard cannot hold (the
+ * signed-out redirect, a closed tab) can still leave such a token, which the
+ * list then shows as Active.
  */
 export function CreateApiTokenDialog({
   open,
@@ -180,8 +185,11 @@ function CreateApiTokenFlow({
       if (!mounted.current) {
         // The page went away while the request was out: the token exists but
         // nobody saw it. Say so, without the token, instead of a success.
-        toast.error(
-          `API token "${answer.name}" was created but could not be shown. Revoke it and create another.`,
+        // The name is operator text: isolated, and broken anywhere when long.
+        // It asks for an action, so it stays until dismissed.
+        toastErrorUntilDismissed(
+          `API token "${isolated(answer.name)}" was created but could not be shown. Revoke it and create another.`,
+          { className: BREAK_ANYWHERE_CLASS },
         );
         return;
       }
@@ -191,8 +199,10 @@ function CreateApiTokenFlow({
     } catch (err: unknown) {
       onStage("form");
       // A refusal the server wrote created nothing; any other failure may
-      // have, and the list (refetched whatever the outcome) shows it.
-      toast.error(mayHaveBeenCreated(err) ? ANSWER_LOST_TEXT : errorDetail(err, "Failed to create API token"));
+      // have, and the list (refetched whatever the outcome) shows it. That
+      // toast asks for an action, so it stays until dismissed.
+      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(ANSWER_LOST_TEXT);
+      else toast.error(errorDetail(err, "Failed to create API token"));
     }
   };
 
