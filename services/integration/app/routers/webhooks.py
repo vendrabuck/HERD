@@ -59,11 +59,13 @@ DELETE_PENDING_DETAIL = (
 )
 # The secrets service refuses to delete a secret a hypervisor references
 # (OPS-SECRET-13), and a hypervisor is the only holder its check can report, so the
-# answer names that holder and the step that releases the key (issue #1788); the
-# upstream detail, with its hypervisor names, is never relayed. Since issue #1650 a
-# hypervisor can no longer be pointed at a signing key, so this answers only for a
-# reference made before the key was marked managed (or by an inventory still running
-# an older release during the upgrade).
+# answer says a hypervisor holds the key and gives the step that releases it (issue
+# #1788); the upstream detail, with its hypervisor ids and names, is never relayed.
+# Since issue #1650 a hypervisor can no longer be pointed at a signing key, so this
+# answers only for a reference made before the key was marked managed, by an
+# inventory still running an older release during that upgrade, while an older
+# release ran after a downgrade (the secrets downgrade drops the mark and the next
+# upgrade sets it again), or by a row changed by hand.
 SIGNING_KEY_IN_USE_DETAIL = (
     "The signing key of this subscription is the credential of at least one hypervisor "
     "in inventory; point each such hypervisor at another secret or delete it, then "

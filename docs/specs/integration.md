@@ -458,14 +458,17 @@ and read each one's delivery history.
   answers, or a body that is not that JSON object) is the 503 below. Third it deletes the
   row, its ledger with it (INTEG-HOOK-8), and answers 204. A 409 whose detail's `error` is
   `secret_in_use` (a hypervisor references the secret, OPS-SECRET-13; since issue #1650
-  only a hypervisor pointed at the key before the key was marked managed, or by an
-  inventory still running an older release during an upgrade, INV-HYP-17) answers 409
+  only a hypervisor pointed at the key before the key was marked managed, by an
+  inventory still running an older release during that upgrade, while an older release
+  ran after a downgrade (the secrets downgrade drops the mark and the next upgrade sets
+  it again), or by a row changed by hand, INV-HYP-17) answers 409
   `The signing key of this subscription is the credential of at least one hypervisor in
   inventory; point each such hypervisor at another secret or delete it, then delete the
   subscription again` (issue #1788: a hypervisor is the only holder the reference check
-  reports, so the answer names it, in the same words for one hypervisor or several), the
+  reports, so the answer says a hypervisor holds the key, naming none, in the same words
+  for one hypervisor or several), the
   log action is `webhook_signing_key_in_use`, and the secrets service's detail, with its
-  hypervisor ids and names, is relayed in neither the answer nor the log line. When the
+  hypervisor ids and names, reaches neither the answer nor any log record. When the
   key cannot be removed for any other reason (unreachable, timed out, no internal token
   configured, or any other answer, a 401, a 403, every 5xx, the secrets service's
   OPS-SECRET-14 refusal, every other 404, and any other 409, such as `This secret is not
@@ -490,7 +493,7 @@ and read each one's delivery history.
   upgrade: such a row comes back paused with `delete_started_at` null, so a resume of it
   is allowed although its key may be gone; delete it instead. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`, `SIGNING_KEY_IN_USE_DETAIL`); `services/integration/app/models/webhook.py` (`delete_started_at`, `delete_pending`); `services/integration/migrations/versions/0005_webhook_delete_started_at.py` (`upgrade`, `downgrade`); `services/integration/app/services/signing_keys.py` (`delete_signing_key`, `_is_in_use_refusal`, `_is_secret_not_found`, `SECRET_NOT_FOUND_DETAIL`, `SigningKeyInUse`, `MANAGED_BY`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delete_removes_the_key_then_the_row`, `test_delete_of_a_key_already_gone_still_deletes_the_row`, `test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed`, `test_delete_of_a_key_in_use_is_409_and_deletes_nothing`, `test_the_in_use_refusal_names_the_hypervisor_as_holder_for_every_count`, `test_delete_of_a_row_without_a_key_id_calls_no_secrets_route`, `test_delete_direct_503_raises_with_the_fixed_detail`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`, `test_delete_without_an_internal_token_removes_nothing_and_sends_nothing`, `test_delete_refuses_every_other_answer`, `test_delete_of_a_key_not_managed_here_is_503_and_deletes_nothing`, `test_the_not_found_detail_is_the_one_the_secrets_internal_delete_answers`, `test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_fan_out_loaded_before_the_mark_finishes_its_delivery_to_the_marked_row`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`, `test_a_refusal_after_an_unconfirmed_removal_never_makes_the_row_live_again`, `test_a_mark_that_cannot_be_committed_sends_nothing_and_leaves_the_row_live`, `test_a_row_that_cannot_be_deleted_after_its_key_went_stays_marked_until_deleted_again`, `test_a_delete_cancelled_after_the_key_went_stays_marked_until_deleted_again`, `test_a_live_row_whose_key_is_already_gone_is_recorded_failed_and_deleted_on_request`); `services/integration/tests/test_delete_started_at_migration.py` (`test_upgrade_adds_delete_started_at_null_on_every_row_and_changes_no_row`, `test_downgrade_pauses_exactly_the_rows_whose_delete_began_and_drops_the_column`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_delete_removes_the_key_then_the_row`, `test_delete_of_a_key_already_gone_still_deletes_the_row`, `test_delete_is_503_and_deletes_nothing_when_the_key_cannot_be_removed`, `test_delete_of_a_key_in_use_is_409_and_deletes_nothing`, `test_the_in_use_refusal_says_a_hypervisor_holds_the_key_for_every_count`, `test_no_secrets_service_text_reaches_the_503_or_any_log_record`, `test_delete_of_a_row_without_a_key_id_calls_no_secrets_route`, `test_delete_direct_503_raises_with_the_fixed_detail`, `test_delete_sends_the_internal_token_as_the_manager_and_accepts_204_and_404`, `test_delete_without_an_internal_token_removes_nothing_and_sends_nothing`, `test_delete_refuses_every_other_answer`, `test_delete_of_a_key_not_managed_here_is_503_and_deletes_nothing`, `test_the_not_found_detail_is_the_one_the_secrets_internal_delete_answers`, `test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_fan_out_loaded_before_the_mark_finishes_its_delivery_to_the_marked_row`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`, `test_a_refusal_after_an_unconfirmed_removal_never_makes_the_row_live_again`, `test_a_mark_that_cannot_be_committed_sends_nothing_and_leaves_the_row_live`, `test_a_row_that_cannot_be_deleted_after_its_key_went_stays_marked_until_deleted_again`, `test_a_delete_cancelled_after_the_key_went_stays_marked_until_deleted_again`, `test_a_live_row_whose_key_is_already_gone_is_recorded_failed_and_deleted_on_request`); `services/integration/tests/test_delete_started_at_migration.py` (`test_upgrade_adds_delete_started_at_null_on_every_row_and_changes_no_row`, `test_downgrade_pauses_exactly_the_rows_whose_delete_began_and_drops_the_column`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
 - **INTEG-HOOK-26.** Migration 0003 removes the keys stored in the integration schema
   before issue #1106: it overwrites every stored key with an empty string, sets every
   existing subscription's `is_active` to false, adds the nullable `signing_key_id`, and
@@ -1543,7 +1546,8 @@ None at present.
   an admin sees it in the secrets service's list and metadata, but no admin route
   reveals, replaces, or deletes it (OPS-SECRET-21), and inventory refuses it as a
   hypervisor credential (INV-HYP-17); a caller with the internal token can read it
-  (OPS-SECRET-9). A hypervisor pointed at a key before the key was marked managed keeps
+  (OPS-SECRET-9). A hypervisor pointed at a key before the key was marked managed (or in
+  one of the other ways INTEG-HOOK-25 lists) keeps
   working, cannot have its endpoint or type changed until it is pointed at another
   secret (INV-HYP-6), and still blocks the webhook's delete with 409 (INTEG-HOOK-25)
   until an admin points it at another secret. Recorded in issue #1650 and the docstring of

@@ -1233,10 +1233,11 @@ delete the subscription again` (log action `webhook_signing_key_in_use`). What h
 key is a hypervisor in inventory whose credential secret is the webhook's signing key:
 the secret named `webhook-signing-key-<webhook id>`. A hypervisor can no longer be
 pointed at a signing key, so this is one pointed at it before signing keys became
-service-managed, or saved by an inventory still running an older release during that
-upgrade. The secrets service refuses to remove a secret a hypervisor references, and
-no secrets route releases it: the answer names no hypervisor, so find them by the steps
-below.
+service-managed, saved by an inventory still running an older release during that
+upgrade, saved while an older release ran after a downgrade (the secrets downgrade drops
+the mark and the next upgrade sets it again), or a row changed by hand. The secrets service refuses to remove a secret a hypervisor references, and
+no secrets route releases it. The answer says a hypervisor holds the key but names none,
+so find them by the steps below.
 
 The delete has begun, so the webhook stays on the Webhooks page as `Delete unfinished`:
 it receives no event handled after the delete began and cannot be resumed. Deleting it
