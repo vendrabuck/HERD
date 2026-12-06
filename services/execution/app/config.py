@@ -83,16 +83,26 @@ class Settings(HerdBaseSettings):
     driver_rlimit_as_bytes: int = 256 * 1024 * 1024
     driver_rlimit_cpu_seconds: int = 60
     driver_rlimit_nofile: int = 256
-    # RLIMIT_NPROC is a per-UID ceiling that counts every thread/process the
-    # service uid already has CONTAINER-WIDE, not just this child, so it must
-    # clear the service's own transient baseline (uvicorn worker pool, the
-    # health scheduler, asyncio executors) plus the driver's own threads. SSH
-    # drivers (netmiko/paramiko) spawn worker threads; measured in-container,
-    # even importing netmiko and starting one thread failed at 64 and at 256
-    # ("can't start new thread") because the service baseline alone is already
-    # above 256 in bursts, while 1024 has comfortable headroom. 1024 keeps a
-    # real fork-bomb guard (a runaway driver still cannot exhaust the host).
-    driver_rlimit_nproc: int = 1024
+    # RLIMIT_NPROC, off (0) by default (issue #1747). The kernel counts it per
+    # real uid across the WHOLE HOST: every process and thread of that uid, in
+    # every container that shares the host's user namespace and in every host
+    # login with the same numeric uid, not only this child's. Every HERD image
+    # runs as uid 1000, so a set value is measured against every HERD stack on
+    # the host plus that load, and a driver that starts a thread or a process
+    # fails once that count reaches it, whatever the driver itself does. The
+    # default bound on a runaway driver is the execution container's process
+    # limit instead (compose `pids_limit`, EXECUTION_PIDS_LIMIT), which the
+    # kernel counts for this container alone. Set this only for a deployment
+    # without that cgroup limit, and then give the service a uid of its own and
+    # size the value above everything that uid runs.
+    driver_rlimit_nproc: int = 0
+    # The execution container's process limit as compose set it: the same
+    # EXECUTION_PIDS_LIMIT that docker-compose.yml interpolates into the
+    # `execution` service's `pids_limit`, with the same default. Read only by the
+    # startup line that says which process bound is in force
+    # (process_bound.log_process_bound, CFG-SBX-11); 0 or below means compose set
+    # no limit. Changing it here changes no limit.
+    execution_pids_limit: int = 1024
 
     # Whether a driver package's requirements.txt is pip-installed at execution
     # time. Default off: a runtime `pip install` pulls arbitrary code from the
