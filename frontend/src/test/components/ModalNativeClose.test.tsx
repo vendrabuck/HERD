@@ -24,9 +24,9 @@ import { BulkImportExport } from "@/components/ui/BulkImportExport";
  * disables itself (the Create button while its request is out) loses focus to
  * the body at the next frame, with a `focusout` whose relatedTarget is null,
  * and the next Escape then targets the body, outside the dialog's keydown
- * handlers. jsdom keeps focus on a control that is disabled, so the tests
- * stand that in with blur(), which moves focus to the body and fires the
- * same `focusout`.
+ * handlers. jsdom does the same, but only at its next rendering update (its
+ * focus fixup, on a timer about 16 ms later), so the tests stand that in with
+ * blur(), which moves focus to the body at once and fires the same `focusout`.
  *
  * Every test runs twice, plainly and under <StrictMode> (the app's mode in
  * development), which mounts, unmounts, and mounts each effect again: a

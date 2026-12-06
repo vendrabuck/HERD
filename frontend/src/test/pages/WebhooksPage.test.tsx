@@ -533,13 +533,15 @@ describe("WebhooksPage one-time signing key (INTEG-UI-8)", () => {
     const register = within(dialog).getByRole("button", { name: "Register" });
     register.focus();
     fireEvent.click(register);
-    const registering = await within(dialog).findByRole("button", { name: "Registering..." });
+    // The same element, disabled: a focused element removed from the dialog
+    // would fire no focusout, and the dialog would not take focus back.
+    expect(await within(dialog).findByRole("button", { name: "Registering..." })).toBe(register);
 
-    // Chrome moves focus from the clicked Register button to the body once it
-    // is disabled; jsdom keeps it there, so blur() stands in for that. The
-    // dialog takes focus back, and Escape then targets it.
-    expect(document.activeElement).toBe(registering);
-    registering.blur();
+    // Chrome moves focus from the focused Register button to the body once it
+    // is disabled, with a focusout toward nothing; jsdom does the same at its
+    // next rendering update (its focus fixup, on a timer about 16 ms later), so
+    // where focus is in between depends on timing (#1790). The dialog takes
+    // focus back, and Escape then targets it.
     await waitFor(() => expect(document.activeElement).toBe(dialog));
     for (let i = 0; i < 3; i += 1) {
       expect(fireEvent.keyDown(document.activeElement as Element, { key: "Escape" })).toBe(false);
