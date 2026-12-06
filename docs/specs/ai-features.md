@@ -1817,17 +1817,24 @@ plain sentences.
   and the conversation id survive a tab switch; mounting it sends no request. Closing the
   dialog unmounts it: a reopened dialog shows an empty thread with the kept conversation
   id under the input, and its next turn resends that id. Showing the tab again scrolls
-  the thread to the latest message. A turn stores the id it ends with only while
-  sessionStorage still holds the id it held when the turn was sent (compare and set), so a
-  turn still streaming when the dialog closed cannot bring back a conversation the
-  reopened tab reset, or replace one that tab started since; the tab that sent the turn,
-  while still open, takes the id either way. The next turn sends the tab's id, else the
-  stored one, read at send time, so an id such a turn stored after the reopened tab
-  mounted is resent too; the label under the input and Start new conversation use the
-  same choice, read at each render, so until the tab next renders (a keystroke, or
-  showing the tab) the label can still say a new conversation will start. \
-  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `sessionStorageKey`, `storedConversationId`, `resetConversation`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`assistant-panel`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`, `keeps the conversation id per reservation across a remount and resends it`, `sends no conversation_id on the first turn or on the turn after Start new conversation`, `starts a fresh conversation after a 404 that names the conversation`, `continues a conversation whose id was stored after this tab mounted`, `keeps a reset conversation reset when an earlier mount's turn ends after Start new conversation`, `keeps the conversation a reopened tab started when an earlier mount's turn ends later`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a turn that finished while another tab was active and continues its conversation`, `keeps the thread across a tab switch after an answer`, `hides the mounted assistant from keyboard and assistive technology until its tab is shown`, `never shows one reservation's thread on another`, `scrolls the thread to the latest message when the assistant tab is shown again`); `tests/e2e/test_ai_chat_multi_turn.py` (`test_chat_tab_renders_thread_and_input`); `tests/e2e/test_tier2_playwright.py` (`test_assistant_stream_token_by_token`)
+  the thread to the latest message. Every reset of a reservation's conversation (Start
+  new conversation, or the 404 reset) adds one to that reservation's reset count in
+  sessionStorage. A turn stores the id it ends with only while sessionStorage still holds
+  both the id and the reset count it held when the turn was sent (compare and set), so a
+  turn sent before a reset never stores its id after it, whether or not an id was stored
+  when it was sent and however many resets followed, and a turn still streaming when the
+  dialog closed cannot replace a conversation the reopened tab started since; one
+  reservation's reset does not touch another's turns. The tab that sent the turn, while
+  still open, takes the id either way. When sessionStorage throws on reads, on writes, or
+  on both, the tab keeps its conversation in memory: it resends the id it holds, and
+  after a reset, with nothing stored before the failures began, its next turn sends none.
+  The next turn sends the tab's id, else the stored one, read at send time, so an id an
+  earlier dialog's turn stored after the reopened tab mounted is resent too; the label
+  under the input and Start new conversation use the same choice, read at each render, so
+  until the tab next renders (a keystroke, or showing the tab) the label can still say a
+  new conversation will start. \
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `sessionStorageKey`, `storedConversationId`, `resetCountKey`, `storedResetCount`, `markReset`, `resetConversation`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`assistant-panel`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`, `keeps the conversation id per reservation across a remount and resends it`, `sends no conversation_id on the first turn or on the turn after Start new conversation`, `starts a fresh conversation after a 404 that names the conversation`, `continues a conversation whose id was stored after this tab mounted`, `keeps a reset conversation reset when an earlier mount's turn ends after Start new conversation`, `keeps the conversation a reopened tab started when an earlier mount's turn ends later`, `keeps Start new conversation when an earlier mount's turn sent with nothing stored ends after it`, `hands an earlier mount's turn sent with nothing stored to a reopened tab that never reset`, `a turn sent before a Start new conversation never stores its id after it, whatever was stored and whichever mount is open`, `keeps the reset after an expired conversation when an earlier mount's turn ends after it`, `keeps one reservation's Start new conversation from blocking another reservation's turn`, `keeps the chat working in memory, with no uncaught error, when sessionStorage throws on read, on write, or on both`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a turn that finished while another tab was active and continues its conversation`, `keeps the thread across a tab switch after an answer`, `hides the mounted assistant from keyboard and assistive technology until its tab is shown`, `never shows one reservation's thread on another`, `scrolls the thread to the latest message when the assistant tab is shown again`); `tests/e2e/test_ai_chat_multi_turn.py` (`test_chat_tab_renders_thread_and_input`); `tests/e2e/test_tier2_playwright.py` (`test_assistant_stream_token_by_token`)
 - **AI-UI-11.** A `pending_apply` in an answer, also on an incomplete turn, opens the
   review modal; its Confirm stays disabled until the dry-run job succeeds, and Cancel
   cancels the dry-run job. The reservation dialog keeps the pending apply and the answer
