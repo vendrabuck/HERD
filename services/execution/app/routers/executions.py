@@ -3,11 +3,13 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime
+from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.acl import user_has_grant
 from herd_common.auth import make_auth_dependencies
+from herd_common.column_text import ColumnText
 from herd_common.config_redaction import redact_config
 from herd_common.internal_auth import internal_token_matches
 from herd_common.validation_errors import (
@@ -281,7 +283,7 @@ async def _authorize_run_read(
 async def list_runs(
     device_id: uuid.UUID | None = Query(None),
     reservation_id: uuid.UUID | None = Query(None),
-    status_filter: str | None = Query(None, alias="status"),
+    status_filter: ColumnText | None = Query(None, alias="status"),
     created_after: datetime | None = Query(None),
     created_before: datetime | None = Query(None),
     skip: int = Query(0, ge=0),
@@ -346,7 +348,7 @@ async def list_run_commands(
 @router.get("/drivers/{driver_id}/config-schema")
 async def get_driver_config_schema_endpoint(
     driver_id: uuid.UUID,
-    sha256: str = Query(...),
+    sha256: Annotated[ColumnText, Query()],
     filename: str = Query(...),
     connection_type: str = Query(...),
     _: None = Depends(_require_internal_token),

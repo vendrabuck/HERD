@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+from herd_common.column_text import ColumnText
 from herd_common.explicit_null import refuse_explicit_null
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
@@ -9,8 +10,8 @@ from app.schemas.pagination import Paginated
 
 
 class GroupCreateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-    description: str | None = Field(default=None, max_length=2000)
+    name: ColumnText = Field(min_length=1, max_length=100)
+    description: ColumnText | None = Field(default=None, max_length=2000)
 
 
 class GroupUpdateRequest(BaseModel):
@@ -19,8 +20,8 @@ class GroupUpdateRequest(BaseModel):
     column, so a null name is refused by name as a 422 (issue #1654: it used to
     answer 200 and change nothing)."""
 
-    name: str | None = Field(default=None, min_length=1, max_length=100)
-    description: str | None = Field(default=None, max_length=2000)
+    name: ColumnText | None = Field(default=None, min_length=1, max_length=100)
+    description: ColumnText | None = Field(default=None, max_length=2000)
 
     @field_validator("name", mode="before")
     @classmethod

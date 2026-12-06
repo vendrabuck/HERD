@@ -544,11 +544,14 @@ short-lived access token and a refresh token.
 - **IAM-LOGIN-5.** A login body holding a lone surrogate, in the password or anywhere
   else, is the shared body check's 422, one `string_unicode` item at `["body"]`
   (OPS-VALID-6), before the schema's own refusal. The login body has no NUL check, by
-  decision (issue #1426): in local mode and the break-glass login a NUL reaches
-  `verify_password` and is the 401 of IAM-HASH-3; in LDAP mode it is the 401 of
-  IAM-LDAP-13, before any directory call. \
-  Enforced in: `services/auth/app/schemas/auth.py` (`LoginRequest`); `services/common/herd_common/validation_errors.py` (`validation_error_handler`, `RefuseLoneSurrogates`) \
-  Pinned by: `services/auth/tests/test_password_input_validation.py` (`test_login_with_a_lone_surrogate_is_422_string_unicode`, `test_login_with_a_nul_stays_401`, `test_login_schema_still_takes_a_nul_so_login_answers_401`); `services/auth/tests/test_login_password_bound.py` (`test_a_long_lone_surrogate_is_string_unicode_in_every_mode`, `test_ldap_mode_refuses_a_nul_before_the_directory`)
+  decision (issue #1426): in local mode and the break-glass login a NUL in the password
+  reaches `verify_password` and is the 401 of IAM-HASH-3; in LDAP mode it is the 401 of
+  IAM-LDAP-13, before any directory call. A NUL in the email names no account
+  (issue #1764): `get_user_by_email` answers none and reads nothing, since PostgreSQL
+  refuses a NUL in the bound value (SQLSTATE 22021), so the login is the unknown-account
+  401 after the one bcrypt of IAM-LOGIN-2, where before it was a 500. \
+  Enforced in: `services/auth/app/schemas/auth.py` (`LoginRequest`); `services/common/herd_common/validation_errors.py` (`validation_error_handler`, `RefuseLoneSurrogates`); `services/auth/app/services/auth_service.py` (`get_user_by_email`) \
+  Pinned by: `services/auth/tests/test_password_input_validation.py` (`test_login_with_a_lone_surrogate_is_422_string_unicode`, `test_login_with_a_nul_stays_401`, `test_login_schema_still_takes_a_nul_so_login_answers_401`); `services/auth/tests/test_login_password_bound.py` (`test_a_long_lone_surrogate_is_string_unicode_in_every_mode`, `test_ldap_mode_refuses_a_nul_before_the_directory`); `services/auth/tests/test_request_text_nul.py` (`test_a_login_email_holding_a_nul_is_the_401_and_reads_nothing`, `test_an_email_holding_a_nul_names_no_account_without_a_query`)
 - **IAM-LOGIN-6.** The login password bound is the bound of the mode that judges the
   password (issue #1404), read from the live `AUTH_METHOD` when the request arrives: at
   most 72 characters in local mode and for the OIDC break-glass login, which check a
@@ -1263,6 +1266,20 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   never overlap or skip (issue #1589). \
   Enforced in: `services/auth/app/services/group_service.py` (`get_all_groups`) \
   Pinned by: `services/auth/tests/test_list_order_tiebreak.py` (`test_groups_list_breaks_created_at_ties_by_id`)
+- **IAM-TEXT-1.** A write whose text field holds a NUL character, anywhere in the
+  string, answers 422 with one item `{"type": "text_holds_nul", "loc": ["body",
+  "<field>"], "msg": "Value holds a NUL character, which no database column takes"}`
+  before the route runs, and stores nothing: a group's `name` and `description` on
+  create and update, an API token's `name`, an LDAP group mapping's `group_dn`, and a
+  `full_name` on registration and on a profile update. PostgreSQL refuses a NUL in a
+  text column and in a bound value (SQLSTATE 22021); before issue #1764 each answered
+  500. A tab or a line break is not refused here. The other request strings refuse a
+  NUL by their own rules (an email by its syntax, a username and a phone by their
+  patterns, a password by IAM-HASH-3, an issuer or a subject by
+  IAM-OIDC-32) or are hashed before any lookup (a refresh token, an API token, an OIDC
+  state); the login email is IAM-LOGIN-5. \
+  Enforced in: `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`); `services/auth/app/schemas/group.py` (`GroupCreateRequest`, `GroupUpdateRequest`); `services/auth/app/schemas/api_token.py` (`CreateApiTokenRequest`); `services/auth/app/schemas/ldap_sync.py` (`MappingCreateRequest`); `services/auth/app/schemas/auth.py` (`FullName`) \
+  Pinned by: `services/auth/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_an_admin_write_with_a_nul_is_a_422_and_stores_nothing`, `test_a_registration_with_a_nul_full_name_is_a_422_and_stores_nothing`)
 - **IAM-GROUP-2.** A group's detail with its members' usernames and emails is admin and
   superadmin only. By decision; see issue #711. \
   Enforced in: `services/auth/app/routers/groups.py` (`get_group`) \
@@ -1734,6 +1751,15 @@ in section 5 (`services/acl/app/routers/grants.py`).
   resource id that is not a UUID. \
   Enforced in: `frontend/src/pages/admin/GrantsPage.tsx` (`GrantsPage`) \
   Pinned by: `frontend/src/test/pages/GrantsPage.test.tsx` (`blocks create and shows a validation toast when no group is selected`, `blocks create and shows a validation toast when resource id is not a uuid`)
+- **IAM-ACL-15.** A `resource_type` filter of `GET /grants`, or a `resource_type` or
+  `permission` of `GET /resources`, holding a NUL character answers 422 with one item
+  of type `text_holds_nul` at `["query", "<name>"]` and the message `Value holds a NUL
+  character, which no database column takes`, before any query: each is compared with
+  a text column, which PostgreSQL refuses a NUL in (SQLSTATE 22021), so before issue
+  #1764 each answered 500. The bodies' `resource_type` and `permission` are held to
+  fixed sets and need no such rule. \
+  Enforced in: `services/acl/app/routers/grants.py` (`list_grants_endpoint`, `get_resources_endpoint`); `services/common/herd_common/column_text.py` (`ColumnText`) \
+  Pinned by: `services/acl/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_filter_holding_a_nul_is_a_422_naming_it`)
 
 **Out of scope.** What each resource's owning service does with a grant is in that
 service's area; secrets are in `operations-and-observability.md`.

@@ -1,5 +1,6 @@
 import logging
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, Field, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -67,4 +68,5 @@ class NotificationPreferences(BaseModel):
 
 class NotificationPreferencesUpdate(BaseModel):
     channels: NotificationChannels | None = None
-    events: dict[str, bool] | None = None
+    # The keys are written to user-profile's `extras`, a jsonb column (issue #1764).
+    events: dict[ColumnText, bool] | None = None

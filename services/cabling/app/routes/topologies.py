@@ -12,6 +12,7 @@ from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user_payload
 from app.models.topology import Topology, TopologyVersion
+from app.schemas._types import ColumnText
 from app.schemas.topology import (
     PaginatedTopologyResponse,
     TopologyClone,
@@ -81,7 +82,7 @@ async def list_topologies(
     skip: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     search: Annotated[
-        str | None,
+        ColumnText | None,
         Query(
             max_length=255,
             description=(

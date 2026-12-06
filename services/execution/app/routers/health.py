@@ -11,6 +11,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from herd_common.auth import make_auth_dependencies
+from herd_common.column_text import ColumnText
 from herd_common.error_details import unknown_value_detail
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -74,7 +75,7 @@ async def get_device_health(
 async def list_device_health(
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=500),
-    last_status: str | None = Query(None),
+    last_status: ColumnText | None = Query(None),
     _: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):

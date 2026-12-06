@@ -1,13 +1,18 @@
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, field_serializer
+from herd_common.column_text import ColumnText, refuse_nul_deep
+from pydantic import AfterValidator, BaseModel, field_serializer
 
 
 class DeviceConfigVersionCreate(BaseModel):
-    config: dict[str, Any]
-    description: str | None = None
+    # Stored as `json`, and sent to the device's driver as its keyword arguments when
+    # the version is applied; the driver's transcript writes the command lines it
+    # builds from them to a text column, so a NUL character in any string or key is
+    # refused when the version is created (INV-COL-6).
+    config: Annotated[dict[str, Any], AfterValidator(refuse_nul_deep)]
+    description: ColumnText | None = None
 
 
 class DeviceConfigVersionResponse(BaseModel):
@@ -55,7 +60,7 @@ class DeviceConfigDiff(BaseModel):
 
 
 class DeviceConfigRestoreRequest(BaseModel):
-    description: str | None = None
+    description: ColumnText | None = None
 
 
 class DeviceConfigApplyResponse(BaseModel):

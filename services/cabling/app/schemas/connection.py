@@ -1,19 +1,19 @@
 import uuid
 from datetime import datetime
 
-from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
+from app.schemas._types import ColumnText, OptionalUUIDStr, UUIDStr, UUIDStrList
 from pydantic import BaseModel, Field
 
 
 class ConnectionCreate(BaseModel):
     device_a_id: uuid.UUID
-    port_a: str = Field(min_length=1, max_length=255)
+    port_a: ColumnText = Field(min_length=1, max_length=255)
     device_b_id: uuid.UUID
-    port_b: str = Field(min_length=1, max_length=255)
+    port_b: ColumnText = Field(min_length=1, max_length=255)
     # connection_type is bounded but not vocabulary-locked here; constraining it
     # to an enum is a separate behavior change (see #130).
-    connection_type: str = Field(default="ethernet", max_length=50)
-    notes: str | None = Field(default=None, max_length=2000)
+    connection_type: ColumnText = Field(default="ethernet", max_length=50)
+    notes: ColumnText | None = Field(default=None, max_length=2000)
 
 
 class ConnectionResponse(BaseModel):
