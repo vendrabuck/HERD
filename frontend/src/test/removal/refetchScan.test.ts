@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
  * file under `src/api/` (where every `useMutation` in the app is) is read as
  * text with its comments, strings, template literals, and regular expression
  * literals blanked, each `mutationFn:`, `onSuccess:`, `onError:`, and
- * `onSettled:` property is taken whole, from its colon to the comma or
+ * `onSettled:` property, its key quoted or not, is taken whole, from its colon to the comma or
  * brace that ends it (line breaks included, a type argument list such as
  * `Map<string, number>` or `<T,>` skipped whole), and the file fails here
  * when one of them:
@@ -39,9 +39,7 @@ import { describe, expect, it } from "vitest";
  * the call as a statement in a block body).
  *
  * What it misses: a callback given by name (`onSuccess: handleSuccess`,
- * `mutationFn: deleteSecret`) or built elsewhere; a callback under a quoted
- * key (`"onSuccess": () => ...`), whose key is blanked as a string, so the
- * count test does not see it either; the read returned through
+ * `mutationFn: deleteSecret`) or built elsewhere; the read returned through
  * a variable or a helper of another name (`const p = qc.invalidateQueries();
  * return p;`, or a function that returns the promise and is called as an
  * expression body); a `fetchQuery` or `ensureQueryData` returned or awaited;
@@ -56,7 +54,9 @@ import { describe, expect, it } from "vitest";
  * (`() => Promise.all(xs).then(() => ids.forEach((id) =>
  * qc.invalidateQueries()))`, or `() => remove().then(() => {
  * qc.invalidateQueries(); })`, whose read is a statement). What it misreads:
- * a `/` that starts a regular
+ * a string that is exactly a callback's name followed by a colon outside a
+ * key (`x ? "onSuccess" : y`), which it judges as a callback; and a `/` that
+ * starts a regular
  * expression right after a `)`, a `]`, or a name that is not one of the
  * keywords it lists (`if (x) /'/.test(s)`), which it reads as a division,
  * so a quote inside it blanks what follows as a string would, up to the next
@@ -69,6 +69,8 @@ const READ_CALL = /\b(?:invalidateQueries|refetchQueries|resetQueries)\s*\(/g;
 // What waits for a promise a nested function returns: the four combinators, and a chained callback.
 const WAITER = /\bPromise\s*\.\s*(?:all|allSettled|any|race)\s*\(|\.\s*(?:then|catch|finally)\s*\(/;
 const CALLBACK = /\b(?:on(?:Success|Error|Settled)|mutationFn)\s*:/g;
+// A string holding exactly a callback's name: as a quoted key it is judged like a bare one.
+const QUOTED_KEY = /^(?:on(?:Success|Error|Settled)|mutationFn)$/;
 const OPEN = "([{";
 const CLOSE = ")]}";
 // A `/` after one of these (or at the start) starts a regular expression.
@@ -79,7 +81,9 @@ const REGEX_AFTER_WORD = /\b(?:return|typeof|void|case|in|of|await|throw|else|yi
  * The text with every comment, and the inside of every string, template
  * literal, and regular expression literal, blanked to spaces (line breaks
  * kept, so offsets and line numbers still match): a word, a bracket, or a
- * quote there is never read as code.
+ * quote there is never read as code. A string or template literal that holds
+ * exactly a callback's name (`"onSuccess"`) keeps the name and loses only its
+ * quotes, so a quoted key is judged as a bare one.
  */
 function blankLiterals(text: string): string {
   const out = text.split("");
@@ -124,7 +128,9 @@ function blankLiterals(text: string): string {
     } else if (c === '"' || c === "'" || c === "`") {
       let j = i + 1;
       while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
-      blank(i + 1, j);
+      // A quoted callback key (`"onSuccess":`) keeps its name, only the quotes go.
+      if (QUOTED_KEY.test(text.slice(i + 1, j))) out[i] = out[j] = " ";
+      else blank(i + 1, j);
       i = j + 1;
     } else {
       i += 1;
@@ -344,6 +350,8 @@ describe("no mutation hook returns or awaits its list read (issue #1799)", () =>
     "onSuccess: (_d, ids) => Promise.all(ids.map((id) => qc.invalidateQueries({ queryKey: [id] }))),",
     "onSettled: async (_d, _e, ids) => {\n    await Promise.allSettled(ids.map((id) => qc.invalidateQueries({ queryKey: [id] })));\n  },",
     "onSuccess: async () => {\n    await Promise.resolve().then(() => qc.invalidateQueries({ queryKey: K }));\n  },",
+    "\"onSuccess\": () => {\n    return qc.invalidateQueries({ queryKey: K });\n  },",
+    "'onSettled': async () => {\n    await qc.invalidateQueries({ queryKey: K });\n  },",
   ])("catches %s", (callback) => {
     expect(offences(wrap(callback))).toHaveLength(1);
   });
@@ -379,7 +387,6 @@ describe("no mutation hook returns or awaits its list read (issue #1799)", () =>
   // The limits the docstring states, pinned so it stays exactly true.
   it.each([
     ["a callback given by name", "onSuccess: handleSuccess,"],
-    ["a callback under a quoted key", "\"onSuccess\": () => {\n    return qc.invalidateQueries({ queryKey: K });\n  },"],
     ["a read through a variable", "onSuccess: () => {\n    const p = qc.invalidateQueries({ queryKey: K });\n    return p;\n  },"],
     ["a returned fetchQuery", "onSuccess: () => qc.fetchQuery({ queryKey: K, queryFn: f }),"],
     [
@@ -400,6 +407,12 @@ describe("no mutation hook returns or awaits its list read (issue #1799)", () =>
     "onSuccess: () => remove().then(() => {\n    qc.invalidateQueries({ queryKey: K });\n  }),",
   ])("wrongly reports a nested read nothing waits for beside a waiter, as the docstring says: %s", (callback) => {
     expect(offences(wrap(callback))).toHaveLength(1);
+  });
+
+  it("misreads a string that is exactly a callback's name before a colon outside a key, as the docstring says", () => {
+    const callback = 'onError: (e) => void (e ? "onSuccess" : () => qc.invalidateQueries({ queryKey: K })),';
+    // Reported as the string's "callback", not as the onError that holds it.
+    expect(offences(wrap(callback))).toEqual(['3: an arrow returns a read: onSuccess" : () => qc.invalidateQueries({ queryKey: K })']);
   });
 
   it("reports each offending callback once, at its own line, and only that one", () => {
