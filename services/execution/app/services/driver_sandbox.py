@@ -325,18 +325,20 @@ def context_to_env_vars(context: dict, exclude: set[str] | None = None) -> dict[
     All keys are uppercased (e.g. HERD_ip becomes HERD_IP). Values are
     coerced to strings so they are valid OS environment variable values.
 
-    Keys in `exclude` are dropped from the env copy (matched
-    case-insensitively, since context keys are HERD_password but env keys are
-    HERD_PASSWORD). The driver still receives those values via the context temp
-    file; this only prevents secrets from being duplicated into the child
-    environment, where they would be readable via /proc/<pid>/environ.
+    Context entries whose key is in `exclude` are dropped from the env copy. The
+    match is on the context key exactly, never on the upper-cased env key: a
+    password field spelled `Device_Id` drops its own entry, and the
+    HERD_device_id metadata still reaches HERD_DEVICE_ID (issue #1785). The
+    driver still receives those values via the context temp file; this only
+    prevents secrets from being duplicated into the child environment, where
+    they would be readable via /proc/<pid>/environ.
     """
-    excluded_upper = {k.upper() for k in (exclude or set())}
+    excluded = set(exclude or ())
     env_vars: dict[str, str] = {}
     for key, value in context.items():
-        env_key = key.upper()
-        if env_key in excluded_upper:
+        if key in excluded:
             continue
+        env_key = key.upper()
         if value is None:
             env_vars[env_key] = ""
         elif isinstance(value, bool):
@@ -621,22 +623,22 @@ def execute_driver_method(
                 kwargs_file = f.name
             cmd.append(kwargs_file)
 
-        # No PYTHONPATH or PYTHONDONTWRITEBYTECODE: the child runs with `-I`,
-        # which ignores both, so setting them would only mislead a reader.
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HERD_TRANSCRIPT_PATH": transcript_file,
-        }
         # Inject HERD_ context values as env vars for debugging/observability,
         # but strip password-typed keys so device credentials are not duplicated
         # into the child environment (readable via /proc/<pid>/environ). The
         # driver still receives every value, secrets included, via the context
         # temp file written above.
-        env.update(context_to_env_vars(context, exclude=password_keys or set()))
+        env = context_to_env_vars(context, exclude=password_keys or set())
 
+        # The sandbox's own variables are set after the context's, so a context
+        # key never replaces a variable the sandbox itself sets for the child
+        # (issue #1785).
+        # No PYTHONPATH or PYTHONDONTWRITEBYTECODE: the child runs with `-I`,
+        # which ignores both, so setting them would only mislead a reader.
+        env["PATH"] = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env["HERD_TRANSCRIPT_PATH"] = transcript_file
         # Hand the rlimit policy to the child wrapper, which applies it before
-        # importing any driver code. Set after the context env update so a
-        # context key can never clobber it.
+        # importing any driver code.
         env[_RLIMITS_ENV_KEY] = json.dumps(_rlimit_pairs())
 
         # Install a driver's requirements.txt when that is due and enabled

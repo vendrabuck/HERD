@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
+from herd_common.driver_context import reserved_field_keys, reserved_field_keys_detail
 from pydantic import BaseModel, ValidationInfo, field_validator, model_validator
 
 from app.schemas.column_bounds import NON_FINITE_NUMBER_MESSAGE, ColumnText, column_string
@@ -13,6 +14,16 @@ from app.schemas.explicit_null import refuse_explicit_null
 # The device_templates columns' widths (String(255), app/models/template.py).
 TEMPLATE_STRING_MAX_LENGTH = 255
 TemplateString = column_string(TEMPLATE_STRING_MAX_LENGTH)
+
+
+FIELD_KEY_CHARACTERS_MESSAGE = "Field key must contain only alphanumeric characters and underscores"
+_FIELD_KEY = re.compile(r"[a-zA-Z0-9_]+")
+
+
+def field_key_is_valid(key: str) -> bool:
+    """True when `key` is one or more letters, digits, and underscores, and nothing
+    else: `fullmatch`, so a trailing newline is refused (issue #1785)."""
+    return _FIELD_KEY.fullmatch(key) is not None
 
 
 class FieldDefinition(BaseModel):
@@ -34,10 +45,14 @@ class FieldDefinition(BaseModel):
     @field_validator("key")
     @classmethod
     def validate_key_format(cls, v: str) -> str:
+        # One final newline passes here, as it did under the old `^...$` check, so
+        # a template stored with such a key stays editable; create refuses it
+        # (TemplateCreate.refuse_newline_and_reserved_field_keys) and so does an update that
+        # adds it (template_service.update_template), issue #1785.
         if not v:
             raise ValueError("Field key must not be empty")
-        if not re.match(r"^[a-zA-Z0-9_]+$", v):
-            raise ValueError("Field key must contain only alphanumeric characters and underscores")
+        if not field_key_is_valid(v.removesuffix("\n")):
+            raise ValueError(FIELD_KEY_CHARACTERS_MESSAGE)
         return v
 
     @model_validator(mode="after")
@@ -91,6 +106,11 @@ class SectionDefinition(BaseModel):
             dupes = [k for k in keys if k in seen or seen.add(k)]
             raise ValueError(f"Duplicate field keys in section: {', '.join(dupes)}")
         return self
+
+
+def section_field_keys(sections: list[SectionDefinition]) -> list[str]:
+    """Every field key of `sections`, in order."""
+    return [field.key for section in sections for field in section.fields]
 
 
 class TemplateCreate(BaseModel):
@@ -155,6 +175,20 @@ class TemplateCreate(BaseModel):
                 raise ValueError("vendor is required for device templates")
             if not self.model or not self.model.strip():
                 raise ValueError("model is required for device templates")
+        return self
+
+    @model_validator(mode="after")
+    def refuse_newline_and_reserved_field_keys(self):
+        # A key ending in a newline, or one keyed like a name the driver's context
+        # reserves (the driver could receive another value), is refused (issue
+        # #1785, INV-TPL-5). An update refuses only the keys it adds
+        # (template_service.update_template).
+        keys = section_field_keys(self.sections)
+        if not all(field_key_is_valid(key) for key in keys):
+            raise ValueError(FIELD_KEY_CHARACTERS_MESSAGE)
+        refused = reserved_field_keys(keys, self.template_type)
+        if refused:
+            raise ValueError(reserved_field_keys_detail(refused))
         return self
 
 

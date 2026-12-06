@@ -1,6 +1,8 @@
+import logging
 import uuid
 
 from fastapi import HTTPException
+from herd_common.driver_context import reserved_field_keys, reserved_field_keys_detail
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,8 +11,16 @@ from app.models.device import Device
 from app.models.driver_package import ConnectionType, DriverPackage
 from app.models.port import Port
 from app.models.template import DeviceTemplate
-from app.schemas.template import TemplateCreate, TemplateUpdate
+from app.schemas.template import (
+    FIELD_KEY_CHARACTERS_MESSAGE,
+    TemplateCreate,
+    TemplateUpdate,
+    field_key_is_valid,
+    section_field_keys,
+)
 from app.services.db_refusal import FOREIGN_KEY_VIOLATION, UNIQUE_VIOLATION, sqlstate_of
+
+logger = logging.getLogger(__name__)
 
 
 def _integrity_kind(exc: IntegrityError) -> str:
@@ -172,6 +182,75 @@ async def create_template(db: AsyncSession, data: TemplateCreate) -> DeviceTempl
     return template
 
 
+def stored_field_keys(sections: list | None) -> list[str]:
+    """Every field key of stored `sections`, in every section, in order."""
+    return [
+        field.get("key")
+        for section in sections or []
+        for field in section.get("fields", [])
+        if isinstance(field.get("key"), str)
+    ]
+
+
+def _refuse_added_field_keys(template: DeviceTemplate, data: TemplateUpdate) -> None:
+    """422 when the new sections add a field key that create would refuse (#1785).
+
+    Two rules of INV-TPL-5 are checked here rather than in the update schema: a key
+    ending in a newline, and a key the driver's context reserves. A key the stored
+    sections already hold, in any section, compared exactly, is not refused: a template
+    stored before those rules keeps loading and stays editable, and an edit can rename
+    the key away. Any other such key is refused with the create path's words.
+    """
+    stored = set(stored_field_keys(template.sections))
+    added = [key for key in section_field_keys(data.sections) if key not in stored]
+    if not all(field_key_is_valid(key) for key in added):
+        raise HTTPException(status_code=422, detail=FIELD_KEY_CHARACTERS_MESSAGE)
+    refused = reserved_field_keys(added, template.template_type)
+    if refused:
+        raise HTTPException(status_code=422, detail=reserved_field_keys_detail(refused))
+
+
+async def report_reserved_field_keys(session_factory) -> None:
+    """Log one warning per stored template that holds a reserved field key (#1785).
+
+    Run once at startup (INV-TPL-5). A `device` or `dynamic` template stored before
+    the rule may hold a key the driver's context reserves; each such template gets
+    one WARNING naming its id, its type, and the keys, never a value. Nothing is
+    changed. Any failure (a database error, a malformed stored section) is logged by
+    its class name and ends the check, so startup never fails because of it.
+    """
+    try:
+        async with session_factory() as db:
+            rows = (
+                await db.execute(
+                    select(
+                        DeviceTemplate.id, DeviceTemplate.template_type, DeviceTemplate.sections
+                    ).order_by(DeviceTemplate.id)
+                )
+            ).all()
+        for template_id, template_type, sections in rows:
+            keys = reserved_field_keys(stored_field_keys(sections), template_type)
+            if keys:
+                logger.warning(
+                    "Template %s (%s) holds field keys reserved for driver context: %s",
+                    template_id,
+                    template_type,
+                    ", ".join(keys),
+                    extra={
+                        "action": "template_reserved_field_keys",
+                        "template_id": str(template_id),
+                        "template_type": template_type,
+                        "field_keys": keys,
+                    },
+                )
+    except Exception as exc:
+        logger.warning(
+            "Reserved field key check skipped (%s)",
+            type(exc).__name__,
+            extra={"action": "template_reserved_field_keys_skipped"},
+        )
+
+
 async def update_template(
     db: AsyncSession,
     template_id: uuid.UUID,
@@ -192,6 +271,8 @@ async def update_template(
         hypervisor_id = update_data.get("hypervisor_id", template.hypervisor_id)
         _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
         await _validate_driver_connection_type(db, template.template_type, driver_id)
+    if data.sections is not None:
+        _refuse_added_field_keys(template, data)
     if modified_by is not None:
         template.modified_by = modified_by
     if "sections" in update_data and update_data["sections"] is not None:

@@ -1475,8 +1475,8 @@ def test_context_to_env_vars_empty():
 
 
 def test_context_to_env_vars_exclude_strips_secrets():
-    """Keys in `exclude` are dropped (matched case-insensitively against the
-    uppercased env key), so device secrets are not copied into the env."""
+    """Context entries whose key is in `exclude` are dropped, so device secrets
+    are not copied into the env."""
     context = {
         "HERD_ip": "10.0.0.1",
         "HERD_login": "admin",

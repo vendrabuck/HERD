@@ -910,10 +910,11 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Enforced in: `services/execution/app/routers/executions.py` (`internal_execute`, `_require_internal_token`, `INTERNAL_EXECUTE_ACTION_DETAIL`) \
   Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_internal_execute_uses_internal_token`, `test_internal_execute_rejects_non_configure_action`, `test_internal_execute_with_a_lone_surrogate_action_is_422_and_runs_nothing`, `test_require_internal_token_rejects_missing`, `test_require_internal_token_errors_when_not_configured`)
 - **CFG-EXEC-7.** The run's `input_params` is the driver context with every key of a
-  `password`-typed template field replaced by `***REDACTED***`, plus the keys CFG-EXEC-8
-  and CFG-RUN-6 add. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `redact_context_for_logging`, `extract_password_keys`) \
-  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`); `services/execution/tests/test_execution_service.py` (`test_redact_context`, `test_extract_password_keys`)
+  `password`-typed template field replaced by `***REDACTED***`, except a field spelled
+  exactly like a key `build_context` writes, whose value never reaches the context (the
+  metadata is stored, issue #1785), plus the keys CFG-EXEC-8 and CFG-RUN-6 add. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `redact_context_for_logging`, `extract_password_keys`, `DEVICE_CONTEXT_KEYS`) \
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`); `services/execution/tests/test_execution_service.py` (`test_redact_context`, `test_extract_password_keys`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_password_field_named_like_device_metadata_keeps_the_metadata_in_the_child`)
 - **CFG-EXEC-8.** A non-empty `method_kwargs` is stored in `input_params` under
   `method_kwargs` only as a masked copy, for every action, and the copy holds no value
   the mask recognizes; a value it does not recognize is stored as sent (the limits are
@@ -1404,12 +1405,18 @@ the child entry point `services/execution/app/services/_runner.py`;
   Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_connect_ports_via_method_kwargs`, `test_execute_connect_ports`)
 - **CFG-SBX-3.** The child's environment holds `PATH`, `HERD_TRANSCRIPT_PATH`, the
   rlimit policy, and every context key upper-cased as a string (booleans in lower case,
-  null as empty, lists and objects as JSON) except the keys of `password`-typed fields,
-  which reach the driver through the context file only. It holds no `PYTHONPATH` and no
-  `PYTHONDONTWRITEBYTECODE`: the child runs with `-I`, which ignores every `PYTHON*`
-  variable (issue #1180). \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `context_to_env_vars`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_context_to_env_vars_string`, `test_context_to_env_vars_bool`, `test_context_to_env_vars_none`, `test_context_to_env_vars_dict`, `test_context_to_env_vars_keys_uppercased`, `test_context_to_env_vars_exclude_strips_secrets`, `test_env_vars_visible_in_subprocess`, `test_password_keys_stripped_from_env_but_kept_in_context`, `test_child_spawn_starts_a_new_session_without_preexec_fn`); `services/execution/tests/test_sandbox_isolation.py` (`test_no_secret_key_leaks_into_env`, `test_child_command_is_isolated_and_env_carries_no_pythonpath`)
+  null as empty, lists and objects as JSON) except the entries whose key is exactly a
+  password key (a `password`-typed field's, or a recipe's secret entry), which reach the
+  driver through the context file only. The match is on the context key exactly, so the
+  exclusion never drops another entry that upper-cases to the same variable, and a
+  `password`-typed field spelled exactly like a key the context's builder writes is not a
+  password key: its value never reaches the context (issue #1785). It holds no
+  `PYTHONPATH` and no `PYTHONDONTWRITEBYTECODE`: the child runs with `-I`, which ignores
+  every `PYTHON*` variable (issue #1180). The sandbox's own variables are set after the
+  context's keys, so a context key never replaces a variable the sandbox itself sets for
+  the child; the driver still finds that key in its context file (issue #1785). \
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `context_to_env_vars`); `services/execution/app/services/execution_service.py` (`extract_password_keys`, `DEVICE_CONTEXT_KEYS`); `services/execution/app/services/nats_consumer.py` (`RECIPE_CONTEXT_KEYS`) \
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_context_to_env_vars_string`, `test_context_to_env_vars_bool`, `test_context_to_env_vars_none`, `test_context_to_env_vars_dict`, `test_context_to_env_vars_keys_uppercased`, `test_context_to_env_vars_exclude_strips_secrets`, `test_env_vars_visible_in_subprocess`, `test_password_keys_stripped_from_env_but_kept_in_context`, `test_child_spawn_starts_a_new_session_without_preexec_fn`); `services/execution/tests/test_sandbox_isolation.py` (`test_no_secret_key_leaks_into_env`, `test_child_command_is_isolated_and_env_carries_no_pythonpath`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_context_key_named_like_a_sandbox_variable_never_replaces_it`, `test_a_field_keyed_like_a_sandbox_variable_keeps_its_value_in_the_context`, `test_a_password_field_named_like_device_metadata_keeps_the_metadata_in_the_child`, `test_a_password_field_named_like_recipe_metadata_keeps_the_metadata_in_the_child`, `test_a_password_field_the_builder_does_not_write_stays_out_of_the_child`, `test_another_spelling_of_a_secret_entry_reaches_the_environment_with_its_own_value`)
 - **CFG-SBX-4.** The child applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, and
   `RLIMIT_NPROC` from the `DRIVER_RLIMIT_*` settings as both soft and hard limits before
   it imports the driver; 0 leaves a limit off, and a limit that cannot be set is

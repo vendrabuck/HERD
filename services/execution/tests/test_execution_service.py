@@ -3,6 +3,7 @@
 import uuid
 
 from app.services.execution_service import (
+    DEVICE_CONTEXT_KEYS,
     build_context,
     extract_password_keys,
     redact_context_for_logging,
@@ -74,13 +75,13 @@ def test_extract_password_keys():
             },
         ]
     }
-    keys = extract_password_keys(template_data)
+    keys = extract_password_keys(template_data, written_over=DEVICE_CONTEXT_KEYS)
     assert keys == {"HERD_password", "HERD_enable_password"}
 
 
 def test_extract_password_keys_empty():
-    assert extract_password_keys({}) == set()
-    assert extract_password_keys({"sections": []}) == set()
+    assert extract_password_keys({}, written_over=DEVICE_CONTEXT_KEYS) == set()
+    assert extract_password_keys({"sections": []}, written_over=DEVICE_CONTEXT_KEYS) == set()
 
 
 def test_redact_context():

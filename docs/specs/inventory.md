@@ -189,7 +189,7 @@ in the same order (INV-STATUS-11).
 | GET | `/templates` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-TPL-27, INV-RED-5 |
 | GET | `/templates/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-RED-5 |
 | POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
-| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5 |
+| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5 |
 | DELETE | `/templates/{id}` | admin | 204 | INV-AUTH-2, INV-TPL-19 |
 | GET | `/drivers` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
@@ -216,7 +216,7 @@ in the same order (INV-STATUS-11).
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
 | GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-CSV-1, INV-CSV-2 |
-| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3 |
+| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
 `GET /devices` takes `template_id`, `topology_type`, `status`, `dut_only`, `search`,
@@ -319,12 +319,38 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`, `validate_name_not_empty`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_empty_sections`, `test_create_template_empty_section_name`)
 - **INV-TPL-5.** A field key is non-empty and contains only letters, digits, and
-  underscores; keys are unique within one section. Every key in that character set is
-  valid, the names of members every JavaScript object inherits (`constructor`,
-  `toString`, `__proto__`) included: the user interface reads and sends them as data
-  (INV-FIELD-8). \
-  Enforced in: `services/inventory/app/schemas/template.py` (`validate_key_format`, `validate_unique_field_keys`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_invalid_field_key`, `test_create_template_duplicate_field_keys`); `services/inventory/tests/test_template_schema_validators.py` (`test_field_key_empty_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_duplicate_field_keys_are_refused_naming_only_the_repeats`); `services/inventory/tests/test_devices.py` (`test_field_keys_named_like_inherited_object_members_are_ordinary_keys`)
+  underscores, matched against the whole key, so a key ending in a newline is refused
+  (the old rule's `$` let one final newline through); keys are unique within one
+  section. A `device` or `dynamic` template may not add a key, in any case, that names
+  what the execution service writes into a driver's context or the sandbox sets in the
+  driver child's environment (`connection_type`, `device_id`, `device_name`,
+  `hypervisor_endpoint`, `hypervisor_type`, `request_id`, `reservation_id`,
+  `sandbox_rlimits`, `transcript_path`, `user_id`; on a `dynamic` template also any key
+  starting `secret_`). The names are reserved on both template types for uniformity,
+  although `hypervisor_endpoint`, `hypervisor_type`, and `request_id` never reach a
+  device's driver and `device_id`, `device_name`, and `connection_type` never reach a
+  recipe's context. Create answers 422 at `["body"]` with `Field keys reserved for driver
+  context: <keys>`, each refused key once in the order given, from any section. An
+  update refuses only a key that no section of the stored template already holds,
+  exactly (a key moved between sections is not added): `PUT /templates/{id}` answers 422
+  with the same words and changes nothing, and a template import answers 200 with the
+  row rejected and those words as its reason (issue #1785). A key ending in one newline
+  follows the same stored-key rule: create answers 422 at `["body"]` with `Field key must
+  contain only alphanumeric characters and underscores`, an update that adds it answers
+  422 with those words, and an update that keeps it is accepted. A
+  template stored with a reserved key keeps loading, an update that keeps the key or
+  renames it away is accepted, and what its driver receives is stated once, in
+  `docs/DRIVERS.md`, Execution metadata. When the inventory service starts it logs one
+  WARNING per stored `device` or `dynamic` template that holds a reserved key, naming
+  the template id, its type, and the keys, never a value; it changes nothing, and a
+  failure of the check is logged by its class name and never stops startup. An export of
+  such a template imported where no template has its name is a create, rejected with the
+  same words. A `port` template's fields reach no driver and may use these names. Every
+  other key in that character set is valid, the names of members every JavaScript object
+  inherits (`constructor`, `toString`, `__proto__`) included: the user interface reads
+  and sends them as data (INV-FIELD-8). \
+  Enforced in: `services/inventory/app/schemas/template.py` (`validate_key_format`, `field_key_is_valid`, `validate_unique_field_keys`, `refuse_newline_and_reserved_field_keys`, `section_field_keys`); `services/inventory/app/services/template_service.py` (`_refuse_added_field_keys`, `stored_field_keys`, `report_reserved_field_keys`); `services/inventory/app/main.py` (`lifespan`); `services/common/herd_common/driver_context.py` (`RESERVED_FIELD_KEYS`, `reserved_field_keys`) \
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_invalid_field_key`, `test_create_template_duplicate_field_keys`); `services/inventory/tests/test_template_schema_validators.py` (`test_field_key_empty_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_duplicate_field_keys_are_refused_naming_only_the_repeats`); `services/inventory/tests/test_devices.py` (`test_field_keys_named_like_inherited_object_members_are_ordinary_keys`); `services/inventory/tests/test_template_reserved_field_keys.py` (`test_create_refuses_a_reserved_field_key_naming_it`, `test_create_names_every_reserved_key_once_in_order`, `test_the_secret_prefix_is_refused_on_a_dynamic_template_only`, `test_create_accepts_keys_that_only_resemble_a_reserved_one`, `test_a_port_template_may_use_a_reserved_name`, `test_update_refuses_adding_a_reserved_field_key_and_changes_nothing`, `test_a_stored_reserved_key_keeps_loading_and_an_update_that_keeps_it_is_accepted`, `test_a_reserved_key_stored_in_section_2_may_be_kept_or_moved`, `test_a_stored_reserved_key_may_be_renamed_away`, `test_an_update_beside_a_stored_reserved_key_refuses_only_the_added_ones`, `test_a_reserved_key_added_in_section_2_beside_a_stored_one_is_refused`, `test_an_update_of_a_port_template_may_add_a_reserved_name`, `test_create_refuses_a_field_key_with_a_newline_or_other_character`, `test_create_accepts_the_plain_key`, `test_update_refuses_adding_a_field_key_with_a_newline`, `test_a_stored_key_ending_in_a_newline_loads_stays_editable_and_can_be_renamed`, `test_a_bulk_import_refuses_a_row_that_creates_or_adds_a_reserved_key`, `test_startup_reports_each_stored_template_holding_a_reserved_key`, `test_startup_report_never_raises_on_a_database_error`, `test_the_service_runs_the_report_at_startup`); `services/common/tests/test_driver_context.py` (`test_a_reserved_name_is_refused_in_every_case`, `test_a_name_that_only_resembles_a_reserved_one_is_not_refused`, `test_refused_keys_are_listed_once_each_in_first_seen_order`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_the_reserved_list_is_exactly_the_names_the_code_writes`, `test_no_herd_key_is_written_into_a_dict_outside_the_context_builders`, `test_the_builders_write_only_the_field_keys_and_the_secret_entries_as_templates`, `test_real_calls_agree_with_the_scan`); `tests/integration/test_driver_flow.py` (`test_a_template_may_not_add_a_field_key_the_driver_context_reserves`)
 - **INV-TPL-6.** The same key may appear in two sections; device validation then treats
   it as one field defined by the later section. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \

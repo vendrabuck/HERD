@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import Collection
 from datetime import datetime, timezone
 
 import httpx
@@ -252,6 +253,19 @@ async def list_execution_runs(
     return list(result.scalars().all()), total
 
 
+# The keys build_context writes after the device's fields (issue #1785). A field
+# spelled exactly like one never reaches the driver: the context holds this value.
+DEVICE_CONTEXT_KEYS = frozenset(
+    {
+        "HERD_device_id",
+        "HERD_device_name",
+        "HERD_connection_type",
+        "HERD_reservation_id",
+        "HERD_user_id",
+    }
+)
+
+
 def build_context(
     device_data: dict,
     device_id: uuid.UUID,
@@ -292,14 +306,23 @@ def redact_context_for_logging(context: dict, password_keys: set[str]) -> dict:
     return redacted
 
 
-def extract_password_keys(template_data: dict) -> set[str]:
-    """Extract the set of HERD_-prefixed keys for password-type fields from template sections."""
+def extract_password_keys(template_data: dict, *, written_over: Collection[str]) -> set[str]:
+    """The HERD_-prefixed keys of the template's password-typed fields.
+
+    They are redacted in run records and kept out of the driver child's environment.
+    `written_over` names the keys the context builder writes after the fields
+    (`DEVICE_CONTEXT_KEYS` for build_context, `nats_consumer.RECIPE_CONTEXT_KEYS` for
+    the recipe context). A password field spelled exactly like one of them never
+    reaches the context, which holds the builder's value under that key, so it is
+    left out: listing it would drop the builder's value from the child's environment
+    (issue #1785).
+    """
     keys = set()
     for section in template_data.get("sections", []):
         for field in section.get("fields", []):
             if field.get("type") == "password":
                 keys.add(f"HERD_{field['key']}")
-    return keys
+    return keys - set(written_over)
 
 
 class _MalformedInventoryBody(Exception):
@@ -544,7 +567,7 @@ async def run_driver_action(
 
     # Build context
     context = build_context(device_data, device_id, user_id, reservation_id)
-    password_keys = extract_password_keys(template_data)
+    password_keys = extract_password_keys(template_data, written_over=DEVICE_CONTEXT_KEYS)
     redacted = redact_context_for_logging(context, password_keys)
 
     logger.info(
