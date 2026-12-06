@@ -1061,20 +1061,27 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
 - **IAM-APITOK-5.** `name` is 1 to 100 characters and `expires_at` is optional (no
   expiry when absent or null). An `expires_at` is taken as the instant it names, once,
   in the request schema: a value with an offset is converted to UTC and one without is
-  taken as UTC, so the stored row and the answer hold that instant. One the exchange
+  taken as UTC, never in the process's zone; that instant is what is judged, stored,
+  and answered. One the exchange
   would already refuse (IAM-APITOK-8: at or before now, by the same comparison,
   `expiry_has_passed`) is refused 422, a validation list located at the field whose
   message is `expires_at must be in the future`, and nothing is written; so at any one
   instant the create accepts exactly the expiries the exchange accepts. The judge is
   the auth service's own clock when it reads the request, with no grace either way: a
   grace for a value just past would create a token the exchange already refuses, and a
-  margin ahead would refuse one the exchange accepts. A value whose instant has no UTC
+  margin ahead would refuse one the exchange accepts. The expiry is judged when the
+  request is read, and the row is written after the principal lookup, so an expiry
+  that falls in that interval (milliseconds) still produces a token the exchange
+  refuses. A value whose instant has no UTC
   equivalent (an offset near year 1 or year 9999) is 422 at the field with the message
   `expires_at must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z
   once converted to UTC`, never a 500; a year past 9999 does not parse as a datetime
-  and is pydantic's own 422. By decision (issue #1735). \
+  and is pydantic's own 422. A stated limit, with no code for it: on Postgres the last
+  representable instant (`9999-12-31T23:59:59.999999`) is stored as the database's
+  infinity and read back without an offset, and the exchange treats it as never
+  expiring, as before. By decision (issue #1735). \
   Enforced in: `services/auth/app/schemas/api_token.py` (`CreateApiTokenRequest`, `expires_in_the_future`); `services/auth/app/models/api_token.py` (`expiry_has_passed`); `services/common/herd_common/timeutil.py` (`to_utc_instant`) \
-  Pinned by: `services/auth/tests/test_api_tokens.py` (`test_a_token_name_is_1_to_100_characters`); `services/auth/tests/test_api_token_expiry.py` (`test_an_expiry_at_or_before_now_is_refused_and_one_after_is_taken_as_its_utc_instant`, `test_no_expiry_is_accepted_absent_or_null`, `test_an_expiry_with_no_utc_equivalent_is_a_field_error`, `test_the_last_utc_instant_is_accepted_and_nothing_past_it_parses`, `test_the_create_accepts_exactly_the_expiries_the_exchange_accepts`, `test_post_with_an_expiry_at_or_before_now_is_422_and_writes_nothing`, `test_post_with_an_expiry_one_second_after_now_is_201_and_exchanges`, `test_post_answers_and_stores_the_utc_instant_of_an_offset_expiry`, `test_post_with_an_expiry_with_no_utc_equivalent_is_422_not_500`); `tests/integration/test_auth_flow.py` (`test_an_api_token_expiring_in_the_past_is_refused_and_a_future_one_exchanges`)
+  Pinned by: `services/auth/tests/test_api_tokens.py` (`test_a_token_name_is_1_to_100_characters`); `services/auth/tests/test_api_token_expiry.py` (`test_an_expiry_at_or_before_now_is_refused_and_one_after_is_taken_as_its_utc_instant`, `test_no_expiry_is_accepted_absent_or_null`, `test_an_expiry_with_no_utc_equivalent_is_a_field_error`, `test_the_last_utc_instant_is_accepted_and_nothing_past_it_parses`, `test_the_create_accepts_exactly_the_expiries_the_exchange_accepts`, `test_post_with_an_expiry_at_or_before_now_is_422_and_writes_nothing`, `test_post_with_an_expiry_one_second_after_now_is_201_and_exchanges`, `test_post_answers_and_stores_the_utc_instant_of_an_offset_expiry`, `test_post_with_an_expiry_with_no_utc_equivalent_is_422_not_500`, `test_the_create_judges_a_value_with_no_offset_as_utc_whatever_the_host_zone`, `test_expiry_has_passed_reads_a_value_with_no_offset_as_utc_whatever_the_host_zone`, `test_the_create_and_the_exchange_agree_whatever_the_host_zone`); `tests/integration/test_auth_flow.py` (`test_an_api_token_expiring_in_the_past_is_refused_and_a_future_one_exchanges`)
 - **IAM-APITOK-6.** Listing returns every token, newest first, as metadata (no hash, no
   raw value), to any admin or superadmin, including tokens of a superadmin principal. \
   Enforced in: `services/auth/app/routers/tokens.py` (`list_tokens`); `services/auth/app/services/api_token_service.py` (`list_api_tokens`) \
@@ -1088,7 +1095,7 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
   or before now, a value with no tzinfo read as UTC: `expiry_has_passed`, the comparison
   the create also judges by, IAM-APITOK-5) and for a missing or inactive principal. \
   Enforced in: `services/auth/app/services/api_token_service.py` (`exchange_api_token`); `services/auth/app/models/api_token.py` (`expiry_has_passed`); `services/auth/app/routers/tokens.py` (`exchange_token`) \
-  Pinned by: `services/auth/tests/test_api_tokens.py` (`test_exchange_unknown_token_returns_none`, `test_exchange_revoked_token_returns_none`, `test_exchange_expired_token_returns_none`, `test_exchange_inactive_principal_returns_none`, `test_exchange_needs_no_auth`, `test_exchange_bad_token_generic_401`); `services/auth/tests/test_api_token_expiry.py` (`test_the_create_accepts_exactly_the_expiries_the_exchange_accepts`)
+  Pinned by: `services/auth/tests/test_api_tokens.py` (`test_exchange_unknown_token_returns_none`, `test_exchange_revoked_token_returns_none`, `test_exchange_expired_token_returns_none`, `test_exchange_inactive_principal_returns_none`, `test_exchange_needs_no_auth`, `test_exchange_bad_token_generic_401`); `services/auth/tests/test_api_token_expiry.py` (`test_the_create_accepts_exactly_the_expiries_the_exchange_accepts`, `test_expiry_has_passed_reads_a_value_with_no_offset_as_utc_whatever_the_host_zone`, `test_the_create_and_the_exchange_agree_whatever_the_host_zone`)
 - **IAM-APITOK-9.** A successful exchange answers an access token whose `sub` is the
   principal, whose `role` is the lower of the token's role and the principal's current
   role, and which carries `auth_source: api_token`; no refresh token is issued, and

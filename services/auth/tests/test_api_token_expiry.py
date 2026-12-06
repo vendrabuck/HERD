@@ -8,11 +8,13 @@ of one instant gets the same answer, and the row holds the UTC instant.
 The clocks are fixed through the two `_utcnow` seams, so the boundary is exact.
 """
 
+import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from app.models.api_token import ApiToken
+from app.models.api_token import ApiToken, expiry_has_passed
 from app.models.user import Role, User
 from app.schemas import api_token as api_token_schema
 from app.schemas.api_token import CreateApiTokenRequest
@@ -151,11 +153,11 @@ def test_the_last_utc_instant_is_accepted_and_nothing_past_it_parses(fixed_clock
         assert body.expires_at == datetime.max.replace(tzinfo=timezone.utc)
 
 
-async def test_the_create_accepts_exactly_the_expiries_the_exchange_accepts(fixed_clock):
-    """At one instant, a value the create refuses is one the exchange refuses, and a value
-    the create accepts is one the exchange accepts. The exchange's row is written through
-    the service, which does not judge the expiry, so a refused value can be tried too."""
-    principal = await _make_principal("parity")
+async def _create_and_exchange_verdicts(username: str) -> list[tuple]:
+    """For every step and written form: does the create accept it, and does the exchange
+    accept a token expiring at that instant? The exchange's row is written through the
+    service, which does not judge the expiry, so a value the create refuses is tried too."""
+    principal = await _make_principal(username)
     verdicts = []
     for step in STEPS:
         for form, text in _forms(NOW + step):
@@ -176,8 +178,69 @@ async def test_the_create_accepts_exactly_the_expiries_the_exchange_accepts(fixe
             async with TestSessionLocal() as session:
                 exchange_accepts = await exchange_api_token(session, raw) is not None
             verdicts.append((step, form, create_accepts, exchange_accepts))
+    return verdicts
+
+
+async def test_the_create_accepts_exactly_the_expiries_the_exchange_accepts(fixed_clock):
+    """At one instant, a value the create refuses is one the exchange refuses, and a value
+    the create accepts is one the exchange accepts."""
+    verdicts = await _create_and_exchange_verdicts("parity")
     assert [v for v in verdicts if v[2] != v[3]] == []
     # The space holds both answers, so the agreement is not vacuous.
+    assert {v[2] for v in verdicts} == {True, False}
+
+
+# --- A value with no offset is UTC, whatever the process's zone ---
+#
+# Under TZ=UTC (CI, this host) reading a naive value as UTC and reading it in the local
+# zone give the same instant, so only a process in another zone can tell them apart.
+
+
+@pytest.fixture(params=["XET-5:30", "XWT8"], ids=["east of utc", "west of utc"])
+def host_zone(request):
+    """Run with the process's local zone fixed east (+05:30) or west (-08:00) of UTC
+    (POSIX TZ strings, no zone files), restoring the zone after."""
+    saved = os.environ.get("TZ")
+    os.environ["TZ"] = request.param
+    time.tzset()
+    try:
+        # The fixture took effect: a naive value read in the local zone is not UTC.
+        local = datetime(2031, 1, 1).astimezone(timezone.utc)
+        assert local != datetime(2031, 1, 1, tzinfo=timezone.utc)
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = saved
+        time.tzset()
+
+
+def test_the_create_judges_a_value_with_no_offset_as_utc_whatever_the_host_zone(
+    host_zone, fixed_clock
+):
+    naive_now = NOW.replace(tzinfo=None)
+    after = (naive_now + timedelta(microseconds=1)).isoformat()
+    body = CreateApiTokenRequest.model_validate(_body(expires_at=after))
+    assert body.expires_at == NOW + timedelta(microseconds=1)
+    for refused in (naive_now, naive_now - timedelta(microseconds=1)):
+        with pytest.raises(ValidationError) as exc:
+            CreateApiTokenRequest.model_validate(_body(expires_at=refused.isoformat()))
+        assert [(e["loc"], e["msg"]) for e in exc.value.errors()] == [(("expires_at",), NOT_FUTURE)]
+
+
+def test_expiry_has_passed_reads_a_value_with_no_offset_as_utc_whatever_the_host_zone(
+    host_zone,
+):
+    naive_now = NOW.replace(tzinfo=None)
+    assert expiry_has_passed(naive_now - timedelta(microseconds=1), NOW) is True
+    assert expiry_has_passed(naive_now, NOW) is True
+    assert expiry_has_passed(naive_now + timedelta(microseconds=1), NOW) is False
+
+
+async def test_the_create_and_the_exchange_agree_whatever_the_host_zone(host_zone, fixed_clock):
+    verdicts = await _create_and_exchange_verdicts("parity-zone")
+    assert [v for v in verdicts if v[2] != v[3]] == []
     assert {v[2] for v in verdicts} == {True, False}
 
 

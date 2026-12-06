@@ -32,7 +32,7 @@ class CreateApiTokenRequest(BaseModel):
         """Take `expires_at` as the UTC instant it names and refuse one already past.
 
         A value with an offset is converted and one without is taken as UTC (never the
-        host's zone), so the stored row and the answer hold the instant. A value with no
+        process's zone); the instant is what the route stores and answers. A value with no
         UTC equivalent is a field error, never a 500. A value the exchange would refuse
         at this instant (`expiry_has_passed`, IAM-APITOK-8) is refused here, judged by
         this service's clock with no grace either way (IAM-APITOK-5, issue #1735).
