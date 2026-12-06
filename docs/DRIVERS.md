@@ -626,9 +626,15 @@ These keys are always present regardless of the device template:
 | HERD_user_id | str (UUID) | The user who initiated the action |
 
 These keys are written after the template fields. The child's environment carries
-every context key upper-cased, except the entries of password-typed fields and secrets,
-beside the sandbox's own `HERD_TRANSCRIPT_PATH` and `HERD_SANDBOX_RLIMITS`, which it sets
-after the context's. Inventory therefore refuses a device or dynamic template that adds a
+every context key upper-cased, except an entry whose key matches, in any case, the key of
+a password-typed field or of a secret (so `HERD_password`, `HERD_Password`, and
+`HERD_PASSWORD` are all kept out when any of them is a password field's), beside the
+sandbox's own `HERD_TRANSCRIPT_PATH` and `HERD_SANDBOX_RLIMITS`, which it sets after the
+context's. The password exclusion matches a field's entry in any case and never removes
+a value the context builder wrote: the builder reports the keys it wrote on that call,
+and those entries are always carried, after every other entry, so a variable they share
+with a field holds the builder's value. A run's stored input masks the same entries.
+Inventory therefore refuses a device or dynamic template that adds a
 field keyed, in any case, `device_id`, `device_name`, `connection_type`,
 `reservation_id`, `user_id`, `hypervisor_endpoint`, `hypervisor_type`, `request_id`,
 `transcript_path`, or `sandbox_rlimits` (and, on a dynamic template, any key starting
@@ -653,9 +659,9 @@ device, `_build_recipe_context` for a recipe):
   field's spelling, and a password-typed field never removes it: only the field's own
   entry is kept out of the environment. A name the builder does not write collides with
   nothing, so its variable holds the field's value (or is absent, for a password-typed
-  field). A `secret_<key>` entry is never in the environment; a field spelled otherwise
-  (`SECRET_TOKEN`) is carried there with its own value, like any field that is not
-  password-typed.
+  field). A `secret_<key>` entry is never in the environment, and neither is a field
+  spelled otherwise (`SECRET_TOKEN`), whose key matches the secret entry's in another
+  case; both are masked in the stored input, and the driver finds both in its context.
 
 ### Variable naming
 

@@ -13,7 +13,6 @@ do not already hold, with the same words, so a template stored before the rule k
 loading and stays editable. Harness: the per-file pattern of `test_templates.py`.
 """
 
-import inspect
 import io
 import json
 import logging
@@ -150,7 +149,11 @@ def _schema_refusal(resp) -> str:
 
 
 async def _stored_template(
-    client, template_type: str, keys: tuple[str, ...], sections: list[dict] | None = None
+    client,
+    template_type: str,
+    keys: tuple[str, ...],
+    sections: list[dict] | None = None,
+    template_id: uuid.UUID | None = None,
 ) -> str:
     """A template stored with `keys` (or `sections`) as written, as one saved before
     the rule was."""
@@ -158,6 +161,7 @@ async def _stored_template(
     if sections is not None:
         body["sections"] = sections
     row = DeviceTemplate(
+        id=template_id or uuid.uuid4(),
         name=body["name"],
         template_type=template_type,
         driver_id=uuid.UUID(body["driver_id"]) if "driver_id" in body else None,
@@ -341,7 +345,16 @@ async def test_create_refuses_a_field_key_with_a_newline_or_other_character(
     assert resp.status_code == 422, resp.text
     [item] = resp.json()["detail"]
     loc = ["body"] if key == "ip\n" else ["body", "sections", 0, "fields", 0, "key"]
-    assert (item["loc"], item["msg"]) == (loc, f"Value error, {_FORMAT_REFUSED}")
+    assert (item["loc"], item["msg"]) == (loc, f"Value error, {_FORMAT_REFUSED}: {key!r}")
+    assert "\n" not in item["msg"] and "\r" not in item["msg"]
+
+
+@pytest.mark.asyncio
+async def test_create_names_every_key_with_a_newline_once_in_order(client):
+    body = await _create_body(client, "port", ())
+    body["sections"] = _two_sections(("b\n", "ip"), ("a\n", "b\n"))
+    resp = await client.post("/templates", json=body)
+    assert _schema_refusal(resp) == f"Value error, {_FORMAT_REFUSED}: 'b\\n', 'a\\n'"
 
 
 @pytest.mark.asyncio
@@ -360,10 +373,10 @@ async def test_update_refuses_adding_a_field_key_with_a_newline(client, key):
     if key == "ip\n":
         # The update schema lets one final newline through for stored keys; the
         # service refuses it as an added key, with the create path's words.
-        assert resp.json() == {"detail": _FORMAT_REFUSED}
+        assert resp.json() == {"detail": f"{_FORMAT_REFUSED}: 'ip\\n'"}
     else:
         [item] = resp.json()["detail"]
-        assert item["msg"] == f"Value error, {_FORMAT_REFUSED}"
+        assert item["msg"] == f"Value error, {_FORMAT_REFUSED}: {key!r}"
     assert (await client.get(f"/templates/{before['id']}")).json() == before
 
 
@@ -420,6 +433,24 @@ async def test_a_bulk_import_refuses_a_row_that_creates_or_adds_a_reserved_key(c
     assert report["rows"][0]["reason"] == f"{_REFUSED}Connection_Type"
 
 
+@pytest.mark.asyncio
+async def test_a_bulk_import_refuses_a_row_that_creates_a_key_ending_in_a_newline(client):
+    """An export of a template stored with such a key cannot be imported as a new one."""
+    await _driver(client)
+    driver_name = (await client.get("/drivers")).json()["items"][0]["name"]
+    row = {
+        "name": "Imported",
+        "template_type": "device",
+        "driver_name": driver_name,
+        "vendor": "V",
+        "model": "M",
+        "sections": _sections("ip", "rack\n"),
+    }
+    report = await _import(client, [row])
+    assert report["rejected"] == 1
+    assert report["rows"][0]["reason"] == f"row: Value error, {_FORMAT_REFUSED}: 'rack\\n'"
+
+
 # --- the startup report of stored templates that hold a reserved key -------------
 
 
@@ -467,8 +498,72 @@ async def test_startup_report_never_raises_on_a_database_error(caplog):
     assert "db.internal" not in caplog.text
 
 
-def test_the_service_runs_the_report_at_startup():
-    """The lifespan calls it once, after the schema step, with the session factory."""
-    source = inspect.getsource(main_module.lifespan)
-    assert "await report_reserved_field_keys(AsyncSessionLocal)" in source
-    assert source.index("create_all_and_stamp") < source.index("report_reserved_field_keys")
+@pytest.mark.asyncio
+async def test_a_malformed_stored_template_is_skipped_and_the_check_goes_on(client, caplog):
+    """A template whose stored sections cannot be read as sections of fields is named
+    by id with the error's class name; the templates before and after it (the check
+    reads them in id order) are still reported."""
+    stored = (
+        _sections("device_id"),
+        [{"name": "S", "fields": "not-a-list"}],
+        _sections("user_id"),
+    )
+    ids = [
+        await _stored_template(
+            client, "device", (), sections=sections, template_id=uuid.UUID(int=n)
+        )
+        for n, sections in enumerate(stored, start=1)
+    ]
+    before, bad, after = ids
+    with caplog.at_level(logging.WARNING, logger="app.services.template_service"):
+        await report_reserved_field_keys(TestSessionLocal)
+    mine = [r for r in caplog.records if r.name == "app.services.template_service"]
+    by_action = {(r.action, r.template_id) for r in mine}
+    assert by_action == {
+        ("template_reserved_field_keys", before),
+        ("template_reserved_field_keys_unreadable", bad),
+        ("template_reserved_field_keys", after),
+    }
+    [skipped] = [r for r in mine if r.action == "template_reserved_field_keys_unreadable"]
+    assert skipped.getMessage() == (
+        f"Reserved field key check skipped template {bad} (AttributeError)"
+    )
+    assert "not-a-list" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_service_runs_the_report_at_startup(client, caplog):
+    """Driving the lifespan: the report runs once, after the schema step (whose
+    stand-in stores the template the report must then find), on the service's
+    session factory."""
+    body = await _create_body(client, "device", ())
+    row = DeviceTemplate(
+        name=body["name"],
+        template_type="device",
+        driver_id=uuid.UUID(body["driver_id"]),
+        vendor="V",
+        model="M",
+        sections=_sections("device_id"),
+    )
+
+    async def schema_step(*args, **kwargs):
+        async with TestSessionLocal() as session:
+            session.add(row)
+            await session.commit()
+
+    with (
+        patch.object(main_module, "create_all_and_stamp", AsyncMock(side_effect=schema_step)),
+        patch.object(main_module, "_seed_no_pool", AsyncMock()),
+        patch.object(main_module, "init_storage", lambda: None),
+        patch.object(main_module, "AsyncSessionLocal", TestSessionLocal),
+        patch.object(main_module.settings, "apply_scheduler_enabled", False),
+        caplog.at_level(logging.WARNING, logger="app.services.template_service"),
+    ):
+        async with main_module.lifespan(main_module.app):
+            pass
+    reported = [
+        (r.template_id, r.field_keys)
+        for r in caplog.records
+        if getattr(r, "action", None) == "template_reserved_field_keys"
+    ]
+    assert reported == [(str(row.id), ["device_id"])]

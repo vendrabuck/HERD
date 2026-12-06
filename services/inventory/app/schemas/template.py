@@ -26,6 +26,13 @@ def field_key_is_valid(key: str) -> bool:
     return _FIELD_KEY.fullmatch(key) is not None
 
 
+def field_key_characters_detail(keys: list[str]) -> str:
+    """The refusal naming each key once, in order, quoted with `repr` so a newline or
+    another control character shows as an escape, never raw (issue #1785)."""
+    named = list(dict.fromkeys(keys))
+    return f"{FIELD_KEY_CHARACTERS_MESSAGE}: {', '.join(repr(key) for key in named)}"
+
+
 class FieldDefinition(BaseModel):
     key: str
     label: str
@@ -52,7 +59,7 @@ class FieldDefinition(BaseModel):
         if not v:
             raise ValueError("Field key must not be empty")
         if not field_key_is_valid(v.removesuffix("\n")):
-            raise ValueError(FIELD_KEY_CHARACTERS_MESSAGE)
+            raise ValueError(field_key_characters_detail([v]))
         return v
 
     @model_validator(mode="after")
@@ -184,8 +191,9 @@ class TemplateCreate(BaseModel):
         # #1785, INV-TPL-5). An update refuses only the keys it adds
         # (template_service.update_template).
         keys = section_field_keys(self.sections)
-        if not all(field_key_is_valid(key) for key in keys):
-            raise ValueError(FIELD_KEY_CHARACTERS_MESSAGE)
+        invalid = [key for key in keys if not field_key_is_valid(key)]
+        if invalid:
+            raise ValueError(field_key_characters_detail(invalid))
         refused = reserved_field_keys(keys, self.template_type)
         if refused:
             raise ValueError(reserved_field_keys_detail(refused))

@@ -23,7 +23,8 @@ Where each name is written:
 three places write, by an AST scan of the execution service's `app/` checked against
 real calls, and fails, naming the key and the side to edit, unless `RESERVED_FIELD_KEYS`
 equals them exactly; it also fails on a `HERD_` key written into a dict anywhere else in
-that `app/`. Its module docstring lists what the scan cannot see.
+that `app/`, except a dict no driver receives that its `NOT_A_DRIVER_CONTEXT` table
+lists. Its module docstring lists what the scan cannot see.
 """
 
 from __future__ import annotations

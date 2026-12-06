@@ -487,12 +487,14 @@ the credentials leaking into the process environment or the run records.
   the context file and never through the child process environment. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_build_recipe_context`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_recipe_context_secret_keys_excluded_from_child_env`)
-- **DYN-CTX-4.** Run records store the context with every secret key and every
-  template field of type `password` replaced by `***REDACTED***`, except a field spelled
-  exactly like a key DYN-CTX-2 names, whose value never reaches the context (the
-  metadata is stored, issue #1785). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`, `RECIPE_CONTEXT_KEYS`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`, `extract_password_keys`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_full_recipe_cycle_never_stores_secret_plaintext`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_password_field_named_like_recipe_metadata_keeps_the_metadata_in_the_child`)
+- **DYN-CTX-4.** Run records store the context with every entry the password exclusion
+  withholds replaced by `***REDACTED***` (CFG-SBX-3): an entry whose key matches a secret
+  key or the key of a template field of type `password` in any case, except an entry the
+  recipe context's builder wrote (the password exclusion matches a field's entry in any
+  case and never removes a value the context builder wrote, issue #1785). A secret entry
+  is never among the keys the builder reports as written. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`, `_build_recipe_context`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`, `extract_password_keys`); `services/execution/app/services/driver_sandbox.py` (`withheld_context_keys`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_full_recipe_cycle_never_stores_secret_plaintext`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_password_field_named_like_recipe_metadata_keeps_the_metadata_in_the_child`, `test_another_spelling_of_a_secret_entry_is_kept_out_of_the_environment`, `test_a_recipe_never_reports_a_secret_entry_as_written`, `test_the_recipe_builders_exclusion_only_adds_protection_to_main`); `services/execution/tests/test_password_exclusion_call_sites.py` (`test_a_recipe_provision_keeps_password_fields_named_like_device_keys_out`, `test_a_recipe_teardown_keeps_password_fields_named_like_device_keys_out`)
 - **DYN-CTX-5.** Teardown and the compensating destroy build the same context, so the
   keyed destroy receives `HERD_request_id`; teardown reads the template by the row's
   `template_id` and the hypervisor by the row's `hypervisor_id`. \

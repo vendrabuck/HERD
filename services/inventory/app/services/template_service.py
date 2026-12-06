@@ -12,9 +12,9 @@ from app.models.driver_package import ConnectionType, DriverPackage
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.schemas.template import (
-    FIELD_KEY_CHARACTERS_MESSAGE,
     TemplateCreate,
     TemplateUpdate,
+    field_key_characters_detail,
     field_key_is_valid,
     section_field_keys,
 )
@@ -203,8 +203,9 @@ def _refuse_added_field_keys(template: DeviceTemplate, data: TemplateUpdate) -> 
     """
     stored = set(stored_field_keys(template.sections))
     added = [key for key in section_field_keys(data.sections) if key not in stored]
-    if not all(field_key_is_valid(key) for key in added):
-        raise HTTPException(status_code=422, detail=FIELD_KEY_CHARACTERS_MESSAGE)
+    invalid = [key for key in added if not field_key_is_valid(key)]
+    if invalid:
+        raise HTTPException(status_code=422, detail=field_key_characters_detail(invalid))
     refused = reserved_field_keys(added, template.template_type)
     if refused:
         raise HTTPException(status_code=422, detail=reserved_field_keys_detail(refused))
@@ -216,8 +217,11 @@ async def report_reserved_field_keys(session_factory) -> None:
     Run once at startup (INV-TPL-5). A `device` or `dynamic` template stored before
     the rule may hold a key the driver's context reserves; each such template gets
     one WARNING naming its id, its type, and the keys, never a value. Nothing is
-    changed. Any failure (a database error, a malformed stored section) is logged by
-    its class name and ends the check, so startup never fails because of it.
+    changed. A template whose stored sections cannot be read as sections of fields
+    is skipped with one WARNING naming its id and the error's class name, and the
+    check goes on to the next. A failure to read the templates at all (a database
+    error) is logged by its class name and ends the check. Startup never fails
+    because of it.
     """
     try:
         async with session_factory() as db:
@@ -228,27 +232,40 @@ async def report_reserved_field_keys(session_factory) -> None:
                     ).order_by(DeviceTemplate.id)
                 )
             ).all()
-        for template_id, template_type, sections in rows:
-            keys = reserved_field_keys(stored_field_keys(sections), template_type)
-            if keys:
-                logger.warning(
-                    "Template %s (%s) holds field keys reserved for driver context: %s",
-                    template_id,
-                    template_type,
-                    ", ".join(keys),
-                    extra={
-                        "action": "template_reserved_field_keys",
-                        "template_id": str(template_id),
-                        "template_type": template_type,
-                        "field_keys": keys,
-                    },
-                )
     except Exception as exc:
         logger.warning(
             "Reserved field key check skipped (%s)",
             type(exc).__name__,
             extra={"action": "template_reserved_field_keys_skipped"},
         )
+        return
+    for template_id, template_type, sections in rows:
+        try:
+            keys = reserved_field_keys(stored_field_keys(sections), template_type)
+        except Exception as exc:
+            logger.warning(
+                "Reserved field key check skipped template %s (%s)",
+                template_id,
+                type(exc).__name__,
+                extra={
+                    "action": "template_reserved_field_keys_unreadable",
+                    "template_id": str(template_id),
+                },
+            )
+            continue
+        if keys:
+            logger.warning(
+                "Template %s (%s) holds field keys reserved for driver context: %s",
+                template_id,
+                template_type,
+                ", ".join(keys),
+                extra={
+                    "action": "template_reserved_field_keys",
+                    "template_id": str(template_id),
+                    "template_type": template_type,
+                    "field_keys": keys,
+                },
+            )
 
 
 async def update_template(

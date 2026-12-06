@@ -500,19 +500,6 @@ DYNAMIC_TEARDOWN_EVENTS = {
 }
 
 
-# The keys _build_recipe_context writes after the template's fields, besides one
-# HERD_secret_<key> per secret key (issue #1785).
-RECIPE_CONTEXT_KEYS = frozenset(
-    {
-        "HERD_hypervisor_endpoint",
-        "HERD_hypervisor_type",
-        "HERD_request_id",
-        "HERD_reservation_id",
-        "HERD_user_id",
-    }
-)
-
-
 def _build_recipe_context(
     template: dict,
     hypervisor: dict,
@@ -531,8 +518,12 @@ def _build_recipe_context(
     relies on a retried create naming the same instance rather than leaking a
     duplicate. Every secret value is merged under HERD_secret_<key>, and all such
     keys are returned so the caller can list them in password_keys; they then
-    travel only in the context temp file, never the child environment.
+    travel only in the context temp file, never the child environment. The
+    returned context lists the metadata keys it wrote on this call as `written`;
+    a secret entry is never among them (issue #1785).
     """
+    from app.services.driver_sandbox import DriverContext
+
     context: dict = {}
     for section in template.get("sections", []):
         for field in section.get("fields", []):
@@ -541,18 +532,21 @@ def _build_recipe_context(
                 continue
             context[f"HERD_{key}"] = field.get("default")
 
-    context["HERD_hypervisor_endpoint"] = hypervisor.get("endpoint")
-    context["HERD_hypervisor_type"] = hypervisor.get("hypervisor_type")
-    context["HERD_request_id"] = str(request_id)
-    context["HERD_reservation_id"] = str(reservation_id)
-    context["HERD_user_id"] = str(user_id)
+    metadata = {
+        "HERD_hypervisor_endpoint": hypervisor.get("endpoint"),
+        "HERD_hypervisor_type": hypervisor.get("hypervisor_type"),
+        "HERD_request_id": str(request_id),
+        "HERD_reservation_id": str(reservation_id),
+        "HERD_user_id": str(user_id),
+    }
+    context.update(metadata)
 
     secret_keys: set[str] = set()
     for key, value in (secret_data or {}).items():
         ctx_key = f"HERD_secret_{key}"
         context[ctx_key] = value
         secret_keys.add(ctx_key)
-    return context, secret_keys
+    return DriverContext(context, written=metadata.keys() - secret_keys), secret_keys
 
 
 async def _run_recipe_step(
@@ -1115,7 +1109,7 @@ async def _provision_one_instance(
     context, secret_keys = _build_recipe_context(
         template, hypervisor, secret, request_id, reservation_id, user_id
     )
-    password_keys = extract_password_keys(template, written_over=RECIPE_CONTEXT_KEYS) | secret_keys
+    password_keys = extract_password_keys(template) | secret_keys
     redacted = redact_context_for_logging(context, password_keys)
 
     driver_id = uuid.UUID(template["driver_id"])
@@ -1478,7 +1472,7 @@ async def _teardown_attempt(
     context, secret_keys = _build_recipe_context(
         template, hypervisor, secret, request_id, reservation_id, user_id
     )
-    password_keys = extract_password_keys(template, written_over=RECIPE_CONTEXT_KEYS) | secret_keys
+    password_keys = extract_password_keys(template) | secret_keys
     redacted = redact_context_for_logging(context, password_keys)
 
     driver_id = uuid.UUID(template["driver_id"])
@@ -2016,7 +2010,6 @@ async def _apply_wiring_pairs(
 
     from app.services.driver_loader import load_driver
     from app.services.execution_service import (
-        DEVICE_CONTEXT_KEYS,
         build_context,
         create_execution_run,
         extract_password_keys,
@@ -2082,7 +2075,7 @@ async def _apply_wiring_pairs(
             driver_filename = switch_data.get("driver_filename", "driver.zip")
             connection_type = switch_data.get("connection_type", "Layer 1 Switch")
             context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
-            password_keys = extract_password_keys(template_data, written_over=DEVICE_CONTEXT_KEYS)
+            password_keys = extract_password_keys(template_data)
             async with get_db_session() as db:
                 try:
                     driver_path = await load_driver(
@@ -2507,7 +2500,6 @@ async def _run_vlan_definition_op(
 
     from app.services.driver_loader import load_driver
     from app.services.execution_service import (
-        DEVICE_CONTEXT_KEYS,
         build_context,
         create_execution_run,
         extract_password_keys,
@@ -2531,7 +2523,7 @@ async def _run_vlan_definition_op(
     driver_filename = switch_data.get("driver_filename", "driver.zip")
     connection_type = switch_data.get("connection_type", "Layer 2 Switch")
     context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
-    password_keys = extract_password_keys(template_data, written_over=DEVICE_CONTEXT_KEYS)
+    password_keys = extract_password_keys(template_data)
     async with get_db_session() as db:
         try:
             driver_path = await load_driver(
@@ -3258,7 +3250,6 @@ async def _apply_l2_memberships(
 
     from app.services.driver_loader import load_driver
     from app.services.execution_service import (
-        DEVICE_CONTEXT_KEYS,
         build_context,
         create_execution_run,
         extract_password_keys,
@@ -3369,7 +3360,7 @@ async def _apply_l2_memberships(
             driver_filename = switch_data.get("driver_filename", "driver.zip")
             connection_type = switch_data.get("connection_type", "Layer 2 Switch")
             context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
-            password_keys = extract_password_keys(template_data, written_over=DEVICE_CONTEXT_KEYS)
+            password_keys = extract_password_keys(template_data)
             async with get_db_session() as db:
                 try:
                     driver_path = await load_driver(
@@ -4495,7 +4486,6 @@ async def _apply_l3_adjacency(
 
     from app.services.driver_loader import get_driver_metadata, load_driver
     from app.services.execution_service import (
-        DEVICE_CONTEXT_KEYS,
         build_context,
         create_execution_run,
         extract_password_keys,
@@ -4645,7 +4635,7 @@ async def _apply_l3_adjacency(
             driver_filename = switch_data.get("driver_filename", "driver.zip")
             connection_type = switch_data.get("connection_type", "Layer 3 Switch")
             context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
-            password_keys = extract_password_keys(template_data, written_over=DEVICE_CONTEXT_KEYS)
+            password_keys = extract_password_keys(template_data)
             async with get_db_session() as db:
                 try:
                     driver_path = await load_driver(
