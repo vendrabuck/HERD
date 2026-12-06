@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, Field, field_validator
 
 # The closed v1 element vocabulary (ADR 0012 "Canvas shape"), mirrored from
@@ -89,8 +90,8 @@ def _aware(dt: datetime) -> datetime:
 
 
 class CommitRequest(BaseModel):
-    topology_name: str = Field(..., min_length=1, max_length=200)
-    purpose: str | None = Field(default=None, max_length=500)
+    topology_name: ColumnText = Field(..., min_length=1, max_length=200)
+    purpose: ColumnText | None = Field(default=None, max_length=500)
     start_time: datetime
     end_time: datetime
     devices: list[CommitDevice]

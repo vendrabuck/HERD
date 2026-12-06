@@ -2359,9 +2359,16 @@ sections 8.4 to 8.14.
   topology create, PUT, and clone, of a template create, update, and from-topology, and
   of a template instantiate, and the `description` of a topology PUT, a version restore,
   and a template create, update, and from-topology. The topology import holds a record's
-  name to the same rules, as a rejected row (TOPO-BULK-10). \
-  Enforced in: `services/cabling/app/schemas/_types.py` (`ColumnText`, `NAME_MAX_LENGTH`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`); `services/cabling/app/schemas/topology.py` (`TopologyCreate`, `TopologyClone`, `TopologyUpdate`, `TopologyRestoreRequest`); `services/cabling/app/schemas/template.py` (`TemplateCreate`, `TemplateFromTopologyRequest`, `TemplateUpdate`, `InstantiateRequest`) \
-  Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_every_name_and_description_holding_a_nul_is_a_422`)
+  name to the same rules, as a rejected row (TOPO-BULK-10). Since issue #1764 the same
+  item answers a NUL in a connection's `port_a`, `port_b`, `connection_type`, and
+  `notes` (single and bulk create, where `loc` is `["body", "items", <i>, "<field>"]`),
+  in a fork's `created_by` on create and on save, and, at `["query", "<name>"]`, in the
+  topology list's `search` and the internal by-port read's `port_name`, which are
+  compared with text columns; before it each answered 500 on PostgreSQL (SQLSTATE
+  22021). The refusal is herd_common's (`column_text`), which `_types.py` names under
+  cabling's older names. \
+  Enforced in: `services/cabling/app/schemas/_types.py` (`ColumnText`, `NAME_MAX_LENGTH`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`); `services/cabling/app/schemas/topology.py` (`TopologyCreate`, `TopologyClone`, `TopologyUpdate`, `TopologyRestoreRequest`); `services/cabling/app/schemas/template.py` (`TemplateCreate`, `TemplateFromTopologyRequest`, `TemplateUpdate`, `InstantiateRequest`); `services/cabling/app/schemas/connection.py` (`ConnectionCreate`); `services/cabling/app/schemas/fork.py` (`ForkCreate`, `ForkSaveRequest`); `services/cabling/app/routes/topologies.py` (`list_topologies`); `services/cabling/app/routes/connections.py` (`list_connections_by_port_internal`); `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul`) \
+  Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_every_name_and_description_holding_a_nul_is_a_422`); `services/cabling/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_connection_with_a_nul_is_a_422_and_stores_nothing`, `test_a_fork_whose_author_holds_a_nul_is_a_422_and_stores_nothing`, `test_a_filter_holding_a_nul_is_a_422_naming_it`)
 
 **Out of scope.** The editor's own handling of a canvas it loads is sections 8.17 and
 8.20.

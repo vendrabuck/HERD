@@ -28,9 +28,8 @@ import formCases from "../fixtures/secretFormCases.json";
 // services/secrets/tests/test_secret_form_parity.py sends every body to the
 // running app and holds it to that, so the form below is judged against the
 // service. A case marked `known_disagreement` is one the form refuses although
-// the app on SQLite accepts it: PostgreSQL refuses it (`accepted` false), or the
-// service accepts it and the form refuses it by decision (`accepted` true, a
-// value of only blank entries); a case marked
+// the service accepts it, by decision (`accepted` true, a value of only blank
+// entries); a case marked
 // `page_cannot_send` is one the service accepts but the page's fields cannot
 // hold as typed, so the form refuses it rather than send it changed. The form
 // is never laxer than the service, and stricter only in the marked cases.
@@ -85,12 +84,10 @@ describe("the create and edit forms mirror the service (OPS-SECRET-26)", () => {
     expect(JSON.stringify(secretUpdateBody(c.form, CURRENT))).toBe(JSON.stringify(c.body));
   });
 
-  it("the only cases the form refuses although the app on SQLite accepts them are a NUL in the description and a value of only blank entries", () => {
+  it("the only cases the form refuses although the service accepts them are values of only blank entries", () => {
     const marked = [...CREATE_CASES, ...EDIT_CASES].filter((c) => c.known_disagreement);
     expect(marked.map((c) => [c.case, c.accepted])).toEqual([
-      ["a description holding NUL", false],
       ["an entry with an empty key and an empty value", true],
-      ["a description holding NUL", false],
       ["a replaced value with an empty key and value", true],
     ]);
     // The blank-value disagreement is refused with its own message, which points to the API.

@@ -1989,6 +1989,20 @@ update routes of section 5, `POST /devices/internal`, and both importers.
   when a nullable field names no route test that sends it a null. \
   Enforced in: `services/common/herd_common/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/schemas/port.py` (`PortUpdate`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorUpdate`); `services/inventory/app/schemas/device_group.py` (`DeviceGroupUpdate`); `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/schemas/device.py` (`DeviceUpdate`) \
   Pinned by: `services/inventory/tests/test_update_explicit_null.py` (`test_every_update_field_refuses_null_exactly_when_its_column_is_not_null`, `test_an_omitted_field_stays_out_of_the_update`, `test_every_update_schema_is_paired_with_its_table`, `test_every_nullable_update_field_names_an_existing_route_test`); `services/inventory/tests/test_templates.py` (`test_update_template_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_ports.py` (`test_update_port_explicit_null_is_422_and_changes_nothing`); `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_device_groups.py` (`test_update_device_group_explicit_null_name_is_422_and_changes_nothing`); `services/inventory/tests/test_drivers.py` (`test_update_driver_explicit_null_is_422_and_changes_nothing`); `tests/integration/test_template_description_clear.py` (`test_template_description_cleared_with_null_reads_back_null`)
+- **INV-COL-6.** The request strings INV-COL-2 does not cover that are written to, or
+  compared with, a text column refuse a NUL character with herd_common's refusal,
+  whose wording differs from INV-COL-2's: one 422 item `{"type": "text_holds_nul",
+  "loc": [..., "<field>"], "msg": "Value holds a NUL character, which no database
+  column takes"}`, before the route runs. They are a driver's `name` and `description`
+  on upload (form fields) and on update, a device configuration version's
+  `description` on create and on restore, each name of the internal resolve-by-name
+  read (`loc` ends with its index), and the device list's `search` and the template
+  list's `template_type` filters (`loc` `["query", "<name>"]`). PostgreSQL refuses a
+  NUL in a text column and in a bound value (SQLSTATE 22021); before issue #1764 each
+  answered 500. A driver's `connection_type` is held to a fixed set, and the strings
+  of `field_data`, `config`, and `sections` are stored in `json` columns (INV-COL-2). \
+  Enforced in: `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/routers/drivers.py` (`create_new_driver`); `services/inventory/app/schemas/device_config.py` (`DeviceConfigVersionCreate`, `DeviceConfigRestoreRequest`); `services/inventory/app/routers/devices.py` (`ResolveByNameRequest`, `get_devices`); `services/inventory/app/routers/templates.py` (`get_templates`); `services/common/herd_common/column_text.py` (`ColumnText`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
+  Pinned by: `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_driver_upload_with_a_nul_is_a_422_and_stores_nothing`, `test_a_write_or_lookup_with_a_nul_is_a_422_naming_it`, `test_a_filter_holding_a_nul_is_a_422_naming_it`)
 
 **Out of scope.** Driver packages (section 8.10) and device configurations
 (`device-configuration.md`) keep their own bounds. Query parameters of the read

@@ -9,7 +9,9 @@ from email_validator.rfc_constants import (
     DOMAIN_NAME_REGEX,
     EMAIL_MAX_LENGTH,
 )
+from herd_common.column_text import refuse_nul
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     EmailStr,
@@ -52,6 +54,7 @@ PHONE_PATTERN = r"^[0-9 +()-]*[0-9][0-9 +()-]*$"
 FullName = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, max_length=FULL_NAME_MAX_LENGTH),
+    AfterValidator(refuse_nul),
 ]
 Phone = Annotated[str, StringConstraints(max_length=PHONE_MAX_LENGTH, pattern=PHONE_PATTERN)]
 

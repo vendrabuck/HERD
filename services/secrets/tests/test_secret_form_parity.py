@@ -17,16 +17,15 @@ key or a description (one-line fields) or a carriage return in a value (a browse
 field turns it into a line feed). The form refuses each with a message rather than send
 it changed; such a value is stored through the API.
 
-The cases the form refuses although the app on SQLite accepts them are marked
-`known_disagreement`, two kinds. A NUL in the description, which the schema accepts and
-the app on this suite's SQLite stores, but PostgreSQL refuses in a text column (SQLSTATE
-22021, measured for the by-name read in `test_secret_names_live_pg.py`), so the real
-service answers 500 and stores nothing (`accepted` is false). And a value whose every
-entry is blank, which the service accepts and stores as one entry keyed "" and valued ""
-(`accepted` is true): the form starts with a blank entry, so it refuses such a value by
-decision rather than let Save with nothing typed replace a stored credential; the API
-accepts it for a caller who means it. This file pins that the app on SQLite accepts
-each, so each case's text stays true of what the service does. The body limit (a 413 past
+The cases the form refuses although the app accepts them are marked
+`known_disagreement`, one kind: a value whose every entry is blank, which the service
+accepts and stores as one entry keyed "" and valued "" (`accepted` is true): the form
+starts with a blank entry, so it refuses such a value by decision rather than let Save
+with nothing typed replace a stored credential; the API accepts it for a caller who
+means it. This file pins that the app accepts each, so each case's text stays true of
+what the service does. A NUL in the description is no longer one of them: the schema
+refuses it with the 422 `text_holds_nul` (OPS-SECRET-15, issue #1764), so the form and
+the service agree. The body limit (a 413 past
 `MAX_REQUEST_BODY_BYTES`) is the other place the service refuses what the form sends;
 it is configurable per deployment, so the form leaves it to the service and the page
 shows its message (`test_request_body_limit.py` pins the 413).
@@ -123,27 +122,21 @@ def test_the_cases_cover_both_outcomes_on_every_field():
     assert edit_outcomes == {True, False}
 
 
-def test_the_only_known_disagreements_are_a_nul_in_the_description_and_only_blank_entries():
-    # The form is never laxer than the service, and stricter only where PostgreSQL
-    # refuses what the schema accepts or where a value of only blank entries would
-    # replace a stored credential. A new disagreement is a decision, not a drift.
+def test_the_only_known_disagreements_are_values_of_only_blank_entries():
+    # The form is never laxer than the service, and stricter only where a value of
+    # only blank entries would replace a stored credential. A new disagreement is a
+    # decision, not a drift.
     marked = [c["case"] for c in CREATE_CASES + EDIT_CASES if "known_disagreement" in c]
     assert marked == [
-        "a description holding NUL",
         "an entry with an empty key and an empty value",
-        "a description holding NUL",
         "a replaced value with an empty key and value",
     ]
     for case in CREATE_CASES + EDIT_CASES:
         if "known_disagreement" not in case:
             continue
-        if "description" in case["body"]:
-            assert case["accepted"] is False
-            assert "\x00" in case["body"]["description"]
-        else:
-            assert case["accepted"] is True
-            assert all(e == {"key": "", "value": ""} for e in case["form"]["entries"])
-            assert case["body"]["data"] == {"": ""}
+        assert case["accepted"] is True
+        assert all(e == {"key": "", "value": ""} for e in case["form"]["entries"])
+        assert case["body"]["data"] == {"": ""}
 
 
 def test_a_blank_entry_is_never_in_a_sent_body():

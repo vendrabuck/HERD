@@ -978,6 +978,17 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   keyword arguments' key names, never their values. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`) \
   Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_start_log_omits_method_kwargs_values`, `test_run_driver_action_start_log_emits_context_keys_not_values`)
+- **CFG-EXEC-14.** `POST /execute` and `POST /execute/internal` whose `action`,
+  `port_a`, or `port_b` holds a NUL character answer 422 with one item `{"type":
+  "text_holds_nul", "loc": ["body", "<field>"], "msg": "Value holds a NUL character,
+  which no database column takes"}` before any device read, run row, or driver call;
+  so do the run list's `status` filter and the config-schema read's `sha256`, at
+  `["query", "<name>"]`, before any query. Each is written to, or compared with, a
+  text column of the run or the driver cache, which PostgreSQL refuses a NUL in
+  (SQLSTATE 22021); before issue #1764 each answered 500. `method_kwargs` is stored in
+  a `json` column, which holds a NUL escape, and needs no such rule. \
+  Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/execution/app/routers/executions.py` (`list_runs`, `get_driver_config_schema_endpoint`); `services/common/herd_common/column_text.py` (`ColumnText`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
+  Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_an_execute_with_a_nul_is_a_422_before_any_run`, `test_a_filter_holding_a_nul_is_a_422_naming_it`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device

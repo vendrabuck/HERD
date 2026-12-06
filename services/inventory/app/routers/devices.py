@@ -3,6 +3,7 @@ import os
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -67,7 +68,7 @@ class DeviceStatusUpdate(BaseModel):
 
 
 class ResolveByNameRequest(BaseModel):
-    names: list[str]
+    names: list[ColumnText]
 
 
 class ResolveByNameResponse(BaseModel):
@@ -201,7 +202,7 @@ async def get_devices(
     topology_type: TopologyType | None = Query(None),
     status: DeviceStatus | None = Query(None),
     dut_only: bool = Query(False),
-    search: str | None = Query(None),
+    search: ColumnText | None = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=500),
     authorization: str | None = Header(None),

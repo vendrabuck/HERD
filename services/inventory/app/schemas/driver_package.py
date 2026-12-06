@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, ValidationInfo, field_validator
 
 from app.schemas.explicit_null import refuse_explicit_null
@@ -26,8 +27,8 @@ class DriverPackageInfo(BaseModel):
 
 
 class DriverUpdate(BaseModel):
-    name: str | None = None
-    description: str | None = None
+    name: ColumnText | None = None
+    description: ColumnText | None = None
     connection_type: str | None = None
 
     @field_validator("name", "connection_type", mode="before")

@@ -62,10 +62,10 @@ def test_the_server_schema_accepts_the_sent_body_exactly_when_the_table_says(cas
     assert accepted is case["accepted"]
 
 
-def test_the_only_known_disagreement_is_a_lone_surrogate():
+def test_the_only_known_disagreements_are_a_nul_and_a_lone_surrogate():
     # The form is never stricter than the server; where it is laxer, the case says so
     # and carries the server's answer. A new disagreement is a decision, not a drift.
-    assert [c["case"] for c in DISAGREEMENTS] == ["a lone surrogate"]
+    assert [c["case"] for c in DISAGREEMENTS] == ["a URL containing NUL", "a lone surrogate"]
     for case in DISAGREEMENTS:
         assert case["accepted"] is False
         assert case["server_answer"]["status"] == 422

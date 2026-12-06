@@ -7,6 +7,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
 from herd_common.timeutil import to_utc_instant
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
@@ -192,7 +193,7 @@ async def get_my_reservations(
         "desc",
         description="Sort direction. Defaults to desc (today's ordering: newest first).",
     ),
-    search: str | None = Query(
+    search: ColumnText | None = Query(
         None,
         max_length=200,
         description=(

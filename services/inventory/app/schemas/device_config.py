@@ -2,12 +2,13 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, field_serializer
 
 
 class DeviceConfigVersionCreate(BaseModel):
     config: dict[str, Any]
-    description: str | None = None
+    description: ColumnText | None = None
 
 
 class DeviceConfigVersionResponse(BaseModel):
@@ -55,7 +56,7 @@ class DeviceConfigDiff(BaseModel):
 
 
 class DeviceConfigRestoreRequest(BaseModel):
-    description: str | None = None
+    description: ColumnText | None = None
 
 
 class DeviceConfigApplyResponse(BaseModel):

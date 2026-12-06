@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 
+from herd_common.column_text import ColumnText
 from herd_common.device_config import withhold_legacy_refusal_text
 from pydantic import BaseModel, field_serializer, field_validator
 
@@ -69,11 +70,11 @@ class DeviceCheckResponse(BaseModel):
 
 class ManualExecuteRequest(BaseModel):
     device_id: uuid.UUID
-    action: str
+    action: ColumnText
     user_id: uuid.UUID
     reservation_id: uuid.UUID | None = None
-    port_a: str | None = None
-    port_b: str | None = None
+    port_a: ColumnText | None = None
+    port_b: ColumnText | None = None
     method_kwargs: dict | None = None
     dry_run: bool = False
     # The config version `method_kwargs` came from, when there is one (inventory's
