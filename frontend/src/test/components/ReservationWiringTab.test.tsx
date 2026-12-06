@@ -23,6 +23,7 @@ vi.mock("@/api/inventory", () => ({
 
 import { ReservationWiringTab } from "@/components/reservations/ReservationWiringTab";
 import { useAuthStore } from "@/stores/authStore";
+import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
 const RES_ID = "res-1";
 const OWNER_ID = "owner-1";
@@ -386,5 +387,24 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
     setStatus({ data: undefined, isError: true });
     render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(screen.getByText("Failed to load wiring status.")).toBeInTheDocument();
+  });
+});
+
+// Issue #1772: a wiring row whose status the color table does not list takes
+// the neutral pill, including a status named like an inherited object member.
+describe("ReservationWiringTab status pill for a status named like an inherited member", () => {
+  it.each(INHERITED_MEMBER_NAMES)("status %s takes the unlisted status's pill classes", (name) => {
+    setStatus({
+      data: status({
+        connections: [
+          conn({ id: "c-member", status: name as never, port_a: "et1", port_b: "et2" }),
+          conn({ id: "c-other", status: "UNLISTED_STATUS" as never, port_a: "et3", port_b: "et4" }),
+        ],
+      }),
+    });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    const pill = (text: string) => screen.getByText(text, { exact: true }).className;
+    expect(pill("UNLISTED_STATUS")).toContain("bg-gray-100 text-gray-600");
+    expect(pill(name)).toBe(pill("UNLISTED_STATUS"));
   });
 });

@@ -1,6 +1,7 @@
 import { isAxiosError } from "axios";
 import type { AICommitTopologyUnwireableDetail } from "@/types/ai.types";
 import { isUnreadableAnswer } from "@/api/answerGuard";
+import { ownValue } from "@/lib/ownValue";
 
 /**
  * The raw `detail` of an axios error's response body, typed `unknown` on
@@ -721,7 +722,7 @@ export function profileSaveErrorText(err: unknown, fallback: string): string {
     const loc = (entry as { loc?: unknown })?.loc;
     const msg = (entry as { msg?: unknown })?.msg;
     const field = Array.isArray(loc) ? loc[loc.length - 1] : undefined;
-    const label = typeof field === "string" ? PROFILE_FIELD_LABELS[field] : undefined;
+    const label = typeof field === "string" ? ownValue(PROFILE_FIELD_LABELS, field) : undefined;
     if (!label || typeof msg !== "string") return fallback;
     const type = (entry as { type?: unknown })?.type;
     if (field === "phone" && type === "string_pattern_mismatch") {

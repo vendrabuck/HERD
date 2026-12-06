@@ -6,6 +6,7 @@ import {
 } from "@xyflow/react";
 import type { LayerEdge as LayerEdgeType } from "@/types/topology.types";
 import { LAYER_STYLES } from "./layerStyles";
+import { ownValue } from "@/lib/ownValue";
 import { EDGE_LABEL_BACKGROUND, resolveLayerEdgeLabel } from "./edgeStatus";
 
 export function LayerEdge({
@@ -19,7 +20,7 @@ export function LayerEdge({
   data,
 }: EdgeProps<LayerEdgeType>) {
   const layer = data?.layer ?? "L2";
-  const baseStyle = LAYER_STYLES[layer] ?? LAYER_STYLES.L2;
+  const baseStyle = ownValue(LAYER_STYLES, layer) ?? LAYER_STYLES.L2;
   const isProposal = data?.isProposal === true;
   const diffStatus = data?.diffStatus;
 

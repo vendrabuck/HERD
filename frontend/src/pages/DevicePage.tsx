@@ -22,6 +22,7 @@ import type { TopologyType, DeviceStatus } from "@/types/device.types";
 import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { ownValue } from "@/lib/ownValue";
 
 const STATUS_COLORS: Record<string, string> = {
   AVAILABLE: "bg-green-100 text-green-800",
@@ -356,7 +357,7 @@ export function DevicePage() {
                     <p className="text-sm font-semibold text-gray-700 mb-1">{section.name}</p>
                     <div className="grid grid-cols-2 gap-x-6 gap-y-1">
                       {section.fields.map((field) => {
-                        const val = device.field_data[field.key];
+                        const val = ownValue(device.field_data, field.key);
                         const display =
                           val === undefined || val === null || val === ""
                             ? "-"

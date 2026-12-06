@@ -1146,6 +1146,81 @@ async def test_create_device_with_default_applied(client):
     assert device_resp.json()["field_data"]["region"] == "us-west-1"
 
 
+# Every own property name of JavaScript's Object.prototype (issue #1772): the
+# names a template field key can share with a member every object inherits in
+# the browser. Each fits the field key character set (INV-TPL-5).
+INHERITED_OBJECT_MEMBER_NAMES = [
+    "constructor",
+    "__defineGetter__",
+    "__defineSetter__",
+    "hasOwnProperty",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toString",
+    "valueOf",
+    "__proto__",
+    "toLocaleString",
+]
+
+
+@pytest.mark.asyncio
+async def test_field_keys_named_like_inherited_object_members_are_ordinary_keys(client):
+    """A template may key its fields with any of these names, and a device stores,
+    returns, and omits values under them like any other key."""
+    driver_id = await _create_driver(client)
+    resp = await client.post(
+        "/templates",
+        json={
+            "name": "MemberKeys",
+            "driver_id": driver_id,
+            "vendor": "V",
+            "model": "M",
+            "sections": [
+                {
+                    "name": "Members",
+                    "fields": [
+                        {"key": name, "label": f"Field {name}", "type": "string"}
+                        for name in INHERITED_OBJECT_MEMBER_NAMES
+                    ],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 201
+    tid = resp.json()["id"]
+    keys = [f["key"] for f in resp.json()["sections"][0]["fields"]]
+    assert keys == INHERITED_OBJECT_MEMBER_NAMES
+
+    values = {name: f"v-{name}" for name in INHERITED_OBJECT_MEMBER_NAMES}
+    filled = await client.post(
+        "/devices",
+        json={
+            "name": "DEV-Members",
+            "template_id": tid,
+            "topology_type": "PHYSICAL",
+            "field_data": values,
+        },
+    )
+    assert filled.status_code == 201
+    got = await client.get(f"/devices/{filled.json()['id']}")
+    assert got.status_code == 200
+    assert got.json()["field_data"] == values
+
+    empty = await client.post(
+        "/devices",
+        json={
+            "name": "DEV-Members-Empty",
+            "template_id": tid,
+            "topology_type": "PHYSICAL",
+            "field_data": {},
+        },
+    )
+    assert empty.status_code == 201
+    assert empty.json()["field_data"] == {}
+
+
 @pytest.mark.asyncio
 async def test_default_not_overridden(client):
     """Field with default; field_data provides a value; verify user value wins."""

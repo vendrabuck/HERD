@@ -1,6 +1,7 @@
 import type { EdgeLayerType, LayerEdgeData } from "@/types/topology.types";
 import { LAYER_STYLES } from "./layerStyles";
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
+import { ownValue } from "@/lib/ownValue";
 
 export const INVALID_STROKE = "#ef4444";
 const VALID_PATH_STROKE = "#22c55e";
@@ -62,7 +63,7 @@ export interface EdgeStrokeInfo {
  */
 export function resolveEdgeStroke(data: LayerEdgeData | undefined): EdgeStrokeInfo {
   const layer: EdgeLayerType = data?.layer ?? "L2";
-  const baseStroke = (LAYER_STYLES[layer] ?? LAYER_STYLES.L2).stroke;
+  const baseStroke = (ownValue(LAYER_STYLES, layer) ?? LAYER_STYLES.L2).stroke;
 
   if (data?.portsCabled === false) {
     return {
@@ -127,7 +128,7 @@ export interface LayerEdgeLabel {
  */
 export function resolveLayerEdgeLabel(data: LayerEdgeData | undefined): LayerEdgeLabel {
   const layer: EdgeLayerType = data?.layer ?? "L2";
-  const layerStyle = LAYER_STYLES[layer] ?? LAYER_STYLES.L2;
+  const layerStyle = ownValue(LAYER_STYLES, layer) ?? LAYER_STYLES.L2;
   const path = resolveEdgeStroke(data);
   const diffStatus = data?.diffStatus;
   const base = {

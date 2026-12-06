@@ -62,6 +62,7 @@ vi.mock("@/api/ai", () => ({
 
 import { TemplateEditorPage } from "@/pages/TemplateEditorPage";
 import { MemoryDataRouter } from "../dataRouter";
+import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
 function renderEditor() {
   return render(
@@ -659,5 +660,33 @@ describe("TemplateEditorPage icon remove", () => {
       .find((btn) => btn.getAttribute("title") !== "Remove field")!;
     fireEvent.click(iconRemove);
     expect(screen.queryByAltText("Template icon")).not.toBeInTheDocument();
+  });
+});
+
+// Issue #1772: the view mode's Type column shows a type it has no label for as
+// the type itself; a type named like an inherited object member is no
+// different from any other unlisted type.
+describe("TemplateEditorPage view mode, field types named like inherited members", () => {
+  it.each(INHERITED_MEMBER_NAMES)("shows the type %s as itself, as it shows an unlisted type", (name) => {
+    mockUseTemplate.mockReturnValue({
+      data: {
+        ...EXISTING_DEVICE_TEMPLATE,
+        sections: [
+          {
+            name: "General",
+            fields: [
+              { key: "member_field", label: "Member", type: name, required: false },
+              { key: "other_field", label: "Other", type: "unlisted_type", required: false },
+            ],
+          },
+        ],
+      },
+      isLoading: false,
+    });
+    renderEditor();
+    const typeCell = (label: string) =>
+      screen.getByText(label, { exact: true }).nextElementSibling as HTMLElement;
+    expect(typeCell("Other").textContent).toBe("unlisted_type");
+    expect(typeCell("Member").textContent).toBe(name);
   });
 });
