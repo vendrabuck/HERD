@@ -1467,7 +1467,7 @@ the first draft left recovery outside v1 (D4).
   the `OIDC` group holds the twelve settings, `OIDC_CLIENT_SECRET` a secret password
   field; the config service's compose block passes every schema key, the three
   `AI_*` tuning keys it lacked included. One addition beyond the list: the config
-  service now judges the values as auth does, through a standard-library copy,
+  service now judges the values as auth does, through a copy,
   `services/config/app/oidc_rules.py` (OPS-CONFIG-35 in
   `docs/specs/operations-and-observability.md`). In every mode a save and the first-boot
   bootstrap refuse an `AUTH_METHOD` outside the three and the `OIDC_*` values auth's
