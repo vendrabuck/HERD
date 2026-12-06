@@ -253,8 +253,8 @@ describe("ConfirmDialog while the promise onConfirm returned is out", () => {
     confirm.focus();
     fireEvent.click(confirm);
     // Chrome moves focus from a focused control that turns disabled to the
-    // body; jsdom keeps it, so blur() stands in for that.
-    confirm.blur();
+    // body, with a focusout toward nothing; jsdom does the same at its next
+    // rendering update (its focus fixup, on a timer about 16 ms later).
     await waitFor(() => expect(document.activeElement).toBe(dialog));
     // The dialog's keydown handler takes the Escape (its default is
     // cancelled, so the browser does not close the dialog), and refuses it.

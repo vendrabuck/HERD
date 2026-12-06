@@ -430,13 +430,15 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     const create = within(dialog).getByRole("button", { name: "Create" });
     create.focus();
     fireEvent.click(create);
-    const creating = await within(dialog).findByRole("button", { name: "Creating..." });
+    // The same element, disabled: a focused element removed from the dialog
+    // would fire no focusout, and the dialog would not take focus back.
+    expect(await within(dialog).findByRole("button", { name: "Creating..." })).toBe(create);
 
-    // Chrome moves focus from the clicked Create button to the body once it
-    // is disabled; jsdom keeps it there, so blur() stands in for that. The
-    // dialog takes focus back, and Escape then targets it.
-    expect(document.activeElement).toBe(creating);
-    creating.blur();
+    // Chrome moves focus from the focused Create button to the body once it
+    // is disabled, with a focusout toward nothing; jsdom does the same at its
+    // next rendering update (its focus fixup, on a timer about 16 ms later), so
+    // where focus is in between depends on timing (#1790). The dialog takes
+    // focus back, and Escape then targets it.
     await waitFor(() => expect(document.activeElement).toBe(dialog));
     for (let i = 0; i < 3; i += 1) {
       expect(fireEvent.keyDown(document.activeElement as Element, { key: "Escape" })).toBe(false);
