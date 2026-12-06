@@ -44,7 +44,9 @@ function openEditor(stored: Record<string, unknown>, save: () => Response) {
 }
 
 function select(label: string): HTMLSelectElement {
-  return fieldControl(label) as HTMLSelectElement;
+  const control = fieldControl(label);
+  expect(control).toBeInstanceOf(HTMLSelectElement);
+  return control as HTMLSelectElement;
 }
 
 function optionValues(el: HTMLSelectElement): string[] {
