@@ -121,8 +121,11 @@ export function useMarkNotificationRead() {
     mutationFn: markNotificationRead,
     // Whatever the outcome, the list and the unread count are read again: a
     // refusal leaves them as stored, and a failure with no usable answer may
-    // have changed them (INTEG-UI-10).
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+    // have changed them (INTEG-UI-10). Not awaited, so the caller hears the
+    // outcome without waiting for those reads.
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ["notifications"] });
+    },
   });
 }
 
@@ -132,8 +135,11 @@ export function useMarkAllNotificationsRead() {
     mutationFn: markAllNotificationsRead,
     // Whatever the outcome, the list and the unread count are read again: a
     // refusal leaves them as stored, and a failure with no usable answer may
-    // have changed them (INTEG-UI-10).
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+    // have changed them (INTEG-UI-10). Not awaited, so the caller hears the
+    // outcome without waiting for those reads.
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ["notifications"] });
+    },
   });
 }
 
@@ -143,8 +149,11 @@ export function useDeleteNotification() {
     mutationFn: deleteNotification,
     // Whatever the outcome, the list and the unread count are read again: a
     // refusal leaves them as stored, and a failure with no usable answer may
-    // have changed them (INTEG-UI-10).
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+    // have changed them (INTEG-UI-10). Not awaited, so the caller hears the
+    // outcome without waiting for those reads.
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ["notifications"] });
+    },
   });
 }
 

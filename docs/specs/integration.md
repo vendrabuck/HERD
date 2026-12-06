@@ -1197,9 +1197,16 @@ kinds on the Settings page.
   Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`); `frontend/src/api/notifications.ts` (`useUnreadCount`) \
   Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`returns null when not authenticated`, `shows unread badge when count > 0`); `frontend/src/test/api/notifications.test.tsx` (`useUnreadCount is disabled when not authenticated`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_renders_for_admin`)
 - **INTEG-UI-2.** Opening the panel refetches the 20 newest notifications and lists them,
-  or shows `No notifications yet.`; its Settings button goes to `/settings`. \
-  Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`) \
-  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`opens the panel and lists notifications`, `shows empty state when there are no notifications`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_opens_panel`, `test_notifications_settings_link_navigates`)
+  or shows `No notifications yet.` when the read succeeds with none; its Settings button
+  goes to `/settings`. The list goes through `loadState` (issue #1781): while the first
+  read is out the panel shows `Loading notifications...`; a read that fails before any
+  succeeded shows `Could not load notifications.` with the reason and Retry (`LoadError`),
+  never the empty text; a read that fails after rows were shown keeps them, under `Could
+  not refresh notifications.` with the reason and Retry (`LoadErrorNotice`). The badge and
+  Mark all read follow the unread-count read alone: when it fails before any succeeded, no
+  badge shows and Mark all read stays disabled. \
+  Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`, `listState`); `frontend/src/lib/loadState.ts` (`loadState`, `noItems`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
+  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`opens the panel and lists notifications`, `shows empty state when there are no notifications`, `a list read that fails on open (%s, the count read %s) shows the load error with Retry, never the empty text`, `Retry after a failed list read lists the stored notifications`, `an empty list read on open still says No notifications yet., with no load error`, `shows Loading notifications... while the first list read is out, not the empty text`, `%s that fails, followed by a list read that fails, shows both the action's failure and that the list could not be refreshed`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_opens_panel`, `test_notifications_settings_link_navigates`)
 - **INTEG-UI-3.** Each listed notification is a list item holding two sibling buttons,
   never one inside the other: the notification itself and its `Delete notification`
   control, each a separate keyboard stop with its own accessible name; the list query
@@ -1226,7 +1233,9 @@ kinds on the Settings page.
 - **INTEG-UI-10.** A bell action (Delete, marking a notification read by clicking it, Mark
   all read) that the server refuses or that gets no usable answer says so in the open
   panel, in a `role="alert"` line under its header, and the list and the unread count are
-  read again whatever the outcome, so the bell shows what is stored. A refusal (a 4xx
+  read again whatever the outcome, so the bell shows what is stored; the line does not
+  wait for those reads, and when the list read fails, the rows already shown stay under
+  `Could not refresh notifications.` (INTEG-UI-2) beside it. A refusal (a 4xx
   that reaches the bell, or a 503) shows the server's text through `errorDetail`, else
   `Failed to delete notification`, `Failed to mark the notification read`, or `Failed to
   mark all notifications read`; any other failure (no answer, an unreadable one, a 500, a
@@ -1239,9 +1248,15 @@ kinds on the Settings page.
   starts and sets it when it fails, so the line shows the newest failure, an earlier
   action's included when it fails after a later one started; an action the server takes
   shows none. Closing the panel (the bell button, a click outside, Settings) clears it; a
-  failure that lands while the panel is closed shows when it opens again (issue #1781). \
-  Enforced in: `frontend/src/components/NotificationBell.tsx` (`runAction`, `handleItemClick`, `handleDelete`, `handleMarkAllRead`, `togglePanel`, `DELETE_ANSWER_LOST_TEXT`, `MARK_READ_ANSWER_LOST_TEXT`, `MARK_ALL_READ_ANSWER_LOST_TEXT`); `frontend/src/api/notifications.ts` (`useMarkNotificationRead`, `useMarkAllNotificationsRead`, `useDeleteNotification`); `frontend/src/lib/removalOutcome.ts` (`removalFailureText`) \
-  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`%s refused with %s says so in the open bell, reads the list and the count again, and keeps what is stored`, `%s with no usable answer (%s) says it may have happened and shows what is stored after it`, `%s the server takes shows no error and reads the list and the count again`, `the next action clears the shown failure, and its own failure replaces it`, `closing the bell clears the failure, and one that lands while it is closed shows when it opens`, `an earlier action's failure is shown even when a later action started before it failed`)
+  failure that lands while the panel is closed shows when it opens again. A row's Delete
+  ignores a repeat click and reads as disabled (`aria-disabled`) from the moment it is
+  sent: after a delete the server took it stays so until its row leaves the list, so a
+  second click never draws the 404 of a notification already gone, and after a
+  failed one it can be clicked again; the other rows' Deletes stay usable. Mark all read is
+  disabled while its request is out. A repeated mark read can be sent twice and is harmless:
+  the service answers a mark read of a notification already read with 200 (issue #1781). \
+  Enforced in: `frontend/src/components/NotificationBell.tsx` (`runAction`, `handleItemClick`, `handleDelete`, `deletingRef`, `deletingIds`, `handleMarkAllRead`, `togglePanel`, `DELETE_ANSWER_LOST_TEXT`, `MARK_READ_ANSWER_LOST_TEXT`, `MARK_ALL_READ_ANSWER_LOST_TEXT`); `frontend/src/api/notifications.ts` (`useMarkNotificationRead`, `useMarkAllNotificationsRead`, `useDeleteNotification`); `frontend/src/lib/removalOutcome.ts` (`removalFailureText`) \
+  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`%s refused with %s says so in the open bell, reads the list and the count again, and keeps what is stored`, `%s with no usable answer (%s) says it may have happened and shows what is stored after it`, `%s the server takes shows no error and reads the list and the count again`, `the next action clears the shown failure, and its own failure replaces it`, `closing the bell clears the failure, and one that lands while it is closed shows when it opens`, `an earlier action's failure is shown even when a later action started before it failed`, `%s that fails shows its failure while the list read after it is still out`, `%s that fails, followed by a list read that fails, shows both the action's failure and that the list could not be refreshed`, `a double click on one Delete sends one delete, shows no error, and leaves the other rows usable`, `a second click on a Delete the server took, while its row is still drawn, sends nothing and shows no 404`, `a Delete that failed can be clicked again, and the retry is sent`, `a double click on an unread notification is safe: marking a read one again answers 200`, `a double click on Mark all read sends one request: the button is disabled while it is out`)
 
 **Out of scope.** The header layout around the bell (`frontend/src/components/layout/AppLayout.tsx`).
 

@@ -10,6 +10,8 @@ import {
   type Notification,
 } from "@/api/notifications";
 import { removalFailureText } from "@/lib/removalOutcome";
+import { loadState, noItems } from "@/lib/loadState";
+import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the notification may have been deleted. Check the list before trying again.";
@@ -42,7 +44,15 @@ export function NotificationBell() {
   const [actionError, setActionError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const { data: unreadCount = 0 } = useUnreadCount(isAuthenticated);
-  const { data: list, refetch: refetchList } = useNotifications({ limit: 20 }, isAuthenticated);
+  const listQuery = useNotifications({ limit: 20 }, isAuthenticated);
+  const { data: list, refetch: refetchList } = listQuery;
+  const listState = loadState(listQuery, noItems);
+  // The notifications whose Delete is out, or was taken by the server: a
+  // repeat click is ignored and the row's Delete reads as disabled. A taken
+  // delete keeps its id, since its row leaves only with the next list read; a
+  // failed one releases it so it can be tried again.
+  const deletingRef = useRef(new Set<string>());
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
   const markRead = useMarkNotificationRead();
   const markAll = useMarkAllNotificationsRead();
   const del = useDeleteNotification();
@@ -66,12 +76,15 @@ export function NotificationBell() {
   // Every action is awaited through mutateAsync, so each call's own failure
   // is caught (a mutate callback fires only for the latest call on a hook).
   // The hooks read the list and the unread count again whatever the outcome.
+  // It resolves true when the server took the action.
   const runAction = async (request: () => Promise<unknown>, lostText: string, fallback: string) => {
     setActionError(null);
     try {
       await request();
+      return true;
     } catch (err: unknown) {
       setActionError(removalFailureText(err, lostText, fallback));
+      return false;
     }
   };
 
@@ -85,8 +98,19 @@ export function NotificationBell() {
     }
   };
 
-  const handleDelete = (id: string) => {
-    void runAction(() => del.mutateAsync(id), DELETE_ANSWER_LOST_TEXT, "Failed to delete notification");
+  const handleDelete = async (id: string) => {
+    if (deletingRef.current.has(id)) return;
+    deletingRef.current.add(id);
+    setDeletingIds(new Set(deletingRef.current));
+    const taken = await runAction(
+      () => del.mutateAsync(id),
+      DELETE_ANSWER_LOST_TEXT,
+      "Failed to delete notification",
+    );
+    if (!taken) {
+      deletingRef.current.delete(id);
+      setDeletingIds(new Set(deletingRef.current));
+    }
   };
 
   const handleMarkAllRead = () => {
@@ -159,11 +183,27 @@ export function NotificationBell() {
             </p>
           )}
           <div className="max-h-96 overflow-y-auto">
-            {!list || list.items.length === 0 ? (
+            <LoadErrorNotice what="notifications" query={listQuery} isEmpty={noItems} className="m-2" />
+            {listState === "loading" && (
+              <p role="status" className="p-6 text-center text-sm text-gray-500">
+                Loading notifications...
+              </p>
+            )}
+            {listState === "error" && (
+              <LoadError
+                what="notifications"
+                error={listQuery.error}
+                onRetry={() => void listQuery.refetch()}
+                retrying={listQuery.isFetching}
+                className="m-2"
+              />
+            )}
+            {listState === "empty" && (
               <div className="p-6 text-center text-sm text-gray-500">
                 No notifications yet.
               </div>
-            ) : (
+            )}
+            {listState === "loaded" && list && (
               // Each row holds two sibling buttons, never one inside the other
               // (issue #1076): the notification itself (marks it read) and its
               // Delete, so both are separate keyboard stops with their own names.
@@ -190,8 +230,9 @@ export function NotificationBell() {
                     <button
                       type="button"
                       aria-label="Delete notification"
-                      onClick={() => handleDelete(n.id)}
-                      className="text-gray-400 hover:text-red-500 text-sm"
+                      aria-disabled={deletingIds.has(n.id) || undefined}
+                      onClick={() => void handleDelete(n.id)}
+                      className="text-gray-400 hover:text-red-500 text-sm aria-disabled:opacity-40 aria-disabled:hover:text-gray-400"
                     >
                       x
                     </button>

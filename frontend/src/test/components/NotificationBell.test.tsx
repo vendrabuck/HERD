@@ -276,7 +276,7 @@ describe("NotificationBell", () => {
     });
   });
 
-  describe("action failures (issue #1781)", () => {
+  describe("actions and list reads (issue #1781)", () => {
     // The bell with its real hooks and the real API client; only the network
     // answers are scripted. The stored notifications live here, so a failure
     // with no usable answer can still have changed them, as the server may.
@@ -307,6 +307,11 @@ describe("NotificationBell", () => {
     // What the next request of each action gets; the stored list is changed
     // first when `applied` is true.
     let answer: { response: Answer; applied: boolean };
+    // When set, the list or the count read gets this answer instead; a set
+    // gate holds every list read until it opens.
+    let listFailure: Answer | null = null;
+    let countFailure: Answer | null = null;
+    let listGate: Promise<void> | null = null;
 
     let unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
@@ -322,15 +327,21 @@ describe("NotificationBell", () => {
       countReads = 0;
       requests = [];
       answer = { response: ok, applied: true };
+      listFailure = null;
+      countFailure = null;
+      listGate = null;
       unhandled = [];
       process.on("unhandledRejection", onUnhandled);
       server.use(
         http.get(`${LIST_URL}/unread-count`, () => {
           countReads += 1;
+          if (countFailure) return countFailure();
           return HttpResponse.json({ count: stored.filter((n) => !n.read_at).length });
         }),
-        http.get(LIST_URL, () => {
+        http.get(LIST_URL, async () => {
           listReads += 1;
+          if (listGate) await listGate;
+          if (listFailure) return listFailure();
           const unread = stored.filter((n) => !n.read_at).length;
           return HttpResponse.json({ items: stored, total: stored.length, unread });
         }),
@@ -612,6 +623,279 @@ describe("NotificationBell", () => {
         release();
       });
       expect((await screen.findByRole("alert")).textContent).toBe(actions.delete.lost);
+      await noUnhandledRejection();
+    });
+
+    /** A gate that holds the list reads from now until the returned open is called. */
+    function holdListReads(): () => void {
+      let open: () => void = () => {};
+      listGate = new Promise<void>((resolve) => {
+        open = () => {
+          listGate = null;
+          resolve();
+        };
+      });
+      return open;
+    }
+
+    const listReadFailures: Array<[string, Answer, string]> = [
+      ["a 500", () => new HttpResponse("Internal Server Error", { status: 500 }), "The server answered with HTTP 500."],
+      ["a network error", () => HttpResponse.error(), "The server did not answer."],
+    ];
+    const listLoadCases = listReadFailures.flatMap(([label, response, reason]) =>
+      [true, false].map((countAnswers) => [label, countAnswers ? "answered" : "failed", response, reason, countAnswers] as const),
+    );
+
+    it.each(listLoadCases)(
+      "a list read that fails on open (%s, the count read %s) shows the load error with Retry, never the empty text",
+      async (_label, _count, response, reason, countAnswers) => {
+        listFailure = response;
+        if (!countAnswers) countFailure = () => new HttpResponse("Internal Server Error", { status: 500 });
+        render(<NotificationBell />, { wrapper });
+        fireEvent.click(await screen.findByLabelText("Notifications"));
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent(`Could not load notifications. ${reason}`);
+        expect(within(alert).getByRole("button", { name: "Retry loading notifications" })).toBeInTheDocument();
+        expect(screen.queryByText(/No notifications yet/)).not.toBeInTheDocument();
+        expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
+        // The badge and Mark all read follow the count read alone.
+        await waitFor(() => expect(countReads).toBeGreaterThan(0));
+        if (countAnswers) {
+          expect(await screen.findByText("2")).toBeInTheDocument();
+          await waitFor(() => expect(screen.getByRole("button", { name: "Mark all read" })).toBeEnabled());
+        } else {
+          await waitFor(() => expect(screen.getByRole("button", { name: "Mark all read" })).toBeDisabled());
+          expect(screen.queryByText("2")).not.toBeInTheDocument();
+        }
+        await noUnhandledRejection();
+      },
+    );
+
+    it("Retry after a failed list read lists the stored notifications", async () => {
+      listFailure = () => new HttpResponse("Internal Server Error", { status: 500 });
+      render(<NotificationBell />, { wrapper });
+      fireEvent.click(await screen.findByLabelText("Notifications"));
+      const alert = await screen.findByRole("alert");
+      const reads = listReads;
+      listFailure = null;
+      fireEvent.click(within(alert).getByRole("button", { name: "Retry loading notifications" }));
+      expect(await screen.findByText("Reservation confirmed")).toBeInTheDocument();
+      expect(screen.getByText("Reservation ended")).toBeInTheDocument();
+      expect(listReads).toBe(reads + 1);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await noUnhandledRejection();
+    });
+
+    it("an empty list read on open still says No notifications yet., with no load error", async () => {
+      stored = [];
+      render(<NotificationBell />, { wrapper });
+      fireEvent.click(await screen.findByLabelText("Notifications"));
+      expect(await screen.findByText("No notifications yet.")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.queryByText(/Could not/)).not.toBeInTheDocument();
+    });
+
+    it("shows Loading notifications... while the first list read is out, not the empty text", async () => {
+      const open = holdListReads();
+      render(<NotificationBell />, { wrapper });
+      fireEvent.click(await screen.findByLabelText("Notifications"));
+      expect(screen.getByRole("status")).toHaveTextContent("Loading notifications...");
+      expect(screen.queryByText(/No notifications yet/)).not.toBeInTheDocument();
+      await act(async () => {
+        open();
+      });
+      expect(await screen.findByText("Reservation confirmed")).toBeInTheDocument();
+      expect(screen.queryByText("Loading notifications...")).not.toBeInTheDocument();
+    });
+
+    it.each(ACTION_NAMES)(
+      "%s that fails, followed by a list read that fails, shows both the action's failure and that the list could not be refreshed",
+      async (name) => {
+        const action = actions[name];
+        answer = { response: () => new HttpResponse(null, { status: 500 }), applied: false };
+        await openBell();
+        listFailure = () => new HttpResponse("Internal Server Error", { status: 500 });
+        const lists = listReads;
+        action.click();
+        expect((await screen.findByRole("alert")).textContent).toBe(action.lost);
+        await waitFor(() => expect(listReads).toBe(lists + 1));
+        // The rows from the last good read stay, marked as possibly out of date.
+        expect(await screen.findByRole("status")).toHaveTextContent(
+          "Could not refresh notifications. The server answered with HTTP 500.",
+        );
+        expect(screen.getByText("Reservation confirmed")).toBeInTheDocument();
+        expect(screen.getByRole("alert").textContent).toBe(action.lost);
+        await noUnhandledRejection();
+      },
+    );
+
+    it.each(ACTION_NAMES)(
+      "%s that fails shows its failure while the list read after it is still out",
+      async (name) => {
+        const action = actions[name];
+        answer = { response: () => new HttpResponse("Bad Gateway", { status: 502 }), applied: false };
+        await openBell();
+        const [lists, counts] = [listReads, countReads];
+        const open = holdListReads();
+        action.click();
+        expect((await screen.findByRole("alert")).textContent).toBe(action.lost);
+        await waitFor(() => expect(listReads).toBe(lists + 1));
+        // The read is still held: the failure is shown and nothing waits on it.
+        expect(screen.getByRole("button", { name: "Mark all read" })).toBeEnabled();
+        await act(async () => {
+          open();
+        });
+        await waitFor(() => expect(countReads).toBe(counts + 1));
+        expect(listReads).toBe(lists + 1);
+        expect(screen.getByRole("alert").textContent).toBe(action.lost);
+        await noUnhandledRejection();
+      },
+    );
+
+    /** Answers as the service does: 204 for a stored notification, else a 404 with its text. */
+    function serveDeletesAsStored() {
+      server.use(
+        http.delete(`${LIST_URL}/:id`, async ({ params }) => {
+          const id = String(params.id);
+          requests.push(`delete ${id}`);
+          const held = answer;
+          if (held.applied === false) return held.response();
+          if (!stored.some((n) => n.id === id)) {
+            return HttpResponse.json({ detail: NOT_FOUND }, { status: 404 });
+          }
+          await held.response();
+          stored = stored.filter((n) => n.id !== id);
+          return ok();
+        }),
+      );
+    }
+
+    it("a double click on one Delete sends one delete, shows no error, and leaves the other rows usable", async () => {
+      serveDeletesAsStored();
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      answer = {
+        response: async () => {
+          await held;
+          return ok();
+        },
+        applied: true,
+      };
+      await openBell();
+      const remove = within(rowOf("Reservation confirmed")).getByRole("button", { name: "Delete notification" });
+      fireEvent.click(remove);
+      fireEvent.click(remove);
+      await waitFor(() => expect(requests).toEqual([actions.delete.request]));
+      expect(remove).toHaveAttribute("aria-disabled", "true");
+      const other = within(rowOf("Reservation ended")).getByRole("button", { name: "Delete notification" });
+      expect(other).not.toHaveAttribute("aria-disabled");
+
+      // The other row's Delete still works while the first is out.
+      answer = { response: ok, applied: true };
+      fireEvent.click(other);
+      await waitFor(() => expect(screen.queryByText("Reservation ended")).not.toBeInTheDocument());
+      // The first, released: its row leaves, and the bell shows no error.
+      await act(async () => {
+        release();
+      });
+      await waitFor(() => expect(screen.queryByText("Reservation confirmed")).not.toBeInTheDocument());
+      expect(requests).toEqual([actions.delete.request, `delete ${SECOND.id}`]);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await noUnhandledRejection();
+    });
+
+    it("a second click on a Delete the server took, while its row is still drawn, sends nothing and shows no 404", async () => {
+      serveDeletesAsStored();
+      await openBell();
+      const open = holdListReads();
+      const remove = within(rowOf("Reservation confirmed")).getByRole("button", { name: "Delete notification" });
+      fireEvent.click(remove);
+      await waitFor(() => expect(stored.map((n) => n.id)).toEqual([SECOND.id]));
+      // The list read after it is held, so the deleted row is still drawn.
+      await waitFor(() => expect(listReads).toBe(3));
+      expect(screen.getByText("Reservation confirmed")).toBeInTheDocument();
+      expect(remove).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(remove);
+      await act(async () => {
+        open();
+      });
+      await waitFor(() => expect(screen.queryByText("Reservation confirmed")).not.toBeInTheDocument());
+      expect(requests).toEqual([actions.delete.request]);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await noUnhandledRejection();
+    });
+
+    it("a Delete that failed can be clicked again, and the retry is sent", async () => {
+      serveDeletesAsStored();
+      answer = { response: () => new HttpResponse(null, { status: 500 }), applied: false };
+      await openBell();
+      const remove = () =>
+        within(rowOf("Reservation confirmed")).getByRole("button", { name: "Delete notification" });
+      fireEvent.click(remove());
+      expect((await screen.findByRole("alert")).textContent).toBe(actions.delete.lost);
+      await waitFor(() => expect(remove()).not.toHaveAttribute("aria-disabled"));
+      answer = { response: ok, applied: true };
+      fireEvent.click(remove());
+      await waitFor(() => expect(screen.queryByText("Reservation confirmed")).not.toBeInTheDocument());
+      expect(requests).toEqual([actions.delete.request, actions.delete.request]);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await noUnhandledRejection();
+    });
+
+    it("a double click on an unread notification is safe: marking a read one again answers 200", async () => {
+      // As the service does: a mark read of a stored notification answers 200
+      // with it, read or not; only a missing one is a 404.
+      server.use(
+        http.patch(`${LIST_URL}/:id/read`, ({ params }) => {
+          const id = String(params.id);
+          requests.push(`read ${id}`);
+          if (!stored.some((n) => n.id === id)) {
+            return HttpResponse.json({ detail: NOT_FOUND }, { status: 404 });
+          }
+          markRead(id);
+          return HttpResponse.json(stored.find((n) => n.id === id));
+        }),
+      );
+      await openBell();
+      const item = within(rowOf("Reservation confirmed")).getByRole("button", { name: /Reservation confirmed/ });
+      fireEvent.click(item);
+      fireEvent.click(item);
+      await actions["mark read"].applied();
+      expect(requests.length).toBeGreaterThanOrEqual(1);
+      expect(new Set(requests)).toEqual(new Set([actions["mark read"].request]));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await noUnhandledRejection();
+    });
+
+    it("a double click on Mark all read sends one request: the button is disabled while it is out", async () => {
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      server.use(
+        http.post(`${LIST_URL}/read-all`, async () => {
+          requests.push("read-all");
+          await held;
+          const updated = stored.filter((n) => !n.read_at).length;
+          stored.forEach((n) => markRead(n.id));
+          return HttpResponse.json({ updated });
+        }),
+      );
+      await openBell();
+      const button = screen.getByRole("button", { name: "Mark all read" });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      await waitFor(() => expect(requests).toEqual(["read-all"]));
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+      await act(async () => {
+        release();
+      });
+      await actions["mark all read"].applied();
+      expect(requests).toEqual(["read-all"]);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       await noUnhandledRejection();
     });
   });
