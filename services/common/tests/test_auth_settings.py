@@ -6,13 +6,12 @@ records the module's own logger emits, and through what those records do NOT
 carry: the value, or any leading part of it.
 """
 
-import importlib
 import logging
 import warnings
 
 import jwt
 import pytest
-from herd_common import auth_settings
+from herd_common import auth_settings, base_settings, config_loader
 from herd_common.auth_settings import (
     ALGORITHM_REFUSED_MESSAGE,
     MIN_SECRET_KEY_BYTES,
@@ -324,12 +323,9 @@ def test_other_algorithms_are_refused_naming_the_three_allowed(value):
 
 
 def _settings_cls(monkeypatch, tmp_path):
-    """A stand-in for a service's Settings, with no config.json in reach."""
-    monkeypatch.setenv("HERD_CONFIG_FILE", str(tmp_path / "absent-config.json"))
-    from herd_common import base_settings, config_loader
-
-    importlib.reload(config_loader)
-    base_settings = importlib.reload(base_settings)
+    """A stand-in for a service's Settings, with no config.json in reach until
+    `monkeypatch` undoes its changes (#1775)."""
+    monkeypatch.setattr(config_loader, "CONFIG_FILE", str(tmp_path / "absent-config.json"))
 
     class Settings(base_settings.HerdBaseSettings):
         model_config = {"env_file": None}
@@ -355,8 +351,6 @@ def test_settings_refuse_the_placeholder_from_a_saved_config_file(monkeypatch, t
     # environment, so a placeholder there is refused even when env is good.
     config_file = tmp_path / "config.json"
     config_file.write_text('{"AUTH_SECRET_KEY": "<secret key goes here>"}')
-    from herd_common import base_settings, config_loader
-
     # Patched, not reloaded, so the path is restored after the test.
     monkeypatch.setattr(config_loader, "CONFIG_FILE", str(config_file))
 
