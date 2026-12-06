@@ -38,8 +38,9 @@ import logging
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any
 
+from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import JSON, DateTime, Integer, String, Uuid, delete, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -59,6 +60,68 @@ NATS_MSG_ID_HEADER = "Nats-Msg-Id"
 # Payload key the producer stamps with the outbox row id and the consumer keys
 # its idempotency on.
 EVENT_ID_FIELD = "event_id"
+
+# The types of the three relay settings every producing service reads from the
+# same variables (issue #1762): `OUTBOX_BATCH_SIZE`, `OUTBOX_RELAY_TICK_SECONDS`,
+# and `OUTBOX_RETENTION_SECONDS`. Reservations' and execution's Settings declare each
+# with the type below (tests/unit/test_outbox_settings_wiring.py checks every settings
+# class in a service's app/config.py), so a value outside the bound stops both
+# services at startup, and `run_outbox_relay` holds its own arguments to the same
+# types.
+#
+# Batch size: at least 1. A drain of 0 rows publishes nothing and, since 0 rows is a
+# full batch of 0, loops back without waiting; a negative size publishes nothing.
+OutboxBatchSize = Annotated[int, Field(ge=1)]
+# Tick: a finite number of seconds, at least MIN_OUTBOX_RELAY_TICK_SECONDS. A tick of 0
+# or less never waits (and a failed tick never backs off), and a tick close to 0 waits
+# almost nothing. Measured on one development host over 0.5 s against a session that
+# returns no rows: a tick of 1e-9 or 5e-324 drained about 5,300 to 5,700 times and
+# took the whole 0.5 s of CPU, one core, and on Postgres each drain is a claim query;
+# 0.001 drained about 420 times for about 0.05 s of CPU; 0.01, the floor, 49 times for
+# about 0.01 s of CPU; the default 5.0 once. An infinite or NaN tick never wakes the
+# relay on its own again. No upper bound (issue #1763): a very large tick is taken as
+# written, and after a broker outage the relay does not look for the client again until
+# the tick elapses.
+MIN_OUTBOX_RELAY_TICK_SECONDS = 0.01
+OutboxRelayTickSeconds = Annotated[
+    float, Field(ge=MIN_OUTBOX_RELAY_TICK_SECONDS, allow_inf_nan=False)
+]
+# Retention: a finite number of seconds from 0 to MAX_OUTBOX_RETENTION_SECONDS. The
+# prune subtracts it from the current time. The maximum is fixed: the number of seconds
+# from 0001-01-01 to 1970-01-01, so for any current time from the Unix epoch on the
+# cutoff is a date `datetime` can hold. A larger value fails only once it exceeds the
+# seconds since 0001-01-01 at the moment of the prune (about 63.9 billion in 2026, a
+# threshold that grows with the date); the fixed bound is at or below that at any
+# current time from 1970 on. At NaN or infinity every prune pass raises. 0 prunes every
+# published row at the next pass; a negative value would do the same, so it is refused
+# rather than given a second spelling.
+MAX_OUTBOX_RETENTION_SECONDS = 62_135_596_800
+OutboxRetentionSeconds = Annotated[
+    float, Field(ge=0, le=MAX_OUTBOX_RETENTION_SECONDS, allow_inf_nan=False)
+]
+
+_RELAY_ARGUMENT_TYPES: dict[str, TypeAdapter] = {
+    "batch_size": TypeAdapter(OutboxBatchSize),
+    "tick_seconds": TypeAdapter(OutboxRelayTickSeconds),
+    "retention_seconds": TypeAdapter(OutboxRetentionSeconds),
+}
+
+
+def _check_relay_arguments(**arguments: object) -> None:
+    """Raise ValueError naming the first argument outside its type.
+
+    Strict: the relay uses the arguments as given, so a value of another type (text,
+    bytes, None, or a bool for any of them; a float for the batch size) is refused here
+    rather than converted, which would leave the relay holding the unconverted value.
+    An int is taken for the two float types, as strict float validation allows, since
+    the relay's arithmetic treats it the same."""
+    for name, value in arguments.items():
+        try:
+            _RELAY_ARGUMENT_TYPES[name].validate_python(value, strict=True)
+        except ValidationError as exc:
+            reason = exc.errors()[0]["msg"]
+            raise ValueError(f"run_outbox_relay {name}: {reason}") from None
+
 
 # JSONB on Postgres (queryable, compact), plain JSON on the SQLite unit-test
 # backend.
@@ -370,7 +433,18 @@ async def run_outbox_relay(
     which is how the SQLite unit tests exercise the wake path without a real
     Postgres LISTEN connection; when omitted, the relay creates its own
     Event and only a real listener task can ever set it.
+
+    Issue #1762: `batch_size`, `tick_seconds`, and `retention_seconds` are held,
+    strictly, to `OutboxBatchSize`, `OutboxRelayTickSeconds`, and
+    `OutboxRetentionSeconds`, the types the services' Settings declare them with; a
+    value outside its bound, or of another type, raises ValueError naming the argument
+    before the relay starts anything, so a caller that does not go through Settings
+    cannot start a relay with a batch size or a tick the services refuse, or with a
+    retention the prune cannot use.
     """
+    _check_relay_arguments(
+        batch_size=batch_size, tick_seconds=tick_seconds, retention_seconds=retention_seconds
+    )
     wake_provided = wake is not None
     if wake is None:
         wake = asyncio.Event()
@@ -509,7 +583,12 @@ def event_dedupe_key(event_data: dict[str, Any] | None, msg: Any) -> str | None:
 
 
 __all__ = [
+    "MAX_OUTBOX_RETENTION_SECONDS",
+    "MIN_OUTBOX_RELAY_TICK_SECONDS",
+    "OutboxBatchSize",
     "OutboxMixin",
+    "OutboxRelayTickSeconds",
+    "OutboxRetentionSeconds",
     "enqueue_event",
     "outbox_channel",
     "prune_published",
