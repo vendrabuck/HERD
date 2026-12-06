@@ -2,6 +2,7 @@ from typing import Annotated
 
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
+from herd_common.internal_client import UpstreamTimeoutSeconds
 from pydantic import Field, field_validator
 from pydantic_settings import NoDecode
 
@@ -24,7 +25,10 @@ class Settings(HerdBaseSettings):
     # each recreate regardless of this setting.
     nats_stream_max_age_seconds: int = 7 * 24 * 3600
     internal_api_token: str = ""
-    expiration_interval_seconds: int = 60
+    # Sleep between expiration ticks; at least 1, since asyncio.sleep returns at
+    # once for 0 or less and the loop would query the database without pause
+    # (issue #1736). Below 1 stops the service at startup.
+    expiration_interval_seconds: int = Field(default=60, ge=1)
     # Transactional outbox relay (issue #21). The relay drains unpublished outbox
     # rows to JetStream every tick and prunes published rows past the retention
     # window. Defaults match herd_common.outbox.run_outbox_relay.
@@ -40,24 +44,30 @@ class Settings(HerdBaseSettings):
     # emits a reservation.expiring_soon reminder onto HERD_RESERVATIONS. An
     # ACTIVE reservation whose end_time is within this many seconds of now (and
     # still in the future) gets exactly one reminder, deduped via
-    # expiry_reminder_sent_at. 0 disables the reminder.
-    expiry_reminder_lead_seconds: int = 3600
+    # expiry_reminder_sent_at. 0 disables the reminder; a negative value stops
+    # the service at startup (issue #1736).
+    expiry_reminder_lead_seconds: int = Field(default=3600, ge=0)
 
     # Dynamic-resource provisioning backstop (ADR 0004, issue #32). A
     # PENDING_PROVISION reservation carrying dynamic requests that has not
     # received the execution service's provision-result callback within this
     # many seconds is failed by the expiration task, so a lost callback never
-    # strands a reservation. 0 disables the backstop.
-    provision_timeout_seconds: int = 900
+    # strands a reservation. 0 disables the backstop; a negative value stops the
+    # service at startup (issue #1736).
+    provision_timeout_seconds: int = Field(default=900, ge=0)
 
     # Reservation create-time window validation.
     # A start_time earlier than now minus this grace is rejected, so a user
     # cannot book a window that already passed. The grace tolerates clock skew
     # and "start now" requests; the expiration task still activates PENDING
-    # reservations whose start has ticked past.
-    reservation_start_grace_seconds: int = 300
-    # Maximum reservation duration (end_time - start_time). 0 disables the cap.
-    reservation_max_duration_seconds: int = 30 * 24 * 3600
+    # reservations whose start has ticked past. 0 allows no grace at all; a
+    # negative value stops the service at startup (issue #1736), since it would
+    # refuse every start earlier than now plus its absolute value.
+    reservation_start_grace_seconds: int = Field(default=300, ge=0)
+    # Maximum reservation duration (end_time - start_time). 0 disables the cap; a
+    # negative value stops the service at startup (issue #1736), since it would
+    # refuse every window.
+    reservation_max_duration_seconds: int = Field(default=30 * 24 * 3600, ge=0)
     # How far ahead of now a new booking may start (issue #1556), default 365
     # days. A start later than now plus this is rejected on create; exactly the
     # bound passes. 0 disables the bound; a negative or non-integer value stops
@@ -69,16 +79,18 @@ class Settings(HerdBaseSettings):
     # #315). The endpoint has no LIMIT and no pagination, so an unbounded,
     # client-controlled window can load and hold an unbounded result set in
     # memory; a window wider than this is rejected with 422 rather than
-    # silently loading everything. 0 disables the cap.
-    calendar_max_span_days: int = 366
+    # silently loading everything. 0 disables the cap; a negative value stops
+    # the service at startup (issue #1736).
+    calendar_max_span_days: int = Field(default=366, ge=0)
 
     # Maximum span (window_end - window_start) accepted by GET
     # /reports/utilization and /reports/utilization.csv (issue #389, the
     # deferred sibling of #315). The builder has no LIMIT and no pagination,
     # so an unbounded, client-controlled window can load and hold an
     # unbounded result set in memory; a window wider than this is rejected
-    # with 422 rather than silently loading everything. 0 disables the cap.
-    utilization_max_span_days: int = 366
+    # with 422 rather than silently loading everything. 0 disables the cap; a
+    # negative value stops the service at startup (issue #1736).
+    utilization_max_span_days: int = Field(default=366, ge=0)
 
     # Background purpose-classification sweep (issue #646 phase 2, ADR 0013
     # point 8's end-of-reservation pass). Since issue #702 it runs on its own
@@ -89,9 +101,12 @@ class Settings(HerdBaseSettings):
     # tick of that loop picks up to this many eligible rows (
     # purpose_classify_requested_at set, no purpose_suggestion yet, under the
     # attempt cap) per tick, oldest requested first, and calls the AI
-    # orchestrator's internal classify-purpose endpoint for each.
-    purpose_classify_interval_seconds: int = 60
-    purpose_classify_batch_size: int = 20
+    # orchestrator's internal classify-purpose endpoint for each. Both are at
+    # least 1 (issue #1736): an interval below 1 makes the loop run without
+    # pause, and a batch below 1 selects no row (on Postgres a negative LIMIT
+    # fails every tick). Below 1 stops the service at startup.
+    purpose_classify_interval_seconds: int = Field(default=60, ge=1)
+    purpose_classify_batch_size: int = Field(default=20, ge=1)
     # Per-row cap on sweep attempts. A "failed" outcome (a non-transient
     # non-200 status, or an unparseable 200 body) increments this. Issue
     # #706: a "transient" outcome (429/502/503/504, or a transport error
@@ -101,14 +116,19 @@ class Settings(HerdBaseSettings):
     # is per-row evidence, not a provider-wide outage, so it costs this row
     # its own try rather than ending the tick for everyone behind it. A row
     # at the cap is skipped until an admin backfill or a taxonomy/config
-    # change makes it worth retrying by hand; there is no automatic reset.
-    purpose_classify_max_attempts: int = 3
+    # change makes it worth retrying by hand; there is no automatic reset. At
+    # least 1 (issue #1736): a cap below 1 lets no row be tried, so no requested
+    # classification is ever made. Below 1 stops the service at startup.
+    purpose_classify_max_attempts: int = Field(default=3, ge=1)
     # Per-call timeout for the orchestrator's classify-purpose call. Exceeding
     # it raises httpx.TimeoutException, which counts an attempt against the
     # row being classified (see purpose_classify_max_attempts above) and lets
     # the reconciler move on to the next row instead of stalling the whole
-    # queue behind one slow answer.
-    purpose_classify_timeout_seconds: float = 30.0
+    # queue behind one slow answer. A finite number of seconds above zero
+    # (issue #1736): 0 or less would time every call out at once, costing every
+    # row its attempts without a classification. Anything else stops the
+    # service at startup.
+    purpose_classify_timeout_seconds: UpstreamTimeoutSeconds = 30.0
 
     # Lab purpose classification (issue #646 phase 1). The taxonomy is a plain
     # string list validated at write time, not a Postgres enum and not a
