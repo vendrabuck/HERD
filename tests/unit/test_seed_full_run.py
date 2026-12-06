@@ -4,10 +4,11 @@
 population in memory and reports it with every id replaced by a name, so these
 tests compare what two runs CREATED, not the order they created it in:
 
-- the population is the documented one (1,050 seed accounts with 50 admins,
-  1,067 devices plus the three ACL fixtures, the 5,495 L1 and 1,441 L2
-  connections the one-request-per-row seed created, 60 topologies, the five
-  groups and their memberships);
+- the population is the one the serial seed before issue #1307 created (its
+  digest on this fake is pinned) and the documented one (1,050 seed accounts
+  with 50 admins, 1,067 devices plus the three ACL fixtures, the 5,495 L1 and
+  1,441 L2 connections the one-request-per-row seed created, 60 topologies, the
+  five groups and their memberships);
 - the user pool's width does not change it (one worker is the serial path);
 - a second run changes nothing;
 - a run stopped part way and run again ends with the clean run's population;
@@ -23,6 +24,7 @@ the nightly's seed step log does (docs/specs/TESTING.md).
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import threading
@@ -94,6 +96,19 @@ def test_the_full_run_creates_the_documented_population(clean_state):
     ]
     # The ACL fixtures' admin joins no group, so it stays in the default one.
     assert groups["Not Grouped"] == ["user:scadmin"]
+
+
+# The sha256 of `json.dumps(state, sort_keys=True)` for one clean run, as the
+# serial, one-request-per-row seed of main 2fefff6a (before issue #1307) produced it
+# on this same fake. To derive it again after a change to seed_fake_stack.py, run
+# that commit's seedtools (`git archive 2fefff6a seedtools`) against FakeStack and
+# hash its state the same way; never derive it from the seed under test.
+SERIAL_SEED_STATE_SHA256 = "358e01176662c545922a17eff9d14c4849447048fa757251d21dfda21acc5808"
+
+
+def test_the_population_is_the_one_the_serial_seed_created(clean_state):
+    digest = hashlib.sha256(json.dumps(clean_state, sort_keys=True).encode()).hexdigest()
+    assert digest == SERIAL_SEED_STATE_SHA256
 
 
 def test_the_user_pool_width_does_not_change_the_population(monkeypatch, clean_state):
