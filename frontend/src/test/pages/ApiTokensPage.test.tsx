@@ -232,7 +232,8 @@ function summary(shown: HTMLElement): Record<string, string> {
   return facts;
 }
 
-// Hold the next create answer until the returned function is called.
+// Hold every later create answer; the returned function answers the latest
+// request to arrive.
 function holdCreate(): () => Promise<void> {
   let release: () => void = () => {};
   const answer = createAnswer;
@@ -433,13 +434,17 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     fireEvent.click(create);
     // The same element, disabled: a focused element removed from the dialog
     // would fire no focusout, and the dialog would not take focus back.
-    expect(await within(dialog).findByRole("button", { name: "Creating..." })).toBe(create);
+    expect(
+      await within(dialog).findByRole("button", { name: "Creating..." }),
+      "a replaced button would fire no focusout, so focus would not come back",
+    ).toBe(create);
 
     // Chrome moves focus from the focused Create button to the body once it
-    // is disabled, with a focusout toward nothing; jsdom does the same at its
-    // next rendering update (its focus fixup, on a timer about 16 ms later), so
-    // where focus is in between depends on timing (#1790). The dialog takes
-    // focus back, and Escape then targets it.
+    // is disabled, with a focusout toward nothing; jsdom does the same in its
+    // focus fixup, at the next tick of its rendering-update timer (a 1000/60 ms
+    // setInterval that runs while a fixup or an animation frame callback is
+    // pending), so where focus is in between depends on timing (#1790). The
+    // dialog takes focus back, and Escape then targets it.
     await waitFor(() => expect(document.activeElement).toBe(dialog));
     for (let i = 0; i < 3; i += 1) {
       expect(fireEvent.keyDown(document.activeElement as Element, { key: "Escape" })).toBe(false);
@@ -465,6 +470,53 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     await waitFor(() => expect(dialog.open).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Create Token" }));
     expect(await screen.findByRole("dialog", { name: "Create API token" })).toBe(dialog);
+  });
+
+  it("takes focus back from the disabled Create button on every request: a refused one, then a second submit", async () => {
+    // Each request disables the focused Create button, so focus leaves it for
+    // nothing once per request; the dialog must take it back each time, or an
+    // Escape during the second request would target the body.
+    const created = createAnswer;
+    let answered = 0;
+    createAnswer = () => {
+      answered += 1;
+      return answered === 1 ? HttpResponse.json({ detail: "Principal user not found" }, { status: 404 }) : created();
+    };
+    // Every request is held until the test releases it, so the button stays
+    // disabled until the dialog holds focus.
+    const release = holdCreate();
+    renderPage();
+    const dialog = (await openCreate()) as HTMLDialogElement;
+    fillForm(dialog, { name: "second-try", principal: "u-user" });
+    const create = within(dialog).getByRole("button", { name: "Create" });
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      create.focus();
+      expect(document.activeElement).toBe(create);
+      fireEvent.click(create);
+      expect(
+        await within(dialog).findByRole("button", { name: "Creating..." }),
+        "a replaced button would fire no focusout, so focus would not come back",
+      ).toBe(create);
+      await waitFor(() => expect(document.activeElement).toBe(dialog));
+      expect(fireEvent.keyDown(dialog, { key: "Escape" })).toBe(false);
+      expect(dialog.open).toBe(true);
+      // The handler records the request and is held in the same step, so once
+      // it is recorded, release() answers this request and not an earlier one.
+      await waitFor(() => expect(posts).toHaveLength(attempt));
+      await release();
+      if (attempt === 1) {
+        await waitFor(() => expect(toastError).toHaveBeenCalledWith("Principal user not found"));
+        expect(await within(dialog).findByRole("button", { name: "Create" })).toBe(create);
+        expect(screen.getByRole("dialog", { name: "Create API token" })).toBe(dialog);
+      }
+    }
+
+    const shown = await screen.findByRole("dialog", { name: "API token created" });
+    expect(shown).toBe(dialog);
+    expect(within(shown).getByRole("textbox", { name: "API token" })).toHaveValue(SECRET);
+    expect(posts).toHaveLength(2);
+    expect(toastError).toHaveBeenCalledTimes(1);
   });
 
   it("an answer that lands after the page unmounted is reported as created but not shown, never as a success", async () => {
