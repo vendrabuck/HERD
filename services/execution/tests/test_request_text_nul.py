@@ -1,11 +1,16 @@
-"""Every request string the execution service takes is classified, and each one bound
-for a text column refuses a NUL character (issue #1764, CFG-EXEC-14).
+"""Every request string the execution service takes is classified, each one bound
+for a text column refuses a NUL character (issue #1764, CFG-EXEC-14), and each one
+written to a `String(n)` column is bounded by `n` (issue #1803, CFG-EXEC-16).
 
 PostgreSQL refuses a NUL in a bound text value (SQLSTATE 22021), in a write or in a
 WHERE clause; SQLite takes one, so these unit tests pin the refusal at the request.
 `CLASSIFICATION` is the space: the walk over the app's routes
 (`herd_common.column_text.request_text_fields`) must find exactly these leaves, and each
-leaf classified as bound for a text or jsonb column must carry the refusal.
+leaf classified as bound for a text or jsonb column must carry the refusal; a leaf
+written to a column names it (`written_to`), and the check reads the column's length
+from the model. PostgreSQL refuses a value longer than a `varchar(n)` (SQLSTATE 22001)
+where SQLite stores it, so the proof against the real column is
+`test_request_column_bounds_live_pg.py`.
 """
 
 import uuid
@@ -13,24 +18,30 @@ import uuid
 import jwt
 import pytest
 from app.main import app
+from app.models.execution_run import ExecutionRun
+from app.schemas.execution import ManualExecuteRequest
+from fastapi import HTTPException
 from herd_common.column_text import (
+    COMPARED_WITH_TEXT,
     FIXED_SET,
     NOT_STORED,
-    TEXT_COLUMN,
     THROUGH_A_DRIVER,
     classification_problems,
+    column_length,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 
 SECRET_KEY = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 INTERNAL = {"X-Internal-Token": "test-token"}
 
 CLASSIFICATION = {
-    "ManualExecuteRequest.action": (TEXT_COLUMN, "execution_runs.action"),
-    "ManualExecuteRequest.port_a": (TEXT_COLUMN, "execution_runs.port_a"),
-    "ManualExecuteRequest.port_b": (TEXT_COLUMN, "execution_runs.port_b"),
+    "ManualExecuteRequest.action": written_to(ExecutionRun.action),
+    "ManualExecuteRequest.port_a": written_to(ExecutionRun.port_a),
+    "ManualExecuteRequest.port_b": written_to(ExecutionRun.port_b),
     "ManualExecuteRequest.method_kwargs": (
         THROUGH_A_DRIVER,
         "execution_runs.input_params (json), stored masked, and the driver's command "
@@ -39,14 +50,14 @@ CLASSIFICATION = {
     "ValidatePackageRequest.package_b64": (NOT_STORED, "decoded and validated in a sandbox"),
     "ValidatePackageRequest.filename": (NOT_STORED, "its suffix picks the archive format"),
     "ValidatePackageRequest.connection_type": (FIXED_SET, "SUPPORTED_CONNECTION_TYPES"),
-    "GET /runs query status": (TEXT_COLUMN, "compared with execution_runs.status"),
+    "GET /runs query status": (COMPARED_WITH_TEXT, "execution_runs.status"),
     "GET /device-health query last_status": (
-        TEXT_COLUMN,
-        "compared with device_health_status.last_status",
+        COMPARED_WITH_TEXT,
+        "device_health_status.last_status",
     ),
     "GET /drivers/{driver_id}/config-schema query sha256": (
-        TEXT_COLUMN,
-        "compared with driver_cache.sha256",
+        COMPARED_WITH_TEXT,
+        "driver_cache.sha256",
     ),
     "GET /drivers/{driver_id}/config-schema query filename": (
         NOT_STORED,
@@ -150,3 +161,112 @@ async def test_method_kwargs_holding_a_nul_anywhere_is_a_422_before_any_run(
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(path, json=body, headers=headers())
     assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "method_kwargs"))
+
+
+# Length bounds (issue #1803, CFG-EXEC-16) -------------------------------------------
+
+_BOUNDED = {
+    "action": ExecutionRun.action,
+    "port_a": ExecutionRun.port_a,
+    "port_b": ExecutionRun.port_b,
+}
+
+
+def _too_long(field: str, length: int) -> dict:
+    return {
+        "detail": [
+            {
+                "type": "string_too_long",
+                "loc": ["body", field],
+                "msg": f"String should have at most {length} characters",
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize("field", sorted(_BOUNDED))
+def test_a_field_at_its_column_length_passes_and_one_more_is_the_one_item(field):
+    length = column_length(_BOUNDED[field])
+    base = {"device_id": str(uuid.uuid4()), "user_id": str(uuid.uuid4()), "action": "configure"}
+    # Characters, not bytes: a varchar(n) holds n characters of any width.
+    assert getattr(ManualExecuteRequest(**{**base, field: "\U0001d11e" * length}), field) == (
+        "\U0001d11e" * length
+    )
+    with pytest.raises(ValidationError) as exc:
+        ManualExecuteRequest(**{**base, field: "x" * (length + 1)})
+    assert exc.value.errors(include_url=False, include_input=False, include_context=False) == [
+        {
+            "type": "string_too_long",
+            "loc": (field,),
+            "msg": f"String should have at most {length} characters",
+        }
+    ]
+
+
+@pytest.mark.parametrize("field", sorted(_BOUNDED))
+@pytest.mark.parametrize(
+    ("path", "headers"),
+    [("/execute", _admin), ("/execute/internal", lambda: INTERNAL)],
+    ids=["execute", "execute-internal"],
+)
+async def test_an_execute_one_past_a_column_is_a_422_before_any_run(
+    monkeypatch, field, path, headers
+):
+    from app.routers import executions as router
+
+    async def _no_run(*args, **kwargs):
+        raise AssertionError("a refused execute reads no device and writes no run")
+
+    monkeypatch.setattr(router, "fetch_device", _no_run)
+    monkeypatch.setattr(router, "run_driver_action", _no_run)
+    length = column_length(_BOUNDED[field])
+    body = {
+        "device_id": str(uuid.uuid4()),
+        "user_id": str(uuid.uuid4()),
+        "action": "configure",
+        field: "x" * (length + 1),
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(path, json=body, headers=headers())
+    assert (resp.status_code, resp.json()) == (422, _too_long(field, length))
+
+
+@pytest.mark.parametrize(
+    ("path", "headers"),
+    [("/execute", _admin), ("/execute/internal", lambda: INTERNAL)],
+    ids=["execute", "execute-internal"],
+)
+async def test_an_execute_at_each_column_length_reaches_the_run_unchanged(
+    monkeypatch, path, headers
+):
+    from app.routers import executions as router
+
+    seen: dict = {}
+
+    async def _device(device_id):
+        return {"id": str(device_id), "template_id": str(uuid.uuid4())}
+
+    async def _template(template_id):
+        return {"id": str(template_id)}
+
+    async def _run(db, device, template, action, user_id, **kwargs):
+        seen.update(action=action, port_a=kwargs["port_a"], port_b=kwargs["port_b"])
+        raise HTTPException(status_code=418, detail="stop before the run")
+
+    monkeypatch.setattr(router, "fetch_device", _device)
+    monkeypatch.setattr(router, "fetch_template", _template)
+    monkeypatch.setattr(router, "run_driver_action", _run)
+    # The internal route takes only `configure`, so the action at its length goes
+    # through the admin route alone.
+    action = "a" * column_length(ExecutionRun.action) if path == "/execute" else "configure"
+    body = {
+        "device_id": str(uuid.uuid4()),
+        "user_id": str(uuid.uuid4()),
+        "action": action,
+        "port_a": "p" * column_length(ExecutionRun.port_a),
+        "port_b": "q" * column_length(ExecutionRun.port_b),
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(path, json=body, headers=headers())
+    assert resp.status_code == 418, resp.text
+    assert seen == {key: body[key] for key in ("action", "port_a", "port_b")}

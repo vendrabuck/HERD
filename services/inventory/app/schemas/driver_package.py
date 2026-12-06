@@ -2,9 +2,10 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from herd_common.column_text import ColumnText
+from herd_common.column_text import ColumnText, column_text
 from pydantic import BaseModel, ValidationInfo, field_validator
 
+from app.models.driver_package import NAME_MAX_LENGTH
 from app.schemas.explicit_null import refuse_explicit_null
 
 
@@ -27,7 +28,8 @@ class DriverPackageInfo(BaseModel):
 
 
 class DriverUpdate(BaseModel):
-    name: ColumnText | None = None
+    # Written to driver_packages.name, which PostgreSQL holds to its width (INV-DRV-25).
+    name: column_text(NAME_MAX_LENGTH) | None = None
     description: ColumnText | None = None
     connection_type: str | None = None
 

@@ -19,10 +19,11 @@ from app.models.webhook import WebhookSubscription
 from herd_common.column_text import (
     ENCRYPTED_OR_HASHED,
     FIXED_SET,
-    TEXT_COLUMN,
+    FORWARDED_TEXT,
     classification_problems,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -32,15 +33,15 @@ from sqlalchemy.pool import StaticPool
 SECRET = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 
 CLASSIFICATION = {
-    "WebhookCreate.target_url": (TEXT_COLUMN, "webhook_subscriptions.target_url"),
-    "WebhookCreate.description": (TEXT_COLUMN, "webhook_subscriptions.description"),
+    "WebhookCreate.target_url": written_to(WebhookSubscription.target_url),
+    "WebhookCreate.description": written_to(WebhookSubscription.description),
     "WebhookCreate.event_types[]": (FIXED_SET, "KNOWN_EVENT_TYPES"),
     "WebhookCreate.secret": (
         ENCRYPTED_OR_HASHED,
         "the signing key, stored encrypted by the secrets service (INTEG-HOOK-24)",
     ),
     "V1ReservationRequest.purpose": (
-        TEXT_COLUMN,
+        FORWARDED_TEXT,
         "forwarded to reservations, which writes reservations.purpose",
     ),
     "V1ReservationRequest.purpose_category": (

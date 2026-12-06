@@ -17,17 +17,19 @@ import jwt
 import pytest
 from app import config as config_module
 from app.main import app
+from app.models.recipe_draft import RecipeDraft
 from app.services.ai_client import get_ai_client
 from herd_common.column_text import (
     CANVAS,
     FILE,
+    FORWARDED_TEXT,
     JSONB_COLUMN,
     NOT_STORED,
-    TEXT_COLUMN,
     THROUGH_A_DRIVER,
     classification_problems,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from httpx import ASGITransport, AsyncClient
 
@@ -40,11 +42,11 @@ CLASSIFICATION = {
         JSONB_COLUMN,
         "assistant_messages.content_blocks, the conversation's turns",
     ),
-    "DraftRequest.prompt": (TEXT_COLUMN, "recipe_drafts.prompt"),
-    "DraftRequest.hypervisor_type": (TEXT_COLUMN, "recipe_drafts.hypervisor_type"),
+    "DraftRequest.prompt": written_to(RecipeDraft.prompt),
+    "DraftRequest.hypervisor_type": written_to(RecipeDraft.hypervisor_type),
     "RefineRequest.feedback": _TO_THE_MODEL,
-    "CommitRequest.topology_name": (TEXT_COLUMN, "forwarded to cabling, topologies.name"),
-    "CommitRequest.purpose": (TEXT_COLUMN, "forwarded to reservations, reservations.purpose"),
+    "CommitRequest.topology_name": (FORWARDED_TEXT, "to cabling, topologies.name"),
+    "CommitRequest.purpose": (FORWARDED_TEXT, "to reservations, reservations.purpose"),
     "CommitDevice.role": _CANVAS,
     "CommitDevice.device_id": _CANVAS,
     "CommitDevice.position{key}": _CANVAS,

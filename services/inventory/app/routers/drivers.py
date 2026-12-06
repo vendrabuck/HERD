@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
-from herd_common.column_text import ColumnText
+from herd_common.column_text import ColumnText, column_text
 from herd_common.device_config import CONFIG_SCHEMAS
 from herd_common.internal_auth import internal_token_matches
 from herd_common.validation_errors import extends_body_limit
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.dependencies.auth import get_current_user_payload, require_admin
+from app.models.driver_package import FILENAME_MAX_LENGTH, NAME_MAX_LENGTH
 from app.schemas.driver_package import DriverPackageInfo, DriverUpdate, PaginatedDriverResponse
 from app.services.driver_service import (
     create_driver,
@@ -28,6 +29,21 @@ from app.services.published_schema import published_schema_for_driver
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["drivers"])
+
+# The 422 detail of an uploaded driver's file name longer than its column (INV-DRV-25).
+FILENAME_TOO_LONG_DETAIL = f"Invalid file name: at most {FILENAME_MAX_LENGTH} characters"
+
+
+def _bounded_filename(file: UploadFile) -> str:
+    """The upload's file name, or the 422 when it is longer than
+    `driver_packages.filename` holds (#1803). PostgreSQL refuses a longer value at the
+    commit (SQLSTATE 22001), after the archive is already stored; refused here, before
+    the archive is read, nothing is stored or written. The name's other rules are
+    `_validate_filename`'s."""
+    filename = file.filename or "driver.zip"
+    if len(filename) > FILENAME_MAX_LENGTH:
+        raise HTTPException(status_code=422, detail=FILENAME_TOO_LONG_DETAIL)
+    return filename
 
 
 @router.get("/drivers", response_model=PaginatedDriverResponse)
@@ -97,20 +113,21 @@ async def get_driver_config_schema_proxy(
 @extends_body_limit(lambda: settings.driver_max_size_bytes)
 async def create_new_driver(
     file: UploadFile,
-    name: Annotated[ColumnText, Form()],
+    name: Annotated[column_text(NAME_MAX_LENGTH), Form()],
     description: Annotated[ColumnText | None, Form()] = None,
     connection_type: str = Form(...),
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(require_admin),
 ):
     """Upload a new driver package. Admin only."""
+    filename = _bounded_filename(file)
     file_data = await file.read()
     package = await create_driver(
         db,
         name,
         description,
         connection_type,
-        file.filename or "driver.zip",
+        filename,
         file_data,
         user.get("username", "unknown"),
         settings.driver_max_size_bytes,
@@ -157,11 +174,12 @@ async def replace_driver_file_endpoint(
     user: dict = Depends(require_admin),
 ):
     """Replace a driver package file. Admin only."""
+    filename = _bounded_filename(file)
     file_data = await file.read()
     package = await replace_driver_file(
         db,
         driver_id,
-        file.filename or "driver.zip",
+        filename,
         file_data,
         user.get("username", "unknown"),
         settings.driver_max_size_bytes,

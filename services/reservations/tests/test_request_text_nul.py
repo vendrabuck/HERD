@@ -16,12 +16,13 @@ from app.main import app
 from app.models.reservation import Reservation
 from herd_common.column_text import (
     CANVAS,
+    COMPARED_WITH_TEXT,
     FIXED_SET,
     NOT_STORED,
-    TEXT_COLUMN,
     classification_problems,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from sqlalchemy import select
 
@@ -30,9 +31,9 @@ from tests._harness import TestSessionLocal
 _CANVAS = (CANVAS, "forwarded to cabling, whose canvas check judges it (TOPO-SHAPE)")
 _CATEGORY = (FIXED_SET, "the configured taxonomy, checked before any write or query")
 CLASSIFICATION = {
-    "ReservationCreate.purpose": (TEXT_COLUMN, "reservations.purpose"),
+    "ReservationCreate.purpose": written_to(Reservation.purpose),
     "ReservationCreate.purpose_category": _CATEGORY,
-    "ReservationUpdate.purpose": (TEXT_COLUMN, "reservations.purpose"),
+    "ReservationUpdate.purpose": written_to(Reservation.purpose),
     "PurposeCategoryUpdate.purpose_category": _CATEGORY,
     "PurposeReviewAcceptBody.purpose_category": _CATEGORY,
     "ProvisionResultRequest.error": (NOT_STORED, "only its class name is logged"),
@@ -40,10 +41,10 @@ CLASSIFICATION = {
     "ForkCanvasBody.canvas_data{value}": _CANVAS,
     "ForkSaveBody.canvas_data{key}": _CANVAS,
     "ForkSaveBody.canvas_data{value}": _CANVAS,
-    "GET / query search": (TEXT_COLUMN, "matched against reservations.purpose"),
+    "GET / query search": (COMPARED_WITH_TEXT, "matched against reservations.purpose"),
     "GET / query purpose_category": _CATEGORY,
     "GET /admin/purpose-review query category": (
-        TEXT_COLUMN,
+        COMPARED_WITH_TEXT,
         "compared with the suggestion's top_category, read as text",
     ),
     "GET /reports/utilization.csv query section": (FIXED_SET, "the section pattern"),

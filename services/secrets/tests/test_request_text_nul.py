@@ -20,10 +20,10 @@ from app.services.keyring import bootstrap_keyring
 from herd_common.column_text import (
     ENCRYPTED_OR_HASHED,
     OWN_RULE,
-    TEXT_COLUMN,
     classification_problems,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
@@ -33,18 +33,22 @@ from sqlalchemy.pool import StaticPool
 SECRET_KEY = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 TOKEN = {"X-Internal-Token": "test-token"}
 
-_NAME = (OWN_RULE, "name_problem refuses every control character, NUL included (OPS-SECRET-1)")
+_NAME = written_to(
+    Secret.name,
+    kind=OWN_RULE,
+    note="name_problem refuses every control character, NUL included (OPS-SECRET-1)",
+)
 _DATA = (ENCRYPTED_OR_HASHED, "encrypted into secrets.ciphertext (bytea)")
 CLASSIFICATION = {
     "SecretCreate.name": _NAME,
-    "SecretCreate.description": (TEXT_COLUMN, "secrets.description"),
+    "SecretCreate.description": written_to(Secret.description),
     "SecretCreate.data{key}": _DATA,
     "SecretCreate.data{value}": _DATA,
-    "SecretUpdate.description": (TEXT_COLUMN, "secrets.description"),
+    "SecretUpdate.description": written_to(Secret.description),
     "SecretUpdate.data{key}": _DATA,
     "SecretUpdate.data{value}": _DATA,
     "InternalSecretCreate.name": _NAME,
-    "InternalSecretCreate.description": (TEXT_COLUMN, "secrets.description"),
+    "InternalSecretCreate.description": written_to(Secret.description),
     "InternalSecretCreate.data{key}": _DATA,
     "InternalSecretCreate.data{value}": _DATA,
     "GET /internal/secrets/by-name/{name}/value path name": (

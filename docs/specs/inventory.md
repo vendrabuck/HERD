@@ -194,9 +194,9 @@ in the same order (INV-STATUS-11).
 | GET | `/drivers` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}/download` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-2, INV-DRV-17 |
-| POST | `/drivers` (multipart) | admin | 201 | INV-AUTH-2, INV-DRV-3 to INV-DRV-9, INV-DRV-20 |
-| PUT | `/drivers/{id}` | admin | 200 | INV-AUTH-2, INV-DRV-10, INV-DRV-11, INV-COL-5 |
-| PUT | `/drivers/{id}/file` (multipart) | admin | 200 | INV-AUTH-2, INV-DRV-3, INV-DRV-4, INV-DRV-12, INV-DRV-18, INV-DRV-20 |
+| POST | `/drivers` (multipart) | admin | 201 | INV-AUTH-2, INV-DRV-3 to INV-DRV-9, INV-DRV-20, INV-DRV-25 |
+| PUT | `/drivers/{id}` | admin | 200 | INV-AUTH-2, INV-DRV-10, INV-DRV-11, INV-DRV-25, INV-COL-5 |
+| PUT | `/drivers/{id}/file` (multipart) | admin | 200 | INV-AUTH-2, INV-DRV-3, INV-DRV-4, INV-DRV-12, INV-DRV-18, INV-DRV-20, INV-DRV-25 |
 | DELETE | `/drivers/{id}` | admin | 204 | INV-AUTH-2, INV-DRV-13 |
 | GET | `/drivers/{id}/config-schema` | any signed-in user | 200 | none here; belongs to `device-configuration.md` |
 | GET | `/hypervisors` | admin | 200 | INV-HYP-1, INV-HYP-13 |
@@ -1214,6 +1214,20 @@ download, delete); routes under `/drivers`. The package format is in
   used to be ignored, so a description could not be cleared). \
   Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`); `services/inventory/app/routers/drivers.py` (`update_driver_metadata`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`, `test_update_driver_explicit_null_description_clears_it`, `test_update_driver_omitted_description_is_kept`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
+- **INV-DRV-25.** A driver's `name` is at most 255 characters on an upload (a form
+  field) and on a metadata update, and an uploaded file name is at most 255 on an
+  upload and on a file replacement: the name is written to `driver_packages.name` and
+  the file name to `filename` (both `varchar(255)`) and, as `<driver id>/<file name>`,
+  to `storage_key` (`varchar(512)`, which holds 37 characters more than any file name
+  taken), and PostgreSQL holds each to its width (SQLSTATE 22001). A longer name
+  answers 422 with one item `{"type": "string_too_long", "loc": ["body", "name"],
+  "msg": "String should have at most 255 characters"}`, and a longer file name 422
+  `Invalid file name: at most 255 characters`, checked before the archive is read, so
+  nothing is stored, written, or replaced; before issue #1803 such an upload stored the
+  archive, met the refusal at the commit, and answered 500 with the archive left in the
+  store. A value of exactly 255 characters is taken. \
+  Enforced in: `services/inventory/app/routers/drivers.py` (`create_new_driver`, `replace_driver_file_endpoint`, `_bounded_filename`, `FILENAME_TOO_LONG_DETAIL`); `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/models/driver_package.py` (`NAME_MAX_LENGTH`, `FILENAME_MAX_LENGTH`, `STORAGE_KEY_MAX_LENGTH`); `services/common/herd_common/column_text.py` (`column_text`, `written_to`, `classification_problems`) \
+  Pinned by: `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_driver_update_name_at_its_column_length_passes_and_one_more_is_refused`, `test_a_driver_upload_whose_name_is_one_past_its_column_is_a_422_and_stores_nothing`, `test_a_driver_rename_one_past_its_column_is_a_422`, `test_a_driver_file_name_one_past_its_column_is_a_422_and_stores_nothing`, `test_a_driver_whose_name_and_file_name_are_at_their_column_lengths_is_stored`, `test_the_file_name_bound_leaves_room_for_the_storage_key`); `services/inventory/tests/test_driver_bounds_live_pg.py` (`test_a_driver_name_or_file_name_one_past_its_column_is_a_422_with_no_statement`, `test_postgres_takes_a_package_at_the_column_length_and_refuses_one_more`)
 - **INV-DRV-24.** An upload leaves the package's `modified_by` null; a metadata update
   records the caller's id as `modified_by`, and an update that changes a stored value
   advances `updated_at`. \
@@ -2009,9 +2023,13 @@ update routes of section 5, `POST /devices/internal`, and both importers.
   schemas above, or a `String(n)` column of their tables, is neither bounded by these
   rules nor named exempt with its reason: the bulk port index and count, the
   template type (a three-value literal), and the device audit names, which come from
-  the caller's token. \
-  Enforced in: `services/inventory/tests/test_column_bounds.py` (`_EXEMPT_FIELDS`, `_EXEMPT_COLUMNS`) \
-  Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_every_field_of_the_covered_schemas_is_in_the_table_or_exempt`, `test_every_string_column_of_the_covered_tables_is_bounded_or_exempt`)
+  the caller's token. The check reads each string field's column from inventory's
+  request-text classification (`test_request_text_nul.py`, `written_to`), where the
+  column is named once; that classification's shared check holds every inventory
+  request string written to a `String(n)` column, these schemas' and every other
+  route's (driver packages, INV-DRV-25), to at most `n` (issue #1803). \
+  Enforced in: `services/inventory/tests/test_column_bounds.py` (`_EXEMPT_FIELDS`, `_EXEMPT_COLUMNS`, `_PRODUCT_BOUNDS`, `_written_fields`); `services/inventory/tests/test_request_text_nul.py` (`CLASSIFICATION`) \
+  Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_every_field_of_the_covered_schemas_is_in_the_table_or_exempt`, `test_every_string_column_of_the_covered_tables_is_bounded_or_exempt`, `test_the_tables_read_from_the_classification_cover_every_covered_schema`); `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`)
 - **INV-COL-5.** An update body that sends an explicit null for a field whose column is
   NOT NULL answers 422 `<field> cannot be null; omit the field to leave it unchanged`
   naming the field, before any database or other service is asked, on every update
@@ -2088,7 +2106,7 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
 | 409 | `Cannot delete hypervisor: templates still reference it` | hypervisor delete while referenced | INV-HYP-7 |
 | 409 | `Device group '<name>' already exists` | duplicate group name | INV-GRP-2 |
-| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3 |
+| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3, INV-DRV-25 |
 | 422 | `Devices not found: <ids>` | group bulk add naming a device that does not exist | INV-GRP-7 |
 | 422 | `Template not found`, `Template is not a device template`, `Template is not a port template`, `Template is not a dynamic template` | device, port, or dynamic-instance create from the wrong template | INV-DEV-2, INV-PORT-3, INV-DYN-1 |
 | 422 | `Template '<name>' has unknown hardware identity. ...` | device create from a template whose vendor or model is `unknown` | INV-DEV-3 |
@@ -2096,7 +2114,7 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `Dynamic templates require a Hypervisor-type driver` or `Device templates cannot use a Hypervisor-type driver` | template driver of the wrong connection type, on create or update | INV-TPL-13, INV-TPL-16 |
 | 422 | `Device templates must have a driver`, `Dynamic templates must have a driver`, `Dynamic templates must have a hypervisor`, `hypervisor_id is only valid on dynamic templates`, `driver_id is only valid on device or dynamic templates` | a template update whose merged driver or hypervisor breaks the create-time rules | INV-TPL-16 |
 | 422 | `Referenced hypervisor or driver does not exist` | template create or update with an unknown driver or hypervisor id | INV-TPL-14 |
-| 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `Invalid file name: a NUL character is not allowed`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10 |
+| 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `Invalid file name: a NUL character is not allowed`, `Invalid file name: at most 255 characters`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10, INV-DRV-25 |
 | 422 | `driver_metadata.json is larger than 1048576 bytes; nothing was stored`, `Driver package has a tar header record over 1048576 bytes (a pax extended header or GNU long name); nothing was stored` | driver upload or file replace whose metadata entry or tar header record is over 1 MiB | INV-DRV-7 |
 | 422 | `Secret does not exist` | hypervisor with an unknown secret | INV-HYP-3, INV-HYP-6 |
 | 422 | `Secret is managed by a service and cannot be used as a hypervisor credential` | hypervisor with a secret a service manages, or an update that changes the endpoint or the type of a hypervisor whose stored secret a service manages | INV-HYP-17, INV-HYP-6 |

@@ -24,23 +24,34 @@ from herd_common.column_text import (
     ENCRYPTED_OR_HASHED,
     NOT_STORED,
     OWN_RULE,
-    TEXT_COLUMN,
     classification_problems,
+    column_length,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import event, func, select
 
 from tests._harness import TestSessionLocal, engine, mock_user
 
 _HASHED = (ENCRYPTED_OR_HASHED, "hashed before it is looked up (hash_token)")
-_IDENTITY_KEY = (OWN_RULE, "identity_key_part_ok refuses every control character")
-_EMAIL = (OWN_RULE, "EmailStr refuses U+0000")
+_IDENTITY_KEY = (
+    OWN_RULE,
+    "identity_key_part_ok refuses every control character and holds a subject to "
+    "SUBJECT_MAX_LENGTH, federated_identities.subject's width (IAM-OIDC-32)",
+)
+# EmailStr is a type the walk reads no bound on: email-validator holds an address to
+# 254 characters, within users.email and contact_email (varchar(255)), which
+# `test_an_email_field_is_held_within_its_column` pins.
+_EMAIL = (OWN_RULE, "EmailStr refuses U+0000 and an address past 254 characters")
 CLASSIFICATION = {
     "RegisterRequest.email": _EMAIL,
-    "RegisterRequest.username": (OWN_RULE, "the username pattern takes no NUL"),
+    "RegisterRequest.username": written_to(
+        User.username, kind=OWN_RULE, note="the username pattern takes no NUL"
+    ),
     "RegisterRequest.password": (OWN_RULE, "validate_password refuses a NUL (IAM-HASH-3)"),
-    "RegisterRequest.full_name": (TEXT_COLUMN, "users.full_name"),
+    "RegisterRequest.full_name": written_to(User.full_name),
     "LoginRequest.email": (
         OWN_RULE,
         "get_user_by_email reads nothing for a NUL, so the login is the 401 (IAM-LOGIN-5)",
@@ -49,15 +60,17 @@ CLASSIFICATION = {
     "RefreshRequest.refresh_token": _HASHED,
     "LogoutRequest.refresh_token": _HASHED,
     "ExchangeTokenRequest.token": _HASHED,
-    "CreateApiTokenRequest.name": (TEXT_COLUMN, "api_tokens.name"),
-    "ProfileUpdateRequest.full_name": (TEXT_COLUMN, "users.full_name"),
+    "CreateApiTokenRequest.name": written_to(ApiToken.name),
+    "ProfileUpdateRequest.full_name": written_to(User.full_name),
     "ProfileUpdateRequest.contact_email": _EMAIL,
-    "ProfileUpdateRequest.phone": (OWN_RULE, "PHONE_PATTERN takes no NUL"),
-    "GroupCreateRequest.name": (TEXT_COLUMN, "user_groups.name"),
-    "GroupCreateRequest.description": (TEXT_COLUMN, "user_groups.description"),
-    "GroupUpdateRequest.name": (TEXT_COLUMN, "user_groups.name"),
-    "GroupUpdateRequest.description": (TEXT_COLUMN, "user_groups.description"),
-    "MappingCreateRequest.group_dn": (TEXT_COLUMN, "ldap_group_mappings.group_dn"),
+    "ProfileUpdateRequest.phone": written_to(
+        User.phone, kind=OWN_RULE, note="PHONE_PATTERN takes no NUL"
+    ),
+    "GroupCreateRequest.name": written_to(UserGroup.name),
+    "GroupCreateRequest.description": written_to(UserGroup.description),
+    "GroupUpdateRequest.name": written_to(UserGroup.name),
+    "GroupUpdateRequest.description": written_to(UserGroup.description),
+    "MappingCreateRequest.group_dn": written_to(LdapGroupMapping.group_dn),
     "FederatedIdentityLinkRequest.issuer": _IDENTITY_KEY,
     "FederatedIdentityLinkRequest.subject": _IDENTITY_KEY,
     "IssuerRewriteRequest.old_issuer": _IDENTITY_KEY,
@@ -72,6 +85,20 @@ CLASSIFICATION = {
 
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+@pytest.mark.parametrize("column", [User.email, User.contact_email], ids=str)
+def test_an_email_field_is_held_within_its_column(column):
+    """The walk reads no bound on `EmailStr`; email-validator's own bound of 254
+    characters is what keeps an address within its column (#1803)."""
+    longest = 254
+    assert longest <= column_length(column)
+    domain = ".".join(["d" * 60] * 4)
+    address = "a" * (longest - len(domain) - 1) + "@" + domain
+    assert len(TypeAdapter(EmailStr).validate_python(address)) == longest
+    with pytest.raises(ValidationError) as exc:
+        TypeAdapter(EmailStr).validate_python("a" + address)
+    assert "The email address is too long" in str(exc.value)
 
 
 NUL_TEXT = ["\x00", "lab\x00", "\x00lab"]

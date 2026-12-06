@@ -16,8 +16,8 @@ from app.main import app
 from app.routers.grants import bearer_scheme, get_current_user_payload, require_admin
 from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.column_text import (
+    COMPARED_WITH_TEXT,
     FIXED_SET,
-    TEXT_COLUMN,
     classification_problems,
     nul_text_refusal,
     request_text_fields,
@@ -33,12 +33,12 @@ CLASSIFICATION = {
     "CheckRequest.permission": _PERMISSION,
     "BatchCheckRequest.resource_type": _RESOURCE_TYPE,
     "BatchCheckRequest.permission": _PERMISSION,
-    "GET /grants query resource_type": (TEXT_COLUMN, "compared with resource_grants.resource_type"),
+    "GET /grants query resource_type": (COMPARED_WITH_TEXT, "resource_grants.resource_type"),
     "GET /resources query resource_type": (
-        TEXT_COLUMN,
-        "compared with resource_grants.resource_type",
+        COMPARED_WITH_TEXT,
+        "resource_grants.resource_type",
     ),
-    "GET /resources query permission": (TEXT_COLUMN, "compared with resource_grants.permission"),
+    "GET /resources query permission": (COMPARED_WITH_TEXT, "resource_grants.permission"),
 }
 
 

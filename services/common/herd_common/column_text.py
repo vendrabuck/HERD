@@ -1,4 +1,6 @@
-"""The ONE refusal of a NUL character in request text bound for PostgreSQL (#1764).
+"""The ONE refusal of a NUL character in request text bound for PostgreSQL (#1764), and
+the check that a request string written to a `varchar(n)` column is bounded by it
+(#1803).
 
 PostgreSQL refuses a NUL character (U+0000) in a bound `text` or `varchar` value
 (SQLSTATE 22021, `CharacterNotInRepertoireError` under asyncpg) and in a `jsonb` value
@@ -18,6 +20,10 @@ one 422 item located at the field, of type `text_holds_nul` with the message
   Query()`, `= Query("abc")`, `= Path()`, `= Form()`, `= Body(embed=True)`), required
   or not, and keeps it for `ColumnText | None = Query(None)` and a bare
   `name: ColumnText`.
+- `column_text(n)`: `ColumnText` of at most `n` characters, for a string written to a
+  `String(n)` column. PostgreSQL refuses a longer value (SQLSTATE 22001,
+  `StringDataRightTruncationError`) and SQLite stores it, so without the bound the
+  write answers 500 and only the live database shows it.
 - `refuse_nul_deep`: the validator for a value written to a `jsonb` column, or handed
   to a driver that writes what it makes of it to a text column (a dict or list of any
   depth); it refuses a NUL in any string it holds, keys included. A `json` column
@@ -25,11 +31,14 @@ one 422 item located at the field, of type `text_holds_nul` with the message
 
 `request_text_fields(app)` walks every route's request bodies, query parameters, and
 path parameters, through every dependency, and returns each string leaf, with whether
-one of these refusals guards it; each service's `test_request_text_nul.py` holds the
-classification of its leaves as data and fails, through `classification_problems`, on
-a leaf it does not list and on a leaf of a class that must refuse that no refusal
-guards (docs/specs/CONVENTIONS.md, shared helpers). Those tests compare the body of a
-refused request with `nul_text_refusal(*loc)`.
+one of these refusals guards it and the length bound pydantic holds it to; each
+service's `test_request_text_nul.py` holds the classification of its leaves as data
+and fails, through `classification_problems`, on a leaf it does not list, on a leaf
+of a class that must refuse that no refusal guards, on a leaf classified as written to
+a text column that names no column (`written_to(Model.column)`), and on a leaf written
+to a `String(n)` column whose bound is missing or larger than `n`
+(docs/specs/CONVENTIONS.md, shared helpers). Those tests compare the body of a refused
+request with `nul_text_refusal(*loc)`.
 """
 
 from __future__ import annotations
@@ -46,7 +55,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 
 import pydantic
-from pydantic import AfterValidator, BaseModel
+from pydantic import AfterValidator, BaseModel, Field
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticCustomError
 
@@ -111,6 +120,18 @@ def refuse_nul_deep(value: Any) -> Any:
 ColumnText = Annotated[str, AfterValidator(refuse_nul)]
 
 
+def column_text(max_length: int) -> Any:
+    """`ColumnText` of at most `max_length` characters, for a string written to a
+    `String(max_length)` column (#1803): a longer value is one 422 item of type
+    `string_too_long`, `String should have at most {max_length} characters`. The bound
+    sits inside the type, before the NUL refusal; `ColumnText | None =
+    Field(max_length=n)` bounds the same characters but answers `too_long`, `Value
+    should have at most n items after validation, not m`, because pydantic applies a
+    bound outside a validator to the validated value. Python's `len` counts code
+    points, the characters PostgreSQL counts for a `varchar(n)` in a UTF-8 database."""
+    return Annotated[str, Field(max_length=max_length), AfterValidator(refuse_nul)]
+
+
 @dataclass(frozen=True)
 class TextField:
     """One string leaf of a request.
@@ -123,13 +144,16 @@ class TextField:
     at any depth (`Any`, `object`, a bare `dict` or `list`), and `other` for a type the
     walk does not know (an `UploadFile`, an `EmailStr`). `refused` is True when a
     refusal guards the leaf (on the leaf itself or on a container above it). `routes`
-    lists each route (`METHOD /path`) that reaches it.
+    lists each route (`METHOD /path`) that reaches it. `max_length` is the most
+    characters a `str` leaf takes, as pydantic enforces it (see `request_text_fields`),
+    and None when nothing bounds it or the leaf is no `str`.
     """
 
     key: str
     kind: str
     refused: bool
     routes: tuple[str, ...]
+    max_length: int | None = None
 
 
 _SCALARS_WITHOUT_TEXT = (bool, int, float, bytes, enum.Enum)
@@ -185,22 +209,51 @@ def _metadata_refuses(metadata: Iterable[Any], annotated: Any, refusers: _Refuse
     return False
 
 
+def _metadata_max_length(metadata: Iterable[Any]) -> int | None:
+    """The length bound an item of `metadata` sets, the last one that sets one:
+    `Field(max_length=n)`, `Query(max_length=n)` (and the other parameter functions),
+    which hold it as `annotated_types.MaxLen(n)` in their own metadata, and any item
+    with an integer `max_length` (`MaxLen(n)`, `Len(..., n)`,
+    `StringConstraints(max_length=n)`). Pydantic applies the items in order, so a
+    later one overrides an earlier one."""
+    found: int | None = None
+    for item in metadata:
+        if isinstance(item, FieldInfo):
+            inner = _metadata_max_length(item.metadata)
+        else:
+            inner = getattr(item, "max_length", None)
+        if isinstance(inner, int) and not isinstance(inner, bool):
+            found = inner
+    return found
+
+
+# What the walk records of a leaf: (kind, refused, max_length).
+_Leaf = tuple[str, bool, int | None]
+
+
 def _walk(
     annotation: Any,
     key: str,
     refused: bool,
     refusers: _Refusers,
-    found: dict[str, tuple[str, bool]],
+    found: dict[str, _Leaf],
     seen_models: set[type],
+    bound: int | None = None,
 ) -> None:
+    # `bound` is the length bound an `Annotated` above this annotation sets, carried
+    # through unions and type aliases only: pydantic applies a bound on `str | None` to
+    # the `str`, and a bound on a container to its own length, never to its elements.
     origin = typing.get_origin(annotation)
     args = typing.get_args(annotation)
     if origin is Annotated:
         meta_refuses = _metadata_refuses(annotation.__metadata__, args[0], refusers)
-        _walk(args[0], key, refused or meta_refuses, refusers, found, seen_models)
+        # The bound of an outer `Annotated` is applied after the inner one's, so it wins.
+        if bound is None:
+            bound = _metadata_max_length(annotation.__metadata__)
+        _walk(args[0], key, refused or meta_refuses, refusers, found, seen_models, bound)
         return
     if annotation is Any or annotation is object:
-        _record(found, key, "any", refused)
+        _record(found, key, "any", refused, None)
         return
     if annotation is None or annotation is type(None):
         return
@@ -208,7 +261,7 @@ def _walk(
         return
     if origin in (typing.Union, types.UnionType):
         for arg in args:
-            _walk(arg, key, refused, refusers, found, seen_models)
+            _walk(arg, key, refused, refusers, found, seen_models, bound)
         return
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         _walk_model(annotation, refusers, found, seen_models)
@@ -217,7 +270,7 @@ def _walk(
         # An enum's members are a fixed set, a `str` enum's included.
         return
     if isinstance(annotation, type) and issubclass(annotation, str):
-        _record(found, key, "str", refused)
+        _record(found, key, "str", refused, bound)
         return
     if isinstance(origin, type) and issubclass(origin, Mapping):
         key_type, value_type = (args + (Any, Any))[:2]
@@ -235,27 +288,35 @@ def _walk(
                 _walk(arg, f"{key}[]", refused, refusers, found, seen_models)
         return
     if annotation in (dict, list, tuple, set, frozenset):
-        _record(found, key, "any", refused)
+        _record(found, key, "any", refused, None)
         return
     alias_value = getattr(annotation, "__value__", None)
     if isinstance(annotation, typing.TypeAliasType) and alias_value is not None:
-        _walk(alias_value, key, refused, refusers, found, seen_models)
+        _walk(alias_value, key, refused, refusers, found, seen_models, bound)
         return
     if isinstance(annotation, type) and issubclass(annotation, _PARSED_TYPES):
         return
     # A type this walk does not know may hold text: it is a leaf of its own kind, so
     # a test that classifies every leaf must name it.
-    _record(found, key, "other", refused)
+    _record(found, key, "other", refused, None)
 
 
-def _record(found: dict[str, tuple[str, bool]], key: str, kind: str, refused: bool) -> None:
+def _record(
+    found: dict[str, _Leaf], key: str, kind: str, refused: bool, max_length: int | None
+) -> None:
     previous = found.get(key)
+    if previous is None:
+        found[key] = (kind, refused, max_length)
+        return
     # A leaf reached twice is refused only when every path to it is: a union naming
     # `str` twice (pydantic takes the value through the member that does not refuse
     # it), a model two routes share, and a parameter a route and one of its
     # dependencies both declare (stricter than FastAPI, which refuses the request when
-    # either refuses: the walk then asks for a refusal on both).
-    found[key] = (kind, refused if previous is None else (previous[1] and refused))
+    # either refuses: the walk then asks for a refusal on both). Its bound is the
+    # loosest of its paths', and none when one path has none, by the same reasoning.
+    _, was_refused, was_bounded = previous
+    loosest = None if was_bounded is None or max_length is None else max(was_bounded, max_length)
+    found[key] = (kind, was_refused and refused, loosest)
 
 
 def _field_annotation(field: FieldInfo) -> Any:
@@ -267,7 +328,7 @@ def _field_annotation(field: FieldInfo) -> Any:
 def _walk_model(
     model: type[BaseModel],
     refusers: _Refusers,
-    found: dict[str, tuple[str, bool]],
+    found: dict[str, _Leaf],
     seen_models: set[type],
 ) -> None:
     if model in seen_models:
@@ -295,8 +356,8 @@ def _dependants(dependant: Any) -> list[Any]:
     return found
 
 
-def _route_leaves(route: Any, label: str, refusers: _Refusers) -> dict[str, tuple[str, bool]]:
-    found: dict[str, tuple[str, bool]] = {}
+def _route_leaves(route: Any, label: str, refusers: _Refusers) -> dict[str, _Leaf]:
+    found: dict[str, _Leaf] = {}
     for dependant in _dependants(route.dependant):
         for where, params in (
             ("body", dependant.body_params),
@@ -313,8 +374,9 @@ def _route_leaves(route: Any, label: str, refusers: _Refusers) -> dict[str, tupl
 def request_text_fields(
     app: Any, *, refusers: Iterable[Callable[..., Any]] = ()
 ) -> dict[str, TextField]:
-    """Every string leaf of `app`'s request bodies, query parameters, and path
-    parameters, by key (see `TextField`), over every route the OpenAPI document lists.
+    """Every string leaf of `app`'s request bodies (form fields included), query
+    parameters, and path parameters, by key (see `TextField`), over every route the
+    OpenAPI document lists.
 
     A leaf counts as refused when an `AfterValidator` in the `Annotated` metadata of
     the leaf, or of a container above it, has as its `func` either `refuse_nul` (or
@@ -322,6 +384,12 @@ def request_text_fields(
     annotation, or `refuse_nul_deep` on an annotation of any type. A string refuser
     on a container, a refuser in any other validator class or in a serializer, and a
     validator written as a `field_validator` or a `model_validator` do not count.
+    A `str` leaf's `max_length` is the bound the `Annotated` metadata on it, or on a
+    union holding it, sets (see `_metadata_max_length`); a bound on a container bounds
+    the container, not its elements, and a length checked in a `field_validator`, a
+    `model_validator`, a pattern, or the route's own code does not count. Where two
+    bounds apply, the one pydantic enforces counts: the last item of one `Annotated`,
+    and an outer `Annotated`'s over an inner one's.
     Header and cookie parameters are not walked, nor a body a route reads by hand.
     The walk follows every dependency of a route (a `Depends()` function or class
     declaring query, path, or body parameters).
@@ -329,7 +397,7 @@ def request_text_fields(
     from fastapi.routing import APIRoute, iter_route_contexts
 
     all_refusers = frozenset({refuse_nul, *refusers})
-    leaves: dict[str, tuple[str, bool]] = {}
+    leaves: dict[str, _Leaf] = {}
     routes: dict[str, set[str]] = {}
     # The same walk the OpenAPI generator takes: a route of an included router
     # carries its prefix in the context's path.
@@ -338,24 +406,41 @@ def request_text_fields(
         if not isinstance(route, APIRoute):
             continue
         label = f"{','.join(sorted(context.methods or ()))} {context.path}"
-        for key, (kind, refused) in _route_leaves(route, label, all_refusers).items():
-            _record(leaves, key, kind, refused)
+        for key, (kind, refused, bound) in _route_leaves(route, label, all_refusers).items():
+            _record(leaves, key, kind, refused, bound)
             routes.setdefault(key, set()).add(label)
     return {
-        key: TextField(key=key, kind=kind, refused=refused, routes=tuple(sorted(routes[key])))
-        for key, (kind, refused) in sorted(leaves.items())
+        key: TextField(
+            key=key,
+            kind=kind,
+            refused=refused,
+            routes=tuple(sorted(routes[key])),
+            max_length=bound,
+        )
+        for key, (kind, refused, bound) in sorted(leaves.items())
     }
 
 
-# What a test may say about a leaf `request_text_fields` found. The first three must
+# What a test may say about a leaf `request_text_fields` found. The first five must
 # be guarded by a NUL refusal; the rest say why the leaf needs none.
+# Written to a text or varchar column of this service: the entry names each column
+# (`written_to`), and a `String(n)` column asks for a length bound (#1803).
 TEXT_COLUMN = "text column"
+# Compared with a text or varchar column (a filter, a lookup key) and never written: a
+# value longer than the column matches no row, on PostgreSQL as on SQLite, so it needs
+# no length bound.
+COMPARED_WITH_TEXT = "compared with a text column"
+# Sent to another service, which writes it to a column and bounds it at its own
+# request.
+FORWARDED_TEXT = "forwarded to another service's text column"
 JSONB_COLUMN = "jsonb column"
 # A value a driver is handed (a run's `method_kwargs`, a configuration a device is
 # sent), stored as `json` but turned by the driver into lines its transcript writes
 # to a text column.
 THROUGH_A_DRIVER = "reaches a text column through a driver"
-MUST_REFUSE = frozenset({TEXT_COLUMN, JSONB_COLUMN, THROUGH_A_DRIVER})
+MUST_REFUSE = frozenset(
+    {TEXT_COLUMN, COMPARED_WITH_TEXT, FORWARDED_TEXT, JSONB_COLUMN, THROUGH_A_DRIVER}
+)
 JSON_COLUMN = "json column"
 ENCRYPTED_OR_HASHED = "encrypted or hashed"
 FIXED_SET = "fixed set"
@@ -368,6 +453,37 @@ CLASSES = MUST_REFUSE | frozenset(
 )
 
 
+def _column(column: Any) -> Any:
+    """The `Column` behind a mapped attribute (`Model.name`) or a `Column` itself."""
+    clause = getattr(column, "__clause_element__", None)
+    return clause() if clause is not None else column
+
+
+def _column_name(column: Any) -> str:
+    resolved = _column(column)
+    return f"{resolved.table.name}.{resolved.name}"
+
+
+def column_length(column: Any) -> int | None:
+    """The most characters `column` holds: `n` for a `String(n)` (`varchar(n)`), None
+    for a column with no length (`Text`, a `String()` with none)."""
+    length = getattr(_column(column).type, "length", None)
+    return length if isinstance(length, int) else None
+
+
+def written_to(*columns: Any, note: str = "", kind: str = TEXT_COLUMN) -> tuple[str, str, tuple]:
+    """The classification of a leaf a route writes to each of `columns` (model
+    attributes, `Model.name`): `(kind, reason, columns)`, the reason naming each column
+    and then `note`. `classification_problems` reads each column's length from the
+    model, so a `String(n)` column asks the leaf for a `max_length` of at most `n`.
+    `kind` is `TEXT_COLUMN` unless the leaf's NUL is handled by a rule of its own
+    (`OWN_RULE`) or it is one of a fixed set (`FIXED_SET`)."""
+    if not columns:
+        raise TypeError("written_to takes at least one column")
+    names = ", ".join(_column_name(column) for column in columns)
+    return (kind, f"{names}; {note}" if note else names, tuple(columns))
+
+
 _CLASS_LIST = "the classes are " + ", ".join(repr(name) for name in sorted(CLASSES))
 _TO_REFUSE = (
     "a leaf of class "
@@ -377,36 +493,86 @@ _TO_REFUSE = (
 )
 _TO_CLASSIFY = (
     "add it to CLASSIFICATION in the service's tests/test_request_text_nul.py as "
-    f"(class, reason); {_CLASS_LIST}; {_TO_REFUSE}"
+    f"(class, reason), or written_to(Model.column, ...) when a route writes it to a "
+    f"column; {_CLASS_LIST}; {_TO_REFUSE}"
+)
+_TO_NAME_COLUMNS = (
+    "classify it as written_to(Model.column, ...) naming each column a route writes it "
+    f"to, or as {COMPARED_WITH_TEXT!r} or {FORWARDED_TEXT!r} when no route here writes it"
+)
+_TO_BOUND = (
+    "Field(max_length=...) on a body field, Query(max_length=...), Path(...), or "
+    "Form(...) on a parameter"
 )
 
 
+def _bound_problem(key: str, field: TextField, columns: tuple) -> str | None:
+    """The problem with `field`'s length bound against the `columns` it is written to,
+    or None: a leaf that is no `str` cannot carry one the walk reads, and a `str` leaf
+    needs a `max_length` no larger than the shortest `String(n)` among them."""
+    if field.kind != "str":
+        return (
+            f"no length bound the walk can read guards {key}, a leaf of kind "
+            f"{field.kind!r} written to {', '.join(_column_name(c) for c in columns)}"
+        )
+    lengths = [(column_length(c), c) for c in columns if column_length(c) is not None]
+    if not lengths:
+        return None
+    length, column = min(lengths, key=lambda pair: pair[0])
+    where = f"{_column_name(column)} varchar({length})"
+    if field.max_length is None:
+        return (
+            f"no length bound guards {key}, written to {where}: give it "
+            f"max_length={length} ({_TO_BOUND})"
+        )
+    if field.max_length > length:
+        return (
+            f"{key} takes {field.max_length} characters, written to {where}: lower its "
+            f"max_length to {length}"
+        )
+    return None
+
+
 def classification_problems(
-    fields: Mapping[str, TextField], classification: Mapping[str, tuple[str, str]]
+    fields: Mapping[str, TextField], classification: Mapping[str, tuple]
 ) -> list[str]:
     """What is wrong between the leaves a service has and its classification of them,
     one line per problem, sorted; empty when nothing is.
 
-    `classification` maps each leaf's key to `(class, reason)`: the class is one of
-    `CLASSES`, and the reason says where the value goes (the column, or why it needs no
-    refusal). A leaf with no entry, an entry with no leaf, an unknown class, an empty
-    reason, and a leaf of a `MUST_REFUSE` class that no refusal guards are each a
-    problem that names the key.
+    `classification` maps each leaf's key to `(class, reason)`, or to `(class, reason,
+    columns)` (as `written_to` builds it) for a leaf a route writes to those columns:
+    the class is one of `CLASSES`, and the reason says where the value goes (the
+    column, or why it needs no refusal). A leaf with no entry, an entry with no leaf,
+    an unknown class, an empty reason, a leaf of a `MUST_REFUSE` class that no refusal
+    guards, a `TEXT_COLUMN` leaf that names no column, and a leaf written to a
+    `String(n)` column whose `max_length` is missing or larger than `n` are each a
+    problem that names the key (#1803).
     """
     problems: list[str] = []
     for key, field in fields.items():
         if key not in classification:
             problems.append(f"unclassified: {key} ({', '.join(field.routes)}): {_TO_CLASSIFY}")
             continue
-        kind, reason = classification[key]
+        kind, reason, *rest = classification[key]
+        columns: tuple = rest[0] if rest else ()
         if kind not in CLASSES:
             problems.append(f"unknown class {kind!r}: {key}: {_CLASS_LIST}")
-        elif not reason.strip():
+            continue
+        if not reason.strip():
             problems.append(f"no reason given: {key}")
-        elif kind in MUST_REFUSE and not field.refused:
+            continue
+        if kind in MUST_REFUSE and not field.refused:
             problems.append(
                 f"no NUL refusal guards {key}, classified {kind!r} ({reason}): {_TO_REFUSE}"
             )
+        if kind == TEXT_COLUMN and not columns:
+            problems.append(
+                f"no column named for {key}, classified {kind!r} ({reason}): {_TO_NAME_COLUMNS}"
+            )
+        if columns:
+            bound = _bound_problem(key, field, columns)
+            if bound is not None:
+                problems.append(bound)
     for key in classification:
         if key not in fields:
             problems.append(f"classified but not found: {key}")
