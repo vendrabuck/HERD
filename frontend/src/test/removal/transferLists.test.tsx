@@ -1,6 +1,6 @@
 import { http, HttpResponse, type HttpHandler } from "msw";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -275,6 +275,7 @@ beforeEach(() => {
 
 afterEach(() => {
   releaseHeld();
+  focusManager.setFocused(undefined);
   cleanup();
 });
 
@@ -300,5 +301,33 @@ describe.each(CASES.map((c) => [c.name, c] as const))("%s (issue #1799)", (_name
     expect(scope.queryByText("Loading...")).not.toBeInTheDocument();
     expect(moves).toBe(1);
     expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a window-focus refetch of the group leaves the panes as they are: the typed search and the checked item survive", async () => {
+    setUp(c);
+    await waitFor(() => expect(reads).toBeGreaterThan(0));
+    const scope = await scopeOf(c);
+    const label = await scope.findByText(c.move.item);
+    fireEvent.click(label);
+    const pane = label.closest(".rounded-lg") as HTMLElement;
+    const search = within(pane).getByPlaceholderText("Search...");
+    search.focus();
+    fireEvent.change(search, { target: { value: c.move.item.slice(0, 3) } });
+    const firstReads = reads;
+    hold();
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await waitFor(() => expect(reads).toBeGreaterThan(firstReads));
+    expect(scope.queryByText("Loading...")).not.toBeInTheDocument();
+    expect(search).toBeInTheDocument();
+    expect(search).toHaveValue(c.move.item.slice(0, 3));
+    expect(document.activeElement).toBe(search);
+    expect(within(pane).getByRole("checkbox")).toBeChecked();
+    releaseHeld();
+    await waitFor(() => expect(within(pane).getByRole("checkbox")).toBeChecked());
+    expect(search).toHaveValue(c.move.item.slice(0, 3));
+    expect(moves).toBe(0);
   });
 });

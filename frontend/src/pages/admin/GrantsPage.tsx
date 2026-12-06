@@ -10,6 +10,7 @@ import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const RESOURCE_TYPES: Grant["resource_type"][] = ["device", "topology", "reservation", "secret"];
 const PERMISSIONS: Grant["permission"][] = ["view", "manage"];
@@ -42,9 +43,9 @@ export function GrantsPage() {
     limit,
   );
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // #1799), so the rows' actions are held until it lands: a row the server
   // already took is never acted on again from the old list.
-  const listReading = grantsQuery.isFetching;
+  const listRead = useReadAfterAction(grantsQuery);
   const { data } = grantsQuery;
   const state = loadState(grantsQuery, noItems);
   const grants = data?.items ?? [];
@@ -108,6 +109,7 @@ export function GrantsPage() {
     if (!deleteId) return;
     try {
       await deleteGrant.mutateAsync(deleteId);
+      listRead.succeeded();
       toast.success("Grant deleted");
     } catch (err: unknown) {
       toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete grant");
@@ -261,9 +263,8 @@ export function GrantsPage() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={() => setDeleteId(grant.id)}
-                          disabled={listReading}
-                          className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
+                          {...listRead.hold(() => setDeleteId(grant.id))}
+                          className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

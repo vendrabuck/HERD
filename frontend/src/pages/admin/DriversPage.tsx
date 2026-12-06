@@ -16,6 +16,7 @@ import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const CONNECTION_TYPES: ConnectionType[] = [
   "Management",
@@ -39,9 +40,9 @@ export function DriversPage() {
   const limit = 50;
   const driversQuery = usePaginatedDrivers(skip, limit);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // #1799), so the rows' actions are held until it lands: a row the server
   // already took is never acted on again from the old list.
-  const listReading = driversQuery.isFetching;
+  const listRead = useReadAfterAction(driversQuery);
   const { data } = driversQuery;
   const state = loadState(driversQuery, noItems);
   const drivers = data?.items ?? [];
@@ -100,6 +101,7 @@ export function DriversPage() {
     if (!deleteId) return;
     try {
       await deleteDriver.mutateAsync(deleteId);
+      listRead.succeeded();
       toast.success("Driver deleted");
     } catch (err: unknown) {
       toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete driver");
@@ -216,9 +218,8 @@ export function DriversPage() {
                             Download
                           </button>
                           <button
-                            onClick={() => setDeleteId(driver.id)}
-                            disabled={listReading}
-                            className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
+                            {...listRead.hold(() => setDeleteId(driver.id))}
+                            className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                           >
                             Delete
                           </button>

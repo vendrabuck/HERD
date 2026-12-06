@@ -16,6 +16,7 @@ import { exportTemplates, importTemplates } from "@/api/bulk";
 import type { DeviceTemplate } from "@/types/template.types";
 import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 function fieldCount(template: DeviceTemplate): number {
   return template.sections.reduce((sum, s) => sum + s.fields.length, 0);
@@ -47,9 +48,9 @@ export function TemplatesPage() {
   const limit = 50;
   const templatesQuery = usePaginatedTemplates(typeFilter || undefined, skip, limit);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // #1799), so the rows' actions are held until it lands: a row the server
   // already took is never acted on again from the old list.
-  const listReading = templatesQuery.isFetching;
+  const listRead = useReadAfterAction(templatesQuery);
   const { data } = templatesQuery;
   const state = loadState(templatesQuery, noItems);
   const templates = data?.items ?? [];
@@ -98,6 +99,7 @@ export function TemplatesPage() {
     if (!deleteTarget) return;
     try {
       await deleteTemplate.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       toast.success("Template deleted");
     } catch (err: unknown) {
       toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
@@ -251,12 +253,11 @@ export function TemplatesPage() {
                           <CopyIcon />
                         </button>
                         <button
-                          onClick={(e) => {
+                          {...listRead.hold((e) => {
                             e.stopPropagation();
                             setDeleteTarget(t);
-                          }}
-                          disabled={listReading}
-                          className="text-sm text-red-500 hover:text-red-700 disabled:opacity-50"
+                          })}
+                          className={`text-sm text-red-500 hover:text-red-700 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

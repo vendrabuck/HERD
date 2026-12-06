@@ -8,6 +8,7 @@ import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the device group may have been deleted. Check the list before trying again.";
@@ -18,9 +19,9 @@ export function DeviceGroupsPage() {
   const limit = 50;
   const groupsQuery = usePaginatedDeviceGroups(skip, limit);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // #1799), so the rows' actions are held until it lands: a row the server
   // already took is never acted on again from the old list.
-  const listReading = groupsQuery.isFetching;
+  const listRead = useReadAfterAction(groupsQuery);
   const { data } = groupsQuery;
   const state = loadState(groupsQuery, noItems);
   const groups = data?.items ?? [];
@@ -32,6 +33,7 @@ export function DeviceGroupsPage() {
     if (!deleteId) return;
     try {
       await deleteGroup.mutateAsync(deleteId);
+      listRead.succeeded();
       toast.success("Device group deleted");
     } catch (err: unknown) {
       toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete device group");
@@ -101,12 +103,11 @@ export function DeviceGroupsPage() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={(e) => {
+                          {...listRead.hold((e) => {
                             e.stopPropagation();
                             setDeleteId(group.id);
-                          }}
-                          disabled={listReading}
-                          className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
+                          })}
+                          className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

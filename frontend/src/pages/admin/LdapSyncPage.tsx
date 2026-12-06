@@ -21,6 +21,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import type { LdapGroupMapping, LdapSyncRun } from "@/types/ldapSync.types";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 function errorStatusCode(err: unknown): number | undefined {
   return (err as { response?: { status?: number } })?.response?.status;
@@ -69,9 +70,9 @@ export function LdapSyncPage() {
   const [mappingsSkip, setMappingsSkip] = useState(0);
   const mappingsQuery = usePaginatedMappings(mappingsSkip, limit);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // #1799), so the rows' actions are held until it lands: a row the server
   // already took is never acted on again from the old list.
-  const listReading = mappingsQuery.isFetching;
+  const listRead = useReadAfterAction(mappingsQuery);
   const { data: mappingsPage, isLoading: mappingsLoading } = mappingsQuery;
   const mappingsState = loadState(mappingsQuery, noItems);
   const mappings = mappingsPage?.items ?? [];
@@ -167,6 +168,7 @@ export function LdapSyncPage() {
     if (!deleteTarget) return;
     try {
       await deleteMapping.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       // The warning banner refers to a specific mapping; once it's deleted
       // the warning no longer describes anything on screen.
       setCreateWarning((current) =>
@@ -305,9 +307,8 @@ export function LdapSyncPage() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={() => setDeleteTarget(m)}
-                          disabled={listReading}
-                          className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
+                          {...listRead.hold(() => setDeleteTarget(m))}
+                          className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

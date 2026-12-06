@@ -14,6 +14,7 @@ import { LoadError } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
 import type { Port } from "@/types/port.types";
 import type { DeviceTemplate } from "@/types/template.types";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 interface PortsSectionProps {
   deviceId: string;
@@ -26,9 +27,9 @@ const DELETE_ANSWER_LOST_TEXT =
 export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
   const portsQuery = usePorts(deviceId);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // #1799), so the rows' actions are held until it lands: a row the server
   // already took is never acted on again from the old list.
-  const listReading = portsQuery.isFetching;
+  const listRead = useReadAfterAction(portsQuery);
   const { data: ports } = portsQuery;
   const portsState = loadState(portsQuery, noEntries);
   const portTemplatesQuery = useTemplates("port");
@@ -154,6 +155,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
     if (!deleteTarget) return;
     try {
       await deletePort.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       toast.success("Port deleted");
     } catch (err: unknown) {
       toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deletePortErrorText);
@@ -263,9 +265,8 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
                   <td className="px-3 py-1.5">
                     <button
                       type="button"
-                      onClick={() => setDeleteTarget(p)}
-                      disabled={listReading}
-                      className="text-red-500 hover:text-red-700 disabled:opacity-50"
+                      {...listRead.hold(() => setDeleteTarget(p))}
+                      className={`text-red-500 hover:text-red-700 ${HELD_CONTROL_CLASS}`}
                     >
                       Delete
                     </button>

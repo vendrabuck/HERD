@@ -1194,14 +1194,22 @@ describe("WebhooksPage pause, resume, and delete (INTEG-UI-6)", () => {
     fireEvent.click(resume);
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Webhook resumed"));
     // The resume settled; the list still shows the webhook as paused, and its
-    // Resume and Delete are disabled until the read lands.
-    expect(resume).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Delete webhook billing-receiver" })).toBeDisabled();
+    // Resume and Delete are held (aria-disabled, their clicks ignored) until
+    // the read lands.
+    expect(resume).toHaveAttribute("aria-disabled", "true");
+    expect(resume).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Delete webhook billing-receiver" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
     fireEvent.click(resume);
+    fireEvent.click(screen.getByRole("button", { name: "Delete webhook billing-receiver" }));
+    expect(screen.queryByRole("dialog", { name: "Delete webhook" })).not.toBeInTheDocument();
     await act(async () => {
       releaseRead();
     });
-    expect(await screen.findByRole("button", { name: "Pause webhook billing-receiver" })).toBeEnabled();
+    const pause = await screen.findByRole("button", { name: "Pause webhook billing-receiver" });
+    expect(pause).not.toHaveAttribute("aria-disabled");
     expect(patches).toEqual([{ id: "w-1", body: { is_active: true } }]);
   });
 

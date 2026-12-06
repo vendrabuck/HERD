@@ -19,6 +19,7 @@ import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 // The multi-connection dialog is the default create surface; the original
 // single-pair modal survives behind this toggle, the same way the topology
@@ -36,9 +37,9 @@ export function ConnectionsPage() {
 
   const connectionsQuery = usePaginatedConnections(skip, limit, filterDeviceId);
   // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are disabled until it lands: a row the server
+  // #1799), so the rows' actions are held until it lands: a row the server
   // already took is never acted on again from the old list.
-  const listReading = connectionsQuery.isFetching;
+  const listRead = useReadAfterAction(connectionsQuery);
   const { data } = connectionsQuery;
   const state = loadState(connectionsQuery, noItems);
   const connections = data?.items ?? [];
@@ -135,6 +136,7 @@ export function ConnectionsPage() {
     if (!deleteId) return;
     try {
       await deleteConnection.mutateAsync(deleteId);
+      listRead.succeeded();
       toast.success("Connection deleted");
     } catch (err: unknown) {
       toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete connection");
@@ -307,9 +309,8 @@ export function ConnectionsPage() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={() => setDeleteId(conn.id)}
-                          disabled={listReading}
-                          className="text-xs text-red-600 hover:text-red-800 disabled:opacity-50"
+                          {...listRead.hold(() => setDeleteId(conn.id))}
+                          className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

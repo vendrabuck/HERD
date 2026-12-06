@@ -38,6 +38,7 @@ import { NO_DEVICES_ON_PAGE_TEXT, NO_FILTER_MATCH_TEXT } from "@/lib/deviceEmpty
 import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import { applySettled, summarizeBulk } from "@/lib/reservationBulk";
 import { toastBulkOutcome } from "@/lib/removalOutcome";
 import type { Device, DeviceFilters, DeviceStatus, TopologyType } from "@/types/device.types";
@@ -364,9 +365,10 @@ export function InventoryPage() {
   });
   const { data, isLoading } = devicesQuery;
   // A bulk delete reads the list again without waiting for that read (issue
-  // #1799), so Delete Selected is disabled until it lands: a device the server
-  // already took is never sent again from the old list.
-  const listReading = devicesQuery.isFetching;
+  // #1799), so after one that deleted a device Delete Selected is held until
+  // that read lands: a device the server already took is never sent again
+  // from the old list.
+  const listRead = useReadAfterAction(devicesQuery);
 
   const changeStatus = (value: string) => {
     const next = DEVICE_STATUSES.find((v) => v === value) ?? "";
@@ -482,6 +484,7 @@ export function InventoryPage() {
     // the device (issue #1782). A deleted row leaves the selection; a refused
     // row and one with no usable answer stay selected.
     const outcome = applySettled(selected, ids, results, () => null);
+    if (outcome.succeeded > 0) listRead.succeeded();
     // Issue #940: a device that cabling still names is refused with device_cabled;
     // say so, since "failed 2" gives the admin nothing to act on.
     const cabled = results.filter(
@@ -591,9 +594,9 @@ export function InventoryPage() {
               <div className="flex items-center gap-3 mb-3 px-1">
                 <span className="text-sm text-gray-700 font-medium">{selected.size} selected</span>
                 <button
-                  onClick={() => setShowDeleteConfirm(true)}
-                  disabled={bulkDelete.isPending || listReading}
-                  className="px-3 py-1.5 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors disabled:opacity-50"
+                  {...listRead.hold(() => setShowDeleteConfirm(true))}
+                  disabled={bulkDelete.isPending}
+                  className={`px-3 py-1.5 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors disabled:opacity-50 ${HELD_CONTROL_CLASS}`}
                 >
                   Delete Selected
                 </button>

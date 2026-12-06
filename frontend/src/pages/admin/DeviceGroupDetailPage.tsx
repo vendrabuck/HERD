@@ -21,6 +21,7 @@ import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the device group may have been deleted. Check the list before trying again.";
@@ -36,6 +37,13 @@ export function DeviceGroupDetailPage() {
 
   const groupQuery = useDeviceGroup(id);
   const { data: group } = groupQuery;
+  // A move reads the group again without waiting for that read (issue
+  // #1799), so each transfer list shows Loading after its own move until that
+  // read lands: a moved item is never shown, or sent again, from the old
+  // group. Any other read of the group (a window-focus refetch, the other
+  // list's move) leaves it as it is.
+  const devicesRead = useReadAfterAction(groupQuery);
+  const permissionsRead = useReadAfterAction(groupQuery);
   // Issue #1320: an existing device group whose fetch failed renders no form
   // and no Delete, so neither can act on a group the page never loaded.
   const groupState = isNew ? "loaded" : loadState(groupQuery, undefined, isPlainObject);
@@ -197,6 +205,7 @@ export function DeviceGroupDetailPage() {
   const handleAddDevices = async (ids: string[]) => {
     try {
       const result = await bulkAddDevices.mutateAsync({ groupId: id!, deviceIds: ids });
+      devicesRead.succeeded();
       toast.success(`${result.added} device(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
     } catch (err: unknown) {
       const msg = errorDetail(err, "Failed to add devices");
@@ -207,6 +216,7 @@ export function DeviceGroupDetailPage() {
   const handleRemoveDevices = async (ids: string[]) => {
     try {
       const result = await bulkRemoveDevices.mutateAsync({ groupId: id!, deviceIds: ids });
+      devicesRead.succeeded();
       toast.success(`${result.removed} device(s) removed`);
     } catch (err: unknown) {
       toastRemovalFailure(err, REMOVE_DEVICES_ANSWER_LOST_TEXT, "Failed to remove devices");
@@ -216,6 +226,7 @@ export function DeviceGroupDetailPage() {
   const handleAddPermissions = async (ids: string[]) => {
     try {
       const result = await bulkAddUG.mutateAsync({ groupId: id!, userGroupIds: ids });
+      permissionsRead.succeeded();
       toast.success(`${result.added} user group(s) assigned${result.skipped ? `, ${result.skipped} skipped` : ""}`);
     } catch (err: unknown) {
       const msg = errorDetail(err, "Failed to assign user groups");
@@ -226,6 +237,7 @@ export function DeviceGroupDetailPage() {
   const handleRemovePermissions = async (ids: string[]) => {
     try {
       const result = await bulkRemoveUG.mutateAsync({ groupId: id!, userGroupIds: ids });
+      permissionsRead.succeeded();
       toast.success(`${result.removed} user group(s) removed`);
     } catch (err: unknown) {
       toastRemovalFailure(err, REMOVE_USER_GROUPS_ANSWER_LOST_TEXT, "Failed to remove user groups");
@@ -420,10 +432,7 @@ export function DeviceGroupDetailPage() {
           onUnassign={handleRemoveDevices}
           availableLabel="Available Devices"
           assignedLabel="Group Devices"
-          // The group is read again after a move without the move waiting for
-          // it (issue #1799), so the panes show Loading until that read lands:
-          // a moved item is never shown, or sent again, from the old group.
-          isLoading={bulkAddDevices.isPending || bulkRemoveDevices.isPending || groupQuery.isFetching}
+          isLoading={bulkAddDevices.isPending || bulkRemoveDevices.isPending || devicesRead.waiting}
         />
       </Modal>
 
@@ -450,8 +459,7 @@ export function DeviceGroupDetailPage() {
           onUnassign={handleRemovePermissions}
           availableLabel="Available User Groups"
           assignedLabel="Assigned User Groups"
-          // As for the devices: Loading until the group's read lands.
-          isLoading={bulkAddUG.isPending || bulkRemoveUG.isPending || groupQuery.isFetching}
+          isLoading={bulkAddUG.isPending || bulkRemoveUG.isPending || permissionsRead.waiting}
         />
       </Modal>
 

@@ -179,7 +179,7 @@ describe("UserManagementTable profile column (issue #1252)", () => {
 });
 
 describe("UserManagementTable role control after a change (issue #1799)", () => {
-  it("is disabled until the list read the change starts lands, then offers the stored role's opposite", async () => {
+  it("is held until the list read the change starts lands, then offers the stored role's opposite", async () => {
     let promoted = false;
     let reads = 0;
     let releaseRead: () => void = () => {};
@@ -209,10 +209,14 @@ describe("UserManagementTable role control after a change (issue #1799)", () => 
     await waitFor(() => expect(qc.isMutating()).toBe(0));
     expect(reads).toBe(2);
     const stale = screen.getByRole("button", { name: "Promote to admin" });
-    expect(stale).toBeDisabled();
+    // Held, not disabled (issue #1799): it keeps focus, and its click does nothing.
+    await waitFor(() => expect(stale).toHaveAttribute("aria-disabled", "true"));
+    expect(stale).toBeEnabled();
     fireEvent.click(stale);
     releaseRead();
-    expect(await screen.findByRole("button", { name: "Demote to user" })).toBeEnabled();
+    const fresh = await screen.findByRole("button", { name: "Demote to user" });
+    expect(fresh).not.toHaveAttribute("aria-disabled");
+    expect(fresh).toBeEnabled();
     expect(roleRequests).toEqual([{ role: "admin" }]);
   });
 });

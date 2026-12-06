@@ -9,13 +9,14 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import { adminSecrets, secretInUseHypervisors, secretTypeLabel } from "@/lib/secrets";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import type { SecretSummary } from "@/types/secret.types";
 
-const ACTION_CLASS = "text-xs disabled:opacity-50";
+const ACTION_CLASS = `text-xs disabled:opacity-50 ${HELD_CONTROL_CLASS}`;
 
 /**
  * The rotation failed without a refusal from the server: it may have
@@ -55,10 +56,10 @@ function inUseText(secret: SecretSummary, hypervisors: string[]): string {
  */
 export function SecretsPage() {
   const secretsQuery = useSecrets();
-  // A removal reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions are disabled until it lands: a row the server
-  // already took is never acted on again from the old list.
-  const listReading = secretsQuery.isFetching;
+  // An edit or a delete reads the list again without waiting for that read
+  // (issue #1799), so the rows' Edit and Delete are held until it lands: a
+  // row the server already changed is never acted on again from the old list.
+  const listRead = useReadAfterAction(secretsQuery);
   const state = loadState(secretsQuery, noAdminSecrets);
   const secrets = state === "loaded" ? adminSecrets(secretsQuery.data ?? []) : [];
 
@@ -73,6 +74,7 @@ export function SecretsPage() {
     if (!deleteTarget) return;
     try {
       await remove.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       toast.success("Secret deleted");
     } catch (err: unknown) {
       const hypervisors = secretInUseHypervisors(err);
@@ -158,7 +160,7 @@ export function SecretsPage() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {secrets.map((secret) => {
-                    const rowBusy = (remove.isPending && remove.variables === secret.id) || listReading;
+                    const deleting = remove.isPending && remove.variables === secret.id;
                     return (
                       <tr key={secret.id} className="hover:bg-gray-50">
                         <td className="px-4 py-3 font-mono text-xs text-gray-900">
@@ -174,8 +176,8 @@ export function SecretsPage() {
                           <div className="flex flex-wrap gap-3">
                             <button
                               type="button"
-                              onClick={() => setEditTarget(secret)}
-                              disabled={rowBusy}
+                              {...listRead.hold(() => setEditTarget(secret))}
+                              disabled={deleting}
                               aria-label={`Edit secret ${secret.name}`}
                               className={`${ACTION_CLASS} text-blue-600 hover:text-blue-800`}
                             >
@@ -183,8 +185,8 @@ export function SecretsPage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => setDeleteTarget(secret)}
-                              disabled={rowBusy}
+                              {...listRead.hold(() => setDeleteTarget(secret))}
+                              disabled={deleting}
                               aria-label={`Delete secret ${secret.name}`}
                               className={`${ACTION_CLASS} text-red-600 hover:text-red-800`}
                             >
@@ -204,7 +206,7 @@ export function SecretsPage() {
 
       <CreateSecretDialog open={showCreate} onClose={() => setShowCreate(false)} />
 
-      <EditSecretDialog secret={editTarget} onClose={() => setEditTarget(null)} />
+      <EditSecretDialog secret={editTarget} onClose={() => setEditTarget(null)} onSaved={listRead.succeeded} />
 
       <ConfirmDialog
         open={deleteTarget !== null}

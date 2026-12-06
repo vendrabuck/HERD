@@ -47,6 +47,7 @@ import { exportTopologies, importTopologies } from "@/api/bulk";
 import type { TopologyListItem } from "@/types/topology.types";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction, type ReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const TH_CLASS = "px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide";
 
@@ -94,7 +95,7 @@ function TopologyRow({
   selected,
   onToggleSelected,
   failure,
-  actionsDisabled,
+  hold,
 }: {
   topology: TopologyListItem;
   onDelete: (id: string) => void;
@@ -104,8 +105,8 @@ function TopologyRow({
   onToggleSelected: () => void;
   /** Set after a bulk delete refused this row: the server's reason, or null when unknown. */
   failure: string | null | undefined;
-  /** True while the list is read again: Clone and Delete act on what is stored, never on the old list. */
-  actionsDisabled: boolean;
+  /** Holds Clone and Delete while the list read a delete started is out (`useReadAfterAction`). */
+  hold: ReadAfterAction["hold"];
 }) {
   const navigate = useNavigate();
   const created = new Date(topology.created_at).toLocaleDateString();
@@ -141,24 +142,22 @@ function TopologyRow({
       <td className="px-4 py-3 text-sm">
         <div className="flex gap-1 justify-end">
           <button
-            onClick={(e) => {
+            {...hold((e) => {
               e.stopPropagation();
               onClone(topology);
-            }}
-            disabled={actionsDisabled}
-            className="text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50 disabled:opacity-50"
+            })}
+            className={`text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50 ${HELD_CONTROL_CLASS}`}
           >
             Clone
           </button>
           {canDelete && (
             <button
-              onClick={(e) => {
+              {...hold((e) => {
                 e.stopPropagation();
                 onDelete(topology.id);
-              }}
-              disabled={actionsDisabled}
+              })}
               aria-label={`Delete topology ${topology.name}`}
-              className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 disabled:opacity-50"
+              className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
             >
               Delete
             </button>
@@ -266,10 +265,10 @@ export function TopologyPage() {
   );
   const { data } = topologiesQuery;
   // A delete reads the list again without waiting for that read (issue
-  // #1799), so the rows' actions and Delete selected are disabled until it
-  // lands: a topology the server already took is never acted on again from
-  // the old list.
-  const listReading = topologiesQuery.isFetching;
+  // #1799), so after one that deleted a topology the rows' Clone and Delete
+  // and Delete selected are held until that read lands: a topology the server
+  // already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(topologiesQuery);
   const state = loadState(topologiesQuery, noItems);
   const topologies = data?.items;
   const total = data?.total ?? 0;
@@ -331,6 +330,7 @@ export function TopologyPage() {
     const outcome = applySettled(selectedIds, ids, results, (err) =>
       topologyDeleteErrorText(err, "") || null,
     );
+    if (outcome.succeeded > 0) listRead.succeeded();
     setSelection({
       key: viewKey,
       ids: outcome.remaining,
@@ -364,6 +364,7 @@ export function TopologyPage() {
     if (!deleteId) return;
     try {
       await deleteTopology.mutateAsync(deleteId);
+      listRead.succeeded();
     } catch {
       // onError has shown the failure. The confirmation closes after any
       // outcome, since a failure with no usable answer may have deleted the
@@ -451,10 +452,10 @@ export function TopologyPage() {
                 <span className="font-medium text-gray-900">{selectedRows.length} selected</span>
                 <button
                   type="button"
-                  onClick={() => setConfirmBulk(true)}
-                  disabled={bulkDelete.isPending || listReading || noneEligible}
+                  {...listRead.hold(() => setConfirmBulk(true))}
+                  disabled={bulkDelete.isPending || noneEligible}
                   aria-describedby={noneEligible ? "bulk-delete-note" : undefined}
-                  className="text-xs px-2.5 py-1.5 rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  className={`text-xs px-2.5 py-1.5 rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50 ${HELD_CONTROL_CLASS}`}
                 >
                   Delete selected
                 </button>
@@ -559,7 +560,7 @@ export function TopologyPage() {
                         selected={selectedIds.has(t.id)}
                         onToggleSelected={() => toggleRow(t.id)}
                         failure={failures.has(t.id) ? (failures.get(t.id) ?? null) : undefined}
-                        actionsDisabled={listReading}
+                        hold={listRead.hold}
                       />
                     ))}
                   </tbody>
