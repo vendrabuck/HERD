@@ -35,8 +35,10 @@ const noAdminSecrets = (secrets: SecretSummary[]) => adminSecrets(secrets).lengt
 /** The in-use refusal's text: the secret's name and every hypervisor's, each isolated. */
 function inUseText(secret: SecretSummary, hypervisors: string[]): string {
   const names = hypervisors.map((name) => `"${isolated(name)}"`).join(", ");
-  const subject = hypervisors.length === 1 ? `the hypervisor ${names} uses it` : `the hypervisors ${names} use it`;
-  return `Secret "${isolated(secret.name)}" was not deleted: ${subject}. Point each at another secret, or delete it, then try again.`;
+  const one = hypervisors.length === 1;
+  const subject = one ? `the hypervisor ${names} uses it` : `the hypervisors ${names} use it`;
+  const step = one ? "Point it at another secret, or delete it" : "Point each at another secret, or delete it";
+  return `Secret "${isolated(secret.name)}" was not deleted: ${subject}. ${step}, then try again.`;
 }
 
 /**

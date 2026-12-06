@@ -985,7 +985,7 @@ describe("WebhooksPage pause, resume, and delete (INTEG-UI-6)", () => {
   it.each([
     [
       409,
-      "The signing key of this subscription is in use elsewhere in the secrets service; release it there first, then delete the subscription again",
+      "The signing key of this subscription is the credential of at least one hypervisor in inventory; point each such hypervisor at another secret or delete it, then delete the subscription again",
     ],
     [503, "Secrets service unavailable"],
   ])("a delete refused with %s shows the server's text, closes the confirmation, and keeps the row", async (status, detail) => {
