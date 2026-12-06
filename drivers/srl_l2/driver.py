@@ -35,10 +35,12 @@ docs. A leading `/` roots every command and leaves the session back at the
 top-level context afterward regardless of what the command itself did.
 
 create_vlan and delete_vlan are idempotent by construction, not by any
-special-casing in this driver: SR Linux's own candidate/commit model treats
-redefining an already-identical network-instance, or deleting a path that
-does not exist, as a no-op ("Nothing to commit."). This was verified live
-against the lab, not assumed; see tests/nos_lab/test_srl_l2_driver_live.py.
+special-casing in this driver: SR Linux's own candidate/commit model accepts
+redefining an existing mac-vrf network-instance (the commit answers "All
+changes have been committed." and the running config is unchanged, verified
+live for issue #1769) and treats deleting a path that does not exist as a
+no-op. This was verified live against the lab, not assumed; see
+tests/nos_lab/test_srl_l2_driver_live.py.
 
 Config is transactional: netmiko's nokia_srl platform enters candidate mode
 automatically on send_config_set, and this driver explicitly calls
@@ -89,12 +91,35 @@ dictate the ordering inside _apply:
     running mode is itself a "Parsing error:" (verified live), so
     _discard_candidate enters candidate mode before discarding.
 
+CREATED VERSUS ALREADY PRESENT (issue #1769). HERD deletes a VLAN at release
+only from a switch where create_vlan reported that it created it, so a
+network-instance the site configured before HERD defined the same number is
+left in place. The commit's answer cannot tell the two apart: verified live
+against this node, creating vlan<id> and re-creating it both answer "All
+changes have been committed.". So create_vlan reads the running config before
+it stages anything, `info from running /network-instance vlan<id>`, which
+prints the instance's configuration when it exists and nothing at all when it
+does not (both verified live, in running and in candidate mode). After a
+clean commit it reports created true when that read printed nothing, created
+false when it printed the instance, and no created key when the read raised or
+printed a rejection marker, which HERD reads as "cannot tell" and never
+deletes. A dry run reads nothing and reports no created key. This read is the
+one the driver contract allows (docs/DRIVERS.md, "Do not self-verify"): it
+observes the switch BEFORE the change, to say what the call found; it does not
+read back the call's own work. The read and the commit are separate steps and
+nothing here holds them together, so an instance created by someone else between
+the read and the commit is reported as created, and HERD deletes it at release:
+the one known way the rule fails toward deleting (section 13 of
+docs/specs/provisioning-and-wiring.md).
+
 IMPORTANT LIMITATION, stated plainly rather than papered over: all of the
 above is best-effort. The rejection scan only sees what the device chooses
 to print, and "Nothing to commit." proves nothing on its own, so
 {"success": True} means "the device reported no error", not "the
 configuration is proven present in the running datastore". Nothing in this
-driver parses `info from running` to close that gap, and nothing should:
+driver reads `info from running` AFTER a change to close that gap, and
+nothing should (create_vlan's one read happens before its change and only
+says what the call found, see CREATED VERSUS ALREADY PRESENT):
 verifying a driver's own work through the driver's own read path is the
 exact anti-pattern the live NOS-lab tests exist to avoid
 (tests/nos_lab/test_srl_l2_driver_live.py verifies independently through a
@@ -234,6 +259,26 @@ def _rejection_error(output):
         if stripped.startswith("Error:") or any(m in stripped for m in _ERROR_SUBSTRINGS):
             return stripped
     return None
+
+
+def _instance_info_command(vlan_id):
+    """The read create_vlan makes before it stages anything (issue #1769)."""
+    return f"info from running /network-instance {_vlan_name(vlan_id)}"
+
+
+def _instance_present(read_output):
+    """Whether the running-config read shows the network-instance: True when it
+    printed any configuration line, False when it printed nothing, None when it
+    printed a rejection marker (HERD reads None as "cannot tell"). SR Linux's
+    context line ("--{ running }--[  ]--") is not configuration."""
+    if _rejection_error(read_output):
+        return None
+    lines = [
+        line.strip()
+        for line in (read_output or "").splitlines()
+        if line.strip() and not line.strip().startswith("--{")
+    ]
+    return bool(lines)
 
 
 class Driver:
@@ -395,16 +440,43 @@ class Driver:
     def create_vlan(self, vlan_id):
         """Define a mac-vrf network-instance for vlan_id.
 
-        MUST be idempotent, and is: SR Linux treats redefining an
-        identical network-instance as a no-op commit ("Nothing to
-        commit."), so this method never needs to check for existence
-        first.
+        MUST be idempotent, and is: re-defining an existing mac-vrf
+        network-instance commits cleanly and leaves the same state behind,
+        so this method never refuses an instance that already exists.
+
+        On success it reports whether it created the instance (issue #1769,
+        the module docstring's CREATED VERSUS ALREADY PRESENT): "created":
+        True when the running config showed no such instance before the
+        change, False when it showed one, and no "created" key when that
+        read could not answer.
         """
         commands = _create_vlan_commands(vlan_id)
         if self.dry_run:
             self._record_simulated(commands)
             return {"success": True, "simulated": True}
-        return self._apply(commands)
+        present = self._read_instance_present(vlan_id)
+        result = self._apply(commands)
+        if result.get("success") and present is not None:
+            result["created"] = not present
+        return result
+
+    def _read_instance_present(self, vlan_id):
+        """Read the running config for vlan_id's network-instance before the
+        change (issue #1769); see _instance_present. A read that raises is
+        "cannot tell" (None): the create itself still runs and reports its own
+        outcome, so a failed read never turns into a failed create."""
+        command = _instance_info_command(vlan_id)
+        conn = self._connect()
+        try:
+            output = conn.send_command(command)
+        except Exception as e:  # noqa: BLE001 - a failed read only means "cannot tell"
+            record_command(command, response=str(e), exit_status="error")
+            return None
+        present = _instance_present(output)
+        record_command(
+            command, response=output, exit_status="ok" if present is not None else "error"
+        )
+        return present
 
     def add_to_vlan(self, port, vlan_id, tag="tagged"):
         commands = _add_to_vlan_commands(port, vlan_id, tag)

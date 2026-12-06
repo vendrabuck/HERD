@@ -406,6 +406,25 @@ def driver_result_failed(result: dict) -> tuple[bool, str | None]:
     return False, None
 
 
+def vlan_create_reported_created(result: dict | None) -> bool:
+    """Whether a successful Layer 2 `create_vlan` run reported that it CREATED the VLAN
+    (issue #1769), the one reading of that answer.
+
+    True only when the driver's returned dict carries `created` with the JSON value
+    `true` (Python `True`, compared by identity): the VLAN was not on the switch before
+    the call. Every other answer means "already present, or the driver cannot tell":
+    `created` false, absent (a driver written before the key existed), or any value but
+    `True` (`1`, `"true"`, null), and a result or output that is not a dict. HERD
+    deletes a VLAN at release only from switches where this returned True, so every
+    doubtful answer errs toward leaving the VLAN on the switch. The caller judges
+    success first (`driver_result_failed`); this reads nothing else.
+    """
+    if not isinstance(result, dict):
+        return False
+    output = result.get("output")
+    return isinstance(output, dict) and output.get("created") is True
+
+
 # The fixed `error` a device verdict carries when a SUCCESS `status` run's
 # answer says the device is unreachable (`status_output_says_unreachable`). It
 # is HERD-authored text, never the driver's own `error`.

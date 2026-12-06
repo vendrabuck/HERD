@@ -2388,7 +2388,8 @@ async def _apply_one_port_action(
 #
 # VLAN DEFINITION lifecycle (issue #442, Option B, decided 2026-08-01) is HERD-owned and
 # coupled to the allocation lifecycle: create_vlan on the first built membership of a
-# fabric allocation (before the first add_to_vlan per switch), delete_vlan on last-free.
+# fabric allocation (before the first add_to_vlan per switch), delete_vlan on last-free,
+# only on the switches where create_vlan reported that it created the VLAN (issue #1769).
 # The definition scope is the same hop walk WITHOUT the trunk exclusion (transit switches
 # need the definition to forward). Both halves live in the shared allocation-transition
 # code (_define_pending_for_allocations inside _apply_l2_memberships, and the undefine in
@@ -2466,7 +2467,7 @@ async def _run_vlan_definition_op(
     res_uuid: uuid.UUID,
     ctx: UpstreamReader | _ReleasePassReads,
     get_db_session,
-) -> tuple[bool, int, str | None]:
+) -> tuple[bool, int, str | None, bool]:
     """Drive one create_vlan/delete_vlan definition op on a switch (issue #442).
 
     `ctx` is the event's UpstreamReader for a create, and the release pass's
@@ -2479,8 +2480,14 @@ async def _run_vlan_definition_op(
     ops are rare (an allocation's first built membership, a scope growth, last-free),
     so the extra login alongside the membership loop's own session is accepted for the
     simplicity of one shared helper serving create and delete alike. Returns
-    (ok, attempts, error); the CALLER owns the consequence of a failure (park the
-    dependent membership builds for create, log-and-continue for delete).
+    (ok, attempts, error, created); the CALLER owns the consequence of a failure (park
+    the dependent membership builds for create, log-and-continue for delete).
+    `created` (issue #1769) is true only for a successful create_vlan whose driver
+    reported that it created the VLAN (execution_service.vlan_create_reported_created);
+    it is false for a delete, a failure, and a create that found the VLAN present or
+    could not tell. With in-line retries it reads the answer of the attempt that
+    succeeded, so a create whose first attempt landed but answered a failure is
+    reported as present by the retry and is never deleted.
     """
     from datetime import datetime, timezone
 
@@ -2491,6 +2498,7 @@ async def _run_vlan_definition_op(
         extract_password_keys,
         redact_context_for_logging,
         update_execution_run,
+        vlan_create_reported_created,
     )
 
     switch_uuid = uuid.UUID(switch_id)
@@ -2499,9 +2507,9 @@ async def _run_vlan_definition_op(
         await ctx.get_template(switch_data.get("template_id", "")) if switch_data else None
     )
     if switch_data is None:
-        return False, 0, f"{WIRING_UNRESOLVABLE_REASON}: L2 switch {switch_id} not found"
+        return False, 0, f"{WIRING_UNRESOLVABLE_REASON}: L2 switch {switch_id} not found", False
     if template_data is None:
-        return False, 0, wiring_template_missing_reason("l2", switch_id)
+        return False, 0, wiring_template_missing_reason("l2", switch_id), False
 
     driver_id = uuid.UUID(switch_data["driver_id"])
     driver_sha256 = switch_data.get("driver_sha256", "unknown")
@@ -2516,7 +2524,7 @@ async def _run_vlan_definition_op(
             )
         except Exception as exc:  # noqa: BLE001 - a load failure strands the op
             reason, load_attempts = _wiring_load_failure(exc, switch_id)
-            return False, load_attempts, reason
+            return False, load_attempts, reason, False
 
     redacted = redact_context_for_logging(context, password_keys)
     method_kwargs = {"vlan_id": vlan_id}
@@ -2546,7 +2554,7 @@ async def _run_vlan_definition_op(
                 started_at=started,
                 completed_at=datetime.now(timezone.utc),
             )
-            return False, login_attempts, err
+            return False, login_attempts, err, False
         ok, attempts, err, result = await _run_driver_with_retry(
             driver_path, action, context, password_keys, method_kwargs=method_kwargs
         )
@@ -2561,7 +2569,8 @@ async def _run_vlan_definition_op(
         )
         # Logout is best-effort: the definition outcome is already decided and recorded.
         await _run_driver_with_retry(driver_path, "logout", context, password_keys)
-    return ok, attempts, err
+    created = ok and action == "create_vlan" and vlan_create_reported_created(result)
+    return ok, attempts, err, created
 
 
 async def _undo_unrecorded_definition(
@@ -2569,12 +2578,18 @@ async def _undo_unrecorded_definition(
     switch_id: str,
     ctx: UpstreamReader,
     get_db_session,
+    *,
+    created: bool,
 ) -> None:
     """Drive delete_vlan for a create_vlan the define pre-pass could not record because
     the allocation `row` was released meanwhile (issue #1413).
 
     The release winner deletes only the switches it read in defined_switch_ids, and this
-    switch was never added there, so this is the one delete it gets. It is judged by the
+    switch was never added there, so this is the one delete it gets. It runs only when
+    that create_vlan reported that it created the VLAN (`created`, issue #1769): a VLAN
+    that was already on the switch, or a create whose driver could not tell, is left in
+    place with one line logged with the action `vlan_define_undo_skipped_not_created`,
+    and nothing else is asked. Otherwise it is judged by the
     rule the release's own deletes use (WIRE-VLAN-11): when another ACTIVE allocation now
     holds the number in the switch's current component, no delete runs. When that cannot
     be judged (TransientUpstreamError from the fabric lookup) no delete runs and one line
@@ -2584,6 +2599,20 @@ async def _undo_unrecorded_definition(
     """
     from app.services.vlan_service import FabricResolver, find_superseding_allocation
 
+    if not created:
+        logger.info(
+            "Not undoing create_vlan for VLAN %d on switch %s (allocation %s released "
+            "meanwhile): the driver did not report that it created the VLAN, so it is "
+            "left in place",
+            row.vlan_id,
+            switch_id,
+            row.id,
+            extra={
+                "action": "vlan_define_undo_skipped_not_created",
+                "vlan_assignment_id": str(row.id),
+            },
+        )
+        return
     try:
         async with get_db_session() as db:
             winner = await find_superseding_allocation(db, row, [switch_id], FabricResolver())
@@ -2611,7 +2640,7 @@ async def _undo_unrecorded_definition(
             winner,
         )
         return
-    ok, _attempts, err = await _run_vlan_definition_op(
+    ok, _attempts, err, _created = await _run_vlan_definition_op(
         switch_id, "delete_vlan", row.vlan_id, row.reservation_id, ctx, get_db_session
     )
     if not ok:
@@ -2636,18 +2665,23 @@ async def _define_pending_for_allocations(
     allocation, the pending set is switch_device_ids (the transit-inclusive definition
     scope) minus defined_switch_ids, so a transit-only switch is defined even though it
     never gains a membership, and a switch whose earlier create failed is re-attempted
-    on the next apply. A gated success appends the switch to defined_switch_ids;
-    create_vlan against an already-defined VLAN is REQUIRED to succeed (the documented
-    driver idempotency contract), which is what makes this convergence loop safe under
-    redelivery and concurrent list updates. Returns {switch_id: (attempts, error)} for
-    the failures; the caller parks that switch's dependent membership builds (no new
-    row type, per the #442 decision) and a transit-only failure is only loudly logged
-    here (there is no membership row to park; the pending set keeps it retried).
+    on the next apply. A gated success appends the switch to defined_switch_ids, and to
+    created_switch_ids only when the driver reported that it created the VLAN (issue
+    #1769); create_vlan against an already-defined VLAN is REQUIRED to succeed (the
+    documented driver idempotency contract), which is what makes this convergence loop
+    safe under redelivery and concurrent list updates. A switch already in
+    defined_switch_ids is not pending, so a redelivered or retried define drives no
+    second create_vlan there and cannot change what the first one recorded. Returns
+    {switch_id: (attempts, error)} for the failures; the caller parks that switch's
+    dependent membership builds (no new row type, per the #442 decision) and a
+    transit-only failure is only loudly logged here (there is no membership row to
+    park; the pending set keeps it retried).
 
     Issue #1413: the success is recorded through vlan_service.record_allocation_defined,
     under the allocation's row lock and only while it is ACTIVE. When the allocation was
     released after this pass read it, the switch is not recorded; the create just made
-    is undone by _undo_unrecorded_definition, the rest of that allocation's pending
+    is undone by _undo_unrecorded_definition when its driver reported that it created
+    the VLAN (and left in place otherwise), the rest of that allocation's pending
     switches are not defined, and each of them, the undone one included, is returned as
     a failure with attempts 0 and JOIN_LOST_ALLOCATION_RELEASED, so the caller parks
     the joins on those switches instead of driving them on the released number. Joins
@@ -2682,12 +2716,14 @@ async def _define_pending_for_allocations(
             if str(s) not in {str(d) for d in (row.defined_switch_ids or [])}
         ]
         for index, switch_id in enumerate(pending):
-            ok, attempts, err = await _run_vlan_definition_op(
+            ok, attempts, err, created = await _run_vlan_definition_op(
                 switch_id, "create_vlan", row.vlan_id, row.reservation_id, ctx, get_db_session
             )
             if ok:
                 async with get_db_session() as db:
-                    recorded = await record_allocation_defined(db, va_uuid, switch_id)
+                    recorded = await record_allocation_defined(
+                        db, va_uuid, switch_id, created=created
+                    )
                 if recorded:
                     continue
                 # Issue #1413: the allocation was released after this pass read it, so
@@ -2715,7 +2751,9 @@ async def _define_pending_for_allocations(
                         "switch_ids": not_defined,
                     },
                 )
-                await _undo_unrecorded_definition(row, switch_id, ctx, get_db_session)
+                await _undo_unrecorded_definition(
+                    row, switch_id, ctx, get_db_session, created=created
+                )
                 break
             else:
                 failures[switch_id] = (attempts, err or "create_vlan failed")
@@ -2891,10 +2929,16 @@ async def _release_orphaned_allocations(
 
     The undefine half of the shared allocation-transition step (issue #442, Option B):
     on last-free, delete_vlan runs per switch in defined_switch_ids (what create_vlan
-    provably defined, never the raw scope). Guards, per the decision:
+    provably defined, never the raw scope) that is also in created_switch_ids (issue
+    #1769: where the driver reported that its create_vlan created the VLAN). A switch
+    where the VLAN was already present, or where the driver could not tell, is never
+    asked to delete it: it stays listed in defined_switch_ids, and one line is logged
+    with the action `vlan_delete_skipped_not_created` and its `switch_ids`. An
+    allocation with no such switch asks cabling nothing and drives no delete. Below,
+    "the delete targets" are the switches in both lists. Guards, per the decision:
 
       - Reuse race: skipped entirely when another ACTIVE allocation now holds the same
-        vlan_id in the CURRENT connected component of any switch in defined_switch_ids:
+        vlan_id in the CURRENT connected component of any of the delete targets:
         the number was re-allocated by the time the delete would run, so deleting would
         strip the newer reservation's definition (the #424 supersession rule, applied to
         definitions). The winner's own define pass is idempotent. Reachability is judged
@@ -2987,13 +3031,32 @@ async def _release_orphaned_allocations(
             await db.refresh(row)
             logger.info("Released orphaned VLAN allocation %s (last membership left)", va_id)
 
-        defined = [str(s) for s in (row.defined_switch_ids or [])]
-        if not defined:
+        # Issue #1769: delete only where HERD created the VLAN. A switch defined but not
+        # created (the VLAN was already there, or the driver could not tell) keeps it.
+        created = {str(s) for s in (row.created_switch_ids or [])}
+        listed = [str(s) for s in (row.defined_switch_ids or [])]
+        targets = [s for s in listed if s in created]
+        left_in_place = [s for s in listed if s not in created]
+        if left_in_place:
+            logger.info(
+                "Leaving VLAN %d on switches %s (allocation %s, reservation %s): HERD's "
+                "create_vlan did not report creating it there",
+                row.vlan_id,
+                left_in_place,
+                row.id,
+                row.reservation_id,
+                extra={
+                    "action": "vlan_delete_skipped_not_created",
+                    "vlan_assignment_id": str(row.id),
+                    "switch_ids": left_in_place,
+                },
+            )
+        if not targets:
             continue
 
         try:
             async with get_db_session() as db:
-                winner = await find_superseding_allocation(db, row, defined, resolver)
+                winner = await find_superseding_allocation(db, row, targets, resolver)
         except TransientUpstreamError as exc:
             logger.error(
                 "Skipping delete_vlan for VLAN %d (allocation %s, reservation %s): "
@@ -3003,7 +3066,7 @@ async def _release_orphaned_allocations(
                 row.id,
                 row.reservation_id,
                 exc,
-                defined,
+                targets,
                 extra={"action": "vlan_delete_unjudged"},
             )
             continue
@@ -3013,16 +3076,16 @@ async def _release_orphaned_allocations(
                 "current component of switches %s (allocation %s superseded by %s) by "
                 "the time the delete would run",
                 row.vlan_id,
-                defined,
+                targets,
                 row.id,
                 winner,
             )
             continue
 
         remaining: list[str] = []
-        for index, switch_id in enumerate(defined):
+        for index, switch_id in enumerate(targets):
             try:
-                ok, _attempts, err = await _run_vlan_definition_op(
+                ok, _attempts, err, _created = await _run_vlan_definition_op(
                     switch_id, "delete_vlan", row.vlan_id, row.reservation_id, reads, get_db_session
                 )
             except TransientUpstreamError as exc:
@@ -3030,7 +3093,7 @@ async def _release_orphaned_allocations(
                 # driver call, so this switch and the ones not yet tried keep their
                 # definition and stay listed; deletes that already succeeded are trimmed
                 # below. Class name only: the error text can carry upstream detail.
-                not_reached = defined[index:]
+                not_reached = targets[index:]
                 remaining.extend(not_reached)
                 logger.error(
                     "Skipping delete_vlan for VLAN %d on switches %s (allocation %s, "
@@ -3064,12 +3127,12 @@ async def _release_orphaned_allocations(
                 row.reservation_id,
                 err,
             )
-        if remaining != defined:
+        if remaining != targets:
             # Issue #1413: remove what was deleted from the list as it stands now, under
             # the row lock, never overwrite it with this pass's copy.
             async with get_db_session() as db:
                 await trim_allocation_definitions(
-                    db, row.id, [s for s in defined if s not in remaining]
+                    db, row.id, [s for s in targets if s not in remaining]
                 )
 
 

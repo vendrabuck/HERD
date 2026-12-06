@@ -51,6 +51,8 @@ const STATUS_COLORS: Record<string, string> = {
   // keys carry a prefix and the page passes a label.
   WEBHOOK_ACTIVE: "bg-green-100 text-green-800",
   WEBHOOK_PAUSED: "bg-gray-100 text-gray-600",
+  // From its delete_pending flag (issue #1771): a delete that did not finish.
+  WEBHOOK_DELETE_PENDING: "bg-amber-100 text-amber-800",
 
   // Webhook delivery ledger status (issue #1330), lowercase as the integration
   // service stores it and rendered verbatim; `failed` is the entry above.

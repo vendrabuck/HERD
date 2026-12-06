@@ -223,6 +223,7 @@ async def _seed(session_factory, h: _Harness, vlan_id: int) -> uuid.UUID:
             vlan_id=vlan_id,
             switch_device_ids=list(h.switches),
             defined_switch_ids=list(h.switches),
+            created_switch_ids=list(h.switches),
             status="ACTIVE",
         )
         rival = VlanAssignment(
@@ -283,6 +284,7 @@ async def _foreign_snapshot(session_factory, h: _Harness):
                     VlanAssignment.released_at,
                     VlanAssignment.switch_device_ids,
                     VlanAssignment.defined_switch_ids,
+                    VlanAssignment.created_switch_ids,
                 ).where(VlanAssignment.reservation_id != h.reservation)
             )
         ).all()
@@ -531,6 +533,7 @@ async def test_the_loser_never_touches_a_new_allocation_of_the_same_number(sessi
                     vlan_id=vlan_id,
                     switch_device_ids=list(h.switches),
                     defined_switch_ids=list(h.switches),
+                    created_switch_ids=list(h.switches),
                     status="ACTIVE",
                 )
                 s.add(fresh)

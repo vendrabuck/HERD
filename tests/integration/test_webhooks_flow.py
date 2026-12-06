@@ -405,6 +405,90 @@ async def test_paused_webhook_receives_nothing_until_resumed(admin_client, fresh
         await admin_client.delete(f"/v1/webhooks/{control['id']}")
 
 
+async def test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes(
+    admin_client, fresh_device
+):
+    """Issue #1771 (INTEG-HOOK-25, INTEG-HOOK-9, INTEG-HOOK-11), against the real
+    secrets service and Postgres. A delete whose answer was lost after the secrets
+    service removed the key leaves the row with `delete_started_at` set and the key
+    gone; that state is made here directly (the column set and the secret's row
+    removed through psql), since no seam delays the secrets service's answer. The
+    subscription then shows `delete_pending`, refuses a resume with 409, and is not
+    delivered to; a second delete answers 204, and the subscription and its ledger
+    are gone.
+
+    The wait is positive. The integration service's health durable fetches one
+    message at a time and handles it to the end before the next fetch, and
+    handle_event returns only after every target's delivery has returned, which a
+    delivery does after it records its row. So once a control subscription holds a
+    row for a sentinel event published after the event under test, the fan-out of
+    that event has finished for every target it loaded: a row for the marked
+    subscription would already be there."""
+    pending = await _register_webhook(
+        admin_client, ECHO_TARGET, event_types=["device.health_transition"]
+    )
+    control = await _register_webhook(
+        admin_client, ECHO_TARGET, event_types=["device.health_transition"]
+    )
+    finished = False
+    try:
+        key_id = _psql(
+            "SELECT signing_key_id FROM integration.webhook_subscriptions "
+            f"WHERE id = '{pending['id']}'",
+            tuples_only=True,
+        )
+        assert key_id.returncode == 0, key_id.stderr
+        key_id = str(uuid.UUID(key_id.stdout.strip()))
+        marked = _psql(
+            "UPDATE integration.webhook_subscriptions SET delete_started_at = now() "
+            f"WHERE id = '{pending['id']}'"
+        )
+        assert marked.returncode == 0, marked.stderr
+        removed = _psql(f"DELETE FROM secrets.secrets WHERE id = '{key_id}'")
+        assert removed.returncode == 0, removed.stderr
+
+        row = await admin_client.get(f"/v1/webhooks/{pending['id']}")
+        assert row.status_code == 200, row.text
+        assert (row.json()["is_active"], row.json()["delete_pending"]) == (True, True)
+        refused = await admin_client.patch(
+            f"/v1/webhooks/{pending['id']}", json={"is_active": True}
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.json() == {
+            "detail": "A delete of this subscription has not finished, so its signing key "
+            "may be gone; delete it again"
+        }
+
+        event = _health_transition_payload(fresh_device["id"])
+        await _publish_health_event(event)
+        control_rows = await _poll_for_status(
+            admin_client, control["id"], {"delivered"}, event_id=event["event_id"]
+        )
+        assert control_rows, "the control subscription never received the event"
+        sentinel = _health_transition_payload(fresh_device["id"])
+        await _publish_health_event(sentinel)
+        sentinel_rows = await _poll_for_status(
+            admin_client, control["id"], {"delivered"}, event_id=sentinel["event_id"]
+        )
+        assert sentinel_rows, "the control subscription never received the sentinel event"
+        ledger = await admin_client.get(f"/v1/webhooks/{pending['id']}/deliveries")
+        assert ledger.status_code == 200, ledger.text
+        assert [
+            r for r in ledger.json() if r["event_id"] in {event["event_id"], sentinel["event_id"]}
+        ] == []
+
+        gone = await admin_client.delete(f"/v1/webhooks/{pending['id']}")
+        assert gone.status_code == 204, gone.text
+        finished = True
+        after = await admin_client.get(f"/v1/webhooks/{pending['id']}")
+        assert after.status_code == 404, after.text
+        assert after.json() == {"detail": "Webhook not found"}
+    finally:
+        if not finished:
+            await admin_client.delete(f"/v1/webhooks/{pending['id']}")
+        await admin_client.delete(f"/v1/webhooks/{control['id']}")
+
+
 async def test_echo_sink_is_closed_through_the_gateway(admin_client, user_client, base_url):
     """Issue #1107: the test sink adds no unauthenticated route to the gateway.
 
@@ -652,6 +736,7 @@ _PAGE_WEBHOOK_KEYS = {
     "description",
     "created_by",
     "created_at",
+    "delete_pending",
 }
 
 # The keys of a ledger row as the page reads it (`WebhookDelivery` there).

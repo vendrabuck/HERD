@@ -204,6 +204,12 @@ TEMPLATE_DATA = {"id": "tmpl-live", "name": "L2 Template", "sections": []}
 SUCCESS_RESULT = {"success": True, "output": {"result": True}, "error": None, "duration_ms": 1}
 
 
+def _create_result(created: bool) -> dict:
+    """A successful create_vlan run answering `created` (issue #1769)."""
+    output = {"result": True, "created": created}
+    return {"success": True, "output": output, "error": None, "duration_ms": 1}
+
+
 def _device(device_id: str, ctype: str) -> dict:
     return {
         "id": device_id,
@@ -239,6 +245,9 @@ class _Harness:
         self.block_returned = False
         # Driver actions that answer a failure (every attempt) while listed here.
         self.fail: set[str] = set()
+        # Switches whose create_vlan answers that the VLAN was already there (issue
+        # #1769); every other switch's create answers that it created the VLAN.
+        self.present: set[str] = set()
         self._fabrics: dict[str, uuid.UUID] = defaultdict(uuid.uuid4)
         for sid in self.switches:
             self._fabrics[sid] = self.fabric
@@ -255,6 +264,8 @@ class _Harness:
             self.block_returned = True
         if action in self.fail:
             return {"success": False, "output": None, "error": "boom", "duration_ms": 1}
+        if action == "create_vlan":
+            return _create_result(switch not in self.present)
         return SUCCESS_RESULT
 
     async def _fetch_device(self, device_id, client=None):
@@ -311,8 +322,11 @@ async def _free_vlan_numbers(session_factory, count: int) -> list[int]:
     return free[:count]
 
 
-async def _seed(session_factory, h: _Harness, vlan_id: int, *, scope, defined, status="ACTIVE"):
-    """The allocation under test (no ACTIVE member) plus the foreign rows, committed."""
+async def _seed(
+    session_factory, h: _Harness, vlan_id: int, *, scope, defined, created=None, status="ACTIVE"
+):
+    """The allocation under test (no ACTIVE member) plus the foreign rows, committed.
+    `created` (issue #1769) defaults to every switch in `defined`."""
     async with session_factory() as s:
         mine = VlanAssignment(
             reservation_id=h.reservation,
@@ -320,6 +334,7 @@ async def _seed(session_factory, h: _Harness, vlan_id: int, *, scope, defined, s
             vlan_id=vlan_id,
             switch_device_ids=list(scope),
             defined_switch_ids=list(defined),
+            created_switch_ids=list(defined if created is None else created),
             status=status,
         )
         rival = VlanAssignment(
@@ -395,6 +410,7 @@ async def _foreign_snapshot(session_factory, h: _Harness):
                     VlanAssignment.released_at,
                     VlanAssignment.switch_device_ids,
                     VlanAssignment.defined_switch_ids,
+                    VlanAssignment.created_switch_ids,
                 ).where(VlanAssignment.reservation_id != h.reservation)
             )
         ).all()
@@ -445,9 +461,11 @@ async def _own_memberships(session_factory, h: _Harness) -> list:
 
 async def _assert_invariants(session_factory, h: _Harness, before):
     """No own ACTIVE membership on an allocation that is not ACTIVE; every create_vlan
-    the test drove is followed by a delete_vlan of the same switch and number, or the
-    switch is listed on an ACTIVE own allocation holding that number; foreign rows are
-    unchanged and no foreign execution run was written."""
+    the test drove that created the VLAN is followed by a delete_vlan of the same switch
+    and number, or the switch is listed as created on an ACTIVE own allocation holding
+    that number; no create_vlan that found the VLAN already there (issue #1769) is ever
+    followed by a delete_vlan of it; foreign rows are unchanged and no foreign execution
+    run was written."""
     allocations = await _own_allocations(session_factory, h)
     for m in await _own_memberships(session_factory, h):
         if m.status == "ACTIVE":
@@ -459,8 +477,11 @@ async def _assert_invariants(session_factory, h: _Harness, before):
         if action != "create_vlan":
             continue
         deleted_later = ("delete_vlan", switch, vlan) in h.calls[index + 1 :]
+        if switch in h.present:
+            assert not deleted_later, f"VLAN {vlan} deleted from {switch}, where it was before"
+            continue
         still_listed = any(
-            a.status == "ACTIVE" and a.vlan_id == vlan and switch in a.defined_switch_ids
+            a.status == "ACTIVE" and a.vlan_id == vlan and switch in a.created_switch_ids
             for a in allocations.values()
         )
         assert deleted_later or still_listed, f"orphan definition of VLAN {vlan} on {switch}"
@@ -771,10 +792,10 @@ async def test_a_define_holding_its_append_makes_the_release_wait_and_delete_it(
         outcomes: list[bool] = []
         real_record = vlan_service.record_allocation_defined
 
-        async def _gated_record(_db, allocation_id, switch_id):
+        async def _gated_record(_db, allocation_id, switch_id, **kwargs):
             # Only the append runs on the gated session: the define's other commits (its
             # execution run rows) are not held.
-            return await real_record(pending.session(gated), allocation_id, switch_id)
+            return await real_record(pending.session(gated), allocation_id, switch_id, **kwargs)
 
         with (
             h.patches(),
@@ -831,12 +852,17 @@ async def test_a_define_and_a_trim_during_the_winners_deletes(session_factory, p
             )
             assert await asyncio.to_thread(h.blocked.wait, COORDINATION_TIMEOUT)
             async with session_factory() as s:
-                recorded = await vlan_service.record_allocation_defined(s, alloc, refused)
+                recorded = await vlan_service.record_allocation_defined(
+                    s, alloc, refused, created=True
+                )
             async with session_factory() as s:
                 await s.execute(
                     update(VlanAssignment)
                     .where(VlanAssignment.id == alloc)
-                    .values(defined_switch_ids=[deleted, outside])
+                    .values(
+                        defined_switch_ids=[deleted, outside],
+                        created_switch_ids=[deleted, outside],
+                    )
                 )
                 await s.commit()
             winner_was_deleting = not h.block_returned
@@ -847,6 +873,7 @@ async def test_a_define_and_a_trim_during_the_winners_deletes(session_factory, p
         assert recorded is False
         row = (await _own_allocations(session_factory, h))[alloc]
         assert (row.status, row.defined_switch_ids) == ("RELEASED", [outside])
+        assert row.created_switch_ids == [outside]
         assert await _foreign_snapshot(session_factory, h) == before
     finally:
         await pending.settle()
@@ -917,10 +944,10 @@ async def test_two_defines_of_one_allocation_keep_both_switches(
         first_engine, _ = tagged("define-a")
         second_engine, second_app = tagged("define-b")
         a = pending.session(_gated_maker(first_engine, gate))
-        holder = pending.task(vlan_service.record_allocation_defined(a, alloc, first))
+        holder = pending.task(vlan_service.record_allocation_defined(a, alloc, first, created=True))
         await asyncio.wait_for(gate.inside.wait(), COORDINATION_TIMEOUT)
         b = pending.session(async_sessionmaker(second_engine, expire_on_commit=False))
-        other = pending.task(vlan_service.record_allocation_defined(b, alloc, second))
+        other = pending.task(vlan_service.record_allocation_defined(b, alloc, second, created=True))
         waited = await _seen_waiting(pg_engine, second_app, other)
         holder_was_holding = not gate.returned
         gate.proceed.set()
@@ -932,6 +959,116 @@ async def test_two_defines_of_one_allocation_keep_both_switches(
         row = (await _own_allocations(session_factory, h))[alloc]
         assert row.defined_switch_ids == sorted([first, second])
         assert await _foreign_snapshot(session_factory, h) == before
+    finally:
+        await pending.settle()
+        await _cleanup(session_factory, h)
+
+
+@pytest.mark.parametrize("holder_created", [True, False], ids=["created_first", "present_first"])
+async def test_two_defines_of_one_switch_keep_it_created_whichever_records_first(
+    session_factory, pg_engine, tagged, pending, holder_created
+):
+    """Two define passes of one allocation both drove create_vlan on the same switch:
+    one created the VLAN and the other then found it present (issue #1769). One has read
+    the row FOR UPDATE and not yet written; the other waits on the row lock and then
+    records on the row as the first left it. Whichever records first, the switch is
+    listed once as defined and once as created: an "already present" record never
+    removes a "created" one."""
+    h = _Harness(n_switches=1)
+    (vlan_id,) = await _free_vlan_numbers(session_factory, 1)
+    (switch,) = h.switches
+    try:
+        alloc = await _seed(session_factory, h, vlan_id, scope=h.switches, defined=[])
+        before = await _foreign_snapshot(session_factory, h)
+        gate = pending.gate(flush_first=False)
+        first_engine, _ = tagged("define-a")
+        second_engine, second_app = tagged("define-b")
+        a = pending.session(_gated_maker(first_engine, gate))
+        holder = pending.task(
+            vlan_service.record_allocation_defined(a, alloc, switch, created=holder_created)
+        )
+        await asyncio.wait_for(gate.inside.wait(), COORDINATION_TIMEOUT)
+        b = pending.session(async_sessionmaker(second_engine, expire_on_commit=False))
+        other = pending.task(
+            vlan_service.record_allocation_defined(b, alloc, switch, created=not holder_created)
+        )
+        waited = await _seen_waiting(pg_engine, second_app, other)
+        holder_was_holding = not gate.returned
+        gate.proceed.set()
+        results = await asyncio.wait_for(asyncio.gather(holder, other), COORDINATION_TIMEOUT)
+
+        assert holder_was_holding
+        assert waited, "the second define must wait on the first one's lock"
+        assert results == [True, True]
+        row = (await _own_allocations(session_factory, h))[alloc]
+        assert (row.defined_switch_ids, row.created_switch_ids) == ([switch], [switch])
+        assert await _foreign_snapshot(session_factory, h) == before
+    finally:
+        await pending.settle()
+        await _cleanup(session_factory, h)
+
+
+async def test_a_release_waiting_on_a_define_that_found_the_vlan_present_leaves_it(
+    session_factory, pg_engine, tagged, pending
+):
+    """As test_a_define_holding_its_append_makes_the_release_wait_and_delete_it, but the
+    switch being defined answered that the VLAN was already there (issue #1769): the
+    release waits for the define's append, releases the row as the define left it, and
+    deletes the VLAN only from the switch HERD created it on. The other switch keeps its
+    VLAN and stays listed as defined, not created."""
+    h = _Harness()
+    (vlan_id,) = await _free_vlan_numbers(session_factory, 1)
+    created, present = h.switches[0], h.switches[1]
+    h.present = {present}
+    try:
+        alloc = await _seed(session_factory, h, vlan_id, scope=h.switches, defined=[created])
+        before = await _foreign_snapshot(session_factory, h)
+        gate = pending.gate(flush_first=False)
+        define_engine, _ = tagged("define")
+        gated = _gated_maker(define_engine, gate)
+        release_engine, release_app = tagged("release")
+        outcomes: list[bool] = []
+        real_record = vlan_service.record_allocation_defined
+
+        async def _gated_record(_db, allocation_id, switch_id, **kwargs):
+            return await real_record(pending.session(gated), allocation_id, switch_id, **kwargs)
+
+        with (
+            h.patches(),
+            patch("app.services.vlan_service.record_allocation_defined", new=_gated_record),
+        ):
+            define = pending.task(
+                _define_pending_for_allocations({alloc}, h.reader(), _session_ctx(session_factory))
+            )
+            await asyncio.wait_for(gate.inside.wait(), COORDINATION_TIMEOUT)
+            release = pending.task(
+                _releaser(
+                    "removal_pass",
+                    async_sessionmaker(release_engine, expire_on_commit=False),
+                    alloc,
+                    outcomes,
+                    reader=h.reader(),
+                )
+            )
+            waited = await _seen_waiting(pg_engine, release_app, release)
+            define_was_holding = not gate.returned
+            gate.proceed.set()
+            failures = await asyncio.wait_for(define, COORDINATION_TIMEOUT)
+            await asyncio.wait_for(release, COORDINATION_TIMEOUT)
+
+        assert define_was_holding
+        assert waited, "the release must wait on the define's lock"
+        assert failures == {}
+        assert outcomes == [True]
+        assert h.of("create_vlan") == [(present, vlan_id)]
+        assert h.of("delete_vlan") == [(created, vlan_id)]
+        row = (await _own_allocations(session_factory, h))[alloc]
+        assert (row.status, row.defined_switch_ids, row.created_switch_ids) == (
+            "RELEASED",
+            [present],
+            [],
+        )
+        await _assert_invariants(session_factory, h, before)
     finally:
         await pending.settle()
         await _cleanup(session_factory, h)
@@ -1494,6 +1631,7 @@ async def test_two_joins_on_one_port_lock_its_foreign_rows_in_one_order(
                 vlan_id=vlan_two,
                 switch_device_ids=[switch],
                 defined_switch_ids=[switch],
+                created_switch_ids=[switch],
                 status="ACTIVE",
             )
             s.add(alloc)

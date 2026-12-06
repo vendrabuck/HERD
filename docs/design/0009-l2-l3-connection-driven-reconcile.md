@@ -288,6 +288,8 @@ already-defined VLAN is a documented driver idempotency requirement
 (docs/DRIVERS.md). The phase 6/7 test pins asserting the absence of
 delete_vlan and create_vlan were deliberately flipped with this change.
 
+Follow-up 2026-12-06 (issue #1769): delete_vlan now runs only on the defined switches where create_vlan answered `created: true` (`vlan_assignments.created_switch_ids`, migration 0024), and supersession is asked about those switches only; a VLAN that was already on a switch, or whose driver cannot tell, is left there at release (WIRE-VLAN-11).
+
 ## Decision 2026-08-21: per-line canvas layer stays annotation-only (issue #531)
 
 Issue #531's ports half (PR #545) made cabling's fork-save resolver honor

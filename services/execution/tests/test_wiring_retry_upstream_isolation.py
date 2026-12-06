@@ -500,6 +500,7 @@ async def _seed_superseded_cleanup_case(cleanup_switch: uuid.UUID) -> tuple:
             fabric_id=uuid.uuid4(),
             vlan_id=1003,
             defined_switch_ids=[str(cleanup_switch)],
+            created_switch_ids=[str(cleanup_switch)],
         )
         alloc_d = VlanAssignment(reservation_id=res_d, fabric_id=uuid.uuid4(), vlan_id=1004)
         s.add_all([alloc_c, alloc_d])
@@ -707,7 +708,10 @@ async def test_l2_apply_tail_delete_read_failure_is_not_a_reservation_skip(caplo
         await s.execute(
             update(VlanAssignment)
             .where(VlanAssignment.reservation_id == res_a)
-            .values(defined_switch_ids=[str(member_a), str(transit_a)])
+            .values(
+                defined_switch_ids=[str(member_a), str(transit_a)],
+                created_switch_ids=[str(member_a), str(transit_a)],
+            )
         )
         await s.commit()
 
@@ -822,7 +826,10 @@ async def test_a_failure_in_one_release_pass_does_not_reach_a_later_pass_in_the_
         await s.execute(
             update(VlanAssignment)
             .where(VlanAssignment.reservation_id == res_a)
-            .values(defined_switch_ids=[str(member_m), str(switch_x)])
+            .values(
+                defined_switch_ids=[str(member_m), str(switch_x)],
+                created_switch_ids=[str(member_m), str(switch_x)],
+            )
         )
         await s.commit()
     res_c, c_id = await _seed_superseded_cleanup_case(switch_x)
@@ -856,6 +863,7 @@ async def test_a_failed_intent_read_does_not_stop_the_same_reservations_release_
             await s.execute(select(VlanAssignment).where(VlanAssignment.reservation_id == res_a))
         ).scalar_one()
         alloc.defined_switch_ids = [str(member_m), str(switch_x)]
+        alloc.created_switch_ids = [str(member_m), str(switch_x)]
         build = L2PortAssignment(
             reservation_id=res_a,
             switch_device_id=switch_x,

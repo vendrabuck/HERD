@@ -29,7 +29,9 @@ const DELETE_ANSWER_LOST_TEXT =
  * breaks it when long; each per-row action's `aria-label` is plain text and
  * ends with the name, so no text of the label follows it. A pause, resume, or
  * delete answered 404 (another admin deleted the webhook) refetches the list,
- * so the stale row goes.
+ * so the stale row goes. A webhook whose delete did not finish
+ * (`delete_pending`, issue #1771) shows Delete unfinished and what to do, and
+ * offers Delete but neither Pause nor Resume: the server refuses its resume.
  */
 export function WebhooksPage() {
   const webhooksQuery = useWebhooks();
@@ -146,7 +148,14 @@ export function WebhooksPage() {
                           </ul>
                         </td>
                         <td className="px-4 py-3">
-                          {webhook.is_active ? (
+                          {webhook.delete_pending ? (
+                            <>
+                              <StatusBadge status="WEBHOOK_DELETE_PENDING" label="Delete unfinished" />
+                              <p className="mt-1 text-xs text-gray-600">
+                                It receives no events. Delete it again to finish.
+                              </p>
+                            </>
+                          ) : webhook.is_active ? (
                             <StatusBadge status="WEBHOOK_ACTIVE" label="Active" />
                           ) : (
                             <StatusBadge status="WEBHOOK_PAUSED" label="Paused" />
@@ -165,7 +174,7 @@ export function WebhooksPage() {
                             >
                               Deliveries
                             </button>
-                            {webhook.is_active ? (
+                            {webhook.delete_pending ? null : webhook.is_active ? (
                               <button
                                 type="button"
                                 onClick={() => setPauseTarget(webhook)}
