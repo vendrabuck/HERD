@@ -39,7 +39,9 @@ import { describe, expect, it } from "vitest";
  * the call as a statement in a block body).
  *
  * What it misses: a callback given by name (`onSuccess: handleSuccess`,
- * `mutationFn: deleteSecret`) or built elsewhere; the read returned through
+ * `mutationFn: deleteSecret`) or built elsewhere; a callback under a quoted
+ * key (`"onSuccess": () => ...`), whose key is blanked as a string, so the
+ * count test does not see it either; the read returned through
  * a variable or a helper of another name (`const p = qc.invalidateQueries();
  * return p;`, or a function that returns the promise and is called as an
  * expression body); a `fetchQuery` or `ensureQueryData` returned or awaited;
@@ -377,6 +379,7 @@ describe("no mutation hook returns or awaits its list read (issue #1799)", () =>
   // The limits the docstring states, pinned so it stays exactly true.
   it.each([
     ["a callback given by name", "onSuccess: handleSuccess,"],
+    ["a callback under a quoted key", "\"onSuccess\": () => {\n    return qc.invalidateQueries({ queryKey: K });\n  },"],
     ["a read through a variable", "onSuccess: () => {\n    const p = qc.invalidateQueries({ queryKey: K });\n    return p;\n  },"],
     ["a returned fetchQuery", "onSuccess: () => qc.fetchQuery({ queryKey: K, queryFn: f }),"],
     [
