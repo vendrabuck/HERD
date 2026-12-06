@@ -39,6 +39,35 @@ function storedConversationId(reservationId: string): string | null {
   }
 }
 
+// The reservation's reset count: how many times a reset (Start new
+// conversation, or the expired-conversation reset) has run for it in this
+// browser tab. A reset only adds to it, so a turn that read it at send time
+// sees any reset since, however many, even when the stored id is the same
+// (nothing) before and after.
+function resetCountKey(reservationId: string): string {
+  return `herd.assistant.resetCount.${reservationId}`;
+}
+
+function storedResetCount(reservationId: string): string | null {
+  try {
+    return sessionStorage.getItem(resetCountKey(reservationId));
+  } catch {
+    return null;
+  }
+}
+
+function markReset(reservationId: string): void {
+  try {
+    const count = Number.parseInt(sessionStorage.getItem(resetCountKey(reservationId)) ?? "0", 10);
+    sessionStorage.setItem(
+      resetCountKey(reservationId),
+      String((Number.isSafeInteger(count) && count >= 0 ? count : 0) + 1),
+    );
+  } catch {
+    // sessionStorage may be unavailable; the reset still holds in-memory.
+  }
+}
+
 function makeLocalId(): string {
   // Local-only id for React keys on chat bubbles; not the backend message id.
   return `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -97,8 +126,9 @@ export function AIAssistantTab({
     setMessages([]);
     setConversationId(null);
     setInput("");
+    markReset(reservationId);
     persistConversationId(null);
-  }, [persistConversationId]);
+  }, [persistConversationId, reservationId]);
 
   const pushErrorBubble = useCallback((errorText: string) => {
     toast.error(errorText);
@@ -120,6 +150,7 @@ export function AIAssistantTab({
     // that was still streaming when the dialog closed stores its id when it
     // ends, after a reopened tab read storage.
     const storedAtSend = storedConversationId(reservationId);
+    const resetCountAtSend = storedResetCount(reservationId);
     const sendConversationId = conversationId ?? storedAtSend;
     const userMsg: ChatMessage = {
       id: makeLocalId(),
@@ -156,11 +187,15 @@ export function AIAssistantTab({
         const newConvId = result.conversation_id ?? null;
         if (newConvId) {
           setConversationId(newConvId);
-          // Compare and set: store the id only while storage still holds what
-          // it held when this turn was sent. A turn that outlived its dialog
-          // then cannot bring back a conversation a reopened tab has reset, or
-          // replace one that tab has started since.
-          if (storedConversationId(reservationId) === storedAtSend) {
+          // Compare and set: store the id only while storage still holds the
+          // id and the reset count it held when this turn was sent. A turn
+          // that outlived its dialog then cannot undo a reset a reopened tab
+          // made since, whether or not an id was stored when it was sent, or
+          // replace a conversation that tab has started since.
+          if (
+            storedConversationId(reservationId) === storedAtSend &&
+            storedResetCount(reservationId) === resetCountAtSend
+          ) {
             persistConversationId(newConvId);
           }
         }

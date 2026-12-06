@@ -839,4 +839,370 @@ describe("AIAssistantTab (streaming chat)", () => {
       { question: "third dialog", conversation_id: "conv-new" },
     ]);
   });
+
+  const KEY = "herd.assistant.conversationId.res-1";
+
+  /**
+   * Hold the first turn until the returned release is called; it continues the
+   * conversation it was sent with, else starts conv-held, as the server does.
+   * A later question that starts with "refuse" is refused before the stream
+   * opens (503: an error bubble, no conversation); one that starts with
+   * "expire" gets the 404 that names the conversation; any other later
+   * question answers at once, continuing its conversation, else starting
+   * conv-new.
+   */
+  function holdFirstTurnServeRest(bodies: Record<string, unknown>[]) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.post(STREAM_URL, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        bodies.push(body);
+        const sent = typeof body.conversation_id === "string" ? body.conversation_id : null;
+        if (bodies.length === 1) {
+          await released;
+          return sseStream([
+            doneFrame({ answer: "orphan answer", conversation_id: sent ?? "conv-held" }),
+          ]);
+        }
+        if (String(body.question).startsWith("refuse")) {
+          return HttpResponse.json({ detail: "not configured" }, { status: 503 });
+        }
+        if (String(body.question).startsWith("expire")) {
+          return HttpResponse.json({ detail: "Conversation not found" }, { status: 404 });
+        }
+        return sseStream([doneFrame({ answer: "own answer", conversation_id: sent ?? "conv-new" })]);
+      }),
+    );
+    return release;
+  }
+
+  it("keeps Start new conversation when an earlier mount's turn sent with nothing stored ends after it", async () => {
+    // Issue #1740: nothing stored before the reset and nothing stored after it
+    // look the same, so the reset itself must leave a mark the turn can see.
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnServeRest(bodies);
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    renderWithProviders(<ChatHarness />);
+    // A refusal starts no conversation but gives the thread a message, which
+    // is what enables Start new conversation with nothing stored.
+    ask("refuse this one");
+    expect(await screen.findByText("AI feature is not configured")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("assistant-reset")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("assistant-reset"));
+    expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+
+    ask("after the reset");
+    expect(await screen.findByText("own answer")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { question: "asked before closing" },
+      { question: "refuse this one" },
+      { question: "after the reset" },
+    ]);
+  });
+
+  it("keeps the reset after an expired conversation when an earlier mount's turn ends after it", async () => {
+    // The 404 that names the conversation resets it through the same path as
+    // Start new conversation, so it marks the reset too.
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnServeRest(bodies);
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    renderWithProviders(<ChatHarness />);
+    ask("asked after reopening");
+    expect(await screen.findByText("own answer")).toBeInTheDocument();
+    expect(sessionStorage.getItem(KEY)).toBe("conv-new");
+    ask("expire this conversation");
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Conversation expired; starting a new one"),
+    );
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("assistant-input")).toBeEnabled());
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+
+    ask("after the expiry");
+    await waitFor(() => expect(bodies).toHaveLength(4));
+    expect(bodies).toEqual([
+      { question: "asked before closing" },
+      { question: "asked after reopening" },
+      { question: "expire this conversation", conversation_id: "conv-new" },
+      { question: "after the expiry" },
+    ]);
+  });
+
+  it("hands an earlier mount's turn sent with nothing stored to a reopened tab that never reset", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnServeRest(bodies);
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    renderWithProviders(<ChatHarness />);
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem(KEY)).toBe("conv-held");
+
+    ask("after reopening");
+    expect(await screen.findByText("own answer")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { question: "asked before closing" },
+      { question: "after reopening", conversation_id: "conv-held" },
+    ]);
+  });
+
+  type Scope = ReturnType<typeof within>;
+
+  /** Ask in one mount and wait until that turn has ended. */
+  async function askAndSettle(scope: Scope, question: string, bodies: Record<string, unknown>[]) {
+    const before = bodies.length;
+    fireEvent.change(scope.getByTestId("assistant-input"), { target: { value: question } });
+    fireEvent.click(scope.getByTestId("assistant-send"));
+    await waitFor(() => expect(bodies).toHaveLength(before + 1));
+    await waitFor(() => expect(scope.getByTestId("assistant-input")).toBeEnabled());
+  }
+
+  /** Click Start new conversation in one mount, after a refusal that enables it. */
+  async function startNewConversation(scope: Scope, bodies: Record<string, unknown>[]) {
+    await askAndSettle(scope, "refuse to enable the reset", bodies);
+    fireEvent.click(scope.getByTestId("assistant-reset"));
+    expect(scope.getByText("New conversation will start on send.")).toBeInTheDocument();
+  }
+
+  describe("a turn sent before a Start new conversation never stores its id after it, whatever was stored and whichever mount is open", () => {
+    // The state machine of a turn sent from one mount and ending later:
+    // whether a reset had already run before it was sent, x what was stored
+    // at send (an id, or nothing), x what another mount of the same
+    // reservation did meanwhile, x which mount is open when it ends. The held
+    // turn continues the id it was sent with, else starts conv-held; a turn of
+    // the other mount continues its id, else starts conv-new. A reset before
+    // the send is what tells a mark that only counts from a fresh tab, or one
+    // set once, from one every reset changes.
+    type Between = "nothing" | "idle" | "started" | "reset" | "reset twice" | "reset then a turn";
+    type Open = "sender" | "other" | "none";
+    const actions: Record<Between, (scope: Scope, bodies: Record<string, unknown>[]) => Promise<void>> = {
+      nothing: async () => {},
+      idle: async () => {},
+      started: async (scope, bodies) => askAndSettle(scope, "the other mount asks", bodies),
+      reset: async (scope, bodies) => startNewConversation(scope, bodies),
+      "reset twice": async (scope, bodies) => {
+        await startNewConversation(scope, bodies);
+        await startNewConversation(scope, bodies);
+      },
+      "reset then a turn": async (scope, bodies) => {
+        await startNewConversation(scope, bodies);
+        await askAndSettle(scope, "the other mount asks", bodies);
+      },
+    };
+    // Per stored-at-send and action: what storage holds once the held turn has
+    // ended, and what the other mount's next turn sends while it is open.
+    const cases: Array<{
+      stored: string | null;
+      between: Between;
+      storedAfter: string | null;
+      otherNext: string | null;
+    }> = [
+      { stored: null, between: "nothing", storedAfter: "conv-held", otherNext: null },
+      { stored: null, between: "idle", storedAfter: "conv-held", otherNext: "conv-held" },
+      { stored: null, between: "started", storedAfter: "conv-new", otherNext: "conv-new" },
+      { stored: null, between: "reset", storedAfter: null, otherNext: null },
+      { stored: null, between: "reset twice", storedAfter: null, otherNext: null },
+      { stored: null, between: "reset then a turn", storedAfter: "conv-new", otherNext: "conv-new" },
+      { stored: "conv-old", between: "nothing", storedAfter: "conv-old", otherNext: null },
+      { stored: "conv-old", between: "idle", storedAfter: "conv-old", otherNext: "conv-old" },
+      { stored: "conv-old", between: "started", storedAfter: "conv-old", otherNext: "conv-old" },
+      { stored: "conv-old", between: "reset", storedAfter: null, otherNext: null },
+      { stored: "conv-old", between: "reset twice", storedAfter: null, otherNext: null },
+      { stored: "conv-old", between: "reset then a turn", storedAfter: "conv-new", otherNext: "conv-new" },
+    ];
+    const opens: Open[] = ["sender", "other", "none"];
+    // "nothing" means no other mount, so it has none to keep open.
+    const combos = [false, true].flatMap((priorReset) =>
+      cases.flatMap((c) =>
+        opens
+          .filter((open) => !(c.between === "nothing" && open === "other"))
+          .map((open) => ({
+            ...c,
+            priorReset,
+            open,
+            label: `${priorReset ? "reset before send" : "no reset before send"}, stored ${c.stored ?? "nothing"}, ${c.between}, ${open} open at the end`,
+          })),
+      ),
+    );
+
+    it("enumerates all 68 cases", () => {
+      expect(combos).toHaveLength(68);
+      expect(new Set(combos.map((c) => c.label)).size).toBe(68);
+    });
+
+    // A [label, case] pair, so the whole label is the test's name (a "$label"
+    // name is cut at 40 characters).
+    it.each(combos.map((c) => [c.label, c] as const))("%s", async (label, c) => {
+      const { priorReset, stored, between, storedAfter, otherNext, open } = c;
+      sessionStorage.clear();
+      if (priorReset) {
+        // A dialog of the same reservation reset before the held turn was
+        // sent; the id stored at send, if any, a turn stored after that reset.
+        const refused: Record<string, unknown>[] = [];
+        server.use(
+          http.post(STREAM_URL, async ({ request }) => {
+            refused.push((await request.json()) as Record<string, unknown>);
+            return HttpResponse.json({ detail: "not configured" }, { status: 503 });
+          }),
+        );
+        const earlier = renderWithProviders(<ChatHarness />);
+        await startNewConversation(within(earlier.container), refused);
+        earlier.unmount();
+      }
+      if (stored) sessionStorage.setItem(KEY, stored);
+      const bodies: Record<string, unknown>[] = [];
+      const release = holdFirstTurnServeRest(bodies);
+      const orphanAnswered = vi.fn();
+      const sender = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+      const senderScope = within(sender.container);
+      fireEvent.change(senderScope.getByTestId("assistant-input"), {
+        target: { value: "held turn" },
+      });
+      fireEvent.click(senderScope.getByTestId("assistant-send"));
+      await waitFor(() => expect(bodies).toHaveLength(1));
+      if (open !== "sender") sender.unmount();
+
+      const other = between === "nothing" ? null : renderWithProviders(<ChatHarness />);
+      if (other) await actions[between](within(other.container), bodies);
+      if (other && open !== "other") other.unmount();
+
+      release();
+      await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+      expect(sessionStorage.getItem(KEY), label).toBe(storedAfter);
+
+      // The open mount's next turn: the sender takes its turn's id either
+      // way; the other mount sends its own id, else the stored one. That turn
+      // stores the id it ends with, which a dialog opened afterwards resends.
+      let laterSends = storedAfter;
+      if (open === "sender") {
+        await waitFor(() => expect(senderScope.getByTestId("assistant-input")).toBeEnabled());
+        await askAndSettle(senderScope, "next in the sender", bodies);
+        expect(bodies[bodies.length - 1].conversation_id, label).toBe(stored ?? "conv-held");
+        laterSends = stored ?? "conv-held";
+        sender.unmount();
+      } else if (open === "other" && other) {
+        await askAndSettle(within(other.container), "next in the other mount", bodies);
+        expect(bodies[bodies.length - 1].conversation_id, label).toBe(otherNext ?? undefined);
+        laterSends = otherNext ?? "conv-new";
+        other.unmount();
+      }
+      const later = renderWithProviders(<ChatHarness />);
+      await askAndSettle(within(later.container), "next in a later dialog", bodies);
+      expect(bodies[bodies.length - 1].conversation_id, label).toBe(laterSends ?? undefined);
+      later.unmount();
+    });
+  });
+
+  it("keeps one reservation's Start new conversation from blocking another reservation's turn", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const release = holdFirstTurnServeRest(bodies);
+    server.use(
+      http.post("/api/ai/reservations/res-2/assistant/stream", () =>
+        HttpResponse.json({ detail: "not configured" }, { status: 503 }),
+      ),
+    );
+    const orphanAnswered = vi.fn();
+    const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+    ask("asked before closing");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    first.unmount();
+
+    renderWithProviders(<AIAssistantTab reservationId="res-2" />);
+    ask("refuse on res-2");
+    expect(await screen.findByText("AI feature is not configured")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("assistant-reset")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("assistant-reset"));
+    release();
+    await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+    expect(sessionStorage.getItem(KEY)).toBe("conv-held");
+    expect(sessionStorage.getItem("herd.assistant.conversationId.res-2")).toBeNull();
+  });
+
+  it("keeps the chat working in memory, with no uncaught error, when sessionStorage throws on read, on write, or on both", async () => {
+    // What this pins: every read and write of the id and the reset count is
+    // guarded, so nothing throws, and the conversation continues from the id
+    // the tab holds, with none sent after its reset. It does not exercise the
+    // reset count's compare: in these modes every read gives nothing or no
+    // write lands, so the count never changes what a turn stores.
+    const denied = () => {
+      throw new DOMException("storage is unavailable", "SecurityError");
+    };
+    const modes: Array<{ name: string; read: boolean; write: boolean }> = [
+      { name: "read", read: true, write: false },
+      { name: "write", read: false, write: true },
+      { name: "both", read: true, write: true },
+    ];
+    // An error a handler throws reaches the window as an uncaught error.
+    const uncaught: unknown[] = [];
+    const onError = (event: ErrorEvent) => {
+      uncaught.push(event.error);
+      event.preventDefault();
+    };
+    for (const { name, read, write } of modes) {
+      sessionStorage.clear();
+      window.addEventListener("error", onError);
+      const spies = [
+        ...(read ? [vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied)] : []),
+        ...(write
+          ? [
+              vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied),
+              vi.spyOn(Storage.prototype, "removeItem").mockImplementation(denied),
+            ]
+          : []),
+      ];
+      try {
+        const bodies: Record<string, unknown>[] = [];
+        const release = holdFirstTurnServeRest(bodies);
+        const orphanAnswered = vi.fn();
+        const first = renderWithProviders(<ChatHarness onAnswer={orphanAnswered} />);
+        ask("asked before closing");
+        await waitFor(() => expect(bodies).toHaveLength(1));
+        first.unmount();
+
+        // The reopened tab sees no kept conversation, resets, and the earlier
+        // turn's end does not reach it.
+        const reopened = renderWithProviders(<ChatHarness />);
+        const scope = within(reopened.container);
+        expect(scope.getByText("New conversation will start on send."), name).toBeInTheDocument();
+        await startNewConversation(scope, bodies);
+        release();
+        await waitFor(() => expect(orphanAnswered).toHaveBeenCalledWith("orphan answer"));
+        await askAndSettle(scope, "after the reset", bodies);
+        // The conversation then continues in memory.
+        await askAndSettle(scope, "and again", bodies);
+        expect(bodies.slice(2), name).toEqual([
+          { question: "after the reset" },
+          { question: "and again", conversation_id: "conv-new" },
+        ]);
+        expect(scope.getByText("conv-new"), name).toBeInTheDocument();
+        expect(uncaught, name).toEqual([]);
+        reopened.unmount();
+      } finally {
+        window.removeEventListener("error", onError);
+        for (const spy of spies) spy.mockRestore();
+      }
+    }
+  });
 });
