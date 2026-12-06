@@ -1096,6 +1096,403 @@ async def test_delete_direct_503_raises_with_the_fixed_detail(session_factory, f
     assert caught.value.detail == UNAVAILABLE
 
 
+# --- a delete that does not finish (issue #1771) ----------------------------------
+#
+# The invariant: whatever happens to a delete (the secrets service removes the key,
+# refuses, answers 5xx, times out, or drops the connection after the request went
+# out; a commit fails; the request is cancelled), the subscription afterwards is
+# either gone with its key, or still there with its key, or still there marked
+# `delete_pending`, receiving no event, whether or not its key survived. Never a
+# subscription that receives events while its key is gone; and deleting it again
+# always finishes the delete once the secrets service answers.
+#
+# Failure points of DELETE /webhooks/{id} for a row with a key:
+#
+# | Point                                          | Answer | Row          | Key  |
+# |------------------------------------------------|--------|--------------|------|
+# | 204, or 404 `Secret not found`                 | 204    | gone         | gone |
+# | 409 `secret_in_use`                            | 409    | kept, marked | kept |
+# | any other 4xx, or unreachable before sending   | 503    | kept, marked | kept |
+# | 5xx before the secrets service acted           | 503    | kept, marked | kept |
+# | 5xx, timeout, or lost answer after the removal | 503    | kept, marked | gone |
+# | the mark's commit fails                        | raises | kept, live   | kept |
+# | the row's commit fails after the key went      | raises | kept, marked | gone |
+# | the request is cancelled after the key went    | cancel | kept, marked | gone |
+
+
+class _Msg:
+    def __init__(self, data: bytes, num_delivered: int = 1):
+        self.data = data
+        self.acked = False
+        self.nak_delay = None
+
+        class _Meta:
+            pass
+
+        self.metadata = _Meta()
+        self.metadata.num_delivered = num_delivered
+        self.metadata.stream = "HERD_RESERVATIONS"
+        self.metadata.sequence = type("S", (), {"stream": 1})()
+
+    async def ack(self):
+        self.acked = True
+
+    async def nak(self, delay=None):
+        self.nak_delay = delay
+
+
+class _Js:
+    def __init__(self):
+        self.published = []
+
+    async def publish(self, subject, payload):
+        self.published.append((subject, payload))
+
+
+DELETE_PENDING = (
+    "A delete of this subscription has not finished, so its signing key may be gone; "
+    "delete it again"
+)
+
+
+def _after_the_secrets_service_acts(fake, outcome):
+    """A call_service whose DELETE reaches the in-memory secrets service (which
+    removes the key) and whose answer is then replaced by `outcome`: a status code
+    answered instead of the 204, or an httpx exception class raised as if the
+    answer never arrived."""
+
+    async def _call(*args, **kwargs):
+        resp = await fake(*args, **kwargs)
+        if args[1] != "DELETE":
+            return resp
+        request = httpx.Request("DELETE", f"{args[0]}{args[2]}")
+        if isinstance(outcome, int):
+            return httpx.Response(outcome, json={"detail": "upstream text"}, request=request)
+        raise outcome("answer lost", request=request)
+
+    return _call
+
+
+def _secrets_never_reached(fake):
+    """The in-memory secrets service's DELETE raises ConnectError: nothing is sent."""
+    fake.down.add("DELETE")
+
+
+# (id, arrange(fake, monkeypatch, key_id), answer status, answer detail, key kept)
+UNFINISHED_DELETES = [
+    ("409-secret-in-use", lambda f, m, k: f.in_use.add(k), 409, IN_USE, True),
+    ("409-not-managed-here", lambda f, m, k: f.unmanaged.add(k), 503, UNAVAILABLE, True),
+    ("401", lambda f, m, k: f.answer.__setitem__("DELETE", (401, None)), 503, UNAVAILABLE, True),
+    ("403", lambda f, m, k: f.answer.__setitem__("DELETE", (403, None)), 503, UNAVAILABLE, True),
+    (
+        "404-not-the-secrets-answer",
+        lambda f, m, k: f.answer.__setitem__("DELETE", (404, b'{"detail": "Not Found"}')),
+        503,
+        UNAVAILABLE,
+        True,
+    ),
+    (
+        "500-before-acting",
+        lambda f, m, k: f.answer.__setitem__("DELETE", (500, None)),
+        503,
+        UNAVAILABLE,
+        True,
+    ),
+    (
+        "unreachable-before-sending",
+        lambda f, m, k: _secrets_never_reached(f),
+        503,
+        UNAVAILABLE,
+        True,
+    ),
+    (
+        "500-after-removing",
+        lambda f, m, k: m.setattr(
+            signing_keys, "call_service", _after_the_secrets_service_acts(f, 500)
+        ),
+        503,
+        UNAVAILABLE,
+        False,
+    ),
+    (
+        "503-after-removing",
+        lambda f, m, k: m.setattr(
+            signing_keys, "call_service", _after_the_secrets_service_acts(f, 503)
+        ),
+        503,
+        UNAVAILABLE,
+        False,
+    ),
+    (
+        "timeout-after-removing",
+        lambda f, m, k: m.setattr(
+            signing_keys, "call_service", _after_the_secrets_service_acts(f, httpx.ReadTimeout)
+        ),
+        503,
+        UNAVAILABLE,
+        False,
+    ),
+    (
+        "connection-dropped-after-removing",
+        lambda f, m, k: m.setattr(
+            signing_keys,
+            "call_service",
+            _after_the_secrets_service_acts(f, httpx.RemoteProtocolError),
+        ),
+        503,
+        UNAVAILABLE,
+        False,
+    ),
+]
+
+
+def _heal(fake, monkeypatch):
+    """The secrets service answers normally again (and whatever held the key was
+    released)."""
+    fake.down.clear()
+    fake.answer.clear()
+    fake.in_use.clear()
+    fake.unmanaged.clear()
+    monkeypatch.setattr(signing_keys, "call_service", fake)
+
+
+async def _event(session_factory, event_id: str) -> _Msg:
+    msg = _Msg(json.dumps({"event": "reservation.created", "event_id": event_id}).encode())
+    assert (
+        await nats_consumer.process_message(msg, _Js(), nats_consumer.handle_event, session_factory)
+        == "ack"
+    )
+    return msg
+
+
+@pytest.mark.parametrize(
+    ("arrange", "status", "detail", "key_kept"),
+    [case[1:] for case in UNFINISHED_DELETES],
+    ids=[case[0] for case in UNFINISHED_DELETES],
+)
+async def test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes(
+    session_factory, fake_secrets, monkeypatch, caplog, arrange, status, detail, key_kept
+):
+    posts = _install_fake_post(monkeypatch)
+    token = _admin_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    async with _client(session_factory) as c:
+        created = (await _register(c, token, secret=KEY)).json()
+        assert created["delete_pending"] is False
+        [sub] = await _subscriptions(session_factory)
+        arrange(fake_secrets, monkeypatch, sub.signing_key_id)
+        caplog.set_level(logging.DEBUG)
+
+        refused = await c.delete(f"/webhooks/{sub.id}", headers=headers)
+        key_after = sub.signing_key_id in fake_secrets.data
+        listed = await c.get("/webhooks", headers=headers)
+        resumed = await c.patch(f"/webhooks/{sub.id}", json={"is_active": True}, headers=headers)
+        fake_secrets.calls.clear()
+        await _event(session_factory, "evt-after-the-refused-delete")
+        secrets_calls_for_the_event = list(fake_secrets.calls)
+
+        _heal(fake_secrets, monkeypatch)
+        finished = await c.delete(f"/webhooks/{sub.id}", headers=headers)
+        again = await c.delete(f"/webhooks/{sub.id}", headers=headers)
+
+    assert (refused.status_code, refused.json()) == (status, {"detail": detail})
+    # The row is kept, still active as the admin left it, and marked; the list says so.
+    [row] = listed.json()
+    assert (row["id"], row["is_active"], row["delete_pending"]) == (str(sub.id), True, True)
+    # The key survived exactly when the secrets service did not act on the request.
+    assert key_after is key_kept
+    # A resume cannot make it live again while its key may be gone.
+    assert (resumed.status_code, resumed.json()) == (409, {"detail": DELETE_PENDING})
+    # The next event is not delivered to it: no key read, no POST, no ledger row.
+    assert posts == []
+    assert secrets_calls_for_the_event == []
+    assert await _rows(session_factory, sub.id) == []
+    # Deleting it again finishes the delete, whether or not the key survived.
+    assert finished.status_code == 204
+    assert await _subscriptions(session_factory) == []
+    assert fake_secrets.data == {}
+    assert again.status_code == 404
+    formatter = JSONFormatter("integration")
+    assert not [r.name for r in caplog.records if KEY in formatter.format(r)]
+    assert not [r.name for r in caplog.records if "upstream text" in formatter.format(r)]
+
+
+async def test_a_refusal_after_an_unconfirmed_removal_never_makes_the_row_live_again(
+    session_factory, fake_secrets, monkeypatch
+):
+    """The mark is forward-only. A first delete removes the key but its answer is
+    lost; a second is refused before the secrets service acts (here a 403). Were a
+    refusal to clear the mark, the row would receive events with its key gone."""
+    posts = _install_fake_post(monkeypatch)
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    monkeypatch.setattr(
+        signing_keys,
+        "call_service",
+        _after_the_secrets_service_acts(fake_secrets, httpx.ReadTimeout),
+    )
+    async with session_factory() as db:
+        with pytest.raises(HTTPException):
+            await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
+    [first] = await _subscriptions(session_factory)
+    assert fake_secrets.data == {}
+
+    _heal(fake_secrets, monkeypatch)
+    fake_secrets.answer["DELETE"] = (403, None)
+    async with session_factory() as db:
+        with pytest.raises(HTTPException) as caught:
+            await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
+    assert caught.value.status_code == 503
+
+    [second] = await _subscriptions(session_factory)
+    assert second.delete_started_at == first.delete_started_at is not None
+    await _event(session_factory, "evt-after-two-attempts")
+    assert posts == []
+    assert await _rows(session_factory, target.id) == []
+
+
+class _CommitFailsAt:
+    """Wraps a real session's commit: the `n`th commit (1-based) raises without
+    reaching the database, as a database lost at that moment would."""
+
+    def __init__(self, db, n: int):
+        self.real = db.commit
+        self.n = n
+        self.count = 0
+        db.commit = self
+
+    async def __call__(self):
+        self.count += 1
+        if self.count == self.n:
+            raise ConnectionResetError("database went away")
+        await self.real()
+
+
+async def test_a_mark_that_cannot_be_committed_sends_nothing_and_leaves_the_row_live(
+    session_factory, fake_secrets, monkeypatch
+):
+    """The first write fails: the key is not touched, so the row stays as it was,
+    live with its key, and delivering to it still works."""
+    posts = _install_fake_post(monkeypatch)
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    async with session_factory() as db:
+        _CommitFailsAt(db, 1)
+        with pytest.raises(ConnectionResetError):
+            await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
+
+    assert fake_secrets.calls == []
+    assert list(fake_secrets.data) == [target.signing_key_id]
+    [sub] = await _subscriptions(session_factory)
+    assert sub.delete_pending is False
+    msg = await _event(session_factory, "evt-after-the-failed-mark")
+    assert [p["headers"][WEBHOOK_SIGNATURE_HEADER] for p in posts] == [sign_body(msg.data, KEY)]
+
+
+async def test_a_row_that_cannot_be_deleted_after_its_key_went_stays_marked_until_deleted_again(
+    session_factory, fake_secrets, monkeypatch
+):
+    """The third write fails after the key was removed: the row is kept, marked,
+    and receives nothing; the next delete reads the secrets service's not-found as
+    removed and deletes the row."""
+    posts = _install_fake_post(monkeypatch)
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    async with session_factory() as db:
+        _CommitFailsAt(db, 2)
+        with pytest.raises(ConnectionResetError):
+            await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
+
+    assert fake_secrets.data == {}
+    [sub] = await _subscriptions(session_factory)
+    assert sub.delete_pending is True
+    await _event(session_factory, "evt-after-the-failed-row-delete")
+    assert posts == []
+
+    async with session_factory() as db:
+        resp = await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
+    assert resp.status_code == 204
+    assert await _subscriptions(session_factory) == []
+
+
+async def test_a_delete_cancelled_after_the_key_went_stays_marked_until_deleted_again(
+    session_factory, fake_secrets, monkeypatch
+):
+    """The request stops between the key's removal and the row's (a cancellation
+    stands in for the process stopping): the row is kept, marked, and receives
+    nothing, and the next delete finishes it."""
+    posts = _install_fake_post(monkeypatch)
+    target = await _keyed_target(session_factory, fake_secrets, KEY)
+    removed = asyncio.Event()
+
+    async def _remove_then_hang(*args, **kwargs):
+        resp = await fake_secrets(*args, **kwargs)
+        removed.set()
+        await asyncio.Event().wait()
+        return resp
+
+    monkeypatch.setattr(signing_keys, "call_service", _remove_then_hang)
+    async with session_factory() as db:
+        task = asyncio.create_task(webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db))
+        await asyncio.wait_for(removed.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert fake_secrets.data == {}
+    [sub] = await _subscriptions(session_factory)
+    assert sub.delete_pending is True
+    await _event(session_factory, "evt-after-the-cancelled-delete")
+    assert posts == []
+
+    _heal(fake_secrets, monkeypatch)
+    async with session_factory() as db:
+        resp = await webhooks_mod.delete_webhook(target.id, {"role": "admin"}, db)
+    assert resp.status_code == 204
+    assert await _subscriptions(session_factory) == []
+
+
+async def test_a_live_row_whose_key_is_already_gone_is_recorded_failed_and_deleted_on_request(
+    session_factory, fake_secrets, monkeypatch, caplog
+):
+    """A row a lost delete answer left behind before issue #1771: active, not
+    marked, its key removed from the secrets service. Its deliveries do not crash
+    the handler, send nothing, and do not retry: each is a `failed` row with
+    `signing key not found`, which the deliveries route shows, while the other
+    subscriptions are delivered and the event is acked. No record holds either
+    key. A delete of it finishes in one request."""
+    posts = _install_fake_post(monkeypatch)
+    healthy = await _keyed_target(session_factory, fake_secrets, "key-of-the-healthy-one")
+    orphan = await _keyed_target(session_factory, fake_secrets, KEY)
+    fake_secrets.data.pop(orphan.signing_key_id)
+    caplog.set_level(logging.DEBUG)
+
+    msg = await _event(session_factory, "evt-orphan")
+
+    assert msg.acked and msg.nak_delay is None
+    assert [p["url"] for p in posts] == [healthy.target_url]
+    [row] = await _rows(session_factory, orphan.id)
+    assert (row.status, row.attempts, row.response_status, row.last_error) == (
+        "failed",
+        0,
+        None,
+        "signing key not found",
+    )
+    formatter = JSONFormatter("integration")
+    logged = [formatter.format(r) for r in caplog.records]
+    assert not [line for line in logged if KEY in line or "key-of-the-healthy-one" in line]
+    assert any(getattr(r, "action", None) == "webhook_signing_key_missing" for r in caplog.records)
+
+    token = _admin_token()
+    async with _client(session_factory) as c:
+        ledger = await c.get(
+            f"/webhooks/{orphan.id}/deliveries", headers={"Authorization": f"Bearer {token}"}
+        )
+        deleted = await c.delete(
+            f"/webhooks/{orphan.id}", headers={"Authorization": f"Bearer {token}"}
+        )
+    assert [d["last_error"] for d in ledger.json()] == ["signing key not found"]
+    assert deleted.status_code == 204
+    assert [s.id for s in await _subscriptions(session_factory)] == [healthy.id]
+
+
 # --- resuming a subscription ------------------------------------------------------
 
 
@@ -1265,35 +1662,6 @@ async def test_an_unavailable_key_fails_the_delivery_without_sending_and_asks_fo
     )
     [record] = [r for r in caplog.records if r.name == "app.services.delivery"]
     assert record.action == "webhook_signing_key_unavailable"
-
-
-class _Msg:
-    def __init__(self, data: bytes, num_delivered: int = 1):
-        self.data = data
-        self.acked = False
-        self.nak_delay = None
-
-        class _Meta:
-            pass
-
-        self.metadata = _Meta()
-        self.metadata.num_delivered = num_delivered
-        self.metadata.stream = "HERD_RESERVATIONS"
-        self.metadata.sequence = type("S", (), {"stream": 1})()
-
-    async def ack(self):
-        self.acked = True
-
-    async def nak(self, delay=None):
-        self.nak_delay = delay
-
-
-class _Js:
-    def __init__(self):
-        self.published = []
-
-    async def publish(self, subject, payload):
-        self.published.append((subject, payload))
 
 
 async def test_an_unavailable_key_naks_the_event_and_the_redelivery_sends_only_what_is_owed(

@@ -123,6 +123,7 @@
       "properties": {
         "created_at": "string",
         "created_by": "anyOf",
+        "delete_pending": "boolean",
         "description": "anyOf",
         "event_types": "array",
         "id": "string",
@@ -168,6 +169,7 @@
       "properties": {
         "created_at": "string",
         "created_by": "anyOf",
+        "delete_pending": "boolean",
         "description": "anyOf",
         "event_types": "array",
         "id": "string",

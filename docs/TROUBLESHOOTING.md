@@ -1146,8 +1146,12 @@ name in `GET /api/secrets/secrets`, which lists managed secrets with their names
 
 ### A webhook delete answers 503 `Secrets service unavailable`
 
-The signing key could not be removed, so the subscription was kept (log action
-`webhook_signing_key_delete_failed`, with a fixed reason). Besides an unreachable
+The signing key's removal was not confirmed, so the subscription was kept (log action
+`webhook_signing_key_delete_failed`, with a fixed reason). It is kept with
+`delete_pending` true, shown as `Delete unfinished` on the Webhooks page: it receives no
+events and cannot be resumed, because its key may already be gone (a timeout or a lost
+answer does not say whether the secrets service removed it). Deleting it again finishes
+the delete once the secrets service answers. Besides an unreachable
 secrets service or inventory (the secrets delete asks inventory whether a hypervisor
 uses the key), two reasons are upgrade states:
 

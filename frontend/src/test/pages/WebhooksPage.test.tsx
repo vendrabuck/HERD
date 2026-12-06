@@ -50,6 +50,7 @@ function webhook(overrides: Record<string, unknown>) {
     description: "billing-receiver",
     created_by: "u-admin",
     created_at: STAMP,
+    delete_pending: false,
     ...overrides,
   };
 }
@@ -1030,6 +1031,49 @@ describe("WebhooksPage pause, resume, and delete (INTEG-UI-6)", () => {
     await waitFor(() => expect(client.getQueryState(["webhooks"])?.dataUpdateCount).toBe(reads + 1));
   });
 
+  it.each([true, false])(
+    "a webhook whose delete did not finish (is_active %s) shows Delete unfinished and what to do, and offers only Delete",
+    async (isActive) => {
+      webhooks = [webhook({ id: "w-1", description: "billing-receiver", is_active: isActive, delete_pending: true })];
+      renderPage();
+      await screen.findByRole("cell", { name: "billing-receiver" });
+      const status = within(rowOf("billing-receiver")).getAllByRole("cell")[3];
+      expect(status.textContent).toBe("Delete unfinishedIt receives no events. Delete it again to finish.");
+      expect(within(rowOf("billing-receiver")).getAllByRole("button").map((b) => b.textContent)).toEqual([
+        "Deliveries",
+        "Delete",
+      ]);
+    },
+  );
+
+  it("a delete refused with 503 leaves the row Delete unfinished in the refetched list, and Delete again removes it", async () => {
+    let refuse = true;
+    server.use(
+      http.delete("/api/v1/webhooks/:id", ({ params }) => {
+        deletes.push(String(params.id));
+        if (refuse) {
+          webhooks = webhooks.map((w) => (w.id === params.id ? { ...w, delete_pending: true } : w));
+          return HttpResponse.json({ detail: "Secrets service unavailable" }, { status: 503 });
+        }
+        webhooks = webhooks.filter((w) => w.id !== params.id);
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete webhook billing-receiver" }));
+    await confirmIn("Delete webhook", "Delete");
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Secrets service unavailable"));
+    expect(await screen.findByText("Delete unfinished")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pause webhook billing-receiver" })).not.toBeInTheDocument();
+
+    refuse = false;
+    fireEvent.click(screen.getByRole("button", { name: "Delete webhook billing-receiver" }));
+    await confirmIn("Delete webhook", "Delete");
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Webhook deleted"));
+    expect(deletes).toEqual(["w-1", "w-1"]);
+    expect(await screen.findByText("No webhooks yet")).toBeInTheDocument();
+  });
+
   it("a pause refused by the server shows its text, closes the confirmation, and keeps the row Active", async () => {
     server.use(
       http.patch("/api/v1/webhooks/:id", () => HttpResponse.json({ detail: "integration is down" }, { status: 503 })),
@@ -1219,6 +1263,24 @@ describe("WebhooksPage deliveries (INTEG-UI-9)", () => {
     const url = new URL(deliveryReads[0]);
     expect(url.pathname).toBe("/api/v1/webhooks/w-1/deliveries");
     expect(url.searchParams.get("limit")).toBe("100");
+  });
+
+  it("beside a delivery whose signing key is gone, the row says to delete the webhook and register it again", async () => {
+    ledger["w-1"] = [
+      delivery({ id: "d-2", event_id: "evt-2", status: "failed", attempts: 0, response_status: null, last_error: "signing key not found", delivered_at: null }),
+      delivery({ id: "d-1", event_id: "evt-1", status: "failed", attempts: 0, response_status: null, last_error: "signing key unavailable", delivered_at: null }),
+    ];
+    renderPage();
+    const dialog = await openDeliveries();
+    const table = await within(dialog).findByRole("table");
+    const lastErrors = within(table)
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => within(r).getAllByRole("cell")[4].textContent);
+    expect(lastErrors).toEqual([
+      "signing key not foundIts signing key is gone: delete this webhook and register it again.",
+      "signing key unavailable",
+    ]);
   });
 
   it("an empty ledger shows the empty state", async () => {

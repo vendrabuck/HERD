@@ -326,7 +326,9 @@ inside one is allowed). It is empty by default. See
 Other subscription endpoints (all admin):
 
 - `GET /api/v1/webhooks`: list subscriptions (secret omitted).
-- `GET /api/v1/webhooks/{id}`: one subscription (secret omitted).
+- `GET /api/v1/webhooks/{id}`: one subscription (secret omitted). Every subscription
+  answer carries `delete_pending`: true when a delete of it began and did not finish
+  (see `DELETE` below).
 - `PATCH /api/v1/webhooks/{id}`: pause or resume a subscription. The body is
   exactly `{"is_active": false}` or `{"is_active": true}`; any other field, or a
   value that is not a JSON boolean, is 422, and an unknown id is 404
@@ -337,7 +339,9 @@ Other subscription endpoints (all admin):
   retries) finishes and is recorded. A subscription registered before signing keys
   moved to the secrets service has no key: resuming it answers `409` with
   `{"detail": "This subscription has no signing key; delete it and register it
-  again"}` and changes nothing.
+  again"}` and changes nothing. Resuming a subscription whose `delete_pending` is true
+  answers `409` with `{"detail": "A delete of this subscription has not finished, so
+  its signing key may be gone; delete it again"}` and changes nothing.
 - `DELETE /api/v1/webhooks/{id}`: delete a subscription, its delivery ledger, and
   its signing key. When the secrets service refuses to remove the key because a
   hypervisor uses it as a credential (possible only for a hypervisor pointed at the
@@ -346,8 +350,11 @@ Other subscription endpoints (all admin):
   signing key of this subscription is in use elsewhere in the secrets service;
   release it there first, then delete the subscription again"}`. When the secrets
   service cannot remove the key for any other reason, the answer is `503`
-  `Secrets service unavailable`; retry the request. Either way nothing is deleted.
-  To stop deliveries but keep the record of what failed, pause it instead.
+  `Secrets service unavailable`. Either way the subscription is kept with
+  `delete_pending` true: it receives no events from then on and cannot be resumed,
+  and its key may already be gone (a timeout or a lost answer does not say whether
+  the secrets service removed it). Send the `DELETE` again to finish; it is safe to
+  repeat. To stop deliveries but keep the record of what failed, pause it instead.
 - `GET /api/v1/webhooks/{id}/deliveries`: the delivery ledger for a subscription
   (see Delivery semantics).
 
