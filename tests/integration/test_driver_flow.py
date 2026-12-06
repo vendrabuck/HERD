@@ -125,3 +125,52 @@ async def test_driver_creation_requires_connection_type(admin_client):
     data = {"name": f"no-ct-{uuid.uuid4().hex[:8]}"}
     resp = await admin_client.post("/inventory/drivers", files=files, data=data)
     assert resp.status_code == 422
+
+
+async def test_a_template_may_not_add_a_field_key_the_driver_context_reserves(admin_client):
+    """INV-TPL-5 (#1785) through the gateway: the inventory image refuses a reserved
+    field key on create and on an update that adds one, naming the key."""
+    suffix = uuid.uuid4().hex[:8]
+    driver = await _upload_driver(admin_client, name=f"int-driver-{suffix}")
+    template_id = None
+    try:
+        body = {
+            "name": f"int-tmpl-{suffix}",
+            "template_type": "device",
+            "driver_id": driver["id"],
+            "vendor": "IntegrationVendor",
+            "model": "IntegrationModel",
+            "sections": [
+                {
+                    "name": "General",
+                    "fields": [{"key": "device_id", "label": "Id", "type": "string"}],
+                }
+            ],
+        }
+        resp = await admin_client.post("/inventory/templates", json=body)
+        assert resp.status_code == 422, resp.text
+        [item] = resp.json()["detail"]
+        assert item["msg"] == "Value error, Field keys reserved for driver context: device_id"
+
+        template = await _create_template(admin_client, driver["id"], f"int-tmpl-{suffix}")
+        template_id = template["id"]
+        sections = [
+            {
+                "name": "General",
+                "fields": [
+                    {"key": "model", "label": "Model", "type": "string"},
+                    {"key": "USER_ID", "label": "User", "type": "string"},
+                ],
+            }
+        ]
+        resp = await admin_client.put(
+            f"/inventory/templates/{template_id}", json={"sections": sections}
+        )
+        assert (resp.status_code, resp.json()) == (
+            422,
+            {"detail": "Field keys reserved for driver context: USER_ID"},
+        )
+    finally:
+        if template_id:
+            await _delete_template(admin_client, template_id)
+        await _delete_driver(admin_client, driver["id"])

@@ -625,6 +625,44 @@ These keys are always present regardless of the device template:
 | HERD_reservation_id | str (UUID) or None | The reservation that triggered execution; None for status checks |
 | HERD_user_id | str (UUID) | The user who initiated the action |
 
+These keys are written after the template fields. The child's environment carries
+every context key upper-cased, except an entry whose key matches, in any case, the key of
+a password-typed field or of a secret (so `HERD_password`, `HERD_Password`, and
+`HERD_PASSWORD` are all kept out when any of them is a password field's), beside the
+sandbox's own `HERD_TRANSCRIPT_PATH` and `HERD_SANDBOX_RLIMITS`, which it sets after the
+context's. The password exclusion matches a field's entry in any case and never removes
+a value the context builder wrote: the builder reports the keys it wrote on that call,
+and those entries are always carried, after every other entry, so a variable they share
+with a field holds the builder's value. A run's stored input masks the same entries.
+Inventory therefore refuses a device or dynamic template that adds a
+field keyed, in any case, `device_id`, `device_name`, `connection_type`,
+`reservation_id`, `user_id`, `hypervisor_endpoint`, `hypervisor_type`, `request_id`,
+`transcript_path`, or `sandbox_rlimits` (and, on a dynamic template, any key starting
+`secret_`), with 422 `Field keys reserved for driver context: <keys>` (INV-TPL-5). The
+list is the same for both template types, although some names are written only into a
+device's context and others only into a recipe's (see the Hypervisor contract's context
+reference below).
+
+A template stored with such a field before that rule keeps it. What the driver then
+receives, where "the builder" is the code that wrote this context (`build_context` for a
+device, `_build_recipe_context` for a recipe):
+
+- a field spelled exactly like a key the builder writes into the context (`device_id` on
+  a device; in a recipe's context `request_id`, or `secret_<key>` when the hypervisor's
+  secret holds that key): the context holds the builder's value, never the field's;
+- any other spelling (`Device_Id`, `DEVICE_ID`), the name of a variable the sandbox sets,
+  a name this builder does not write (`request_id` on a device), or `secret_<key>` with no
+  such secret key: the field's value reaches the context file under the field's own
+  spelling;
+- the child's environment variable of one of the ten names above that the builder writes,
+  or of a sandbox variable, holds the builder's or the sandbox's value whatever the
+  field's spelling, and a password-typed field never removes it: only the field's own
+  entry is kept out of the environment. A name the builder does not write collides with
+  nothing, so its variable holds the field's value (or is absent, for a password-typed
+  field). A `secret_<key>` entry is never in the environment, and neither is a field
+  spelled otherwise (`SECRET_TOKEN`), whose key matches the secret entry's in another
+  case; both are masked in the stored input, and the driver finds both in its context.
+
 ### Variable naming
 
 - The `HERD_` prefix is reserved. Do not create variables starting with `HERD_` in your
@@ -1637,6 +1675,10 @@ assembled differently from the other four contracts
 | `HERD_user_id` | the booking user |
 | `HERD_secret_<key>` | one entry per key in the hypervisor's resolved secret value (fetched from the secrets service at `GET /internal/secrets/{id}/value`). Password-typed: these keys travel only in the sandbox's context temp file, never the child process environment, the same exclusion mechanism used for template password fields. |
 
+Every key after the first row is written after the template fields. Inventory refuses a
+dynamic template that adds a field named like one of them, and what a recipe receives for a
+field stored with one before that rule is stated under "Execution metadata" above.
+
 ### Determinism contract
 
 `HERD_request_id` is stable across NATS redelivery: it identifies one requested instance
@@ -1696,7 +1738,10 @@ waiting on a remote hypervisor API is wall-clock time, not CPU time.
 
 The `field_data` a `create_instance` call returns is passed to inventory's internal
 device create as given. Inventory keeps keys the dynamic template does not declare
-(unknown keys are allowed on that create), and on every device read it redacts only the
+(unknown keys are allowed on that create), a key named like a reserved driver-context
+name included: that is driver-produced data, not a template author's field, so it is
+stored, and in the instance's later driver calls `build_context` writes its metadata over
+it as "Execution metadata" above states. On every device read inventory redacts only the
 keys the template declares as `password` fields. Any other key is shown to every account
 that can read the instance device. A recipe that produces a credential for the instance
 (a generated root password, an API key, an SSH private key) must therefore either:

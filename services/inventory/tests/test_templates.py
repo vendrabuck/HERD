@@ -412,7 +412,8 @@ async def test_create_template_invalid_field_key(client):
     resp = await client.post("/templates", json=payload)
     assert resp.status_code == 422
     assert _error_messages(resp) == [
-        "Value error, Field key must contain only alphanumeric characters and underscores"
+        "Value error, Field key must contain only alphanumeric characters and underscores: "
+        "'invalid key!'"
     ]
 
 
