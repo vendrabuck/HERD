@@ -378,7 +378,7 @@ describe("DriversPage", () => {
 
     it("surfaces the server detail message when delete fails", async () => {
       mockDeleteDriver.mutateAsync.mockRejectedValue({
-        response: { data: { detail: "referenced by a template" } },
+        response: { status: 409, data: { detail: "referenced by a template" } },
       });
       render(<DriversPage />);
       fireEvent.click(screen.getAllByText("Delete")[0]);

@@ -5,7 +5,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   usePaginatedDevices,
   useCreateDevice,
-  useDeleteDevice,
+  useBulkDeleteDevices,
   useAllDeviceNames,
   deviceCabledCount,
 } from "@/api/inventory";
@@ -38,6 +38,8 @@ import { NO_DEVICES_ON_PAGE_TEXT, NO_FILTER_MATCH_TEXT } from "@/lib/deviceEmpty
 import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { applySettled } from "@/lib/reservationBulk";
+import { bulkAnswerLostSentence, toastBulkOutcome } from "@/lib/removalOutcome";
 import type { Device, DeviceFilters, DeviceStatus, TopologyType } from "@/types/device.types";
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
@@ -263,7 +265,7 @@ export function InventoryPage() {
   const navigate = useNavigate();
   const createDevice = useCreateDevice();
   const createPort = useCreatePort();
-  const deleteDevice = useDeleteDevice();
+  const bulkDelete = useBulkDeleteDevices();
   const user = useAuthStore((s) => s.user);
   const isAdmin = isAdminRole(user?.role);
   const queryClient = useQueryClient();
@@ -442,28 +444,42 @@ export function InventoryPage() {
     });
   };
 
+  // A Delete Selected whose requests are out ignores a repeat, so a fast
+  // second confirm never sends the same deletes again (issue #1782).
+  const bulkDeletingRef = useRef(false);
   const handleBulkDelete = async () => {
     setShowDeleteConfirm(false);
+    if (bulkDeletingRef.current) return;
+    bulkDeletingRef.current = true;
     const ids = Array.from(selected);
-    const results = await Promise.allSettled(
-      ids.map((id) => deleteDevice.mutateAsync(id))
-    );
-    const failed = results.filter((r) => r.status === "rejected").length;
-    const succeeded = results.length - failed;
+    let results: PromiseSettledResult<unknown>[];
+    try {
+      results = await bulkDelete.mutateAsync(ids);
+    } catch {
+      results = [];
+    } finally {
+      bulkDeletingRef.current = false;
+    }
+    // Per row, by the device delete route's rule: a refusal (a 4xx, the
+    // fail-closed 503) deleted nothing; any other failure may have deleted
+    // the device (issue #1782).
+    const outcome = applySettled(new Set(ids), ids, results, () => null);
+    const refused = outcome.failures.length;
+    const lost = outcome.unanswered.length;
     // Issue #940: a device that cabling still names is refused with device_cabled;
     // say so, since "failed 2" gives the admin nothing to act on.
     const cabled = results.filter(
       (r) => r.status === "rejected" && deviceCabledCount(r.reason) !== null,
     ).length;
-    if (failed === 0) {
-      toast.success(`Deleted ${succeeded} device(s)`);
-    } else if (cabled > 0) {
-      toast.error(
-        `Deleted ${succeeded}, failed ${failed}. ${cabled} still cabled: remove their cables first`,
-      );
-    } else {
-      toast.error(`Deleted ${succeeded}, failed ${failed}`);
+    const sentences: string[] = [];
+    if (refused > 0) {
+      const base = `Deleted ${outcome.succeeded}, failed ${refused}`;
+      sentences.push(cabled > 0 ? `${base}. ${cabled} still cabled: remove their cables first` : base);
+    } else if (outcome.succeeded > 0 || lost === 0) {
+      sentences.push(`Deleted ${outcome.succeeded} device(s)`);
     }
+    if (lost > 0) sentences.push(bulkAnswerLostSentence(`${lost} device(s)`, lost !== 1, "deleted"));
+    toastBulkOutcome(sentences.join(". "), outcome);
     setSelected(new Set());
   };
 
@@ -567,7 +583,8 @@ export function InventoryPage() {
                 <span className="text-sm text-gray-700 font-medium">{selected.size} selected</span>
                 <button
                   onClick={() => setShowDeleteConfirm(true)}
-                  className="px-3 py-1.5 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors"
+                  disabled={bulkDelete.isPending}
+                  className="px-3 py-1.5 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors disabled:opacity-50"
                 >
                   Delete Selected
                 </button>

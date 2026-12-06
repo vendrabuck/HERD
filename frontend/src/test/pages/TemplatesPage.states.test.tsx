@@ -246,7 +246,7 @@ describe("TemplatesPage delete flow", () => {
 
   it("surfaces the backend detail toast on a failed delete", async () => {
     mockDeleteTemplate.mutateAsync.mockRejectedValueOnce({
-      response: { data: { detail: "Template has existing devices" } },
+      response: { status: 409, data: { detail: "Template has existing devices" } },
     });
     renderPage();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
@@ -260,7 +260,9 @@ describe("TemplatesPage delete flow", () => {
   });
 
   it("falls back to a generic delete-failure message with no response detail", async () => {
-    mockDeleteTemplate.mutateAsync.mockRejectedValueOnce(new Error("network down"));
+    // A refusal with no text of its own; a failure with no answer at all says
+    // the template may have been deleted (removalPages.test.tsx pins that).
+    mockDeleteTemplate.mutateAsync.mockRejectedValueOnce({ response: { status: 403, data: {} } });
     renderPage();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     const dialog = screen.getByText("Delete Template").closest("dialog")!;

@@ -333,6 +333,7 @@ describe("HypervisorsPage", () => {
   it("delete failure surfaces the backend's 409 detail message", async () => {
     mockDeleteHypervisor.mutateAsync.mockRejectedValueOnce({
       response: {
+        status: 409,
         data: { detail: "Cannot delete hypervisor: templates still reference it" },
       },
     });

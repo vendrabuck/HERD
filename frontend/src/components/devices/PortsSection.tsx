@@ -9,6 +9,7 @@ import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer"
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
 import { deletePortErrorText, errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
 import type { Port } from "@/types/port.types";
@@ -18,6 +19,9 @@ interface PortsSectionProps {
   deviceId: string;
   isAdmin?: boolean;
 }
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the port may have been deleted. Check the list before trying again.";
 
 export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
   const portsQuery = usePorts(deviceId);
@@ -148,7 +152,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
       await deletePort.mutateAsync(deleteTarget.id);
       toast.success("Port deleted");
     } catch (err: unknown) {
-      toast.error(deletePortErrorText(err));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deletePortErrorText);
     }
     setDeleteTarget(null);
   };

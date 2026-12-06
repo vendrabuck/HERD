@@ -18,8 +18,16 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { TransferList } from "@/components/ui/TransferList";
 import type { TransferItem } from "@/components/ui/TransferList";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the device group may have been deleted. Check the list before trying again.";
+const REMOVE_DEVICES_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the devices may have been removed from the group. Check the list before trying again.";
+const REMOVE_USER_GROUPS_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the user groups may have been removed from the device group. Check the list before trying again.";
 
 export function DeviceGroupDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -181,8 +189,7 @@ export function DeviceGroupDetailPage() {
       toast.success("Device group deleted");
       navigate("/admin/device-groups");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete device group");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete device group");
     }
     setShowDeleteConfirm(false);
   };
@@ -202,8 +209,7 @@ export function DeviceGroupDetailPage() {
       const result = await bulkRemoveDevices.mutateAsync({ groupId: id!, deviceIds: ids });
       toast.success(`${result.removed} device(s) removed`);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to remove devices");
-      toast.error(msg);
+      toastRemovalFailure(err, REMOVE_DEVICES_ANSWER_LOST_TEXT, "Failed to remove devices");
     }
   };
 
@@ -222,8 +228,7 @@ export function DeviceGroupDetailPage() {
       const result = await bulkRemoveUG.mutateAsync({ groupId: id!, userGroupIds: ids });
       toast.success(`${result.removed} user group(s) removed`);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to remove user groups");
-      toast.error(msg);
+      toastRemovalFailure(err, REMOVE_USER_GROUPS_ANSWER_LOST_TEXT, "Failed to remove user groups");
     }
   };
 

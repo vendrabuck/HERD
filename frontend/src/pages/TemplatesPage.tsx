@@ -15,6 +15,7 @@ import { BulkImportExport } from "@/components/ui/BulkImportExport";
 import { exportTemplates, importTemplates } from "@/api/bulk";
 import type { DeviceTemplate } from "@/types/template.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 
 function fieldCount(template: DeviceTemplate): number {
   return template.sections.reduce((sum, s) => sum + s.fields.length, 0);
@@ -35,6 +36,9 @@ const TYPE_FILTER_OPTIONS = [
   { label: "Port", value: "port" },
   { label: "Dynamic", value: "dynamic" },
 ];
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the template may have been deleted. Check the list before trying again.";
 
 export function TemplatesPage() {
   const navigate = useNavigate();
@@ -92,8 +96,7 @@ export function TemplatesPage() {
       await deleteTemplate.mutateAsync(deleteTarget.id);
       toast.success("Template deleted");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete template");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
     }
     setDeleteTarget(null);
   };

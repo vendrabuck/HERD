@@ -13,6 +13,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { ConnectionType } from "@/types/driver.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 
@@ -29,6 +30,9 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the driver may have been deleted. Check the list before trying again.";
 
 export function DriversPage() {
   const [skip, setSkip] = useState(0);
@@ -94,8 +98,7 @@ export function DriversPage() {
       await deleteDriver.mutateAsync(deleteId);
       toast.success("Driver deleted");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete driver");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete driver");
     }
     setDeleteId(null);
   };

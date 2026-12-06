@@ -182,7 +182,7 @@ describe("DeviceGroupsPage", () => {
   it("falls back to a generic message when delete fails with no detail", async () => {
     server.use(
       deviceGroupsHandler(DEVICE_GROUPS),
-      http.delete("/api/inventory/device-groups/dg-1", () => new HttpResponse(null, { status: 500 })),
+      http.delete("/api/inventory/device-groups/dg-1", () => new HttpResponse(null, { status: 403 })),
     );
     renderWithProviders(<DeviceGroupsPage />);
     await screen.findByText("Edge Firewalls");

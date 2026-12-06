@@ -13,6 +13,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { Hypervisor } from "@/types/hypervisor.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 
@@ -37,6 +38,9 @@ const EMPTY_FORM: FormState = {
   enabled: true,
   deviceGroupId: "",
 };
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the hypervisor may have been deleted. Check the list before trying again.";
 
 export function HypervisorsPage() {
   const [skip, setSkip] = useState(0);
@@ -153,7 +157,7 @@ export function HypervisorsPage() {
       await deleteHypervisor.mutateAsync(deleteTarget.id);
       toast.success("Hypervisor deleted");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to delete hypervisor"));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete hypervisor");
     }
     setDeleteTarget(null);
   };

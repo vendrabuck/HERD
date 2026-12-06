@@ -4,10 +4,13 @@ import toast from "react-hot-toast";
 import { usePaginatedDeviceGroups, useDeleteDeviceGroup } from "@/api/deviceGroups";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
-import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the device group may have been deleted. Check the list before trying again.";
 
 export function DeviceGroupsPage() {
   const navigate = useNavigate();
@@ -27,8 +30,7 @@ export function DeviceGroupsPage() {
       await deleteGroup.mutateAsync(deleteId);
       toast.success("Device group deleted");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete device group");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete device group");
     }
     setDeleteId(null);
   };
