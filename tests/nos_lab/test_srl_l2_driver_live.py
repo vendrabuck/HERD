@@ -144,7 +144,9 @@ def test_create_add_tagged_verify_idempotent_recreate_remove_and_delete():
     driver = Driver(_context())
     assert driver.login()["success"] is True
     try:
-        assert driver.create_vlan(vlan_id)["success"] is True
+        created = driver.create_vlan(vlan_id)
+        # Issue #1769: the instance was not there, so the commit applied a change.
+        assert (created["success"], created.get("created")) == (True, True), created
         assert driver.add_to_vlan(port=port, vlan_id=vlan_id, tag="tagged")["success"] is True
 
         # Independent verification: the mac-vrf exists AND the subinterface is
@@ -159,8 +161,10 @@ def test_create_add_tagged_verify_idempotent_recreate_remove_and_delete():
         assert f"vlan-id {vlan_id}" in subif_info, subif_info
 
         # create_vlan MUST be idempotent: redefining it a second time is a
-        # success, not an error, and leaves the same state behind.
-        assert driver.create_vlan(vlan_id)["success"] is True
+        # success, not an error, and leaves the same state behind. It reports
+        # the instance as already present (issue #1769).
+        again = driver.create_vlan(vlan_id)
+        assert (again["success"], again.get("created")) == (True, False), again
         net_info_again = _info(net_path)
         assert "type mac-vrf" in net_info_again, net_info_again
         assert f"interface {port}.{vlan_id}" in net_info_again, net_info_again
@@ -511,4 +515,52 @@ def test_remove_from_vlan_on_an_absent_membership_is_idempotent():
 
     # Still absent, and the call created nothing on its way through.
     assert _info(subif_path).strip() == "", _info(subif_path)
+    assert _info(net_path).strip() == "", _info(net_path)
+
+
+# ---------------------------------------------------------------------------
+# Issue #1769: create_vlan reports a network-instance that was configured
+# outside HERD as already present, so HERD never deletes it at release.
+# ---------------------------------------------------------------------------
+
+
+def _configure_out_of_band(vlan_id):
+    """Create network-instance vlan<id> the way a site operator would: its own
+    SSH session and commit, never the driver's code."""
+    conn = open_lab_session(
+        "the SR Linux node",
+        device_type="nokia_srl",
+        host=SRL_HOST,
+        username=SRL_USERNAME,
+        password=SRL_PASSWORD,
+        port=SRL_PORT,
+        fast_cli=False,
+    )
+    try:
+        conn.config_mode()
+        conn._discard()
+        conn.send_config_set([f"set / network-instance vlan{vlan_id} type mac-vrf"])
+        conn.commit()
+    finally:
+        conn.disconnect()
+
+
+def test_create_vlan_reports_an_instance_configured_out_of_band_as_present():
+    vlan_id = _random_vlan_id(2000, 2999)
+    net_path = f"/network-instance vlan{vlan_id}"
+    assert _info(net_path).strip() == "", "precondition: the instance must not exist yet"
+
+    _configure_out_of_band(vlan_id)
+    driver = Driver(_context())
+    try:
+        assert "type mac-vrf" in _info(net_path), _info(net_path)
+        assert driver.login()["success"] is True
+        result = driver.create_vlan(vlan_id)
+        assert (result["success"], result.get("created")) == (True, False), result
+        # The call changed nothing: the instance is still there, as configured.
+        assert "type mac-vrf" in _info(net_path), _info(net_path)
+    finally:
+        assert driver.delete_vlan(vlan_id)["success"] is True
+        driver.logout()
+
     assert _info(net_path).strip() == "", _info(net_path)

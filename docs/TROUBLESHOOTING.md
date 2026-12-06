@@ -613,7 +613,8 @@ nothing was run. Retry the request.` means the reservations service could not an
 ### Log action `vlan_delete_unjudged`
 
 When a reservation's last membership in a VLAN is released, execution deletes the VLAN
-definition from each switch it was defined on, unless another live allocation holding
+definition from each switch where HERD's `create_vlan` created it (see
+`vlan_delete_skipped_not_created` below), unless another live allocation holding
 the same number reaches the current cabling component of one of those switches. This line
 means cabling could not answer that question (its fabric lookup failed), so no
 `delete_vlan` ran for that allocation: the empty definition stays on the listed
@@ -621,6 +622,60 @@ switches, the allocation is already released, and nothing retries the delete. On
 cabling is healthy, remove the definition by hand on each switch the line names, after
 confirming no live reservation uses that VLAN number there. See
 [DRIVERS.md](DRIVERS.md#when-methods-are-called-1).
+
+### Log action `vlan_delete_skipped_not_created`
+
+An INFO line, not a failure (issue #1769). When the allocation was released, the switches
+in `switch_ids` kept the VLAN on purpose: HERD's `create_vlan` there did not answer
+`created: true`. HERD removes from a switch only what it put there, so it left the VLAN,
+with any memberships the site configured, in place. The VLAN on a listed switch may still
+be one HERD made; the line cannot tell. It is logged when:
+
+- the VLAN was the site's own before HERD used the number (`created` false);
+- the driver does not report `created` (every driver written before the field existed),
+  or the allocation was made before the upgrade that added this record (it has no record
+  either way);
+- an earlier allocation of the same number created the VLAN and its delete never ran
+  (failed, unjudged, stopped by an upstream read, or skipped because the number was
+  re-allocated), so this allocation's `create_vlan` found it present;
+- this allocation's own `create_vlan` created the VLAN, but HERD asked again before it
+  recorded the answer, and the second answer found the VLAN present: an in-line retry
+  after an attempt that failed or timed out but landed, a later apply's retry after every
+  attempt failed and one landed, or a crash or database error before the answer was
+  recorded.
+
+To tell them apart, list the switch's runs, newest first, as an admin:
+`GET /api/execution/runs?device_id=<switch id>&limit=500`. Each run carries `action`,
+`status`, the VLAN number in `input_params.method_kwargs.vlan_id`, and the driver's answer
+in `output`. For the VLAN number in the line:
+
+- a SUCCESS `create_vlan` run whose `output` has `"created": true`, from this reservation
+  or an earlier one, with no SUCCESS `delete_vlan` run for that number after it: HERD
+  made the VLAN. An earlier reservation's leftover usually also has an earlier line for
+  that number and switch: `vlan_delete_unjudged`, `vlan_delete_upstream_failed`,
+  `vlan_define_undo_unjudged`, or (lines with no action field) `delete_vlan for VLAN <n>
+  failed on switch <id>`, `delete_vlan undoing VLAN <n> on switch <id> ... failed`, or
+  `Skipping delete_vlan for VLAN <n>: the number was re-allocated`;
+- a FAILED `create_vlan` run of this reservation for that number before the SUCCESS one
+  (for a timeout its `error` is `Execution timed out after <n>s`), with the log line
+  `create_vlan for VLAN <n> failed on switch <id>`: the create may have landed before
+  the retry found it present, so the VLAN may be HERD's (an `error` that starts with
+  `driver login failed:` never reached `create_vlan` and proves nothing);
+- a `create_vlan` run for that number left `PENDING` (the service stopped before it
+  wrote the result) before the SUCCESS one: the create may have landed, so the VLAN may
+  be HERD's;
+- the first `create_vlan` run for that number on the switch answering `"created": false`,
+  with none of the above: the VLAN was most likely the site's own, and nothing needs
+  doing. An in-line retry looks the same, since the run records only the last attempt:
+  a `wiring_driver_call_raised` line with `driver_action` `create_vlan` just before that
+  run is its only trace, and only when the failed attempt raised;
+- no `created` key in any `create_vlan` run's `output`: the driver does not report it,
+  and HERD cannot tell; check the switch's own history.
+
+When the VLAN is HERD's, remove it by hand on each listed switch, after confirming no live
+reservation uses that VLAN number there. The related line
+`vlan_define_undo_skipped_not_created` is the same decision for a definition that lost to
+a release before it was recorded.
 
 ### Log action `vlan_delete_upstream_failed`
 
@@ -794,7 +849,7 @@ What to do, for each listed reservation:
    `make prod` add `-f docker-compose.yml` after `docker compose`):
 
    ```sql
-   SELECT id, vlan_id, status, defined_switch_ids
+   SELECT id, vlan_id, status, defined_switch_ids, created_switch_ids
    FROM execution.vlan_assignments
    WHERE reservation_id = '<id>' AND status <> 'RELEASED';
    ```

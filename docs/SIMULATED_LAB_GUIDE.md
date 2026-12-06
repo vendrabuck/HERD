@@ -163,31 +163,32 @@ create:
    pick a **Name**, the matching **Connection Type** (Layer 1 Switch, Layer 2
    Switch, Layer 3 Switch, or Hypervisor), and the driver's zipped or gzipped
    `driver.py` plus `driver_metadata.json`.
-2. **Create a template whose sections declare the three knob fields** (see
+2. **Create a template whose sections declare the knob fields** (see
    below) as string-type fields, so the device edit form exposes them, and
    whose `driver_id` points at the driver you just uploaded.
 3. **Create a device from that template.** Its `field_data` carries whatever
    the mock driver needs (for a Management-style login, `ip`/`login`/`password`;
-   for a real device connection type it also carries any of the three knobs
+   for a real device connection type it also carries any of the knobs
    below).
 
 `seedtools`'s own default template sections do not declare the mock knobs;
 `tests/integration/test_l2_reconcile.py`'s ad hoc template (a `mock_fail_actions`
 string field) is the worked pattern to copy.
 
-### 3.1 The three field_data knobs
+### 3.1 The field_data knobs
 
 Every mock driver reads the same three optional keys from the device's
-`field_data`. The execution service prefixes every field_data key with `HERD_`
-before it reaches the driver's context dict, so the driver's own docstring
-refers to them as `HERD_mock_fail_actions` etc; you set the bare, unprefixed key
-on the device.
+`field_data`, and `mock_l2` reads a fourth, `mock_present_vlans`. The execution
+service prefixes every field_data key with `HERD_` before it reaches the
+driver's context dict, so the driver's own docstring refers to them as
+`HERD_mock_fail_actions` etc; you set the bare, unprefixed key on the device.
 
 | Knob | Effect | Worked example |
 |---|---|---|
 | `mock_fail_actions` | Comma-separated action names that return `success: False` instead of succeeding. Drives the FAILED-row path. | Set `field_data.mock_fail_actions` to `add_to_vlan` on an L2 switch device, then reconcile a fork that wires a port into a VLAN: the membership lands as a FAILED row (`tests/integration/test_l2_reconcile.py`'s `test_l2_failed_add_surfaces_and_manual_retry_recovers`). Clear the field back to an empty string and retry; it converges to ACTIVE. |
 | `mock_raise_actions` | Comma-separated action names that raise an exception instead of returning a result. Drives the transient-NAK path, and on exhaustion, the DLQ. | Set `field_data.mock_raise_actions` to `configure_route` on an L3 switch device before a fork save that provisions a route: the execution consumer NAKs and redelivers instead of recording a clean failure, which is what the DLQ-retention integration tests exercise. |
 | `mock_sleep_ms` | Per-call sleep, in milliseconds, before the driver call returns. Exercises the sandbox's own action timeout. | Set `field_data.mock_sleep_ms` to a value larger than the execution service's configured action timeout on any mock driver's device to prove a slow driver call is killed and reported rather than hanging the consumer. |
+| `mock_present_vlans` (`mock_l2` only) | Comma-separated VLAN ids, or `*` for every id, that `create_vlan` treats as already on the switch: it answers `created: false` for them and `created: true` for any other id (a dry run answers neither). HERD deletes a VLAN at release only where `create_vlan` answered `created: true` (issue #1769). | Set `field_data.mock_present_vlans` to `*` on one switch of a two-switch chain and leave it empty on the other: cancelling the reservation drives `delete_vlan` only on the switch left empty (`tests/integration/test_vlan_assignment.py`'s `test_a_cancel_deletes_the_vlan_only_on_the_switch_herd_created_it_on`). |
 
 ### 3.2 How the integration tests use them
 
@@ -196,7 +197,7 @@ are the reference callers: each uploads its own throwaway copy of `mock_l2` or
 `mock_l3` (a session-scoped fixture tars up `driver.py` and
 `driver_metadata.json` straight from the `drivers/` directory, so the test always
 exercises the real checked-in package, never a stale copy), creates a template
-whose sections include the three knob fields, then a device whose `field_data`
+whose sections include the knob fields it uses, then a device whose `field_data`
 starts with every knob empty. A test that wants a failure `PATCH`es the device's
 `field_data` to set `mock_fail_actions` (or `mock_raise_actions`) immediately
 before the action it wants to fail, then clears it again afterward so later

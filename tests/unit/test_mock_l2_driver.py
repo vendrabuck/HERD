@@ -54,7 +54,11 @@ def test_metadata_declares_l2_and_dry_run():
 def test_vlan_ops_return_success_and_echo_kwargs(driver_cls):
     d = driver_cls({})
     assert d.login() == {"success": True, "output": {}}
-    assert d.create_vlan(vlan_id=100) == {"success": True, "output": {"vlan_id": 100}}
+    assert d.create_vlan(vlan_id=100) == {
+        "success": True,
+        "created": True,
+        "output": {"vlan_id": 100},
+    }
     assert d.add_to_vlan(port="eth1", vlan_id=100, tag="tagged") == {
         "success": True,
         "output": {"port": "eth1", "vlan_id": 100, "tag": "tagged"},
@@ -72,6 +76,38 @@ def test_dry_run_flags_simulated(driver_cls):
     assert res["success"] is True
     assert res["simulated"] is True
     assert res["output"] == {"vlan_id": 7}
+    # A dry run looked at nothing, so it reports neither created nor present.
+    assert "created" not in res
+
+
+# The VLAN ids a HERD_mock_present_vlans value lists as already on the switch, and one
+# it does not list, for each shape the knob takes (issue #1769).
+@pytest.mark.parametrize(
+    ("knob", "present", "absent"),
+    [
+        ("100", [100], [101]),
+        ("100,200", [100, 200], [300]),
+        (" 100 , 200 ", [100, 200], [2]),
+        ("*", [2, 100, 4094], []),
+        ("", [], [2, 100, 4094]),
+    ],
+)
+def test_create_vlan_reports_created_unless_the_vlan_is_listed_present(
+    driver_cls, knob, present, absent
+):
+    d = driver_cls({"HERD_mock_present_vlans": knob})
+    for vlan_id in present:
+        res = d.create_vlan(vlan_id=vlan_id)
+        assert (res["success"], res["created"]) == (True, False), vlan_id
+    for vlan_id in absent:
+        res = d.create_vlan(vlan_id=vlan_id)
+        assert (res["success"], res["created"]) == (True, True), vlan_id
+
+
+def test_a_failed_create_vlan_reports_no_created_key(driver_cls):
+    res = driver_cls({"HERD_mock_fail_actions": "create_vlan"}).create_vlan(vlan_id=5)
+    assert res["success"] is False
+    assert "created" not in res
 
 
 def test_status_reports_reachable_and_never_raises(driver_cls):

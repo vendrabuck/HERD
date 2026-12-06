@@ -32,6 +32,7 @@ depends on the HERD_VLAN_TEST_DRIVER_ID env gate.
 
 import asyncio
 import io
+import json
 import tarfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -581,3 +582,189 @@ async def test_vlan_ids_stay_distinct_across_a_cable_change_between_joins(
         for conn in connections:
             await admin_client.delete(f"/cabling/connections/{conn['id']}")
         await delete_devices_checked(admin_client, [s1["id"], s2["id"]])
+
+
+# --- a VLAN that was on the switch before HERD defined it stays (issue #1769) ---
+
+
+@pytest.fixture(scope="session")
+async def l2_present_template(base_url, admin_token, l2_driver):
+    """A non-exclusive template on the mock L2 driver that declares the
+    mock_present_vlans knob, so a switch can be told every VLAN is already on it:
+    its create_vlan then answers created false."""
+    async with httpx.AsyncClient(
+        base_url=base_url,
+        verify=False,
+        timeout=30.0,
+        headers={"Authorization": f"Bearer {admin_token}"},
+    ) as client:
+        payload = {
+            "name": f"mock-l2-present-tmpl-{uuid.uuid4().hex[:8]}",
+            "template_type": "device",
+            "driver_id": l2_driver["id"],
+            "exclusive": False,
+            "vendor": "IntegrationVendor",
+            "model": "MockL2Switch",
+            "sections": [
+                {
+                    "name": "General",
+                    "fields": [
+                        {"key": "model", "label": "Model", "type": "string"},
+                        {
+                            "key": "mock_present_vlans",
+                            "label": "Mock present VLANs",
+                            "type": "string",
+                        },
+                    ],
+                }
+            ],
+        }
+        resp = await client.post("/inventory/templates", json=payload)
+        resp.raise_for_status()
+        template = resp.json()
+        yield template
+        await client.delete(f"/inventory/templates/{template['id']}")
+
+
+def _allocation_rows(reservation_id: str) -> list[tuple[str, list, list]]:
+    """(status, defined_switch_ids, created_switch_ids) of every VLAN allocation of the
+    reservation, read through the conftest `_psql` helper (no REST endpoint)."""
+    uuid.UUID(reservation_id)  # only ever interpolate a well-formed uuid
+    result = _psql(
+        "SELECT status, defined_switch_ids::text, created_switch_ids::text "
+        f"FROM execution.vlan_assignments WHERE reservation_id = '{reservation_id}'",
+        tuples_only=True,
+    )
+    assert result.returncode == 0, result.stderr
+    rows = []
+    for line in result.stdout.splitlines():
+        if line.strip():
+            status, defined, created = line.split("|")
+            rows.append((status, json.loads(defined), json.loads(created)))
+    return rows
+
+
+async def _poll_device_success_runs(
+    client, reservation_id: str, device_id: str, action: str, *, timeout: float = 30.0
+) -> list[dict]:
+    """Poll GET /execution/runs, filtered by reservation and device, until a SUCCESS run
+    with `action` appears; the matching runs, or an empty list on timeout."""
+    deadline = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < deadline:
+        resp = await client.get(
+            "/execution/runs",
+            params={
+                "reservation_id": reservation_id,
+                "device_id": device_id,
+                "status": "SUCCESS",
+                "limit": 200,
+            },
+        )
+        if resp.status_code == 200:
+            matched = [r for r in resp.json().get("items", []) if r["action"] == action]
+            if matched:
+                return matched
+        await asyncio.sleep(0.5)
+    return []
+
+
+async def _poll_allocation_trimmed(reservation_id: str, *, timeout: float = 30.0) -> list:
+    """Poll until the reservation's allocations are RELEASED with created_switch_ids
+    empty. The release pass trims a deleted switch from both lists only after its
+    whole loop of deletes (WIRE-VLAN-11), so a trimmed row means every delete_vlan of
+    that pass has been driven."""
+    deadline = asyncio.get_event_loop().time() + timeout
+    rows: list = []
+    while asyncio.get_event_loop().time() < deadline:
+        rows = _allocation_rows(reservation_id)
+        if rows and all(status == "RELEASED" and created == [] for status, _d, created in rows):
+            return rows
+        await asyncio.sleep(0.5)
+    raise AssertionError(f"the allocation was never released and trimmed: {rows}")
+
+
+@pytest.mark.timeout(120)
+async def test_a_cancel_deletes_the_vlan_only_on_the_switch_herd_created_it_on(
+    admin_client, l2_template, l2_present_template, fresh_devices
+):
+    """A two-switch chain, DUT A to switch P, trunk P to C, switch C to DUT B, booked as
+    one reservation, so one allocation is defined on both switches. P answers every
+    create_vlan with created false (the VLAN was already there, the mock knob), C with
+    created true. The record is written at define time: both defined, only C created.
+    On cancel HERD removes both of its memberships, deletes the VLAN on C, and never
+    asks P to delete it (issue #1769, WIRE-VLAN-11). The check is positive: it waits for
+    C's SUCCESS delete_vlan and then for the pass's trim, which follows every delete of
+    the pass, before it asserts that P got none."""
+    suffix = uuid.uuid4().hex[:8]
+    dut_a, dut_b = await fresh_devices(2)
+    resp = await admin_client.post(
+        "/inventory/devices",
+        json={
+            "name": f"mock-l2-present-sw-{suffix}",
+            "template_id": l2_present_template["id"],
+            "topology_type": "PHYSICAL",
+            "status": "AVAILABLE",
+            "field_data": {"model": "test", "mock_present_vlans": "*"},
+        },
+    )
+    resp.raise_for_status()
+    present = resp.json()
+    created = await _create_device(admin_client, l2_template["id"], f"mock-l2-created-sw-{suffix}")
+    connections = []
+    topology_id = None
+    reservation = None
+    try:
+        connections.append(
+            await _create_connection(admin_client, dut_a["id"], present["id"], "eth1")
+        )
+        connections.append(await _create_trunk(admin_client, present["id"], created["id"], "eth9"))
+        connections.append(
+            await _create_connection(admin_client, dut_b["id"], created["id"], "eth1")
+        )
+        topology_id = await _create_topology(admin_client, _canvas_edge(dut_a["id"], dut_b["id"]))
+        reservation = await _create_reservation(
+            admin_client, [dut_a["id"], dut_b["id"], present["id"], created["id"]], topology_id
+        )
+        rid = reservation["id"]
+        assert await _poll_active(admin_client, rid), "reservation never activated"
+        for switch in (present, created):
+            assert await _poll_device_success_runs(
+                admin_client, rid, switch["id"], "add_to_vlan"
+            ), f"switch {switch['id']} never joined the VLAN, cannot test release"
+        # The record is written at define time: one allocation, defined on both
+        # switches, created on C only.
+        assert _allocation_rows(rid) == [
+            ("ACTIVE", sorted([present["id"], created["id"]]), [created["id"]])
+        ]
+
+        resp = await admin_client.delete(f"/reservations/{rid}")
+        assert resp.status_code == 204, resp.text
+
+        for switch in (present, created):
+            assert await _poll_device_success_runs(
+                admin_client, rid, switch["id"], "remove_from_vlan"
+            ), f"HERD's membership on switch {switch['id']} was never removed"
+        deleted = await _poll_device_success_runs(admin_client, rid, created["id"], "delete_vlan")
+        assert deleted, "no SUCCESS delete_vlan on the switch HERD created the VLAN on"
+        rows = await _poll_allocation_trimmed(rid)
+        assert rows == [("RELEASED", [present["id"]], [])], "P stays listed as defined"
+        assert _vlan_of(deleted[0]) == _vlan_of(
+            (await _poll_device_success_runs(admin_client, rid, present["id"], "create_vlan"))[0]
+        ), "one allocation: both switches carry the same VLAN number"
+
+        runs = await admin_client.get(
+            "/execution/runs",
+            params={"reservation_id": rid, "device_id": present["id"], "limit": 200},
+        )
+        assert runs.status_code == 200, runs.text
+        assert [r for r in runs.json().get("items", []) if r["action"] == "delete_vlan"] == [], (
+            "the switch where the VLAN was already there was asked to delete it"
+        )
+    finally:
+        if reservation:
+            await admin_client.delete(f"/reservations/{reservation['id']}")
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_devices_checked(admin_client, [present["id"], created["id"]])

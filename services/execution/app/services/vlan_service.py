@@ -36,8 +36,9 @@ with the guard held_by_a_failed_membership added to its WHERE.
 The other side of that release (issue #1413) is here too: hold_active_allocation is
 the share lock a join takes before it writes an ACTIVE membership, and
 record_allocation_defined and trim_allocation_definitions are the only writes of
-defined_switch_ids after the INSERT (which stores it empty), each under the
-allocation's row lock.
+defined_switch_ids and created_switch_ids after the INSERT (which stores both empty),
+each under the allocation's row lock. created_switch_ids (issue #1769) is the record
+that HERD created the VLAN on a switch; the release deletes the VLAN only there.
 """
 
 import logging
@@ -414,10 +415,12 @@ async def hold_active_allocation(db: AsyncSession, allocation_id: uuid.UUID) -> 
 
 
 async def record_allocation_defined(
-    db: AsyncSession, allocation_id: uuid.UUID, switch_id: str
+    db: AsyncSession, allocation_id: uuid.UUID, switch_id: str, *, created: bool
 ) -> bool:
     """Add switch_id to an ACTIVE allocation's defined_switch_ids after a gated
-    create_vlan success; True when recorded (issue #1413).
+    create_vlan success, and to its created_switch_ids too when `created` is true (the
+    driver reported that it created the VLAN, issue #1769); True when recorded (issue
+    #1413).
 
     The row is read FOR UPDATE with its status ACTIVE, so on Postgres the read and the
     write are one critical section: two defines of one allocation cannot drop each
@@ -425,8 +428,12 @@ async def record_allocation_defined(
     release takes the same lock). On SQLite (the unit-test database) the lock clause
     renders nothing. False when the row is RELEASED or absent: nothing is written and
     the session is rolled back. The caller then owns the definition create_vlan left on
-    the switch. The list stays sorted and free of duplicates, as before. Commits on
-    success.
+    the switch. Both lists stay sorted and free of duplicates. Commits on success.
+
+    Forward-only: this writer only adds. A record with `created` false never removes a
+    switch from created_switch_ids, so of two defines of one switch, one that created
+    the VLAN and one that then found it present, the switch stays created whichever
+    records first. Only trim_allocation_definitions removes, after a release's delete.
     """
     row = (
         await db.execute(
@@ -443,6 +450,11 @@ async def record_allocation_defined(
     if switch_id not in defined:
         defined.add(switch_id)
         row.defined_switch_ids = sorted(defined)
+    if created:
+        made = {str(c) for c in (row.created_switch_ids or [])}
+        if switch_id not in made:
+            made.add(switch_id)
+            row.created_switch_ids = sorted(made)
     await db.commit()
     return True
 
@@ -450,11 +462,11 @@ async def record_allocation_defined(
 async def trim_allocation_definitions(
     db: AsyncSession, allocation_id: uuid.UUID, deleted: list[str]
 ) -> None:
-    """Remove the switches whose delete_vlan succeeded from defined_switch_ids (issue
-    #1413).
+    """Remove the switches whose delete_vlan succeeded from defined_switch_ids and
+    created_switch_ids (issues #1413, #1769).
 
     Read FOR UPDATE and rewritten in one critical section, removing only the switches
-    named in `deleted` from the list as it stands now, so a switch listed after the
+    named in `deleted` from the lists as they stand now, so a switch listed after the
     release winner's re-read is kept rather than overwritten away. Only the release
     winner calls it, on a row that is RELEASED and stays RELEASED, so it takes no status
     condition. An absent row is a no-op. Commits.
@@ -472,6 +484,7 @@ async def trim_allocation_definitions(
         return
     gone = set(deleted)
     row.defined_switch_ids = [s for s in (row.defined_switch_ids or []) if str(s) not in gone]
+    row.created_switch_ids = [s for s in (row.created_switch_ids or []) if str(s) not in gone]
     await db.commit()
 
 

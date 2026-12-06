@@ -150,8 +150,9 @@ async def _freeze(reservation=RES) -> None:
 
 
 async def _allocation(reservation=RES, vlan=VLAN, *, defined: bool = False) -> uuid.UUID:
-    """An ACTIVE allocation; `defined` records the VLAN as defined on the L2 switch, so
-    releasing it drives a `delete_vlan` the tests can see."""
+    """An ACTIVE allocation; `defined` records the VLAN as defined, and created by HERD
+    (issue #1769), on the L2 switch, so releasing it drives a `delete_vlan` the tests
+    can see."""
     async with TestSessionLocal() as s:
         va = VlanAssignment(
             reservation_id=reservation,
@@ -159,6 +160,7 @@ async def _allocation(reservation=RES, vlan=VLAN, *, defined: bool = False) -> u
             vlan_id=vlan,
             switch_device_ids=[str(SWITCH["l2"])],
             defined_switch_ids=[str(SWITCH["l2"])] if defined else [],
+            created_switch_ids=[str(SWITCH["l2"])] if defined else [],
             status="ACTIVE",
         )
         s.add(va)
