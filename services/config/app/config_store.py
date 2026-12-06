@@ -3,12 +3,14 @@ import logging
 import os
 import secrets
 import stat
+from collections.abc import Mapping
 
 import bcrypt
 
 from app.auth_rules import auth_setting_errors
 from app.config_schema import CONFIG_SCHEMA, REQUIRED_KEYS, SCHEMA_KEYS
 from app.oidc_rules import oidc_setting_errors
+from app.setting_rules import value_errors
 
 logger = logging.getLogger(__name__)
 
@@ -453,22 +455,10 @@ def spelling_conflicts(values: dict) -> list[str]:
     return messages
 
 
-def save_config(values: dict) -> list[str]:
-    """Save config values. Returns list of validation errors (empty on success).
-
-    Nothing is written when any error is returned. AUTH_SECRET_KEY and
-    AUTH_ALGORITHM are judged by app.auth_rules (the services' startup rules), so
-    a blank or placeholder secret reports that rule's message rather than the
-    generic "is required"; AUTH_METHOD and the OIDC_* settings by app.oidc_rules,
-    on the values auth would run with once this file outranks the environment.
-
-    A key outside the schema that is a second spelling of a schema key
-    (spelling_conflicts) is reported alone: every other check judges the schema
-    key's value, which such a key may replace.
-    """
-    conflicts = spelling_conflicts(values)
-    if conflicts:
-        return conflicts
+def setting_problems(values: Mapping, env: Mapping[str, str]) -> list[str]:
+    """Every message a save answers for the values themselves, in the save's order:
+    each required key that is missing or blank, then app.auth_rules, app.oidc_rules
+    (judged against `env`), and app.setting_rules. Each starts with its key."""
     errors = []
     for key in REQUIRED_KEYS:
         if key == "AUTH_SECRET_KEY":
@@ -477,7 +467,29 @@ def save_config(values: dict) -> list[str]:
         if val is None or (isinstance(val, str) and val.strip() == ""):
             errors.append(f"{key} is required")
     errors += auth_setting_errors(values)
-    errors += oidc_setting_errors(values, os.environ)
+    errors += oidc_setting_errors(values, env)
+    errors += value_errors(values)
+    return errors
+
+
+def save_config(values: dict) -> list[str]:
+    """Save config values. Returns list of validation errors (empty on success).
+
+    Nothing is written when any error is returned. AUTH_SECRET_KEY and
+    AUTH_ALGORITHM are judged by app.auth_rules (the services' startup rules), so
+    a blank or placeholder secret reports that rule's message rather than the
+    generic "is required"; AUTH_METHOD and the OIDC_* settings by app.oidc_rules,
+    on the values auth would run with once this file outranks the environment;
+    every other schema setting by app.setting_rules (OPS-CONFIG-36).
+
+    A key outside the schema that is a second spelling of a schema key
+    (spelling_conflicts) is reported alone: every other check judges the schema
+    key's value, which such a key may replace.
+    """
+    conflicts = spelling_conflicts(values)
+    if conflicts:
+        return conflicts
+    errors = setting_problems(values, os.environ)
     if errors:
         return errors
 
@@ -514,7 +526,9 @@ def bootstrap_from_env() -> bool:
     that outranks a later .env fix once the UI saves), and AUTH_METHOD and the
     OIDC_* settings hold no value auth refuses to start with (app.oidc_rules
     without its single sign-on check: auth starts with an incomplete OIDC
-    configuration, and the copy ranks below the environment). When required values are
+    configuration, and the copy ranks below the environment), and every other
+    setting passes app.setting_rules, the rules a save applies (OPS-CONFIG-36), so
+    the copy holds nothing the first save would refuse. When required values are
     missing or refused the user still reaches the config UI as before.
 
     The admin password file is left untouched so the config page keeps its
@@ -533,7 +547,11 @@ def bootstrap_from_env() -> bool:
         )
         return False
 
-    refused = auth_setting_errors(values) + oidc_setting_errors(values, os.environ, usability=False)
+    refused = (
+        auth_setting_errors(values)
+        + oidc_setting_errors(values, os.environ, usability=False)
+        + value_errors(values)
+    )
     if refused:
         logger.warning("Config auto-bootstrap skipped; %s", " ".join(refused))
         return False

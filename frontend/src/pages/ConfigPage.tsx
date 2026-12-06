@@ -263,6 +263,9 @@ function FieldInput({
     return (
       <input
         type="number"
+        min={field.min}
+        max={field.max}
+        step={1}
         value={value === undefined || value === "" ? "" : Number(value)}
         onChange={(e) => onChange(e.target.value === "" ? "" : Number(e.target.value))}
         className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"

@@ -35,6 +35,10 @@ export interface ConfigField {
   description: string;
   default?: string | number | boolean;
   options?: string[];
+  // A number field is a whole number; min and max are the bounds every service
+  // reading it holds it to (OPS-CONFIG-36), where it has one.
+  min?: number;
+  max?: number;
 }
 
 export interface ConfigStatus {

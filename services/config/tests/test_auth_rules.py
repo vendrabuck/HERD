@@ -58,6 +58,7 @@ def test_messages_are_the_shared_modules_spelled_identically():
 
     assert auth_rules.SECRET_KEY_REFUSED_MESSAGE == shared.SECRET_KEY_REFUSED_MESSAGE
     assert auth_rules.ALGORITHM_REFUSED_MESSAGE == shared.ALGORITHM_REFUSED_MESSAGE
+    assert auth_rules.SECRET_KEY_UNUSABLE_MESSAGE == shared.SECRET_KEY_UNUSABLE_MESSAGE
     assert auth_rules.ALLOWED_JWT_ALGORITHMS == shared.ALLOWED_JWT_ALGORITHMS
     assert auth_rules.SECRET_KEY_REFUSED_MESSAGE == EXPECTED_SECRET_MESSAGE
     assert auth_rules.ALGORITHM_REFUSED_MESSAGE == EXPECTED_ALGORITHM_MESSAGE
@@ -95,12 +96,45 @@ def test_the_copy_admits_a_secret_the_shared_rule_admits(value):
     assert validate_auth_secret(value) == value
 
 
+_UNUSABLE_SECRETS = [
+    "-----BEGIN PRIVATE KEY-----",
+    "x" * 40 + "-----BEGIN x",
+    "  ssh-rsa AAAAB3NzaC1yc2E",
+    "ssh-ed25519 AAAAC3Nza",
+    "ecdsa-sha2-nistp256 AAAA",
+    '{"kty": "oct", "k": "x"}',
+    '[{"kty": 1}]',
+]
+
+
+@pytest.mark.parametrize("value", _UNUSABLE_SECRETS)
+def test_the_copy_refuses_as_unusable_the_secrets_the_shared_rule_does(value):
+    from herd_common.auth_settings import SECRET_KEY_UNUSABLE_MESSAGE, validate_auth_secret
+
+    assert auth_rules.secret_key_refused(value) is False
+    assert auth_rules.secret_key_unusable(value) is True
+    assert auth_rules.auth_setting_errors({"AUTH_SECRET_KEY": value}) == [
+        SECRET_KEY_UNUSABLE_MESSAGE
+    ]
+    with pytest.raises(ValueError) as exc_info:
+        validate_auth_secret(value)
+    assert str(exc_info.value) == SECRET_KEY_UNUSABLE_MESSAGE
+
+
+@pytest.mark.parametrize("value", [GOOD_SECRET, "short", '{"a": 1}' + "x" * 40, "ssh"])
+def test_the_copy_finds_usable_what_the_shared_rule_admits(value):
+    from herd_common.auth_settings import validate_auth_secret
+
+    assert auth_rules.secret_key_unusable(value) is False
+    assert validate_auth_secret(value) == value
+
+
 @pytest.mark.parametrize("value", ["RS256", "none", "hs256", " HS256", 256])
 def test_the_copy_refuses_other_algorithms(value):
     assert auth_rules.algorithm_refused(value) is True
 
 
-@pytest.mark.parametrize("value", ["HS256", "HS384", "HS512", "", None])
+@pytest.mark.parametrize("value", ["HS256", "HS384", "HS512", "", "   ", None])
 def test_the_copy_admits_the_three_algorithms_and_unset(value):
     assert auth_rules.algorithm_refused(value) is False
 

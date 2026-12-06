@@ -503,7 +503,7 @@ config service cannot be reached, the form stays enabled and a sign-in goes to a
 usual (IAM-UI-9 in `identity-and-access.md`).
 
 **Surfaces.** `services/config/app/` (`main.py`, `config_store.py`, `auth.py`,
-`docker_ctl.py`, `restart_record.py`, `config_schema.py`, `auth_rules.py`, `oidc_rules.py`, `validation_errors.py`); the restarter,
+`docker_ctl.py`, `restart_record.py`, `config_schema.py`, `auth_rules.py`, `oidc_rules.py`, `setting_rules.py`, `validation_errors.py`); the restarter,
 `infra/restarter/restarter.py`, the one HERD container that holds the Docker socket
 ([ADR 0017](../design/0017-config-restart-without-the-docker-socket.md));
 `frontend/src/pages/ConfigPage.tsx`, `frontend/src/lib/configRestart.ts`, and `frontend/src/stores/configStore.ts`. The login page's use of `GET /status` is
@@ -513,8 +513,8 @@ usual (IAM-UI-9 in `identity-and-access.md`).
 
 - **OPS-CONFIG-1.** At startup, when `config.json` does not exist and every required
   field has a non-blank environment value, the access-token settings pass
-  OPS-CONFIG-23, and no `AUTH_METHOD` or `OIDC_*` value is one auth's settings refuse
-  to load (OPS-CONFIG-35), the service writes the file from the environment values of every schema
+  OPS-CONFIG-23, no `AUTH_METHOD` or `OIDC_*` value is one auth's settings refuse
+  to load (OPS-CONFIG-35), and every other value passes OPS-CONFIG-36, the service writes the file from the environment values of every schema
   field and writes the `config.bootstrapped` marker beside it; otherwise it logs the
   missing names or the refusal and writes nothing. \
   Enforced in: `services/config/app/config_store.py` (`bootstrap_from_env`, `load_env_values`) \
@@ -744,11 +744,16 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   HS384, or HS512 is refused with `AUTH_ALGORITHM must be one of HS256, HS384, HS512`. A
   save answers 422 `{"errors": [...]}` with these after any `<KEY> is required` entries
   and writes nothing; the bootstrap logs them and writes nothing (OPS-CONFIG-1). The two
-  messages are the shared module's, spelled identically. The services' key-shape check and
-  signing round trip through PyJWT are not copied, so a value only they refuse is refused at service startup
-  with `AUTH_SECRET_KEY cannot be used as an HMAC secret; set it in .env, or in the config UI if a configuration was saved there, to a random value, for example the output of openssl rand -hex 32`. \
-  Enforced in: `services/config/app/auth_rules.py` (`auth_setting_errors`, `secret_key_refused`, `algorithm_refused`, `SECRET_KEY_REFUSED_MESSAGE`, `ALGORITHM_REFUSED_MESSAGE`); `services/config/app/config_store.py` (`save_config`, `bootstrap_from_env`) \
-  Pinned by: `services/config/tests/test_auth_rules.py` (`test_messages_are_the_shared_modules_spelled_identically`, `test_the_copy_refuses_the_secrets_the_shared_rule_refuses`, `test_the_copy_refuses_other_algorithms`, `test_save_refuses_a_blank_or_placeholder_secret_and_writes_nothing`, `test_save_refuses_an_rs256_algorithm_and_writes_nothing`, `test_save_reports_every_refusal_together`, `test_save_refusal_leaves_an_existing_file_unchanged`, `test_put_refuses_with_the_shared_message_and_leaves_the_file`, `test_put_keeping_a_stored_placeholder_secret_is_refused`, `test_put_keeping_an_env_placeholder_secret_is_refused`, `test_bootstrap_with_a_placeholder_secret_writes_nothing`, `test_bootstrap_with_an_rs256_algorithm_writes_nothing`, `test_bootstrap_with_good_auth_settings_writes`)
+  messages are the shared module's, spelled identically. An `AUTH_SECRET_KEY` those
+  rules pass is then refused, as the services refuse it, with `AUTH_SECRET_KEY cannot be used as an HMAC secret; set it in .env, or in the config UI if a configuration was saved there, to a random value, for example the output of openssl rand -hex 32`
+  when it is shaped like a key (`-----BEGIN ` anywhere, or `ssh-` or `ecdsa-sha2-` after
+  any leading white space) or PyJWT cannot sign an HS256 token with it (a JSON Web Key,
+  a DER key); the copy signs with PyJWT's `encode`, which prepares the key as the
+  services' sign-and-verify round trip does. An `AUTH_ALGORITHM` of `null` or of white
+  space only is unset, as the services read it (before issue #1752 white space alone was
+  refused, and the key-shape and signing checks were left to service startup). \
+  Enforced in: `services/config/app/auth_rules.py` (`auth_setting_errors`, `secret_key_refused`, `secret_key_unusable`, `algorithm_refused`, `SECRET_KEY_REFUSED_MESSAGE`, `SECRET_KEY_UNUSABLE_MESSAGE`, `ALGORITHM_REFUSED_MESSAGE`); `services/config/app/config_store.py` (`save_config`, `bootstrap_from_env`) \
+  Pinned by: `services/config/tests/test_auth_rules.py` (`test_messages_are_the_shared_modules_spelled_identically`, `test_the_copy_refuses_the_secrets_the_shared_rule_refuses`, `test_the_copy_refuses_as_unusable_the_secrets_the_shared_rule_does`, `test_the_copy_finds_usable_what_the_shared_rule_admits`, `test_the_copy_refuses_other_algorithms`, `test_the_copy_admits_the_three_algorithms_and_unset`, `test_save_refuses_a_blank_or_placeholder_secret_and_writes_nothing`, `test_save_refuses_an_rs256_algorithm_and_writes_nothing`, `test_save_reports_every_refusal_together`, `test_save_refusal_leaves_an_existing_file_unchanged`, `test_put_refuses_with_the_shared_message_and_leaves_the_file`, `test_put_keeping_a_stored_placeholder_secret_is_refused`, `test_put_keeping_an_env_placeholder_secret_is_refused`, `test_bootstrap_with_a_placeholder_secret_writes_nothing`, `test_bootstrap_with_an_rs256_algorithm_writes_nothing`, `test_bootstrap_with_good_auth_settings_writes`)
 
 - **OPS-CONFIG-24.** The config service passes the restarter's 200 body through only
   when it is exactly `{restarted, errors}`, two lists of at most 64 printable strings
@@ -981,6 +986,49 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   upper-case names. \
   Enforced in: `services/config/app/oidc_rules.py` (`setting_refusals`, `oidc_setting_errors`, `effective_values`, `load_refusals`, `usability_refusals`, `read_boolean`, `_absolute_url_ok`, `_redirect_uri_ok`, `DEFAULTS`); `services/config/app/config_store.py` (`save_config`, `bootstrap_from_env`, `spelling_conflicts`, `SERVICE_KEY_RENAMES`); `services/config/app/main.py` (`get_settings`) \
   Pinned by: `services/config/tests/test_oidc_settings.py` (`test_the_rules_judge_exactly_auth_method_and_the_oidc_settings`, `test_the_save_refuses_exactly_what_auth_refuses`, `test_the_bootstrap_refuses_exactly_what_stops_auth_loading`, `test_the_table_reaches_every_verdict`, `test_only_the_ca_certificate_check_is_not_copied`, `test_no_message_holds_a_value`, `test_what_auth_runs_with_beside_a_second_spelling_and_the_save_names_each`, `test_the_renames_are_herd_commons_key_map`); `services/config/tests/test_oidc_settings_routes.py` (`test_a_save_is_refused_while_the_file_holds_a_second_spelling`, `test_the_editor_read_names_a_second_spelling_instead_of_hiding_it`, `test_every_second_spelling_is_named_in_the_files_order`, `test_removing_the_second_spelling_lets_the_read_and_the_save_through`, `test_every_case_variant_of_every_schema_key_is_a_second_spelling`, `test_the_name_the_services_rename_a_schema_key_to_is_a_second_spelling`, `test_keys_that_name_no_schema_setting_are_no_second_spelling`, `test_no_two_schema_keys_share_a_name`, `test_a_complete_oidc_save_writes_every_value_and_reads_back_masked`, `test_a_masked_client_secret_keeps_the_saved_one`, `test_a_masked_client_secret_resolves_from_the_environment`, `test_a_masked_client_secret_with_no_source_is_refused_in_oidc_mode`, `test_an_incomplete_oidc_save_names_every_setting_and_writes_nothing`, `test_a_refused_setting_answer_never_holds_the_secret`, `test_local_and_ldap_saves_never_consult_the_oidc_settings`, `test_a_value_auth_cannot_start_with_is_refused_in_every_mode`, `test_a_blank_saved_value_is_judged_by_the_environment_value`, `test_a_config_file_from_before_the_oidc_group_still_loads_and_saves`, `test_bootstrap_copies_an_incomplete_oidc_configuration`, `test_bootstrap_copies_a_complete_oidc_configuration`, `test_bootstrap_with_a_value_auth_cannot_start_with_writes_nothing`); `frontend/src/test/pages/ConfigPageOidc.test.tsx` (`names every refused setting above the buttons, where it stays, when the save is refused`, `renders a refusal that looks like markup as text`, `clears the refusal when a setting is edited`, `clears the refusal on the next save, and shows the new one if that is refused too`, `clears the refusal when the next save fails another way, which a toast reports`, `clears the refusal when Save and Restart saves`, `names the refused settings on Save and Restart too, and restarts nothing`, `shows the config service's reason, and no form, when the read names a second spelling`, `configSaveRefusalText (OPS-CONFIG-35)`); `frontend/src/test/pages/ConfigPage.test.tsx` (`fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel`, `fails with the generic text, and no apply, when the save fails without a refusal list`); `tests/e2e/test_config_playwright.py` (`test_config_oidc_group_saves_inert_values_and_refuses_an_incomplete_oidc_choice`)
+
+- **OPS-CONFIG-36.** A save through `PUT /settings`, and the first-boot bootstrap,
+  refuse a value for a schema setting that a service reading that setting cannot start
+  with (issue #1752), for every schema key, judged against every service that reads it.
+  `AUTH_SECRET_KEY` and `AUTH_ALGORITHM` are OPS-CONFIG-23's, `AUTH_METHOD` and the
+  `OIDC_*` settings OPS-CONFIG-35's; every other setting's rule is declared by its
+  schema field and judged with pydantic, the library the services' settings validate
+  with, in the same version. A `number` field is a whole number, read as an `int`
+  field reads it (an integer, a JSON boolean, a float with no fraction, or text such as
+  ` 12 `, `1_000`, or `3.0`; never `1.5`, `1e3`, or a list), within the field's `min`
+  and `max` where the schema sets them (`AI_GENERATE_MAX_REPAIRS` 0 to 5,
+  `AI_RESOLVER_CANDIDATES_PER_TEMPLATE` 1 to 50, `AI_RESOLVER_MAX_SEARCH_STEPS` at
+  least 1): `<KEY> must be a whole number`, with ` from <min> to <max>`, ` of at least
+  <min>`, or ` of at most <max>`. A `dropdown` of `true` and `false` is read as a `bool`
+  field reads it (OPS-CONFIG-35's spellings): `<KEY> must be true or false`. Any other
+  `dropdown` is exactly one of its options: `<KEY> must be one of <options>`. Every
+  other field is text, a JSON string: `<KEY> must be text`. `POSTGRES_USER`,
+  `POSTGRES_PASSWORD`, and `POSTGRES_DB` are text or a number, the parts OPS-SET-5
+  derives a URL from: `<KEY> must be text or a number`. By decision, `LOG_LEVEL`, a text
+  field to the services, is refused unless its upper-case form names a level in
+  Python's `logging` module (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`, `NOTSET`,
+  `WARN`, `FATAL`): the services read any other text, then run at `INFO` without a word
+  (`verbose`) or stop at start (`basic_format`, `_styles`), and a setting the page
+  shows must be the one they use. The message is `LOG_LEVEL must be a logging level
+  name in any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, NOTSET, WARN, or FATAL`. A
+  value that is missing, `null`, or white space only is not judged, since the services
+  read the environment in its place (OPS-SET-4); whether a required setting may be
+  unset is OPS-CONFIG-12's. Clamps a service applies after loading (the LDAP sync
+  interval's 60-second floor) are not refusals. Each refusal is one message that starts
+  with its key, says what is allowed, and never holds the value; a save answers 422
+  `{"errors": [...]}` with them, in schema order, after OPS-CONFIG-35's, and writes
+  nothing, the bootstrap marker included; the bootstrap logs them and writes nothing.
+  A `config.json` from before issue #1752 may hold such a value: the editor shows it
+  and a save that sends it back is refused naming it, and a secret sent back as
+  `********` is judged as the stored value it resolves to (OPS-CONFIG-11), so a refused
+  stored secret must be typed anew. The schema carries each `min` and `max`, and the
+  page's number inputs take them with a step of 1; the page shows a refusal as
+  OPS-CONFIG-35 describes. The rule's own type, options, and bounds are held equal to
+  every reading service's settings field, and the save's verdict equal to whether each
+  of those services starts with the value, by loading their own settings in a
+  subprocess on a table of values for every schema key. \
+  Enforced in: `services/config/app/setting_rules.py` (`value_errors`, `value_accepted`, `rule_for`, `RULES`, `Rule`, `JUDGED_ELSEWHERE`, `LOG_LEVEL_NAMES`); `services/config/app/config_store.py` (`setting_problems`, `save_config`, `bootstrap_from_env`); `services/config/app/config_schema.py` (`CONFIG_SCHEMA`); `frontend/src/pages/ConfigPage.tsx` (`FieldInput`) \
+  Pinned by: `services/config/tests/test_setting_rules.py` (`test_every_schema_key_is_read_by_some_service`, `test_each_fields_rule_is_what_every_reader_declares`, `test_the_rules_judge_every_key_another_module_does_not`, `test_the_number_bounds_are_on_the_schema_for_the_page`, `test_the_save_refuses_exactly_what_a_reader_cannot_start_with`, `test_the_table_reaches_both_verdicts_for_every_key`, `test_the_table_has_rows_for_every_key`, `test_a_required_key_is_refused_unset`, `test_each_rule_names_what_is_allowed`, `test_no_message_holds_the_value`, `test_the_log_level_names_are_loggings`); `services/config/tests/test_setting_rules_routes.py` (`test_a_value_a_service_cannot_start_with_is_refused_and_nothing_is_written`, `test_the_refusal_never_holds_the_value`, `test_every_refused_setting_is_named_after_the_required_and_auth_messages`, `test_values_every_service_starts_with_save_and_read_back`, `test_a_stored_refused_value_the_editor_sends_back_is_refused_until_changed`, `test_a_masked_secret_resolving_to_a_stored_refused_value_is_refused`, `test_bootstrap_with_a_value_a_service_cannot_start_with_writes_nothing`, `test_bootstrap_with_values_every_service_starts_with_writes`, `test_save_config_judges_the_value_rules_too`); `frontend/src/test/pages/ConfigPageNumbers.test.tsx` (`ConfigPage number settings (issue #1752)`); `tests/e2e/test_config_playwright.py` (`test_config_refuses_a_number_past_its_bound_and_saves_nothing`)
 
 **Out of scope.** The superadmin seed that reads `SUPERADMIN_*` (`identity-and-access.md`,
 IAM-BOOT-1 to IAM-BOOT-5); the meaning of each field (each area's Configuration section).
