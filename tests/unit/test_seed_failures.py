@@ -645,6 +645,26 @@ def test_a_rerun_recreates_a_deleted_same_group_cable(runs, monkeypatch):
     assert _bulk_creates(stack) == 1
 
 
+def test_a_rerun_recreates_a_cable_whose_port_another_seeded_cable_shares(runs, monkeypatch):
+    """A PA device's eth6 is in both fabrics' plans: its L2 cable is no "other
+    connection" for its deleted L1 cable, so the L1 one is created again."""
+    stack = _seeded(runs)
+    l2_ends = {(c["device_a_id"], c["port_a"]) for c in stack.connections if "/" not in c["port_b"]}
+    cable = next(
+        c
+        for c in stack.connections
+        if c["port_a"] == "eth6"
+        and "/" in c["port_b"]
+        and (c["device_a_id"], "eth6") in l2_ends
+        and stack.device_group_names(c["device_a_id"]) & stack.device_group_names(c["device_b_id"])
+    )
+    stack.connections.remove(cable)
+    code, out, _err = _main(stack, monkeypatch)
+    assert code == 0
+    assert "WARNING" not in out and "Not created:" not in out
+    assert stack.state() == runs.rerun_state
+
+
 def test_a_rerun_cables_no_second_link_beside_a_user_s_and_counts_it(runs, monkeypatch):
     """A user moved one seeded cable's DUT end to another port: the planned row is
     missing and one of its ports carries the user's cable."""
