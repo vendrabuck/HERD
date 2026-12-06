@@ -43,8 +43,9 @@ from app import config_store
 from app.config_schema import SCHEMA_KEYS
 from app.config_store import bootstrap_from_env, load_config, setting_problems
 
-SERVICES_DIR = Path(__file__).resolve().parents[2]
-REPO_ROOT = SERVICES_DIR.parent
+from tests._compose import REPO_ROOT, load_compose, service_environment, tracked_compose_files
+
+SERVICES_DIR = REPO_ROOT / "services"
 BASE_FILE = "docker-compose.yml"
 OVERRIDE_FILE = "docker-compose.override.yml"
 UP_FILES = (BASE_FILE, OVERRIDE_FILE)
@@ -77,48 +78,12 @@ def read_dot_env(text: str) -> dict[str, str]:
 # --- compose ---
 
 
-class _Loader(yaml.SafeLoader):
-    """Reads compose's `!override` and `!reset` tags as their plain values."""
-
-
-for _tag in ("!override", "!reset"):
-    _Loader.add_constructor(
-        _tag,
-        lambda loader, node: (
-            loader.construct_mapping(node, deep=True)
-            if isinstance(node, yaml.MappingNode)
-            else loader.construct_sequence(node, deep=True)
-            if isinstance(node, yaml.SequenceNode)
-            else loader.construct_scalar(node)
-        ),
-    )
-
-
-def _compose(name: str) -> dict:
-    return yaml.load((REPO_ROOT / name).read_text(), Loader=_Loader) or {}
-
-
-def _tracked_compose_files() -> list[str]:
-    out = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "ls-files", "-z"], capture_output=True, check=True
-    ).stdout.decode()
-    pattern = re.compile(r"(docker-)?compose[\w.-]*\.ya?ml")
-    return sorted(p for p in out.split("\0") if p and pattern.fullmatch(Path(p).name))
-
-
-def _environment(block: dict) -> dict:
-    environment = (block or {}).get("environment") or {}
-    if isinstance(environment, list):
-        environment = dict(e.split("=", 1) if "=" in e else (e, None) for e in environment)
-    return environment
-
-
 def merged_environments(files) -> dict[str, dict]:
     """Each service's `environment`, merged key by key over `files` in order."""
     merged: dict[str, dict] = {}
     for name in files:
-        for service, block in (_compose(name).get("services") or {}).items():
-            merged.setdefault(service, {}).update(_environment(block))
+        for service, block in (load_compose(name).get("services") or {}).items():
+            merged.setdefault(service, {}).update(service_environment(block))
     return merged
 
 
@@ -232,7 +197,7 @@ def _scenarios():
     workflows = workflow_dot_envs()
     assert {name.split(":")[0] for name, _, _ in workflows} >= {"ci.yml", "nightly.yml"}
     scenarios += workflows
-    for name in _tracked_compose_files():
+    for name in tracked_compose_files():
         if name not in UP_FILES:
             scenarios.append((f"make init, make up, {name}", init_env, (*UP_FILES, name)))
     return scenarios
