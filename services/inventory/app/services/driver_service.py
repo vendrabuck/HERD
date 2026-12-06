@@ -16,7 +16,7 @@ from herd_common.bounded_tar import (
     TarCeilingError,
     TarReadLimitError,
 )
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -410,12 +410,12 @@ async def replace_driver_file(
         )
 
     package = await get_driver(db, driver_id)
+    read_key = package.storage_key
 
     # A key of its own for every replacement (issue #1811): the new archive never
     # overwrites the one the committed row names, even under the same file name, so
     # until the commit the row and its archive are left exactly as they were.
     storage_key = replacement_storage_key(driver_id, filename)
-    old_storage_key = package.storage_key
     # Read before anything is stored: a package refused for its size (issue #1180)
     # must leave the stored file and the row as they were.
     sha256, replacement_metadata = await run_on_storage_thread(
@@ -424,42 +424,88 @@ async def replace_driver_file(
 
     await run_on_storage_thread(upload_object, storage_key, file_data)
 
-    package.filename = filename
-    package.storage_key = storage_key
-    package.size_bytes = len(file_data)
-    package.sha256 = sha256
-    package.uploaded_by = username
-    package.supports_dry_run = bool(replacement_metadata.get("supports_dry_run", False))
-    package.supports_vrf = bool(replacement_metadata.get("supports_vrf", False))
+    # A compare-and-swap on the key this request read (issue #1811): every column the
+    # replace owns is written, always, and only while the row still names the archive
+    # it was read with. Another replace committed in between (or a delete) matches no
+    # row, so one row never mixes two uploads' key, hash, size, name, and flags.
+    swap = (
+        update(DriverPackage)
+        .where(DriverPackage.id == driver_id, DriverPackage.storage_key == read_key)
+        .values(
+            filename=filename,
+            storage_key=storage_key,
+            size_bytes=len(file_data),
+            sha256=sha256,
+            uploaded_by=username,
+            supports_dry_run=bool(replacement_metadata.get("supports_dry_run", False)),
+            supports_vrf=bool(replacement_metadata.get("supports_vrf", False)),
+        )
+        .returning(DriverPackage.id)
+        .execution_options(synchronize_session=False)
+    )
     try:
-        await db.commit()
-    except (IntegrityError, DataError):
-        # The database refused the change, so the row still names the old archive:
-        # the new one is removed again, as a refused upload's is (INV-DRV-20). Any
-        # other commit failure (a lost connection) may have committed, so the new
-        # archive is kept: at worst an orphan, never a row naming a removed archive.
+        swapped = (await db.execute(swap)).scalar_one_or_none()
+        if swapped is not None:
+            # Within this transaction: the values this request wrote, not a later one's.
+            await db.refresh(package)
+    except Exception:
+        # Nothing is committed before the commit below, so the row still names the
+        # archive it was read with, and the new archive is removed again.
         await db.rollback()
         await _remove_archive(storage_key, driver_id, "a refused file replace")
         raise
+    if swapped is None:
+        await db.rollback()
+        await _remove_archive(storage_key, driver_id, "a refused file replace")
+        still_there = (
+            await db.execute(select(DriverPackage.id).where(DriverPackage.id == driver_id))
+        ).scalar_one_or_none()
+        if still_there is None:
+            raise HTTPException(status_code=404, detail="Driver package not found")
+        raise HTTPException(status_code=409, detail=DRIVER_FILE_CHANGED_DETAIL)
+    try:
+        await db.commit()
+    except (IntegrityError, DataError):
+        # The database refused the commit, so the row still names the old archive:
+        # the new one is removed again, as a refused upload's is (INV-DRV-20).
+        await db.rollback()
+        await _remove_archive(storage_key, driver_id, "a refused file replace")
+        raise
+    except Exception as exc:
+        # A commit that failed any other way (a lost connection) may have committed,
+        # so the new archive is kept, and logged so it can be found if it is an
+        # orphan; the old one is kept too, since the row may still name it.
+        _log_kept_archives(driver_id, "a file replace", exc)
+        raise
     # Only now is the old archive unnamed (INV-DRV-12).
-    await _remove_archive(old_storage_key, driver_id, "a file replace")
-    await db.refresh(package)
+    await _remove_archive(read_key, driver_id, "a file replace")
     return package
 
 
+# The 409 detail of a file replace whose row another request changed (another
+# replace, by the key) after this one read it.
+DRIVER_FILE_CHANGED_DETAIL = (
+    "Driver file was replaced by another request during this upload; "
+    "this file was not applied, upload it again"
+)
+
+
 def replacement_storage_key(driver_id: uuid.UUID, filename: str) -> str:
-    """The storage key of a replacement archive: ``<driver id>/<32 hex>-<file name>``,
+    """The storage key of a replacement archive: ``<driver id>/<32 hex>/<file name>``,
     whose 32 hex digits are a fresh random 128-bit value for every call, so it does
-    not name an archive already stored. An upload keeps ``<driver id>/<file name>``
+    not name an archive already stored, and the file's own path component is the
+    file name alone, as an upload's is. An upload keeps ``<driver id>/<file name>``
     (``create_driver``); every reader takes the key from the row as written, so a row
-    with either shape downloads, replaces, and deletes alike, with no migration."""
-    return f"{driver_id}/{uuid.uuid4().hex}-{filename}"
+    with either shape downloads, replaces, and deletes alike, with no migration. On
+    local storage the ``<32 hex>`` directory belongs to this one archive, and
+    ``app.storage.delete_object`` removes it with the archive."""
+    return f"{driver_id}/{uuid.uuid4().hex}/{filename}"
 
 
 async def _remove_archive(key: str, driver_id: uuid.UUID, after: str) -> None:
     """Remove an archive no committed row names; a storage failure leaves it stored
-    as an orphan and is logged with its class name only, never the storage's text
-    (INV-DRV-12, INV-DRV-13)."""
+    as an orphan and is logged with the driver id and its class name only, never the
+    key, the file name, or the storage's text (INV-DRV-12, INV-DRV-13)."""
     try:
         await run_on_storage_thread(delete_object, key)
     except Exception as exc:
@@ -470,6 +516,18 @@ async def _remove_archive(key: str, driver_id: uuid.UUID, after: str) -> None:
             type(exc).__name__,
             extra={"action": "driver_archive_orphaned", "driver_id": str(driver_id)},
         )
+
+
+def _log_kept_archives(driver_id: uuid.UUID, during: str, exc: Exception) -> None:
+    """A commit of unknown outcome keeps every archive the row may name; one of them
+    may be an orphan, so the driver id and the error's class name are logged."""
+    logger.warning(
+        "Driver archives kept after %s whose commit failed: %s (%s)",
+        during,
+        driver_id,
+        type(exc).__name__,
+        extra={"action": "driver_archive_kept", "driver_id": str(driver_id)},
+    )
 
 
 async def download_driver(db: AsyncSession, driver_id: uuid.UUID) -> tuple[DriverPackage, bytes]:
@@ -488,7 +546,7 @@ DRIVER_IN_USE_DETAIL = "Cannot delete driver: templates still reference it"
 
 
 async def delete_driver(db: AsyncSession, driver_id: uuid.UUID) -> None:
-    package = await get_driver(db, driver_id)
+    await get_driver(db, driver_id)
 
     # Check if any templates reference this driver
     count_result = await db.execute(
@@ -501,14 +559,33 @@ async def delete_driver(db: AsyncSession, driver_id: uuid.UUID) -> None:
         raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL)
 
     # The row goes first, the archive only after the commit (issue #1811), so a
-    # commit that fails leaves the row and its archive together.
-    storage_key = package.storage_key
-    await db.delete(package)
+    # commit that fails leaves the row and its archive together. The archive removed
+    # is the one the row named when it was deleted (RETURNING), not the one read
+    # above: a replace committed in between moved the row to another key.
+    gone = (
+        delete(DriverPackage)
+        .where(DriverPackage.id == driver_id)
+        .returning(DriverPackage.storage_key)
+        .execution_options(synchronize_session=False)
+    )
     try:
-        await db.commit()
+        deleted_key = (await db.execute(gone)).scalar_one_or_none()
     except IntegrityError:
         # A template committed after the count above: the foreign key refuses the
         # delete, and the answer is the count check's.
         await db.rollback()
         raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL)
-    await _remove_archive(storage_key, driver_id, "a driver delete")
+    if deleted_key is None:
+        # Another delete committed after the read above.
+        await db.rollback()
+        raise HTTPException(status_code=404, detail="Driver package not found")
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL)
+    except Exception as exc:
+        # The commit may have happened, so the archive is kept and logged.
+        _log_kept_archives(driver_id, "a driver delete", exc)
+        raise
+    await _remove_archive(deleted_key, driver_id, "a driver delete")

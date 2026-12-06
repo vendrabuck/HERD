@@ -213,8 +213,8 @@ async def test_file_replace_parses_stores_and_deletes_off_the_event_loop(client,
     async with TestSessionLocal() as db:
         row = await db.get(DriverPackage, uuid.UUID(driver_id))
     assert list(_storage) == [row.storage_key]
-    assert row.storage_key.startswith(f"{driver_id}/")
-    assert row.storage_key.endswith("-new.zip")
+    driver_part, upload_part, name_part = row.storage_key.split("/")
+    assert (driver_part, len(upload_part), name_part) == (driver_id, 32, "new.zip")
 
 
 async def test_both_download_routes_read_storage_off_the_event_loop(client, recorder):

@@ -1229,35 +1229,55 @@ download, delete); routes under `/drivers`. The package format is in
   Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`, `_assert_templates_allow_connection_type`) \
   Pinned by: `services/inventory/tests/test_dynamic_templates.py` (`test_update_driver_used_by_device_template_to_hypervisor_is_409`, `test_update_recipe_used_by_dynamic_template_to_non_hypervisor_is_409`, `test_update_driver_connection_type_within_contract_still_succeeds`); `services/inventory/tests/test_driver_service_unit.py` (`test_driver_checks_read_only_the_templates_of_that_driver`)
 - **INV-DRV-12.** Replacing the file stores the new archive under a key of its own,
-  `<driver id>/<32 random hex digits>-<file name>`, so it never overwrites the archive
-  the row names, even under the same file name (issue #1811); then it commits the row
-  with the new key, file name, size, and SHA256, and only after the commit deletes the
-  old archive. Until the commit the row names the old archive, which is still stored
-  with the bytes its SHA256 describes. A commit the database refuses (a constraint or
-  a value it will not store) answers 500 and deletes the new archive again; a commit
-  that fails any other way (a lost connection, whose outcome is unknown) answers 500
-  and keeps both archives, so whichever the row names is stored. A delete that fails,
-  of the old archive after the commit or of the new one after a refusal, leaves that
-  archive as an orphan and logs a warning with action `driver_archive_orphaned`, the
-  driver id, and the error's class name only. The row's key is read as stored, so a
-  row from before #1811, on an upload's `<driver id>/<file name>` key, downloads,
-  replaces, and deletes the same way, with no migration. A download reads the row
-  before it reads the archive, so one that read the row just before a replacement
-  committed can find the old archive already deleted and answer 500; a retry reads
-  the new row. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`replace_driver_file`, `replacement_storage_key`, `_remove_archive`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_replace_driver_file`); `services/inventory/tests/test_driver_service_unit.py` (`test_replace_driver_file_success`, `test_replace_driver_file_swallows_delete_error_for_old_key`); `tests/integration/test_driver_flow.py` (`test_replace_driver_file_updates_sha256`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_replace_moves_the_row_to_a_new_key_and_removes_the_old_archive`, `test_the_old_archive_is_still_stored_when_the_replace_commits`, `test_a_refused_replace_commit_leaves_the_row_on_its_archive_and_removes_the_new_one`, `test_a_replace_commit_of_unknown_outcome_keeps_both_archives`, `test_each_replace_removes_the_archive_the_previous_one_stored`, `test_an_old_archive_that_cannot_be_removed_after_a_replace_is_logged_by_class_only`, `test_a_new_archive_that_cannot_be_removed_after_a_refused_replace_is_logged`); `services/inventory/tests/test_driver_storage_offload.py` (`test_file_replace_parses_stores_and_deletes_off_the_event_loop`)
+  `<driver id>/<32 random hex digits>/<file name>` (issue #1811), so it never
+  overwrites the archive the row names, even under the same file name or the same
+  bytes; its last path component is the file name alone, as an upload's is, so a file
+  name an upload can store a replace can store too (on local storage with a 255-byte
+  name limit, at most 233 bytes, since the atomic write's temporary name adds 22), and
+  one an upload cannot store is refused by both with the same 500. Then one UPDATE
+  writes every column the replace owns (key, file name, size, SHA256, uploader, and
+  both capability flags) only while the row still has the key this request read: a
+  compare-and-swap, with no row lock held over the upload. When it matches no row,
+  nothing is committed, the new archive is deleted again, and the replace answers 404
+  `Driver package not found` when the driver is gone and 409 `Driver file was replaced
+  by another request during this upload; this file was not applied, upload it again`
+  when another replace committed first; so one row never mixes two uploads. After the
+  commit the old archive is deleted. Until the commit the row names the old archive,
+  which is still stored with the bytes its SHA256 describes. A failed UPDATE, and a
+  commit the database refuses (a constraint, or a value it will not store), answer
+  500 and delete the new archive again; a commit that fails any other way (a lost
+  connection, whose outcome is unknown) answers 500 and keeps both archives, so
+  whichever the row names is stored, and logs a warning with action
+  `driver_archive_kept`. A delete that fails, of the old archive after the commit or
+  of the new one after a refusal, leaves that archive as an orphan and logs a warning
+  with action `driver_archive_orphaned`. Both warnings carry the driver id and the
+  error's class name only, never a key, a file name, or the error's text. On local
+  storage a deleted replacement archive's `<32 hex>` directory is removed with it
+  when empty (it belongs to that one archive); a top-level `<driver id>` directory is
+  kept. The row's key is read as stored, so a row from before #1811, on an upload's
+  `<driver id>/<file name>` key, downloads, replaces, and deletes the same way, with no
+  migration. A download reads the row before it reads the archive, so one that read
+  the row just before a replacement committed can find the old archive already
+  deleted and answer 500; a retry reads the new row. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`replace_driver_file`, `replacement_storage_key`, `DRIVER_FILE_CHANGED_DETAIL`, `_remove_archive`, `_log_kept_archives`); `services/inventory/app/storage.py` (`delete_object`, `_remove_own_directory`) \
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_replace_driver_file`); `services/inventory/tests/test_driver_service_unit.py` (`test_replace_driver_file_success`, `test_replace_driver_file_swallows_delete_error_for_old_key`); `tests/integration/test_driver_flow.py` (`test_replace_driver_file_updates_sha256`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_replace_moves_the_row_to_a_new_key_and_removes_the_old_archive`, `test_the_old_archive_is_still_stored_when_the_replace_commits`, `test_every_replace_stores_under_a_fresh_key_even_for_the_same_bytes`, `test_a_refused_replace_leaves_the_row_on_its_archive_and_removes_the_new_one`, `test_a_replace_commit_of_unknown_outcome_keeps_both_archives_and_logs`, `test_each_replace_removes_the_archive_the_previous_one_stored`, `test_an_old_archive_that_cannot_be_removed_after_a_replace_is_logged_by_class_only`, `test_a_new_archive_that_cannot_be_removed_after_a_refused_replace_is_logged`, `test_a_file_name_an_upload_stores_is_replaced_under_the_same_name`, `test_a_file_name_one_byte_past_the_bound_is_refused_alike_by_upload_and_replace`, `test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_replace_overlapping_a_delete_answers_404_and_stores_nothing`); `services/inventory/tests/test_driver_archive_races_live_pg.py` (`test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_replace_that_read_the_row_before_a_delete_answers_404_and_stores_nothing`); `services/inventory/tests/test_driver_storage_offload.py` (`test_file_replace_parses_stores_and_deletes_off_the_event_loop`)
 - **INV-DRV-13.** A package any template references cannot be deleted (409
-  `Cannot delete driver: templates still reference it`). Otherwise the row is deleted
-  and committed first and the archive deleted only after the commit (issue #1811). A
-  template committed by another request after the reference count makes PostgreSQL's
-  foreign key refuse the row delete at the commit; that answers the same 409, and any
-  other commit failure answers 500; either way the row and its archive stay, and the
-  driver still downloads. An archive delete that fails after the commit leaves the
-  archive as an orphan and logs a warning with action `driver_archive_orphaned`, the
-  driver id, and the error's class name only; the delete still answers 204. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`delete_driver`, `DRIVER_IN_USE_DETAIL`, `_remove_archive`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_delete_driver_referenced_by_template`, `test_delete_driver`); `services/inventory/tests/test_driver_service_unit.py` (`test_delete_driver_swallows_storage_delete_error`, `test_driver_checks_read_only_the_templates_of_that_driver`); `services/inventory/tests/test_driver_storage_offload.py` (`test_a_driver_referenced_by_a_template_is_refused_before_any_storage_call`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_delete_commits_the_row_delete_before_it_removes_the_archive`, `test_a_refused_delete_commit_answers_the_in_use_409_and_keeps_row_and_archive`, `test_a_failed_delete_commit_answers_500_and_keeps_row_and_archive`, `test_an_archive_that_cannot_be_removed_after_a_delete_is_logged_by_class_only`, `test_each_replace_removes_the_archive_the_previous_one_stored`); `services/inventory/tests/test_driver_delete_race_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_delete_answer_409_and_keep_both`)
+  `Cannot delete driver: templates still reference it`). Otherwise one DELETE removes
+  the row and returns the key it held at that moment, the commit follows, and only
+  after the commit is that archive deleted (issue #1811): the archive the row named
+  when it was deleted, so a replace committed after this request read the row loses
+  no archive to it. A template committed by another request after the reference count
+  makes PostgreSQL's foreign key refuse the row delete (at the statement or the
+  commit); that answers the same 409. A DELETE that matches no row (another delete
+  committed first) answers 404 `Driver package not found`. Any other failure answers
+  500; when the DELETE or the commit failed with nothing committed, the row and its
+  archive stay and the driver still downloads, and a commit of unknown outcome keeps
+  the archive and logs a warning with action `driver_archive_kept`. An archive delete
+  that fails after the commit leaves the archive as an orphan and logs a warning with
+  action `driver_archive_orphaned`; the delete still answers 204. Both warnings carry
+  the driver id and the error's class name only. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`delete_driver`, `DRIVER_IN_USE_DETAIL`, `_remove_archive`, `_log_kept_archives`) \
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_delete_driver_referenced_by_template`, `test_delete_driver`); `services/inventory/tests/test_driver_service_unit.py` (`test_delete_driver_swallows_storage_delete_error`, `test_driver_checks_read_only_the_templates_of_that_driver`); `services/inventory/tests/test_driver_storage_offload.py` (`test_a_driver_referenced_by_a_template_is_refused_before_any_storage_call`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_delete_commits_the_row_delete_before_it_removes_the_archive`, `test_a_refused_row_delete_answers_the_in_use_409_and_keeps_row_and_archive`, `test_a_failed_row_delete_answers_500_and_keeps_row_and_archive`, `test_a_delete_commit_of_unknown_outcome_keeps_the_archive_and_logs`, `test_an_archive_that_cannot_be_removed_after_a_delete_is_logged_by_class_only`, `test_each_replace_removes_the_archive_the_previous_one_stored`, `test_a_delete_overlapping_a_replace_removes_the_archive_the_row_named_last`); `services/inventory/tests/test_driver_archive_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_delete_answer_409_and_keep_both`, `test_a_delete_that_read_the_row_before_a_replace_removes_the_replacement`)
 - **INV-DRV-14.** Storage is MinIO when `MINIO_ENDPOINT` is set (the bucket is created
   at startup when missing) and the local directory `DRIVER_STORAGE_PATH` otherwise. \
   Enforced in: `services/inventory/app/storage.py` (`init_storage`) \
@@ -1327,17 +1347,19 @@ download, delete); routes under `/drivers`. The package format is in
   Enforced in: `services/inventory/app/storage.py` (`_minio_http_client`, `init_storage`, `upload_object`, `MINIO_CONNECT_TIMEOUT_SECONDS`, `MINIO_READ_TIMEOUT_SECONDS`, `MINIO_RETRIES`, `MINIO_RETRY_STATUSES`, `MINIO_PART_THREADS`, `MINIO_POOL_CONNECTIONS`); `services/execution/app/services/driver_loader.py` (`download_driver_package`) \
   Pinned by: `services/inventory/tests/test_driver_storage_threads.py` (`test_the_minio_client_sends_through_a_pool_with_the_named_bounds`, `test_a_store_that_never_answers_is_given_up_after_the_retries`, `test_a_long_retry_after_is_not_waited_out`, `test_over_plain_http_a_whole_body_send_must_end_within_the_connect_timeout`, `test_each_request_of_a_storage_call_is_tried_as_its_method_allows`, `test_concurrent_multipart_uploads_never_overflow_the_connection_pool`)
 - **INV-DRV-20.** A committed driver row always names an archive that is stored and
-  holds the bytes its SHA256 describes (issue #1811); a failure at any step may leave
-  an orphan archive, never a row without its archive or a row describing other bytes.
-  So the archive is stored before the row changes and an archive is deleted only once
-  no committed row names it: a storage failure on create answers 500 and commits no
-  row; a duplicate-name refusal of the create's commit deletes the archive it stored
+  holds the bytes its SHA256 describes, with that archive's size, file name, and
+  capability flags (issue #1811); a failure or a race at any step may leave an orphan
+  archive, never a row without its archive or a row describing other bytes. So the
+  archive is stored before the row changes, a replace writes the row only by the
+  compare-and-swap of INV-DRV-12, and an archive is deleted only once no committed row
+  names it: a storage failure on create answers 500 and commits no row; a
+  duplicate-name refusal of the create's commit deletes the archive it stored
   (INV-DRV-9); a storage failure on file replace answers 500 and leaves the row naming
   the old archive, which is still stored and still downloads; the replace's commit and
   the old archive's delete are ordered as INV-DRV-12 says, and the delete's as
   INV-DRV-13 says. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`, `replace_driver_file`, `delete_driver`) \
-  Pinned by: `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_storage_failure_on_create_commits_no_row`, `test_a_storage_failure_on_replace_leaves_the_row_on_the_old_archive`, `test_a_refused_replace_commit_leaves_the_row_on_its_archive_and_removes_the_new_one`, `test_a_replace_commit_of_unknown_outcome_keeps_both_archives`, `test_a_refused_delete_commit_answers_the_in_use_409_and_keeps_row_and_archive`, `test_a_failed_delete_commit_answers_500_and_keeps_row_and_archive`); `services/inventory/tests/test_driver_delete_race_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_delete_answer_409_and_keep_both`)
+  Pinned by: `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_storage_failure_on_create_commits_no_row`, `test_a_storage_failure_on_replace_leaves_the_row_on_the_old_archive`, `test_a_refused_replace_leaves_the_row_on_its_archive_and_removes_the_new_one`, `test_a_replace_commit_of_unknown_outcome_keeps_both_archives_and_logs`, `test_a_refused_row_delete_answers_the_in_use_409_and_keeps_row_and_archive`, `test_a_failed_row_delete_answers_500_and_keeps_row_and_archive`, `test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_delete_overlapping_a_replace_removes_the_archive_the_row_named_last`); `services/inventory/tests/test_driver_archive_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_delete_answer_409_and_keep_both`, `test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_delete_that_read_the_row_before_a_replace_removes_the_replacement`)
 - **INV-DRV-21.** On local storage a write replaces the object atomically (issue
   #1327 review): the bytes go to a dot-prefixed `.tmp` file in the same directory,
   which is renamed onto the key, so a read concurrent with any number of writes of the
@@ -2096,7 +2118,7 @@ other error carries `detail` as a string or as the object shown.
 | 404 | `{"error": "devices_not_found", "device_ids"}` | a status batch naming an id no device has; nothing written | INV-STATUS-10 |
 | 404 | `Port not found` | unknown port, or a port on a hidden device | INV-PORT-2, INV-PORT-7, INV-PORT-8 |
 | 404 | `Template not found` | unknown template on read, update, or delete | INV-TPL-1, INV-TPL-15, INV-TPL-19 |
-| 404 | `Driver package not found` | unknown driver package | INV-DRV-1, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
+| 404 | `Driver package not found` | unknown driver package, one deleted while a file replace or a delete of it was under way included | INV-DRV-1, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
 | 404 | `Hypervisor not found` | unknown hypervisor | INV-HYP-5, INV-HYP-7, INV-HYP-8 |
 | 404 | `Device group not found` | unknown device group on read, update, delete, or a bulk route | INV-GRP-1, INV-GRP-3, INV-GRP-4, INV-GRP-8, INV-GRP-9 |
 | 409 | `{"error": "device_in_use", "reservation_ids", "transit_reservation_ids"}` | delete of a device a live reservation depends on | INV-DEL-3 |
@@ -2109,7 +2131,8 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Template with name '<name>' already exists` or `Template violates a database constraint` | duplicate template name; another integrity error | INV-TPL-3 |
 | 409 | `Cannot delete template: devices still reference it` or `... ports still reference it` | template delete while referenced | INV-TPL-19 |
 | 409 | `Driver with name '<name>' already exists` | duplicate driver name on upload or rename | INV-DRV-8, INV-DRV-10 |
-| 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced, a template committed during the delete included (the foreign key refuses the commit) | INV-DRV-13 |
+| 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced, a template committed during the delete included (the foreign key refuses the row delete) | INV-DRV-13 |
+| 409 | `Driver file was replaced by another request during this upload; this file was not applied, upload it again` | a file replace whose row another replace changed after this one read it; nothing is changed by this one | INV-DRV-12 |
 | 409 | `Cannot change connection_type: device templates use this driver, ...` or `Cannot change connection_type: dynamic templates use this driver, ...` | a driver connection-type change that breaks a template using it | INV-DRV-11 |
 | 409 | `Hypervisor with name '<name>' already exists` | duplicate hypervisor name | INV-HYP-2, INV-HYP-14 |
 | 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
@@ -2136,7 +2159,7 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `generated port names would exceed 255 characters; ...` (validation list) | a bulk port create whose last generated name is too long | INV-PORT-6 |
 | 500 | `internal: missing Authorization header while resolving user groups` or `... group names` | a visibility lookup, or a name lookup with a user group to name, with no header to forward | INV-VIS-3 |
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | the driver archive could not be stored on upload or file replace; no row is committed or changed | INV-DRV-20 |
-| 500 | `Internal Server Error` (the framework's unhandled-error answer) | a file replace's commit failed, or a driver delete's commit failed other than by the foreign key; whichever archive the row names is still stored | INV-DRV-12, INV-DRV-13 |
+| 500 | `Internal Server Error` (the framework's unhandled-error answer) | a file replace's UPDATE or commit failed, or a driver delete's DELETE or commit failed other than by the foreign key; whichever archive the row names is still stored | INV-DRV-12, INV-DRV-13 |
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | the database refused a row of a status batch, or its commit; no row is changed | INV-STATUS-10 |
 | 503 | `auth service unreachable while fetching user groups` or `auth service returned <status> when fetching user groups` | visibility lookup failed | INV-VIS-2, INV-VIS-6, INV-VIS-8, INV-BATCH-5 |
 | 503 | `auth service unreachable while fetching group names` or `auth service returned <status> when fetching group names` | by-device group name lookup failed | INV-GRP-11 |

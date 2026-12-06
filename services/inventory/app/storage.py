@@ -280,5 +280,22 @@ def delete_object(key: str) -> None:
         dest = _resolve_local(key)
         if dest.exists():
             dest.unlink()
+        _remove_own_directory(dest)
     else:
         raise RuntimeError("Storage not initialized; call init_storage() first")
+
+
+def _remove_own_directory(dest: Path) -> None:
+    """Remove the directory a deleted local object sat in when it is now empty and
+    is at least two levels below the storage root: a replacement archive's
+    ``<driver id>/<32 hex>/`` (issue #1811), which belongs to that one archive, so no
+    upload can be creating a file in it. A top-level ``<driver id>/`` directory is
+    kept, since a concurrent upload of the same driver may have just created it."""
+    root = _local_path.resolve()
+    parent = dest.parent
+    if parent == root or parent.parent == root:
+        return
+    try:
+        parent.rmdir()
+    except OSError:
+        pass
