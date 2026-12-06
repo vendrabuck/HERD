@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import toast from "react-hot-toast";
 import { Link } from "react-router-dom";
 import { ChevronUp, ChevronDown } from "lucide-react";
 import {
@@ -17,6 +16,7 @@ import type { SortState } from "@/stores/preferencesStore";
 import { isAdminRole } from "@/lib/roles";
 import { canCancelAs, canReleaseAs } from "@/lib/reservationStatus";
 import { errorDetail } from "@/lib/errors";
+import { toastBulkOutcome } from "@/lib/removalOutcome";
 import {
   applySettled,
   confirmDescription,
@@ -458,9 +458,7 @@ export function ReservationsPage() {
     }
     const outcome = applySettled(selectedIds, ids, results, (err) => errorDetail(err, "") || null);
     setSelectedIds(outcome.remaining);
-    const message = summarizeOutcome(action, outcome);
-    if (outcome.failures.length === 0) toast.success(message);
-    else toast.error(message);
+    toastBulkOutcome(summarizeOutcome(action, outcome), outcome);
   };
 
   return (
