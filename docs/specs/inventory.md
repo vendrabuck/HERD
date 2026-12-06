@@ -319,9 +319,12 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`, `validate_name_not_empty`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_empty_sections`, `test_create_template_empty_section_name`)
 - **INV-TPL-5.** A field key is non-empty and contains only letters, digits, and
-  underscores; keys are unique within one section. \
+  underscores; keys are unique within one section. Every key in that character set is
+  valid, the names of members every JavaScript object inherits (`constructor`,
+  `toString`, `__proto__`) included: the user interface reads and sends them as data
+  (INV-FIELD-8). \
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_key_format`, `validate_unique_field_keys`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_invalid_field_key`, `test_create_template_duplicate_field_keys`); `services/inventory/tests/test_template_schema_validators.py` (`test_field_key_empty_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_duplicate_field_keys_are_refused_naming_only_the_repeats`)
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_invalid_field_key`, `test_create_template_duplicate_field_keys`); `services/inventory/tests/test_template_schema_validators.py` (`test_field_key_empty_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_duplicate_field_keys_are_refused_naming_only_the_repeats`); `services/inventory/tests/test_devices.py` (`test_field_keys_named_like_inherited_object_members_are_ordinary_keys`)
 - **INV-TPL-6.** The same key may appear in two sections; device validation then treats
   it as one field defined by the later section. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
@@ -618,6 +621,19 @@ dynamic-instance create.
   type check. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
   Pinned by: `services/inventory/tests/test_inventory_service_unit.py` (`test_validate_field_data_empty_value_skipped`); `services/inventory/tests/test_devices.py` (`test_create_device_optional_fields_omitted`)
+- **INV-FIELD-8.** The user interface reads a field's value only from the device's or
+  port's own `field_data` entry under the field's key, whatever the key is named. A
+  field keyed like a member every JavaScript object inherits (`constructor`,
+  `toString`, `valueOf`, `hasOwnProperty`, `__proto__`) with no stored value shows `-`
+  on the device page and an empty input (or its default, or an unchecked box) in the
+  field form used by Add Device, the device page's Edit, and the ports section; a
+  stored value shows as itself; and a value entered in the form is sent under that key
+  (issue #1772). One exception is open (issue #1778): a value stored under `__proto__`
+  is dropped from the browser's cached device or port by the first refetch that
+  changes that object's `field_data`, after which the field shows as having no value,
+  and a later Save that changes any field value sends `field_data` without it. \
+  Enforced in: `frontend/src/lib/ownValue.ts` (`ownValue`); `frontend/src/components/devices/DynamicFieldRenderer.tsx` (`DynamicFieldRenderer`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`) \
+  Pinned by: `frontend/src/test/components/DynamicFieldRenderer.test.tsx` (`DynamicFieldRenderer fields keyed like inherited members`); `frontend/src/test/pages/DevicePageInheritedFieldKeys.test.tsx` (`DevicePage fields keyed like inherited members (issue #1772)`); `frontend/src/test/lib/ownValue.test.tsx` (`ownValue`)
 
 **Out of scope.** Device configuration payloads are validated by
 `device-configuration.md`'s rules, not by template fields.

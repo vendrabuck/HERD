@@ -1,4 +1,5 @@
 import { cn } from "@/lib/cn";
+import { ownValue } from "@/lib/ownValue";
 
 export type TopologyType = "PHYSICAL" | "CLOUD";
 
@@ -28,7 +29,7 @@ export interface TopoBadgeProps {
 }
 
 export function TopoBadge({ type, variant = "default", className }: TopoBadgeProps) {
-  const colors = VARIANT_COLORS[variant][type as TopologyType] ?? FALLBACK;
+  const colors = ownValue(VARIANT_COLORS[variant], type) ?? FALLBACK;
   return (
     <span className={cn("text-xs px-1.5 py-0.5 rounded font-medium", colors, className)}>
       {type}

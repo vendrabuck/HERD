@@ -3,6 +3,7 @@ import type { DeviceNode as DeviceNodeType } from "@/types/topology.types";
 import { TopoBadge } from "@/components/ui/TopoBadge";
 import { l3RoutesOf } from "@/lib/canvasNodes";
 import { cn } from "@/lib/cn";
+import { ownValue } from "@/lib/ownValue";
 
 const TOPOLOGY_COLORS: Record<string, string> = {
   PHYSICAL: "bg-blue-100 border-blue-400 text-blue-900",
@@ -54,7 +55,7 @@ function KnownDeviceNode({
   selected?: boolean;
 }) {
   const { isProposal, l3ValidationInvalid } = data;
-  const colorClass = TOPOLOGY_COLORS[device.topology_type] ?? "bg-gray-100 border-gray-400";
+  const colorClass = ownValue(TOPOLOGY_COLORS, device.topology_type) ?? "bg-gray-100 border-gray-400";
   // Review fix F6 (issue #34): l3RoutesOf never throws on a malformed
   // persisted/imported `data.l3` ({} or {routes: null}); it reads [] instead
   // of crashing this node into the ErrorBoundary with no way back into the

@@ -19,6 +19,7 @@ vi.mock("react-hot-toast", () => ({
 import { ApplyJobsPanel } from "@/components/device-config/ApplyJobsPanel";
 import { PageCapNotice } from "@/components/ui/PageCapNotice";
 import type { ApplyJob } from "@/api/deviceConfigJobs";
+import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
 const DEVICE_ID = "device-1";
 const JOBS_URL = `/api/inventory/devices/${DEVICE_ID}/apply-jobs`;
@@ -348,5 +349,21 @@ describe("PageCapNotice (issue #1590)", () => {
       <PageCapNotice shown={shown} total={total} noun="scheduled applies" order="latest scheduled first" />,
     );
     expect(container).toBeEmptyDOMElement();
+  });
+});
+
+// Issue #1772: a job whose status the color table does not list takes the
+// neutral color, including a status named like an inherited object member.
+describe("ApplyJobsPanel status color for a status named like an inherited member", () => {
+  it("every such status takes the unlisted status's classes", async () => {
+    const jobs = [...INHERITED_MEMBER_NAMES, "unlisted_status"].map((name, i) =>
+      makeJob({ id: `job-${i}`, status: name as ApplyJob["status"] }),
+    );
+    server.use(http.get(JOBS_URL, () => HttpResponse.json(page(jobs))));
+    renderPanel();
+    const cell = async (text: string) => (await screen.findByText(text, { exact: true })).className;
+    const expected = await cell("unlisted_status");
+    expect(expected).toContain("text-gray-700");
+    for (const name of INHERITED_MEMBER_NAMES) expect(await cell(name), name).toBe(expected);
   });
 });

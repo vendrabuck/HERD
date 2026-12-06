@@ -1221,6 +1221,15 @@ routes in section 5; background work `purpose_classify_loop` every
   queue that does not change in between neither repeats nor skips a row. \
   Enforced in: `services/reservations/app/services/purpose_service.py` (`list_purpose_review_items`) \
   Pinned by: `services/reservations/tests/test_purpose_review.py` (`test_review_list_is_newest_suggestion_first_then_by_id`)
+- **RES-PURPOSE-16.** The user interface shows one of the seven shipped categories by
+  its fixed label (`QA and regression`) and any other category by its words, each
+  underscore-separated word capitalized (`lab_upgrade` reads `Lab Upgrade`), whatever
+  the category is named: a configured category named like a member every JavaScript
+  object inherits (`toString`, `constructor`, `__proto__`) reads as its words too
+  (`ToString`) in the category tag, the Classify now toast, and the Reporting page's
+  purpose bars, confirmed and `(suggested)`, never as built-in text (issue #1772). \
+  Enforced in: `frontend/src/lib/purposeCategories.ts` (`purposeCategoryLabel`, `humanizePurposeCategory`); `frontend/src/lib/ownValue.ts` (`ownValue`); `frontend/src/lib/purposeClassify.ts` (`purposeClassifySuccessMessage`) \
+  Pinned by: `frontend/src/test/lib/ownValue.test.tsx` (`purposeCategoryLabel and PurposeCategoryTag with a category named like an inherited member`, `ownValue`); `frontend/src/test/components/inheritedMemberFallbacks.test.tsx` (`lookup tables give their fallback for a key named like an inherited member`); `frontend/src/test/pages/ReportingPagePurpose.test.tsx` (`ReportingPage Purpose section, categories named like inherited members`)
 
 **Out of scope.** The classifier, its prompt, and its feature gate are
 ai-orchestrator's (`ai-features.md`, [AI_PURPOSE_CLASSIFICATION.md](../AI_PURPOSE_CLASSIFICATION.md)).
