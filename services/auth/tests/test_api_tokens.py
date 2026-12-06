@@ -4,12 +4,14 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from app.models.api_token import ApiToken
 from app.models.user import Role, User
+from app.schemas.api_token import CreateApiTokenRequest
 from app.services.api_token_service import (
     create_api_token,
     exchange_api_token,
     revoke_api_token,
 )
 from app.utils.jwt import hash_token, verify_access_token
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from tests._harness import TestSessionLocal, mock_user
@@ -308,6 +310,17 @@ async def test_revoke_is_idempotent():
             await session.execute(select(ApiToken).where(ApiToken.id == token_id))
         ).scalar_one()
         assert stored.is_active is False
+
+
+@pytest.mark.parametrize(("length", "accepted"), [(0, False), (1, True), (100, True), (101, False)])
+def test_a_token_name_is_1_to_100_characters(length, accepted):
+    body = {"name": "n" * length, "principal_id": str(uuid.uuid4()), "role": "user"}
+    if accepted:
+        assert CreateApiTokenRequest.model_validate(body).name == "n" * length
+    else:
+        with pytest.raises(ValidationError) as exc:
+            CreateApiTokenRequest.model_validate(body)
+        assert [e["loc"] for e in exc.value.errors()] == [("name",)]
 
 
 # --- HTTP / RBAC tests ---

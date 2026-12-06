@@ -2103,13 +2103,14 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
 
 - **OPS-REPORT-1.** Both report routes are admin only; `start` and `end` are required, an
   `end` not after `start` is 422, and a window longer than `UTILIZATION_MAX_SPAN_DAYS`
-  (default 366; 0 disables) is 422 naming the limit. A bound whose instant has no UTC
+  (default 366; 0 disables; a negative value stops the reservations service at startup,
+  `reservations.md` RES-CONFIG-1) is 422 naming the limit. A bound whose instant has no UTC
   equivalent (an offset near year 1 or year 9999, such as `0001-01-01T00:00:00+05:00`)
   is 422 `<start or end> must fall between 0001-01-01T00:00:00Z and
   9999-12-31T23:59:59.999999Z once converted to UTC`, checked `start` first; no value of
   `start` or `end` answers 5xx (issue #1523). \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`); `services/reservations/app/routers/reservations.py` (`_as_utc`, `get_utilization_report`, `get_utilization_report_csv`) \
-  Pinned by: `services/reservations/tests/test_rbac_denial.py` (`test_non_admin_denied`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_rejects_inverted_window`, `test_build_report_span_over_max_raises`, `test_build_report_span_at_max_succeeds`, `test_build_report_span_guard_disabled_when_zero`); `services/reservations/tests/test_coverage_gaps.py` (`test_csv_report_inverted_window_returns_422`); `services/reservations/tests/test_report_utc_days.py` (`test_report_routes_answer_422_for_a_bound_with_no_utc_equivalent`, `test_report_routes_never_answer_5xx_for_extreme_bounds_seeded_sweep`); `tests/integration/test_reporting.py` (`test_utilization_report_non_admin_forbidden`)
+  Pinned by: `services/reservations/tests/test_rbac_denial.py` (`test_non_admin_denied`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_rejects_inverted_window`, `test_build_report_span_over_max_raises`, `test_build_report_span_at_max_succeeds`, `test_build_report_span_guard_disabled_when_zero`); `services/reservations/tests/test_coverage_gaps.py` (`test_csv_report_inverted_window_returns_422`); `services/reservations/tests/test_report_utc_days.py` (`test_report_routes_answer_422_for_a_bound_with_no_utc_equivalent`, `test_report_routes_never_answer_5xx_for_extreme_bounds_seeded_sweep`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_below_the_bound_stops_settings_from_loading`); `tests/integration/test_reporting.py` (`test_utilization_report_non_admin_forbidden`)
 - **OPS-REPORT-2.** A reservation counts for the hours it overlaps the window, clipped to
   the window; one with no overlap is skipped. The report query loads only reservations
   that end after the window's start and start before its end, in a status the user,
@@ -3039,7 +3040,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `DB_MIGRATE_ON_START` (every database service) | `true` | Upgrade the schema to the build's head at start and refuse a newer one (OPS-SCHEMA-11, OPS-SCHEMA-13) |
 | `SECRETS_KEK` (secrets) | none; required | Key-encryption key, base64 of 32 bytes (OPS-SECRET-15) |
 | `SECRETS_KEK_PREVIOUS` (secrets) | empty | Previous key during a key rotation (OPS-SECRET-16) |
-| `UTILIZATION_MAX_SPAN_DAYS` (reservations) | `366` | Longest report window; 0 disables (OPS-REPORT-1) |
+| `UTILIZATION_MAX_SPAN_DAYS` (reservations) | `366` | Longest report window; 0 disables; a negative value stops startup (OPS-REPORT-1) |
 
 Fixed in code, not configurable: the 10 s outbox publish timeout and the hourly prune;
 the five-minute poll claim window; the 5 s and 60 s schema-gate poll and warning

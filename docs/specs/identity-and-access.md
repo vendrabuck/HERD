@@ -1059,9 +1059,29 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
   Enforced in: `services/auth/app/services/api_token_service.py` (`create_api_token`); `services/auth/app/schemas/api_token.py` (`ApiTokenResponse`) \
   Pinned by: `services/auth/tests/test_api_tokens.py` (`test_create_stores_only_hash_returns_raw_once`, `test_admin_create_returns_raw_token_once`)
 - **IAM-APITOK-5.** `name` is 1 to 100 characters and `expires_at` is optional (no
-  expiry when absent). \
-  Enforced in: `services/auth/app/schemas/api_token.py` (`CreateApiTokenRequest`) \
-  Pinned by: none
+  expiry when absent or null). An `expires_at` is taken as the instant it names, once,
+  in the request schema: a value with an offset is converted to UTC and one without is
+  taken as UTC, never in the process's zone; that instant is what is judged, stored,
+  and answered. One the exchange
+  would already refuse (IAM-APITOK-8: at or before now, by the same comparison,
+  `expiry_has_passed`) is refused 422, a validation list located at the field whose
+  message is `expires_at must be in the future`, and nothing is written; so at any one
+  instant the create accepts exactly the expiries the exchange accepts. The judge is
+  the auth service's own clock when it reads the request, with no grace either way: a
+  grace for a value just past would create a token the exchange already refuses, and a
+  margin ahead would refuse one the exchange accepts. The expiry is judged when the
+  request is read, and the row is written after the principal lookup, so an expiry
+  that falls in that interval (milliseconds) still produces a token the exchange
+  refuses. A value whose instant has no UTC
+  equivalent (an offset near year 1 or year 9999) is 422 at the field with the message
+  `expires_at must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z
+  once converted to UTC`, never a 500; a year past 9999 does not parse as a datetime
+  and is pydantic's own 422. A stated limit, with no code for it: on Postgres the last
+  representable instant (`9999-12-31T23:59:59.999999`) is stored as the database's
+  infinity and read back without an offset, and the exchange treats it as never
+  expiring, as before. By decision (issue #1735). \
+  Enforced in: `services/auth/app/schemas/api_token.py` (`CreateApiTokenRequest`, `expires_in_the_future`); `services/auth/app/models/api_token.py` (`expiry_has_passed`); `services/common/herd_common/timeutil.py` (`to_utc_instant`) \
+  Pinned by: `services/auth/tests/test_api_tokens.py` (`test_a_token_name_is_1_to_100_characters`); `services/auth/tests/test_api_token_expiry.py` (`test_an_expiry_at_or_before_now_is_refused_and_one_after_is_taken_as_its_utc_instant`, `test_no_expiry_is_accepted_absent_or_null`, `test_an_expiry_with_no_utc_equivalent_is_a_field_error`, `test_the_last_utc_instant_is_accepted_and_nothing_past_it_parses`, `test_the_create_accepts_exactly_the_expiries_the_exchange_accepts`, `test_post_with_an_expiry_at_or_before_now_is_422_and_writes_nothing`, `test_post_with_an_expiry_one_second_after_now_is_201_and_exchanges`, `test_post_answers_and_stores_the_utc_instant_of_an_offset_expiry`, `test_post_with_an_expiry_with_no_utc_equivalent_is_422_not_500`, `test_the_create_judges_a_value_with_no_offset_as_utc_whatever_the_host_zone`, `test_expiry_has_passed_reads_a_value_with_no_offset_as_utc_whatever_the_host_zone`, `test_the_create_and_the_exchange_agree_whatever_the_host_zone`); `tests/integration/test_auth_flow.py` (`test_an_api_token_expiring_in_the_past_is_refused_and_a_future_one_exchanges`)
 - **IAM-APITOK-6.** Listing returns every token, newest first, as metadata (no hash, no
   raw value), to any admin or superadmin, including tokens of a superadmin principal. \
   Enforced in: `services/auth/app/routers/tokens.py` (`list_tokens`); `services/auth/app/services/api_token_service.py` (`list_api_tokens`) \
@@ -1072,9 +1092,10 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
   Pinned by: `services/auth/tests/test_api_tokens.py` (`test_revoke_is_idempotent`, `test_admin_delete_revokes`, `test_non_admin_cannot_delete`)
 - **IAM-APITOK-8.** The exchange needs no authentication and answers one generic 401
   `Invalid or expired token` for an unknown, revoked, or expired token (`expires_at` at
-  or before now) and for a missing or inactive principal. \
-  Enforced in: `services/auth/app/services/api_token_service.py` (`exchange_api_token`); `services/auth/app/routers/tokens.py` (`exchange_token`) \
-  Pinned by: `services/auth/tests/test_api_tokens.py` (`test_exchange_unknown_token_returns_none`, `test_exchange_revoked_token_returns_none`, `test_exchange_expired_token_returns_none`, `test_exchange_inactive_principal_returns_none`, `test_exchange_needs_no_auth`, `test_exchange_bad_token_generic_401`)
+  or before now, a value with no tzinfo read as UTC: `expiry_has_passed`, the comparison
+  the create also judges by, IAM-APITOK-5) and for a missing or inactive principal. \
+  Enforced in: `services/auth/app/services/api_token_service.py` (`exchange_api_token`); `services/auth/app/models/api_token.py` (`expiry_has_passed`); `services/auth/app/routers/tokens.py` (`exchange_token`) \
+  Pinned by: `services/auth/tests/test_api_tokens.py` (`test_exchange_unknown_token_returns_none`, `test_exchange_revoked_token_returns_none`, `test_exchange_expired_token_returns_none`, `test_exchange_inactive_principal_returns_none`, `test_exchange_needs_no_auth`, `test_exchange_bad_token_generic_401`); `services/auth/tests/test_api_token_expiry.py` (`test_the_create_accepts_exactly_the_expiries_the_exchange_accepts`, `test_expiry_has_passed_reads_a_value_with_no_offset_as_utc_whatever_the_host_zone`, `test_the_create_and_the_exchange_agree_whatever_the_host_zone`)
 - **IAM-APITOK-9.** A successful exchange answers an access token whose `sub` is the
   principal, whose `role` is the lower of the token's role and the principal's current
   role, and which carries `auth_source: api_token`; no refresh token is issued, and
@@ -1156,10 +1177,13 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
   An empty name or no principal is refused in a toast before any request (a name of
   spaces is sent: the client is never stricter than the server's `min_length=1`), as is an
   expiry the browser reports as half typed (it would otherwise read as no expiry); an
-  expiry is sent as the instant the local date and time name. A refusal from the server
+  expiry is sent as the instant the local date and time name. An expiry already past is
+  sent too, and the server refuses it (IAM-APITOK-5): the server judges by its own
+  clock, which the browser's may not match, so a check in the form could refuse an
+  expiry the server accepts. A refusal from the server
   (400, 403, 404, 422) is shown through `errorDetail` in a toast and the form stays. \
   Enforced in: `frontend/src/lib/apiTokens.ts` (`canMintForPrincipal`, `mintableRoles`, `expiryChoice`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenFlow`) \
-  Pinned by: `frontend/src/test/lib/apiTokens.test.ts` (`offers a principal and role pair exactly when the server would accept it, over all 27 triples`, `fails closed on an unknown caller or principal role`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`an admin is offered no superadmin principal and no superadmin role`, `a superadmin is offered every account, and roles up to the principal's`, `the role waits for a principal, and falls back to user when the new principal cannot carry it`, `sends the role the select shows after the principal changes, never a role the new principal cannot carry`, `a name of spaces is sent, since the server's rule is only min_length=1`, `a half-typed expiry is refused, never sent as a token that never expires`, `sends the expiry as the instant the local field names`)
+  Pinned by: `frontend/src/test/lib/apiTokens.test.ts` (`offers a principal and role pair exactly when the server would accept it, over all 27 triples`, `fails closed on an unknown caller or principal role`, `sends an instant already past: only the server's clock judges it (IAM-APITOK-5)`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`an admin is offered no superadmin principal and no superadmin role`, `a superadmin is offered every account, and roles up to the principal's`, `the role waits for a principal, and falls back to user when the new principal cannot carry it`, `sends the role the select shows after the principal changes, never a role the new principal cannot carry`, `a name of spaces is sent, since the server's rule is only min_length=1`, `a half-typed expiry is refused, never sent as a token that never expires`, `sends the expiry as the instant the local field names`, `a past expiry is sent, and the server's refusal is shown with the form kept`)
 
 **Out of scope.** The `/api/v1` facade's use of exchanged tokens is in `integration.md`.
 
@@ -2844,6 +2868,8 @@ name (IAM-HASH-9). Every other error carries
 | 409 | `Only a single sign-on account can be linked to an identity` | identity relink or candidate read on a local or LDAP account | IAM-OIDC-31, IAM-OIDC-37 |
 | 409 | `This identity is already linked to another account` | identity relink to a pair another account holds | IAM-OIDC-31, IAM-OIDC-34 |
 | 422 | validation list | registration, login, profile, group, bulk, mapping, token, grant, check, issuer rewrite, or identity relink body out of bounds; a registration password holding a NUL or a lone surrogate, or a login password holding a lone surrogate; a profile body with a key other than the three profile fields, or a null or empty `full_name`; a group update with a null `name`; unknown resource type or permission; missing internal-token header; any body holding a lone surrogate (`string_unicode`, before the route's own checks: the shared body check in `operations-and-observability.md`) | IAM-REG-2, IAM-PROFILE-3, IAM-PROFILE-4, IAM-PROFILE-5, IAM-LOGIN-3, IAM-LOGIN-5, IAM-LOGIN-6, IAM-HASH-9, IAM-GROUP-3, IAM-GROUP-4, IAM-GROUP-8, IAM-GROUP-9, IAM-APITOK-5, IAM-ACL-1, IAM-ACL-10, IAM-INTERNAL-2, IAM-OIDC-32 |
+| 422 | validation list whose message is `expires_at must be in the future` | API token create whose `expires_at` is at or before now | IAM-APITOK-5 |
+| 422 | validation list whose message is `expires_at must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | API token create whose `expires_at` has no UTC equivalent | IAM-APITOK-5 |
 | 422 | `group_dn does not resolve in the directory` | mapping DN proven absent | IAM-MAP-3 |
 | 429 | `Too many attempts; try again later`, with `Retry-After` | a login, or a registration without an admin's token, from a source with no attempt left | IAM-LOGIN-7 |
 | 500 | `Federated identity change failed` | a database error in an issuer rewrite, identity relink, or candidate read | IAM-OIDC-33 |
@@ -3053,7 +3079,6 @@ IAM-LDAP-16.)
 - IAM-JWT-1: the claim set and lifetime of a login access token.
 - IAM-JWT-2: a refresh reissuing the current database role.
 - IAM-ROLE-8: `GET /me` reporting the stored role.
-- IAM-APITOK-5: the token name and expiry bounds.
 - IAM-GROUP-5: membership and mapping removal on group delete (the test checks only that the group is gone).
 - IAM-GROUP-11: "Not Grouped" found by name.
 - IAM-SYNC-3: the display-name refresh during a sync.

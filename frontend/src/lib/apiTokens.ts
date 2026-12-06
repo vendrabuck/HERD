@@ -87,7 +87,9 @@ export type ExpiryChoice = { kind: "never" } | { kind: "at"; iso: string } | { k
  * `badInput` is true: a browser reports a half-typed date as an empty value
  * with `validity.badInput` set, and reading that as "never expires" would mint
  * a token that outlives what the admin typed. A value that does not parse is
- * unusable too.
+ * unusable too. An instant already past is sent like any other: the server
+ * refuses it by its own clock (IAM-APITOK-5), which the browser's clock may not
+ * match, so a check here could refuse an expiry the server accepts.
  */
 export function expiryChoice(value: string, badInput: boolean): ExpiryChoice {
   if (badInput) return { kind: "invalid" };

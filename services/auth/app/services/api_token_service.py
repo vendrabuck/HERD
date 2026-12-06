@@ -6,12 +6,18 @@ from datetime import datetime, timezone
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.api_token import ApiToken
+from app.models.api_token import ApiToken, expiry_has_passed
 from app.models.user import Role, User
 from app.services.auth_service import get_user_by_id
 from app.utils.jwt import create_access_token, hash_token
 
 logger = logging.getLogger(__name__)
+
+
+def _utcnow() -> datetime:
+    """The exchange's clock, a seam tests replace to judge an expiry at a fixed instant."""
+    return datetime.now(timezone.utc)
+
 
 # Role ordering: a token may never grant more than its owning principal has.
 _ROLE_RANK = {Role.USER: 0, Role.ADMIN: 1, Role.SUPERADMIN: 2}
@@ -78,13 +84,9 @@ async def exchange_api_token(db: AsyncSession, raw_token: str) -> str | None:
     if token is None or not token.is_active:
         return None
 
-    now = datetime.now(timezone.utc)
-    if token.expires_at is not None:
-        expires_at = token.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if expires_at <= now:
-            return None
+    now = _utcnow()
+    if token.expires_at is not None and expiry_has_passed(token.expires_at, now):
+        return None
 
     principal = await get_user_by_id(db, token.principal_id)
     if principal is None or not principal.is_active:
