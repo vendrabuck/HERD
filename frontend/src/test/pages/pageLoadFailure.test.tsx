@@ -17,6 +17,7 @@
 import { http, HttpResponse, type JsonBodyType, type RequestHandler } from "msw";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter } from "react-router-dom";
 import type { ReactElement } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -436,7 +437,7 @@ function primaryHandler(spec: PageSpec) {
 }
 
 function renderSpec(spec: PageSpec) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   lastClient = client;

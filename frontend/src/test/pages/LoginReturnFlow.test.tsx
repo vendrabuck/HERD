@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
@@ -29,7 +30,7 @@ function Where() {
 }
 
 function renderApp(initial: string) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   render(
@@ -124,7 +125,7 @@ describe("login return path through the guards (issue #1333)", () => {
   });
 
   it("a recorded //evil.example never leaves the app", async () => {
-    const client = new QueryClient();
+    const client = createQueryClient();
     render(
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={[{ pathname: "/login", state: { from: "//evil.example" } }]}>

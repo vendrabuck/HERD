@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 
@@ -11,6 +12,10 @@ import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 // shows the stored value when it holds one, and a value typed into it is sent
 // under that key. The field renderer is the real one (DevicePage.test.tsx
 // stubs it); the other sections are stubbed as there.
+//
+// Issue #1778: the same values survive in the query cache. The client is made
+// by `createQueryClient` like the app's, so a refetch that changes the device,
+// and the cache write after a Save, keep a value stored under `__proto__`.
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
@@ -90,10 +95,9 @@ function serve(fieldData: Record<string, unknown>) {
   );
 }
 
-function renderPage() {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+function renderPage(client = createQueryClient({
+  defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+})) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[`/inventory/${DEVICE_ID}`]}>
@@ -173,6 +177,50 @@ describe("DevicePage fields keyed like inherited members (issue #1772)", () => {
     expect(Object.keys(fieldData)).toEqual([...INHERITED_MEMBER_NAMES]);
     for (const name of INHERITED_MEMBER_NAMES) {
       expect(Object.getOwnPropertyDescriptor(fieldData, name)?.value).toBe(`typed-${name}`);
+    }
+  });
+});
+
+describe("DevicePage values under keys named like inherited members, across refetches (issue #1778)", () => {
+  it("a refetch that changes the device keeps every value, and two Edit and Save rounds send them all", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    serve(ownEntries(INHERITED_MEMBER_NAMES, (name) => `v-${name}`));
+    server.use(
+      http.put(`/api/inventory/devices/${DEVICE_ID}`, async ({ request }) => {
+        const body = JSON.parse(await request.text()) as { field_data: Record<string, unknown> };
+        sent.push(body.field_data);
+        return HttpResponse.json(device(body.field_data));
+      }),
+    );
+    const client = createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    renderPage(client);
+    for (const name of INHERITED_MEMBER_NAMES) expect(await shownValue(name)).toBe(`v-${name}`);
+
+    // The server's copy changes every value; the page refetches it.
+    serve(ownEntries(INHERITED_MEMBER_NAMES, (name) => `r-${name}`));
+    await act(() => client.refetchQueries());
+    for (const name of INHERITED_MEMBER_NAMES) {
+      await waitFor(async () => expect(await shownValue(name)).toBe(`r-${name}`));
+    }
+
+    // Two rounds of editing one field and saving: each sends the whole field
+    // data, so a value missing from the cache would be deleted on the server.
+    for (const [round, edited] of [[1, "toString"], [2, "valueOf"]] as const) {
+      fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      fireEvent.change(screen.getByLabelText(`Field ${edited}`), { target: { value: `edited-${round}` } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(sent).toHaveLength(round));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument());
+      const fieldData = sent[round - 1];
+      expect(Object.keys(fieldData).sort()).toEqual([...INHERITED_MEMBER_NAMES].sort());
+      for (const name of INHERITED_MEMBER_NAMES) {
+        const expected =
+          name === "toString" ? "edited-1" : name === "valueOf" && round === 2 ? "edited-2" : `r-${name}`;
+        expect(Object.getOwnPropertyDescriptor(fieldData, name)?.value).toBe(expected);
+      }
+      expect(await shownValue("__proto__")).toBe("r-__proto__");
     }
   });
 });

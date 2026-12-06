@@ -8,6 +8,7 @@
 import { http, HttpResponse, type JsonBodyType, type RequestHandler } from "msw";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { Routes, Route } from "react-router-dom";
 import { MemoryDataRouter } from "../dataRouter";
 import type { ReactElement } from "react";
@@ -74,7 +75,7 @@ function recordWrites(): RequestHandler[] {
 }
 
 function renderAt(path: string, url: string, element: ReactElement) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   lastClient = client;

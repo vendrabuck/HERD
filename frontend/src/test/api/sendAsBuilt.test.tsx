@@ -1,7 +1,8 @@
 import axios, { type AxiosInstance, type AxiosRequestConfig } from "axios";
 import { http, HttpResponse } from "msw";
 import { renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, beforeEach } from "vitest";
 import { server } from "../mocks/server";
@@ -275,7 +276,7 @@ describe("bodyAsBuilt", () => {
 
 describe("the config client sends every body exactly as built", () => {
   function wrapper({ children }: { children: ReactNode }) {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
     return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   }
 

@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { renderHook, waitFor, act } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi } from "vitest";
 
@@ -47,7 +48,7 @@ describe("classifyPurposeNow", () => {
 
 describe("useClassifyPurpose", () => {
   it("invalidates the reservation queries whether the call succeeds or fails", async () => {
-    const client = new QueryClient({
+    const client = createQueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     const spy = vi.spyOn(client, "invalidateQueries");

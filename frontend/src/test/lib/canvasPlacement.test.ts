@@ -112,3 +112,21 @@ describe("findFreeCanvasPosition (issue #1323)", () => {
     expect(findFreeCanvasPosition(CENTRE, full)).toEqual(ORIGIN);
   });
 });
+
+describe("findFreeCanvasPosition over a stored position React Flow cannot use (issue #1784)", () => {
+  it.each<[string, unknown]>([
+    ["null", null],
+    ["absent", undefined],
+    ["text", "x"],
+    ["text coordinates", { x: "500", y: "300" }],
+  ])("reads a node whose position is %s as React Flow draws it, at the origin", (_name, position) => {
+    const stored = { id: "s", position, data: {} } as unknown as Node;
+    // The origin box, 160 by 110, lies far from the centre: the centre slot is free.
+    expect(findFreeCanvasPosition(CENTRE, [stored])).toEqual(ORIGIN);
+    // Centred on the origin box, the first slot is taken and the next one is used.
+    const nearOrigin = { x: NOMINAL_NODE_SIZE.width / 2, y: NOMINAL_NODE_SIZE.height / 2 };
+    const placed = findFreeCanvasPosition(nearOrigin, [stored]);
+    expect(placed).not.toEqual({ x: 0, y: 0 });
+    expect(Number.isFinite(placed.x) && Number.isFinite(placed.y)).toBe(true);
+  });
+});

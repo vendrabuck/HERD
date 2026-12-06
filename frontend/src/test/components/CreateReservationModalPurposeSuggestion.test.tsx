@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
 
@@ -22,7 +23,7 @@ import { server } from "../mocks/server";
 import { CreateReservationModal } from "@/components/reservations/CreateReservationModal";
 
 function renderWithProviders(node: ReactNode) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(<QueryClientProvider client={client}>{node}</QueryClientProvider>);

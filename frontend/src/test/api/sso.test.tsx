@@ -2,6 +2,7 @@ import axios from "axios";
 import { http, HttpResponse } from "msw";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, focusManager, onlineManager } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
@@ -27,7 +28,7 @@ function makeWrapper(client: QueryClient) {
 }
 
 function newClient() {
-  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return createQueryClient({ defaultOptions: { queries: { retry: false } } });
 }
 
 beforeEach(() => {
@@ -85,7 +86,7 @@ describe("useLoginOptions", () => {
       }),
     );
     // A client whose default would retry, so the hook's own retry: false is what is tested.
-    const client = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 1 } } });
+    const client = createQueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 1 } } });
     const { result } = renderHook(() => useLoginOptions(), { wrapper: makeWrapper(client) });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(calls).toBe(1);

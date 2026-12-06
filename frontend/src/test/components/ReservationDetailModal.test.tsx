@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
 
@@ -92,7 +93,7 @@ const DEVICE_NAMES = new Map<string, string>([
 ]);
 
 function renderModal(overrides: Partial<Reservation> = {}) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   const onClose = vi.fn();
@@ -124,7 +125,7 @@ describe("ReservationDetailModal", () => {
   it("renders nothing when there is no reservation", () => {
     const { container } = render(
       <QueryClientProvider
-        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        client={createQueryClient({ defaultOptions: { queries: { retry: false } } })}
       >
         <MemoryRouter>
           <ReservationDetailModal
@@ -307,7 +308,7 @@ function LocationEcho() {
 }
 
 function renderModalWithLocation(overrides: Partial<Reservation> = {}) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   const onClose = vi.fn();

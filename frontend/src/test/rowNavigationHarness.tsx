@@ -5,11 +5,12 @@
 import type { ReactNode } from "react";
 import { render } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 
 export function renderInCountingRouter(page: ReactNode, listPath: string) {
-  const client = new QueryClient({
+  const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   const router = createMemoryRouter(

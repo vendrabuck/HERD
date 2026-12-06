@@ -5,6 +5,7 @@ import type { Node } from "@xyflow/react";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
 import type { ResolvedRouteProblem } from "@/lib/l3";
+import { UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
 
 const { toastError } = vi.hoisted(() => ({ toastError: vi.fn() }));
 vi.mock("react-hot-toast", () => ({
@@ -520,5 +521,30 @@ describe("RoutingPanel", () => {
       expect(screen.queryByText("Routing intent on this node is malformed")).toBeNull();
       expect(screen.getByText(/No routing intent/)).toBeTruthy();
     });
+  });
+});
+
+// Issue #1784: the panel names its node as the canvas draws it
+// (nodeDisplayName): cabling stores a device name as text or null, and a device
+// inventory no longer answers for keeps its stored fields.
+describe("RoutingPanel names the device as the canvas draws it (issue #1784)", () => {
+  function nameless(node: Node<DeviceNodeData>, name: unknown): Node<DeviceNodeData> {
+    return { ...node, data: { ...node.data, device: { ...node.data.device, name } } as DeviceNodeData };
+  }
+
+  it.each([null, undefined])("a device name stored as %s heads the panel as the unnamed device", (name) => {
+    for (const node of [nameless(makeNode([route()]), name), nameless(makeMalformedNode({ routes: "x" }), name)]) {
+      act(() => {
+        useTopologyStore.setState({ nodes: [node], edges: [], selectedEdgeLayer: "L2" });
+      });
+      const { unmount } = render(<RoutingPanel node={node} problems={[]} />);
+      expect(screen.getByText(UNNAMED_DEVICE_LABEL)).toBeTruthy();
+      unmount();
+    }
+  });
+
+  it("a device with a name heads the panel with it", () => {
+    seedStoreAndRender([route()]);
+    expect(screen.getByText("core-sw-1")).toBeTruthy();
   });
 });

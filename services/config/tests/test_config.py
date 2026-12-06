@@ -69,9 +69,9 @@ class TestConfigStore:
 
     def test_save_config_success(self, tmp_config_dir):
         values = {
-            "POSTGRES_USER": "herd",
-            "POSTGRES_PASSWORD": "secret",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "herd",
+            "LDAP_BIND_PASSWORD": "secret",
+            "LDAP_USER_BASE_DN": "herddb",
             "AUTH_SECRET_KEY": "mysecret",
             "INTERNAL_API_TOKEN": "tok123",
         }
@@ -79,12 +79,12 @@ class TestConfigStore:
         assert errors == []
         assert is_configured() is True
         loaded = load_config()
-        assert loaded["POSTGRES_USER"] == "herd"
+        assert loaded["LDAP_BIND_DN"] == "herd"
 
     def test_save_config_missing_required(self):
-        errors = save_config({"POSTGRES_USER": "herd"})
+        errors = save_config({"LDAP_BIND_DN": "herd"})
         assert len(errors) > 0
-        assert any("POSTGRES_PASSWORD" in e for e in errors)
+        assert any("INTERNAL_API_TOKEN" in e for e in errors)
 
     def test_load_config_corrupt_returns_empty(self, tmp_config_dir):
         config_path = os.path.join(tmp_config_dir, "config.json")
@@ -102,14 +102,14 @@ class TestConfigStore:
 
     def test_save_config_blank_required(self):
         values = {
-            "POSTGRES_USER": "",
-            "POSTGRES_PASSWORD": "secret",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "",
+            "LDAP_BIND_PASSWORD": "secret",
+            "LDAP_USER_BASE_DN": "herddb",
             "AUTH_SECRET_KEY": "mysecret",
-            "INTERNAL_API_TOKEN": "tok123",
+            "INTERNAL_API_TOKEN": "  ",
         }
         errors = save_config(values)
-        assert any("POSTGRES_USER" in e for e in errors)
+        assert errors == ["INTERNAL_API_TOKEN is required"]
 
 
 class TestCorruptAuthFile:
@@ -172,7 +172,7 @@ class TestStatusEndpoint:
     async def test_status_configured(self, async_client, tmp_config_dir):
         config_path = os.path.join(tmp_config_dir, "config.json")
         with open(config_path, "w") as f:
-            json.dump({"POSTGRES_USER": "test"}, f)
+            json.dump({"LDAP_BIND_DN": "test"}, f)
         resp = await async_client.get("/status")
         assert resp.json()["configured"] is True
 
@@ -287,7 +287,7 @@ class TestSchemaEndpoint:
         fields = resp.json()["fields"]
         assert len(fields) > 0
         keys = [f["key"] for f in fields]
-        assert "POSTGRES_USER" in keys
+        assert "LDAP_BIND_DN" in keys
         assert "AUTH_SECRET_KEY" in keys
         assert "LOG_LEVEL" in keys
 
@@ -308,9 +308,9 @@ class TestSettingsEndpoints:
     async def test_save_and_get_settings(self, async_client):
         headers = await self._login(async_client)
         values = {
-            "POSTGRES_USER": "herd",
-            "POSTGRES_PASSWORD": "secret",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "herd",
+            "LDAP_BIND_PASSWORD": "secret",
+            "LDAP_USER_BASE_DN": "herddb",
             "AUTH_SECRET_KEY": "mysecret",
             "INTERNAL_API_TOKEN": "tok123",
             "LOG_LEVEL": "INFO",
@@ -321,8 +321,8 @@ class TestSettingsEndpoints:
         # Get settings back; secrets should be redacted
         resp2 = await async_client.get("/settings", headers=headers)
         data = resp2.json()["values"]
-        assert data["POSTGRES_USER"] == "herd"
-        assert data["POSTGRES_PASSWORD"] == "********"
+        assert data["LDAP_BIND_DN"] == "herd"
+        assert data["LDAP_BIND_PASSWORD"] == "********"
         assert data["AUTH_SECRET_KEY"] == "********"
         assert data["LOG_LEVEL"] == "INFO"
 
@@ -330,9 +330,9 @@ class TestSettingsEndpoints:
     async def test_save_settings_preserves_redacted_secrets(self, async_client):
         headers = await self._login(async_client)
         values = {
-            "POSTGRES_USER": "herd",
-            "POSTGRES_PASSWORD": "secret",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "herd",
+            "LDAP_BIND_PASSWORD": "secret",
+            "LDAP_USER_BASE_DN": "herddb",
             "AUTH_SECRET_KEY": "mysecret",
             "INTERNAL_API_TOKEN": "tok123",
         }
@@ -340,9 +340,9 @@ class TestSettingsEndpoints:
 
         # Save again with redacted values; originals should be preserved
         values2 = {
-            "POSTGRES_USER": "herd",
-            "POSTGRES_PASSWORD": "********",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "herd",
+            "LDAP_BIND_PASSWORD": "********",
+            "LDAP_USER_BASE_DN": "herddb",
             "AUTH_SECRET_KEY": "********",
             "INTERNAL_API_TOKEN": "********",
         }
@@ -350,7 +350,7 @@ class TestSettingsEndpoints:
 
         # Verify originals are still there
         config = load_config()
-        assert config["POSTGRES_PASSWORD"] == "secret"
+        assert config["LDAP_BIND_PASSWORD"] == "secret"
         assert config["AUTH_SECRET_KEY"] == "mysecret"
 
     @pytest.mark.asyncio
@@ -363,9 +363,9 @@ class TestSettingsEndpoints:
         monkeypatch.setenv("AUTH_SECRET_KEY", "env-secret")
         headers = await self._login(async_client)
         values = {
-            "POSTGRES_USER": "herd",
-            "POSTGRES_PASSWORD": "secret",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "herd",
+            "LDAP_BIND_PASSWORD": "secret",
+            "LDAP_USER_BASE_DN": "herddb",
             "AUTH_SECRET_KEY": "********",
             "INTERNAL_API_TOKEN": "tok123",
         }
@@ -380,9 +380,9 @@ class TestSettingsEndpoints:
         # literal placeholder.
         headers = await self._login(async_client)
         values = {
-            "POSTGRES_USER": "herd",
-            "POSTGRES_PASSWORD": "secret",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "herd",
+            "LDAP_BIND_PASSWORD": "secret",
+            "LDAP_USER_BASE_DN": "herddb",
             "AUTH_SECRET_KEY": "mysecret",
             "INTERNAL_API_TOKEN": "tok123",
             "AI_API_KEY": "********",
@@ -399,20 +399,19 @@ class TestSettingsEndpoints:
         # fail validation rather than persist the placeholder.
         headers = await self._login(async_client)
         values = {
-            "POSTGRES_USER": "herd",
-            "POSTGRES_PASSWORD": "********",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "herd",
             "AUTH_SECRET_KEY": "mysecret",
-            "INTERNAL_API_TOKEN": "tok123",
+            "INTERNAL_API_TOKEN": "********",
         }
         resp = await async_client.put("/settings", json={"values": values}, headers=headers)
         assert resp.status_code == 422
+        assert resp.json()["detail"]["errors"] == ["INTERNAL_API_TOKEN is required"]
 
     @pytest.mark.asyncio
     async def test_save_settings_missing_required(self, async_client):
         headers = await self._login(async_client)
         resp = await async_client.put(
-            "/settings", json={"values": {"POSTGRES_USER": "herd"}}, headers=headers
+            "/settings", json={"values": {"LDAP_BIND_DN": "herd"}}, headers=headers
         )
         assert resp.status_code == 422
 
@@ -428,12 +427,12 @@ class TestSettingsEndpoints:
 
     @pytest.mark.asyncio
     async def test_get_settings_includes_env_values_when_no_file(self, async_client, monkeypatch):
-        monkeypatch.setenv("POSTGRES_USER", "env-user")
+        monkeypatch.setenv("LDAP_BIND_DN", "env-user")
         monkeypatch.setenv("LOG_LEVEL", "DEBUG")
         headers = await self._login(async_client)
         resp = await async_client.get("/settings", headers=headers)
         data = resp.json()["values"]
-        assert data["POSTGRES_USER"] == "env-user"
+        assert data["LDAP_BIND_DN"] == "env-user"
         assert data["LOG_LEVEL"] == "DEBUG"
 
     @pytest.mark.asyncio
@@ -441,9 +440,9 @@ class TestSettingsEndpoints:
         monkeypatch.setenv("LOG_LEVEL", "DEBUG")
         headers = await self._login(async_client)
         values = {
-            "POSTGRES_USER": "herd",
-            "POSTGRES_PASSWORD": "secret",
-            "POSTGRES_DB": "herddb",
+            "LDAP_BIND_DN": "herd",
+            "LDAP_BIND_PASSWORD": "secret",
+            "LDAP_USER_BASE_DN": "herddb",
             "AUTH_SECRET_KEY": "mysecret",
             "INTERNAL_API_TOKEN": "tok123",
             "LOG_LEVEL": "INFO",
@@ -466,21 +465,21 @@ class TestSettingsEndpoints:
     ):
         # A corrupt config.json on disk must not 500 the settings editor; the
         # endpoint should fall back to env/defaults instead of crashing.
-        monkeypatch.setenv("POSTGRES_USER", "env-user")
+        monkeypatch.setenv("LDAP_BIND_DN", "env-user")
         config_path = os.path.join(tmp_config_dir, "config.json")
         with open(config_path, "w") as f:
             f.write("{truncated")
         headers = await self._login(async_client)
         resp = await async_client.get("/settings", headers=headers)
         assert resp.status_code == 200
-        assert resp.json()["values"]["POSTGRES_USER"] == "env-user"
+        assert resp.json()["values"]["LDAP_BIND_DN"] == "env-user"
 
 
 class TestLoadEnvValues:
     def test_returns_only_present_and_non_blank(self, monkeypatch):
-        monkeypatch.setenv("POSTGRES_USER", "u")
-        monkeypatch.setenv("POSTGRES_PASSWORD", "   ")
-        assert load_env_values() == {"POSTGRES_USER": "u"}
+        monkeypatch.setenv("LDAP_BIND_DN", "u")
+        monkeypatch.setenv("LDAP_BIND_PASSWORD", "   ")
+        assert load_env_values() == {"LDAP_BIND_DN": "u"}
 
     def test_ignores_unknown_keys(self, monkeypatch):
         monkeypatch.setenv("NOT_IN_SCHEMA", "x")
@@ -508,9 +507,9 @@ class TestApplyEndpoint:
 
 
 _REQUIRED_VALUES = {
-    "POSTGRES_USER": "herd",
-    "POSTGRES_PASSWORD": "secret",
-    "POSTGRES_DB": "herddb",
+    "LDAP_BIND_DN": "herd",
+    "LDAP_BIND_PASSWORD": "secret",
+    "LDAP_USER_BASE_DN": "herddb",
     "AUTH_SECRET_KEY": "mysecret",
     "INTERNAL_API_TOKEN": "tok123",
 }
@@ -622,7 +621,7 @@ class TestSettingsKeysLimitedToSchema:
         with open(config_path) as f:
             before = f.read()
 
-        body = {**_REQUIRED_VALUES, "POSTGRES_USER": "changed", "INVENTORY_SERVICE_URL": "x"}
+        body = {**_REQUIRED_VALUES, "LDAP_BIND_DN": "changed", "INVENTORY_SERVICE_URL": "x"}
         resp = await async_client.put("/settings", json={"values": body}, headers=headers)
         assert resp.status_code == 422
         assert resp.json()["detail"] == {"errors": ["Unknown settings: INVENTORY_SERVICE_URL"]}
@@ -659,7 +658,7 @@ class TestSettingsKeysLimitedToSchema:
         assert resp.status_code == 200
         values = resp.json()["values"]
         assert "HAND_PLACED_KEY" not in values
-        assert values["POSTGRES_USER"] == "herd"
+        assert values["LDAP_BIND_DN"] == "herd"
 
     @pytest.mark.asyncio
     async def test_save_settings_keeps_keys_already_in_the_file_outside_the_schema(
@@ -672,14 +671,14 @@ class TestSettingsKeysLimitedToSchema:
             json.dump({**_REQUIRED_VALUES, "HAND_PLACED_KEY": "v"}, f)
         headers = await _session_headers(async_client)
         shown = (await async_client.get("/settings", headers=headers)).json()["values"]
-        shown["POSTGRES_DB"] = "otherdb"
+        shown["LDAP_USER_BASE_DN"] = "otherdb"
         resp = await async_client.put("/settings", json={"values": shown}, headers=headers)
         assert resp.status_code == 200
         saved = load_config()
-        assert saved["POSTGRES_DB"] == "otherdb"
+        assert saved["LDAP_USER_BASE_DN"] == "otherdb"
         assert saved["HAND_PLACED_KEY"] == "v"
         # The masked secrets resolved back to the file's values.
-        assert saved["POSTGRES_PASSWORD"] == "secret"
+        assert saved["LDAP_BIND_PASSWORD"] == "secret"
 
 
 # -- OPS-CONFIG-31: a lone surrogate in a save is refused before anything else --
@@ -698,13 +697,13 @@ class TestSettingsMustBeValidText:
     @pytest.mark.parametrize(
         "values",
         [
-            {**_REQUIRED_VALUES, "POSTGRES_PASSWORD": "pw" + _SUR},
+            {**_REQUIRED_VALUES, "LDAP_BIND_PASSWORD": "pw" + _SUR},
             {**_REQUIRED_VALUES, "LOG_LEVEL": {"nested": ["x" + _SUR]}},
             # an unknown key holding one: before this rule, its echo in the
             # unknown-key detail was a 500
             {**_REQUIRED_VALUES, "NOT_A_SETTING" + _SUR: "x"},
             # checked before the required fields too
-            {"POSTGRES_USER": _SUR},
+            {"LDAP_BIND_DN": _SUR},
         ],
         ids=["value", "nested_value", "unknown_key", "before_required"],
     )
@@ -730,14 +729,14 @@ class TestSettingsMustBeValidText:
     @pytest.mark.asyncio
     async def test_a_surrogate_pair_and_other_non_ascii_text_are_saved(self, async_client):
         headers = await _session_headers(async_client)
-        body = {**_REQUIRED_VALUES, "POSTGRES_PASSWORD": "päss-\U0001f511"}
+        body = {**_REQUIRED_VALUES, "LDAP_BIND_PASSWORD": "päss-\U0001f511"}
         resp = await async_client.put(
             "/settings",
             content=_escaped({"values": body}),
             headers={**headers, "content-type": "application/json"},
         )
         assert resp.status_code == 200
-        assert load_config()["POSTGRES_PASSWORD"] == "päss-\U0001f511"
+        assert load_config()["LDAP_BIND_PASSWORD"] == "päss-\U0001f511"
 
 
 # -- issue #1427: an auth file that is valid JSON but not an object --
@@ -814,7 +813,7 @@ class TestAuthFileNotAnObject:
     ):
         if configured:
             with open(os.path.join(tmp_config_dir, "config.json"), "w") as f:
-                json.dump({"POSTGRES_USER": "test"}, f)
+                json.dump({"LDAP_BIND_DN": "test"}, f)
         _write_auth_json(tmp_config_dir, payload)
         resp = await async_client.get("/status")
         assert (resp.status_code, resp.json()) == (
@@ -970,13 +969,13 @@ class TestUnreadableFilesFailClosed:
     ):
         # The existing corrupt-file answer: the editor shows the environment's values,
         # and a save writes a new file (OPS-CONFIG-10).
-        monkeypatch.setenv("POSTGRES_USER", "env-user")
+        monkeypatch.setenv("LDAP_BIND_DN", "env-user")
         headers = await _session_headers(async_client)
         path = os.path.join(tmp_config_dir, "config.json")
         _write_unreadable(path, content)
         get = await async_client.get("/settings", headers=headers)
         assert get.status_code == 200
-        assert get.json()["values"]["POSTGRES_USER"] == "env-user"
+        assert get.json()["values"]["LDAP_BIND_DN"] == "env-user"
         status_resp = await async_client.get("/status")
         assert status_resp.json() == {"configured": True, "password_changed": True}
         if content is None:
