@@ -41,7 +41,12 @@ Request fields:
   grants. A token's role can never exceed the principal's own role; a request for
   a higher role returns `400`.
 - `expires_at` (ISO 8601 datetime, optional): when the token stops working. Omit
-  for a non-expiring token.
+  for a non-expiring token. A value without an offset is read as UTC. It must be
+  after the server's current time: a value at or before it returns `422` with the
+  message `expires_at must be in the future`, and no token is created. The server
+  judges by its own clock when the request arrives, so choose an expiry well ahead
+  of now (hours or days, not seconds): a value that is past on arrival, through
+  clock skew or a slow request, is refused.
 
 The response carries the raw token in the `token` field. It is shown exactly once
 and is stored only as a hash, so it can never be retrieved again. Capture it at

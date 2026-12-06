@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
@@ -10,6 +10,21 @@ from app.models.user import Role
 
 _schema = settings.db_schema or None
 _fk_prefix = f"{settings.db_schema}." if settings.db_schema else ""
+
+
+def expiry_has_passed(expires_at: datetime, now: datetime) -> bool:
+    """True when a token expiring at `expires_at` is expired at the aware instant `now`.
+
+    The ONE expiry comparison for API tokens (issue #1735): the exchange refuses a
+    stored token by it (IAM-APITOK-8) and the create schema refuses a requested expiry
+    by it (IAM-APITOK-5), so at any one instant the create accepts exactly the
+    expiries the exchange would accept. A token is expired from its `expires_at` on
+    (`expires_at <= now`); a value with no tzinfo is read as UTC (SQLite drops tzinfo
+    on read).
+    """
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= now
 
 
 class ApiToken(Base):
