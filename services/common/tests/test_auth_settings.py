@@ -6,7 +6,6 @@ records the module's own logger emits, and through what those records do NOT
 carry: the value, or any leading part of it.
 """
 
-import importlib
 import logging
 import warnings
 
@@ -26,6 +25,8 @@ from herd_common.auth_settings import (
 from herd_common.jwt_codec import decode_access_token
 from jwt.warnings import InsecureKeyLengthWarning
 from pydantic import BaseModel, ValidationError
+
+from tests._config_reload import reload_config_modules
 
 LOGGER_NAME = "herd_common.auth_settings"
 
@@ -324,12 +325,9 @@ def test_other_algorithms_are_refused_naming_the_three_allowed(value):
 
 
 def _settings_cls(monkeypatch, tmp_path):
-    """A stand-in for a service's Settings, with no config.json in reach."""
-    monkeypatch.setenv("HERD_CONFIG_FILE", str(tmp_path / "absent-config.json"))
-    from herd_common import base_settings, config_loader
-
-    importlib.reload(config_loader)
-    base_settings = importlib.reload(base_settings)
+    """A stand-in for a service's Settings, with no config.json in reach; the reloaded
+    loader and base class are restored at teardown (#1775)."""
+    base_settings = reload_config_modules(monkeypatch, str(tmp_path / "absent-config.json"))
 
     class Settings(base_settings.HerdBaseSettings):
         model_config = {"env_file": None}

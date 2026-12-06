@@ -11,16 +11,15 @@ proof that the issue #384 migration to HerdBaseSettings changed no resolved
 value.
 """
 
-import importlib
 import json
+
+from tests._config_reload import reload_config_modules
 
 
 def _reload_base_settings(monkeypatch, config_path: str):
-    monkeypatch.setenv("HERD_CONFIG_FILE", config_path)
-    from herd_common import base_settings, config_loader
-
-    importlib.reload(config_loader)
-    return importlib.reload(base_settings)
+    """`base_settings` reloaded over a loader that reads `config_path`; both modules
+    are restored at teardown (#1775)."""
+    return reload_config_modules(monkeypatch, config_path)
 
 
 def _representative_settings_cls(base_settings_module):

@@ -1,6 +1,5 @@
 """Tests for herd_common.config_loader.HerdJsonConfigSource."""
 
-import importlib
 import json
 import logging
 import os
@@ -10,12 +9,12 @@ import pytest
 from pydantic_settings import BaseSettings
 from sqlalchemy.engine import make_url
 
+from tests._config_reload import reload_loader
+
 
 def _reload_loader(monkeypatch, config_path: str):
-    monkeypatch.setenv("HERD_CONFIG_FILE", config_path)
-    from herd_common import config_loader
-
-    return importlib.reload(config_loader)
+    """The loader reloaded to read `config_path`; restored at teardown (#1775)."""
+    return reload_loader(monkeypatch, config_path)
 
 
 def test_is_configured_false_without_file(tmp_path, monkeypatch):
