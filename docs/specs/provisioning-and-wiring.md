@@ -1548,9 +1548,12 @@ it fails, and counted as done only when the driver's own answer says so.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`WIRING_SYSTEM_USER`, `_run_driver_with_retry`, `_apply_wiring_pairs`, `_apply_one_port_action`, `_apply_l2_memberships`, `_apply_one_vlan_action`, `_undo_lost_join`, `_run_vlan_definition_op`, `_apply_l3_adjacency`, `_drive_l3_route`); `services/execution/app/services/driver_sandbox.py` (`driver_raised_text`); `services/execution/app/services/execution_service.py` (`redact_context_for_logging`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_port_action_runs_carry_timestamps`, `test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call`, `test_lost_join_undo_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_vlan_definition_op_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_wiring_retry_service.py` (`test_retry_records_a_raised_driver_call_by_class_name`); `services/execution/tests/test_execution_service.py` (`test_redact_context`)
 - **WIRE-DRIVER-6.** The driver's context carries every device `field_data` key prefixed
-  `HERD_`, plus the device id, name, connection type, reservation id, and user id. \
+  `HERD_`, plus the device id, name, connection type, reservation id, and user id,
+  written after the fields, so a field stored spelled exactly like one of those keys
+  (INV-TPL-5 refuses adding one) reaches the driver as the metadata value;
+  `docs/DRIVERS.md`, Execution metadata, states every other case (issue #1785). \
   Enforced in: `services/execution/app/services/execution_service.py` (`build_context`) \
-  Pinned by: `services/execution/tests/test_execution_service.py` (`test_build_context`)
+  Pinned by: `services/execution/tests/test_execution_service.py` (`test_build_context`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_field_keyed_like_device_metadata_reaches_the_driver_as_the_metadata`, `test_a_field_keyed_like_device_metadata_in_upper_case_loses_in_the_child_environment`, `test_a_reserved_name_the_builder_does_not_write_collides_with_nothing`)
 - **WIRE-DRIVER-7.** A driver load that raises parks the switch's rows in their own
   direction with no driver call, classified by the kind of failure. A broken package
   (`DriverPackageError`) is permanent: the reason is `WIRING_UNRESOLVABLE_REASON` followed

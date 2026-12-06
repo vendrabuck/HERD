@@ -28,9 +28,11 @@ from app.services.driver_loader import (
     load_driver,
 )
 from app.services.driver_sandbox import (
+    DriverContext,
     DryRunRefused,
     execute_driver_method,
     storable_driver_text,
+    withheld_context_keys,
 )
 
 logger = logging.getLogger(__name__)
@@ -271,35 +273,42 @@ def build_context(
     device_id: uuid.UUID,
     user_id: uuid.UUID,
     reservation_id: uuid.UUID | None = None,
-) -> dict:
+) -> DriverContext:
     """Build the context dict passed to the Driver.__init__().
 
     All device field_data keys are prefixed with HERD_ to distinguish them
-    from user-defined variables in driver code.
+    from user-defined variables in driver code. The device metadata is written
+    after them, and the returned context lists the metadata keys it wrote on
+    this call as `written` (issue #1785).
     """
     context = {}
     field_data = device_data.get("field_data", {})
     for key, value in field_data.items():
         context[f"HERD_{key}"] = value
 
-    context["HERD_device_id"] = str(device_id)
-    context["HERD_device_name"] = device_data.get("name", "")
-    context["HERD_connection_type"] = device_data.get("connection_type", "")
-    context["HERD_reservation_id"] = str(reservation_id) if reservation_id else None
-    context["HERD_user_id"] = str(user_id)
-
-    return context
+    metadata = {
+        "HERD_device_id": str(device_id),
+        "HERD_device_name": device_data.get("name", ""),
+        "HERD_connection_type": device_data.get("connection_type", ""),
+        "HERD_reservation_id": str(reservation_id) if reservation_id else None,
+        "HERD_user_id": str(user_id),
+    }
+    context.update(metadata)
+    return DriverContext(context, written=metadata)
 
 
 def redact_context_for_logging(context: dict, password_keys: set[str]) -> dict:
     """Return a copy of context with password fields redacted.
 
     password_keys should contain the HERD_-prefixed keys that correspond to
-    template fields of type "password".
+    template fields of type "password" (and a recipe's secret entries). The
+    entries masked are `driver_sandbox.withheld_context_keys`: the ones those keys
+    match in any case, except an entry the context's builder wrote (issue #1785).
     """
+    withheld = withheld_context_keys(context, password_keys)
     redacted = {}
     for key, value in context.items():
-        if key in password_keys:
+        if key in withheld:
             redacted[key] = "***REDACTED***"
         else:
             redacted[key] = value
