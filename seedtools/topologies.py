@@ -315,8 +315,8 @@ def seed_topologies(
         v = expect(client.post(f"{BASE}/cabling/topologies/{first_valid_id}/validate"), {200})
         iv = expect(client.post(f"{BASE}/cabling/topologies/{first_invalid_id}/validate"), {200})
         print(
-            f"  Self-check: sample valid -> valid={v.json()['valid']}, "
-            f"sample invalid -> valid={iv.json()['valid']}"
+            f"  Self-check: the sample valid topology validates as valid={v.json()['valid']}, "
+            f"the sample invalid one as valid={iv.json()['valid']}"
         )
 
     print(f"  {valid_count} valid, {invalid_count} invalid topologies")

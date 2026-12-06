@@ -79,18 +79,24 @@ def resolve_credentials() -> tuple[str, str]:
 EMAIL, PASSWORD = resolve_credentials()
 
 
+# Items per page of a listing: the routes' cap on `limit`.
+PAGE_SIZE = 500
+
+
 def fetch_all_items(
     client: httpx.Client,
     url: str,
     params: dict | None = None,
-    page_size: int = 500,
+    page_size: int | None = None,
 ) -> list[dict]:
-    """Every item of a paginated endpoint, page by page.
+    """Every item of a paginated endpoint, page by page (PAGE_SIZE a page unless
+    `page_size` says otherwise).
 
     A page answered with anything but 200 raises SeedRequestError naming the
     route and the status (issue #1753): a partial list would read as a complete
     one, and a caller would then skip or recreate what it did not see.
     """
+    page_size = PAGE_SIZE if page_size is None else page_size
     params = dict(params or {})
     items: list[dict] = []
     skip = 0

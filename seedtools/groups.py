@@ -14,6 +14,9 @@ import httpx
 from .client import BASE, fetch_all_items
 from .pool import expect, not_listed
 
+# Ids per bulk membership request: the bulk routes' cap (500).
+MEMBERSHIP_BATCH = 500
+
 
 def get_or_create_group(client: httpx.Client, name: str, description: str) -> str:
     resp = client.post(
@@ -78,9 +81,10 @@ def get_or_create_device_group(client: httpx.Client, name: str, description: str
 
 
 def bulk_remove_from_group(
-    client: httpx.Client, group_id: str, user_ids: list[str], batch_size: int = 500
+    client: httpx.Client, group_id: str, user_ids: list[str], batch_size: int | None = None
 ) -> None:
-    """Remove users from a user group in batches."""
+    """Remove users from a user group in batches of MEMBERSHIP_BATCH."""
+    batch_size = batch_size or MEMBERSHIP_BATCH
     total = len(user_ids)
     for start in range(0, total, batch_size):
         batch = user_ids[start : start + batch_size]
@@ -96,9 +100,10 @@ def bulk_remove_from_group(
 
 
 def bulk_remove_devices_from_group(
-    client: httpx.Client, group_id: str, device_ids: list[str], batch_size: int = 500
+    client: httpx.Client, group_id: str, device_ids: list[str], batch_size: int | None = None
 ) -> None:
-    """Remove devices from a device group in batches."""
+    """Remove devices from a device group in batches of MEMBERSHIP_BATCH."""
+    batch_size = batch_size or MEMBERSHIP_BATCH
     total = len(device_ids)
     for start in range(0, total, batch_size):
         batch = device_ids[start : start + batch_size]
@@ -114,9 +119,10 @@ def bulk_remove_devices_from_group(
 
 
 def bulk_add_devices_to_group(
-    client: httpx.Client, group_id: str, device_ids: list[str], batch_size: int = 500
+    client: httpx.Client, group_id: str, device_ids: list[str], batch_size: int | None = None
 ) -> None:
-    """Add devices to a device group in batches."""
+    """Add devices to a device group in batches of MEMBERSHIP_BATCH."""
+    batch_size = batch_size or MEMBERSHIP_BATCH
     total = len(device_ids)
     for start in range(0, total, batch_size):
         batch = device_ids[start : start + batch_size]

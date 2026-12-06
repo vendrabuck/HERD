@@ -311,7 +311,7 @@ def _make_frr_driver_zip() -> bytes | None:
     driver_py = os.path.join(FRR_DRIVER_DIR, "driver.py")
     metadata_json = os.path.join(FRR_DRIVER_DIR, "driver_metadata.json")
     if not (os.path.isfile(driver_py) and os.path.isfile(metadata_json)):
-        print(f"  WARN: FRR driver package not found at {FRR_DRIVER_DIR}; skipping FRR seed")
+        print(f"  WARNING: FRR driver package not found at {FRR_DRIVER_DIR}; skipping FRR seed")
         return None
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -337,7 +337,7 @@ def _make_driver_zip_from_dir(driver_dir: str) -> bytes | None:
     driver_py = os.path.join(driver_dir, "driver.py")
     metadata_json = os.path.join(driver_dir, "driver_metadata.json")
     if not (os.path.isfile(driver_py) and os.path.isfile(metadata_json)):
-        print(f"  WARN: driver package not found at {driver_dir}; skipping NOS lab seed")
+        print(f"  WARNING: driver package not found at {driver_dir}; skipping NOS lab seed")
         return None
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:

@@ -22,12 +22,29 @@ A request the seed could not complete fails it (issue #1753): `main` prints one
 line on stderr naming the phase, how much was left undone, the method, the
 route, and the status (`pool.failure_line`; never a response body), prints no
 `Done.`, and exits 1. `Done.` comes only after every phase has confirmed its
-population, and its counts are the ones the phases confirmed. What stays best
-effort, each with a WARNING line naming the route and the status where a request
-is involved: the FRR demo's reservation (it needs the external slice1 lab and
-execution's provisioning; `frr_demo`), the ACL fixtures on a stack with no
-device template declaring the seeded fields (`acl_fixtures`), and the FRR and
-NOS lab driver packages missing from the checkout (nothing to upload).
+population, and its counts are the ones the phases confirmed.
+
+What stays best effort, by decision, each printing a WARNING line instead of
+failing the seed:
+
+- the requests of the FRR demo's reservation, which needs the external slice1
+  lab and execution's provisioning (`frr_demo`); each WARNING names the method,
+  the route, and the status. These are the routes of `pool.BEST_EFFORT_ROUTES`,
+  and this list must equal that table:
+    - `GET /reservations/`
+    - `DELETE /reservations/{id}`
+    - `POST /reservations/`
+    - `GET /reservations/{id}`
+- cases where no request is involved, each WARNING naming the case:
+    - the ACL fixtures on a stack with no device template declaring the seeded
+      fields (`acl_fixtures`);
+    - the FRR and NOS lab driver packages missing from the checkout (nothing to
+      upload; `drivers`);
+    - a planned connection, of a fabric or of an opt-in lab, one of whose ports
+      carries another connection, or whose devices are in device groups that
+      share none (`cabling`); a fabric prints one WARNING per class with its
+      count and reason, a lab cable one WARNING of its own, and the line after
+      `Done.` repeats the fabrics' counts.
 """
 
 import argparse
@@ -37,7 +54,7 @@ import sys
 import httpx
 
 from .acl_fixtures import seed_acl_test_fixtures
-from .cabling import create_connections, create_l2_connections, existing_connection_keys
+from .cabling import StackCabling, l1_connection_rows, l2_connection_rows, send_missing
 from .catalog import (
     DEFAULT_PORT_COUNT,
     DEVICE_TEMPLATES,
@@ -53,6 +70,7 @@ from .catalog import (
     NUM_ISOLATED_DEMO_DEVICES,
     NUM_L2_HUB_SWITCHES,
     NUM_L2_SWITCHES,
+    NUM_LAB_ADMINS,
     NUM_USERS,
     POLL_INTERVAL_SECONDS,
     PORT_SECTIONS,
@@ -390,33 +408,26 @@ def _run_full_phases(
     l2_ports = len(all_l2_ids) * L2_PORTS_TOTAL
 
     # Cabling connections (L1). One listing of the stack's connections serves
-    # both fabrics: each sends only its planned rows the listing lacks.
+    # both fabrics: each sends only its planned rows the listing lacks and the
+    # stack's rules allow (seedtools/cabling.py).
     times.lap("L1 Cabling Connections")
     print("\n--- L1 Cabling Connections ---")
-    existing_connections = existing_connection_keys(client)
-    l1_planned, l1_created = create_connections(
-        client,
-        pa_device_ids,
-        client_device_ids,
-        edge_switch_ids,
-        hub_switch_ids,
-        existing=existing_connections,
-    )
-    print(f"  L1 connections created: {l1_created}")
+    l1_rows = l1_connection_rows(pa_device_ids, client_device_ids, edge_switch_ids, hub_switch_ids)
+    l2_rows = l2_connection_rows(pa_device_ids, client_device_ids, l2_switch_ids, l2_hub_switch_ids)
+    stack_cabling = StackCabling(client, l1_rows + l2_rows)
+    l1 = send_missing(client, "L1 connections", l1_rows, stack_cabling)
+    print(f"  L1 connections created: {l1.created}")
 
     # Cabling connections (L2)
     times.lap("L2 Cabling Connections")
     print("\n--- L2 Cabling Connections ---")
-    l2_planned, l2_created = create_l2_connections(
-        client,
-        pa_device_ids,
-        client_device_ids,
-        l2_switch_ids,
-        l2_hub_switch_ids,
-        existing=existing_connections,
-    )
-    print(f"  L2 connections created: {l2_created}")
-    num_connections = l1_planned + l2_planned
+    l2 = send_missing(client, "L2 connections", l2_rows, stack_cabling)
+    print(f"  L2 connections created: {l2.created}")
+    num_connections = l1.confirmed + l2.confirmed
+    connections_not_sent: dict[str, int] = {}
+    for fabric in (l1, l2):
+        for reason, count in fabric.not_sent.items():
+            connections_not_sent[reason] = connections_not_sent.get(reason, 0) + count
 
     # Lab topologies (demo/testing): requires the cabling fabric to exist
     times.lap("Lab Topologies")
@@ -528,8 +539,12 @@ def _run_full_phases(
     # Admins 1-40 in Lab Admins, admins 41-50 in Lab Managers; 1000 users split
     # evenly across 3 tier 1 groups (334, 333, 333)
     memberships = [
-        ("Lab Admins", lab_admins_id, [f"admin{i}" for i in range(1, 41)]),
-        ("Lab Managers", lab_managers_id, [f"admin{i}" for i in range(41, NUM_ADMINS + 1)]),
+        ("Lab Admins", lab_admins_id, [f"admin{i}" for i in range(1, NUM_LAB_ADMINS + 1)]),
+        (
+            "Lab Managers",
+            lab_managers_id,
+            [f"admin{i}" for i in range(NUM_LAB_ADMINS + 1, NUM_ADMINS + 1)],
+        ),
     ]
     tier1_names = ["Lab Alpha Tier 1", "Lab Bravo Tier 1", "Lab Charlie Tier 1"]
     for idx, (name, group_id) in enumerate(zip(tier1_names, tier1_groups)):
@@ -612,6 +627,8 @@ def _run_full_phases(
 
     # Every count below is one the phases above confirmed: each returned only
     # once its rows were created or found (a failure raises before this line).
+    # The connections are the planned ones that exist; a planned connection the
+    # stack's rules refuse is counted on the line after, with why.
     print(
         f"\nDone. {confirmed_users} users, {driver_count} drivers, "
         f"{template_count} templates, "
@@ -625,6 +642,13 @@ def _run_full_phases(
         f"with {num_memberships} memberships, {num_permissions} device group permissions, "
         f"{num_valid_topos} valid + {num_invalid_topos} invalid topologies."
     )
+    if connections_not_sent:
+        reasons = "; ".join(
+            f"{count} because {reason}" for reason, count in connections_not_sent.items()
+        )
+        print(
+            f"Not created: {sum(connections_not_sent.values())} planned connection(s): {reasons}."
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:

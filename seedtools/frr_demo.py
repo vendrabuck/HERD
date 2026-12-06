@@ -4,8 +4,10 @@ routers, their cabling, a demo topology, and an ACTIVE reservation.
 The driver, template, devices, cabling, and topology are written like the rest
 of the seed: a failed request raises SeedRequestError (issue #1753). The
 reservation stays best effort: it goes ACTIVE only when execution provisions it,
-which needs the external slice1 lab, so `ensure_frr_reservation` prints a
-WARNING naming the route and the status and the seed goes on.
+which needs the external slice1 lab, so each of its requests is judged by
+`pool.best_effort` (its routes are `pool.BEST_EFFORT_ROUTES`): an answer it does
+not accept prints a WARNING naming the method, the route, and the status, and the
+seed goes on.
 """
 
 import os
@@ -14,12 +16,12 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from .cabling import ensure_connection
+from .cabling import CREATED, EXISTED, ensure_connection
 from .catalog import SECTIONS
 from .client import BASE
 from .drivers import _make_frr_driver_zip, get_or_create_driver
 from .inventory import get_or_create_management_device, get_or_create_template
-from .pool import expect
+from .pool import best_effort, expect
 from .topologies import (
     _chain_edges,
     build_canvas,
@@ -86,7 +88,7 @@ def seed_frr_demo(client: httpx.Client) -> None:
             FRR_LAB_LOGIN,
             FRR_LAB_PASSWORD,
         )
-        print(f"  FRR device: {dev['name']} -> {dev['ip']} ({device_id})")
+        print(f"  FRR device: {dev['name']} at {dev['ip']} ({device_id})")
         device_ids.append(device_id)
 
     # The headline flow runs the AI reservation assistant + the editable topology
@@ -105,15 +107,19 @@ def seed_frr_connection(client: httpx.Client, device_ids: list[str]) -> None:
 
     The reservation's topology validation walks the physical Connection graph;
     without this connection the canvas edge r1 -- r2 is rejected as no_path.
-    Idempotent: creates it only when this connection is absent (ensure_connection).
+    Idempotent: creates it only when this connection is absent and the stack's
+    rules allow it (ensure_connection); one they refuse prints a WARNING.
     """
     if len(device_ids) < 2:
         return
     r1, r2 = device_ids[0], device_ids[1]
-    if ensure_connection(client, r1, "eth1", r2, "eth1"):
+    outcome = ensure_connection(client, r1, "eth1", r2, "eth1")
+    if outcome == CREATED:
         print("  Created FRR cabling: frr-r1:eth1 -- frr-r2:eth1")
-    else:
+    elif outcome == EXISTED:
         print("  Exists FRR cabling: frr-r1:eth1 -- frr-r2:eth1")
+    else:
+        print(f"  WARNING: FRR cabling frr-r1:eth1 -- frr-r2:eth1 not sent: {outcome}")
 
 
 def seed_frr_topology(client: httpx.Client, device_ids: list[str]) -> str | None:
@@ -172,9 +178,10 @@ def ensure_frr_reservation(
     demo path instead of faking the end state. Idempotent: if an ACTIVE/pending
     reservation already covers these devices, reuse it.
 
-    Returns the reservation id, or None on failure. Best effort (see the module
-    docstring): a failed request prints a WARNING naming the route and the
-    status, never the response's body, and the seed goes on.
+    Returns the reservation id, or None when none was created. Best effort (see
+    the module docstring): every answer is judged by `pool.best_effort`, so a
+    failed request prints a WARNING naming the method, the route, and the status,
+    never the response's body, and the seed goes on.
     """
     if not device_ids:
         return None
@@ -187,12 +194,7 @@ def ensure_frr_reservation(
     live = {"ACTIVE", "PENDING", "PENDING_PROVISION"}
     route = f"{BASE}/reservations/"
     existing = client.get(route, params={"limit": 200})
-    if existing.status_code != 200:
-        print(
-            f"  WARNING: GET {httpx.URL(route).path} answered {existing.status_code}; "
-            "not checking for a live reservation to reuse"
-        )
-    else:
+    if best_effort(existing, {200}, "not checking for a live reservation to reuse"):
         for r in existing.json().get("items", []):
             covers_r1 = device_ids[0] in [str(d) for d in r.get("device_ids", [])]
             if r.get("status") not in live or not covers_r1:
@@ -205,10 +207,8 @@ def ensure_frr_reservation(
                 return _wait_for_active(client, r["id"])
             # Live but not bound to our topology: cancel and replace.
             cancel = client.delete(f"{BASE}/reservations/{r['id']}")
-            print(
-                f"  Cancelled stale reservation {r['id']} "
-                f"(was unbound/mismatched): HTTP {cancel.status_code}"
-            )
+            if best_effort(cancel, {204}, "the stale reservation stays live"):
+                print(f"  Cancelled stale reservation {r['id']} (unbound or bound elsewhere)")
 
     now = datetime.now(timezone.utc)
     body = {
@@ -220,11 +220,7 @@ def ensure_frr_reservation(
     if topology_id:
         body["topology_id"] = topology_id
     resp = client.post(route, json=body)
-    if resp.status_code != 201:
-        print(
-            f"  WARNING: reservation not created: POST {httpx.URL(route).path} "
-            f"answered {resp.status_code}"
-        )
+    if not best_effort(resp, {201}, "reservation not created"):
         return None
     res = resp.json()
     print(f"  Created reservation: {res['id']} (status {res.get('status')})")
@@ -237,20 +233,23 @@ def _wait_for_active(client: httpx.Client, reservation_id: str, timeout_s: int =
     Born-ACTIVE reservations return immediately. A PENDING_PROVISION reservation
     flips to ACTIVE once execution provisions it over NATS; we poll rather than
     assume so the seed reflects reality. A terminal FAILED/CANCELLED stops the
-    wait early. Returns the reservation id regardless so the caller can report it.
+    wait early, and so does a poll answered with anything but 200 (a WARNING
+    naming the method, the route, and the status; `pool.best_effort`). Returns the
+    reservation id regardless so the caller can report it.
     """
     deadline = time.monotonic() + timeout_s
     last = None
     while time.monotonic() < deadline:
         r = client.get(f"{BASE}/reservations/{reservation_id}")
-        if r.status_code == 200:
-            last = r.json().get("status")
-            if last == "ACTIVE":
-                print(f"  Reservation {reservation_id} is ACTIVE.")
-                return reservation_id
-            if last in ("FAILED", "CANCELLED"):
-                print(f"  WARNING: reservation {reservation_id} ended {last}, not ACTIVE.")
-                return reservation_id
+        if not best_effort(r, {200}, "not waiting for the reservation to go ACTIVE"):
+            return reservation_id
+        last = r.json().get("status")
+        if last == "ACTIVE":
+            print(f"  Reservation {reservation_id} is ACTIVE.")
+            return reservation_id
+        if last in ("FAILED", "CANCELLED"):
+            print(f"  WARNING: reservation {reservation_id} ended {last}, not ACTIVE.")
+            return reservation_id
         time.sleep(1.0)
     print(f"  WARNING: reservation {reservation_id} still {last} after {timeout_s}s (not ACTIVE).")
     return reservation_id

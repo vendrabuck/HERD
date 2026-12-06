@@ -34,7 +34,14 @@ more:
   method, the route, and the status (never the response's body), and the pool
   stops handing out work, waits for the requests already in flight, and raises
   it. Nothing is skipped quietly. The seed's other requests, sent once with no
-  wait, are judged the same way by `expect` (issue #1753).
+  wait, are judged the same way by `expect` (issue #1753), except the few
+  best-effort ones `BEST_EFFORT_ROUTES` lists, which `best_effort` judges.
+
+Every answer the seed receives goes to one of those three judges before the seed
+reads its status (issue #1753). `on_judged` lets a test see each judgment;
+`tests/unit/test_seed_failures.py` fails when a response reached the seed
+without one, when its status was read before it, or when a judge was told to
+accept a status that is neither a success nor 409.
 
 The pool keeps no thread alive past its return: `run_bounded` joins every worker
 before it returns or raises, on success, on a failure, and when `stop` is set
@@ -135,6 +142,47 @@ def not_listed(response: httpx.Response, what: str) -> SeedRequestError:
     )
 
 
+# Called with every response a judge (`expect`, `send_with_retry`, `best_effort`)
+# is handed, the statuses it accepts, and the judge's name, before the judge reads
+# the status. None outside the tests, which set it to audit the judgments.
+on_judged: Callable[[httpx.Response, frozenset[int], str], None] | None = None
+
+
+def _judging(response: httpx.Response, accept: Collection[int], judge: str) -> None:
+    hook = on_judged
+    if hook is not None:
+        hook(response, frozenset(accept), judge)
+
+
+# The seed's best-effort requests, by method and route under the API root (an id
+# as `{id}`), each with why it may fail without failing the seed. `best_effort`
+# judges their answers; the list in seedtools/cli.py's docstring must equal this
+# table, and tests/unit/test_seed_failures.py holds the two equal.
+BEST_EFFORT_ROUTES = {
+    "GET /reservations/": "the FRR demo's look for a live reservation to reuse",
+    "DELETE /reservations/{id}": "the FRR demo's cancel of a stale reservation",
+    "POST /reservations/": "the FRR demo's reservation",
+    "GET /reservations/{id}": "the FRR demo's wait for its reservation to go ACTIVE",
+}
+
+
+def best_effort(response: httpx.Response, accept: Collection[int], consequence: str) -> bool:
+    """Judge the answer to a best-effort request (`BEST_EFFORT_ROUTES`).
+
+    True when its status is in `accept`. Otherwise prints one line,
+    `  WARNING: <method> <route> answered <status>; <consequence>`, and returns
+    False; it never raises and never quotes the body.
+    """
+    _judging(response, accept, "best_effort")
+    if response.status_code in accept:
+        return True
+    print(
+        f"  WARNING: {response.request.method} {response.request.url.path} answered "
+        f"{response.status_code}; {consequence}"
+    )
+    return False
+
+
 def expect(response: httpx.Response, accept: Collection[int], detail: str = "") -> httpx.Response:
     """Return `response` when its status is in `accept`, else raise SeedRequestError.
 
@@ -143,6 +191,7 @@ def expect(response: httpx.Response, accept: Collection[int], detail: str = "") 
     error names the request's method, route, and status, and `detail` when given;
     never the body.
     """
+    _judging(response, accept, "expect")
     if response.status_code in accept:
         return response
     raise SeedRequestError(
@@ -249,6 +298,7 @@ def send_with_retry(
     waits = 0
     while True:
         response = client.request(method, url, json=json)
+        _judging(response, accept, "send_with_retry")
         path = response.request.url.path
         tally.sent(method, path)
         if response.status_code in accept:

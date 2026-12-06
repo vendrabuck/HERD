@@ -1,4 +1,4 @@
-"""An in-memory stand-in for the routes `python -m seedtools full` calls (issue #1307).
+"""An in-memory stand-in for the routes `python -m seedtools` calls (issues #1307, #1753).
 
 No stack, no Docker: `FakeStack.client()` is an `httpx.Client` over
 `httpx.MockTransport`, and the handler keeps auth, inventory, and cabling state in
@@ -6,8 +6,16 @@ dictionaries under one lock, since the seed's user pool calls it from several
 threads. It answers the way the services do where the seed's result depends on
 it: a duplicate name is a 409, a registration adds the account to "Not Grouped",
 a new device joins "No Pool", the bulk connection route reports per row, and a
-group-member add of an existing member is a 409. It is not a model of any
-service's validation beyond that.
+group-member add of an existing member is a 409. Both connection routes refuse a
+row whose two devices are each in a device group and share none, the way
+cabling's device-group boundary does while it is on (its default; issue #1753):
+`enforce_device_group_boundaries` is True unless a test turns it off, and the
+membership is the one the fake tracks (a device in no group may be cabled to
+anything; an id the fake does not hold is in no group, so the fake does not
+model the boundary's existence check). The opt-in labs' routes answer too: a
+device read, a driver package replace, and the reservations (created ACTIVE). It
+is not a model of any service's validation beyond that: a device-group add does
+not take the device out of "No Pool" as inventory's does.
 
 `FakeStack.state()` is the seeded population with every server-made id replaced by
 the name it belongs to, so two runs compare equal exactly when they created the
@@ -54,6 +62,8 @@ class FakeStack:
         self.connections: list[dict] = []
         self.topologies: dict[str, dict] = {}
         self.device_groups: dict[str, dict] = {}
+        self.reservations: dict[str, dict] = {}
+        self.enforce_device_group_boundaries = True
         self.requests: list[tuple[str, str]] = []
         self.in_flight = 0
         self.peak_in_flight = 0
@@ -90,6 +100,7 @@ class FakeStack:
         "connections",
         "topologies",
         "device_groups",
+        "reservations",
     )
 
     def clone(self) -> FakeStack:
@@ -158,10 +169,13 @@ class FakeStack:
             (r"GET /inventory/templates", self._list_templates),
             (r"POST /inventory/devices", self._create_device),
             (r"GET /inventory/devices", self._list_devices),
+            (r"GET /inventory/devices/(?P<did>[^/]+)", self._get_device),
+            (r"PUT /inventory/drivers/(?P<did>[^/]+)/file", self._replace_driver_file),
             (r"GET /inventory/devices/(?P<did>[^/]+)/ports", self._list_ports),
             (r"POST /inventory/devices/(?P<did>[^/]+)/ports/bulk", self._create_ports),
             (r"POST /inventory/device-groups", self._create_device_group),
             (r"GET /inventory/device-groups", self._list_device_groups),
+            (r"GET /inventory/device-groups/(?P<gid>[^/]+)", self._get_device_group),
             (r"POST /inventory/device-groups/(?P<gid>[^/]+)/devices/bulk", self._group_devices),
             (
                 r"POST /inventory/device-groups/(?P<gid>[^/]+)/devices/bulk-remove",
@@ -182,6 +196,10 @@ class FakeStack:
                 r"POST /cabling/topologies/(?P<tid>[^/]+)/validate",
                 lambda **_: httpx.Response(200, json={"valid": True}),
             ),
+            (r"GET /reservations/", self._list_reservations),
+            (r"POST /reservations/", self._create_reservation),
+            (r"GET /reservations/(?P<rid>[^/]+)", self._get_reservation),
+            (r"DELETE /reservations/(?P<rid>[^/]+)", self._cancel_reservation),
         ]
 
     @staticmethod
@@ -296,6 +314,17 @@ class FakeStack:
     def _list_devices(self, query, **_):
         return self._page(list(self.devices.values()), query)
 
+    def _get_device(self, did, **_):
+        if did not in self.devices:
+            return httpx.Response(404, json={"detail": "Device not found"})
+        return httpx.Response(200, json=self.devices[did])
+
+    def _replace_driver_file(self, did, **_):
+        driver = next((d for d in self.drivers.values() if d["id"] == did), None)
+        if driver is None:
+            return httpx.Response(404, json={"detail": "Driver not found"})
+        return httpx.Response(200, json=driver)
+
     def _list_ports(self, did, **_):
         return httpx.Response(200, json=[{"name": n} for n in self.ports[did]])
 
@@ -313,8 +342,18 @@ class FakeStack:
         return httpx.Response(201, json={"id": group["id"], "name": body["name"]})
 
     def _list_device_groups(self, query, **_):
-        items = [{"id": g["id"], "name": n} for n, g in self.device_groups.items()]
+        items = [
+            {"id": g["id"], "name": n, "device_count": len(g["devices"])}
+            for n, g in self.device_groups.items()
+        ]
         return self._page(items, query)
+
+    def _get_device_group(self, gid, **_):
+        group = self._group_by_id(self.device_groups, gid)
+        if group is None:
+            return httpx.Response(404, json={"detail": "Device group not found"})
+        devices = [{"device_id": d} for d in sorted(group["devices"])]
+        return httpx.Response(200, json={"id": gid, "devices": devices})
 
     def _group_devices(self, body, gid, **_):
         group = self._group_by_id(self.device_groups, gid)
@@ -351,9 +390,21 @@ class FakeStack:
         ]
         return self._page(items, query)
 
+    def device_group_names(self, device_id: str) -> set[str]:
+        """The device groups the fake holds `device_id` in."""
+        return {n for n, g in self.device_groups.items() if device_id in g["devices"]}
+
     def _connection_refusal(self, row: dict) -> str | None:
         if row["device_a_id"] == row["device_b_id"] and row["port_a"] == row["port_b"]:
             return "Cannot connect a port to itself"
+        if self.enforce_device_group_boundaries:
+            a = self.device_group_names(row["device_a_id"])
+            b = self.device_group_names(row["device_b_id"])
+            if a and b and a.isdisjoint(b):
+                return (
+                    "Devices belong to different device groups and share none; "
+                    "cross-group cabling is disabled."
+                )
         if self.refuse_row is not None:
             return self.refuse_row(row)
         return None
@@ -402,6 +453,32 @@ class FakeStack:
     def _save_topology(self, body, tid, **_):
         self.topologies[tid].update(body)
         return httpx.Response(200, json=self.topologies[tid])
+
+    # -- reservations (the FRR demo's) ------------------------------------------------
+
+    def _list_reservations(self, query, **_):
+        return self._page(list(self.reservations.values()), query)
+
+    def _create_reservation(self, body, **_):
+        reservation = {
+            "id": self._id(),
+            "status": "ACTIVE",
+            "device_ids": body["device_ids"],
+            "topology_id": body.get("topology_id"),
+        }
+        self.reservations[reservation["id"]] = reservation
+        return httpx.Response(201, json=reservation)
+
+    def _get_reservation(self, rid, **_):
+        if rid not in self.reservations:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        return httpx.Response(200, json=self.reservations[rid])
+
+    def _cancel_reservation(self, rid, **_):
+        if rid not in self.reservations:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        self.reservations[rid]["status"] = "CANCELLED"
+        return httpx.Response(204)
 
     # -- the seeded population, ids replaced by names ---------------------------------
 

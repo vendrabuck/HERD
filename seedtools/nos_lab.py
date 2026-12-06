@@ -6,7 +6,7 @@ import os
 
 import httpx
 
-from .cabling import ensure_connection
+from .cabling import CREATED, EXISTED, ensure_connection
 from .catalog import PORT_SECTIONS, SECTIONS
 from .client import REPO_ROOT
 from .drivers import _make_driver_zip_from_dir, get_or_create_driver
@@ -159,9 +159,14 @@ def _seed_nos_lab_connection(
     client: httpx.Client, dut_id: str, switch_id: str, switch_port: str
 ) -> None:
     """Cable dut_id:eth1 to switch_id:switch_port. Idempotent: creates it only
-    when this connection is absent (ensure_connection); a failed request raises
+    when this connection is absent and the stack's rules allow it
+    (ensure_connection; one they refuse prints a WARNING); a failed request raises
     SeedRequestError (issue #1753)."""
-    if ensure_connection(client, dut_id, "eth1", switch_id, switch_port):
-        print(f"  Created NOS lab cabling: {dut_id}:eth1 -- {switch_id}:{switch_port}")
+    cable = f"{dut_id}:eth1 -- {switch_id}:{switch_port}"
+    outcome = ensure_connection(client, dut_id, "eth1", switch_id, switch_port)
+    if outcome == CREATED:
+        print(f"  Created NOS lab cabling: {cable}")
+    elif outcome == EXISTED:
+        print(f"  Exists NOS lab cabling: {cable}")
     else:
-        print(f"  Exists NOS lab cabling: {dut_id}:eth1 -- {switch_id}:{switch_port}")
+        print(f"  WARNING: NOS lab cabling {cable} not sent: {outcome}")

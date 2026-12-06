@@ -10,7 +10,8 @@ tests compare what two runs CREATED, not the order they created it in:
   1,441 L2 connections the one-request-per-row seed created, 60 topologies, the
   five groups and their memberships);
 - the user pool's width does not change it (one worker is the serial path);
-- a second run changes nothing;
+- a second run changes nothing, and prints the same `Done.` line, whose counts
+  are the confirmed ones;
 - a run stopped part way and run again ends with the clean run's population;
 - a failed user creation fails the run, naming the route and the status, and
   leaves no seed thread running;
@@ -23,9 +24,11 @@ tests compare what two runs CREATED, not the order they created it in:
 
 One clean run (the module-scoped `seeded`) is shared by every test that only
 reads what it did (the state comparison check changes one row in place and puts
-it back); the second-run test runs the seed again on `seeded.stack.clone()`, and
-a test that needs a run of its own (a failure part way, one user worker) builds
-its own FakeStack.
+it back); one second run on `seeded.stack.clone()` (the module-scoped `rerun`) is
+shared the same way, and a test that needs a run of its own (a failure part way,
+one user worker) builds its own FakeStack. The fake refuses a connection whose
+devices are in device groups that share none, as cabling does by default, so
+every run here is judged against that rule too.
 
 The fake answers in microseconds, so nothing here measures the real seed's speed;
 the nightly's seed step log does (docs/specs/TESTING.md). Nor does the fake model
@@ -132,10 +135,45 @@ def test_the_user_pool_width_does_not_change_the_population(monkeypatch, clean_s
     assert stack.state() == clean_state
 
 
-def test_a_second_run_changes_nothing(seeded):
-    stack = seeded.stack.clone()
-    assert stack.state() == seeded.state
-    cli.run_full(stack.client())
+class Rerun:
+    """A second run on a copy of the clean run's population."""
+
+    def __init__(self, seeded: Seeded) -> None:
+        self.stack = seeded.stack.clone()
+        self.state_before = self.stack.state()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.run_full(self.stack.client())
+        self.output = out.getvalue()
+
+
+@pytest.fixture(scope="module")
+def rerun(seeded) -> Rerun:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pool, "_sleep", lambda seconds: None)
+        return Rerun(seeded)
+
+
+def _done_line(output: str) -> str:
+    (line,) = [line for line in output.splitlines() if line.startswith("Done.")]
+    return line
+
+
+def test_done_prints_the_confirmed_counts_and_a_rerun_prints_the_same(seeded, rerun):
+    """The counts are the ones the phases confirmed, which corrects three the seed
+    used to print from its constants: 5 drivers, and 32 L2 switches (30 edges and
+    2 hubs) with 48 ports each."""
+    done = _done_line(seeded.output)
+    assert done.startswith("Done. 1050 users, 5 drivers, ")
+    assert "1000 DUT devices + 29 L1 + 32 L2 switches" in done
+    assert "7424 L1 ports + 1536 L2 ports, 6936 connections" in done
+    assert _done_line(rerun.output) == done
+    assert "Not created:" not in seeded.output + rerun.output
+
+
+def test_a_second_run_changes_nothing(seeded, rerun):
+    stack = rerun.stack
+    assert rerun.state_before == seeded.state
     assert stack.state() == seeded.state
     role_writes = [p for m, p in stack.requests if m == "PUT" and p.endswith("/role")]
     # register_acl_user writes scadmin's role on every run, as it always has; no
