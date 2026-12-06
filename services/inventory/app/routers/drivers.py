@@ -1,6 +1,7 @@
 import logging
 import uuid
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
@@ -25,24 +26,37 @@ from app.services.driver_service import (
     update_driver,
 )
 from app.services.published_schema import published_schema_for_driver
+from app.storage import FILE_NAME_MAX_BYTES
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["drivers"])
 
-# The 422 detail of an uploaded driver's file name longer than its column (INV-DRV-25).
+# The 422 details of an uploaded driver's file name longer than its column holds, in
+# characters, and longer than the object store's file name component holds, in UTF-8
+# bytes (INV-DRV-25).
 FILENAME_TOO_LONG_DETAIL = f"Invalid file name: at most {FILENAME_MAX_LENGTH} characters"
+FILENAME_TOO_MANY_BYTES_DETAIL = (
+    f"Invalid file name: at most {FILE_NAME_MAX_BYTES} bytes in UTF-8, "
+    "the most the driver store holds in a file name"
+)
 
 
 def _bounded_filename(file: UploadFile) -> str:
-    """The upload's file name, or the 422 when it is longer than
-    `driver_packages.filename` holds (#1803). PostgreSQL refuses a longer value at the
-    commit (SQLSTATE 22001), after the archive is already stored; refused here, before
-    the archive is read, nothing is stored or written. The name's other rules are
-    `_validate_filename`'s."""
+    """The upload's file name, or the 422 when it is longer than either judge of it
+    holds (#1803): `driver_packages.filename`, which PostgreSQL holds to
+    `FILENAME_MAX_LENGTH` characters (SQLSTATE 22001 at the commit, after the archive
+    is already stored), and the object store, whose key ends in the file name and
+    which holds that component to `FILE_NAME_MAX_BYTES` UTF-8 bytes (local storage's
+    write fails with OSError 36 past it). The column is checked first, so a name past
+    both gets its text; since a character is at least one byte, the byte bound is the
+    tighter of the two. Refused here, before the archive is read, nothing is stored
+    or written. The name's other rules are `_validate_filename`'s."""
     filename = file.filename or "driver.zip"
     if len(filename) > FILENAME_MAX_LENGTH:
         raise HTTPException(status_code=422, detail=FILENAME_TOO_LONG_DETAIL)
+    if len(filename.encode("utf-8")) > FILE_NAME_MAX_BYTES:
+        raise HTTPException(status_code=422, detail=FILENAME_TOO_MANY_BYTES_DETAIL)
     return filename
 
 
@@ -192,6 +206,18 @@ async def replace_driver_file_endpoint(
     return package
 
 
+def _attachment(filename: str) -> str:
+    """The `Content-Disposition` of a package download, as Starlette's `FileResponse`
+    builds it: `attachment; filename="<name>"` for a name that URL quoting leaves as
+    it is, else `attachment; filename*=utf-8''<percent-encoded UTF-8>` (RFC 6266). A
+    header is sent in latin-1, so a name with any other character, which an upload
+    takes (INV-DRV-25), used to make both download routes answer 500."""
+    quoted = quote(filename)
+    if quoted != filename:
+        return f"attachment; filename*=utf-8''{quoted}"
+    return f'attachment; filename="{filename}"'
+
+
 @router.get("/drivers/{driver_id}/download")
 async def download_driver_file(
     driver_id: uuid.UUID,
@@ -204,7 +230,7 @@ async def download_driver_file(
     return Response(
         content=data,
         media_type=content_type,
-        headers={"Content-Disposition": f'attachment; filename="{package.filename}"'},
+        headers={"Content-Disposition": _attachment(package.filename)},
     )
 
 
@@ -222,7 +248,7 @@ async def download_driver_file_internal(
     return Response(
         content=data,
         media_type=content_type,
-        headers={"Content-Disposition": f'attachment; filename="{package.filename}"'},
+        headers={"Content-Disposition": _attachment(package.filename)},
     )
 
 

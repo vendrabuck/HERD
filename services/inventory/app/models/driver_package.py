@@ -23,8 +23,11 @@ VALID_CONNECTION_TYPES = {ct.value for ct in ConnectionType}
 
 # The widths of the columns a driver upload writes its name and file name to; the
 # request bounds each by its column before anything is stored (INV-DRV-25, #1803).
-# The file name is also stored as `<driver id>/<file name>` in `storage_key`, which
-# holds 37 characters more than any file name `filename` takes.
+# The file name is also the last component of `storage_key`, `<driver id>/<file name>`
+# after an upload and `<driver id>/<32 hex>/<file name>` after a file replace (#1811),
+# at most 70 characters longer than the file name, so `storage_key` holds the key of
+# any file name `filename` takes (255 + 70 <= 512); the object store
+# holds the file name to fewer bytes still (`app.storage.FILE_NAME_MAX_BYTES`).
 NAME_MAX_LENGTH = 255
 FILENAME_MAX_LENGTH = 255
 STORAGE_KEY_MAX_LENGTH = 512

@@ -55,8 +55,8 @@ _FILE = (FILE, "its content is parsed by the import; its file name is never stor
 _DRIVER_FILE = (
     OWN_RULE,
     "file name: driver_packages.filename and storage_key, _validate_filename refuses a "
-    "NUL (INV-DRV-3) and the router one longer than its column (INV-DRV-25); content: "
-    "the stored archive",
+    "NUL (INV-DRV-3) and the router one longer than its column in characters or than "
+    "the object store's file name in bytes (INV-DRV-25); content: the stored archive",
 )
 
 
@@ -386,11 +386,30 @@ async def test_a_driver_file_name_one_past_its_column_is_a_422_and_stores_nothin
         assert (await session.execute(select(DriverPackage))).scalars().all() == []
 
 
-async def test_a_driver_whose_name_and_file_name_are_at_their_column_lengths_is_stored(
-    client, session_factory, storage
+@pytest.fixture
+def local_store(tmp_path):
+    """The real local object store, in a temporary directory."""
+    from app import storage as store
+
+    store._backend, store._local_path = "local", tmp_path
+    yield tmp_path
+    store._backend, store._local_path = "none", None
+
+
+def _stored_files(root) -> list[str]:
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+async def test_a_driver_whose_name_is_at_its_column_length_is_stored_and_replaced(
+    client, session_factory, local_store
 ):
+    """The name at its column's width in four-byte characters, and a file name at the
+    most bytes the store holds (INV-DRV-25), through upload and file replace on the
+    real local store."""
+    from app.storage import FILE_NAME_MAX_BYTES
+
     name = "\U0001d11e" * column_length(DriverPackage.name)
-    filename = _zip_named(column_length(DriverPackage.filename))
+    filename = _zip_named(FILE_NAME_MAX_BYTES)
     created = await client.post(
         "/drivers",
         data={"name": name, "connection_type": "Hypervisor"},
@@ -405,13 +424,18 @@ async def test_a_driver_whose_name_and_file_name_are_at_their_column_lengths_is_
     async with session_factory() as session:
         stored = (await session.execute(select(DriverPackage))).scalars().one()
     assert (stored.name, stored.filename) == (name, filename)
-    assert stored.storage_key == f"{stored.id}/{filename}"
+    assert _stored_files(local_store) == [stored.storage_key]
+    assert (local_store / stored.storage_key).read_bytes() == b"PK\x03\x04x"
 
 
 def test_the_file_name_bound_leaves_room_for_the_storage_key():
-    # storage_key is `<driver id>/<file name>`: the file name's bound keeps it within
-    # its own column too.
-    prefix = len(f"{uuid.uuid4()}/")
-    assert column_length(DriverPackage.filename) + prefix <= column_length(
-        DriverPackage.storage_key
-    )
+    """storage_key is `<driver id>/<file name>` after an upload and `<driver id>/<32
+    hex>/<file name>` after a file replace (issue #1811): a file name at its column's
+    width keeps either key within the key's own column."""
+    from app.services.driver_service import replacement_storage_key
+
+    driver_id = uuid.uuid4()
+    filename = "f" * column_length(DriverPackage.filename)
+    longest = replacement_storage_key(driver_id, filename)
+    assert longest.endswith(f"/{filename}") and len(longest) > len(f"{driver_id}/{filename}")
+    assert len(longest) <= column_length(DriverPackage.storage_key)

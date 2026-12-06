@@ -180,6 +180,31 @@ def _resolve_local(key: str) -> Path:
     return candidate
 
 
+# The random part of a local write's temporary name, in bytes (twice as many hex digits).
+_TEMPORARY_TOKEN_BYTES = 8
+
+
+def _temporary_name(name: str) -> str:
+    """The name ``_write_local_atomically`` writes a file called ``name`` under first:
+    ``.<name>.<16 hex>.tmp``, in the same directory."""
+    return f".{name}.{secrets.token_hex(_TEMPORARY_TOKEN_BYTES)}.tmp"
+
+
+# The most bytes one path component (a file or directory name) holds on the file
+# systems local storage is meant for: NAME_MAX, 255 on ext4, xfs, btrfs, tmpfs, and
+# overlayfs. A longer name fails the write with OSError (errno 36, ENAMETOOLONG).
+PATH_COMPONENT_MAX_BYTES = 255
+
+# The most UTF-8 bytes the file name of a stored object (its key's last component, the
+# driver package's file name) may hold so that local storage can write it: the
+# component limit less what the temporary name adds around it (issue #1803,
+# INV-DRV-25). The upload and the file replace refuse a longer file name with a 422
+# before anything is stored. MinIO holds each `/`-separated segment of an object name
+# to 255 bytes and the whole name to 1024, so every name within this bound fits there
+# too; the bound is the same whichever store is configured.
+FILE_NAME_MAX_BYTES = PATH_COMPONENT_MAX_BYTES - len(_temporary_name("").encode())
+
+
 def _write_local_atomically(dest: Path, data: bytes) -> None:
     """Write ``data`` to ``dest`` so a reader sees the old file or the new one, whole.
 
@@ -199,7 +224,7 @@ def _write_local_atomically(dest: Path, data: bytes) -> None:
     umask applies as it did to ``Path.write_bytes``. On any failure the temporary
     file is removed and ``dest`` is left as it was.
     """
-    tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.tmp")
+    tmp = dest.with_name(_temporary_name(dest.name))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(fd, "wb") as fh:

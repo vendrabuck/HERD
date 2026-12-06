@@ -1117,9 +1117,14 @@ download, delete); routes under `/drivers`. The package format is in
   Enforced in: `services/inventory/app/routers/drivers.py` (`get_drivers`, `get_driver_by_id`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_user_can_list_drivers`, `test_user_can_get_driver`)
 - **INV-DRV-2.** Download returns the stored archive bytes; execution downloads through
-  the internal route. \
-  Enforced in: `services/inventory/app/routers/drivers.py` (`download_driver_file`, `download_driver_file_internal`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_download_driver`, `test_internal_download_driver`, `test_internal_download_driver_bad_token`)
+  the internal route. Both name the package's file name in `Content-Disposition` as
+  Starlette's `FileResponse` does: `attachment; filename="<name>"` when URL quoting
+  leaves the name as it is, else `attachment; filename*=utf-8''<percent-encoded UTF-8>`
+  (RFC 6266), so a file name with a character outside latin-1, which an upload takes,
+  downloads; before issue #1803 such a header could not be encoded and both routes
+  answered 500. \
+  Enforced in: `services/inventory/app/routers/drivers.py` (`download_driver_file`, `download_driver_file_internal`, `_attachment`) \
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_download_driver`, `test_internal_download_driver`, `test_internal_download_driver_bad_token`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_both_download_routes_name_any_stored_file_name_in_their_header`)
 - **INV-DRV-17.** Any signed-in user may download a package (recorded in
   [ROLES.md](../ROLES.md), Driver Management); the answer is an attachment named after
   the package's file name, with content type `application/zip` for a `.zip` name and
@@ -1215,19 +1220,33 @@ download, delete); routes under `/drivers`. The package format is in
   Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`); `services/inventory/app/routers/drivers.py` (`update_driver_metadata`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_update_driver_metadata`, `test_update_driver_connection_type`, `test_update_driver_duplicate_name`, `test_update_driver_explicit_null_description_clears_it`, `test_update_driver_omitted_description_is_kept`); `services/inventory/tests/test_driver_service_unit.py` (`test_update_driver_invalid_connection_type`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
 - **INV-DRV-25.** A driver's `name` is at most 255 characters on an upload (a form
-  field) and on a metadata update, and an uploaded file name is at most 255 on an
-  upload and on a file replacement: the name is written to `driver_packages.name` and
-  the file name to `filename` (both `varchar(255)`) and, as `<driver id>/<file name>`,
-  to `storage_key` (`varchar(512)`, which holds 37 characters more than any file name
-  taken), and PostgreSQL holds each to its width (SQLSTATE 22001). A longer name
-  answers 422 with one item `{"type": "string_too_long", "loc": ["body", "name"],
-  "msg": "String should have at most 255 characters"}`, and a longer file name 422
-  `Invalid file name: at most 255 characters`, checked before the archive is read, so
-  nothing is stored, written, or replaced; before issue #1803 such an upload stored the
-  archive, met the refusal at the commit, and answered 500 with the archive left in the
-  store. A value of exactly 255 characters is taken. \
-  Enforced in: `services/inventory/app/routers/drivers.py` (`create_new_driver`, `replace_driver_file_endpoint`, `_bounded_filename`, `FILENAME_TOO_LONG_DETAIL`); `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/models/driver_package.py` (`NAME_MAX_LENGTH`, `FILENAME_MAX_LENGTH`, `STORAGE_KEY_MAX_LENGTH`); `services/common/herd_common/column_text.py` (`column_text`, `written_to`, `classification_problems`) \
-  Pinned by: `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_driver_update_name_at_its_column_length_passes_and_one_more_is_refused`, `test_a_driver_upload_whose_name_is_one_past_its_column_is_a_422_and_stores_nothing`, `test_a_driver_rename_one_past_its_column_is_a_422`, `test_a_driver_file_name_one_past_its_column_is_a_422_and_stores_nothing`, `test_a_driver_whose_name_and_file_name_are_at_their_column_lengths_is_stored`, `test_the_file_name_bound_leaves_room_for_the_storage_key`); `services/inventory/tests/test_driver_bounds_live_pg.py` (`test_a_driver_name_or_file_name_one_past_its_column_is_a_422_with_no_statement`, `test_postgres_takes_a_package_at_the_column_length_and_refuses_one_more`)
+  field) and on a metadata update: it is written to `driver_packages.name`
+  (`varchar(255)`), which PostgreSQL holds to its width (SQLSTATE 22001). A longer
+  name answers 422 with one item `{"type": "string_too_long", "loc": ["body", "name"],
+  "msg": "String should have at most 255 characters"}`; a name of exactly 255
+  characters is taken. An uploaded file name, on an upload and on a file replacement,
+  has two judges, and the router checks each before the archive is read, so nothing is
+  stored, written, or replaced on a refusal. The column: it is written to `filename`
+  (`varchar(255)`), and a longer one answers 422 `Invalid file name: at most 255
+  characters`. The store: it is the last component of the archive's storage key
+  (`<driver id>/<file name>`, or `<driver id>/<32 hex>/<file name>` after a replace,
+  INV-DRV-12), and local storage first writes it as `.<file name>.<16 hex>.tmp` in a
+  directory whose names hold 255 bytes, so a file name of more than 233 bytes in UTF-8
+  answers 422 `Invalid file name: at most 233 bytes in UTF-8, the most the driver
+  store holds in a file name`; the 233 is `app.storage.FILE_NAME_MAX_BYTES`, the
+  component limit less the temporary name's own 22 bytes. MinIO holds each
+  `/`-separated segment of an object name to 255 bytes and the whole name to 1024
+  (its documented thresholds), so every file name within the bound fits there too;
+  the bound is the same whichever store is configured. A character is at least one
+  byte, so the byte bound is the tighter: the character check answers only a name
+  past both. A file name of exactly 233 bytes, ASCII or multi-byte, is stored,
+  replaced, and downloads. The key fits `storage_key` (`varchar(512)`): it is at most
+  70 characters longer than the file name. Before issue #1803 a name or file name
+  longer than its column stored the archive, met the refusal at the commit, and
+  answered 500 with the archive left in the store, and a file name of 234 to 255 bytes
+  answered 500 from the local write. \
+  Enforced in: `services/inventory/app/routers/drivers.py` (`create_new_driver`, `replace_driver_file_endpoint`, `_bounded_filename`, `FILENAME_TOO_LONG_DETAIL`, `FILENAME_TOO_MANY_BYTES_DETAIL`); `services/inventory/app/storage.py` (`FILE_NAME_MAX_BYTES`, `PATH_COMPONENT_MAX_BYTES`, `_temporary_name`); `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/models/driver_package.py` (`NAME_MAX_LENGTH`, `FILENAME_MAX_LENGTH`, `STORAGE_KEY_MAX_LENGTH`); `services/common/herd_common/column_text.py` (`column_text`, `written_to`, `classification_problems`) \
+  Pinned by: `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_driver_update_name_at_its_column_length_passes_and_one_more_is_refused`, `test_a_driver_upload_whose_name_is_one_past_its_column_is_a_422_and_stores_nothing`, `test_a_driver_rename_one_past_its_column_is_a_422`, `test_a_driver_file_name_one_past_its_column_is_a_422_and_stores_nothing`, `test_a_driver_whose_name_is_at_its_column_length_is_stored_and_replaced`, `test_the_file_name_bound_leaves_room_for_the_storage_key`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_the_file_name_bound_is_the_component_limit_less_the_temporary_name`, `test_a_file_name_at_the_bound_is_uploaded_and_replaced_and_downloads`, `test_a_file_name_one_byte_past_the_bound_is_refused_alike_by_upload_and_replace`); `services/inventory/tests/test_driver_bounds_live_pg.py` (`test_a_driver_name_or_file_name_one_past_its_column_is_a_422_with_no_statement`, `test_postgres_takes_a_package_at_the_column_length_and_refuses_one_more`)
 - **INV-DRV-24.** An upload leaves the package's `modified_by` null; a metadata update
   records the caller's id as `modified_by`, and an update that changes a stored value
   advances `updated_at`. \
@@ -1246,9 +1265,8 @@ download, delete); routes under `/drivers`. The package format is in
   `<driver id>/<32 random hex digits>/<file name>` (issue #1811), so it never
   overwrites the archive the row names, even under the same file name or the same
   bytes; its last path component is the file name alone, as an upload's is, so a file
-  name an upload can store a replace can store too (on local storage with a 255-byte
-  name limit, at most 233 bytes, since the atomic write's temporary name adds 22), and
-  one an upload cannot store is refused by both with the same 500. Then one UPDATE
+  name an upload can store a replace can store too, and one longer than the store
+  holds is refused by both with the same 422 (INV-DRV-25). Then one UPDATE
   writes every column the replace owns (key, file name, size, SHA256, uploader, and
   both capability flags) only while the row still has the key this request read: a
   compare-and-swap, with no row lock held over the upload. When it matches no row,
@@ -1274,7 +1292,7 @@ download, delete); routes under `/drivers`. The package format is in
   the row just before a replacement committed can find the old archive already
   deleted and answer 500; a retry reads the new row. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`replace_driver_file`, `replacement_storage_key`, `DRIVER_FILE_CHANGED_DETAIL`, `_remove_archive`, `_log_kept_archives`); `services/inventory/app/storage.py` (`delete_object`, `_remove_own_directory`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_replace_driver_file`); `services/inventory/tests/test_driver_service_unit.py` (`test_replace_driver_file_success`, `test_replace_driver_file_swallows_delete_error_for_old_key`); `tests/integration/test_driver_flow.py` (`test_replace_driver_file_updates_sha256`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_replace_moves_the_row_to_a_new_key_and_removes_the_old_archive`, `test_the_old_archive_is_still_stored_when_the_replace_commits`, `test_every_replace_stores_under_a_fresh_key_even_for_the_same_bytes`, `test_a_refused_replace_leaves_the_row_on_its_archive_and_removes_the_new_one`, `test_a_replace_commit_of_unknown_outcome_keeps_both_archives_and_logs`, `test_each_replace_removes_the_archive_the_previous_one_stored`, `test_an_old_archive_that_cannot_be_removed_after_a_replace_is_logged_by_class_only`, `test_a_new_archive_that_cannot_be_removed_after_a_refused_replace_is_logged`, `test_a_file_name_an_upload_stores_is_replaced_under_the_same_name`, `test_a_file_name_one_byte_past_the_bound_is_refused_alike_by_upload_and_replace`, `test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_replace_overlapping_a_delete_answers_404_and_stores_nothing`); `services/inventory/tests/test_driver_archive_races_live_pg.py` (`test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_replace_that_read_the_row_before_a_delete_answers_404_and_stores_nothing`); `services/inventory/tests/test_driver_storage_offload.py` (`test_file_replace_parses_stores_and_deletes_off_the_event_loop`)
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_replace_driver_file`); `services/inventory/tests/test_driver_service_unit.py` (`test_replace_driver_file_success`, `test_replace_driver_file_swallows_delete_error_for_old_key`); `tests/integration/test_driver_flow.py` (`test_replace_driver_file_updates_sha256`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_replace_moves_the_row_to_a_new_key_and_removes_the_old_archive`, `test_the_old_archive_is_still_stored_when_the_replace_commits`, `test_every_replace_stores_under_a_fresh_key_even_for_the_same_bytes`, `test_a_refused_replace_leaves_the_row_on_its_archive_and_removes_the_new_one`, `test_a_replace_commit_of_unknown_outcome_keeps_both_archives_and_logs`, `test_each_replace_removes_the_archive_the_previous_one_stored`, `test_an_old_archive_that_cannot_be_removed_after_a_replace_is_logged_by_class_only`, `test_a_new_archive_that_cannot_be_removed_after_a_refused_replace_is_logged`, `test_a_file_name_at_the_bound_is_uploaded_and_replaced_and_downloads`, `test_a_file_name_one_byte_past_the_bound_is_refused_alike_by_upload_and_replace`, `test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_replace_overlapping_a_delete_answers_404_and_stores_nothing`); `services/inventory/tests/test_driver_archive_races_live_pg.py` (`test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_replace_that_read_the_row_before_a_delete_answers_404_and_stores_nothing`); `services/inventory/tests/test_driver_storage_offload.py` (`test_file_replace_parses_stores_and_deletes_off_the_event_loop`)
 - **INV-DRV-13.** A package any template references cannot be deleted (409
   `Cannot delete driver: templates still reference it`). Otherwise one DELETE removes
   the row and returns the key it held at that moment, the commit follows, and only
@@ -2164,7 +2182,7 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `Dynamic templates require a Hypervisor-type driver` or `Device templates cannot use a Hypervisor-type driver` | template driver of the wrong connection type, on create or update | INV-TPL-13, INV-TPL-16 |
 | 422 | `Device templates must have a driver`, `Dynamic templates must have a driver`, `Dynamic templates must have a hypervisor`, `hypervisor_id is only valid on dynamic templates`, `driver_id is only valid on device or dynamic templates` | a template update whose merged driver or hypervisor breaks the create-time rules | INV-TPL-16 |
 | 422 | `Referenced hypervisor or driver does not exist` | template create or update with an unknown driver or hypervisor id | INV-TPL-14 |
-| 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `Invalid file name: a NUL character is not allowed`, `Invalid file name: at most 255 characters`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10, INV-DRV-25 |
+| 422 | `Invalid file type: must be one of ...`, `Invalid file name: path separators and traversal segments are not allowed`, `Invalid file name: a NUL character is not allowed`, `Invalid file name: at most 255 characters`, `Invalid file name: at most 233 bytes in UTF-8, the most the driver store holds in a file name`, `File too large: max <N> bytes`, `Invalid connection_type: must be one of ...` | driver upload, replace, or metadata update | INV-DRV-3, INV-DRV-4, INV-DRV-5, INV-DRV-10, INV-DRV-25 |
 | 422 | `driver_metadata.json is larger than 1048576 bytes; nothing was stored`, `Driver package has a tar header record over 1048576 bytes (a pax extended header or GNU long name); nothing was stored` | driver upload or file replace whose metadata entry or tar header record is over 1 MiB | INV-DRV-7 |
 | 422 | `Secret does not exist` | hypervisor with an unknown secret | INV-HYP-3, INV-HYP-6 |
 | 422 | `Secret is managed by a service and cannot be used as a hypervisor credential` | hypervisor with a secret a service manages, or an update that changes the endpoint or the type of a hypervisor whose stored secret a service manages | INV-HYP-17, INV-HYP-6 |
