@@ -17,10 +17,9 @@ from app.routers.grants import bearer_scheme, get_current_user_payload, require_
 from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.column_text import (
     FIXED_SET,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     TEXT_COLUMN,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -90,7 +89,4 @@ async def admin_client():
 async def test_a_filter_holding_a_nul_is_a_422_naming_it(admin_client, text, path, params, name):
     sent = {key: (text if value == "{text}" else value) for key, value in params.items()}
     resp = await admin_client.get(path, params=sent)
-    assert resp.status_code == 422, resp.text
-    assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
-        (NUL_TEXT_TYPE, ["query", name], NUL_TEXT_MESSAGE)
-    ]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("query", name))

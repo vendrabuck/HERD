@@ -19,10 +19,9 @@ from app.models.webhook import WebhookSubscription
 from herd_common.column_text import (
     ENCRYPTED_OR_HASHED,
     FIXED_SET,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     TEXT_COLUMN,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -86,11 +85,6 @@ async def client(session_factory):
     app.dependency_overrides.clear()
 
 
-def _nul_items(resp) -> list[tuple]:
-    assert resp.status_code == 422, resp.text
-    return [(e["type"], tuple(e["loc"]), e["msg"]) for e in resp.json()["detail"]]
-
-
 NUL_TEXT = ["\x00", "a\x00", "\x00a"]
 
 
@@ -109,7 +103,7 @@ async def test_a_webhook_with_a_nul_is_a_422_that_stores_no_row_and_no_key(
     resp = await client.post(
         "/webhooks", json={"event_types": ["reservation.created"], **body(text)}, headers=_auth()
     )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ("body", field), NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", field))
     async with session_factory() as session:
         assert (await session.execute(select(WebhookSubscription))).scalars().all() == []
     # Refused before the route runs: no signing key was stored, so none is left.
@@ -146,4 +140,4 @@ async def test_a_v1_reservation_with_a_nul_purpose_is_a_422_before_any_forward(c
         },
         headers=_auth("user"),
     )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ("body", "purpose"), NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "purpose"))

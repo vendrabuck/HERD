@@ -854,19 +854,19 @@ describe("WebhooksPage register form mirrors the server (INTEG-UI-7)", () => {
   ])("%s is sent, and the server's refusal reaches the admin", async (name, text) => {
     // A case the form sends and the server refuses (webhookFormCases.json): the form
     // stays as lax as it is, and the server's own answer is shown.
-    const lone = formCases.cases.find((c) => c.case === name) as {
+    const refused = formCases.cases.find((c) => c.case === name) as {
       form: { target_url: string };
       body: unknown;
       server_answer: { status: number; body: { detail: { loc: string[]; msg: string }[] } };
     };
-    registerAnswer = () => HttpResponse.json(lone.server_answer.body, { status: lone.server_answer.status });
+    registerAnswer = () => HttpResponse.json(refused.server_answer.body, { status: refused.server_answer.status });
     renderPage();
     const dialog = await openRegister();
-    fillForm(dialog, { url: lone.form.target_url, events: ["reservation.created"] });
+    fillForm(dialog, { url: refused.form.target_url, events: ["reservation.created"] });
     fireEvent.click(within(dialog).getByRole("button", { name: "Register" }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
     expect(toastError).toHaveBeenCalledTimes(1);
-    expect(posts).toEqual([lone.body]);
+    expect(posts).toEqual([refused.body]);
     expect(screen.getByRole("dialog", { name: "Register webhook" })).toBeInTheDocument();
   });
 

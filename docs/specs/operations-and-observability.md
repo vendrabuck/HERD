@@ -913,7 +913,7 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   Pinned by: `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`Retry loads the saved values, not the schema defaults`, `ConfigPage: settings answered with HTML show the alert and no Save`, `keeps the record on screen and says the refresh failed, with Retry`)
 - **OPS-CONFIG-35.** A save through `PUT /settings`, and the first-boot bootstrap, judge
   `AUTH_METHOD` and the twelve `OIDC_*` settings as auth does (ADR 0016 phase 6, issue
-  #37), through a standard-library copy, `app/oidc_rules.py`, on the value auth would
+  #37), through a copy, `app/oidc_rules.py`, on the value auth would
   run with once the file outranks the environment: the saved value, unless it is
   missing, `null`, or a string of white space only, which auth's config loader treats as
   unset, then the config service's own environment value, empty included (compose passes

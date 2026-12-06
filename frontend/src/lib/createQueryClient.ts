@@ -69,10 +69,7 @@ export function shareUnchangedOwnEntries(previous: unknown, next: unknown, depth
   const nextKeys: PropertyKey[] = array ? [] : Object.keys(curr);
   const nextSize = array ? (next as unknown[]).length : nextKeys.length;
   const copy: Record<PropertyKey, unknown> = array ? (new Array(nextSize) as unknown as Record<number, unknown>) : {};
-  // Only `__proto__` needs defining: it is the one accessor on
-  // `Object.prototype`, so it is the one key whose assignment to a fresh `{}`
-  // does not make an own entry. Assigning every other key is the library's
-  // write and costs no more than it does.
+  // Defines `__proto__`, assigns every other key (see the docstring).
   const put = (key: PropertyKey, value: unknown) => {
     if (key === "__proto__") {
       Object.defineProperty(copy, key, { value, writable: true, enumerable: true, configurable: true });
@@ -113,25 +110,15 @@ export function shareUnchangedOwnEntries(previous: unknown, next: unknown, depth
  * (`src/queryClient.ts`) and every test's go through here, so each one shares
  * structure with `shareUnchangedOwnEntries`. A `structuralSharing` the caller
  * passes in the query defaults is replaced, never kept: a client that shares
- * with the library's own function would drop an own `__proto__` entry again.
+ * with the library's own function would drop an own `__proto__` entry.
  * Every other option passes through as given.
  *
- * `src/test/lib/createQueryClient.test.ts` reads every file under `src/` but
- * this one and the test itself as text, comments included, and fails on any
- * of three things:
- * - a construction: the word `new`, then whitespace or `(`, then any dotted
- *   qualifiers, then the whole name `QueryClient` (`new QueryClient(`,
- *   `new QueryClient;`, `new RQ.QueryClient(`, `new (QueryClient)(`);
- * - the word `structuralSharing`;
- * - the whole name `setQueryDefaults` or `setDefaultOptions` right after a
- *   `.`, whatever follows it (`client.setQueryDefaults(`,
- *   `client?.setDefaultOptions(`, `client.setQueryDefaults<Device>(`,
- *   `client.setQueryDefaults.call(`, `const set = client.setDefaultOptions;`).
- *
- * It does not catch an alias of the class (`const C = QueryClient; new C()`),
- * a parenthesized expression that does not start with the name
- * (`new (0, QueryClient)(`), `Reflect.construct`, or a setter reached without
- * a `.` before its name (destructured, or `client["setDefaultOptions"](`).
+ * A source scan in `src/test/lib/createQueryClient.test.ts` fails on a
+ * `QueryClient` constructed, `structuralSharing` named, or `setQueryDefaults`
+ * or `setDefaultOptions` named right after a `.` in any file under `src/` but
+ * this one and the test itself; the scan's patterns, the forms they catch,
+ * and the forms they miss are listed there and in docs/specs/CONVENTIONS.md
+ * (Frontend).
  */
 export function createQueryClient(config: QueryClientConfig = {}): QueryClient {
   return new QueryClient({

@@ -56,15 +56,7 @@ import {
   nodeKeyboardHelp,
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
-import {
-  REACT_FLOW_EDGE_TYPES,
-  REACT_FLOW_NODE_TYPES,
-  withDrawableEdgeFields,
-  withDrawableLabel,
-  withDrawableNodeFields,
-  withDrawableType,
-} from "@/lib/canvasRenderTypes";
-import { canvasRecord, canvasText } from "@/lib/canvasValues";
+import { canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
 import { findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
 import {
@@ -120,7 +112,12 @@ import { RoutingPanel } from "@/components/topology-editor/RoutingPanel";
 import { Modal } from "@/components/ui/Modal";
 import { useCreateTemplateFromTopology } from "@/api/topologyTemplates";
 import apiClient from "@/api/client";
-import { CANVAS_EDGE_TYPES, CANVAS_NODE_TYPES } from "@/components/topology-editor/canvasTypes";
+import {
+  CANVAS_EDGE_TYPES,
+  CANVAS_NODE_TYPES,
+  drawableEdge,
+  drawableNode,
+} from "@/components/topology-editor/canvasTypes";
 import {
   groupEdgesForRender,
   isAnnotationEdge,
@@ -451,18 +448,11 @@ function TopologyEditorInner() {
   // Issue #1066: the fork's server-reported invalid lines are overlaid first,
   // on copies, so a bundle containing one goes red through BundledEdge's
   // any-member rule and the store's edges never carry the reason.
-  // Issue #1784: a stored edge type React Flow would look up as an inherited
-  // object member is handed over as no type (withDrawableType), and a stored
-  // top-level field React Flow's own line cannot draw is left out
-  // (withDrawableEdgeFields).
+  // Issue #1784: each line is handed over in a shape React Flow can draw
+  // (drawableEdge); the store keeps it as stored.
   const { renderEdges, bundleMembers } = useMemo(() => {
     const grouped = groupEdgesForRender(withServerEdgeProblems(edges, serverEdgeProblems), isReadOnly);
-    return {
-      ...grouped,
-      renderEdges: grouped.renderEdges.map((e) =>
-        withDrawableEdgeFields(withDrawableType(e, CANVAS_EDGE_TYPES, REACT_FLOW_EDGE_TYPES)),
-      ),
-    };
+    return { ...grouped, renderEdges: grouped.renderEdges.map(drawableEdge) };
   }, [edges, serverEdgeProblems, isReadOnly]);
 
   // A select or remove EdgeChange targeting a bundle id is expanded into the
@@ -626,25 +616,17 @@ function TopologyEditorInner() {
   // changes), so a drag that moves one node does not hand React Flow a new
   // object for every other node on every frame.
   const [labelledNodeCache] = useState(() => new WeakMap<Node<CanvasNodeData>, Node<CanvasNodeData>>());
-  // Issue #1784: a stored node type React Flow would look up as an inherited
-  // object member is handed over as no type (withDrawableType), a stored
-  // `data.label` React Flow's own node could not draw as the empty label
-  // (withDrawableLabel), and a stored position or other top-level field React
-  // Flow could not use as its default (withDrawableNodeFields).
+  // Issue #1784: each node is handed over in a shape React Flow can draw
+  // (drawableNode); the store keeps it as stored.
   const renderNodes = useMemo(
     () =>
       nodes.map((n) => {
         if (isDeviceNode(n) && blockingRouteProblemNodeIds.has(n.id)) {
-          return withDrawableNodeFields(
-            withDrawableLabel({ ...n, ariaLabel: nodeAccessibleName(n), data: { ...n.data, l3ValidationInvalid: true } }),
-          );
+          return drawableNode({ ...n, ariaLabel: nodeAccessibleName(n), data: { ...n.data, l3ValidationInvalid: true } });
         }
         let labelled = labelledNodeCache.get(n);
         if (!labelled) {
-          labelled = {
-            ...withDrawableNodeFields(withDrawableLabel(withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES))),
-            ariaLabel: nodeAccessibleName(n),
-          };
+          labelled = { ...drawableNode(n), ariaLabel: nodeAccessibleName(n) };
           labelledNodeCache.set(n, labelled);
         }
         return labelled;
@@ -970,14 +952,15 @@ function TopologyEditorInner() {
   // requests from these (count expands into repeated {template_id} items).
   // Issue #1784: a stored canvas can carry a node of this type with `data`
   // null or absent and any JSON value as its template id and count, which
-  // cabling does not judge; one with no template id as text or no count as a number
-  // holds nothing to reserve and is left out (the node draws its count empty).
+  // cabling does not judge; one whose template id is not text or whose count
+  // is not a finite number holds nothing to reserve and is left out (the node
+  // draws its count empty).
   const dynamicPrefill = useMemo(
     () =>
       nodes.filter(isDynamicPlaceholder).flatMap((n) => {
         const data = canvasRecord(n.data);
         const { templateId, count } = data;
-        if (typeof templateId !== "string" || typeof count !== "number" || !Number.isFinite(count)) return [];
+        if (typeof templateId !== "string" || !isFiniteNumber(count)) return [];
         return [{ templateId, count }];
       }),
     [nodes]

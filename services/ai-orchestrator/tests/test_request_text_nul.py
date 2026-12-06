@@ -23,11 +23,10 @@ from herd_common.column_text import (
     FILE,
     JSONB_COLUMN,
     NOT_STORED,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     TEXT_COLUMN,
     THROUGH_A_DRIVER,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -142,10 +141,7 @@ def _commit(field: str, text: str) -> dict:
 )
 async def test_a_request_with_a_nul_is_a_422_naming_the_field(client, text, path, body, field):
     resp = await client.post(path, json=body(text), headers=_headers())
-    assert resp.status_code == 422, resp.text
-    assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
-        (NUL_TEXT_TYPE, ["body", field], NUL_TEXT_MESSAGE)
-    ]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", field))
 
 
 @pytest.mark.parametrize(
@@ -170,7 +166,7 @@ async def test_a_commit_whose_device_config_holds_a_nul_is_a_422_before_any_comm
     body = _commit("purpose", "lab")
     body["devices"] = [{"role": "r1", "device_id": str(uuid.uuid4()), "config": config}]
     resp = await client.post("/commit", json=body, headers=_headers())
-    assert resp.status_code == 422, resp.text
-    assert [(e["type"], e["loc"], e["msg"]) for e in resp.json()["detail"]] == [
-        (NUL_TEXT_TYPE, ["body", "devices", 0, "config"], NUL_TEXT_MESSAGE)
-    ]
+    assert (resp.status_code, resp.json()) == (
+        422,
+        nul_text_refusal("body", "devices", 0, "config"),
+    )

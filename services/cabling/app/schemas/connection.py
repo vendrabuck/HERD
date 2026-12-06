@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime
 
-from app.schemas._types import ColumnText, OptionalUUIDStr, UUIDStr, UUIDStrList
+from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, Field
 
 

@@ -1,5 +1,5 @@
 import { ownValue } from "@/lib/ownValue";
-import { canvasPosition } from "@/lib/canvasValues";
+import { canvasPosition, isFiniteNumber, isRecord } from "@/lib/canvasValues";
 
 // React Flow 13's own node and edge types (`builtinNodeTypes` and
 // `builtinEdgeTypes` in @xyflow/react), which it draws for a type the editor
@@ -15,12 +15,13 @@ export const REACT_FLOW_EDGE_TYPES: readonly string[] = ["default", "straight", 
  * draws as its default node or edge.
  *
  * React Flow looks a type up with `nodeTypes?.[type] || builtinNodeTypes[type]`
- * (the same for edges), so a stored type named like a member every object
- * inherits (`constructor`, `toString`, `__proto__`, ...) found that member and
- * the canvas failed to render; cabling stores any value as a node's or edge's
- * `type`. An ordinary unknown string already fell through to the default, so
- * it draws as before. The store keeps the stored type; only what React Flow
- * is handed changes, so a save writes the canvas back as it was loaded.
+ * (the same for edges), so handed a stored type named like a member every
+ * object inherits (`constructor`, `toString`, `__proto__`, ...) it would find
+ * that member and fail the render; cabling stores any value as a node's or
+ * edge's `type`. Handing over no type gives an ordinary unknown string's
+ * result, React Flow's default. The store keeps the stored type; only what
+ * React Flow is handed changes, so a save writes the canvas back as it was
+ * loaded.
  */
 export function withDrawableType<T extends { type?: unknown }>(
   item: T,
@@ -47,18 +48,10 @@ export function withDrawableType<T extends { type?: unknown }>(
  */
 export function withDrawableLabel<T extends { data?: unknown }>(node: T): T {
   const { data } = node;
-  if (typeof data !== "object" || data === null || Array.isArray(data)) return node;
-  const label: unknown = (data as { label?: unknown }).label;
+  if (!isRecord(data)) return node;
+  const { label } = data;
   if (typeof label !== "object" || label === null) return node;
   return { ...node, data: { ...data, label: "" } };
-}
-
-function isRecord(value: unknown): boolean {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isFiniteNumber(value: unknown): boolean {
-  return typeof value === "number" && Number.isFinite(value);
 }
 
 function isFinitePair(value: unknown): boolean {
@@ -96,16 +89,15 @@ export const EDGE_FIELD_CHECKS: ReadonlyArray<readonly [string, (value: unknown)
 function withoutUnusableFields<T extends object>(
   item: T,
   checks: ReadonlyArray<readonly [string, (value: unknown) => boolean]>,
-  copy: Record<string, unknown> | null,
 ): T {
   const fields = item as Record<string, unknown>;
   const unusable = checks
     .filter(([key, usable]) => fields[key] !== undefined && !usable(fields[key]))
     .map(([key]) => key);
-  if (unusable.length === 0) return (copy ?? item) as T;
+  if (unusable.length === 0) return item;
   // Object.fromEntries defines each entry, so a stored key named like an
   // inherited member stays an own entry of the copy.
-  return Object.fromEntries(Object.entries(copy ?? fields).filter(([key]) => !unusable.includes(key))) as T;
+  return Object.fromEntries(Object.entries(fields).filter(([key]) => !unusable.includes(key))) as T;
 }
 
 /**
@@ -124,10 +116,11 @@ function withoutUnusableFields<T extends object>(
  * every stored value, so a save writes each back as it was loaded.
  */
 export function withDrawableNodeFields<T extends object>(node: T): T {
+  const kept = withoutUnusableFields(node, NODE_FIELD_CHECKS);
   const { position } = node as { position?: unknown };
   const at = canvasPosition(position);
-  const copy = at === position ? null : { ...(node as Record<string, unknown>), position: at };
-  return withoutUnusableFields(node, NODE_FIELD_CHECKS, copy);
+  // A spread defines each own entry, `__proto__` included, as fromEntries does.
+  return at === position ? kept : { ...kept, position: at };
 }
 
 /**
@@ -141,5 +134,5 @@ export function withDrawableNodeFields<T extends object>(node: T): T {
  * keeps every stored value.
  */
 export function withDrawableEdgeFields<T extends object>(edge: T): T {
-  return withoutUnusableFields(edge, EDGE_FIELD_CHECKS, null);
+  return withoutUnusableFields(edge, EDGE_FIELD_CHECKS);
 }
