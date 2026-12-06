@@ -1,5 +1,6 @@
 """The shared types of the four outbox and stream settings refuse every value that
-stops the relay, spins it, or stops a stream from being created (issue #1762).
+stops the relay, runs it without pause, makes every prune pass fail, or stops a stream
+from being created (issue #1762).
 
 `OUTBOX_BATCH_SIZE`, `OUTBOX_RELAY_TICK_SECONDS`, `OUTBOX_RETENTION_SECONDS`, and
 `NATS_STREAM_MAX_AGE_SECONDS` are read by reservations and by execution from the same
@@ -10,16 +11,20 @@ variables, so each is one type in herd_common (`herd_common.outbox`,
 `_ROWS` is the class: one row per type, with the environment text it refuses (the
 values on the wrong side of each bound, NaN and both infinities, text that is not a
 number, and the empty string) and the text it takes at and next to each bound. The
+tick's floor is `MIN_OUTBOX_RELAY_TICK_SECONDS` (0.01), so values above 0 and below it
+(0.009999, 1e-9, 5e-324) are refused rows. The
 model each test loads is a plain `pydantic_settings.BaseSettings` with no env file
 and no HERD config file source, so what it reads is the environment the test set and
 nothing else (in particular not `herd_common.config_loader.CONFIG_FILE`, which other
 tests in this process point at their own files).
 
-The relay half: `run_outbox_relay` holds its own arguments to the same types, so a
-caller that does not load Settings cannot start a relay with a batch size below 1 (the
-loop that runs without pause), a tick that is not a finite number above 0, or a
-retention outside what the prune's date arithmetic can hold. It raises before it reads
-the broker client or opens a session.
+The relay half: `run_outbox_relay` holds its own arguments to the same types, strictly,
+so a caller that does not load Settings cannot start a relay with a batch size below 1
+(the loop that runs without pause), a tick below 0.01 seconds or not finite, a
+retention below 0, above `MAX_OUTBOX_RETENTION_SECONDS`, or not finite, or any of the
+three as a value of another type (text, bytes, a bool, a float for the batch size),
+which the relay would otherwise hold unconverted. It raises before it reads the broker
+client or opens a session.
 """
 
 from __future__ import annotations
@@ -54,8 +59,8 @@ _ROWS: dict[str, tuple[object, list[str], list[tuple[str, object]]]] = {
     ),
     "tick_seconds": (
         OutboxRelayTickSeconds,
-        ["0", "-0.0", "-1", "-0.001", *_NOT_A_NUMBER],
-        [("5e-324", 5e-324), ("0.001", 0.001), ("5", 5.0)],
+        ["0.009999", "1e-9", "5e-324", "0", "-0.0", "-1", *_NOT_A_NUMBER],
+        [("0.01", 0.01), ("0.010001", 0.010001), ("5", 5.0)],
     ),
     "retention_seconds": (
         OutboxRetentionSeconds,
@@ -119,15 +124,21 @@ def test_a_value_inside_the_bound_loads_as_written(monkeypatch, row, raw, value)
     assert type(loaded) is type(value)
 
 
-def test_the_retention_maximum_is_the_last_cutoff_a_date_can_hold():
-    """At the Unix epoch, now minus the maximum is 0001-01-01, the first date
-    `datetime` holds; one second more is past it. Any later now leaves room."""
+def test_the_retention_maximum_keeps_the_cutoff_a_valid_date_from_the_epoch_on():
+    """The maximum is a fixed bound, the seconds from 0001-01-01 to the Unix epoch: at
+    the epoch, the time minus it is 0001-01-01, the first date `datetime` holds, and one
+    second more is not a date; at any later time it leaves room. Today the threshold
+    at which a prune fails is higher (it grows with the date), so one second past the
+    maximum is still a valid cutoff now: the bound is the one that holds from 1970 on,
+    not today's limit."""
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     first = datetime.min.replace(tzinfo=timezone.utc)
     assert epoch - timedelta(seconds=MAX_OUTBOX_RETENTION_SECONDS) == first
     with pytest.raises(OverflowError):
         epoch - timedelta(seconds=MAX_OUTBOX_RETENTION_SECONDS + 1)
-    assert datetime.now(timezone.utc) - timedelta(seconds=MAX_OUTBOX_RETENTION_SECONDS) > first
+    now = datetime.now(timezone.utc)
+    assert now - timedelta(seconds=MAX_OUTBOX_RETENTION_SECONDS) > first
+    assert now - timedelta(seconds=MAX_OUTBOX_RETENTION_SECONDS + 1) >= first
 
 
 def test_the_stream_max_age_maximum_is_the_last_one_whose_nanoseconds_fit_64_bits():
@@ -164,15 +175,27 @@ _RELAY_REFUSED: dict[str, list[tuple[object, str]]] = {
     "batch_size": [
         (0, "Input should be greater than or equal to 1"),
         (-1, "Input should be greater than or equal to 1"),
+        ("5", "Input should be a valid integer"),
+        (5.0, "Input should be a valid integer"),
+        (True, "Input should be a valid integer"),
+        (None, "Input should be a valid integer"),
     ],
     "tick_seconds": [
-        (0, "Input should be greater than 0"),
-        (-1.0, "Input should be greater than 0"),
+        (0.009999, "Input should be greater than or equal to 0.01"),
+        (1e-9, "Input should be greater than or equal to 0.01"),
+        (5e-324, "Input should be greater than or equal to 0.01"),
+        (0, "Input should be greater than or equal to 0.01"),
+        (-1.0, "Input should be greater than or equal to 0.01"),
         (float("nan"), "Input should be a finite number"),
         (float("inf"), "Input should be a finite number"),
+        ("5", "Input should be a valid number"),
+        (True, "Input should be a valid number"),
     ],
     "retention_seconds": [
         (-1.0, "Input should be greater than or equal to 0"),
+        ("604800", "Input should be a valid number"),
+        (b"5", "Input should be a valid number"),
+        (True, "Input should be a valid number"),
         (
             MAX_OUTBOX_RETENTION_SECONDS + 1,
             f"Input should be less than or equal to {MAX_OUTBOX_RETENTION_SECONDS}",
@@ -198,14 +221,16 @@ async def test_the_relay_refuses_an_argument_outside_its_type_before_starting(
 @pytest.mark.parametrize(
     "arguments",
     [
-        {"batch_size": 1, "tick_seconds": 5e-324, "retention_seconds": 0},
+        {"batch_size": 1, "tick_seconds": 0.01, "retention_seconds": 0},
         {"batch_size": 1, "tick_seconds": 5.0, "retention_seconds": MAX_OUTBOX_RETENTION_SECONDS},
+        {"batch_size": 100, "tick_seconds": 5, "retention_seconds": 604800.0},
     ],
-    ids=["lowest", "highest retention"],
+    ids=["lowest", "highest retention", "ints for the seconds"],
 )
 async def test_the_relay_starts_with_every_argument_at_its_bound(arguments):
-    """The relay's check is the type's, not stricter: at each bound it starts, asks
-    for the broker client, and waits a tick (cut short here)."""
+    """The relay's check is the type's, not stricter: at each bound, and with an int
+    for a float argument, it starts, asks for the broker client, and waits a tick (cut
+    short here)."""
     asked: list[int] = []
 
     def get_nats():

@@ -1790,7 +1790,8 @@ the full list.
 | `INTERNAL_API_TOKEN` | empty | Service-to-service token; empty disables every inventory status write, fork call, and archive |
 
 - **RES-CONFIG-1.** Each numeric setting the reservations service declares has a lower
-  bound, and a value below it, or one that is not a number of the setting's type, stops
+  bound, and a value below it, a value above the upper bound of one of the two settings
+  named below that have one, or one that is not a number of the setting's type, stops
   the service at startup: loading `Settings` raises, and the error names every refused
   setting and never the refused value or any other variable of the environment (issue
   #1736). At least `1`:
@@ -1807,12 +1808,13 @@ the full list.
   both services declare, so a value either refuses stops both (issue #1762;
   `operations-and-observability.md`, OPS-NATS-3 and OPS-OUTBOX-15): a whole number from
   `0` to `9223372036` for the stream max age, at least `1` for the batch size, finite and
-  above `0` for the tick, and finite from `0` to `62135596800` for the retention. Those
-  two upper bounds keep the value inside what the broker and the prune's date arithmetic
-  can hold; no other setting has an upper bound, so a value written in the wrong unit
-  (milliseconds for seconds, say) is taken as written. \
+  at least `0.01` for the tick, and finite from `0` to `62135596800` for the retention.
+  Those two upper bounds are representation limits: the stream max age's nanoseconds fit
+  the broker's 64-bit duration, and the retention keeps the prune cutoff a valid date at
+  any current time from 1970 on. No other setting has an upper bound, so a value written
+  in the wrong unit (milliseconds for seconds, say) is taken as written (issue #1763). \
   Enforced in: `services/reservations/app/config.py` (`Settings`); `services/common/herd_common/internal_client.py` (`UpstreamTimeoutSeconds`); `services/common/herd_common/outbox.py` (`OutboxBatchSize`, `OutboxRelayTickSeconds`, `OutboxRetentionSeconds`); `services/common/herd_common/jetstream.py` (`StreamMaxAgeSeconds`); `services/common/herd_common/base_settings.py` (`HerdBaseSettings`) \
-  Pinned by: `services/reservations/tests/test_settings_bounds.py` (`test_every_numeric_setting_is_classified`, `test_the_guard_counts_a_numeric_setting_of_every_shape`, `test_the_guard_does_not_count_a_setting_that_is_not_a_number`, `test_a_value_below_the_bound_stops_settings_from_loading`, `test_a_value_at_or_above_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_its_lower_bound`, `test_the_service_starts_with_every_setting_at_its_last_accepted_value`, `test_the_service_starts_with_the_defaults`); `tests/unit/test_outbox_settings_wiring.py` (`test_every_reader_declares_each_variable_with_the_shared_type`)
+  Pinned by: `services/reservations/tests/test_settings_bounds.py` (`test_every_numeric_setting_is_classified`, `test_the_guard_counts_a_numeric_setting_of_every_shape`, `test_the_guard_does_not_count_a_setting_that_is_not_a_number`, `test_a_value_outside_the_bound_stops_settings_from_loading`, `test_a_value_inside_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_its_lower_bound`, `test_the_service_starts_with_every_setting_at_its_last_accepted_value`, `test_the_service_starts_with_the_defaults`); `tests/unit/test_outbox_settings_wiring.py` (`test_every_reader_declares_each_variable_with_the_shared_type`)
 
 Fixed in code, not configurable: three attempts with 0.5 s initial delay doubling to a
 5 s cap for inventory flips, fork create, prune, and archive; 20 s timeout for topology

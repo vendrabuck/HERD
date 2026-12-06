@@ -1,6 +1,6 @@
-"""Every service that reads one of the four outbox and stream settings declares it
-with herd_common's shared type, so one `.env` value is refused by every reader or by
-none (issue #1762).
+"""Every settings class in a service's `app/config.py` that reads one of the four
+outbox and stream settings declares it with herd_common's shared type, so one `.env`
+value is refused by every such reader or by none (issue #1762).
 
 `NATS_STREAM_MAX_AGE_SECONDS`, `OUTBOX_RELAY_TICK_SECONDS`, `OUTBOX_BATCH_SIZE`, and
 `OUTBOX_RETENTION_SECONDS` are read by reservations and execution from the same
@@ -11,18 +11,21 @@ and runs with it.
 Two checks, nothing imported into this process:
 
 RUNTIME. Each `services/*/app/config.py` is imported in a subprocess (each service's
-package is named `app`, so two cannot share a process), and every field of its
-`Settings`, inherited ones included, that reads one of the four variables is found:
-by its name under the class's `env_prefix`, or by a string `alias` or
-`validation_alias` (an `AliasChoices` counts each string choice). The services that
-read each variable must be exactly `READERS`, so a third reader fails until it is
-added there. Each such field must have the shared type's annotation and constraint
-metadata exactly (a field-level `Field(ge=...)`, an `Annotated` wrapper, or a copy
-with other bounds changes the metadata), a default the shared type accepts as itself
-(Settings validate their defaults, but a class can turn `validate_default` off), no
-`field_validator` naming it or `"*"`, and
-the class no `model_validator`, since either could change the value before or after
-the bound.
+package is named `app`, so two cannot share a process), with every spelling of the
+four names removed from its environment (Settings read names case-insensitively).
+Every `BaseSettings` subclass defined in that module is read: one at module level, and
+one defined in the body of such a class, at any depth. Every field of each, inherited
+ones included, that reads one of the four variables is found: by its name under the
+class's `env_prefix`, or by a string `alias` or `validation_alias` (an `AliasChoices`
+counts each string choice). The services that read each variable must be exactly
+`READERS`, so a third reader fails until it is added there, and in each reader the
+four readings must be the four fields of the class `Settings` and nothing else. Each
+such field must have the shared type's annotation and constraint metadata exactly (a
+field-level `Field(ge=...)`, an `Annotated` wrapper, or a copy with other bounds
+changes the metadata), a default the shared type accepts as itself (Settings validate
+their defaults, but a class can turn `validate_default` off), no `field_validator`
+naming it or `"*"`, and its class no `model_validator`, since either could change the
+value before or after the bound.
 
 SOURCE. In each reader's `app/config.py`, a class-level annotation of each field
 names the shared type as a bare name imported from its herd_common module under its
@@ -32,12 +35,14 @@ tell apart) does not drift when the shared type changes.
 The self-tests run both checks on fixture modules in both directions: one that
 passes, and one per refused shape.
 
-Limits. Not seen: a variable read outside `Settings` (`os.environ`), an `AliasPath`,
-a value rewritten after load (a property, a later assignment to the field), a
-`Settings` subclass defined in another module, and a reader that is not under
-`services/*/app/config.py`. The source check reads only the class-level annotation;
-an import of the module (`from herd_common import outbox`, then `outbox.X`) is
-refused although it names the same type (by decision, a false red).
+Limits. Not seen: a variable read outside a `BaseSettings` class (`os.environ`); a
+settings class defined in another module (imported into `app/config.py` or not), in a
+function, or anywhere outside `services/*/app/config.py`; a nested model field read
+through `env_nested_delimiter`; an `AliasPath`; and a value rewritten after load (a
+property, a later assignment to the field). The source check reads only the
+class-level annotations of module-level classes; an import of the module
+(`from herd_common import outbox`, then `outbox.X`) is refused although it names the
+same type (by decision, a false red).
 """
 
 from __future__ import annotations
@@ -74,59 +79,90 @@ _DUMMY_ENV = {
 }
 
 _INSPECT = """
-import importlib, json, sys
+import importlib, inspect, json, sys
 from pydantic import AliasChoices, TypeAdapter
 from pydantic.fields import FieldInfo
-from app.config import Settings
+from pydantic_settings import BaseSettings
+import app.config as module
 
 shared = json.loads(sys.argv[1])
-prefix = (Settings.model_config.get("env_prefix") or "").lower()
-decorators = Settings.__pydantic_decorators__
-validated = set()
-for dec in decorators.field_validators.values():
-    validated.update(dec.info.fields)
-for dec in getattr(decorators, "validators", {}).values():
-    validated.update(dec.info.fields)
 
-def read_names(name, field):
+
+def settings_classes():
+    # Every BaseSettings subclass defined in app/config.py: at module level, and in
+    # the body of such a class, at any depth.
+    seen, pending, out = set(), list(vars(module).values()), []
+    while pending:
+        value = pending.pop()
+        if not (inspect.isclass(value) and issubclass(value, BaseSettings)):
+            continue
+        if value.__module__ != module.__name__ or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+        pending.extend(vars(value).values())
+    return sorted(out, key=lambda cls: cls.__qualname__)
+
+
+def read_names(cls, name, field):
     names = []
     for alias in (field.validation_alias, field.alias):
         if isinstance(alias, str):
             names.append(alias.lower())
         elif isinstance(alias, AliasChoices):
             names.extend(c.lower() for c in alias.choices if isinstance(c, str))
-    return names or [prefix + name]
+    prefix = (cls.model_config.get("env_prefix") or "").lower()
+    return names or [prefix + name.lower()]
+
 
 found = []
-for name, field in Settings.model_fields.items():
-    for variable in read_names(name, field):
-        if variable not in shared:
-            continue
-        module, type_name = shared[variable]
-        kind = getattr(importlib.import_module(module), type_name)
-        ref = FieldInfo.from_annotation(kind)
-        problems = []
-        if field.annotation is not ref.annotation or field.metadata != ref.metadata:
-            problems.append("type")
-        try:
-            ok = TypeAdapter(kind).validate_python(field.default) == field.default
-        except Exception:
-            ok = False
-        if not ok:
-            problems.append("default")
-        if name in validated or "*" in validated:
-            problems.append("field validator")
-        if decorators.model_validators:
-            problems.append("model validator")
-        found.append({"variable": variable, "field": name, "problems": problems})
+for cls in settings_classes():
+    decorators = cls.__pydantic_decorators__
+    validated = set()
+    for dec in decorators.field_validators.values():
+        validated.update(dec.info.fields)
+    for dec in getattr(decorators, "validators", {}).values():
+        validated.update(dec.info.fields)
+    for name, field in cls.model_fields.items():
+        for variable in read_names(cls, name, field):
+            if variable not in shared:
+                continue
+            module_name, type_name = shared[variable]
+            kind = getattr(importlib.import_module(module_name), type_name)
+            ref = FieldInfo.from_annotation(kind)
+            problems = []
+            if field.annotation is not ref.annotation or field.metadata != ref.metadata:
+                problems.append("type")
+            try:
+                ok = TypeAdapter(kind).validate_python(field.default) == field.default
+            except Exception:
+                ok = False
+            if not ok:
+                problems.append("default")
+            if name in validated or "*" in validated:
+                problems.append("field validator")
+            if decorators.model_validators:
+                problems.append("model validator")
+            found.append(
+                {
+                    "variable": variable,
+                    "cls": cls.__qualname__,
+                    "field": name,
+                    "problems": problems,
+                }
+            )
 print(json.dumps(found))
 """
 
 
 def _inspect(service_dir: Path, tmp_path_text: str) -> list[dict]:
-    env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
-    for name in SHARED:
-        env.pop(name.upper(), None)
+    # Settings read the environment case-insensitively, so every spelling of the four
+    # names is removed.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "VIRTUAL_ENV" and key.lower() not in SHARED
+    }
     env.update(_DUMMY_ENV)
     env["HERD_CONFIG_FILE"] = os.path.join(tmp_path_text, "absent.json")
     result = subprocess.run(
@@ -148,9 +184,9 @@ def _services() -> list[str]:
 
 
 @lru_cache(maxsize=None)
-def _service_readings(service: str) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+def _service_readings(service: str) -> tuple[tuple[str, str, str, tuple[str, ...]], ...]:
     found = _inspect(SERVICES_DIR / service, "/nonexistent-herd-config")
-    return tuple((r["variable"], r["field"], tuple(r["problems"])) for r in found)
+    return tuple((r["variable"], r["cls"], r["field"], tuple(r["problems"])) for r in found)
 
 
 def _shared_imports(tree: ast.Module) -> dict[str, str]:
@@ -219,7 +255,7 @@ def test_the_services_are_discovered():
 def test_exactly_the_readers_read_each_variable():
     readers: dict[str, set[str]] = {variable: set() for variable in SHARED}
     for service in _services():
-        for variable, _field, _problems in _service_readings(service):
+        for variable, _cls, _field, _problems in _service_readings(service):
             readers[variable].add(service)
     assert readers == {variable: set(READERS) for variable in SHARED}
 
@@ -227,10 +263,10 @@ def test_exactly_the_readers_read_each_variable():
 @pytest.mark.parametrize("service", sorted(READERS))
 def test_every_reader_declares_each_variable_with_the_shared_type(service):
     readings = _service_readings(service)
-    assert sorted((variable, field) for variable, field, _ in readings) == sorted(
-        (name, name) for name in SHARED
+    assert sorted((variable, cls, field) for variable, cls, field, _ in readings) == sorted(
+        (name, "Settings", name) for name in SHARED
     )
-    assert [(field, problems) for _, field, problems in readings if problems] == []
+    assert [(field, problems) for _, _, field, problems in readings if problems] == []
 
 
 @pytest.mark.parametrize("service", sorted(READERS))
@@ -247,6 +283,7 @@ from herd_common.base_settings import HerdBaseSettings
 from herd_common.jetstream import StreamMaxAgeSeconds
 from herd_common.outbox import OutboxBatchSize, OutboxRelayTickSeconds, OutboxRetentionSeconds
 from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 """
 
 _GOOD_FIELDS = """
@@ -275,32 +312,32 @@ def _good(**replace: str) -> str:
     return fields
 
 
-def _runtime(tmp_path: Path, source: str) -> list[tuple[str, str, tuple[str, ...]]]:
+def _runtime(tmp_path: Path, source: str) -> list[tuple[str, str, str, tuple[str, ...]]]:
     app = tmp_path / "svc" / "app"
     app.mkdir(parents=True)
     (app / "__init__.py").write_text("")
     (app / "config.py").write_text(source)
     found = _inspect(app.parent, str(tmp_path))
-    return [(r["variable"], r["field"], tuple(r["problems"])) for r in found]
+    return [(r["variable"], r["cls"], r["field"], tuple(r["problems"])) for r in found]
 
 
 def test_runtime_a_module_with_the_shared_types_passes(tmp_path):
     found = _runtime(tmp_path, _module(_good()))
-    assert sorted(found) == sorted((name, name, ()) for name in SHARED)
+    assert sorted(found) == sorted((name, "Settings", name, ()) for name in SHARED)
 
 
 _RUNTIME_REFUSED = {
     "a local type with another bound": (
         _module(_good(**{"OutboxBatchSize = 100": "Annotated[int, Field(ge=0)] = 100"})),
-        ("outbox_batch_size", "outbox_batch_size", ("type",)),
+        ("outbox_batch_size", "Settings", "outbox_batch_size", ("type",)),
     ),
     "a plain int": (
         _module(_good(**{"OutboxBatchSize = 100": "int = 100"})),
-        ("outbox_batch_size", "outbox_batch_size", ("type",)),
+        ("outbox_batch_size", "Settings", "outbox_batch_size", ("type",)),
     ),
     "a field-level constraint": (
         _module(_good(**{"OutboxBatchSize = 100": "OutboxBatchSize = Field(100, ge=0)"})),
-        ("outbox_batch_size", "outbox_batch_size", ("type",)),
+        ("outbox_batch_size", "Settings", "outbox_batch_size", ("type",)),
     ),
     "an Annotated wrapper": (
         _module(
@@ -312,14 +349,14 @@ _RUNTIME_REFUSED = {
                 }
             )
         ),
-        ("outbox_relay_tick_seconds", "outbox_relay_tick_seconds", ("type",)),
+        ("outbox_relay_tick_seconds", "Settings", "outbox_relay_tick_seconds", ("type",)),
     ),
     "a default outside the bound, with validate_default off": (
         _module(
             _good(**{"OutboxBatchSize = 100": "OutboxBatchSize = 0"}),
             'model_config = {"validate_default": False}',
         ),
-        ("outbox_batch_size", "outbox_batch_size", ("default",)),
+        ("outbox_batch_size", "Settings", "outbox_batch_size", ("default",)),
     ),
     "a field validator": (
         _module(
@@ -331,7 +368,7 @@ _RUNTIME_REFUSED = {
                 return v
             """,
         ),
-        ("outbox_retention_seconds", "outbox_retention_seconds", ("field validator",)),
+        ("outbox_retention_seconds", "Settings", "outbox_retention_seconds", ("field validator",)),
     ),
     "a second field reading the variable through an alias": (
         _module(
@@ -342,7 +379,29 @@ _RUNTIME_REFUSED = {
             )
             """,
         ),
-        ("nats_stream_max_age_seconds", "other_age", ("type",)),
+        ("nats_stream_max_age_seconds", "Settings", "other_age", ("type",)),
+    ),
+    "a second settings class in the module, under a prefix": (
+        _module(_good())
+        + textwrap.dedent(
+            """
+            class OutboxTuning(BaseSettings):
+                model_config = SettingsConfigDict(env_prefix="OUTBOX_")
+                batch_size: int = 100
+            """
+        ),
+        ("outbox_batch_size", "OutboxTuning", "batch_size", ("type",)),
+    ),
+    "a settings class nested in Settings, under a prefix": (
+        _module(
+            _good(),
+            """
+            class Inner(BaseSettings):
+                model_config = SettingsConfigDict(env_prefix="OUTBOX_")
+                batch_size: int = 100
+            """,
+        ),
+        ("outbox_batch_size", "Settings.Inner", "batch_size", ("type",)),
     ),
 }
 
@@ -352,7 +411,16 @@ def test_runtime_refuses_each_shape(tmp_path, name):
     source, expected = _RUNTIME_REFUSED[name]
     found = _runtime(tmp_path, source)
     assert expected in found
-    assert [row for row in found if row[2] and row != expected] == []
+    assert [row for row in found if row[3] and row != expected] == []
+
+
+def test_runtime_ignores_every_spelling_of_the_variables_in_the_environment(tmp_path, monkeypatch):
+    """Settings read the environment case-insensitively; a lowercase or mixed-case
+    copy of a refused value in the caller's environment does not reach the import."""
+    for spelling in ("outbox_batch_size", "Outbox_Batch_Size", "OUTBOX_BATCH_SIZE"):
+        monkeypatch.setenv(spelling, "0")
+    found = _runtime(tmp_path, _module(_good()))
+    assert sorted(found) == sorted((name, "Settings", name, ()) for name in SHARED)
 
 
 def test_runtime_refuses_a_model_validator_on_every_field(tmp_path):
@@ -366,7 +434,9 @@ def test_runtime_refuses_a_model_validator_on_every_field(tmp_path):
         """,
     )
     found = _runtime(tmp_path, source)
-    assert sorted(found) == sorted((name, name, ("model validator",)) for name in SHARED)
+    assert sorted(found) == sorted(
+        (name, "Settings", name, ("model validator",)) for name in SHARED
+    )
 
 
 def test_runtime_a_wildcard_field_validator_counts_for_every_field(tmp_path):
@@ -380,7 +450,9 @@ def test_runtime_a_wildcard_field_validator_counts_for_every_field(tmp_path):
         """,
     )
     found = _runtime(tmp_path, source)
-    assert sorted(found) == sorted((name, name, ("field validator",)) for name in SHARED)
+    assert sorted(found) == sorted(
+        (name, "Settings", name, ("field validator",)) for name in SHARED
+    )
 
 
 def test_source_a_module_with_the_shared_types_passes():

@@ -82,7 +82,9 @@ logger = logging.getLogger(__name__)
 # is never created on a fresh broker and every event for it stays in the outbox.
 # The client sends the value as whole nanoseconds, and the server reads it into a
 # signed 64-bit duration: the maximum is the largest whole number of seconds whose
-# nanoseconds fit, (2**63 - 1) // 10**9, about 292 years.
+# nanoseconds fit, (2**63 - 1) // 10**9, about 292 years. No floor above 0 (issue
+# #1763): a very small max age is taken as written, and a message can then expire
+# before a consumer that is down reads it.
 MAX_STREAM_MAX_AGE_SECONDS = (2**63 - 1) // 10**9
 StreamMaxAgeSeconds = Annotated[int, Field(ge=0, le=MAX_STREAM_MAX_AGE_SECONDS)]
 

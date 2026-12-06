@@ -1269,19 +1269,28 @@ relay task (reservations, started in `services/reservations/app/main.py`; execut
   Enforced in: `services/common/herd_common/outbox.py` (`_publish_pending`) \
   Pinned by: none
 - **OPS-OUTBOX-15.** `OUTBOX_BATCH_SIZE`, `OUTBOX_RELAY_TICK_SECONDS`, and
-  `OUTBOX_RETENTION_SECONDS` each have one type in `herd_common.outbox`, and every
-  service that reads them (reservations and execution) declares them with it, so a value
-  outside the bound stops each of those services at startup, with an error that names the
-  setting and not the value (issue #1762). The batch size is a whole number of at least
-  `1`; the tick is a finite number of seconds above `0`; the retention is a finite number
-  of seconds from `0` to `62135596800` (`MAX_OUTBOX_RETENTION_SECONDS`, the seconds from
-  0001-01-01 to the Unix epoch, so the prune cutoff is a date `datetime` can hold).
-  `run_outbox_relay` holds its `batch_size`, `tick_seconds`, and `retention_seconds`
-  arguments to the same types and raises `ValueError` naming the argument before it
-  starts, so a caller that does not load Settings is held to them too. No upper bound
-  applies to the batch size or the tick. \
-  Enforced in: `services/common/herd_common/outbox.py` (`OutboxBatchSize`, `OutboxRelayTickSeconds`, `OutboxRetentionSeconds`, `MAX_OUTBOX_RETENTION_SECONDS`, `run_outbox_relay`); `services/reservations/app/config.py` (`Settings`); `services/execution/app/config.py` (`Settings`) \
-  Pinned by: `services/common/tests/test_outbox_setting_types.py` (`test_a_value_outside_the_bound_stops_the_model_from_loading`, `test_a_value_inside_the_bound_loads_as_written`, `test_the_retention_maximum_is_the_last_cutoff_a_date_can_hold`, `test_the_relay_refuses_an_argument_outside_its_type_before_starting`, `test_the_relay_starts_with_every_argument_at_its_bound`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_below_the_bound_stops_settings_from_loading`, `test_the_service_does_not_start_and_names_every_refused_setting`); `services/execution/tests/test_outbox_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`, `test_a_value_inside_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_either_end_of_its_rows`, `test_the_service_starts_with_the_defaults`); `tests/unit/test_outbox_settings_wiring.py` (`test_exactly_the_readers_read_each_variable`, `test_every_reader_declares_each_variable_with_the_shared_type`, `test_every_reader_names_the_shared_type_in_its_source`)
+  `OUTBOX_RETENTION_SECONDS` each have one type in `herd_common.outbox`, and the
+  reservations and execution `Settings` declare them with it, so a value outside the
+  bound stops both services at startup, with an error that names the setting and not
+  the value (issue #1762). A guard checks every settings class defined in a service's
+  `app/config.py`, at module level or nested in another such class: only those two
+  services' `Settings` may read the three variables, and only with the shared types; a
+  read through `os.environ` or a settings class defined in another module is not seen. The batch size is a whole number of at least `1`. The tick
+  is a finite number of seconds of at least `0.01` (`MIN_OUTBOX_RELAY_TICK_SECONDS`): a
+  tick of `0` or less never waits, and one close to `0` drains almost without pause (on
+  a development host, a tick of `1e-9` took a whole core, `0.01` about two percent). The
+  retention is a finite number of seconds from `0` to `62135596800`
+  (`MAX_OUTBOX_RETENTION_SECONDS`, the seconds from 0001-01-01 to the Unix epoch): a
+  fixed bound under which the prune cutoff is a date `datetime` can hold at any current
+  time from 1970 on. `run_outbox_relay` holds its `batch_size`, `tick_seconds`, and
+  `retention_seconds` arguments to the same types, strictly (text, bytes, a bool, or a
+  float for the batch size is refused, an int for the two seconds is taken), and raises
+  `ValueError` naming the argument before it starts, so a caller that does not load
+  Settings is held to them too. No upper bound applies to the batch size or the tick; a
+  very large tick is taken as written, and after a broker outage the relay looks for
+  the client again only once the tick elapses (issue #1763). \
+  Enforced in: `services/common/herd_common/outbox.py` (`OutboxBatchSize`, `OutboxRelayTickSeconds`, `OutboxRetentionSeconds`, `MIN_OUTBOX_RELAY_TICK_SECONDS`, `MAX_OUTBOX_RETENTION_SECONDS`, `run_outbox_relay`); `services/reservations/app/config.py` (`Settings`); `services/execution/app/config.py` (`Settings`) \
+  Pinned by: `services/common/tests/test_outbox_setting_types.py` (`test_a_value_outside_the_bound_stops_the_model_from_loading`, `test_a_value_inside_the_bound_loads_as_written`, `test_the_retention_maximum_keeps_the_cutoff_a_valid_date_from_the_epoch_on`, `test_the_relay_refuses_an_argument_outside_its_type_before_starting`, `test_the_relay_starts_with_every_argument_at_its_bound`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`, `test_the_loaded_values_pass_the_relays_strict_check`, `test_the_service_does_not_start_and_names_every_refused_setting`); `services/execution/tests/test_outbox_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`, `test_a_value_inside_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_loaded_values_pass_the_relays_strict_check`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_either_end_of_its_rows`, `test_the_service_starts_with_the_defaults`); `tests/unit/test_outbox_settings_wiring.py` (`test_exactly_the_readers_read_each_variable`, `test_every_reader_declares_each_variable_with_the_shared_type`, `test_every_reader_names_the_shared_type_in_its_source`, `test_runtime_refuses_each_shape`, `test_runtime_ignores_every_spelling_of_the_variables_in_the_environment`)
 
 **Out of scope.** Which events each producer stages and when (`reservations.md`,
 RES-EVENT-1 to RES-EVENT-3, and OPS-POLL-11 here); consumer behavior.
@@ -1324,7 +1333,9 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   64-bit duration the server reads), and any other value stops each of those services at
   startup with an error that names the setting and not the value (issue #1762), since the
   server refuses a negative max age and the stream would never be created. `ensure_stream`
-  itself does not check the value. \
+  itself does not check the value. There is no floor above `0` (issue #1763): a very
+  small max age is taken as written, and a message can then expire unread while its
+  consumers are down. \
   Enforced in: `services/common/herd_common/jetstream.py` (`ensure_stream`, `StreamMaxAgeSeconds`, `MAX_STREAM_MAX_AGE_SECONDS`); `services/reservations/app/config.py` (`Settings`); `services/execution/app/config.py` (`Settings`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_max_age_seconds_none_yields_config_with_no_max_age`, `test_max_age_seconds_zero_yields_config_with_no_max_age`); `services/common/tests/test_outbox_setting_types.py` (`test_a_value_outside_the_bound_stops_the_model_from_loading`, `test_the_stream_max_age_maximum_is_the_last_one_whose_nanoseconds_fit_64_bits`); `services/execution/tests/test_outbox_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`); `tests/unit/test_outbox_settings_wiring.py` (`test_every_reader_declares_each_variable_with_the_shared_type`)
 - **OPS-NATS-4.** Execution owns `HERD_HEALTH` (`herd.health.*`) and declares it with
@@ -2147,7 +2158,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   9999-12-31T23:59:59.999999Z once converted to UTC`, checked `start` first; no value of
   `start` or `end` answers 5xx (issue #1523). \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`); `services/reservations/app/routers/reservations.py` (`_as_utc`, `get_utilization_report`, `get_utilization_report_csv`) \
-  Pinned by: `services/reservations/tests/test_rbac_denial.py` (`test_non_admin_denied`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_rejects_inverted_window`, `test_build_report_span_over_max_raises`, `test_build_report_span_at_max_succeeds`, `test_build_report_span_guard_disabled_when_zero`); `services/reservations/tests/test_coverage_gaps.py` (`test_csv_report_inverted_window_returns_422`); `services/reservations/tests/test_report_utc_days.py` (`test_report_routes_answer_422_for_a_bound_with_no_utc_equivalent`, `test_report_routes_never_answer_5xx_for_extreme_bounds_seeded_sweep`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_below_the_bound_stops_settings_from_loading`); `tests/integration/test_reporting.py` (`test_utilization_report_non_admin_forbidden`)
+  Pinned by: `services/reservations/tests/test_rbac_denial.py` (`test_non_admin_denied`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_rejects_inverted_window`, `test_build_report_span_over_max_raises`, `test_build_report_span_at_max_succeeds`, `test_build_report_span_guard_disabled_when_zero`); `services/reservations/tests/test_coverage_gaps.py` (`test_csv_report_inverted_window_returns_422`); `services/reservations/tests/test_report_utc_days.py` (`test_report_routes_answer_422_for_a_bound_with_no_utc_equivalent`, `test_report_routes_never_answer_5xx_for_extreme_bounds_seeded_sweep`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`); `tests/integration/test_reporting.py` (`test_utilization_report_non_admin_forbidden`)
 - **OPS-REPORT-2.** A reservation counts for the hours it overlaps the window, clipped to
   the window; one with no overlap is skipped. The report query loads only reservations
   that end after the window's start and start before its end, in a status the user,
@@ -3055,7 +3066,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `CONFIG_LOGIN_MAX_ATTEMPTS` (config) | `20` | Failed config logins across all sources, within the lockout window, that make every source wait (OPS-CONFIG-22) |
 | `CONFIG_LOGIN_LOCKOUT_SECONDS` (config) | `300` | The cross-source window and wait (OPS-CONFIG-22) |
 | `HERD_COMPOSE_PROJECT` (restarter) | set by compose from `COMPOSE_PROJECT_NAME`; not an `.env` setting | The compose project whose services a restart may touch; unset or blank refuses (OPS-CONFIG-13) |
-| `OUTBOX_RELAY_TICK_SECONDS` (reservations, execution) | `5.0` | Relay base cadence (OPS-OUTBOX-7); finite and above `0`, bounded in `herd_common` (OPS-OUTBOX-15) |
+| `OUTBOX_RELAY_TICK_SECONDS` (reservations, execution) | `5.0` | Relay base cadence (OPS-OUTBOX-7); finite, at least `0.01`, bounded in `herd_common` (OPS-OUTBOX-15) |
 | `OUTBOX_BATCH_SIZE` (reservations, execution) | `100` | Rows per relay pass (OPS-OUTBOX-4); at least `1`, bounded in `herd_common` (OPS-OUTBOX-15) |
 | `OUTBOX_RETENTION_SECONDS` (reservations, execution) | `604800` | Age after which published rows are pruned (OPS-OUTBOX-8); finite, `0` to `62135596800`, bounded in `herd_common` (OPS-OUTBOX-15) |
 | `OUTBOX_WAKE_ON_WRITE` | `true` | Wake the relay on commit through Postgres notifications (OPS-OUTBOX-9) |

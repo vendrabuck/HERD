@@ -33,7 +33,7 @@ import pytest
 from app.config import Settings
 from herd_common import config_loader
 from herd_common.jetstream import MAX_STREAM_MAX_AGE_SECONDS
-from herd_common.outbox import MAX_OUTBOX_RETENTION_SECONDS
+from herd_common.outbox import MAX_OUTBOX_RETENTION_SECONDS, _check_relay_arguments
 from pydantic import ValidationError
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
@@ -48,8 +48,8 @@ _BOUNDS: dict[str, tuple[list[str], list[tuple[str, object]], object]] = {
         7 * 24 * 3600,
     ),
     "outbox_relay_tick_seconds": (
-        ["0", "-0.0", "-1", "-0.001", *_NOT_A_NUMBER],
-        [("0.001", 0.001), ("5", 5.0)],
+        ["0.009999", "1e-9", "5e-324", "0", "-0.0", "-1", *_NOT_A_NUMBER],
+        [("0.01", 0.01), ("5", 5.0)],
         5.0,
     ),
     "outbox_batch_size": (["0", "-1", "1.5", *_NOT_A_NUMBER], [("1", 1), ("2", 2)], 100),
@@ -73,8 +73,7 @@ _ACCEPTED = [
 @pytest.fixture(autouse=True)
 def _environment_only(monkeypatch, tmp_path):
     monkeypatch.setattr(config_loader, "CONFIG_FILE", str(tmp_path / "absent.json"))
-    for name in _BOUNDS:
-        monkeypatch.delenv(name.upper(), raising=False)
+    _scrub(monkeypatch)
 
 
 def _load() -> Settings:
@@ -110,6 +109,26 @@ def test_the_default_is_inside_the_bound(name):
     assert type(loaded) is type(default)
 
 
+_RELAY_ARGUMENTS = {
+    "batch_size": "outbox_batch_size",
+    "tick_seconds": "outbox_relay_tick_seconds",
+    "retention_seconds": "outbox_retention_seconds",
+}
+
+
+@pytest.mark.parametrize("end", [None, 0, -1], ids=["defaults", "first accepted", "last accepted"])
+def test_the_loaded_values_pass_the_relays_strict_check(monkeypatch, end):
+    """`app/main.py` hands these three Settings values to `run_outbox_relay`, which
+    checks their types strictly; Settings deliver them as the types it takes."""
+    if end is not None:
+        for name in _RELAY_ARGUMENTS.values():
+            monkeypatch.setenv(name.upper(), _BOUNDS[name][1][end][0])
+    loaded = _load()
+    _check_relay_arguments(
+        **{argument: getattr(loaded, name) for argument, name in _RELAY_ARGUMENTS.items()}
+    )
+
+
 # -- Startup: the service does not start, and says which setting ---------------------
 
 _REFUSED_TEXT = "-73311"
@@ -118,9 +137,11 @@ _STARTUP = "import app.main\nprint('STARTED', flush=True)\n"
 
 
 def _start(tmp_path: Path, values: dict[str, str]) -> subprocess.CompletedProcess:
-    env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
-    for name in _BOUNDS:
-        env.pop(name.upper(), None)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "VIRTUAL_ENV" and key.lower() not in _BOUNDS
+    }
     env.update(
         {
             "DATABASE_URL": f"postgresql+asyncpg://probe:{_DSN_SENTINEL}@127.0.0.1:9/probe",
@@ -156,6 +177,28 @@ def test_the_service_starts_with_every_setting_at_either_end_of_its_rows(tmp_pat
     result = _start(tmp_path, values)
     assert result.returncode == 0, (result.stdout + result.stderr)[-3000:]
     assert result.stdout.splitlines()[-1] == "STARTED"
+
+
+def _scrub(monkeypatch) -> None:
+    """Remove every spelling of each `_BOUNDS` name from the environment: Settings
+    read names case-insensitively, so a lowercase `outbox_batch_size` is read too."""
+    for key in list(os.environ):
+        if key.lower() in _BOUNDS:
+            monkeypatch.delenv(key)
+
+
+def test_the_scrub_removes_every_spelling_of_a_setting(monkeypatch):
+    for spelling in ("outbox_batch_size", "Outbox_Batch_Size", "OUTBOX_BATCH_SIZE"):
+        monkeypatch.setenv(spelling, "0")
+    _scrub(monkeypatch)
+    assert Settings(_env_file=None).outbox_batch_size == 100
+
+
+def test_the_start_helper_ignores_every_spelling_of_a_setting(tmp_path, monkeypatch):
+    for spelling in ("outbox_batch_size", "Outbox_Batch_Size", "OUTBOX_BATCH_SIZE"):
+        monkeypatch.setenv(spelling, "0")
+    result = _start(tmp_path, {})
+    assert result.returncode == 0, (result.stdout + result.stderr)[-3000:]
 
 
 def test_the_service_starts_with_the_defaults(tmp_path):
