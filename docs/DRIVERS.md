@@ -1741,10 +1741,15 @@ device create as given. Inventory keeps keys the dynamic template does not decla
 (unknown keys are allowed on that create), a key named like a reserved driver-context
 name included: that is driver-produced data, not a template author's field, so it is
 stored, and in the instance's later driver calls `build_context` writes its metadata over
-it as "Execution metadata" above states. On every device read inventory redacts only the
-keys the template declares as `password` fields. Any other key is shown to every account
-that can read the instance device. A recipe that produces a credential for the instance
-(a generated root password, an API key, an SSH private key) must therefore either:
+it as "Execution metadata" above states. On a non-admin device read inventory masks the
+keys the dynamic template declares as `password` fields, and a key that equals one of
+them in another case. Any other key, every key the template does not declare included, is
+returned as stored to every account that can read the instance device and is copied into
+the driver's environment. (On a device template the rule is the other way round: a stored key
+the template does not define as a field of another type is masked and withheld like a
+password field, `herd_common.field_masking`.) A recipe that produces a credential for the
+instance (a generated root password, an API key, an SSH private key) must therefore
+either:
 
 - return it under a key the dynamic template declares as a `password` field, or
 - store it through the secrets service and return no credential at all (at most a

@@ -35,6 +35,7 @@ from typing import Any
 
 import httpx
 from herd_common.config_redaction import REDACTED_VALUE, redact_config
+from herd_common.field_masking import keys_treated_as_password, password_field_keys
 
 from app.config import settings
 from app.services import docs_sources, docs_web
@@ -671,8 +672,8 @@ class ToolDispatcher:
         # Hostname resolver for the web documentation source. Injected so the
         # unit tests exercise every refused address class without DNS.
         self._docs_resolver = docs_resolver or docs_web.default_resolver
-        # template_id -> set of password-typed field keys, or None on fetch failure
-        self._template_cache: dict[str, set[str] | None] = {}
+        # template_id -> (sections, template_type), or None on fetch failure
+        self._template_cache: dict[str, tuple[Any, str | None] | None] = {}
         # device_id -> resolved schema response, or None on lookup failure
         self._schema_cache: dict[str, dict[str, Any] | None] = {}
         self._device_fetch_semaphore = asyncio.Semaphore(DEVICE_FETCH_CONCURRENCY)
@@ -1305,13 +1306,14 @@ class ToolDispatcher:
         resp.raise_for_status()
         return resp.json()
 
-    async def _password_keys_for_template(self, template_id: str | None) -> set[str] | None:
-        """Return the set of password-typed field keys for a template, or
-        None if the template cannot be fetched (caller treats as
-        closed-by-default and drops the whole field_data block).
+    async def _template_fields(self, template_id: str | None) -> tuple[Any, str | None] | None:
+        """The template's sections and type, or None if the template cannot be
+        fetched (callers fail closed). A row with no template id has no template:
+        no sections and no type, so every stored key of it is treated as
+        password-typed.
         """
         if not template_id:
-            return set()
+            return (None, None)
         key = str(template_id)
         if key in self._template_cache:
             return self._template_cache[key]
@@ -1327,30 +1329,42 @@ class ToolDispatcher:
             )
             self._template_cache[key] = None
             return None
+        if not isinstance(template, dict):
+            self._template_cache[key] = None
+            return None
+        fields = (template.get("sections"), template.get("template_type"))
+        self._template_cache[key] = fields
+        return fields
 
-        password_keys: set[str] = set()
-        for section in template.get("sections", []) or []:
-            for f in section.get("fields", []) or []:
-                if f.get("type") == "password" and f.get("key"):
-                    password_keys.add(f["key"])
-        self._template_cache[key] = password_keys
-        return password_keys
+    async def _password_keys_for_template(self, template_id: str | None) -> set[str] | None:
+        """Return the set of password-typed field keys for a template, or
+        None if the template cannot be fetched.
+        """
+        fields = await self._template_fields(template_id)
+        if fields is None:
+            return None
+        return password_field_keys(fields[0])
 
     async def _strip_password_fields(
         self, obj: dict[str, Any], template_id: str | None
     ) -> dict[str, Any]:
+        """Drop from a device's or port's field_data every key
+        `herd_common.field_masking.keys_treated_as_password` names for its template;
+        when the template cannot be fetched, drop the whole field_data block."""
         result = dict(obj)
         if "field_data" not in result or not isinstance(result["field_data"], dict):
             return result
-        password_keys = await self._password_keys_for_template(template_id)
-        if password_keys is None:
+        fields = await self._template_fields(template_id)
+        if fields is None:
             # Template fetch failed; closed-by-default: drop field_data wholesale.
             result["field_data"] = {}
             result["_field_data_stripped"] = "template fetch failed; closed-by-default"
             return result
-        if password_keys:
+        sections, template_type = fields
+        dropped = keys_treated_as_password(sections, template_type, result["field_data"])
+        if dropped:
             result["field_data"] = {
-                k: v for k, v in result["field_data"].items() if k not in password_keys
+                k: v for k, v in result["field_data"].items() if k not in dropped
             }
         return result
 

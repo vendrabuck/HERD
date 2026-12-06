@@ -14,6 +14,7 @@ from herd_common.device_config import (
     validate_device_config,
     validate_device_config_with_schema,
 )
+from herd_common.field_masking import keys_treated_as_password, password_field_keys
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +34,7 @@ from app.services.driver_sandbox import (
     execute_driver_method,
     storable_driver_text,
     withheld_context_keys,
+    written_context_keys,
 )
 
 logger = logging.getLogger(__name__)
@@ -315,13 +317,27 @@ def redact_context_for_logging(context: dict, password_keys: set[str]) -> dict:
     return redacted
 
 
-def extract_password_keys(template_data: dict) -> set[str]:
-    """Extract the set of HERD_-prefixed keys for password-type fields from template sections."""
-    keys = set()
-    for section in template_data.get("sections", []):
-        for field in section.get("fields", []):
-            if field.get("type") == "password":
-                keys.add(f"HERD_{field['key']}")
+def extract_password_keys(template_data: dict, context: dict) -> set[str]:
+    """The HERD_-prefixed keys the password exclusion withholds for this template.
+
+    Every `password`-typed field's key, and every field entry of `context` (an entry
+    its builder did not write, `DriverContext.written`) whose bare key
+    `herd_common.field_masking.keys_treated_as_password` treats as password-typed: on
+    a device template, a key the template does not define as a field of another type;
+    on a dynamic template, only such a key that equals a password field's key in
+    another case, since a recipe's returned instance attributes are stored without a
+    template field (`docs/DRIVERS.md`, "Credentials in returned field_data").
+    """
+    sections = template_data.get("sections")
+    keys = {f"HERD_{key}" for key in password_field_keys(sections)}
+    written = written_context_keys(context)
+    entries = {
+        key.removeprefix("HERD_"): key
+        for key in context
+        if key not in written and key.startswith("HERD_")
+    }
+    treated = keys_treated_as_password(sections, template_data.get("template_type"), entries)
+    keys.update(entries[key] for key in treated)
     return keys
 
 
@@ -570,7 +586,7 @@ async def run_driver_action(
 
     # Build context
     context = build_context(device_data, device_id, user_id, reservation_id)
-    password_keys = extract_password_keys(template_data)
+    password_keys = extract_password_keys(template_data, context)
     redacted = redact_context_for_logging(context, password_keys)
 
     logger.info(

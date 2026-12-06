@@ -911,13 +911,22 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_internal_execute_uses_internal_token`, `test_internal_execute_rejects_non_configure_action`, `test_internal_execute_with_a_lone_surrogate_action_is_422_and_runs_nothing`, `test_require_internal_token_rejects_missing`, `test_require_internal_token_errors_when_not_configured`)
 - **CFG-EXEC-7.** The run's `input_params` is the driver context with every entry the
   password exclusion withholds replaced by `***REDACTED***`: an entry whose key matches
-  the key of a `password`-typed template field in any case, except an entry the context's
-  builder wrote (the password exclusion matches a field's entry in any case and never
-  removes a value the context builder wrote; `build_context` reports the keys it wrote
-  on that call, issue #1785), plus the keys CFG-EXEC-8 and CFG-RUN-6 add. The run's log
-  record carries the context's key names only (issue #905). \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `redact_context_for_logging`, `extract_password_keys`, `build_context`); `services/execution/app/services/driver_sandbox.py` (`withheld_context_keys`, `DriverContext`) \
-  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`); `services/execution/tests/test_execution_service.py` (`test_redact_context`, `test_extract_password_keys`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_password_field_named_like_device_metadata_keeps_the_metadata_in_the_child`, `test_a_device_field_spelled_otherwise_than_its_password_template_field_stays_out_of_the_child`, `test_the_device_builders_exclusion_only_adds_protection_to_main`, `test_the_device_builders_exclusion_only_adds_protection_to_main_for_odd_inputs`, `test_a_builder_without_its_optional_inputs_excludes_every_name_it_did_not_write`); `services/execution/tests/test_password_exclusion_call_sites.py` (`test_run_driver_action_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l2_membership_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_out`)
+  in any case a key `extract_password_keys` names, except an entry the context's builder
+  wrote (the password exclusion matches a field's entry in any case and never removes a
+  value the context builder wrote; `build_context` reports the keys it wrote on that
+  call, issue #1785), plus the keys CFG-EXEC-8 and CFG-RUN-6 add.
+  `extract_password_keys(template, context)` names the key of every `password`-typed
+  template field and every field entry of that context whose stored key is treated as
+  password-typed (`herd_common.field_masking.keys_treated_as_password`, INV-RED-4 in
+  `inventory.md`): on a device template, a key the template does not define as a field
+  of another type (a field renamed, re-cased, or removed after the value was stored, or
+  a key never in any template); on a dynamic template, only such a key that equals a
+  password field's key in another case, since a recipe's returned instance attributes
+  are stored without a template field. Every site that builds a context passes that
+  context to `extract_password_keys`. The run's log record carries the context's key
+  names only (issue #905). \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `redact_context_for_logging`, `extract_password_keys`, `build_context`); `services/execution/app/services/driver_sandbox.py` (`withheld_context_keys`, `DriverContext`); `services/common/herd_common/field_masking.py` (`keys_treated_as_password`) \
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`); `services/execution/tests/test_execution_service.py` (`test_redact_context`, `test_extract_password_keys`, `test_extract_password_keys_names_every_field_entry_the_template_does_not_type`); `services/execution/tests/test_field_data_exclusion_guard.py` (`test_the_exclusion_takes_the_context_it_judges_as_a_required_argument`, `test_every_built_context_is_judged_by_the_exclusion_and_field_data_is_read_where_listed`, `test_the_scan_fails_on_a_site_that_judges_another_context_or_reads_field_data`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_a_password_field_named_like_device_metadata_keeps_the_metadata_in_the_child`, `test_a_device_field_spelled_otherwise_than_its_password_template_field_stays_out_of_the_child`, `test_the_device_builders_exclusion_only_adds_protection_to_main`, `test_the_device_builders_exclusion_only_adds_protection_to_main_for_odd_inputs`, `test_a_builder_without_its_optional_inputs_excludes_every_name_it_did_not_write`); `services/execution/tests/test_password_exclusion_call_sites.py` (`test_run_driver_action_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l2_membership_apply_keeps_password_fields_named_like_recipe_keys_out`, `test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_out`)
 - **CFG-EXEC-8.** A non-empty `method_kwargs` is stored in `input_params` under
   `method_kwargs` only as a masked copy, for every action, and the copy holds no value
   the mask recognizes; a value it does not recognize is stored as sent (the limits are
@@ -1444,8 +1453,9 @@ the child entry point `services/execution/app/services/_runner.py`;
   rlimit policy, and every context key upper-cased as a string (booleans in lower case,
   null as empty, lists and objects as JSON) except the entries the password exclusion
   withholds, which reach the driver through the context file only: an entry whose key
-  matches a password key (a `password`-typed field's, or a recipe's secret entry) in any
-  case, unless the context's builder wrote it. The password exclusion matches a field's
+  matches a password key (a `password`-typed field's, a stored key the template does not
+  type as CFG-EXEC-7 states, or a recipe's secret entry) in any case, unless the
+  context's builder wrote it. The password exclusion matches a field's
   entry in any case and never removes a value the context builder wrote: each builder
   returns its context as a `DriverContext` naming the keys it wrote on that call, every
   later write or removal of an entry of that context drops its key from the list (so the

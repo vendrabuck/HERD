@@ -23,6 +23,7 @@ import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
+import { untypedFieldKeys, withoutFieldKey } from "@/lib/untypedFieldKeys";
 
 const STATUS_COLORS: Record<string, string> = {
   AVAILABLE: "bg-green-100 text-green-800",
@@ -347,10 +348,18 @@ export function DevicePage() {
                   onChange={setFieldData}
                 />
               )}
+              {template && template.template_type !== "dynamic" && (
+                <UntypedFieldValues
+                  keys={untypedFieldKeys(fieldData, template.sections)}
+                  fieldData={fieldData}
+                  onRemove={(key) => setFieldData(withoutFieldKey(fieldData, key))}
+                />
+              )}
             </>
           ) : (
             template &&
-            template.sections.length > 0 && (
+            (template.sections.length > 0 ||
+              untypedFieldKeys(device.field_data, template.sections).length > 0) && (
               <div className="pt-2 space-y-3">
                 {template.sections.map((section) => (
                   <div key={section.name}>
@@ -378,6 +387,12 @@ export function DevicePage() {
                     </div>
                   </div>
                 ))}
+                {template.template_type !== "dynamic" && (
+                  <UntypedFieldValues
+                    keys={untypedFieldKeys(device.field_data, template.sections)}
+                    fieldData={device.field_data}
+                  />
+                )}
               </div>
             )
           )}
@@ -399,6 +414,57 @@ export function DevicePage() {
           onCancel={() => setShowDeleteConfirm(false)}
         />
         </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The device's stored values under keys its template does not define as a field
+ * (INV-DEV-17). Each shows as `********`, like a password field, since inventory
+ * treats it as password-typed (INV-RED-4); in the edit form each has a Remove
+ * button, and Save then sends the field data without it. Nothing renders when
+ * there is no such key.
+ */
+function UntypedFieldValues({
+  keys,
+  fieldData,
+  onRemove,
+}: {
+  keys: string[];
+  fieldData: Readonly<Record<string, unknown>>;
+  onRemove?: (key: string) => void;
+}) {
+  if (keys.length === 0) return null;
+  return (
+    <div className="pt-2" data-testid="untyped-field-values">
+      <p className="text-sm font-semibold text-gray-700 mb-1">Values with no template field</p>
+      <p className="text-xs text-gray-500 mb-1">
+        The template no longer defines these keys, so their values are hidden.
+      </p>
+      <div className="grid grid-cols-2 gap-x-6 gap-y-1">
+        {keys.map((key) => {
+          const val = ownValue(fieldData, key);
+          const display = val === undefined || val === null || val === "" ? "-" : "********";
+          return (
+            <div key={key} className="flex justify-between items-center text-sm py-0.5">
+              <span className="text-gray-500 font-mono">{key}</span>
+              <span className="flex items-center gap-2">
+                <span className="text-gray-900">{display}</span>
+                {onRemove && (
+                  <button
+                    type="button"
+                    onClick={() => onRemove(key)}
+                    className="text-xs text-red-600 hover:text-red-800"
+                    aria-label={`Remove ${key}`}
+                  >
+                    Remove
+                  </button>
+                )}
+              </span>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

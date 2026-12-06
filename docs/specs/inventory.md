@@ -613,6 +613,16 @@ deleted, and can be booked.
   Enforced in: `frontend/src/pages/DevicePage.tsx` (`DevicePage`) \
   Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`renders an error state when the device is not found`); `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`Retry loads the device`, `a failed template load says so where the device's fields would be`, `DevicePage: a refresh Retry reads Retrying..., is aria-disabled, and keeps focus`, `a refresh that answers 404 shows Device not found, not the stale device`, `keeps the record on screen and says the refresh failed, with Retry`)
 
+- **INV-DEV-17.** On a device whose template is not dynamic, the device page lists each
+  stored key the template does not define as a field under `Values with no template
+  field`, sorted, its value shown as `********` (an empty or null value as `-`), never
+  the stored text, for every role; the edit form lists them with a Remove button each,
+  and Save then sends the field data without the removed keys, while the keys left in
+  place are sent back unchanged (INV-FIELD-1). A dynamic instance's page lists none
+  (INV-RED-4). \
+  Enforced in: `frontend/src/pages/DevicePage.tsx` (`UntypedFieldValues`, `DevicePage`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`, `withoutFieldKey`) \
+  Pinned by: `frontend/src/test/pages/DevicePageUntypedFieldKeys.test.tsx` (`lists each untyped key with its value masked like a password field`, `lists nothing for a dynamic template, whose instance keeps a recipe's attributes`, `Remove drops the key from the field data Save sends`, `a Save that changes a typed field sends every untyped key back unchanged`, `names only keys no section defines, sorted, and keeps a key named like an inherited member`)
+
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
 config actions (`device-configuration.md`); the health badge
@@ -629,9 +639,14 @@ dynamic-instance create.
 **Rules.**
 
 - **INV-FIELD-1.** A key the template does not define is refused with 422
-  `Unknown fields: <keys>`, except on the internal dynamic-instance create (INV-DYN-3). \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
-  Pinned by: `services/inventory/tests/test_inventory_service_unit.py` (`test_validate_field_data_unknown_field`); `services/inventory/tests/test_devices.py` (`test_create_device_unknown_field`)
+  `Unknown fields: <keys>`, except on the internal dynamic-instance create (INV-DYN-3).
+  A device or port update may carry such a key only with the very JSON value the row
+  already stores under it (the template changed after the value was written), which
+  keeps it; an update that leaves the key out removes it, and any other value (another
+  value, another JSON type, the key in another case, a key the row does not hold) is
+  the same 422 and writes nothing. \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`, `_same_json`, `update_device`); `services/inventory/app/services/port_service.py` (`update_port`) \
+  Pinned by: `services/inventory/tests/test_inventory_service_unit.py` (`test_validate_field_data_unknown_field`); `services/inventory/tests/test_devices.py` (`test_create_device_unknown_field`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_an_update_keeps_an_untyped_key_sent_back_unchanged_and_drops_one_left_out`, `test_an_update_that_changes_or_adds_an_untyped_key_is_refused`, `test_a_kept_value_is_compared_as_json`)
 - **INV-FIELD-2.** A field that is missing, null, or the empty string takes its default
   when it has one. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
@@ -738,22 +753,35 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`, `_instance_devices_held_by`, `_fetch_held_device_ids`); `services/inventory/app/routers/device_groups.py` (`get_visible_devices_endpoint`) \
   Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_physical_device_is_never_granted_through_a_reservation`, `test_unanswerable_grant_lookup_grants_nothing_and_logs`, `test_grant_lookup_without_an_internal_token_grants_nothing`, `test_reservations_is_not_asked_when_no_instance_device_is_hidden`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`)
 - **INV-RED-1.** Every non-admin device and port read (list, batch, single device, port
-  list, single port) replaces the value of each field the template declares as a
-  `password` field with `********`, keeping the key. \
-  Enforced in: `services/inventory/app/services/field_redaction.py` (`password_field_keys`, `redact_field_data`); `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/routers/ports.py` (`_port_to_response`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_non_admin_get_device_masks_password_fields`, `test_non_admin_list_devices_masks_password_fields`, `test_batch_non_admin_gets_only_visible_with_passwords_redacted`); `services/inventory/tests/test_ports.py` (`test_port_password_field_redacted_for_non_admin`); `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`)
+  list, single port) replaces with `********` the value of each stored key treated as
+  password-typed (INV-RED-4), keeping the key. Every answer that carries a stored
+  `field_data` is built by `_device_to_response` or `_port_to_response`, which mask
+  through `redact_row_field_data`; a new route whose response carries `field_data`
+  fails `test_field_data_read_guard.py` until it is listed with who may call it. \
+  Enforced in: `services/inventory/app/services/field_redaction.py` (`masked_field_keys`, `redact_row_field_data`, `redact_field_data`); `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/routers/ports.py` (`_port_to_response`) \
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_non_admin_get_device_masks_password_fields`, `test_non_admin_list_devices_masks_password_fields`, `test_batch_non_admin_gets_only_visible_with_passwords_redacted`); `services/inventory/tests/test_ports.py` (`test_port_password_field_redacted_for_non_admin`); `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`); `services/inventory/tests/test_field_data_read_guard.py` (`test_every_route_that_answers_field_data_is_listed_with_who_may_call_it`, `test_every_non_admin_field_data_route_is_driven_by_the_matrix`, `test_every_answer_with_field_data_is_built_through_the_masking_rule`, `test_the_scan_fails_on_a_builder_that_skips_the_rule_or_a_route_that_bypasses_it`)
 - **INV-RED-2.** An empty or null password value is left as it is, so a masked value
   always means a secret is set. \
   Enforced in: `services/inventory/app/services/field_redaction.py` (`redact_field_data`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_non_admin_empty_password_value_not_falsely_masked`)
-- **INV-RED-3.** Admin reads and the internal device read return password values in
-  clear. \
+- **INV-RED-3.** Admin reads and the internal device read return password values, and
+  every other stored value, in clear. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_device_by_id`, `get_device_by_id_internal`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_admin_get_device_returns_password_fields_unmasked`, `test_internal_get_device_returns_password_fields_unmasked`, `test_batch_admin_passwords_not_redacted`)
-- **INV-RED-4.** Redaction reads the device's current template: a value stored under a
-  key the template does not declare as `password` is returned as stored. \
-  Enforced in: `services/inventory/app/services/field_redaction.py` (`password_field_keys`) \
-  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`, `test_masking_follows_the_template_as_it_is_now`, `test_password_field_keys_names_only_password_typed_keys`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_admin_get_device_returns_password_fields_unmasked`, `test_internal_get_device_returns_password_fields_unmasked`, `test_batch_admin_passwords_not_redacted`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_admin_and_internal_reads_return_every_stored_value_in_clear`)
+- **INV-RED-4.** Redaction reads the row's current template, and a stored value is
+  treated as password-typed unless the template defines that exact key as a field of a
+  type that is not `password`: a key the template defines as `password`, and a key it
+  does not define at all (a field renamed, re-cased, or removed after the value was
+  stored, or a key never in any template), are masked; a key the template defines as
+  another type (a field retyped from `password` included) is returned as stored. A row
+  whose template defines no field has every non-empty value masked. On a dynamic
+  template's instance device a key the template does not define is the recipe's
+  returned attribute (INV-DYN-3) and is returned as stored, unless it equals a
+  `password` field's key in another case (`docs/DRIVERS.md`, Credentials in returned
+  field_data). The rule is `herd_common.field_masking.keys_treated_as_password`, the
+  one execution and the assistant's tools also ask. \
+  Enforced in: `services/common/herd_common/field_masking.py` (`keys_treated_as_password`, `defined_field_types`); `services/inventory/app/services/field_redaction.py` (`masked_field_keys`) \
+  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`, `test_masking_follows_the_template_as_it_is_now`, `test_password_field_keys_names_only_password_typed_keys`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_every_non_admin_read_masks_each_stored_key_the_template_does_not_type`, `test_against_main_every_read_only_adds_masking_and_keeps_typed_fields`, `test_admin_and_internal_reads_return_every_stored_value_in_clear`, `test_a_row_with_no_template_masks_every_non_empty_value`, `test_a_template_rename_through_the_api_masks_the_value_left_under_the_old_key`); `services/common/tests/test_field_masking.py` (`test_every_key_history_on_a_device_or_port_template`, `test_a_field_retyped_from_password_to_text_is_shown_as_text`, `test_on_a_dynamic_template_an_undefined_key_is_shown_unless_it_spells_a_password_key`, `test_a_template_that_defines_no_field_treats_every_key_as_password`, `test_malformed_sections_and_fields_define_nothing`, `test_a_key_defined_twice_is_password_if_either_definition_is`); `tests/integration/test_field_data_untyped_keys.py` (`test_a_renamed_password_field_keeps_the_stored_value_masked_for_a_non_admin`)
 - **INV-RED-5.** A non-admin template read (`GET /templates`, `GET /templates/{id}`)
   replaces the `default` of every `password` field with `********` when it is a
   non-empty string, because a device created without a value for the field stores that

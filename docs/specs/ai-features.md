@@ -1199,11 +1199,15 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   marker. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_tool_result_truncation`)
-- **AI-TOOL-4.** `get_device` and `get_device_ports` drop `field_data` keys the template
-  marks as password fields; when the template cannot be read, `field_data` is emptied
-  entirely. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_password_keys_for_template`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`)
+- **AI-TOOL-4.** `get_device` and `get_device_ports` drop every `field_data` key whose
+  stored value is treated as password-typed (`herd_common.field_masking.keys_treated_as_password`,
+  INV-RED-4 in `inventory.md`): a key the template marks as a password field, and a key
+  the template does not define as a field of another type, except that on a dynamic
+  template a key the template does not define is kept unless it equals a password
+  field's key in another case. A row with no template id has every key dropped; when the
+  template cannot be read, `field_data` is emptied entirely. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_template_fields`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`)
 - **AI-TOOL-5.** `get_device_current_config` answers `{has_config: false}` when the
   device has no config version. Otherwise it reads the newest version's id from
   inventory's listing (`limit=1`), refuses a listing item without an id as a tool error,
@@ -2195,8 +2199,8 @@ AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18.)
   AI-TOOL-12).
 - What the other AI surfaces send to the provider, as reviewed for issue #1464. Not
   masked because not a stored configuration or credential by design: `get_device` and
-  `get_device_ports` send every `field_data` value except password-typed fields
-  (AI-TOOL-4), so a credential in a field not typed `password` is sent;
+  `get_device_ports` send every `field_data` value except the ones AI-TOOL-4 drops, so a
+  credential in a field the template types as something other than `password` is sent;
   `get_device_config_schema` sends the driver's published schema or the registry's
   (driver-authored text); `find_path` sends cabling's path (device and port names);
   `propose_config_change` echoes only the new version's id and number, or inventory's

@@ -1,0 +1,124 @@
+"""The assistant's device and port tools and stored keys the template does not define (AI-TOOL-4).
+
+`get_device` and `get_device_ports` drop from a row's `field_data` every key
+`herd_common.field_masking.keys_treated_as_password` names for the row's template: a
+`password` field's key, and a key the template does not define as a field of another
+type (a field renamed, re-cased, or removed after the value was stored, or a key never
+in any template). On a dynamic template an undefined key is the recipe's returned
+instance attribute and is kept, unless it equals a password field's key in another
+case. The tool result is what the conversation stores and what the model reads.
+
+The matrix compares each key with main's rule (drop the template's `password` keys,
+exactly as spelled): nothing main dropped is kept, every untyped key outside a dynamic
+template is dropped, and a key the template defines as another type is kept as stored.
+"""
+
+import json
+import uuid
+
+import httpx
+import pytest
+from app.services.tools import ToolDispatcher
+
+TOKEN = "user-jwt"
+RESERVATION_ID = uuid.uuid4()
+DEVICE = uuid.uuid4()
+TEMPLATE = str(uuid.uuid4())
+
+SECTIONS = [
+    {
+        "name": "Access",
+        "fields": [
+            {"key": "admin_password", "type": "password"},
+            {"key": "host", "type": "string"},
+            {"key": "retyped", "type": "string"},
+            {"key": "vlan", "type": "number"},
+        ],
+    }
+]
+# key: (history, value, dropped on a device or port template, dropped on a dynamic one)
+KEYS = {
+    "admin_password": ("current password field", "v-admin", True, True),
+    "host": ("current text field", "v-host", False, False),
+    "vlan": ("current number field", 100, False, False),
+    "retyped": ("retyped from password to text", "v-retyped", False, False),
+    "password": ("renamed away", "v-renamed", True, False),
+    "Admin_Password": ("re-cased", "v-recased", True, True),
+    "legacy": ("removed", "v-removed", True, False),
+    "never_typed": ("never in any template", "v-never", True, False),
+    "mgmt_address": ("a recipe's returned attribute", "10.1.1.1", True, False),
+}
+STORED = {key: value for key, (_, value, _, _) in KEYS.items()}
+
+
+def _main_rule(stored: dict) -> dict:
+    password_keys = {f["key"] for s in SECTIONS for f in s["fields"] if f.get("type") == "password"}
+    return {k: v for k, v in stored.items() if k not in password_keys}
+
+
+def _dispatcher(template_type: str | None, *, port: bool = False) -> ToolDispatcher:
+    template = {"id": TEMPLATE, "sections": SECTIONS}
+    if template_type is not None:
+        template["template_type"] = template_type
+    row = {"id": str(uuid.uuid4()), "name": "r", "template_id": TEMPLATE, "field_data": STORED}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"/devices/{DEVICE}/ports"):
+            return httpx.Response(200, json=[row])
+        if path.endswith(f"/devices/{DEVICE}"):
+            return httpx.Response(200, json=row)
+        if path.endswith(f"/templates/{TEMPLATE}"):
+            return httpx.Response(200, json=template)
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    dispatcher = ToolDispatcher(token=TOKEN, reservation_id=RESERVATION_ID, http_client=client)
+    # The device scope check reads the reservation's device list; this file is about
+    # the field_data a tool returns, so the device is in scope.
+    dispatcher._reservation_device_ids = frozenset({DEVICE})
+    return dispatcher
+
+
+async def _tool_field_data(template_type: str | None, tool: str) -> tuple[dict, str]:
+    async with _dispatcher(template_type) as d:
+        result = await d.dispatch(tool, {"device_id": str(DEVICE)})
+    assert result.get("is_error") is not True, result
+    body = json.loads(result["content"])
+    row = body[0] if tool == "get_device_ports" else body
+    return row["field_data"], result["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["get_device", "get_device_ports"])
+@pytest.mark.parametrize("template_type", ["device", "port", "dynamic", None])
+async def test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields(tool, template_type):
+    field_data, content = await _tool_field_data(template_type, tool)
+    dynamic = template_type == "dynamic"
+    expected = {
+        key: value
+        for key, (_, value, dropped, dropped_dynamic) in KEYS.items()
+        if not (dropped_dynamic if dynamic else dropped)
+    }
+    assert field_data == expected
+    for key, (_, value, dropped, dropped_dynamic) in KEYS.items():
+        if dropped_dynamic if dynamic else dropped:
+            assert json.dumps(value) not in content, key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["get_device", "get_device_ports"])
+@pytest.mark.parametrize("template_type", ["device", "port", "dynamic"])
+async def test_against_main_each_tool_only_drops_more_and_keeps_typed_fields(tool, template_type):
+    field_data, _ = await _tool_field_data(template_type, tool)
+    main = _main_rule(STORED)
+    defined = {f["key"]: f["type"] for s in SECTIONS for f in s["fields"]}
+    problems = []
+    for key, (history, value, _, _) in KEYS.items():
+        if key not in main and key in field_data:
+            problems.append(f"{key} ({history}): main dropped it, now kept")
+        if key in defined and defined[key] != "password" and field_data.get(key) != value:
+            problems.append(f"{key} ({history}): a typed field changed")
+        if key not in defined and template_type != "dynamic" and key in field_data:
+            problems.append(f"{key} ({history}): an untyped key is kept")
+    assert problems == []

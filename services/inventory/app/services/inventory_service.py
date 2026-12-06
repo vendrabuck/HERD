@@ -1,3 +1,4 @@
+import json
 import logging
 import uuid
 from typing import Any
@@ -37,15 +38,28 @@ def _device_write_refused(exc: IntegrityError, name: str) -> HTTPException:
     return HTTPException(status_code=409, detail=DEVICE_CONSTRAINT_DETAIL)
 
 
+def _same_json(a: Any, b: Any) -> bool:
+    """True when two JSON values are the same value of the same JSON type (so
+    `true` is not `1`, and `1` is not `1.0`)."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
 def validate_field_data(
-    template: DeviceTemplate, field_data: dict[str, Any], allow_unknown: bool = False
+    template: DeviceTemplate,
+    field_data: dict[str, Any],
+    allow_unknown: bool = False,
+    stored: dict[str, Any] | None = None,
 ) -> None:
     """Validate field_data against the template's section/field definitions.
 
     allow_unknown is set only on the internal dynamic-instance create path: a
     recipe's create_instance result contributes instance attributes (management
     address, instance ref, etc.) that are not template fields, so unknown keys
-    must be tolerated there. Every other caller rejects unknown keys.
+    must be tolerated there. Every other caller rejects unknown keys, except
+    that an update (which passes the row's `stored` field_data) may carry a key
+    the template does not define with the very value the row already stores
+    under it: the template changed after the value was written, and the update
+    keeps it unchanged. An update that leaves such a key out removes it.
     """
     all_fields: dict[str, dict] = {}
     for section in template.sections:
@@ -54,7 +68,12 @@ def validate_field_data(
 
     # Check for unknown keys
     if not allow_unknown:
-        unknown = set(field_data.keys()) - set(all_fields.keys())
+        kept = stored or {}
+        unknown = {
+            key
+            for key in set(field_data.keys()) - set(all_fields.keys())
+            if key not in kept or not _same_json(kept[key], field_data[key])
+        }
         if unknown:
             raise HTTPException(
                 status_code=422,
@@ -223,7 +242,7 @@ async def update_device(
         )
         template = result.scalar_one_or_none()
         if template:
-            validate_field_data(template, update_data["field_data"])
+            validate_field_data(template, update_data["field_data"], stored=device.field_data)
 
     device_name = update_data.get("name", device.name)
     for field, value in update_data.items():
