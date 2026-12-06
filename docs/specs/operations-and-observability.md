@@ -2094,7 +2094,8 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   takes"}` before the route runs, and stores or changes nothing. PostgreSQL refuses a
   NUL in `secrets.description` (SQLSTATE 22021); before issue #1764 the schema took one
   and the commit answered 500. A tab or a line break is stored. A name keeps its own
-  rule (OPS-SECRET-9), and a value is encrypted, so neither needs this one. \
+  rule (OPS-SECRET-1 on a create, OPS-SECRET-9 on the read by name), and a value is
+  encrypted, so neither needs this one. \
   Enforced in: `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`); `services/secrets/app/schemas/secret.py` (`_SecretFields`, `SecretUpdate`) \
   Pinned by: `services/secrets/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_create_with_a_nul_in_its_description_is_a_422_and_stores_nothing`, `test_an_internal_create_with_a_nul_in_its_description_is_a_422_and_stores_nothing`, `test_an_update_with_a_nul_in_its_description_is_a_422_and_changes_nothing`, `test_a_description_with_tabs_and_newlines_is_stored`); `services/secrets/tests/test_request_text_nul_live_pg.py` (`test_a_create_and_an_update_with_a_nul_description_are_a_422_with_no_query`, `test_postgres_refuses_a_nul_in_a_description`)
 

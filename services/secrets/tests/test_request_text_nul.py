@@ -34,7 +34,7 @@ from sqlalchemy.pool import StaticPool
 SECRET_KEY = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 TOKEN = {"X-Internal-Token": "test-token"}
 
-_NAME = (OWN_RULE, "name_problem refuses every control character, NUL included (OPS-SECRET-9)")
+_NAME = (OWN_RULE, "name_problem refuses every control character, NUL included (OPS-SECRET-1)")
 _DATA = (ENCRYPTED_OR_HASHED, "encrypted into secrets.ciphertext (bytea)")
 CLASSIFICATION = {
     "SecretCreate.name": _NAME,

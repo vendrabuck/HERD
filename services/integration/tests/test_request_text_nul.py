@@ -38,7 +38,7 @@ CLASSIFICATION = {
     "WebhookCreate.event_types[]": (FIXED_SET, "KNOWN_EVENT_TYPES"),
     "WebhookCreate.secret": (
         ENCRYPTED_OR_HASHED,
-        "the signing key, stored encrypted by the secrets service (INTEG-HOOK-26)",
+        "the signing key, stored encrypted by the secrets service (INTEG-HOOK-24)",
     ),
     "V1ReservationRequest.purpose": (
         TEXT_COLUMN,

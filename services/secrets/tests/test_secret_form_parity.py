@@ -24,7 +24,7 @@ starts with a blank entry, so it refuses such a value by decision rather than le
 with nothing typed replace a stored credential; the API accepts it for a caller who
 means it. This file pins that the app accepts each, so each case's text stays true of
 what the service does. A NUL in the description is no longer one of them: the schema
-refuses it with the 422 `text_holds_nul` (OPS-SECRET-15, issue #1764), so the form and
+refuses it with the 422 `text_holds_nul` (OPS-SECRET-30, issue #1764), so the form and
 the service agree. The body limit (a 413 past
 `MAX_REQUEST_BODY_BYTES`) is the other place the service refuses what the form sends;
 it is configurable per deployment, so the form leaves it to the service and the page
