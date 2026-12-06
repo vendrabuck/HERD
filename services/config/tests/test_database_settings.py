@@ -27,7 +27,6 @@ from app.config_store import bootstrap_from_env, load_config
 from app.main import app
 from httpx import ASGITransport, AsyncClient
 
-CFG_PASSWORD = "test-config-pass"
 SERVICES_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = SERVICES_DIR.parent
 DATABASE_KEYS = ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB")
@@ -44,14 +43,6 @@ OLD_FILE = {
     "POSTGRES_DB": "page-db",
 }
 DOT_ENV = {"POSTGRES_USER": "herd", "POSTGRES_PASSWORD": "env-password", "POSTGRES_DB": "herd"}
-
-
-@pytest.fixture
-async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        resp = await c.post("/login", json={"password": CFG_PASSWORD})
-        c.headers["Authorization"] = f"Bearer {resp.json()['token']}"
-        yield c
 
 
 def _write(values: dict) -> bytes:

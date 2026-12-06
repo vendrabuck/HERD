@@ -42,10 +42,7 @@ import yaml
 from app import config_store
 from app.config_schema import SCHEMA_KEYS
 from app.config_store import bootstrap_from_env, load_config, setting_problems
-from app.main import app
-from httpx import ASGITransport, AsyncClient
 
-CFG_PASSWORD = "test-config-pass"
 SERVICES_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = SERVICES_DIR.parent
 BASE_FILE = "docker-compose.yml"
@@ -254,14 +251,6 @@ def test_every_overlay_is_a_scenario():
         "infra/oidc-test/docker-compose.yml",
     }
     assert expected <= layered
-
-
-@pytest.fixture
-async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        resp = await c.post("/login", json={"password": CFG_PASSWORD})
-        c.headers["Authorization"] = f"Bearer {resp.json()['token']}"
-        yield c
 
 
 @pytest.mark.parametrize(
