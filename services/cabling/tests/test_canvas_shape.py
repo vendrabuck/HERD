@@ -184,6 +184,44 @@ def test_each_json_type_in_each_position(path, value, message):
     )
 
 
+# The kind of a node, an element, a line, and a topology: each is any string by
+# decision (topology.md TOPO-SHAPE-10, issue #1784), since an older canvas or a
+# shared template may carry one the editor does not list and the editor draws any
+# string. The names every JavaScript object inherits are listed because the editor
+# once broke on them.
+KIND_POSITIONS = [
+    ("nodes", 0, "type"),
+    ("nodes", 0, "data", "element", "element_type"),
+    ("nodes", 0, "data", "topologyType"),
+    ("nodes", 0, "data", "device", "topology_type"),
+    ("edges", 0, "type"),
+    ("edges", 0, "data", "layer"),
+]
+KIND_TEXTS = [
+    "bogus_kind",
+    "",
+    "constructor",
+    "__defineGetter__",
+    "__defineSetter__",
+    "hasOwnProperty",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toString",
+    "valueOf",
+    "__proto__",
+    "toLocaleString",
+]
+
+
+@pytest.mark.parametrize("path", KIND_POSITIONS, ids=lambda p: ".".join(str(x) for x in p))
+def test_any_string_passes_as_a_kind(path):
+    for text in KIND_TEXTS:
+        assert canvas_problem(_set(_base(), path, text)) is None, text
+        assert stored_shape_problem(_set(_base(), path, text)) is None, text
+
+
 @pytest.mark.parametrize(
     "value_id", [k for k in VALUES if k not in ("object", "object_with_a_key")]
 )

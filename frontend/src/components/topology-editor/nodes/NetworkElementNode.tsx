@@ -1,7 +1,8 @@
 import { useState, useRef, useEffect } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { useTopologyStore } from "@/stores/topologyStore";
-import { ELEMENT_ICONS, ELEMENT_LABELS } from "@/lib/networkElements";
+import { elementTypeLabel } from "@/lib/networkElements";
+import { ElementTypeIcon } from "../ElementTypeIcon";
 import type { NetworkElementNode as NetworkElementNodeType } from "@/types/topology.types";
 
 // Dashed NEUTRAL gray, deliberately distinct from DynamicPlaceholderNode's
@@ -32,7 +33,9 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
     if (editing) inputRef.current?.focus();
   }, [editing]);
 
-  const Icon = ELEMENT_ICONS[element.element_type];
+  // Issue #1784: the stored type can be any string; an unknown one draws a
+  // generic icon and shows the type as its label.
+  const typeLabel = elementTypeLabel(element.element_type);
 
   const commit = () => {
     if (editEndedRef.current) return;
@@ -68,10 +71,10 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
 
       <div className="flex flex-col items-center gap-1">
         <span className="inline-flex items-center justify-center w-8 h-8 rounded bg-gray-200 text-gray-600">
-          <Icon className="w-4 h-4" />
+          <ElementTypeIcon type={element.element_type} className="w-4 h-4" />
         </span>
         <span className="text-[10px] uppercase tracking-wide text-gray-500">
-          {ELEMENT_LABELS[element.element_type]}
+          {typeLabel}
         </span>
 
         {editing ? (
@@ -85,7 +88,7 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
               if (e.key === "Enter") commit();
               if (e.key === "Escape") cancel();
             }}
-            aria-label={`Label for ${ELEMENT_LABELS[element.element_type]}`}
+            aria-label={`Label for ${typeLabel}`}
             className="nodrag w-full text-sm font-semibold text-center border border-gray-300 rounded px-1 py-0.5 bg-white text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         ) : (

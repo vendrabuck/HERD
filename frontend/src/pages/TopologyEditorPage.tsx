@@ -55,6 +55,7 @@ import {
   nodeKeyboardHelp,
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
+import { REACT_FLOW_EDGE_TYPES, REACT_FLOW_NODE_TYPES, withDrawableType } from "@/lib/canvasRenderTypes";
 import { findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
 import {
@@ -110,11 +111,7 @@ import { RoutingPanel } from "@/components/topology-editor/RoutingPanel";
 import { Modal } from "@/components/ui/Modal";
 import { useCreateTemplateFromTopology } from "@/api/topologyTemplates";
 import apiClient from "@/api/client";
-import { DeviceNode } from "@/components/topology-editor/nodes/DeviceNode";
-import { DynamicPlaceholderNode } from "@/components/topology-editor/nodes/DynamicPlaceholderNode";
-import { NetworkElementNode } from "@/components/topology-editor/nodes/NetworkElementNode";
-import { LayerEdge } from "@/components/topology-editor/edges/LayerEdge";
-import { BundledEdge } from "@/components/topology-editor/edges/BundledEdge";
+import { CANVAS_EDGE_TYPES, CANVAS_NODE_TYPES } from "@/components/topology-editor/canvasTypes";
 import {
   groupEdgesForRender,
   isAnnotationEdge,
@@ -175,13 +172,6 @@ interface PendingElementAttach {
   elementLabel: string;
   elementType: NetworkElementType;
 }
-
-const nodeTypes = {
-  deviceNode: DeviceNode,
-  dynamicPlaceholderNode: DynamicPlaceholderNode,
-  networkElementNode: NetworkElementNode,
-};
-const edgeTypes = { layerEdge: LayerEdge, bundledEdge: BundledEdge };
 
 // Issue #1323: React Flow's multi-selection key, passed explicitly so the key
 // the node help text names (nodeKeyboardHelp) is the key React Flow listens
@@ -450,10 +440,15 @@ function TopologyEditorInner() {
   // Issue #1066: the fork's server-reported invalid lines are overlaid first,
   // on copies, so a bundle containing one goes red through BundledEdge's
   // any-member rule and the store's edges never carry the reason.
-  const { renderEdges, bundleMembers } = useMemo(
-    () => groupEdgesForRender(withServerEdgeProblems(edges, serverEdgeProblems), isReadOnly),
-    [edges, serverEdgeProblems, isReadOnly],
-  );
+  // Issue #1784: a stored edge type React Flow would look up as an inherited
+  // object member is handed over as no type (withDrawableType).
+  const { renderEdges, bundleMembers } = useMemo(() => {
+    const grouped = groupEdgesForRender(withServerEdgeProblems(edges, serverEdgeProblems), isReadOnly);
+    return {
+      ...grouped,
+      renderEdges: grouped.renderEdges.map((e) => withDrawableType(e, CANVAS_EDGE_TYPES, REACT_FLOW_EDGE_TYPES)),
+    };
+  }, [edges, serverEdgeProblems, isReadOnly]);
 
   // A select or remove EdgeChange targeting a bundle id is expanded into the
   // same change against every one of its member ids before forwarding to
@@ -616,6 +611,8 @@ function TopologyEditorInner() {
   // changes), so a drag that moves one node does not hand React Flow a new
   // object for every other node on every frame.
   const [labelledNodeCache] = useState(() => new WeakMap<Node<CanvasNodeData>, Node<CanvasNodeData>>());
+  // Issue #1784: a stored node type React Flow would look up as an inherited
+  // object member is handed over as no type (withDrawableType).
   const renderNodes = useMemo(
     () =>
       nodes.map((n) => {
@@ -624,7 +621,7 @@ function TopologyEditorInner() {
         }
         let labelled = labelledNodeCache.get(n);
         if (!labelled) {
-          labelled = { ...n, ariaLabel: nodeAccessibleName(n) };
+          labelled = { ...withDrawableType(n, CANVAS_NODE_TYPES, REACT_FLOW_NODE_TYPES), ariaLabel: nodeAccessibleName(n) };
           labelledNodeCache.set(n, labelled);
         }
         return labelled;
@@ -2148,8 +2145,8 @@ function TopologyEditorInner() {
             onNodesDelete={handleNodesDelete}
             onConnect={handleConnect}
             isValidConnection={isValidConnection}
-            nodeTypes={nodeTypes}
-            edgeTypes={edgeTypes}
+            nodeTypes={CANVAS_NODE_TYPES}
+            edgeTypes={CANVAS_EDGE_TYPES}
             connectionMode={ConnectionMode.Loose}
             nodesDraggable={!isReadOnly && canvasReady}
             nodesConnectable={!isReadOnly && canvasReady}

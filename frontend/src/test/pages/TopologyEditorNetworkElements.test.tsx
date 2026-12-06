@@ -72,6 +72,7 @@ import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import type { CanvasNodeData, NetworkElementNodeData } from "@/types/topology.types";
+import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
 const TOPO_ID = "topo-1";
 
@@ -331,4 +332,84 @@ describe("TopologyEditorPage network elements (ADR 0012 phase 2)", () => {
     expect(screen.getByRole("button", { name: /Reserve Topology \(1 device\)/ })).toBeInTheDocument();
   });
 
+});
+
+// Issue #1784: a stored canvas can type a node or an edge with any string
+// (cabling does not judge `type`), and React Flow looks the type up in a way
+// that finds a member every object inherits. The page hands React Flow such a
+// node or edge with no type, which React Flow draws as its default, keeps the
+// stored type in the store, and saves it back unchanged. The drawing itself,
+// through the real React Flow, is pinned in
+// test/components/unknownCanvasTypes.test.tsx.
+describe("TopologyEditorPage stored node and edge types it does not register (issue #1784)", () => {
+  const NAMES = ["bogus_kind", ...INHERITED_MEMBER_NAMES];
+
+  function storedCanvas() {
+    return {
+      nodes: [
+        elementNode("n-elem"),
+        elementNode("n-elem-2"),
+        ...NAMES.map((name, i) => ({
+          id: `n-${i}`,
+          type: name,
+          position: { x: 0, y: 40 * i },
+          data: { label: `stored ${name}` },
+        })),
+      ],
+      edges: [
+        // Its own pair of nodes, so it is not bundled with another edge.
+        { id: "e-known", source: "n-elem-2", target: "n-elem", type: "layerEdge", data: { layer: "L2" } },
+        ...NAMES.map((name, i) => ({
+          id: `e-${i}`,
+          source: "n-elem",
+          target: `n-${i}`,
+          type: name,
+          data: { layer: "L2" },
+        })),
+      ],
+    };
+  }
+
+  it("hands React Flow each such node and edge with no type, keeps the stored type, and saves it back", async () => {
+    let putBody: { canvas_data: ReturnType<typeof storedCanvas> } | null = null;
+    server.use(
+      // Ahead of baseHandlers, whose topology read has no canvas.
+      http.get(`/api/cabling/topologies/${TOPO_ID}`, () =>
+        HttpResponse.json({ ...PARENT_TOPOLOGY, canvas_data: storedCanvas() }),
+      ),
+      ...baseHandlers(),
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
+        putBody = JSON.parse(await request.text()) as { canvas_data: ReturnType<typeof storedCanvas> };
+        return HttpResponse.json(PARENT_TOPOLOGY);
+      }),
+    );
+    renderPage();
+    await screen.findByText("Parent topology");
+    await waitForCanvasReady();
+    await waitFor(() => expect(useTopologyStore.getState().nodes).toHaveLength(NAMES.length + 2));
+
+    const drawnNodes = rfProps.current!.nodes as Array<{ id: string; type?: string }>;
+    const drawnEdges = rfProps.current!.edges as Array<{ id: string; type?: string }>;
+    NAMES.forEach((name, i) => {
+      expect(drawnNodes.find((n) => n.id === `n-${i}`)).toHaveProperty("type", undefined);
+      expect(drawnEdges.find((e) => e.id === `e-${i}`)).toHaveProperty("type", undefined);
+      expect(useTopologyStore.getState().nodes.find((n) => n.id === `n-${i}`)?.type).toBe(name);
+      expect(useTopologyStore.getState().edges.find((e) => e.id === `e-${i}`)?.type).toBe(name);
+    });
+    // The editor's own types pass through as stored.
+    expect(drawnNodes.find((n) => n.id === "n-elem")?.type).toBe("networkElementNode");
+    expect(drawnEdges.find((e) => e.id === "e-known")?.type).toBe("layerEdge");
+
+    // A change and a Save: the canvas sent carries every stored type unchanged.
+    act(() => {
+      useTopologyStore.setState((s) => ({ nodes: [...s.nodes, elementNode("n-added")] }));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putBody).not.toBeNull());
+    const sent = putBody!.canvas_data;
+    NAMES.forEach((name, i) => {
+      expect(sent.nodes.find((n) => n.id === `n-${i}`)?.type).toBe(name);
+      expect(sent.edges.find((e) => e.id === `e-${i}`)?.type).toBe(name);
+    });
+  });
 });

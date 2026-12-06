@@ -1530,7 +1530,8 @@ reserves it. Every step works from the keyboard alone (issue #1323).
 (`hydrateCanvasNodes`), `frontend/src/components/topology-editor/edges/edgeStatus.ts`,
 `frontend/src/lib/canvasAdd.ts`, `frontend/src/lib/canvasPlacement.ts`,
 `frontend/src/lib/canvasConnect.ts`, `frontend/src/lib/deviceEmptyState.ts`,
-`frontend/src/index.css`;
+`frontend/src/lib/canvasRenderTypes.ts`, `frontend/src/lib/networkElements.ts`,
+`frontend/src/components/topology-editor/canvasTypes.ts`, `frontend/src/index.css`;
 routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
 `POST /topologies/{id}/validate`, `POST /templates/from-topology/{id}`.
 
@@ -1583,6 +1584,21 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   `missing_device` (issue #989). \
   Enforced in: `frontend/src/lib/canvasNodes.ts` (`isDeviceNode`); `frontend/src/components/topology-editor/nodes/DeviceNode.tsx` (`DeviceNode`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorDeviceLessNode.test.tsx` (`opens the seeded half-wired chain without reaching the error boundary`, `refuses a new connection to the device-less node with a toast instead of throwing`, `selecting, moving, and deleting the node and its edges does not throw`); `frontend/src/test/components/DeviceNode.test.tsx` (`renders an unknown-device placeholder with its handles when data has no device`)
+- **TOPO-UI-35.** No string in a stored canvas keeps the editor from drawing it (issue
+  #1784). A node or line whose stored `type` is neither one of the editor's own
+  (`deviceNode`, `dynamicPlaceholderNode`, `networkElementNode`; `layerEdge`,
+  `bundledEdge`) nor one React Flow draws itself is handed to React Flow with no type,
+  so it draws as React Flow's default node or line, a name every JavaScript object
+  inherits (`constructor`, `toString`, `__proto__`, and the rest) included; the store
+  keeps the stored type, and a save sends it back unchanged. A network element whose
+  `element_type` is not one of the four draws a generic icon with the stored type as its
+  label (`Unknown element` when the type is missing, empty, or not a string), and the
+  attach dialog for it shows the same generic icon. A line layer the editor does not
+  list draws with the `L2` style and label, and a device's unknown topology type with
+  the neutral colors (docs/specs/CONVENTIONS.md, Frontend, issue #1772). Cabling stores
+  each of these as sent (TOPO-SHAPE-10). \
+  Enforced in: `frontend/src/lib/canvasRenderTypes.ts` (`withDrawableType`, `REACT_FLOW_NODE_TYPES`, `REACT_FLOW_EDGE_TYPES`); `frontend/src/components/topology-editor/canvasTypes.ts` (`CANVAS_NODE_TYPES`, `CANVAS_EDGE_TYPES`); `frontend/src/lib/networkElements.ts` (`elementIcon`, `elementTypeLabel`, `UNKNOWN_ELEMENT_LABEL`); `frontend/src/components/topology-editor/ElementTypeIcon.tsx` (`ElementTypeIcon`); `frontend/src/components/topology-editor/nodes/NetworkElementNode.tsx` (`NetworkElementNode`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \
+  Pinned by: `frontend/src/test/components/unknownCanvasTypes.test.tsx` (`a stored node or edge type the editor does not register draws as React Flow's default (issue #1784)`, `a network element whose stored type the editor does not know (issue #1784)`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`TopologyEditorPage stored node and edge types it does not register (issue #1784)`); `frontend/src/test/components/ElementAttachDialog.test.tsx` (`ElementAttachDialog with an element type it does not know (issue #1784)`)
 - **TOPO-UI-3.** The palette lists only `dut_only` devices, hides devices already on the
   canvas, can hide exclusive `RESERVED` devices, refuses to drag an unavailable device,
   and offers dynamic templates and the four network element types as separate sections. \
@@ -2362,6 +2378,17 @@ sections 8.4 to 8.14.
   name to the same rules, as a rejected row (TOPO-BULK-10). \
   Enforced in: `services/cabling/app/schemas/_types.py` (`ColumnText`, `NAME_MAX_LENGTH`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`); `services/cabling/app/schemas/topology.py` (`TopologyCreate`, `TopologyClone`, `TopologyUpdate`, `TopologyRestoreRequest`); `services/cabling/app/schemas/template.py` (`TemplateCreate`, `TemplateFromTopologyRequest`, `TemplateUpdate`, `InstantiateRequest`) \
   Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_every_name_and_description_holding_a_nul_is_a_422`)
+- **TOPO-SHAPE-10.** The kind of a node, an element, a line, and a topology is any
+  string: a node's and an edge's `type` (which no rule judges), and
+  `data.element.element_type`, `data.layer`, `data.topologyType`, and
+  `data.device.topology_type` (which TOPO-SHAPE-1 judges only as strings) are stored and
+  answered as sent, whatever the text, a value the editor does not list and a name
+  every JavaScript object inherits included. By decision (issue #1784): an older
+  canvas, one written through the API, or a shared topology template may carry such a
+  value, and the editor draws any string (TOPO-UI-35), so refusing one on write would
+  refuse the next save of every such canvas and make no canvas any easier to read. \
+  Enforced in: `services/cabling/app/services/canvas_shape.py` (`canvas_problem`, `stored_shape_problem`) \
+  Pinned by: `services/cabling/tests/test_canvas_shape.py` (`test_any_string_passes_as_a_kind`); `services/cabling/tests/test_canvas_shape_routes.py` (`test_kinds_the_editor_does_not_list_are_stored_as_sent`)
 
 **Out of scope.** The editor's own handling of a canvas it loads is sections 8.17 and
 8.20.

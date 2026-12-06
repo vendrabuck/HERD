@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/Button";
 import { usePortAvailability } from "./wiring/usePortAvailability";
 import { PortColumn, type PortRowVisual, type Side } from "./wiring/PortColumn";
 import { filterPorts } from "./wiring/filterPorts";
-import { ELEMENT_ICONS } from "@/lib/networkElements";
+import { ElementTypeIcon } from "./ElementTypeIcon";
 import type { TopologyType } from "@/types/device.types";
 import type { NetworkElementType } from "@/types/topology.types";
 import type { Port } from "@/types/port.types";
@@ -126,7 +126,6 @@ export function ElementAttachDialog({
     onConfirm(Array.from(selected, ([portId, portName]) => ({ portId, portName })));
   }, [selected, connectionsUnknown, onConfirm]);
 
-  const Icon = ELEMENT_ICONS[elementType];
   const side: Side = "source";
 
   const confirmLabel =
@@ -171,7 +170,7 @@ export function ElementAttachDialog({
               0012 "Editing surface"). Elements have no ports to select. */}
           <div className="flex-1 flex flex-col items-center justify-center gap-2 border-x border-gray-200 min-w-[240px] bg-gray-50 p-4">
             <span className="inline-flex items-center justify-center w-10 h-10 rounded bg-gray-200 text-gray-600">
-              <Icon className="w-5 h-5" />
+              <ElementTypeIcon type={elementType} className="w-5 h-5" />
             </span>
             <span className="text-sm font-semibold text-gray-900 text-center">{elementLabel}</span>
             <span className="text-[11px] text-gray-500 text-center">

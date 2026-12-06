@@ -19,6 +19,8 @@ vi.mock("@/api/connections", () => ({
 }));
 
 import { ElementAttachDialog } from "@/components/topology-editor/ElementAttachDialog";
+import { NETWORK_ELEMENT_TYPES } from "@/lib/networkElements";
+import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
 const OTHER_DEVICE = "device-other";
 const SOURCE_CONNS = [connectionFixture("c1", SOURCE_DEVICE, "eth2", OTHER_DEVICE, "x1")];
@@ -185,5 +187,32 @@ describe("ElementAttachDialog load failures", () => {
       "Could not load this device's connections. cabling is down",
     );
     expect(screen.queryByText("eth1")).not.toBeInTheDocument();
+  });
+});
+
+// Issue #1784: the element's type comes from stored canvas data, which can
+// hold any string; an unknown one, a name every object inherits included,
+// shows the generic element icon and the dialog still opens.
+describe("ElementAttachDialog with an element type it does not know (issue #1784)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockStandardPorts(mockUsePorts);
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: false });
+  });
+
+  it.each(["bogus_kind", ...INHERITED_MEMBER_NAMES])("element type %s shows the generic icon", (name) => {
+    const { container } = render(
+      <ElementAttachDialog {...baseProps({ elementType: name as (typeof NETWORK_ELEMENT_TYPES)[number]["type"] })} />,
+    );
+    expect(screen.getByText("Attach dut-01 to Mgmt VLAN")).toBeInTheDocument();
+    expect(container.ownerDocument.querySelector("svg.lucide-shapes")).not.toBeNull();
+  });
+
+  it("each known type shows its own icon, not the generic one", () => {
+    for (const entry of NETWORK_ELEMENT_TYPES) {
+      const { unmount } = render(<ElementAttachDialog {...baseProps({ elementType: entry.type })} />);
+      expect(document.querySelector("svg.lucide-shapes")).toBeNull();
+      unmount();
+    }
   });
 });
