@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
+from app.schemas._types import ColumnText, OptionalUUIDStr, UUIDStr, UUIDStrList
 from app.schemas.topology import InvalidEdge
 from app.services.canvas_shape import CanvasData
 from pydantic import BaseModel, Field
@@ -21,7 +21,7 @@ class ForkCreate(BaseModel):
     reservation_id: uuid.UUID
     parent_topology_id: uuid.UUID | None = None
     parent_version_id: uuid.UUID | None = None
-    created_by: str | None = None
+    created_by: ColumnText | None = None
     member_device_ids: UUIDStrList
 
 
@@ -185,7 +185,7 @@ class ForkSaveRequest(BaseModel):
     """
 
     canvas_data: CanvasData
-    created_by: str | None = None
+    created_by: ColumnText | None = None
     member_device_ids: UUIDStrList
 
 

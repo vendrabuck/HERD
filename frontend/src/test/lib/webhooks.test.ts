@@ -39,8 +39,9 @@ describe("the register form mirrors the server's schema (INTEG-UI-7)", () => {
     expect(webhookFormProblem(c.form) === null).toBe(c.known_disagreement ? true : c.accepted);
   });
 
-  it("the only case the form sends and the server refuses is a lone surrogate", () => {
+  it("the only cases the form sends and the server refuses are a NUL and a lone surrogate", () => {
     expect(CASES.filter((c) => c.known_disagreement).map((c) => [c.case, c.accepted])).toEqual([
+      ["a URL containing NUL", false],
       ["a lone surrogate", false],
     ]);
   });

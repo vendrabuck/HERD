@@ -703,7 +703,23 @@
           "reservation.created"
         ]
       },
-      "accepted": true
+      "accepted": false,
+      "known_disagreement": "The form sends it; the server refuses the body with the 422 in server_answer (PostgreSQL stores no NUL in a text column), whose message the page shows.",
+      "server_answer": {
+        "status": 422,
+        "body": {
+          "detail": [
+            {
+              "type": "text_holds_nul",
+              "loc": [
+                "body",
+                "target_url"
+              ],
+              "msg": "Value holds a NUL character, which no database column takes"
+            }
+          ]
+        }
+      }
     },
     {
       "case": "an upper-case https scheme",

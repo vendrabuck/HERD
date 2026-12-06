@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import AuthMethod
@@ -20,7 +21,7 @@ class LdapSyncStatusResponse(BaseModel):
 
 
 class MappingCreateRequest(BaseModel):
-    group_dn: str = Field(min_length=1, max_length=2000)
+    group_dn: ColumnText = Field(min_length=1, max_length=2000)
     herd_group_id: uuid.UUID
 
 

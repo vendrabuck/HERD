@@ -3,6 +3,7 @@
 import uuid
 from datetime import datetime
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 # The event names a subscription may subscribe to. These mirror the `event`
@@ -22,10 +23,10 @@ KNOWN_EVENT_TYPES = {
 
 
 class WebhookCreate(BaseModel):
-    target_url: str = Field(min_length=1, max_length=2048)
+    target_url: ColumnText = Field(min_length=1, max_length=2048)
     event_types: list[str] = Field(min_length=1)
     secret: str | None = Field(default=None, max_length=512)
-    description: str | None = Field(default=None, max_length=1024)
+    description: ColumnText | None = Field(default=None, max_length=1024)
 
     @field_validator("target_url")
     @classmethod

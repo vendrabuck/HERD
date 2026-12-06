@@ -1,11 +1,12 @@
 import uuid
 from datetime import datetime
 
+from herd_common.column_text import ColumnText
 from pydantic import BaseModel, Field, field_serializer
 
 
 class AssistantRequest(BaseModel):
-    question: str = Field(..., min_length=1, max_length=4000)
+    question: ColumnText = Field(..., min_length=1, max_length=4000)
     # Branch 3: when None, the route creates a new conversation; when set,
     # the route looks up the existing conversation (404 on miss or wrong
     # owner) and appends this question as the next user turn.

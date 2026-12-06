@@ -52,12 +52,15 @@ def created_instance_ref(result: dict) -> str | None:
     success with no instance_ref, an empty one, or a non-string one is treated
     as a failed create (issue #937): the consumer leaves the ledger row CREATING
     for a keyed teardown, and the package validator fails the draft, instead of
-    an ACTIVE row carrying a live instance nothing can address.
+    an ACTIVE row carrying a live instance nothing can address. So is a ref that
+    holds a NUL character (issue #1764): `dynamic_instances.instance_ref` is a text
+    column PostgreSQL refuses one in, and a ref is an identity, so it is not
+    rewritten the way a transcript line is (`driver_sandbox.storable_driver_text`).
     """
     output = result.get("output")
     if not isinstance(output, dict):
         return None
     ref = output.get("instance_ref")
-    if isinstance(ref, str) and ref.strip():
+    if isinstance(ref, str) and ref.strip() and "\x00" not in ref:
         return ref
     return None
