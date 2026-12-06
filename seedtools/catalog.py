@@ -132,6 +132,8 @@ TEMPLATE_PREFIX.update(
 TOTAL_DEVICES = 1000
 NUM_ADMINS = 50
 NUM_USERS = 1000
+# admin1 to admin40 join Lab Admins; the rest of the admins join Lab Managers.
+NUM_LAB_ADMINS = 40
 
 # Health-polling demo subset (for screenshots). Only these devices opt into
 # periodic liveness polling, via a per-device poll_interval_seconds, so a fresh

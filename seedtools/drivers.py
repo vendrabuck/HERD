@@ -4,12 +4,12 @@ packages zipped straight from disk, and the get-or-create upload helper.
 
 import io
 import os
-import sys
 import zipfile
 
 import httpx
 
 from .client import BASE, REPO_ROOT
+from .pool import expect, not_listed
 
 
 def _make_dummy_zip(name: str) -> bytes:
@@ -311,7 +311,7 @@ def _make_frr_driver_zip() -> bytes | None:
     driver_py = os.path.join(FRR_DRIVER_DIR, "driver.py")
     metadata_json = os.path.join(FRR_DRIVER_DIR, "driver_metadata.json")
     if not (os.path.isfile(driver_py) and os.path.isfile(metadata_json)):
-        print(f"  WARN: FRR driver package not found at {FRR_DRIVER_DIR}; skipping FRR seed")
+        print(f"  WARNING: FRR driver package not found at {FRR_DRIVER_DIR}; skipping FRR seed")
         return None
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -337,7 +337,7 @@ def _make_driver_zip_from_dir(driver_dir: str) -> bytes | None:
     driver_py = os.path.join(driver_dir, "driver.py")
     metadata_json = os.path.join(driver_dir, "driver_metadata.json")
     if not (os.path.isfile(driver_py) and os.path.isfile(metadata_json)):
-        print(f"  WARN: driver package not found at {driver_dir}; skipping NOS lab seed")
+        print(f"  WARNING: driver package not found at {driver_dir}; skipping NOS lab seed")
         return None
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -361,6 +361,10 @@ def get_or_create_driver(
     FILE is replaced (PUT /drivers/{id}/file) with the supplied zip_bytes so a
     re-seed picks up an updated driver.py and its new SHA. Off by default so the
     heavy default seed never churns stable driver packages.
+
+    The create must answer 201 or 409 (exists), the listing 200, and the
+    replace 200; anything else, or a 409 whose driver the listing does not hold,
+    raises SeedRequestError (issue #1753).
     """
     if zip_bytes is None:
         zip_bytes = _make_dummy_zip(name)
@@ -370,31 +374,26 @@ def get_or_create_driver(
         data={"name": name, "connection_type": connection_type, "description": f"{name} driver"},
         files={"file": (filename, zip_bytes, "application/zip")},
     )
-    if resp.status_code == 201:
+    if expect(resp, {201, 409}).status_code == 201:
         did = resp.json()["id"]
         print(f"  Created driver: {name} ({did})")
         return did
 
     # Already exists (409); look it up
-    listing = client.get(f"{BASE}/inventory/drivers", params={"limit": 500})
+    listing = expect(client.get(f"{BASE}/inventory/drivers", params={"limit": 500}), {200})
     for d in listing.json()["items"]:
         if d["name"] == name:
             did = d["id"]
             if replace_if_exists:
-                put = client.put(
-                    f"{BASE}/inventory/drivers/{did}/file",
-                    files={"file": (filename, zip_bytes, "application/zip")},
+                expect(
+                    client.put(
+                        f"{BASE}/inventory/drivers/{did}/file",
+                        files={"file": (filename, zip_bytes, "application/zip")},
+                    ),
+                    {200},
                 )
-                if put.status_code == 200:
-                    print(f"  Replaced driver package: {name} ({did})")
-                else:
-                    print(
-                        f"  WARNING: could not replace driver package {name} "
-                        f"({put.status_code}): {put.text}"
-                    )
+                print(f"  Replaced driver package: {name} ({did})")
             else:
                 print(f"  Exists driver: {name} ({did})")
             return did
-
-    print(f"  Failed to create or find driver {name}: {resp.text}")
-    sys.exit(1)
+    raise not_listed(resp, f"driver named {name!r}")

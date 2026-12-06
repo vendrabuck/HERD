@@ -18,10 +18,11 @@ the Makefile recipe resolved them with two separate greps.
 """
 
 import os
-import sys
 
 import httpx
 import urllib3
+
+from .pool import expect
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -78,24 +79,31 @@ def resolve_credentials() -> tuple[str, str]:
 EMAIL, PASSWORD = resolve_credentials()
 
 
+# Items per page of a listing: the routes' cap on `limit`.
+PAGE_SIZE = 500
+
+
 def fetch_all_items(
     client: httpx.Client,
     url: str,
     params: dict | None = None,
-    page_size: int = 500,
+    page_size: int | None = None,
 ) -> list[dict]:
-    """Fetch all items from a paginated endpoint."""
+    """Every item of a paginated endpoint, page by page (PAGE_SIZE a page unless
+    `page_size` says otherwise).
+
+    A page answered with anything but 200 raises SeedRequestError naming the
+    route and the status (issue #1753): a partial list would read as a complete
+    one, and a caller would then skip or recreate what it did not see.
+    """
+    page_size = PAGE_SIZE if page_size is None else page_size
     params = dict(params or {})
     items: list[dict] = []
     skip = 0
     while True:
         params["skip"] = skip
         params["limit"] = page_size
-        resp = client.get(url, params=params)
-        if resp.status_code != 200:
-            print(f"  fetch_all_items failed for {url} ({resp.status_code}): {resp.text}")
-            return items
-        data = resp.json()
+        data = expect(client.get(url, params=params), {200}).json()
         items.extend(data["items"])
         if skip + page_size >= data["total"]:
             break
@@ -104,10 +112,10 @@ def fetch_all_items(
 
 
 def login(client: httpx.Client) -> str:
-    resp = client.post(f"{BASE}/auth/login", json={"email": EMAIL, "password": PASSWORD})
-    if resp.status_code != 200:
-        print(f"Login failed: {resp.text}")
-        sys.exit(1)
+    """Log in as the seed's account; a refusal raises SeedRequestError (route and
+    status only: the body of a refused login can echo what was sent)."""
+    body = {"email": EMAIL, "password": PASSWORD}
+    resp = expect(client.post(f"{BASE}/auth/login", json=body), {200})
     token = resp.json()["access_token"]
     print(f"Logged in as {EMAIL}")
     return token

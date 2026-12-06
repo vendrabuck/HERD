@@ -21,7 +21,10 @@ Creates:
   - Device group permissions: Lab Alpha Tier 1 to Lab Alpha, Lab Bravo Tier 1 to Lab Bravo,
     Lab Charlie Tier 1 to Lab Charlie; admin groups get no permissions (admin role sees all)
 
-Re-runnable: every subcommand skips resources that already exist.
+Re-runnable: every subcommand skips resources that already exist, and a run
+stopped part way is completed by the next. A request the seed could not
+complete fails it with exit status 1 and one line naming the phase, the route,
+and the status (seedtools/cli.py, issue #1753).
 
 Run it as `python -m seedtools <subcommand>` (see seedtools/cli.py); `make seed`,
 `make seed-frr` and `make seed-nos` are the Makefile front doors. The modules
@@ -30,6 +33,7 @@ split along the seams of the retired root module seed_devices_public.py: client
 templates and the generated fleet), drivers, inventory, groups, cabling,
 topologies, users, acl_fixtures, frr_demo, nos_lab. Two modules came later
 (issue #1307): pool (the bounded worker pool the users are registered on, and the
-request helper that waits out a 429 or 503 and fails loudly on anything else) and
+request helpers that fail loudly on any unexpected answer, one of them waiting
+out a 429 or 503 first) and
 timing (the per-phase wall times the run prints).
 """

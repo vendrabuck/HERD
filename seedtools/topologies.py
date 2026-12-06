@@ -6,45 +6,58 @@ import httpx
 
 from .catalog import INVALID_TOPOLOGY_TARGET, VALID_TOPOLOGY_TARGET
 from .client import BASE, fetch_all_items
+from .pool import expect
 
 
-def list_existing_topology_names(client: httpx.Client) -> set[str]:
-    """Return the set of all existing topology names (for idempotency)."""
-    items = fetch_all_items(client, f"{BASE}/cabling/topologies")
-    return {t["name"] for t in items}
+def list_existing_topology_names(client: httpx.Client) -> dict[str, str]:
+    """Every existing topology's name, mapped to its id (for idempotency).
+
+    A name listed twice maps to the last one listed. A failed page raises
+    SeedRequestError (fetch_all_items).
+    """
+    return {t["name"]: t["id"] for t in fetch_all_items(client, f"{BASE}/cabling/topologies")}
+
+
+def _has_canvas(canvas: dict | None) -> bool:
+    return bool((canvas or {}).get("nodes"))
 
 
 def get_or_create_topology(
     client: httpx.Client,
     name: str,
     canvas_data: dict,
-    existing_names: set[str],
+    existing_names: dict[str, str],
     description: str | None = None,
 ) -> str | None:
     """Create a topology by name if absent, then set its canvas_data.
 
-    Returns the new topology id, or None if it already existed (skipped) or
-    creation failed. Mutates existing_names to include freshly created names.
+    Returns the new topology id, or None if it already existed. A topology is
+    complete when it exists with a canvas that has nodes (issue #1753): one that
+    exists without one, as a run stopped between the create and the canvas save
+    leaves it, gets `canvas_data` saved now, one read of the topology to find
+    out. A canvas with nodes is never overwritten. Any answer but 201 to the
+    create or 200 to the read or the save raises SeedRequestError. Adds a freshly
+    created name to existing_names.
     """
-    if name in existing_names:
-        print(f"  Exists topology: {name}")
-        return None
-
-    resp = client.post(f"{BASE}/cabling/topologies", json={"name": name})
-    if resp.status_code != 201:
-        print(f"  Failed to create topology {name} ({resp.status_code}): {resp.text}")
-        return None
-    tid = resp.json()["id"]
-
     put_body: dict = {"canvas_data": canvas_data}
     if description is not None:
         put_body["description"] = description
-    put_resp = client.put(f"{BASE}/cabling/topologies/{tid}", json=put_body)
-    if put_resp.status_code != 200:
-        print(f"  Created topology {name} but canvas PUT failed ({put_resp.status_code})")
-    else:
-        print(f"  Created topology: {name}")
-    existing_names.add(name)
+
+    if name in existing_names:
+        tid = existing_names[name]
+        current = expect(client.get(f"{BASE}/cabling/topologies/{tid}"), {200}).json()
+        if _has_canvas(current.get("canvas_data")):
+            print(f"  Exists topology: {name}")
+        else:
+            expect(client.put(f"{BASE}/cabling/topologies/{tid}", json=put_body), {200})
+            print(f"  Exists topology: {name}; saved its missing canvas")
+        return None
+
+    resp = expect(client.post(f"{BASE}/cabling/topologies", json={"name": name}), {201})
+    tid = resp.json()["id"]
+    expect(client.put(f"{BASE}/cabling/topologies/{tid}", json=put_body), {200})
+    print(f"  Created topology: {name}")
+    existing_names[name] = tid
     return tid
 
 
@@ -196,7 +209,8 @@ def seed_topologies(
     """Seed exactly 50 valid and 10 invalid demo lab topologies.
 
     Returns (valid_count, invalid_count), counting intended topologies whether
-    freshly created or already present, so the summary is stable across re-runs.
+    freshly created or already present, so the summary is stable across re-runs;
+    every one counted exists with a canvas on return (get_or_create_topology).
     """
     existing_names = list_existing_topology_names(client)
 
@@ -294,15 +308,16 @@ def seed_topologies(
             first_invalid_id = tid
         invalid_count += 1
 
-    # Best-effort self-check: validate one fresh sample of each kind.
+    # Self-check: validate one fresh sample of each kind. The verdicts are
+    # printed, not judged (the demo needs only the canvases); the requests must
+    # answer 200 like every other.
     if first_valid_id and first_invalid_id:
-        v = client.post(f"{BASE}/cabling/topologies/{first_valid_id}/validate")
-        iv = client.post(f"{BASE}/cabling/topologies/{first_invalid_id}/validate")
-        if v.status_code == 200 and iv.status_code == 200:
-            print(
-                f"  Self-check: sample valid -> valid={v.json()['valid']}, "
-                f"sample invalid -> valid={iv.json()['valid']}"
-            )
+        v = expect(client.post(f"{BASE}/cabling/topologies/{first_valid_id}/validate"), {200})
+        iv = expect(client.post(f"{BASE}/cabling/topologies/{first_invalid_id}/validate"), {200})
+        print(
+            f"  Self-check: the sample valid topology validates as valid={v.json()['valid']}, "
+            f"the sample invalid one as valid={iv.json()['valid']}"
+        )
 
     print(f"  {valid_count} valid, {invalid_count} invalid topologies")
     return (valid_count, invalid_count)

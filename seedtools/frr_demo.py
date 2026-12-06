@@ -1,5 +1,13 @@
 """The FRR live-config demo: the real netmiko driver plus the two slice1 lab
 routers, their cabling, a demo topology, and an ACTIVE reservation.
+
+The driver, template, devices, cabling, and topology are written like the rest
+of the seed: a failed request raises SeedRequestError (issue #1753). The
+reservation stays best effort: it goes ACTIVE only when execution provisions it,
+which needs the external slice1 lab, so each of its requests is judged by
+`pool.best_effort` (its routes are `pool.BEST_EFFORT_ROUTES`): an answer it does
+not accept prints a WARNING naming the method, the route, and the status, and the
+seed goes on.
 """
 
 import os
@@ -8,10 +16,12 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from .cabling import CREATED, EXISTED, ensure_connection
 from .catalog import SECTIONS
-from .client import BASE, fetch_all_items
+from .client import BASE
 from .drivers import _make_frr_driver_zip, get_or_create_driver
 from .inventory import get_or_create_management_device, get_or_create_template
+from .pool import best_effort, expect
 from .topologies import (
     _chain_edges,
     build_canvas,
@@ -78,7 +88,7 @@ def seed_frr_demo(client: httpx.Client) -> None:
             FRR_LAB_LOGIN,
             FRR_LAB_PASSWORD,
         )
-        print(f"  FRR device: {dev['name']} -> {dev['ip']} ({device_id})")
+        print(f"  FRR device: {dev['name']} at {dev['ip']} ({device_id})")
         device_ids.append(device_id)
 
     # The headline flow runs the AI reservation assistant + the editable topology
@@ -96,35 +106,30 @@ def seed_frr_connection(client: httpx.Client, device_ids: list[str]) -> None:
     """Cable frr-r1:eth1 to frr-r2:eth1 so the demo topology has a real path.
 
     The reservation's topology validation walks the physical Connection graph;
-    without this connection the canvas edge r1 -- r2 is rejected as no_path.
-    Idempotent: skips if r1 already has any connection.
+    without this connection the canvas edge r1 to r2 is rejected as no_path.
+    Idempotent: creates it only when this connection is absent, cabling's
+    device-group boundary allows it, and neither port carries another connection
+    (ensure_connection); one the seed does not send prints a WARNING.
     """
     if len(device_ids) < 2:
         return
     r1, r2 = device_ids[0], device_ids[1]
-    existing = client.get(f"{BASE}/cabling/connections", params={"device_id": r1, "limit": 1})
-    if existing.status_code == 200:
-        data = existing.json()
-        if data.get("total", len(data.get("items", []))) > 0:
-            print("  Exists FRR cabling: r1 already connected")
-            return
-    resp = client.post(
-        f"{BASE}/cabling/connections",
-        json={"device_a_id": r1, "port_a": "eth1", "device_b_id": r2, "port_b": "eth1"},
-    )
-    if resp.status_code == 201:
-        print("  Created FRR cabling: frr-r1:eth1 -- frr-r2:eth1")
+    outcome = ensure_connection(client, r1, "eth1", r2, "eth1")
+    if outcome == CREATED:
+        print("  Created FRR cabling: frr-r1:eth1 to frr-r2:eth1")
+    elif outcome == EXISTED:
+        print("  Exists FRR cabling: frr-r1:eth1 to frr-r2:eth1")
     else:
-        print(f"  WARNING: FRR cabling not created ({resp.status_code}): {resp.text}")
+        print(f"  WARNING: FRR cabling frr-r1:eth1 to frr-r2:eth1 not sent: {outcome}")
 
 
 def seed_frr_topology(client: httpx.Client, device_ids: list[str]) -> str | None:
-    """Create the FRR demo topology: frr-r1 -- frr-r2 as a 2-node L3 chain.
+    """Create the FRR demo topology: frr-r1 to frr-r2 as a 2-node L3 chain.
 
     Reuses build_canvas / get_or_create_topology (the same path the bulk topology
     seed uses) so the seeded canvas is indistinguishable from a hand-built one.
-    Idempotent by name; returns the topology id, or None if it already existed or
-    creation failed (the demo still works without a canvas, just less pretty).
+    Idempotent by name; returns the topology id, the existing one's after its
+    canvas is refreshed. A failed request raises SeedRequestError.
     """
     if len(device_ids) < 2:
         print("  (skipping FRR topology: need both routers)")
@@ -133,9 +138,7 @@ def seed_frr_topology(client: httpx.Client, device_ids: list[str]) -> str | None
     # editor renders (name, status, template_name, ...), not just bare ids.
     lookup: dict[str, dict] = {}
     for did in device_ids:
-        resp = client.get(f"{BASE}/inventory/devices/{did}")
-        if resp.status_code == 200:
-            lookup[did] = resp.json()
+        lookup[did] = expect(client.get(f"{BASE}/inventory/devices/{did}"), {200}).json()
     canvas = build_canvas(
         list(device_ids),
         _chain_edges(len(device_ids), "L3"),
@@ -143,29 +146,23 @@ def seed_frr_topology(client: httpx.Client, device_ids: list[str]) -> str | None
     )
     name = "FRR Live-Config Demo"
     description = "frr-r1 and frr-r2 on the slice1 lab; the live-config demo stage."
-    tid = get_or_create_topology(
-        client,
-        name,
-        canvas,
-        list_existing_topology_names(client),
-        description=description,
-    )
-    if tid is not None:
-        return tid
+    existing = list_existing_topology_names(client)
+    if name not in existing:
+        return get_or_create_topology(client, name, canvas, existing, description=description)
 
-    # Already existed: get_or_create_topology returns None on the exists path, but
-    # the reservation needs the id to BIND the topology (an unbound reservation
-    # gets no editable fork). Resolve it by name and refresh its canvas so a
-    # re-seed keeps the r1 -- r2 link current.
-    for t in fetch_all_items(client, f"{BASE}/cabling/topologies"):
-        if t["name"] == name:
-            client.put(
-                f"{BASE}/cabling/topologies/{t['id']}",
-                json={"canvas_data": canvas, "description": description},
-            )
-            print(f"  Refreshed topology canvas: {name} ({t['id']})")
-            return t["id"]
-    return None
+    # Already exists: the reservation needs the id to BIND the topology (an
+    # unbound reservation gets no editable fork). Refresh its canvas so a
+    # re-seed keeps the r1 to r2 link current.
+    tid = existing[name]
+    expect(
+        client.put(
+            f"{BASE}/cabling/topologies/{tid}",
+            json={"canvas_data": canvas, "description": description},
+        ),
+        {200},
+    )
+    print(f"  Refreshed topology canvas: {name} ({tid})")
+    return tid
 
 
 def ensure_frr_reservation(
@@ -182,7 +179,11 @@ def ensure_frr_reservation(
     demo path instead of faking the end state. Idempotent: if an ACTIVE/pending
     reservation already covers these devices, reuse it.
 
-    Returns the reservation id, or None on failure (logged, non-fatal).
+    Returns the reused or created reservation's id, or None when there are no
+    routers or the create failed. Best effort (see the module docstring): every
+    answer is judged by `pool.best_effort`, so a failed request prints a WARNING
+    naming the method, the route, and the status, never the response's body,
+    and the seed goes on.
     """
     if not device_ids:
         return None
@@ -193,8 +194,9 @@ def ensure_frr_reservation(
     # to our topology, cancel it so we can create a correctly-bound replacement;
     # otherwise a stale unbound reservation would block the create on conflict.
     live = {"ACTIVE", "PENDING", "PENDING_PROVISION"}
-    existing = client.get(f"{BASE}/reservations/", params={"limit": 200})
-    if existing.status_code == 200:
+    route = f"{BASE}/reservations/"
+    existing = client.get(route, params={"limit": 200})
+    if best_effort(existing, {200}, "not checking for a live reservation to reuse"):
         for r in existing.json().get("items", []):
             covers_r1 = device_ids[0] in [str(d) for d in r.get("device_ids", [])]
             if r.get("status") not in live or not covers_r1:
@@ -207,10 +209,8 @@ def ensure_frr_reservation(
                 return _wait_for_active(client, r["id"])
             # Live but not bound to our topology: cancel and replace.
             cancel = client.delete(f"{BASE}/reservations/{r['id']}")
-            print(
-                f"  Cancelled stale reservation {r['id']} "
-                f"(was unbound/mismatched): HTTP {cancel.status_code}"
-            )
+            if best_effort(cancel, {204}, "the stale reservation stays live"):
+                print(f"  Cancelled stale reservation {r['id']} (unbound or bound elsewhere)")
 
     now = datetime.now(timezone.utc)
     body = {
@@ -221,9 +221,8 @@ def ensure_frr_reservation(
     }
     if topology_id:
         body["topology_id"] = topology_id
-    resp = client.post(f"{BASE}/reservations/", json=body)
-    if resp.status_code != 201:
-        print(f"  WARNING: reservation not created ({resp.status_code}): {resp.text}")
+    resp = client.post(route, json=body)
+    if not best_effort(resp, {201}, "reservation not created"):
         return None
     res = resp.json()
     print(f"  Created reservation: {res['id']} (status {res.get('status')})")
@@ -236,20 +235,23 @@ def _wait_for_active(client: httpx.Client, reservation_id: str, timeout_s: int =
     Born-ACTIVE reservations return immediately. A PENDING_PROVISION reservation
     flips to ACTIVE once execution provisions it over NATS; we poll rather than
     assume so the seed reflects reality. A terminal FAILED/CANCELLED stops the
-    wait early. Returns the reservation id regardless so the caller can report it.
+    wait early, and so does a poll answered with anything but 200 (a WARNING
+    naming the method, the route, and the status; `pool.best_effort`). Returns the
+    reservation id regardless so the caller can report it.
     """
     deadline = time.monotonic() + timeout_s
     last = None
     while time.monotonic() < deadline:
         r = client.get(f"{BASE}/reservations/{reservation_id}")
-        if r.status_code == 200:
-            last = r.json().get("status")
-            if last == "ACTIVE":
-                print(f"  Reservation {reservation_id} is ACTIVE.")
-                return reservation_id
-            if last in ("FAILED", "CANCELLED"):
-                print(f"  WARNING: reservation {reservation_id} ended {last}, not ACTIVE.")
-                return reservation_id
+        if not best_effort(r, {200}, "not waiting for the reservation to go ACTIVE"):
+            return reservation_id
+        last = r.json().get("status")
+        if last == "ACTIVE":
+            print(f"  Reservation {reservation_id} is ACTIVE.")
+            return reservation_id
+        if last in ("FAILED", "CANCELLED"):
+            print(f"  WARNING: reservation {reservation_id} ended {last}, not ACTIVE.")
+            return reservation_id
         time.sleep(1.0)
     print(f"  WARNING: reservation {reservation_id} still {last} after {timeout_s}s (not ACTIVE).")
     return reservation_id

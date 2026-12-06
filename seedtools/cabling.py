@@ -22,7 +22,36 @@ with the route and the status. A row the route rejects fails the seed too
 (`post_connection_rows`): the seed plans only rows it expects to be created, so
 a rejected one means the stack and the plan disagree, and the run must say so
 rather than leave a fabric short.
+
+A fabric is complete when every planned row exists except the two kinds the
+seed does not send (issue #1753): a row cabling's device-group boundary refuses,
+and a row one of whose ports carries a connection outside the plan. So the rows
+it sends are the ones cabling's device-group boundary allows and whose ports
+carry no connection outside the plan. One listing of every connection
+(`StackCabling`, read once and shared by both fabrics) tells which planned rows
+exist, compared as unordered pairs of (device, port) ends, and only the others
+are considered. So a run stopped after some of a fabric's batches gets the rest
+on the next run, and a complete fabric gets no write. The two kinds of missing
+row not sent are each counted, named in one WARNING line, and reported again
+under `Done.`:
+
+- a row one of whose ports carries a connection outside the plan
+  (`PORT_IN_USE`): this is the seed's own choice, not a rule of the stack's.
+  The cabling routes do not refuse a second connection on a port, so sending it
+  would cable a second link beside one a user made in its place;
+- a row whose two devices are in device groups that share none
+  (`NO_SHARED_GROUP`): cabling refuses it while its device-group boundary is on,
+  the default. Most of the seed's own DUT-to-edge rows are such rows once its
+  lab groups exist (the first run cables before it makes them), so a rerun
+  sending one a user deleted would otherwise fail. The seed reads the
+  membership the boundary reads (`device_group_membership`) only when a fabric
+  has a row it might send.
+
+On a fresh stack the listing is one request; on a seeded one it is a page per
+500 connections.
 """
+
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -32,8 +61,8 @@ from .catalog import (
     L2_PORTS_PER_CLIENT,
     L2_PORTS_PER_PA,
 )
-from .client import BASE
-from .pool import SeedRequestError, send_with_retry
+from .client import BASE, fetch_all_items
+from .pool import SeedRequestError, expect, send_with_retry
 
 # ConnectionBulkCreate's cap on items per request.
 BULK_BATCH = 200
@@ -52,29 +81,156 @@ def _row(device_a: str, port_a: str, device_b: str, port_b: str) -> dict:
     }
 
 
-def _already_cabled(client: httpx.Client, device_id: str) -> bool:
-    """The re-runnability guard: whether the fabric's first switch has a cable."""
-    resp = client.get(
-        f"{BASE}/cabling/connections",
-        params={"device_id": device_id, "limit": 1},
+def connection_key(row: dict) -> frozenset[tuple[str, str]]:
+    """A connection's identity: its two (device, port) ends, in either order."""
+    return frozenset(
+        {(str(row["device_a_id"]), row["port_a"]), (str(row["device_b_id"]), row["port_b"])}
     )
-    if resp.status_code != 200:
-        return False
-    data = resp.json()
-    return data.get("total", len(data.get("items", []))) > 0
+
+
+# Why a planned connection was not sent. Each is printed in a WARNING line and
+# counted under `Done.`; neither fails the seed.
+PORT_IN_USE = "a port at one of its ends carries a connection outside the plan"
+NO_SHARED_GROUP = (
+    "its two devices are in device groups that share none, which cabling refuses "
+    "while its device-group boundary is on (the default)"
+)
+
+# What `ensure_connection` answers when it sent nothing because the row exists.
+EXISTED = "existed"
+CREATED = "created"
+
+
+def listed_connections(client: httpx.Client, device_id: str | None = None) -> list[dict]:
+    """Every connection the stack lists (of one device's when `device_id` is
+    given); a failed page raises SeedRequestError."""
+    params = {"device_id": device_id} if device_id is not None else None
+    return fetch_all_items(client, f"{BASE}/cabling/connections", params=params)
+
+
+def device_group_membership(client: httpx.Client) -> dict[str, set[str]]:
+    """Each grouped device's id, mapped to the ids of the device groups it is in.
+
+    Cabling's boundary reads one device's groups at a time from inventory
+    (`GET /device-groups/device/{id}`, services/cabling/app/services/
+    device_group_guard.py); this reads the same membership a group at a time: one
+    listing of the device groups, then one read of each group that holds a
+    device (`GET /inventory/device-groups/{id}`), so a run pays one request per
+    non-empty group rather than one per device. A device no group holds is in
+    none. Any answer but 200 raises SeedRequestError.
+    """
+    membership: dict[str, set[str]] = {}
+    for group in fetch_all_items(client, f"{BASE}/inventory/device-groups"):
+        if not group["device_count"]:
+            continue
+        route = f"{BASE}/inventory/device-groups/{group['id']}"
+        for member in expect(client.get(route), {200}).json()["devices"]:
+            membership.setdefault(str(member["device_id"]), set()).add(str(group["id"]))
+    return membership
+
+
+def boundary_refuses(row: dict, membership: dict[str, set[str]]) -> bool:
+    """Whether cabling's device-group boundary refuses `row` (TOPO-BOUND-1,
+    `_enforce_device_group_boundary` in services/cabling/app/services/
+    connection_service.py): both devices are in a group and their groups share
+    none. A device in no group may be cabled to anything, and the route makes no
+    exception for an admin. The rule holds while the boundary is on, its
+    default; no route tells the seed the setting, so it assumes the default."""
+    a = membership.get(str(row["device_a_id"]), set())
+    b = membership.get(str(row["device_b_id"]), set())
+    return bool(a and b and a.isdisjoint(b))
+
+
+def ensure_connection(
+    client: httpx.Client, device_a: str, port_a: str, device_b: str, port_b: str
+) -> str:
+    """Make one connection exist unless the seed does not send it.
+
+    For the opt-in labs' single cables. The seed sends it only when cabling's
+    device-group boundary allows it and neither of its ports carries another
+    connection (the seed's own check; cabling does not refuse a second
+    connection on a port). Answers EXISTED when the connection is
+    listed, CREATED when it was created now, or the reason it was not sent
+    (PORT_IN_USE, NO_SHARED_GROUP; see the module docstring), which the caller
+    prints in a WARNING. One listing of each device's connections; only when the
+    connection is absent and neither port carries another, the device-group
+    membership (`device_group_membership`); then `POST /cabling/connections`
+    unless the boundary would refuse it. Any answer but 200 to a read or 201 to
+    the create raises SeedRequestError.
+    """
+    row = _row(device_a, port_a, device_b, port_b)
+    key = connection_key(row)
+    keys = {
+        connection_key(listed)
+        for device in (device_a, device_b)
+        for listed in listed_connections(client, device)
+    }
+    if key in keys:
+        return EXISTED
+    if key & {end for other in keys for end in other}:
+        return PORT_IN_USE
+    if boundary_refuses(row, device_group_membership(client)):
+        return NO_SHARED_GROUP
+    expect(client.post(f"{BASE}/cabling/connections", json=row), {201})
+    return CREATED
+
+
+class StackCabling:
+    """What the stack holds that decides which planned rows a fabric sends.
+
+    Built from one listing of every connection, read once for both fabrics:
+    `keys` are the listed connections' identities (`connection_key`), and
+    `foreign_ends` the (device, port) ends of the listed connections that are no
+    row of `planned` (both fabrics' rows), such as a cable a user made in place of
+    a seeded one. A seeded row of one fabric may share an end with the other's (a
+    PA device's eth6 is in both), so only a connection outside the plan makes an
+    end foreign. The device-group membership is read on the first call of
+    `membership()`, at most once a run.
+    """
+
+    def __init__(self, client: httpx.Client, planned: list[dict]) -> None:
+        self._client = client
+        planned_keys = {connection_key(row) for row in planned}
+        self.keys: set[frozenset[tuple[str, str]]] = set()
+        self.foreign_ends: set[tuple[str, str]] = set()
+        for listed in listed_connections(client):
+            key = connection_key(listed)
+            self.keys.add(key)
+            if key not in planned_keys:
+                self.foreign_ends.update(key)
+        self._membership: dict[str, set[str]] | None = None
+
+    def membership(self) -> dict[str, set[str]]:
+        if self._membership is None:
+            self._membership = device_group_membership(self._client)
+        return self._membership
+
+
+@dataclass
+class FabricResult:
+    """What `send_missing` did with a fabric's planned rows."""
+
+    planned: int
+    created: int
+    # Each reason a planned row was not sent, mapped to how many were not.
+    not_sent: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def confirmed(self) -> int:
+        """The planned rows that exist now: listed before, or created."""
+        return self.planned - sum(self.not_sent.values())
 
 
 def post_connection_rows(client: httpx.Client, rows: list[dict]) -> int:
     """Send `rows` in order, BULK_BATCH at a time; returns how many were created.
 
     The first batch with a rejected row fails the seed: SeedRequestError names
-    the route, how many of that batch's rows were rejected, the first one's
-    reason, and how many rows were created up to then. No later batch is sent.
-    The batch's accepted rows, and every earlier batch's, stay created (the route
-    commits them together). A rerun then creates nothing for that fabric if its
-    first switch already holds a cable, as it does once any of that switch's rows
-    was created (the first batch holds its first rows): the rerun guard,
-    `_already_cabled`, looks at that one switch only (issue #1753).
+    the route, how many of that batch's rows were rejected, the first rejected
+    row's place in `rows` and its two ports, and how many rows were created up to
+    then; its count is the rows of `rows` left uncreated. It does not quote the
+    route's reason, which is response text. No later batch is sent. The batch's
+    accepted rows, and every earlier batch's, stay created (the route commits
+    them together); a rerun sends only the rows still absent (issue #1753).
     """
     created = 0
     route = f"{BASE}/cabling/connections/bulk"
@@ -86,17 +242,17 @@ def post_connection_rows(client: httpx.Client, rows: list[dict]) -> int:
         report = resp.json()
         created += report["created"]
         if report["rejected"]:
-            first_reason = next(
-                (row.get("error") for row in report["rows"] if row["status"] != "created"),
-                None,
-            )
+            first = next(row["index"] for row in report["rows"] if row["status"] != "created")
+            first_row = batch[first]
             raise SeedRequestError(
                 "POST",
                 resp.request.url.path,
                 resp.status_code,
                 f"{report['rejected']} of {len(batch)} row(s) in the batch from row {start} "
-                f"rejected, the first because: {first_reason}; {created} row(s) created "
-                "so far stay created",
+                f"rejected, the first row {start + first} ({first_row['port_a']} to "
+                f"{first_row['port_b']}); {created} row(s) created so far stay created",
+                count=len(rows) - created,
+                unit="row",
             )
     return created
 
@@ -205,49 +361,33 @@ def l2_connection_rows(
     return rows
 
 
-def create_connections(
-    client: httpx.Client,
-    pa_device_ids: list[str],
-    client_device_ids: list[str],
-    edge_switch_ids: list[str],
-    hub_switch_ids: list[str],
-) -> int:
-    """Create the L1 fabric (see l1_connection_rows); returns the rows created.
+def send_missing(
+    client: httpx.Client, label: str, rows: list[dict], stack: StackCabling
+) -> FabricResult:
+    """Send the planned `rows` the stack lacks, those cabling's device-group
+    boundary allows and whose ports carry no connection outside the plan (see the
+    module docstring); returns what was planned, created, and not sent.
 
-    Skips everything when the first edge switch already has a connection.
+    The device-group membership is read only when a missing row passed the port
+    check, so a rerun on a complete fabric reads none. A row the route rejects
+    all the same fails the seed (`post_connection_rows`).
     """
-    if edge_switch_ids and _already_cabled(client, edge_switch_ids[0]):
-        print("  Connections already exist, skipping cabling")
-        return 0
-    rows = l1_connection_rows(pa_device_ids, client_device_ids, edge_switch_ids, hub_switch_ids)
+    missing = [row for row in rows if connection_key(row) not in stack.keys]
+    in_use = [row for row in missing if connection_key(row) & stack.foreign_ends]
+    candidates = [row for row in missing if not connection_key(row) & stack.foreign_ends]
+    refused: list[dict] = []
+    if candidates:
+        membership = stack.membership()
+        refused = [row for row in candidates if boundary_refuses(row, membership)]
+        candidates = [row for row in candidates if not boundary_refuses(row, membership)]
     print(
-        f"  Creating {len(rows)} L1 connections ({len(pa_device_ids)} PA devices, "
-        f"{len(client_device_ids)} client devices, {len(edge_switch_ids)} edge x "
-        f"{len(hub_switch_ids)} hub switches) in batches of {BULK_BATCH}..."
+        f"  {label}: {len(rows)} planned, {len(rows) - len(missing)} already present, "
+        f"creating {len(candidates)} in batches of {BULK_BATCH}"
     )
-    return post_connection_rows(client, rows)
-
-
-def create_l2_connections(
-    client: httpx.Client,
-    pa_device_ids: list[str],
-    client_device_ids: list[str],
-    l2_switch_ids: list[str],
-    l2_hub_switch_ids: list[str],
-) -> int:
-    """Create the L2 fabric (see l2_connection_rows); returns the rows created.
-
-    Skips everything when the first L2 edge switch already has a connection.
-    """
-    if not l2_switch_ids:
-        return 0
-    if _already_cabled(client, l2_switch_ids[0]):
-        print("  L2 connections already exist, skipping")
-        return 0
-    rows = l2_connection_rows(pa_device_ids, client_device_ids, l2_switch_ids, l2_hub_switch_ids)
-    print(
-        f"  Creating {len(rows)} L2 connections ({len(pa_device_ids)} PA devices, "
-        f"{len(client_device_ids)} client devices, {len(l2_switch_ids)} edge x "
-        f"{len(l2_hub_switch_ids)} hub switches) in batches of {BULK_BATCH}..."
-    )
-    return post_connection_rows(client, rows)
+    result = FabricResult(planned=len(rows), created=0)
+    for reason, skipped in ((PORT_IN_USE, in_use), (NO_SHARED_GROUP, refused)):
+        if skipped:
+            result.not_sent[reason] = len(skipped)
+            print(f"  WARNING: {label}: {len(skipped)} planned row(s) not sent: {reason}")
+    result.created = post_connection_rows(client, candidates)
+    return result
