@@ -21,7 +21,9 @@ export type BulkAction = "cancel" | "release";
 // finished: the reservation already ended (COMPLETED, CANCELLED, FAILED).
 // not_active: Release only, a live reservation that is not ACTIVE yet.
 // not_yours: the caller does not own it.
-export type SkipReason = "finished" | "not_active" | "not_yours";
+// sent: a Cancel or Release for it was already sent and the list has not been
+// read since (it is locked, useReservationLocks, issue #1799).
+export type SkipReason = "sent" | "finished" | "not_active" | "not_yours";
 
 export interface SkippedReservation {
   reservation: Reservation;
@@ -56,25 +58,29 @@ function skipReason(action: BulkAction, reservation: Reservation, user: Caller) 
 /**
  * Split a selection into the rows the action will run on and the rows it will
  * not, with a reason per skipped row. Per row, never per batch, and through the
- * same gates the single-row buttons use.
+ * same gates the single-row buttons use. A locked row (`isLocked`: an action
+ * for it is already out, or the list has not been read since it succeeded) is
+ * skipped as `sent`, so the confirmation counts only what will be sent.
  */
 export function partitionSelection(
   action: BulkAction,
   selected: readonly Reservation[],
   user: Caller,
+  isLocked: (id: string) => boolean = () => false,
 ): SelectionPartition {
   const eligible: Reservation[] = [];
   const skipped: SkippedReservation[] = [];
   for (const reservation of selected) {
-    const reason = skipReason(action, reservation, user);
+    const reason = isLocked(reservation.id) ? ("sent" as const) : skipReason(action, reservation, user);
     if (reason === null) eligible.push(reservation);
     else skipped.push({ reservation, reason });
   }
   return { eligible, skipped };
 }
 
-const REASON_ORDER: SkipReason[] = ["finished", "not_active", "not_yours"];
+const REASON_ORDER: SkipReason[] = ["sent", "finished", "not_active", "not_yours"];
 const REASON_TEXT: Record<SkipReason, string> = {
+  sent: "already sent",
   finished: "already finished",
   not_active: "not active",
   not_yours: "not yours",

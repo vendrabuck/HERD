@@ -649,6 +649,52 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     fallback: "Failed to release reservation",
     lost: lostText("the reservation", "released"),
   },
+  "components/reservations/ReservationDetailModal.tsx#useCancelReservation": {
+    element: () => <ReservationsPage />,
+    path: "/reservations",
+    entry: "/reservations",
+    read: {
+      path: "/api/reservations/",
+      answer: () => page([RESERVATION]),
+      after: () => page([{ ...RESERVATION, status: "CANCELLED", updated_at: LATER }]),
+    },
+    others: modalReads,
+    removal: { method: "delete", path: "/api/reservations/:id", ok: noContent },
+    start: async (repeat) => {
+      const modal = await openReservationModal(repeat);
+      if (!modal) return;
+      fireEvent.click(modal.getByRole("button", { name: "Cancel" }));
+      await confirmIn(repeat, "Cancel Reservation", "Cancel reservation");
+    },
+    done: { toast: "Reservation cancelled" },
+    shown: () => screen.queryByRole("button", { name: "Cancel reservation res-0001" }) === null,
+    fallback: "Failed to cancel reservation",
+    lost: lostText("the reservation", "cancelled"),
+  },
+  "components/reservations/ReservationDetailModal.tsx#useReleaseReservation": {
+    element: () => <ReservationsPage />,
+    path: "/reservations",
+    entry: "/reservations",
+    read: {
+      path: "/api/reservations/",
+      answer: () => page([RESERVATION]),
+      after: () => page([{ ...RESERVATION, status: "COMPLETED", updated_at: LATER }]),
+    },
+    others: modalReads,
+    removal: {
+      method: "put",
+      path: "/api/reservations/:id/release",
+      ok: () => HttpResponse.json({ ...RESERVATION, status: "COMPLETED", updated_at: LATER }),
+    },
+    start: async (repeat) => {
+      const modal = await openReservationModal(repeat);
+      if (modal) fireEvent.click(modal.getByRole("button", { name: "Release" }));
+    },
+    done: { toast: "Reservation released" },
+    shown: () => screen.queryByRole("button", { name: "Release reservation res-0001" }) === null,
+    fallback: "Failed to release reservation",
+    lost: lostText("the reservation", "released"),
+  },
   "pages/admin/ApiTokensPage.tsx#useRevokeApiToken": {
     element: () => <ApiTokensPage />,
     path: "/admin/api-tokens",
@@ -786,6 +832,28 @@ const RESERVATION = {
   created_at: NOW,
   updated_at: NOW,
 };
+
+/**
+ * The detail modal's own reads: the reservation by id answers the row as it
+ * was before the action (the modal opened again after a success shows the old
+ * row, so only the lock keeps its Cancel and Release from acting), and the
+ * purpose categories.
+ */
+function modalReads(): HttpHandler[] {
+  return [
+    http.get("/api/reservations/purpose-categories", () => HttpResponse.json({ categories: [] })),
+    http.get("/api/reservations/:id", () => HttpResponse.json(RESERVATION)),
+  ];
+}
+
+/** Open the detail modal from the row's ID button; in a repeat, a row that is gone ends the attempt (null). */
+async function openReservationModal(repeat: boolean | undefined) {
+  if (!(await press(repeat, "button", "res-0001, open reservation: lab work"))) return null;
+  const dialog = repeat
+    ? screen.queryByRole("dialog", { name: "Reservation" })
+    : await screen.findByRole("dialog", { name: "Reservation" });
+  return dialog ? within(dialog) : null;
+}
 
 /**
  * Open the transfer modal when the page has one, check the assigned item, and

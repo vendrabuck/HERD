@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import toast from "react-hot-toast";
 import { ChevronUp, ChevronDown } from "lucide-react";
 import {
   useBulkReservationAction,
@@ -58,6 +59,8 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
+import { useReservationLocks } from "@/hooks/useReservationLocks";
 import type {
   Reservation,
   ReservationSortField,
@@ -125,33 +128,27 @@ function SortableHeader({ label, field, active, direction, onSort }: SortableHea
 
 const NO_SELECTION: ReadonlySet<string> = new Set();
 
-/** A row as it was read: an action the server took changes its status and its latest write. */
-function rowVersion(reservation: Reservation): string {
-  return `${reservation.status}|${reservation.updated_at ?? ""}`;
-}
+const NOTHING_SENT_TEXT =
+  "Nothing was sent: every selected reservation was already sent and the list has not been read again yet.";
 
 function ReservationRow({
   reservation,
   selected,
   onToggleSelected,
   onClick,
-  locked,
-  lock,
-  unlock,
 }: {
   reservation: Reservation;
   selected: boolean;
   onToggleSelected: () => void;
   onClick: () => void;
-  /** The row's Cancel or Release (or a bulk action on it) was sent and the row has not changed since. */
-  locked: boolean;
-  /** Lock the row for an action; false when it is already locked (a repeat in the same task). */
-  lock: () => boolean;
-  /** Unlock the row after a failed action, so it can be tried again. */
-  unlock: () => void;
 }) {
   const cancel = useCancelReservation();
   const release = useReleaseReservation();
+  // The reservation's lock (issue #1799), shared with the detail modal and
+  // the bulk actions: while it is held the row's Cancel and Release are held
+  // and its checkbox is disabled.
+  const locks = useReservationLocks();
+  const locked = locks.isLocked(reservation.id);
   const user = useAuthStore((s) => s.user);
   const mayRelease = canReleaseAs(reservation, user);
   const mayCancel = canCancelAs(reservation, user);
@@ -231,23 +228,20 @@ function ReservationRow({
           <div className="flex gap-1">
             {mayCancel && (
               <button
-                onClick={() => setConfirmCancelOpen(true)}
-                disabled={cancel.isPending || locked}
+                {...holdControl(locked, () => setConfirmCancelOpen(true))}
                 aria-label={`Cancel reservation ${shortId}`}
-                className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 disabled:opacity-50"
+                className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
               >
                 Cancel
               </button>
             )}
             {mayRelease && (
               <button
-                onClick={() => {
-                  if (!lock()) return;
-                  release.mutateAsync(reservation.id).catch(unlock);
-                }}
-                disabled={release.isPending || locked}
+                {...holdControl(locked, () => {
+                  void locks.send(reservation.id, () => release.mutateAsync(reservation.id));
+                })}
                 aria-label={`Release reservation ${shortId}`}
-                className="text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 disabled:opacity-50"
+                className={`text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 ${HELD_CONTROL_CLASS}`}
               >
                 Release
               </button>
@@ -263,8 +257,7 @@ function ReservationRow({
           destructive
           onConfirm={() => {
             setConfirmCancelOpen(false);
-            if (!lock()) return;
-            cancel.mutateAsync(reservation.id).catch(unlock);
+            void locks.send(reservation.id, () => cancel.mutateAsync(reservation.id));
           }}
           onCancel={() => setConfirmCancelOpen(false)}
         />
@@ -280,6 +273,7 @@ export function ReservationsPage() {
   const [showAll, setShowAll] = useState(false);
   const [confirmAction, setConfirmAction] = useState<BulkAction | null>(null);
   const bulk = useBulkReservationAction();
+  const locks = useReservationLocks();
   const user = useAuthStore((s) => s.user);
   const isAdmin = isAdminRole(user?.role);
   const limit = 50;
@@ -445,27 +439,12 @@ export function ReservationsPage() {
   // good: merely reading them as empty would bring them back if the user
   // returned to the same page, sort, and toggle state.
   if (selection.key !== viewKey) setSelection({ key: viewKey, ids: NO_SELECTION });
-  // The rows whose Cancel or Release (one row's or a bulk one's) was sent, by
-  // the version each was read at (issue #1799). The hooks read the list again
-  // without waiting for that read, so until it shows the row changed, the
-  // row's actions and its checkbox are disabled, select-all passes it over,
-  // and a bulk action sends nothing for it: an action the server took is never
-  // sent again from the old row. A failed action unlocks its row so it can be
-  // tried again. The ref answers a repeat in the same task; the state renders
-  // the controls disabled.
-  const lockedRef = useRef(new Map<string, string>());
-  const [lockedRows, setLockedRows] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const isLocked = (r: Reservation) => lockedRows.get(r.id) === rowVersion(r);
-  const lockRows = (rows: readonly Reservation[]): Reservation[] => {
-    const fresh = rows.filter((r) => lockedRef.current.get(r.id) !== rowVersion(r));
-    fresh.forEach((r) => lockedRef.current.set(r.id, rowVersion(r)));
-    if (fresh.length > 0) setLockedRows(new Map(lockedRef.current));
-    return fresh;
-  };
-  const unlockRows = (ids: readonly string[]) => {
-    ids.forEach((id) => lockedRef.current.delete(id));
-    setLockedRows(new Map(lockedRef.current));
-  };
+  // A reservation whose Cancel or Release was sent, from a row, the detail
+  // modal, or a bulk action, is locked (useReservationLocks, issue #1799):
+  // the hooks read the list again without waiting for that read, so until it
+  // lands the row's actions are held, its checkbox is disabled, select-all
+  // passes it over, and a bulk action skips it as already sent; an action
+  // the server took is never sent again from the old row.
 
   const selectedIds = selection.key === viewKey ? selection.ids : NO_SELECTION;
   const selectedRows = (reservations ?? []).filter((r) => selectedIds.has(r.id));
@@ -481,18 +460,23 @@ export function ReservationsPage() {
   };
   const toggleAll = () =>
     setSelectedIds(
-      allSelected ? NO_SELECTION : new Set((reservations ?? []).filter((r) => !isLocked(r)).map((r) => r.id)),
+      allSelected
+        ? NO_SELECTION
+        : new Set((reservations ?? []).filter((r) => !locks.isLocked(r.id)).map((r) => r.id)),
     );
 
   const partitions = {
-    cancel: partitionSelection("cancel", selectedRows, user),
-    release: partitionSelection("release", selectedRows, user),
+    cancel: partitionSelection("cancel", selectedRows, user, locks.isLocked),
+    release: partitionSelection("release", selectedRows, user, locks.isLocked),
   };
 
   const runBulk = async (action: BulkAction) => {
     setConfirmAction(null);
-    const ids = lockRows(partitions[action].eligible).map((r) => r.id);
-    if (ids.length === 0) return;
+    const ids = locks.lock(partitions[action].eligible.map((r) => r.id));
+    if (ids.length === 0) {
+      toast.error(NOTHING_SENT_TEXT);
+      return;
+    }
     let results: PromiseSettledResult<unknown>[];
     try {
       results = await bulk.mutateAsync({ action, ids });
@@ -500,7 +484,12 @@ export function ReservationsPage() {
       results = [];
     }
     const outcome = applySettled(selectedIds, ids, results, (err) => errorDetail(err, "") || null);
-    unlockRows([...outcome.failures.map((f) => f.id), ...outcome.unanswered]);
+    // A refused row and one whose answer was lost are unlocked at once, so
+    // the action can be tried again (the summary says to check the list
+    // first); a row the server took stays locked until the reads land.
+    const notDone = new Set([...outcome.failures.map((f) => f.id), ...outcome.unanswered]);
+    locks.unlock([...notDone]);
+    locks.holdUntilRead(ids.filter((id) => !notDone.has(id)));
     setSelectedIds(outcome.remaining);
     toastBulkOutcome(summarizeOutcome(action, outcome), outcome);
   };
@@ -718,9 +707,6 @@ export function ReservationsPage() {
                     selected={selectedIds.has(res.id)}
                     onToggleSelected={() => toggleRow(res.id)}
                     onClick={() => setSelectedReservation(res)}
-                    locked={isLocked(res)}
-                    lock={() => lockRows([res]).length > 0}
-                    unlock={() => unlockRows([res.id])}
                   />
                 ))}
               </tbody>

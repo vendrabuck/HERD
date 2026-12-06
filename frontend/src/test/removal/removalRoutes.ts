@@ -56,16 +56,16 @@ export interface RemovalRoute {
 const CONFIRM_WHILE_OUT =
   "ConfirmDialog: Confirm is disabled and ignores a repeat while the promise its handler returns is out, and the dialog closes when it settles, so a second request needs the row's control and Confirm again";
 
-const CONFIRM_GUARD = `${CONFIRM_WHILE_OUT}; after a success the row's control is disabled until the list read the removal starts lands (listReading)`;
+const CONFIRM_GUARD = `${CONFIRM_WHILE_OUT}; after a success the page's row controls are held (aria-disabled, their click ignored) until the list read that success started lands (useReadAfterAction)`;
 
 const LEAVES_GUARD =
   "ConfirmDialog: Confirm is disabled and ignores a repeat while the promise its handler returns is out; after a success the page leaves for the list, so the control is gone";
 
 const TRANSFER_GUARD =
-  "TransferList renders Loading in place of its panes and arrows while either transfer request is out and, after a move, until the group's read lands (groupQuery.isFetching)";
+  "TransferList renders Loading in place of its panes and arrows while either transfer request is out and, after a move the server took, until the group read that move started lands (useReadAfterAction)";
 
 const RESERVATION_ROW_GUARD =
-  "the page locks the row from the moment its Cancel, Release, or bulk action is sent until a read shows the row changed (its status and latest write): its Cancel, Release, and checkbox are disabled, select-all passes it over, and a bulk action sends nothing for it; a failure unlocks it";
+  "the reservation is locked (useReservationLocks) from the moment its Cancel or Release is sent, from a row, the detail modal, or a bulk action: the row's and the modal's Cancel and Release are held (aria-disabled, their click ignored), its checkbox is disabled, select-all passes it over, and a bulk action skips it as already sent; a failure, or a bulk row whose answer was lost, unlocks it at once, and a success keeps it locked until the reservation reads active then have landed";
 
 export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
   {
@@ -222,7 +222,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     perRow:
       "each id has its own request and its own settled result (Promise.allSettled): fulfilled is deleted, a refusal deleted nothing, any other failure may have deleted it",
     repeatGuard:
-      "Delete Selected is disabled while the requests are out and, after them, until the list read they start lands (listReading), and the handler ignores a repeat in the same task (bulkDeletingRef)",
+      "Delete Selected is disabled while the requests are out and, after a delete the server took, held until the list read it started lands (useReadAfterAction), and the handler ignores a repeat in the same task (bulkDeletingRef)",
     status: "moved",
   },
   {
@@ -244,7 +244,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     why: "as for the single delete, per request",
     perRow: "each id has its own request and its own settled result (Promise.allSettled), folded by applySettled",
     repeatGuard:
-      "Delete selected is disabled while the bulk request is out and, after it, until the list read it starts lands (listReading); the confirmation closes before it is sent",
+      "Delete selected is disabled while the bulk request is out and, after a delete the server took, held until the list read it started lands (useReadAfterAction); the confirmation closes before it is sent",
     status: "moved",
   },
   {
@@ -265,7 +265,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/reservations/app/routers/reservations.py cancel_reservation_by_id",
     rule: "4xx-or-503",
     why: "as for the bulk cancel; a cancel of a finished reservation answers 204 and changes nothing",
-    repeatGuard: `the row's Cancel opens a confirmation and is disabled while its cancel is out; ${RESERVATION_ROW_GUARD}`,
+    repeatGuard: `the row's Cancel opens a confirmation; ${RESERVATION_ROW_GUARD}`,
     status: "moved",
   },
   {
@@ -275,7 +275,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/reservations/app/routers/reservations.py release_reservation_early",
     rule: "4xx-or-503",
     why: "as for the bulk release; a release of a reservation that is not ACTIVE answers 200 and changes nothing",
-    repeatGuard: `the row's Release is disabled while its release is out; ${RESERVATION_ROW_GUARD}`,
+    repeatGuard: RESERVATION_ROW_GUARD,
     status: "moved",
   },
   {
@@ -285,7 +285,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/reservations/app/routers/reservations.py cancel_reservation_by_id",
     rule: "4xx-or-503",
     why: "as on the Reservations page; the hook shows the outcome, so the modal shows what the page shows",
-    repeatGuard: "the modal's Cancel is disabled while its cancel is out, and the modal closes on a success",
+    repeatGuard: `the modal's Cancel opens a confirmation, and the modal closes on a success; ${RESERVATION_ROW_GUARD}`,
     status: "moved",
   },
   {
@@ -295,7 +295,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/reservations/app/routers/reservations.py release_reservation_early",
     rule: "4xx-or-503",
     why: "as on the Reservations page; the hook shows the outcome",
-    repeatGuard: "the modal's Release is disabled while its release is out, and the modal closes on a success",
+    repeatGuard: `the modal closes on a success; ${RESERVATION_ROW_GUARD}`,
     status: "moved",
   },
   {

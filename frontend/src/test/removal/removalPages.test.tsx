@@ -160,15 +160,10 @@ afterEach(() => {
   cleanup();
 });
 
-// Rows not driven here, each pinned elsewhere: the reservation detail modal
-// shows its cancel and release outcome through the same hooks the
-// Reservations page rows drive below (the hook's onError shows it, the modal
-// adds nothing, and it closes on a success), the fork version restore is
+// Rows not driven here, each pinned elsewhere: the fork version restore is
 // driven through its one caller in useForkVersionPreview.test.tsx, and the
 // notification bell's delete in NotificationBell.test.tsx.
 const NOT_DRIVEN_HERE = new Set([
-  "components/reservations/ReservationDetailModal.tsx#useCancelReservation",
-  "components/reservations/ReservationDetailModal.tsx#useReleaseReservation",
   "hooks/useForkVersionPreview.ts#useRestoreForkVersion",
   "components/NotificationBell.tsx#useDeleteNotification",
 ]);

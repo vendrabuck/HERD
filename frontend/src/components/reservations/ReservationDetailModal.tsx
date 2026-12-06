@@ -25,6 +25,8 @@ import {
   purposeClassifySuccessMessage,
 } from "@/lib/purposeClassify";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
+import { useReservationLocks } from "@/hooks/useReservationLocks";
 import { ReservationInventoryTab } from "./ReservationInventoryTab";
 import { ReservationRoutesTab } from "./ReservationRoutesTab";
 import { ReservationStatusTab } from "./ReservationStatusTab";
@@ -106,6 +108,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   }
   const cancel = useCancelReservation();
   const release = useReleaseReservation();
+  // The reservation's lock (issue #1799), shared with the Reservations page's
+  // row buttons and bulk actions: a Cancel or Release sent here locks it, and
+  // while it is locked (from here or from the list) the modal's Cancel and
+  // Release are held.
+  const locks = useReservationLocks();
   const { data: aiStatus } = useAIStatus();
   const navigate = useNavigate();
   // Resolve dynamic-request template ids to names; fetch only when the
@@ -189,6 +196,15 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   };
   const canReleaseAct = canReleaseAs(reservation, user);
   const canCancelAct = canCancelAs(reservation, user);
+  const locked = locks.isLocked(reservation.id);
+  // The modal closes on a success; the lock keeps the action from being sent
+  // again from the list, or from this modal opened again on the old row,
+  // until the reservation's reads land.
+  const sendAndClose = (id: string, action: () => Promise<unknown>) => {
+    void locks.send(id, action).then((done) => {
+      if (done) onClose();
+    });
+  };
   const canEdit = isOwner && (reservation.status === "ACTIVE" || reservation.status === "PENDING");
   // The fork is editable only while the reservation is ACTIVE (ADR 0006); after
   // it ends the fork is the frozen, read-only as-built record. A fork exists only
@@ -385,18 +401,19 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               <div className="flex gap-2 pt-2 border-t border-gray-200">
                 {canCancelAct && (
                   <button
-                    onClick={() => setConfirmCancelOpen(true)}
-                    disabled={cancel.isPending}
-                    className="text-sm px-3 py-1.5 rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
+                    {...holdControl(locked, () => setConfirmCancelOpen(true))}
+                    className={`text-sm px-3 py-1.5 rounded bg-red-600 text-white hover:bg-red-700 ${HELD_CONTROL_CLASS}`}
                   >
                     Cancel
                   </button>
                 )}
                 {canReleaseAct && (
                   <button
-                    onClick={() => release.mutate(reservation.id, { onSuccess: onClose })}
-                    disabled={release.isPending}
-                    className="text-sm px-3 py-1.5 rounded bg-green-600 text-white hover:bg-green-700 disabled:opacity-50"
+                    {...holdControl(locked, () => {
+                      const id = reservation.id;
+                      sendAndClose(id, () => release.mutateAsync(id));
+                    })}
+                    className={`text-sm px-3 py-1.5 rounded bg-green-600 text-white hover:bg-green-700 ${HELD_CONTROL_CLASS}`}
                   >
                     Release
                   </button>
@@ -481,7 +498,8 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         destructive
         onConfirm={() => {
           setConfirmCancelOpen(false);
-          cancel.mutate(reservation.id, { onSuccess: onClose });
+          const id = reservation.id;
+          sendAndClose(id, () => cancel.mutateAsync(id));
         }}
         onCancel={() => setConfirmCancelOpen(false)}
       />

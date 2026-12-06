@@ -59,6 +59,17 @@ vi.mock("@/api/reservations", () => ({
   // shows the snapshot prop these tests drive.
   useReservation: () => ({ data: undefined }),
 }));
+// The reservation lock (issue #1799) is driven through the Reservations page
+// in src/test/removal/; stub it here for the same no-QueryClient reason.
+vi.mock("@/hooks/useReservationLocks", () => ({
+  useReservationLocks: () => ({
+    isLocked: () => false,
+    lock: (ids: string[]) => ids,
+    unlock: vi.fn(),
+    holdUntilRead: vi.fn(),
+    send: vi.fn(),
+  }),
+}));
 vi.mock("@/api/ai", () => ({
   useAIStatus: () => ({ data: { enabled: false } }),
 }));
