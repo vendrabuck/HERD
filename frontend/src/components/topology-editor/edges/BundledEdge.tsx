@@ -12,6 +12,7 @@ import {
   EDGE_STATUS_TEXT,
 } from "./edgeStatus";
 import { LAYER_STYLES } from "./layerStyles";
+import { ownValue } from "@/lib/ownValue";
 
 const NEUTRAL_STROKE = "#4b5563";
 
@@ -93,7 +94,7 @@ export function BundledEdge({
                 const layer = member.data?.layer ?? "L2";
                 // Issue #1323: the layer pill keeps the layer's own color;
                 // the member's status shows in its status line below.
-                const layerText = (LAYER_STYLES[layer] ?? LAYER_STYLES.L2).labelText;
+                const layerText = (ownValue(LAYER_STYLES, layer) ?? LAYER_STYLES.L2).labelText;
                 const sourceName = member.data?.source_port_name ?? "?";
                 const targetName = member.data?.target_port_name ?? "?";
                 return (
