@@ -365,6 +365,7 @@ def _go_to_last_users_page(page) -> None:
         expect(indicator).not_to_have_text(text)
 
 
+@pytest.mark.empty_stack
 def test_role_promote_demote_effect(pw_page):
     """Superadmin promotes then demotes a user via the UI; role asserted via API.
 

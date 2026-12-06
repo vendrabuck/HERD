@@ -1,5 +1,6 @@
 """E2E tests for admin pages (requires admin login)."""
 
+import pytest
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -53,12 +54,14 @@ def test_groups_page_loads(admin_browser, base_url):
     wait.until(EC.presence_of_element_located((By.TAG_NAME, "table")))
 
 
+@pytest.mark.empty_stack
 def test_connections_page_loads(admin_browser, base_url):
     """Admin connections page renders."""
     admin_browser.get(f"{base_url}/admin/connections")
     _wait_for_page(admin_browser)
 
 
+@pytest.mark.empty_stack
 def test_drivers_page_loads(admin_browser, base_url):
     """Admin drivers page renders."""
     admin_browser.get(f"{base_url}/admin/drivers")
@@ -74,6 +77,7 @@ def test_device_groups_page_loads(admin_browser, base_url):
     wait.until(EC.presence_of_element_located((By.TAG_NAME, "table")))
 
 
+@pytest.mark.empty_stack
 def test_templates_page_loads(admin_browser, base_url):
     """Templates page renders."""
     admin_browser.get(f"{base_url}/templates")

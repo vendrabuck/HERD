@@ -15,8 +15,8 @@ on the shared stack conflicts. They stay well under the 400 days that
 test_reservations_sort_playwright.py books at: a cancelled row stays in the
 list, and one starting later than that test's pair would sort above it and
 break its first-row assertion. The release test needs a reservation that is
-ACTIVE now, hence a free device; it skips when none is available (the
-unseeded first pass skips by design, the seeded pass has devices). The
+ACTIVE now, hence a free device; it skips when none is available (an
+unseeded stack has none; the seeded pass, the only one that runs it, has). The
 cross-owner case books as the seeded non-admin user1 and skips without it.
 
 The page's sort preference is never touched here. Cleanup cancels whatever is
@@ -228,8 +228,8 @@ def test_admin_bulk_cancels_another_users_reservation(pw_page):
     """An admin may cancel any reservation: it is eligible in bulk and cancelled_by records them.
 
     The reservation is booked through the API as a seeded, non-admin user
-    (user1, from `make seed`; no account is created here). The unseeded first
-    pass has no such user and skips; the seeded pass must not.
+    (user1, from `make seed`; no account is created here). An unseeded stack
+    has no such user and the test skips there; the seeded pass must not.
     """
     login = httpx.post(
         f"{HOST_BASE_URL}/api/auth/login",

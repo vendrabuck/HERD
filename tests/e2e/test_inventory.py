@@ -14,6 +14,7 @@ from .conftest import api_request
 WAIT = 15
 
 
+@pytest.mark.empty_stack
 def test_inventory_page_loads(logged_in_browser, base_url):
     """Inventory page renders (table or empty state)."""
     logged_in_browser.get(f"{base_url}/inventory")

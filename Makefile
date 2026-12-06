@@ -510,10 +510,12 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 #     (test-frontend-tz), the package-lock.json sync check after the frontend
 #     build, and the image-versus-lock check on the freshly built
 #     ai-orchestrator image (check-image-lock).
-#   - After seeding the gate stack, re-runs e2e via test-e2e-seeded (issue #629):
-#     the first e2e pass above runs against an unseeded stack, so tests gated on
-#     an available device always skip there; this second pass runs the same
-#     suite against the now-seeded stack and fails the phase on any skip.
+#   - After seeding the gate stack, runs e2e via test-e2e-seeded (issue #629):
+#     the first e2e pass runs against an unseeded stack and, since issue #1307,
+#     only the tests marked empty_stack (E2E_MARK_EXPR=empty_stack); this second
+#     pass runs the whole suite against the now-seeded stack and fails the phase
+#     on any skip. master has no seed phase, so its one e2e pass stays the whole
+#     suite.
 #   - Adds headless locust stress test after e2e.
 #   - Runs the NOS lab dialect tier (nos-test-dialect) after the live LDAP
 #     phase and before frontend coverage; `master` does not run it.
@@ -641,7 +643,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 		[ "$$sig" = 0 ] && echo "" && echo "=== Integration tests ===" && \
 		$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== E2E tests ===" && \
-		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
+		$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) E2E_MARK_EXPR=empty_stack && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== LDAP-mode stack tests (gate auth switched to LDAP) ===" && \
 		$(MAKE) _gate-ldap-stack-tests COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== OIDC-mode stack tests (gate auth switched to OIDC) ===" && \
@@ -1101,6 +1103,19 @@ test-load-ui:  ## Run locust with its web UI (needs a running stack)
 ai-eval:  ## Run the opt-in AI generate wireability measurement (needs a seeded stack + AI provider)
 	HERD_AI_EVAL=1 uv run pytest tests/ai_eval/ -v -s -p no:randomly
 
+# The pytest mark expression the e2e run selects with (issue #1307). Empty, the
+# default, selects every test: `make test-e2e`, `make master`'s only e2e pass, and
+# the seeded pass. The unseeded pass of `make everything` and nightly.yml passes
+# E2E_MARK_EXPR=empty_stack on the command line, so it runs only the tests marked
+# @pytest.mark.empty_stack (the ones that need an empty stack or take another path
+# on one); every other test runs once, in the seeded pass, against a stack that
+# has everything the unseeded one has and more. A plain `:=` here, so a variable of
+# that name in the environment is never read; only the command line sets it.
+# test-e2e-seeded empties it on its own sub-make, so the seeded pass is always the
+# whole suite. tests/unit/test_e2e_pass_selection.py pins that every e2e test is
+# selected by at least one pass of nightly.yml, everything, and master.
+E2E_MARK_EXPR :=
+
 # Shared body for test-e2e and test-e2e-seeded (issue #629), so the two
 # cannot drift apart. HERD_E2E_REQUIRE_NO_SKIP is whatever the caller's
 # environment/command line already has: test-e2e leaves it unset, test-e2e-seeded
@@ -1118,12 +1133,12 @@ _test-e2e-run:
 	docker compose --profile e2e up -d --force-recreate --wait --wait-timeout 120 selenium
 	uv run playwright install chromium  # no-op once cached; on a fresh host, missing OS libs need: uv run playwright install --with-deps chromium (sudo)
 	@uv run python -c "import os, tempfile; print('e2e failure artifacts (if any) go to: ' + (os.environ.get('HERD_E2E_ARTIFACT_DIR') or os.path.join(tempfile.gettempdir(), 'herd-e2e-artifacts')))"
-	uv run pytest tests/e2e/ -v --tb=short -p no:randomly
+	uv run pytest tests/e2e/ -v --tb=short -p no:randomly -m "$(E2E_MARK_EXPR)"
 
-test-e2e: _test-e2e-run  ## Run e2e tests, Selenium + Playwright (needs a running stack)
+test-e2e: _test-e2e-run  ## Run e2e tests, Selenium + Playwright (needs a running stack); E2E_MARK_EXPR=empty_stack runs only the empty-stack tests
 
 test-e2e-seeded:  ## Run e2e tests against a seeded stack; fails if any test skips (issue #629)
-	HERD_E2E_REQUIRE_NO_SKIP=1 $(MAKE) _test-e2e-run
+	HERD_E2E_REQUIRE_NO_SKIP=1 $(MAKE) _test-e2e-run E2E_MARK_EXPR=
 
 test-e2e-stop:  ## Stop and remove the e2e Selenium container
 	-docker compose --profile e2e rm -fsv selenium

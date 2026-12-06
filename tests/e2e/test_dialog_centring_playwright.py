@@ -15,7 +15,8 @@ viewport sizes (a desktop one and a narrow one where the dialogs fill the
 width). The only data written is one transient topology for the Delete row,
 created through the API and deleted in a finally block; the read-back after
 Cancel proves the destructive action did not run. No seeded data is needed,
-so the test runs in the unseeded e2e pass too.
+so the test passes on an unseeded stack too; it carries no `empty_stack` marker, so
+the gates and the nightly run it once, in the seeded pass (issue #1307).
 """
 
 import time

@@ -113,6 +113,7 @@ def test_local_mode_banner_and_disabled_actions(pw_page):
     assert sync_refused.status_code == 409
 
 
+@pytest.mark.empty_stack
 def test_mappings_and_runs_lists_match_the_api_totals(pw_page):
     """The mappings and runs tables render either their empty state or the
     right row count, matched against each endpoint's own `total`, not a

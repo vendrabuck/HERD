@@ -9,7 +9,7 @@ no ErrorBoundary, the device-less node drawn as "Unknown device", and the
 validator (read back over the API) reporting `missing_device` for its edges.
 
 The topologies exist only after `make seed`, so the test skips on an unseeded
-stack (the first e2e phase of the gate) and runs in the seeded pass. Nothing is
+stack and runs in the seeded pass, the only one that selects it. Nothing is
 mutated: the editor is opened read-only in effect (no save is clicked).
 """
 
