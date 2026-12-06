@@ -418,9 +418,9 @@ class UpstreamReader:
     remembered. The get_* methods memoize on top of read_device, read_latest_config,
     and read_template: dense topologies resolve many hops to a handful of switches,
     and without memoization each switch would be read once per hop. The caches map:
-      - device_cache: device_id -> device dict | None
-      - config_cache: device_id -> latest config version dict | None
-      - template_cache: template_id -> template dict | None
+      - device_cache: device_id to device dict | None
+      - config_cache: device_id to latest config version dict | None
+      - template_cache: template_id to template dict | None
 
     A None entry in a cache is a real cached "not found" (404), so a missing far end,
     config, or template is classified at most once per reader. The client is owned by
@@ -505,10 +505,13 @@ async def open_reader(reader: UpstreamReader | None = None):
     """Open the UpstreamReader for one event, or for one layer's pass of a retry.
 
     With no reader, opens one httpx client for the block, yields a new UpstreamReader
-    over it, and closes the client when the block ends: what every entry point did
-    inline before issue #1341 step 1b. With a reader (the entry point's caller supplied
-    one), yields reader.fresh(), a reader of the same class over the same client with
-    empty caches, and closes nothing, so each pass memoizes on its own either way.
+    over it, and closes the client when the block ends, also when the block raises.
+    Before issue #1341 step 1b each event handler opened its client inline, and each
+    retry pass opened its own partway through the pass; an entry point of the retry
+    service now opens one around a layer's whole pass. With a reader (the entry
+    point's caller supplied one), yields reader.fresh(), a reader of the same class
+    over the same client with empty caches, and closes nothing, so each pass memoizes
+    on its own either way.
     """
     if reader is not None:
         yield reader.fresh()

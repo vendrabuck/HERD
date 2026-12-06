@@ -16,6 +16,7 @@ import httpx
 import pytest
 from app.database import Base
 from app.models.l1_connection_assignment import L1ConnectionAssignment
+from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.services import wiring_retry_service
@@ -317,6 +318,124 @@ async def test_manual_retry_with_nothing_to_drive_opens_no_client(monkeypatch):
         )
     assert result["results"] == []
     assert seen == [] and clients.opened == []
+
+
+# --- the retry tick opens one reader per layer's pass too (WIRE-ORDER-12) -------------
+
+
+def _spy_tick_passes(monkeypatch, *, raise_in=None):
+    """Replace the three reattempt passes for a tick: each records the reader it got
+    and whether that reader's caches were empty on entry, then reads one device through
+    it (filling its device cache, so a reader shared with a later pass would reach that
+    pass with a cache already filled), and returns one still_failed outcome; the pass
+    named by raise_in raises instead, after recording."""
+    seen: list[tuple[str, object, bool]] = []
+
+    def _spy(layer):
+        async def _pass(rows, get_db_session, claims=None, upstream_skips=None, *, ctx):
+            empty = not (ctx._device_cache or ctx._config_cache or ctx._template_cache)
+            seen.append((layer, ctx, empty))
+            if layer == raise_in:
+                raise RuntimeError(f"{layer} pass blew up")
+            if isinstance(ctx, StubUpstreamReader):
+                await ctx.get_device(f"{layer}-switch")
+            return [{"outcome": "still_failed"} for _row in rows]
+
+        return _pass
+
+    for layer, name in (
+        ("l1", "_reattempt_rows"),
+        ("l2", "_reattempt_l2_rows"),
+        ("l3", "_reattempt_l3_rows"),
+    ):
+        monkeypatch.setattr(wiring_retry_service, name, _spy(layer))
+    return seen
+
+
+async def _seed_l2():
+    """One FAILED, retryable L2 membership row of a new reservation."""
+    async with TestSessionLocal() as s:
+        s.add(
+            L2PortAssignment(
+                reservation_id=uuid.uuid4(),
+                vlan_assignment_id=uuid.uuid4(),
+                switch_device_id=uuid.uuid4(),
+                port="Ethernet1",
+                status="FAILED",
+                intended="ACTIVE",
+                attempts=1,
+                last_error="driver timeout",
+            )
+        )
+        await s.commit()
+
+
+async def test_retry_tick_given_a_reader_gives_each_pass_its_own_fresh_copy(monkeypatch):
+    """With rows due on all three layers, the tick runs each layer's pass on its own
+    fresh() copy of the supplied reader: three distinct readers, none the supplied one,
+    each over the supplied client and each starting with empty caches although the pass
+    before it filled its own reader's cache."""
+    seen = _spy_tick_passes(monkeypatch)
+    await _seed_l1_and_l3()
+    await _seed_l2()
+    given = StubUpstreamReader(devices=always({"id": "sw"}), client=object())
+    stats = await wiring_retry_service.run_wiring_retry_tick(_db_session_factory(), reader=given)
+    assert [layer for layer, _ctx, _empty in seen] == ["l1", "l2", "l3"]
+    readers = [ctx for _layer, ctx, _empty in seen]
+    assert len({id(r) for r in readers}) == 3, "one reader per pass"
+    for reader in readers:
+        assert type(reader) is StubUpstreamReader and reader is not given
+        assert reader.client is given.client
+    assert [empty for _layer, _ctx, empty in seen] == [True, True, True]
+    assert given.reads_of("device") == ["l1-switch", "l2-switch", "l3-switch"]
+    assert (stats["l1_rows_retried"], stats["l2_rows_retried"], stats["l3_rows_retried"]) == (
+        1,
+        1,
+        1,
+    )
+
+
+async def test_retry_tick_with_no_reader_opens_one_client_per_pass_and_closes_each(monkeypatch):
+    """With no reader (the loop's call) each layer's pass gets a new UpstreamReader over
+    a client of its own, closed after the pass. A pass that raises is caught by the tick
+    (its rows count no outcome, stay FAILED): its client is closed all the same, and the
+    pass after it still runs, on a client of its own."""
+    seen = _spy_tick_passes(monkeypatch, raise_in="l2")
+    await _seed_l1_and_l3()
+    await _seed_l2()
+    clients = _Clients()
+    with patch("app.services.wiring.upstream.httpx.AsyncClient", new=clients):
+        stats = await wiring_retry_service.run_wiring_retry_tick(_db_session_factory())
+    assert [layer for layer, _ctx, _empty in seen] == ["l1", "l2", "l3"]
+    readers = [ctx for _layer, ctx, _empty in seen]
+    assert [type(r) for r in readers] == [UpstreamReader] * 3
+    assert len(clients.opened) == 3
+    assert [r.client for r in readers] == clients.opened, "each pass on its own client"
+    assert [c.closed for c in clients.opened] == [True, True, True]
+    assert (stats["l1_rows_retried"], stats["l2_rows_retried"], stats["l3_rows_retried"]) == (
+        1,
+        0,
+        1,
+    )
+    assert stats["rows_due"] == 3
+
+
+async def test_retry_tick_opens_no_client_for_a_layer_with_no_due_rows(monkeypatch):
+    """A layer with no due rows runs no pass and opens no client (as the manual retry
+    does): rows on L1 and L3 only open two clients, and a tick with nothing due opens
+    none."""
+    seen = _spy_tick_passes(monkeypatch)
+    clients = _Clients()
+    with patch("app.services.wiring.upstream.httpx.AsyncClient", new=clients):
+        stats = await wiring_retry_service.run_wiring_retry_tick(_db_session_factory())
+        assert stats["rows_due"] == 0
+        assert seen == [] and clients.opened == []
+
+        await _seed_l1_and_l3()
+        await wiring_retry_service.run_wiring_retry_tick(_db_session_factory())
+    assert [layer for layer, _ctx, _empty in seen] == ["l1", "l3"]
+    assert len(clients.opened) == 2
+    assert all(c.closed for c in clients.opened)
 
 
 # --- the stub ---------------------------------------------------------------------------
