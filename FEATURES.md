@@ -70,6 +70,16 @@ one per area; all ten areas are written.
   resumes; deletes behind a confirm; and shows each subscription's newest 100 delivery
   ledger rows with their status, attempts, and last error (issue #1330; INTEG-UI-6 to
   INTEG-UI-9 in [docs/specs/integration.md](docs/specs/integration.md)).
+- **Secrets page** (Shipped): an admin-only page (`/admin/secrets`, Administration,
+  Secrets) over the secrets service's admin routes: it lists every secret no service
+  manages with its name, type, description, key version, and last update; creates one,
+  its value typed as key and value entries (masked, or multi-line for a key file or
+  certificate) and refused in the form exactly where the service refuses it; edits its
+  type and description and, when asked, replaces its whole value; deletes behind a
+  confirm, naming the hypervisors that still use a secret it cannot delete; and rotates
+  the encryption key behind a confirm. A value is never shown or read back, and is held
+  only in the open dialog (issue #1330; OPS-SECRET-25 to OPS-SECRET-29 in
+  [docs/specs/operations-and-observability.md](docs/specs/operations-and-observability.md)).
 - **Encrypted-at-rest credential store** (Shipped): a dedicated secrets service
   holding named secrets whose payloads are AES-GCM envelope-encrypted (an
   environment-supplied key-encryption key wraps per-version data-encryption

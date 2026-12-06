@@ -7,8 +7,9 @@ import { renderedToast } from "./toastText";
 
 /**
  * The leak check for a value the server returns exactly once (issue #1330:
- * the raw API token, a webhook's signing key), shared by the admin pages that
- * show one. `startLeakWatch` runs in `beforeEach` (it spies on the console and
+ * the raw API token, a webhook's signing key), and for a value an admin types
+ * that the server never returns (a secret's value), shared by the admin pages
+ * that handle one. `startLeakWatch` runs in `beforeEach` (it spies on the console and
  * notes the global names present), `stopLeakWatch` in `afterEach`, and
  * `placesHoldingSecret` lists every place below that holds the secret, read
  * now. The caches, the stores, a new global, a toast call, a console call,
@@ -103,35 +104,46 @@ function renderedToastArgs(calls: unknown[]): unknown[] {
 
 // The whole document as markup: the html element's own attributes, the head,
 // and the body, every element and attribute of it included, except the value
-// of the one field that shows the secret while it is on screen. That field is
-// the textbox named `shownField` inside an open dialog (`OneTimeSecretPanel`'s
-// field); only its `value` attribute is left out, so its other attributes are
+// of the one field that holds the secret while it is on screen. That field is
+// the input or textarea named `shownField` inside an open dialog: the textbox
+// of `OneTimeSecretPanel`, or the field a secret's value is typed into (a
+// password input, which has no textbox role, or a textarea). Only its `value`
+// attribute, and a textarea's text (its default value, which React keeps in
+// step with what is typed), are left out, so its other attributes are
 // scanned. Two such fields are an error; with none, nothing is left out.
 function documentOutsideTheShownField(shownField: string): string {
-  const fields = [...document.querySelectorAll("dialog[open]")].flatMap((dialog) =>
-    within(dialog as HTMLElement).queryAllByRole("textbox", { name: shownField }),
-  );
+  const fields = [
+    ...new Set(
+      [...document.querySelectorAll("dialog[open]")].flatMap((dialog) =>
+        within(dialog as HTMLElement)
+          .queryAllByLabelText(shownField, { exact: true })
+          .filter((element) => element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement),
+      ),
+    ),
+  ];
   if (fields.length > 1) {
     throw new Error(`${fields.length} fields named "${shownField}" in the open dialogs; the panel shows exactly one`);
   }
   const copy = document.documentElement.cloneNode(true) as HTMLElement;
   if (fields.length === 1) {
     const index = [...document.documentElement.querySelectorAll("*")].indexOf(fields[0]);
-    copy.querySelectorAll("*")[index].removeAttribute("value");
+    const field = copy.querySelectorAll("*")[index];
+    field.removeAttribute("value");
+    if (field instanceof HTMLTextAreaElement) field.textContent = "";
   }
   return copy.outerHTML;
 }
 
 /**
- * Every place the one-time secret rules forbid the secret (IAM-APITOK-13,
- * INTEG-UI-8) that a test can read, read now: the query and mutation caches,
+ * Every place the secret rules forbid the secret (IAM-APITOK-13, INTEG-UI-8,
+ * OPS-SECRET-27) that a test can read, read now: the query and mutation caches,
  * every store's state, local and session storage, the window location, the
  * history state, `window.name`, the cookie, a global added since
  * `startLeakWatch`, the router location the test renders in a
  * `data-testid="location"` element (its path, search, hash, and state, as the
  * page tests' location probes render them), the document's markup with only
- * the `value` attribute of the field that shows the secret left out (the
- * field's other attributes, the html element's attributes, such as its
+ * the `value` attribute (and a textarea's text) of the one field that holds
+ * the secret left out (the field's other attributes, the html element's attributes, such as its
  * `dataset`, and the head included), every toast call the test passes in (a
  * message given as a render function is scanned as the markup it renders),
  * every console call, and the document title. What it cannot see: a value
@@ -153,7 +165,10 @@ export function placesHoldingSecret(
     /** Every argument list a toast was called with. */
     toastCalls: unknown[];
     watch: LeakWatch;
-    /** The accessible name of the panel's field that shows the secret ("Signing key"). */
+    /**
+     * The accessible name of the one field that holds the secret: the panel's
+     * ("Signing key"), or the field it was typed into ("Entry 1 value").
+     */
     shownField: string;
   },
 ): string[] {

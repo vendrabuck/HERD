@@ -1,0 +1,204 @@
+import { useEffect, useRef, useState } from "react";
+import toast from "react-hot-toast";
+import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
+import { useUpdateSecret } from "@/api/secrets";
+import { Modal } from "@/components/ui/Modal";
+import { OneTimeSecretLeaveGuard } from "@/components/admin/OneTimeSecretLeaveGuard";
+import { SecretTypeField } from "@/components/admin/CreateSecretDialog";
+import { SecretEntriesFields } from "@/components/admin/SecretEntriesFields";
+import { SecretName } from "@/components/admin/SecretName";
+import { errorDetail } from "@/lib/errors";
+import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import {
+  DEFAULT_SECRET_TYPE,
+  SECRET_DESCRIPTION_MAX,
+  SECRET_TYPES,
+  emptyEntry,
+  secretEditProblem,
+  secretUpdateBody,
+  type SecretEntryDraft,
+} from "@/lib/secrets";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
+import { UNSAVED_SECRET_SAVING_TEXT } from "@/lib/unsavedChanges";
+import type { SecretSummary, SecretType, SecretUpdate } from "@/types/secret.types";
+
+/** The edit request failed without a refusal from the server: the change may have been saved. */
+const EDIT_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the change may have been saved. Check the list before trying again.";
+
+const FIELD_CLASS =
+  "w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400";
+
+function knownType(type: string): SecretType {
+  return SECRET_TYPES.find((t) => t.value === type)?.value ?? DEFAULT_SECRET_TYPE;
+}
+
+/**
+ * The Edit secret dialog (OPS-SECRET-26, OPS-SECRET-27): the type and the
+ * description, and, only when Replace the stored value is on, a new value in
+ * entries, which replaces the whole stored value. The name cannot change, and
+ * the stored value is never shown: the route that reveals it is not called.
+ *
+ * It holds what the admin types exactly as `CreateSecretDialog` does: only in
+ * the state of `EditSecretFlow`, through a request that keeps nothing, with
+ * the same close, leave, late-answer, and lost-answer rules. The list is
+ * refetched whatever the outcome, so a 404 (another admin deleted the
+ * secret) takes the stale row away.
+ */
+export function EditSecretDialog({ secret, onClose }: { secret: SecretSummary | null; onClose: () => void }) {
+  const { update, isPending } = useUpdateSecret();
+  const open = secret !== null;
+
+  const close = () => {
+    if (isPending) return;
+    onClose();
+  };
+
+  return (
+    <>
+      <Modal
+        open={open}
+        onClose={close}
+        title={
+          <>
+            Edit secret &quot;{secret && <SecretName name={secret.name} />}&quot;
+          </>
+        }
+        className="max-w-lg"
+      >
+        {secret && (
+          <EditSecretFlow
+            key={secret.id}
+            secret={secret}
+            update={update}
+            isPending={isPending}
+            onCancel={close}
+            onSaved={onClose}
+          />
+        )}
+      </Modal>
+      {open && (
+        <OneTimeSecretLeaveGuard
+          stage={isPending ? "creating" : "form"}
+          creatingText={UNSAVED_SECRET_SAVING_TEXT}
+          shownText={UNSAVED_SECRET_SAVING_TEXT}
+        />
+      )}
+    </>
+  );
+}
+
+function EditSecretFlow({
+  secret,
+  update,
+  isPending,
+  onCancel,
+  onSaved,
+}: {
+  secret: SecretSummary;
+  update: (request: { id: string; body: SecretUpdate }) => Promise<SecretSummary>;
+  isPending: boolean;
+  onCancel: () => void;
+  onSaved: () => void;
+}) {
+  const [type, setType] = useState<SecretType>(() => knownType(secret.type));
+  const [description, setDescription] = useState(secret.description ?? "");
+  const [replaceValue, setReplaceValue] = useState(false);
+  const [entries, setEntries] = useState<SecretEntryDraft[]>(() => [emptyEntry()]);
+
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const submit = async () => {
+    const form = { type, description, replaceValue, entries };
+    const problem = secretEditProblem(form);
+    if (problem) {
+      toast.error(problem);
+      return;
+    }
+    try {
+      const answer = await update({ id: secret.id, body: secretUpdateBody(form, secret) });
+      if (!mounted.current) {
+        toastErrorUntilDismissed(
+          `The change to secret "${isolated(answer.name)}" was saved after the page was left, so this page never confirmed it. Check the list.`,
+          { className: BREAK_ANYWHERE_CLASS },
+        );
+        return;
+      }
+      toast.success(replaceValue ? "Secret value replaced" : "Secret updated");
+      onSaved();
+    } catch (err: unknown) {
+      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(EDIT_ANSWER_LOST_TEXT);
+      else toast.error(errorDetail(err, "Failed to update secret"));
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <SecretTypeField id="secret-edit-type" value={type} onChange={setType} disabled={isPending} />
+
+      <div>
+        <label htmlFor="secret-edit-description" className="block text-sm font-medium text-gray-700 mb-1">
+          Description (optional)
+        </label>
+        <input
+          id="secret-edit-description"
+          type="text"
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          disabled={isPending}
+          aria-describedby="secret-edit-description-hint"
+          autoComplete="off"
+          className={FIELD_CLASS}
+        />
+        <p id="secret-edit-description-hint" className="mt-1 text-xs text-gray-500">
+          At most {SECRET_DESCRIPTION_MAX} characters. Shown in the list; never put a credential here.
+        </p>
+      </div>
+
+      <label className="flex items-center gap-2 text-sm text-gray-700">
+        <input
+          type="checkbox"
+          checked={replaceValue}
+          onChange={(e) => {
+            // Turning it off drops what was typed, so no value is held that will not be sent.
+            if (!e.target.checked) setEntries([emptyEntry()]);
+            setReplaceValue(e.target.checked);
+          }}
+          disabled={isPending}
+          className="rounded border-gray-300"
+        />
+        Replace the stored value
+      </label>
+      {replaceValue ? (
+        <SecretEntriesFields entries={entries} onChange={setEntries} disabled={isPending} />
+      ) : (
+        <p className="text-xs text-gray-500">The stored value is kept. It is never shown here.</p>
+      )}
+
+      <div className="flex justify-end gap-2 pt-2">
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={isPending}
+          className="px-4 py-2 text-sm font-medium text-gray-700 bg-gray-100 rounded-lg hover:bg-gray-200 disabled:opacity-50 transition-colors"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          onClick={() => void submit()}
+          disabled={isPending}
+          className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors"
+        >
+          {isPending ? "Saving..." : "Save"}
+        </button>
+      </div>
+    </div>
+  );
+}

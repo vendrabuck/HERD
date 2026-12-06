@@ -172,6 +172,7 @@ ROUTES: tuple[SmokeRoute, ...] = (
     SmokeRoute("/admin/purpose-review", _heading("Purpose Review")),
     SmokeRoute("/admin/api-tokens", _heading("API Tokens")),
     SmokeRoute("/admin/webhooks", _heading("Webhooks")),
+    SmokeRoute("/admin/secrets", _heading("Secrets")),
     SmokeRoute("/admin/about", _heading("About")),
     SmokeRoute("/config", _heading("HERD Configuration"), in_layout=False),
     SmokeRoute("/register", Landmark("button", "Create account"), in_layout=False, signed_out=True),

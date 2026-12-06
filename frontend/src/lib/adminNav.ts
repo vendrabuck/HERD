@@ -69,6 +69,7 @@ export const ADMIN_NAV: readonly AdminNavItem[] = [
   { to: "/admin/users", label: "Users", requires: "admin" },
   { to: "/admin/api-tokens", label: "API Tokens", requires: "admin" },
   { to: "/admin/webhooks", label: "Webhooks", requires: "admin" },
+  { to: "/admin/secrets", label: "Secrets", requires: "admin" },
   { to: "/admin/about", label: "About", requires: "admin" },
 ];
 

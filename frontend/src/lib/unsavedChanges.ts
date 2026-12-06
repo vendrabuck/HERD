@@ -24,6 +24,9 @@ export const UNSAVED_WEBHOOK_REGISTERING_TEXT =
 /** The Webhooks page while a new signing key is on screen (INTEG-UI-8). */
 export const UNSAVED_WEBHOOK_KEY_SHOWN_TEXT =
   "This signing key is shown only once. If you leave, you will not see it again.";
+/** The Secrets page while a create or replace request is out (OPS-SECRET-27). */
+export const UNSAVED_SECRET_SAVING_TEXT =
+  "A secret is being stored. If you leave now, it may be stored anyway, and this page will not confirm it.";
 /** The confirm button: go where the user was going, dropping the edits. */
 export const LEAVE_LABEL = "Leave";
 /** The cancel button: stay on the page with every edit intact. */

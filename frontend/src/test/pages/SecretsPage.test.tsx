@@ -1,0 +1,850 @@
+import { http, HttpResponse } from "msw";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+// The toast surface, spied so the tests can read every text a toast was given.
+const toastSuccess = vi.fn();
+const toastError = vi.fn();
+const toastDismiss = vi.fn();
+vi.mock("react-hot-toast", () => ({
+  default: {
+    success: (...args: unknown[]) => toastSuccess(...args),
+    error: (...args: unknown[]) => toastError(...args),
+    dismiss: (...args: unknown[]) => toastDismiss(...args),
+  },
+}));
+
+// The real auth store, so client.ts's request interceptor works and the
+// leak checks read the real store.
+import { useAuthStore } from "@/stores/authStore";
+import { server } from "../mocks/server";
+import { MemoryDataRouter } from "../dataRouter";
+import { placesHoldingSecret, startLeakWatch, stopLeakWatch, type LeakWatch } from "../secretLeaks";
+import { TEST_TOAST, renderedToast, toastText } from "../toastText";
+import { SecretsPage } from "@/pages/admin/SecretsPage";
+import { CARRIAGE_RETURN_NOTICE, LINE_BREAK_NOTICE } from "@/lib/secrets";
+
+// The value an admin types. The service never answers it, so the page must
+// hold it in the one field it is typed into and nowhere else.
+const VALUE = "Vx9-typed-secret-value-never-returned-4Kq";
+const STAMP = "2030-01-01T00:00:00Z";
+const PEM = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE\nAAAAAAABAAAAMw==\n-----END OPENSSH PRIVATE KEY-----\n";
+
+function secret(overrides: Record<string, unknown>) {
+  return {
+    id: "s-1",
+    name: "pve-root",
+    type: "password",
+    description: null as string | null,
+    managed_by: null as string | null,
+    key_version: 1,
+    created_by: "u-admin",
+    updated_by: "u-admin",
+    created_at: STAMP,
+    updated_at: STAMP,
+    ...overrides,
+  };
+}
+
+type Row = ReturnType<typeof secret>;
+
+let secrets: Row[] = [];
+let posts: unknown[] = [];
+let puts: { id: string; body: unknown }[] = [];
+let deletes: string[] = [];
+let rotations = 0;
+let reveals = 0;
+let createAnswer: () => Response | Promise<Response>;
+let updateAnswer: (id: string, body: Record<string, unknown>) => Response | Promise<Response>;
+let deleteAnswer: (id: string) => Response | Promise<Response>;
+let rotateAnswer: () => Response | Promise<Response>;
+let client: QueryClient;
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <output data-testid="location">
+      {location.pathname + location.search + location.hash + " " + JSON.stringify(location.state ?? null)}
+    </output>
+  );
+}
+
+function LeaveButton() {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate("/elsewhere")}>
+      go elsewhere
+    </button>
+  );
+}
+
+function renderPage() {
+  client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryDataRouter initialEntries={["/admin/secrets"]}>
+        <Routes>
+          <Route path="/admin/secrets" element={<SecretsPage />} />
+          <Route path="/elsewhere" element={<p>elsewhere page</p>} />
+        </Routes>
+        <LocationProbe />
+        <LeaveButton />
+      </MemoryDataRouter>
+    </QueryClientProvider>,
+  );
+}
+
+let leakWatch: LeakWatch;
+
+beforeEach(() => {
+  toastSuccess.mockClear();
+  toastError.mockClear();
+  toastDismiss.mockClear();
+  secrets = [];
+  posts = [];
+  puts = [];
+  deletes = [];
+  rotations = 0;
+  reveals = 0;
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+  createAnswer = () => {
+    const body = posts[posts.length - 1] as Record<string, unknown>;
+    const created = secret({
+      id: `s-new-${posts.length}`,
+      name: body.name,
+      type: body.type ?? "generic",
+      description: body.description ?? null,
+    });
+    secrets = [...secrets, created];
+    return HttpResponse.json(created, { status: 201 });
+  };
+  updateAnswer = (id, body) => {
+    const row = secrets.find((s) => s.id === id);
+    if (!row) return HttpResponse.json({ detail: "Secret not found" }, { status: 404 });
+    const updated = {
+      ...row,
+      type: (body.type as string) ?? row.type,
+      description: body.description === undefined ? row.description : (body.description as string | null),
+      updated_at: "2030-02-01T00:00:00Z",
+    };
+    secrets = secrets.map((s) => (s.id === id ? updated : s));
+    return HttpResponse.json(updated);
+  };
+  deleteAnswer = (id) => {
+    secrets = secrets.filter((s) => s.id !== id);
+    return new HttpResponse(null, { status: 204 });
+  };
+  rotateAnswer = () => {
+    const version = Math.max(1, ...secrets.map((s) => s.key_version)) + 1;
+    secrets = secrets.map((s) => ({ ...s, key_version: version }));
+    return HttpResponse.json({ new_version: version, reencrypted: secrets.length });
+  };
+  useAuthStore.setState({
+    user: { id: "viewer", role: "admin", username: "viewer", email: "v@example.com" },
+    accessToken: "t",
+    isAuthenticated: true,
+  } as never);
+  server.use(
+    http.get("/api/secrets/secrets", () => HttpResponse.json(secrets)),
+    http.post("/api/secrets/secrets", async ({ request }) => {
+      posts.push(await request.json());
+      return createAnswer();
+    }),
+    http.put("/api/secrets/secrets/:id", async ({ request, params }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      puts.push({ id: String(params.id), body });
+      return updateAnswer(String(params.id), body);
+    }),
+    http.delete("/api/secrets/secrets/:id", ({ params }) => {
+      deletes.push(String(params.id));
+      return deleteAnswer(String(params.id));
+    }),
+    http.post("/api/secrets/keys/rotate", () => {
+      rotations += 1;
+      return rotateAnswer();
+    }),
+    // The reveal route: the page must never call it.
+    http.get("/api/secrets/secrets/:id/value", () => {
+      reveals += 1;
+      return HttpResponse.json({ id: "x", name: "x", data: { password: VALUE } });
+    }),
+  );
+  leakWatch = startLeakWatch();
+});
+
+afterEach(() => {
+  stopLeakWatch(leakWatch);
+  // OPS-SECRET-25: no test, whatever it did, made the page read a value.
+  expect(reveals).toBe(0);
+});
+
+/** Every place OPS-SECRET-27 forbids the typed value that a test can read, read now. */
+function placesHoldingValue(value = VALUE, shownField = "Entry 1 value"): string[] {
+  return placesHoldingSecret(value, {
+    client,
+    toastCalls: [...toastSuccess.mock.calls, ...toastError.mock.calls],
+    watch: leakWatch,
+    shownField,
+  });
+}
+
+function errorToasts(): { text: string; options: unknown }[] {
+  return toastError.mock.calls.map(([message, options]) => ({ text: toastText(message), options }));
+}
+
+function expectDismissible(message: unknown) {
+  const view = render(<>{renderedToast(message)}</>);
+  toastDismiss.mockClear();
+  fireEvent.click(within(view.container).getByRole("button", { name: "Dismiss" }));
+  expect(toastDismiss.mock.calls).toEqual([[TEST_TOAST.id]]);
+  view.unmount();
+}
+
+function beforeUnloadPrevented(): boolean {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+const QUESTION = { name: "Leave without saving?" };
+const UNTIL_DISMISSED = { duration: Infinity };
+const BROKEN_UNTIL_DISMISSED = { className: "[overflow-wrap:anywhere]", duration: Infinity };
+const CREATE_LOST_TEXT =
+  "No usable answer came back, so the secret may have been created. Check the list before creating it again.";
+const EDIT_LOST_TEXT = "No usable answer came back, so the change may have been saved. Check the list before trying again.";
+const SAVING_TEXT =
+  "A secret is being stored. If you leave now, it may be stored anyway, and this page will not confirm it.";
+
+async function openCreate() {
+  fireEvent.click(await screen.findByRole("button", { name: "Create Secret" }));
+  return screen.findByRole("dialog", { name: "Create secret" });
+}
+
+function fillCreate(
+  dialog: HTMLElement,
+  values: { name?: string; type?: string; description?: string; key?: string; value?: string; multiline?: boolean },
+) {
+  if (values.name !== undefined) fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: values.name } });
+  if (values.type !== undefined) fireEvent.change(within(dialog).getByLabelText("Type"), { target: { value: values.type } });
+  if (values.description !== undefined) {
+    fireEvent.change(within(dialog).getByLabelText("Description (optional)"), { target: { value: values.description } });
+  }
+  if (values.multiline) fireEvent.click(within(dialog).getByRole("checkbox", { name: "Entry 1 multi-line value" }));
+  if (values.key !== undefined) fireEvent.change(within(dialog).getByLabelText("Entry 1 key"), { target: { value: values.key } });
+  if (values.value !== undefined) {
+    fireEvent.change(within(dialog).getByLabelText("Entry 1 value"), { target: { value: values.value } });
+  }
+}
+
+function hold(answer: () => Response | Promise<Response>): { answer: () => Promise<Response>; release: () => Promise<void> } {
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    answer: async () => {
+      await held;
+      return answer();
+    },
+    release: () =>
+      act(async () => {
+        release();
+      }),
+  };
+}
+
+function rowOf(name: string): HTMLElement {
+  return screen.getByRole("cell", { name }).closest("tr") as HTMLElement;
+}
+
+describe("SecretsPage list (OPS-SECRET-25)", () => {
+  it("lists every secret no service manages, in the route's order, with metadata only and actions named for it", async () => {
+    secrets = [
+      secret({ id: "s-a", name: "pve-root", type: "password", description: "lab login", key_version: 3 }),
+      secret({ id: "s-m", name: "webhook-signing-key-1", type: "token", managed_by: "integration" }),
+      secret({ id: "s-b", name: "aws-ci", type: "api_key", description: null }),
+      secret({ id: "s-c", name: "legacy", type: "some_old_type" }),
+    ];
+    renderPage();
+    const table = await screen.findByRole("table");
+    expect(within(table).getAllByRole("columnheader").map((h) => h.textContent)).toEqual([
+      "Name",
+      "Type",
+      "Description",
+      "Key version",
+      "Updated",
+      "Actions",
+    ]);
+    const rows = within(table).getAllByRole("row").slice(1);
+    expect(rows.map((r) => within(r).getAllByRole("cell").map((c) => c.textContent))).toEqual([
+      ["pve-root", "Password", "lab login", "3", new Date(STAMP).toLocaleString(), "EditDelete"],
+      ["aws-ci", "API key", "", "1", new Date(STAMP).toLocaleString(), "EditDelete"],
+      ["legacy", "some_old_type", "", "1", new Date(STAMP).toLocaleString(), "EditDelete"],
+    ]);
+    // The managed secret is not on the page at all.
+    expect(document.body.textContent).not.toContain("webhook-signing-key-1");
+    for (const name of ["pve-root", "aws-ci", "legacy"]) {
+      expect(within(rowOf(name)).getByRole("button", { name: `Edit secret ${name}` })).toBeEnabled();
+      expect(within(rowOf(name)).getByRole("button", { name: `Delete secret ${name}` })).toBeEnabled();
+    }
+    // A name is text, never a link.
+    expect(screen.queryAllByRole("link", { hidden: true })).toEqual([]);
+  });
+
+  it("shows the empty state when there is no secret, or only managed ones", async () => {
+    secrets = [secret({ managed_by: "integration", name: "webhook-signing-key-9" })];
+    renderPage();
+    expect(await screen.findByText("No secrets yet")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("each row's actions end with the name, and the confirmation and the edit title isolate it", async () => {
+    const tricky = "\u202Eevil-name-" + "x".repeat(120);
+    secrets = [secret({ id: "s-t", name: tricky })];
+    renderPage();
+    const del = await screen.findByRole("button", { name: `Delete secret ${tricky}` });
+    expect(del.getAttribute("aria-label")?.endsWith(tricky)).toBe(true);
+    // In the table cell, too, the name is isolated and breaks anywhere.
+    const cellName = within(rowOf(tricky)).getAllByRole("cell")[0].querySelector("bdi");
+    expect(cellName?.textContent).toBe(tricky);
+    expect(cellName).toHaveClass("[overflow-wrap:anywhere]");
+
+    fireEvent.click(del);
+    const confirm = await screen.findByRole("dialog", { name: "Delete secret" });
+    const bdi = confirm.querySelector("bdi");
+    expect(bdi?.textContent).toBe(tricky);
+    expect(bdi).toHaveClass("[overflow-wrap:anywhere]");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: `Edit secret ${tricky}` }));
+    const edit = await screen.findByRole("dialog", { name: `Edit secret "${tricky}"` });
+    expect(edit.querySelector("h2 bdi")?.textContent).toBe(tricky);
+  });
+});
+
+describe("SecretsPage create (OPS-SECRET-26, OPS-SECRET-27)", () => {
+  it("sends what was typed as typed, closes, and holds the value nowhere but its field, before or after close", async () => {
+    renderPage();
+    await screen.findByText("No secrets yet");
+    const dialog = await openCreate();
+    const valueField = within(dialog).getByLabelText("Entry 1 value");
+    expect(valueField).toHaveAttribute("type", "password");
+    expect(valueField).toHaveAttribute("autocomplete", "off");
+    expect(valueField).toHaveAttribute("placeholder", "password");
+    expect(within(dialog).getByLabelText("Type")).toHaveValue("generic");
+
+    fillCreate(dialog, { name: " pve-root ", type: "password", description: "lab login", key: "password", value: `  ${VALUE}  ` });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add entry" }));
+    fireEvent.change(within(dialog).getByLabelText("Entry 2 key"), { target: { value: "username" } });
+    fireEvent.change(within(dialog).getByLabelText("Entry 2 value"), { target: { value: "svc" } });
+
+    // While typed, the value is in its field and nowhere else.
+    expect(placesHoldingValue()).toEqual([]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret created"));
+    // Nothing trimmed: the name and the value keep their spaces.
+    expect(posts).toEqual([
+      {
+        name: " pve-root ",
+        type: "password",
+        description: "lab login",
+        data: { password: `  ${VALUE}  `, username: "svc" },
+      },
+    ]);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument());
+    expect(await screen.findByRole("cell", { name: "lab login" })).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain(VALUE);
+    expect(placesHoldingValue()).toEqual([]);
+
+    // Reopening starts an empty form.
+    const again = await openCreate();
+    expect(within(again).getByLabelText("Name")).toHaveValue("");
+    expect(within(again).getByLabelText("Entry 1 value")).toHaveValue("");
+    expect(within(again).queryByLabelText("Entry 2 value")).not.toBeInTheDocument();
+  });
+
+  it("a value holding characters that markup escapes is held nowhere else either", async () => {
+    const value = `a&b<c>"d'e\u00A0f`;
+    renderPage();
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "escaped", key: "k", value });
+    expect(placesHoldingValue(value)).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret created"));
+    expect((posts[0] as { data: Record<string, string> }).data).toEqual({ k: value });
+    expect(placesHoldingValue(value)).toEqual([]);
+  });
+
+  it("a multi-line value goes in a textarea and is sent byte for byte", async () => {
+    renderPage();
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "deploy-key", type: "ssh_key", key: "private_key", value: PEM, multiline: true });
+    const field = within(dialog).getByLabelText("Entry 1 value");
+    expect(field.tagName).toBe("TEXTAREA");
+    expect(field).toHaveAttribute("autocomplete", "off");
+    expect(field).toHaveAttribute("spellcheck", "false");
+    // With a line break in it, the field cannot go back to one line.
+    expect(within(dialog).getByRole("checkbox", { name: "Entry 1 multi-line value" })).toBeDisabled();
+    expect(placesHoldingValue(PEM)).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret created"));
+    expect(posts).toEqual([{ name: "deploy-key", type: "ssh_key", data: { private_key: PEM } }]);
+    expect(placesHoldingValue(PEM)).toEqual([]);
+  });
+
+  it("a paste the field would change is refused with a notice, never changed", async () => {
+    renderPage();
+    const dialog = await openCreate();
+    const oneLine = within(dialog).getByLabelText("Entry 1 value");
+    // A line break into the one-line field, which would drop it.
+    expect(fireEvent.paste(oneLine, { clipboardData: { getData: () => "line1\nline2" } })).toBe(false);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(LINE_BREAK_NOTICE);
+    expect(oneLine).toHaveAccessibleDescription(LINE_BREAK_NOTICE);
+    // Plain text goes in as the browser pastes it.
+    expect(fireEvent.paste(oneLine, { clipboardData: { getData: () => "plain text" } })).toBe(true);
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Entry 1 multi-line value" }));
+    const multi = within(dialog).getByLabelText("Entry 1 value");
+    expect(fireEvent.paste(multi, { clipboardData: { getData: () => "a\nb\n" } })).toBe(true);
+    // A carriage return into the textarea, which would turn it into a line feed.
+    expect(fireEvent.paste(multi, { clipboardData: { getData: () => "a\r\nb" } })).toBe(false);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(CARRIAGE_RETURN_NOTICE);
+    // A drop is judged the same way.
+    expect(fireEvent.drop(multi, { dataTransfer: { getData: () => "a\rb" } })).toBe(false);
+  });
+
+  it("a form the service would refuse is refused before any request, with a message that holds no typed text", async () => {
+    renderPage();
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "webhook-signing-key-mine", key: "k", value: VALUE });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    expect(toastError).toHaveBeenCalledWith("Name starts with a prefix reserved for secrets a service manages");
+    fillCreate(dialog, { name: "ok", description: "a\u0000b" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    expect(toastError).toHaveBeenLastCalledWith("Description must not contain a NUL character");
+    expect(posts).toEqual([]);
+    expect(placesHoldingValue()).toEqual([]);
+  });
+
+  it.each([
+    ["a taken name (409)", 409, { detail: "A secret with this name already exists" }, "A secret with this name already exists"],
+    [
+      "a body past the limit (413)",
+      413,
+      { detail: [{ type: "body_too_large", loc: ["body"], msg: "Request body is larger than 262144 bytes" }] },
+      "body: Request body is larger than 262144 bytes",
+    ],
+    [
+      "key material unavailable (503)",
+      503,
+      { detail: "Secret key material is unavailable to this service" },
+      "Secret key material is unavailable to this service",
+    ],
+  ])("a refusal, %s, shows the server's text and keeps the form as typed", async (_case, status, body, text) => {
+    createAnswer = () => HttpResponse.json(body, { status });
+    renderPage();
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "pve-root", key: "password", value: VALUE });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+    expect(screen.getByRole("dialog", { name: "Create secret" })).toBe(dialog);
+    expect(within(dialog).getByLabelText("Entry 1 value")).toHaveValue(VALUE);
+    expect(within(dialog).getByRole("button", { name: "Create" })).toBeEnabled();
+    expect(placesHoldingValue()).toEqual([]);
+    // Cancel drops it.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument());
+    expect(placesHoldingValue()).toEqual([]);
+  });
+
+  // The service stores the secret, then the page gets no usable answer.
+  const LOST: [string, () => Response][] = [
+    ["a network error", () => HttpResponse.error()],
+    ["a 500 from the service", () => new HttpResponse("Internal Server Error", { status: 500 })],
+    ["a 502 from the gateway", () => new HttpResponse("Bad Gateway", { status: 502 })],
+    ["a 504 from the gateway", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    [
+      "an unreadable 2xx",
+      () => new HttpResponse("<!doctype html><title>x</title>", { status: 201, headers: { "Content-Type": "text/html" } }),
+    ],
+    ["a 201 of {}", () => HttpResponse.json({}, { status: 201 })],
+  ];
+
+  it.each(LOST)(
+    "after %s the page says it may have been created, keeps the form, and the refetched list shows the row",
+    async (_case, answer) => {
+      const store = createAnswer;
+      createAnswer = async () => {
+        await store();
+        return answer();
+      };
+      renderPage();
+      await screen.findByText("No secrets yet");
+      const dialog = await openCreate();
+      fillCreate(dialog, { name: "lost-one", description: "lost row", key: "password", value: VALUE });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(errorToasts()).toEqual([{ text: CREATE_LOST_TEXT, options: UNTIL_DISMISSED }]));
+      expectDismissible(toastError.mock.calls[0][0]);
+      expect(toastSuccess).not.toHaveBeenCalled();
+      expect(await screen.findByRole("cell", { name: "lost row" })).toBeInTheDocument();
+      expect(screen.getByRole("dialog", { name: "Create secret" })).toBe(dialog);
+      expect(placesHoldingValue()).toEqual([]);
+    },
+  );
+
+  it("does not close while the request is out, asks before leaving, and sends one request", async () => {
+    const held = hold(createAnswer);
+    createAnswer = held.answer;
+    renderPage();
+    const dialog = (await openCreate()) as HTMLDialogElement;
+    fillCreate(dialog, { name: "slow", key: "password", value: VALUE });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    const creating = await within(dialog).findByRole("button", { name: "Creating..." });
+    expect(creating).toBeDisabled();
+    fireEvent.click(creating);
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(within(dialog).getByLabelText("Entry 1 value")).toBeDisabled();
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close dialog" }));
+    dialog.close();
+    await waitFor(() => expect(dialog.open).toBe(true));
+    expect(screen.getByRole("dialog", { name: "Create secret" })).toBe(dialog);
+
+    expect(beforeUnloadPrevented()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "go elsewhere" }));
+    const question = await screen.findByRole("dialog", QUESTION);
+    expect(question).toHaveAccessibleDescription(SAVING_TEXT);
+    fireEvent.click(within(question).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", QUESTION)).not.toBeInTheDocument());
+    expect(placesHoldingValue()).toEqual([]);
+
+    await held.release();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret created"));
+    expect(posts).toHaveLength(1);
+    await waitFor(() => expect(dialog.open).toBe(false));
+    // Nothing is at stake any more.
+    expect(beforeUnloadPrevented()).toBe(false);
+  });
+
+  it("does not ask before leaving with a filled form, since nothing is sent yet", async () => {
+    renderPage();
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "typed", key: "k", value: VALUE });
+    expect(beforeUnloadPrevented()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "go elsewhere" }));
+    expect(await screen.findByText("elsewhere page")).toBeInTheDocument();
+    expect(placesHoldingValue()).toEqual([]);
+  });
+
+  it("an answer that lands after the page was left is reported as created but unconfirmed, never as a success", async () => {
+    const held = hold(createAnswer);
+    createAnswer = held.answer;
+    renderPage();
+    const dialog = await openCreate();
+    fillCreate(dialog, { name: "\u202Eslow-one", key: "password", value: VALUE });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await within(dialog).findByRole("button", { name: "Creating..." });
+
+    fireEvent.click(screen.getByRole("button", { name: "go elsewhere" }));
+    fireEvent.click(within(await screen.findByRole("dialog", QUESTION)).getByRole("button", { name: "Leave" }));
+    expect(await screen.findByText("elsewhere page")).toBeInTheDocument();
+
+    await held.release();
+    await waitFor(() =>
+      expect(errorToasts()).toEqual([
+        {
+          text: 'Secret "\u2068\u202Eslow-one\u2069" was created after the page was left, so this page never confirmed it. Check the list.',
+          options: BROKEN_UNTIL_DISMISSED,
+        },
+      ]),
+    );
+    expectDismissible(toastError.mock.calls[0][0]);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(client.getQueryState(["secrets"])?.isInvalidated).toBe(true);
+    expect(placesHoldingValue()).toEqual([]);
+  });
+});
+
+describe("SecretsPage edit (OPS-SECRET-26, OPS-SECRET-27)", () => {
+  async function openEdit(name: string) {
+    fireEvent.click(await screen.findByRole("button", { name: `Edit secret ${name}` }));
+    return screen.findByRole("dialog", { name: `Edit secret "${name}"` });
+  }
+
+  it("without Replace it sends only what changed and never a value; the stored value is never shown", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", type: "password", description: null })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    expect(within(dialog).getByLabelText("Type")).toHaveValue("password");
+    expect(within(dialog).getByLabelText("Description (optional)")).toHaveValue("");
+    expect(within(dialog).queryByLabelText("Entry 1 value")).not.toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText("Description (optional)"), { target: { value: "lab login" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret updated"));
+    expect(puts).toEqual([{ id: "s-1", body: { description: "lab login" } }]);
+    expect(await screen.findByRole("cell", { name: "lab login" })).toBeInTheDocument();
+  });
+
+  it("Replace sends the new value as typed, and holds it nowhere but its field, before or after close", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", type: "password", description: "x" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+    fireEvent.change(within(dialog).getByLabelText("Entry 1 key"), { target: { value: "password" } });
+    fireEvent.change(within(dialog).getByLabelText("Entry 1 value"), { target: { value: VALUE } });
+    expect(within(dialog).getByLabelText("Entry 1 value")).toHaveAttribute("type", "password");
+    expect(placesHoldingValue()).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret value replaced"));
+    expect(puts).toEqual([{ id: "s-1", body: { data: { password: VALUE } } }]);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: 'Edit secret "pve-root"' })).not.toBeInTheDocument());
+    expect(document.body.innerHTML).not.toContain(VALUE);
+    expect(placesHoldingValue()).toEqual([]);
+  });
+
+  it("turning Replace off drops what was typed, and the save sends no value", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    const replace = within(dialog).getByRole("checkbox", { name: "Replace the stored value" });
+    fireEvent.click(replace);
+    fireEvent.change(within(dialog).getByLabelText("Entry 1 value"), { target: { value: VALUE } });
+    fireEvent.click(replace);
+    fireEvent.click(replace);
+    expect(within(dialog).getByLabelText("Entry 1 value")).toHaveValue("");
+    fireEvent.click(replace);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(JSON.stringify(puts)).not.toContain(VALUE);
+  });
+
+  it("a 404 (another admin deleted it) shows the server's text, and the refetched list drops the row", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    secrets = [];
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+    fireEvent.change(within(dialog).getByLabelText("Entry 1 value"), { target: { value: VALUE } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Secret not found"));
+    expect(await screen.findByText("No secrets yet")).toBeInTheDocument();
+    expect(placesHoldingValue()).toEqual([]);
+  });
+
+  it.each([
+    ["a network error", () => HttpResponse.error()],
+    ["a 500", () => new HttpResponse("oops", { status: 500 })],
+  ])("after %s the page says the change may have been saved", async (_case, answer) => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    updateAnswer = () => answer();
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+    fireEvent.change(within(dialog).getByLabelText("Entry 1 value"), { target: { value: VALUE } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(errorToasts()).toEqual([{ text: EDIT_LOST_TEXT, options: UNTIL_DISMISSED }]));
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(placesHoldingValue()).toEqual([]);
+  });
+
+  it("an answer that lands after the page was left is reported as saved but unconfirmed", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    const store = updateAnswer;
+    const held = hold(() => store("s-1", { data: {} }));
+    updateAnswer = () => held.answer();
+    renderPage();
+    const dialog = await openEdit("pve-root");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Replace the stored value" }));
+    fireEvent.change(within(dialog).getByLabelText("Entry 1 value"), { target: { value: VALUE } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await within(dialog).findByRole("button", { name: "Saving..." });
+    expect(beforeUnloadPrevented()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "go elsewhere" }));
+    fireEvent.click(within(await screen.findByRole("dialog", QUESTION)).getByRole("button", { name: "Leave" }));
+    expect(await screen.findByText("elsewhere page")).toBeInTheDocument();
+    await held.release();
+    await waitFor(() =>
+      expect(errorToasts()).toEqual([
+        {
+          text: 'The change to secret "\u2068pve-root\u2069" was saved after the page was left, so this page never confirmed it. Check the list.',
+          options: BROKEN_UNTIL_DISMISSED,
+        },
+      ]),
+    );
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(placesHoldingValue()).toEqual([]);
+  });
+});
+
+describe("SecretsPage delete (OPS-SECRET-28)", () => {
+  it("Delete asks first, and Cancel sends nothing", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete secret pve-root" }));
+    const confirm = await screen.findByRole("dialog", { name: "Delete secret" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(deletes).toEqual([]);
+    expect(screen.getByRole("cell", { name: "pve-root" })).toBeInTheDocument();
+  });
+
+  it("Delete deletes that secret, toasts, and the row is gone; a double click sends one request", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" }), secret({ id: "s-2", name: "other" })];
+    const store = deleteAnswer;
+    const held = hold(() => store("s-1"));
+    deleteAnswer = () => held.answer();
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete secret pve-root" }));
+    const confirm = await screen.findByRole("dialog", { name: "Delete secret" });
+    const yes = within(confirm).getByRole("button", { name: "Delete" });
+    fireEvent.click(yes);
+    fireEvent.click(yes);
+    await waitFor(() => expect(deletes).toEqual(["s-1"]));
+    expect(yes).toBeDisabled();
+    // The row's own actions wait too; the other row's do not.
+    expect(within(rowOf("pve-root")).getByRole("button", { name: "Delete secret pve-root" })).toBeDisabled();
+    expect(within(rowOf("pve-root")).getByRole("button", { name: "Edit secret pve-root" })).toBeDisabled();
+    expect(within(rowOf("other")).getByRole("button", { name: "Delete secret other" })).toBeEnabled();
+    await held.release();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret deleted"));
+    await waitFor(() => expect(screen.queryByRole("cell", { name: "pve-root" })).not.toBeInTheDocument());
+    expect(deletes).toEqual(["s-1"]);
+  });
+
+  it("a delete refused because hypervisors use the secret names them, isolated, and keeps the row", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    deleteAnswer = () =>
+      HttpResponse.json(
+        { detail: { error: "secret_in_use", hypervisor_ids: ["h1", "h2"], hypervisor_names: ["pve-01", "\u202Elab-02"] } },
+        { status: 409 },
+      );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete secret pve-root" }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Delete secret" })).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(errorToasts()).toEqual([
+        {
+          text: 'Secret "\u2068pve-root\u2069" was not deleted: the hypervisors "\u2068pve-01\u2069", "\u2068\u202Elab-02\u2069" use it. Point each at another secret, or delete it, then try again.',
+          options: BROKEN_UNTIL_DISMISSED,
+        },
+      ]),
+    );
+    expectDismissible(toastError.mock.calls[0][0]);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Delete secret" })).not.toBeInTheDocument());
+    expect(screen.getByRole("cell", { name: "pve-root" })).toBeInTheDocument();
+  });
+
+  it("one hypervisor is named in the singular", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    deleteAnswer = () =>
+      HttpResponse.json(
+        { detail: { error: "secret_in_use", hypervisor_ids: ["h1"], hypervisor_names: ["pve-01"] } },
+        { status: 409 },
+      );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete secret pve-root" }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Delete secret" })).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(errorToasts()[0].text).toBe(
+      'Secret "\u2068pve-root\u2069" was not deleted: the hypervisor "\u2068pve-01\u2069" uses it. Point each at another secret, or delete it, then try again.',
+    );
+  });
+
+  it("a 503 (the reference check could not run) shows the server's text and keeps the row", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    deleteAnswer = () =>
+      HttpResponse.json(
+        { detail: "inventory service unreachable while checking secret references" },
+        { status: 503 },
+      );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete secret pve-root" }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Delete secret" })).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("inventory service unreachable while checking secret references"),
+    );
+    expect(screen.getByRole("cell", { name: "pve-root" })).toBeInTheDocument();
+  });
+
+  it("a 404 (another admin deleted it) shows the server's text and refetches, so the stale row goes", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    deleteAnswer = () => {
+      secrets = [];
+      return HttpResponse.json({ detail: "Secret not found" }, { status: 404 });
+    };
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete secret pve-root" }));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Delete secret" })).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Secret not found"));
+    expect(await screen.findByText("No secrets yet")).toBeInTheDocument();
+  });
+});
+
+describe("SecretsPage key rotation (OPS-SECRET-29)", () => {
+  it("asks first; Cancel sends nothing; Rotate sends one request and the list shows the new version", async () => {
+    secrets = [secret({ id: "s-1", name: "pve-root", key_version: 1 })];
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Rotate Encryption Key" }));
+    let confirm = await screen.findByRole("dialog", { name: "Rotate encryption key" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(rotations).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Rotate Encryption Key" }));
+    confirm = await screen.findByRole("dialog", { name: "Rotate encryption key" });
+    const rotate = within(confirm).getByRole("button", { name: "Rotate" });
+    fireEvent.click(rotate);
+    fireEvent.click(rotate);
+    await waitFor(() =>
+      expect(toastSuccess).toHaveBeenCalledWith("Encryption key rotated to version 2; 1 secret re-encrypted"),
+    );
+    expect(rotations).toBe(1);
+    await waitFor(() => expect(within(rowOf("pve-root")).getAllByRole("cell")[3]).toHaveTextContent("2"));
+  });
+
+  it.each([
+    [
+      "a conflict (409)",
+      () =>
+        HttpResponse.json(
+          { detail: "Another key rotation committed first; nothing was changed. Retry." },
+          { status: 409 },
+        ),
+      "Another key rotation committed first; nothing was changed. Retry.",
+    ],
+    [
+      "key material unavailable (503)",
+      () => HttpResponse.json({ detail: "Secret key material is unavailable to this service" }, { status: 503 }),
+      "Secret key material is unavailable to this service",
+    ],
+    [
+      "a 500",
+      () => new HttpResponse("oops", { status: 500 }),
+      "No usable answer came back, so the key may have been rotated. The Key version column shows the outcome.",
+    ],
+    [
+      "a network error",
+      () => HttpResponse.error(),
+      "No usable answer came back, so the key may have been rotated. The Key version column shows the outcome.",
+    ],
+  ])("after %s it says so and refetches the list", async (_case, answer, text) => {
+    secrets = [secret({ id: "s-1", name: "pve-root" })];
+    rotateAnswer = answer;
+    renderPage();
+    await screen.findByRole("cell", { name: "pve-root" });
+    fireEvent.click(screen.getByRole("button", { name: "Rotate Encryption Key" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Rotate encryption key" })).getByRole("button", { name: "Rotate" }),
+    );
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+    expect(toastSuccess).not.toHaveBeenCalled();
+    await waitFor(() => expect(client.getQueryState(["secrets"])?.dataUpdateCount).toBe(2));
+  });
+});

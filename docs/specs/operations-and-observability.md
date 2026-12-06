@@ -1655,6 +1655,7 @@ device or hypervisor.
 `services/secrets/app/routers/internal.py`, `services/secrets/app/services/crypto.py`,
 `services/secrets/app/services/keyring.py`, and
 `services/secrets/app/services/inventory_guard.py`; the
+Secrets page (OPS-SECRET-25 to OPS-SECRET-29, below); the
 hypervisor page's secret selector (`inventory.md`); key rotation in
 [OPERATIONS.md](../OPERATIONS.md) (Secrets-service key rotation). Grants are
 `identity-and-access.md`'s ACL rules with resource type `secret`.
@@ -1895,6 +1896,104 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   marked managed. No value of a managed secret reaches a log line. Issue #1650. \
   Enforced in: `services/secrets/app/routers/internal.py` (`InternalTokenFirstRoute`, `require_internal_token`, `_reveal`); `services/secrets/app/schemas/secret.py` (`InternalSecretValueResponse`) \
   Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_without_the_token_is_403_before_the_body_is_read`, `test_internal_create_without_the_token_is_403_and_reads_nothing_of_the_body`, `test_internal_create_with_the_token_reads_the_body_and_answers_its_errors`, `test_internal_delete_without_the_token_is_403_whatever_the_path_and_query`, `test_internal_delete_without_the_token_is_403_before_any_lookup`, `test_internal_reveal_without_the_token_is_403_whatever_the_path`, `test_an_internal_token_holding_a_non_ascii_byte_is_403`, `test_the_route_walk_sees_an_internal_route_that_does_not_check_the_token_first`, `test_internal_create_stores_a_managed_secret`, `test_internal_reveals_answer_null_for_an_unmanaged_secret`, `test_no_log_record_of_a_managed_cycle_holds_the_value`); `services/secrets/tests/test_internal_router_direct.py` (`test_require_internal_token_dependency_refuses_a_wrong_token`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`)
+
+**The Secrets page.** Administration, Secrets (`/admin/secrets`, issue #1330) lists,
+creates, edits, and deletes the secrets an admin manages and rotates the data key, over
+the routes above with no backend change. A value goes in and never comes out: the page
+never calls the reveal route, and no answer of a route it calls carries a value, so it
+has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.tsx`,
+`frontend/src/components/admin/CreateSecretDialog.tsx`,
+`frontend/src/components/admin/EditSecretDialog.tsx`,
+`frontend/src/components/admin/SecretEntriesFields.tsx`,
+`frontend/src/components/admin/SecretName.tsx`, `frontend/src/api/secrets.ts`,
+`frontend/src/lib/secrets.ts`, and `frontend/src/types/secret.types.ts`.
+
+- **OPS-SECRET-25.** The Secrets page sits in the AdminGuard route group, so only an
+  admin or superadmin reaches it, and it has no role check of its own: every write route
+  is admin only (OPS-SECRET-1, OPS-SECRET-11, OPS-SECRET-12, OPS-SECRET-17) and both roles
+  may do everything on it. It lists, in the list route's order (by name), every secret
+  whose `managed_by` is empty, with its name, type (labelled, or as answered for a type
+  the page does not know), description, key version, and last update in the viewer's
+  time zone. A secret a service manages is left out by owner decision (issue #1330): the
+  admin routes refuse to change it (OPS-SECRET-21) and its webhook removes it; when only
+  such secrets exist, the page shows its empty state. The page never calls `GET
+  /secrets/{secret_id}/value`. A secret's name is operator text that may hold a format
+  character, a direction control among them (OPS-SECRET-1): in the table, the delete
+  confirmation, and the edit dialog's title it is in a `<bdi>` (`SecretName`) that
+  breaks anywhere, in a toast it is between U+2068 and U+2069 (`isolated`), it is
+  rendered as text and never as a link, and each row's actions, `Edit secret <name>` and
+  `Delete secret <name>`, are plain text labels that end with the name. \
+  Enforced in: `frontend/src/routes.tsx` (`SecretsPage`); `frontend/src/lib/adminNav.ts` (`ADMIN_NAV`); `frontend/src/lib/secrets.ts` (`adminSecrets`, `secretTypeLabel`); `frontend/src/components/admin/SecretName.tsx` (`SecretName`); `frontend/src/pages/admin/SecretsPage.tsx` (`SecretsPage`, `noAdminSecrets`) \
+  Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`); `frontend/src/test/pages/SecretsPage.test.tsx` (`lists every secret no service manages, in the route's order, with metadata only and actions named for it`, `shows the empty state when there is no secret, or only managed ones`, `each row's actions end with the name, and the confirmation and the edit title isolate it`); `frontend/src/test/lib/secrets.test.ts` (`lists every secret no service manages, in the route's order`, `labels the five types and shows any other type as the server answered it`); `tests/integration/test_secrets_flow.py` (`test_the_secrets_page_calls_answer_no_secret_value`); `tests/e2e/test_secrets_playwright.py` (`test_secret_create_replace_refused_delete_then_delete`)
+- **OPS-SECRET-26.** The create form takes a name, a type (the five of OPS-SECRET-1,
+  `generic` preselected), an optional description, and the value as one or more
+  entries, each a key and a value, sent as `data`; the edit form takes the type, the
+  description, and, only when Replace the stored value is on, new entries that replace
+  the whole value (OPS-SECRET-11). The name cannot be edited. Both forms refuse exactly
+  what the service refuses, never more, with one exception: an empty name, a name over
+  255 code points, a name holding a lone surrogate, a control character, U+2028, or
+  U+2029, or starting with `webhook-signing-key-` (case-sensitive); a description over
+  1024 code points or holding a lone surrogate; no entries, a key or value holding a lone
+  surrogate, and two entries with the same key (an object holds a key once). The
+  exception is a NUL in the description, which the schema accepts but PostgreSQL
+  refuses in a text column, so the service answers 500 and stores nothing: the form
+  refuses it. Everything else is sent exactly as typed, nothing trimmed or normalized:
+  an empty key or value, spaces anywhere, a NUL or control character in a value, a line
+  break, a key named `__proto__` (defined, never assigned, so it reaches the body). A
+  refusal is a toast before any request whose text names the field and the entry's
+  number, never a typed name, key, value, or description. A body past the service's body
+  limit (configurable per deployment) is left to the service, whose 413 the page shows.
+  A value field is a password input with `autocomplete` off and the placeholder
+  `password`, and no show control; an entry's Multi-line value turns it into a textarea
+  for a key file or certificate, which keeps line feeds byte for byte. A browser changes
+  some text on its way into a field, so a paste or a drop is refused with a notice,
+  never changed, when it holds a line break and goes into a one-line field (which would
+  drop it) or holds a carriage return and goes into the textarea (which would turn it
+  into a line feed); Multi-line value cannot be turned off while the value holds a line
+  break. A value with a carriage return can therefore not be typed on the page and is
+  stored through the API. `frontend/src/test/fixtures/secretFormCases.json` holds forms,
+  the body sent for each, and the service's answer; the frontend test holds the form to
+  it and the backend test sends each body to the running app. \
+  Enforced in: `frontend/src/lib/secrets.ts` (`secretFormProblem`, `secretEditProblem`, `secretDescriptionProblem`, `secretEntriesProblem`, `holdsLoneSurrogate`, `holdsRefusedNameCharacter`, `secretCreateBody`, `secretUpdateBody`, `entriesData`, `pasteRefusal`, `RESERVED_SECRET_NAME_PREFIXES`, `SECRET_TYPES`); `frontend/src/components/admin/SecretEntriesFields.tsx` (`SecretEntriesFields`); `frontend/src/components/admin/CreateSecretDialog.tsx` (`CreateSecretFlow`); `frontend/src/components/admin/EditSecretDialog.tsx` (`EditSecretFlow`) \
+  Pinned by: `frontend/src/test/lib/secrets.test.ts` (`offers exactly the service's types and reserved prefixes`, `covers both outcomes, so a check too strict or too lax fails a case`, `the only cases the form refuses although the app on SQLite accepts them are a NUL in the description`, `a multi-line value is sent byte for byte: every line feed, carriage return, and trailing space kept`, `two entries with the same key are refused, naming the entries and never the key or a value`, `keys that differ only in case or in spaces are different keys`, `no refusal ever carries a typed name, key, value, or description`, `finds a lone surrogate anywhere and accepts every well-formed pair`, `refuses in a name exactly Cc and the two separators, at the edges of each run`, `the paste guard (OPS-SECRET-26)`); `services/secrets/tests/test_secret_form_parity.py` (`test_the_form_offers_exactly_the_schemas_types_and_reserved_prefixes`, `test_the_cases_cover_both_outcomes_on_every_field`, `test_the_only_known_disagreements_are_a_nul_in_the_description`, `test_the_service_accepts_a_sent_create_body_exactly_when_the_table_says`, `test_the_service_accepts_a_sent_edit_body_exactly_when_the_table_says`); `frontend/src/test/pages/SecretsPage.test.tsx` (`a multi-line value goes in a textarea and is sent byte for byte`, `a paste the field would change is refused with a notice, never changed`, `a form the service would refuse is refused before any request, with a message that holds no typed text`, `without Replace it sends only what changed and never a value; the stored value is never shown`, `turning Replace off drops what was typed, and the save sends no value`)
+- **OPS-SECRET-27.** What the admin types is held only in the state of the dialog's
+  inner flow (`CreateSecretFlow`, `EditSecretFlow`), mounted while the dialog is open
+  and unmounted when it closes: never in the query or mutation cache (the request goes
+  through `useOneTimeSecretRequest`, which keeps neither the body nor the answer), a
+  store, web storage, the URL, history or router state, a cookie, `window.name`, a
+  toast, the console, the document title, or an attribute of any element but its own
+  field. Closing the dialog drops it; reopening starts empty. While a create or edit is
+  out, the dialog's close paths do nothing (Escape, the close button, a native close),
+  its fields and buttons are disabled, the page asks before an in-app navigation leaves
+  it, and the browser asks before a reload or a tab close (`OneTimeSecretLeaveGuard`,
+  with one text for the request; a filled form that was not sent asks nothing). The
+  list is refetched whatever the outcome. A success closes the dialog with a toast; an
+  answer that lands after the page was left is reported in a toast that stays until
+  dismissed as created, or saved, but never confirmed on the page, never as a success;
+  a failure that is not a refusal the service wrote (`mayHaveBeenCreated`: no answer,
+  an unreadable or unusable one, any status that is neither a 4xx nor a 503) says the
+  secret may have been created, or the change saved, in a toast that stays until
+  dismissed; a refusal shows the service's text, and the form stays as typed. That rule
+  holds for these routes: each answers its 4xx and its 503 with nothing written. \
+  Enforced in: `frontend/src/components/admin/CreateSecretDialog.tsx` (`CreateSecretDialog`, `CreateSecretFlow`); `frontend/src/components/admin/EditSecretDialog.tsx` (`EditSecretDialog`, `EditSecretFlow`); `frontend/src/api/secrets.ts` (`useCreateSecret`, `useUpdateSecret`, `isUsableSecretAnswer`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`, `mayHaveBeenCreated`); `frontend/src/lib/unsavedChanges.ts` (`UNSAVED_SECRET_SAVING_TEXT`) \
+  Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`sends what was typed as typed, closes, and holds the value nowhere but its field, before or after close`, `a value holding characters that markup escapes is held nowhere else either`, `does not close while the request is out, asks before leaving, and sends one request`, `does not ask before leaving with a filled form, since nothing is sent yet`, `an answer that lands after the page was left is reported as created but unconfirmed, never as a success`, `Replace sends the new value as typed, and holds it nowhere but its field, before or after close`, `a 404 (another admin deleted it) shows the server's text, and the refetched list drops the row`, `an answer that lands after the page was left is reported as saved but unconfirmed`); `tests/e2e/test_secrets_playwright.py` (`test_secret_create_replace_refused_delete_then_delete`)
+- **OPS-SECRET-28.** Delete asks in a confirm dialog before it sends the delete; while it
+  is out, the confirm dialog's buttons and the row's Edit and Delete are disabled, so a
+  double click sends one request. A delete refused because hypervisors reference the
+  secret (OPS-SECRET-13) keeps the row and says, in a toast that stays until dismissed,
+  which hypervisors use it, each name isolated, and to point each at another secret or
+  delete it first; any other refusal (the 503 of OPS-SECRET-14) shows the service's
+  text and keeps the row; a 404 (another admin deleted it) shows the text and refetches
+  the list, so the stale row goes. \
+  Enforced in: `frontend/src/pages/admin/SecretsPage.tsx` (`handleDelete`, `inUseText`); `frontend/src/lib/secrets.ts` (`secretInUseHypervisors`); `frontend/src/api/secrets.ts` (`useDeleteSecret`, `refetchListOnNotFound`) \
+  Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`Delete asks first, and Cancel sends nothing`, `Delete deletes that secret, toasts, and the row is gone; a double click sends one request`, `a delete refused because hypervisors use the secret names them, isolated, and keeps the row`, `one hypervisor is named in the singular`, `a 503 (the reference check could not run) shows the server's text and keeps the row`, `a 404 (another admin deleted it) shows the server's text and refetches, so the stale row goes`); `frontend/src/test/lib/secrets.test.ts` (`reads the hypervisors of an in-use refusal, and nothing else as one`); `tests/e2e/test_secrets_playwright.py` (`test_secret_create_replace_refused_delete_then_delete`)
+- **OPS-SECRET-29.** Rotate Encryption Key asks in a confirm dialog, then sends one
+  `POST /keys/rotate` (OPS-SECRET-17) and refetches the list whatever the outcome, so
+  each row's key version shows what happened. A success names the new version and the
+  count re-encrypted; a refusal (the 409 of OPS-SECRET-18, a 503) shows the service's
+  text; any other failure says the key may have been rotated. \
+  Enforced in: `frontend/src/pages/admin/SecretsPage.tsx` (`handleRotate`); `frontend/src/api/secrets.ts` (`useRotateSecretKeys`) \
+  Pinned by: `frontend/src/test/pages/SecretsPage.test.tsx` (`asks first; Cancel sends nothing; Rotate sends one request and the list shows the new version`)
 
 **Out of scope.** Granting `view` and `manage` (`identity-and-access.md`); hypervisor
 registration and its secret check (`inventory.md`); how execution uses a hypervisor

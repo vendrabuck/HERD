@@ -37,6 +37,7 @@ import { UsersPage } from "@/pages/admin/UsersPage";
 import { LdapSyncPage } from "@/pages/admin/LdapSyncPage";
 import { ApiTokensPage } from "@/pages/admin/ApiTokensPage";
 import { WebhooksPage } from "@/pages/admin/WebhooksPage";
+import { SecretsPage } from "@/pages/admin/SecretsPage";
 import { TemplatesPage } from "@/pages/TemplatesPage";
 import { TopologyTemplatesPage } from "@/pages/TopologyTemplatesPage";
 
@@ -319,6 +320,33 @@ const SPECS: PageSpec[] = [
       },
     ],
     loadedText: "billing-receiver",
+    others: () => [],
+  },
+  {
+    // GET /secrets/secrets answers a plain list (OPS-SECRET-5); the page judges it
+    // empty when no secret is left once the managed ones are taken out.
+    name: "SecretsPage",
+    element: () => <SecretsPage />,
+    endpoint: "/api/secrets/secrets",
+    what: "secrets",
+    loadingText: "Loading secrets...",
+    emptyText: "No secrets yet",
+    emptyBody: [],
+    loadedBody: [
+      {
+        id: "s1",
+        name: "pve-root",
+        type: "password",
+        description: null,
+        managed_by: null,
+        key_version: 1,
+        created_by: null,
+        updated_by: null,
+        created_at: STAMP,
+        updated_at: STAMP,
+      },
+    ],
+    loadedText: "pve-root",
     others: () => [],
   },
   {
