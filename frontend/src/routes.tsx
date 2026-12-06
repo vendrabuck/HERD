@@ -54,6 +54,7 @@ const LdapSyncPage = lazyPage("LdapSyncPage", () => import("@/pages/admin/LdapSy
 const PurposeReviewPage = lazyPage("PurposeReviewPage", () => import("@/pages/admin/PurposeReviewPage"));
 const ApiTokensPage = lazyPage("ApiTokensPage", () => import("@/pages/admin/ApiTokensPage"));
 const WebhooksPage = lazyPage("WebhooksPage", () => import("@/pages/admin/WebhooksPage"));
+const SecretsPage = lazyPage("SecretsPage", () => import("@/pages/admin/SecretsPage"));
 const AboutPage = lazyPage("AboutPage", () => import("@/pages/admin/AboutPage"));
 
 export const appRouteElements = (
@@ -127,6 +128,7 @@ export const appRouteElements = (
         <Route path="/admin/purpose-review" element={<PurposeReviewPage />} />
         <Route path="/admin/api-tokens" element={<ApiTokensPage />} />
         <Route path="/admin/webhooks" element={<WebhooksPage />} />
+        <Route path="/admin/secrets" element={<SecretsPage />} />
         <Route path="/admin/about" element={<AboutPage />} />
       </Route>
     </Route>

@@ -9,10 +9,15 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { errorDetail } from "@/lib/errors";
 import { loadState, noEntries } from "@/lib/loadState";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { webhookName } from "@/lib/webhooks";
 import type { Webhook } from "@/types/webhook.types";
 
 const ACTION_CLASS = "text-xs disabled:opacity-50";
+
+/** The delete failed without a refusal from the server: the webhook may be gone. */
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the webhook may have been deleted. Check the list before trying again.";
 
 /**
  * Administration, Webhooks (issue #1330; INTEG-UI-6 to INTEG-UI-9). Reached
@@ -73,7 +78,7 @@ export function WebhooksPage() {
       await remove.mutateAsync(deleteTarget.id);
       toast.success("Webhook deleted");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to delete webhook"));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete webhook");
     }
     setDeleteTarget(null);
   };

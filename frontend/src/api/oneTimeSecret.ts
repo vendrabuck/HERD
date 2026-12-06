@@ -20,7 +20,15 @@ export class UnusableAnswerError extends Error {
  * that answer a one-time value (auth's `POST /tokens`, integration's
  * `POST /webhooks`) refuse with a 4xx before they write anything, and
  * integration's only 503 (the signing key could not be stored) also stores
- * nothing; a 503 from the gateway means the request was not passed on. Every
+ * nothing; a 503 from the gateway means the request was not passed on. The
+ * secrets service's writes the Secrets page sends (`POST /secrets`,
+ * `PUT /secrets/{id}`, `DELETE /secrets/{id}`, `POST /keys/rotate`) hold to the
+ * same rule: each answers its 4xx (the name taken, a managed or referenced
+ * secret, a rotation conflict) and its 503 (key material unavailable,
+ * inventory unreachable) with nothing written (the name check and the
+ * rotation conflict are a commit that failed and was rolled back; the rest
+ * are raised before the commit), so a failure after a write is a 500 or one
+ * from the gateway. Every
  * other failure leaves the outcome unknown: no answer at all (a network error,
  * a timeout, a cancelled request), an answer the client could not read, a 2xx
  * without a usable value (`UnusableAnswerError`), a 500 (both routes can fail
@@ -37,13 +45,16 @@ export function mayHaveBeenCreated(err: unknown): boolean {
 
 /**
  * A request whose answer carries a value the server returns exactly once (the
- * raw API token at creation, a webhook's signing key at registration), then a
- * refetch of the list it changed. Deliberately NOT a `useMutation`: TanStack
- * Query keeps a mutation's result in its mutation cache (`state.data`) until
- * the mutation is garbage collected, minutes after the dialog closed, and the
- * result here holds the secret. This hook hands the answer straight back to
- * its caller and keeps nothing; the refetch reads the list route, which never
- * carries the secret. `isPending` is true while a request is out.
+ * raw API token at creation, a webhook's signing key at registration), or
+ * whose body carries a value the admin typed (a secret's value, created or
+ * replaced on the Secrets page), then a refetch of the list it changed.
+ * Deliberately NOT a `useMutation`: TanStack Query keeps a mutation's result
+ * (`state.data`) and its variables (`state.variables`, the body) in its
+ * mutation cache until the mutation is garbage collected, minutes after the
+ * dialog closed, and either may hold the secret. This hook hands the answer
+ * straight back to its caller and keeps neither; the refetch reads the list
+ * route, which never carries the secret. `isPending` is true while a request
+ * is out.
  *
  * The list is refetched whatever the outcome, a failure included, so a row
  * the server created behind a lost answer shows before the admin tries
@@ -51,7 +62,8 @@ export function mayHaveBeenCreated(err: unknown): boolean {
  * never handed back, so the dialog never renders a body of the wrong shape.
  *
  * `send`, `listKey`, and `isUsable` must be stable (module functions and a
- * module constant), as `useCreateApiToken` and `useRegisterWebhook` pass them.
+ * module constant), as `useCreateApiToken`, `useRegisterWebhook`, `useCreateSecret`, and
+ * `useUpdateSecret` pass them.
  */
 export function useOneTimeSecretRequest<TBody, TAnswer>(
   send: (body: TBody) => Promise<TAnswer>,

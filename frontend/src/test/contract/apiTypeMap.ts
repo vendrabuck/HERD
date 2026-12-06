@@ -160,6 +160,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     UtilizationReport: ["reservations.UtilizationReport"],
     // secrets
     SecretSummary: ["secrets.SecretResponse"],
+    SecretRotateResult: ["secrets.RotateResponse"],
     // user-profile
     Preferences: ["user-profile.PreferencesResponse"],
     // integration (/api/v1)
@@ -231,6 +232,8 @@ export const API_TYPE_MAP: ApiTypeMap = {
     ReservationCreate: ["reservations.ReservationCreate"],
     ReservationUpdate: ["reservations.ReservationUpdate"],
     PreferencesPatch: ["user-profile.PreferencesPatchRequest"],
+    SecretCreate: ["secrets.SecretCreate"],
+    SecretUpdate: ["secrets.SecretUpdate"],
     WebhookCreate: ["v1.WebhookCreate"],
     WebhookUpdate: ["v1.WebhookUpdate"],
   },
@@ -347,8 +350,6 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "inventory.ResolveByNameRequest",
       "reservations.ProvisionResultRequest",
       "secrets.InternalSecretCreate",
-      "secrets.SecretCreate",
-      "secrets.SecretUpdate",
       "user-profile.PreferencesReplaceRequest",
     ],
     "The integration facade's reservation routes (/api/v1/reservations) for external clients, which the UI does not call": [
@@ -390,7 +391,6 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "reservations.ProvisionResultResponse",
       "reservations.ReservationInternalStatus",
       "secrets.InternalSecretValueResponse",
-      "secrets.RotateResponse",
       "secrets.SecretValueResponse",
     ],
     "Read outside the scanned folders: src/lib/sso.ts parses POST /auth/oidc/exchange from an unknown body, field by field": [

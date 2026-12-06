@@ -243,7 +243,7 @@ In practice you rarely need manual ACL grants for daily use; the defaults (topol
 
 ## Secrets (encrypted credential store)
 
-Admins manage named secrets in the secrets service; values are encrypted at rest and a database dump alone never yields plaintext (see `docs/ARCHITECTURE.md`).
+Admins manage named secrets in the secrets service; values are encrypted at rest and a database dump alone never yields plaintext (see `docs/ARCHITECTURE.md`). Administration, then Secrets (`/admin/secrets`) lists, creates, edits, and deletes them and rotates the key; it never shows a value and does not list the secrets a service manages. The routes below are what it calls, except the reveal, which only the API offers.
 
 - `POST /api/secrets/secrets` creates a secret: `{name, type, description, data: {key: value, ...}}`. The response carries metadata only; plaintext is never echoed on create, list, or get.
 - `GET /api/secrets/secrets/{id}/value` reveals the plaintext. Non-admin reveal requires a `manage` grant on the secret (`view` sees metadata only, and gets 403 on reveal).

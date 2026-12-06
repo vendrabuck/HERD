@@ -2,8 +2,9 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 /**
  * The body of a dialog that shows a secret the server returns exactly once
- * (issue #1330: an API token at creation; the webhook and secrets pages are to
- * reuse it). It renders the value read-only with a Copy action and a plain
+ * (issue #1330: an API token at creation, a webhook's signing key at
+ * registration; the Secrets page has no such value, since a secret's value is
+ * typed in and never comes back). It renders the value read-only with a Copy action and a plain
  * "you will not see this again" note, and keeps nothing: the value lives in
  * the caller's state, and the caller drops it by unmounting this panel when
  * its dialog closes (IAM-APITOK-13). Nothing here logs, stores, toasts, or

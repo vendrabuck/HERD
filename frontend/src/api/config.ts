@@ -2,11 +2,15 @@ import axios from "axios";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useConfigStore } from "@/stores/configStore";
 import { rejectUnreadableAnswer } from "./answerGuard";
+import { sendBodiesAsBuilt } from "./sendAsBuilt";
 
 const configClient = axios.create({
   baseURL: "/api/config",
   headers: { "Content-Type": "application/json" },
 });
+
+// Every body is sent exactly as the caller built it (`sendAsBuilt.ts`).
+sendBodiesAsBuilt(configClient);
 
 // A 2xx the caller cannot read as JSON is an error, never data (issue #1320).
 configClient.interceptors.response.use(rejectUnreadableAnswer);
