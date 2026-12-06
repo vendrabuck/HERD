@@ -1,6 +1,7 @@
 """Driver sandbox: execute driver methods in an isolated subprocess."""
 
 import contextlib
+import copy
 import errno
 import json
 import logging
@@ -328,11 +329,69 @@ class DriverContext(dict):
     entries excepted: under each of them the context holds the builder's value, never
     a field's, so the password exclusion (`withheld_context_keys`) never removes one
     (issue #1785). A plain dict, or a context built anywhere else, has none.
+
+    `written` means written by the builder and untouched since: every method that
+    writes or removes an entry (`__setitem__`, `update`, `|=`, `setdefault` when it
+    inserts, `__delitem__`, `pop`, `popitem`, `clear`, and `__init__` called again)
+    drops the keys it touched from `written`, so a value written after the builder
+    returned meets the password exclusion like any field's. `.copy()`, `{**ctx}`, and `ctx | other`
+    give a plain dict, which has no `written`; `copy.copy`, `copy.deepcopy`, and a
+    pickle round trip keep it.
     """
+
+    written: frozenset[str] = frozenset()
 
     def __init__(self, entries=(), /, *, written=()):
         super().__init__(entries)
         self.written = frozenset(written)
+
+    def _touched(self, *keys) -> None:
+        if self.written.intersection(keys):
+            self.written = self.written.difference(keys)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._touched(key)
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._touched(key)
+
+    def update(self, *args, **kwargs):
+        incoming = dict(*args, **kwargs)
+        super().update(incoming)
+        self._touched(*incoming)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def pop(self, key, *default):
+        present = key in self
+        value = super().pop(key, *default)
+        if present:
+            self._touched(key)
+        return value
+
+    def popitem(self):
+        key, value = super().popitem()
+        self._touched(key)
+        return key, value
+
+    def clear(self):
+        super().clear()
+        self.written = frozenset()
+
+    def __copy__(self):
+        return type(self)(self, written=self.written)
+
+    def __deepcopy__(self, memo):
+        return type(self)(copy.deepcopy(dict(self), memo), written=self.written)
 
 
 def written_context_keys(context: dict) -> frozenset[str]:

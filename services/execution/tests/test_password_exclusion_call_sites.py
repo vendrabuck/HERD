@@ -12,8 +12,13 @@ driver child (only the driver package load, the upstream reads, and the writes t
 other services are replaced). The template holds password-typed fields named like the
 keys the OTHER builder writes (a device's driver gets `request_id`,
 `hypervisor_endpoint`, `hypervisor_type`; a recipe gets `device_id`, `device_name`,
-`connection_type`). Their values must be masked in every stored input and absent from
-every driver child's environment, while the site's own metadata is carried.
+`connection_type`), and one password-typed field spelled like a key the site's OWN
+builder writes, in upper case (`DEVICE_ID` on a device site, `REQUEST_ID` on a recipe
+site). Their values must be masked in every stored input and absent from every driver
+child's environment, while the builder's value under that key is in every child's
+environment and stored unmasked: a site that handed the sandbox a plain dict in place
+of the builder's `DriverContext` would lose that value to the field's exclusion. A
+recipe's secret entries are masked in every stored input too.
 """
 
 import json
@@ -90,7 +95,12 @@ _RECIPE_NAMES = _builder_names(_build_recipe_context({}, {}, None, "r", "r", "u"
 # Names only the other builder writes: a field named like one is a plain field here.
 RECIPE_ONLY = sorted(_RECIPE_NAMES - _DEVICE_NAMES)
 DEVICE_ONLY = sorted(_DEVICE_NAMES - _RECIPE_NAMES)
+# A key each site's own builder writes, spelled in another case.
+DEVICE_OWN = "DEVICE_ID"
+RECIPE_OWN = "REQUEST_ID"
 MASK = "***REDACTED***"
+DEVICE_FIELDS = [*RECIPE_ONLY, DEVICE_OWN]
+RECIPE_FIELDS = [*DEVICE_ONLY, RECIPE_OWN]
 
 RES_ID = str(uuid.uuid4())
 USER_ID = str(uuid.uuid4())
@@ -132,7 +142,7 @@ def _switch(connection_type: str) -> dict:
         "driver_sha256": "sha256abc",
         "driver_filename": "driver.zip",
         "connection_type": connection_type,
-        "field_data": {"ip": "10.0.0.1", **_guarded(RECIPE_ONLY)},
+        "field_data": {"ip": "10.0.0.1", **_guarded(DEVICE_FIELDS)},
     }
 
 
@@ -173,14 +183,18 @@ async def _stored_inputs() -> list[dict]:
     return [run.input_params for run in runs]
 
 
-def _assert_kept_out(envs, stored, names, metadata: dict[str, str], *, children=3, runs=3):
+def _assert_kept_out(envs, stored, names, written: dict[str, str], *, children=3, runs=3):
+    """`names` are the password fields' keys; `written` the builder's own entries the
+    site must carry, under the builder's spelling."""
     values = _guarded(names)
+    expected_env = {key.upper(): value for key, value in written.items()}
     assert (len(envs), len(stored)) == (children, runs), "the site did not run its session"
     for env in envs:
         assert set(values.values()).isdisjoint(env.values())
-        assert {key: env.get(key) for key in metadata} == metadata
+        assert {key: env.get(key) for key in expected_env} == expected_env
     for params in stored:
         assert {params[f"HERD_{name}"] for name in names} == {MASK}
+        assert {key: params.get(key) for key in written} == written
         text = json.dumps(params)
         assert not [value for value in values.values() if value in text]
 
@@ -193,14 +207,14 @@ async def test_run_driver_action_keeps_password_fields_named_like_recipe_keys_ou
     caplog.set_level(logging.DEBUG)
     async with TestSessionLocal() as db:
         run = await run_driver_action(
-            db, device, _password_template(RECIPE_ONLY), "status", uuid.UUID(USER_ID)
+            db, device, _password_template(DEVICE_FIELDS), "status", uuid.UUID(USER_ID)
         )
     assert run.status == "SUCCESS", run.error
     stored = await _stored_inputs()
     _assert_kept_out(
-        children, stored, RECIPE_ONLY, {"HERD_DEVICE_ID": SWITCH_ID}, children=1, runs=1
+        children, stored, DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID}, children=1, runs=1
     )
-    assert not [v for v in _guarded(RECIPE_ONLY).values() if v in caplog.text]
+    assert not [v for v in _guarded(DEVICE_FIELDS).values() if v in caplog.text]
 
 
 async def test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_out(children):
@@ -210,10 +224,10 @@ async def test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_
         {},
         {SWITCH_ID: [("0/0/1", "0/0/2", None)]},
         [],
-        _reader(device, _password_template(RECIPE_ONLY)),
+        _reader(device, _password_template(DEVICE_FIELDS)),
         _db_session_factory(),
     )
-    _assert_kept_out(children, await _stored_inputs(), RECIPE_ONLY, {"HERD_DEVICE_ID": SWITCH_ID})
+    _assert_kept_out(children, await _stored_inputs(), DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID})
 
 
 async def test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_keys_out(children):
@@ -223,12 +237,12 @@ async def test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_ke
         "create_vlan",
         100,
         uuid.UUID(RES_ID),
-        _reader(device, _password_template(RECIPE_ONLY)),
+        _reader(device, _password_template(DEVICE_FIELDS)),
         _db_session_factory(),
     )
     assert ok, error
     stored = await _stored_inputs()
-    _assert_kept_out(children, stored, RECIPE_ONLY, {"HERD_DEVICE_ID": SWITCH_ID}, runs=1)
+    _assert_kept_out(children, stored, DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID}, runs=1)
 
 
 async def test_the_l2_membership_apply_keeps_password_fields_named_like_recipe_keys_out(
@@ -258,10 +272,10 @@ async def test_the_l2_membership_apply_keeps_password_fields_named_like_recipe_k
             RES_ID,
             [],
             [add],
-            _reader(device, _password_template(RECIPE_ONLY)),
+            _reader(device, _password_template(DEVICE_FIELDS)),
             _db_session_factory(),
         )
-    _assert_kept_out(children, await _stored_inputs(), RECIPE_ONLY, {"HERD_DEVICE_ID": SWITCH_ID})
+    _assert_kept_out(children, await _stored_inputs(), DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID})
 
 
 async def test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_out(children):
@@ -271,10 +285,10 @@ async def test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_o
         RES_ID,
         [],
         [{"device_id": SWITCH_ID, "routes": routes}],
-        _reader(device, _password_template(RECIPE_ONLY)),
+        _reader(device, _password_template(DEVICE_FIELDS)),
         _db_session_factory(),
     )
-    _assert_kept_out(children, await _stored_inputs(), RECIPE_ONLY, {"HERD_DEVICE_ID": SWITCH_ID})
+    _assert_kept_out(children, await _stored_inputs(), DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID})
 
 
 # --- the two recipe sites: fields named like a device's keys -------------------------
@@ -296,7 +310,7 @@ SECRET = {"username": "root", "password": "secret-entry-value"}
 
 def _recipe_template() -> dict:
     return _password_template(
-        DEVICE_ONLY,
+        RECIPE_FIELDS,
         id=TEMPLATE_ID,
         template_type="dynamic",
         driver_id=DRIVER_ID,
@@ -317,9 +331,11 @@ def _recipe_reader(client=None) -> StubUpstreamReader:
 
 
 def _assert_recipe_kept_out(envs, stored):
-    _assert_kept_out(envs, stored, DEVICE_ONLY, {"HERD_REQUEST_ID": REQUEST_ID})
+    _assert_kept_out(envs, stored, RECIPE_FIELDS, {"HERD_request_id": REQUEST_ID})
     for env in envs:
-        assert SECRET["password"] not in env.values()
+        assert set(SECRET.values()).isdisjoint(env.values())
+    for params in stored:
+        assert {params[f"HERD_secret_{key}"] for key in SECRET} == {MASK}
 
 
 async def test_a_recipe_provision_keeps_password_fields_named_like_device_keys_out(children):
@@ -361,3 +377,8 @@ async def test_a_recipe_teardown_keeps_password_fields_named_like_device_keys_ou
 def test_the_names_are_the_other_builders():
     assert RECIPE_ONLY == ["hypervisor_endpoint", "hypervisor_type", "request_id"]
     assert DEVICE_ONLY == ["connection_type", "device_id", "device_name"]
+
+
+def test_the_own_names_are_each_builders_in_another_case():
+    assert DEVICE_OWN.lower() in _DEVICE_NAMES and DEVICE_OWN not in _DEVICE_NAMES
+    assert RECIPE_OWN.lower() in _RECIPE_NAMES and RECIPE_OWN not in _RECIPE_NAMES

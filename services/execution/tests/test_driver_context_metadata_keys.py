@@ -22,9 +22,14 @@ Each builder returns a `DriverContext` that names the keys it wrote on that call
 field's entry in any case and never removes a value the context builder wrote: it
 keeps an entry out of the child's environment, and masks it in a run's stored input,
 when its key matches a password key (or a recipe's secret entry) in any case and the
-builder did not write it. The before-and-after matrix below holds the functions as
-they were before this rule (`_main_*`, copied verbatim, labelled) against the current
-ones for every combination it enumerates.
+builder did not write it. `written` means written by the builder and untouched since:
+every method that changes a `DriverContext`'s entries drops the keys it touched, and
+the tests find those methods by calling each method of `dict` itself. The
+before-and-after matrix below holds the functions as they were before this rule
+(`_main_*`, copied verbatim, labelled) against the current ones for every combination
+it enumerates, and a second one adds letters whose case mapping is not one to one,
+values that are None, empty, or a list, three spellings at once, and stored keys with
+no template field.
 
 The parity tests read the names from the code. An AST scan of `app/` lists every
 `HERD_` key written into a dict (an assignment to a subscript, a dict literal key, a
@@ -49,7 +54,9 @@ arrives prefixed; the sandbox's `dry_run` is the one such key.
 """
 
 import ast
+import copy
 import json
+import pickle
 import uuid
 from pathlib import Path
 
@@ -420,10 +427,19 @@ def test_a_builder_without_its_optional_inputs_excludes_every_name_it_did_not_wr
 
 
 def test_a_recipe_never_reports_a_secret_entry_as_written():
-    context, secret_keys = _recipe_context([], secret={_SECRET_KEY: _SECRET_VALUE, "pw": "x"})
+    """The written keys are exactly the metadata names, none of them a secret entry,
+    and each secret entry is kept out of the environment and masked."""
+    secret = {_SECRET_KEY: _SECRET_VALUE, "pw": "second-secret-value"}
+    context, secret_keys = _recipe_context([], secret=secret)
     assert secret_keys == {f"HERD_secret_{_SECRET_KEY}", "HERD_secret_pw"}
-    assert context.written.isdisjoint(secret_keys)
-    assert _SECRET_VALUE not in context_to_env_vars(context, exclude=secret_keys).values()
+    assert context.written == {
+        f"HERD_{n}" for n in RECIPE_METADATA_NAMES if not n.startswith("secret_")
+    }
+    assert not [key for key in context.written if key.startswith("HERD_secret_")]
+    env = context_to_env_vars(context, exclude=secret_keys)
+    assert set(secret.values()).isdisjoint(env.values())
+    stored = redact_context_for_logging(context, secret_keys)
+    assert {stored[key] for key in secret_keys} == {_MASK}
 
 
 def test_a_dry_run_copy_keeps_what_the_builder_wrote(tmp_path, monkeypatch):
@@ -454,6 +470,144 @@ def test_a_dry_run_copy_keeps_what_the_builder_wrote(tmp_path, monkeypatch):
     assert env["HERD_DEVICE_ID"] == str(_DEVICE_ID)
     assert _FIELD_VALUE not in env.values()
     assert result["output"]["context"]["dry_run"] is True
+
+
+# --- `written` means written by the builder and untouched since -----------------------
+
+_PROBE_ARGS = (
+    (),
+    ("HERD_a",),
+    ("HERD_c",),
+    ("HERD_a", 9),
+    ("HERD_c", 9),
+    ({"HERD_a": 9},),
+    ([("HERD_c", 9)],),
+)
+_PROBE_KWARGS = ({}, {"HERD_c": 9})
+
+
+def _mutating_dict_methods() -> set[str]:
+    """Every method of `dict` itself that changes a dict's entries, found by calling
+    each one on a plain dict with a range of arguments, not from a list."""
+    found = set()
+    for name, attribute in vars(dict).items():
+        if not callable(attribute):
+            continue
+        for args in _PROBE_ARGS:
+            for kwargs in _PROBE_KWARGS:
+                probe = {"HERD_a": 1, "HERD_b": 2}
+                before = list(probe.items())
+                try:
+                    getattr(probe, name)(*args, **kwargs)
+                except (TypeError, KeyError, AttributeError, ValueError):
+                    pass
+                if list(probe.items()) != before:
+                    found.add(name)
+    return found
+
+
+_MUTATING = sorted(_mutating_dict_methods())
+_KEY = "HERD_device_name"
+
+
+def _with_key() -> DriverContext:
+    return _device_context({})
+
+
+def _without_key() -> DriverContext:
+    """A device context without `_KEY` whose `written` still names it."""
+    context = _device_context({})
+    return DriverContext({k: v for k, v in context.items() if k != _KEY}, written=context.written)
+
+
+def _set_item(context):
+    context[_KEY] = _FIELD_VALUE
+
+
+def _ior(context):
+    context |= {_KEY: _FIELD_VALUE}
+
+
+def _delete(context):
+    del context[_KEY]
+
+
+# Method name to (context factory, calls, keys each call touches; None for all of them).
+_WRITES_AFTER_THE_BUILDER = {
+    "__setitem__": (_with_key, [_set_item], {_KEY}),
+    "update": (
+        _with_key,
+        [
+            lambda c: c.update({_KEY: _FIELD_VALUE}),
+            lambda c: c.update([(_KEY, _FIELD_VALUE)]),
+            lambda c: c.update(**{_KEY: _FIELD_VALUE}),
+        ],
+        {_KEY},
+    ),
+    "__ior__": (_with_key, [_ior], {_KEY}),
+    "setdefault": (_without_key, [lambda c: c.setdefault(_KEY, _FIELD_VALUE)], {_KEY}),
+    "__delitem__": (_with_key, [_delete], {_KEY}),
+    "pop": (_with_key, [lambda c: c.pop(_KEY), lambda c: c.pop(_KEY, None)], {_KEY}),
+    "popitem": (_with_key, [lambda c: c.popitem()], {"HERD_user_id"}),
+    "clear": (_with_key, [lambda c: c.clear()], None),
+    "__init__": (_with_key, [lambda c: c.__init__({_KEY: _FIELD_VALUE})], None),
+}
+
+
+def test_every_method_that_changes_a_dict_is_one_the_context_overrides():
+    """A method `dict` gains, or one this list misses, fails here until `DriverContext`
+    overrides it to keep `written` true."""
+    assert {"__setitem__", "update", "__delitem__", "pop", "clear"} <= set(_MUTATING)
+    assert [name for name in _MUTATING if name not in vars(DriverContext)] == []
+    assert [name for name in _MUTATING if name not in _WRITES_AFTER_THE_BUILDER] == []
+
+
+@pytest.mark.parametrize("method", _MUTATING)
+def test_a_write_after_the_builder_returns_drops_the_key_from_written(method):
+    """The key the call wrote or removed is no longer named as the builder's, every
+    other one still is; a value written under it is withheld like a field's."""
+    make, calls, touched = _WRITES_AFTER_THE_BUILDER[method]
+    for call in calls:
+        context = make()
+        before = context.written
+        assert touched is None or touched <= before
+        call(context)
+        assert context.written == (frozenset() if touched is None else before - touched)
+        if context.get(_KEY) == _FIELD_VALUE:
+            password_keys = {_KEY.upper()}
+            assert _FIELD_VALUE not in context_to_env_vars(context, password_keys).values()
+            assert redact_context_for_logging(context, password_keys)[_KEY] == _MASK
+
+
+def test_a_call_that_writes_nothing_keeps_written():
+    context = _device_context({})
+    written = context.written
+    context.setdefault(_KEY, _FIELD_VALUE)
+    context.pop("HERD_absent", None)
+    context.update({})
+    context |= {}
+    for read in (context.get, context.__contains__, context.__getitem__):
+        read(_KEY)
+    assert context.written == written
+    assert context[_KEY] == _DEVICE["name"]
+
+
+def test_a_copy_is_plain_or_keeps_written_as_documented():
+    """`.copy()`, `{**ctx}`, and `ctx | other` give a plain dict (so no `written`);
+    `copy.copy`, `copy.deepcopy`, and a pickle round trip keep `written`, and a write
+    to the copy leaves the original's `written` as it was. The sandbox's dry-run copy
+    is `test_a_dry_run_copy_keeps_what_the_builder_wrote`."""
+    context = _device_context({"Device_Id": _FIELD_VALUE})
+    for plain in (context.copy(), {**context}, context | {}, {} | context):
+        assert type(plain) is dict
+        assert plain == context
+    for kept in (copy.copy(context), copy.deepcopy(context), pickle.loads(pickle.dumps(context))):
+        assert type(kept) is DriverContext
+        assert list(kept.items()) == list(context.items())
+        assert kept.written == context.written
+        kept[_KEY] = _FIELD_VALUE
+        assert _KEY in context.written
+        assert context[_KEY] == _DEVICE["name"]
 
 
 # --- before and after: the exclusion only adds protection ---------------------------
@@ -685,6 +839,196 @@ def test_the_recipe_builders_exclusion_only_adds_protection_to_main(name):
             _main_extract_password_keys(template) | main_secret,
             bare,
         )
+    assert problems == [], problems[:10]
+
+
+# --- before and after, odder inputs: letters whose case mapping is not one to one,
+# values that are None, empty, or a list, three spellings at once, a stored key with
+# no template field. Held against the same reference implementations, compared per
+# environment variable and per stored entry, so a value of any type is followed.
+#
+# `upper()` maps dotless i (U+0131) and long s (U+017F) to plain I and S, and sharp s
+# (U+00DF) to SS, so `pa\u017f\u017fword`, `pa\u00dfword`, and `dev\u0131ce_\u0131d`
+# match `password` and `device_id` in the environment; the Kelvin sign (U+212A) stays
+# itself, so `to\u212aen` matches nothing.
+
+_ODD_SPELLINGS = {
+    "exact": str.lower,
+    "upper": str.upper,
+    "mixed": _mixed_case,
+    "dotless-long-s": lambda name: name.replace("s", "\u017f").replace("i", "\u0131"),
+    "sharp-s": lambda name: name.replace("ss", "\u00df"),
+    "kelvin": lambda name: name.replace("k", "\u212a"),
+}
+_ODD_VALUES = {
+    "text": lambda n: f"odd-value-{n}",
+    "none": lambda n: None,
+    "empty": lambda n: "",
+    "list": lambda n: [f"odd-value-{n}"],
+}
+_ODD_SECRETS = (
+    None,
+    {_SECRET_KEY: "odd-secret"},
+    {"to\u212aen": "odd-secret"},
+    {"pa\u017f\u017fword": "odd-secret", "pa\u00dfword": "odd-secret-2"},
+)
+
+
+def _odd_spellings(name: str) -> list[str]:
+    """Each distinct spelling of `name`, in `_ODD_SPELLINGS` order."""
+    return list(dict.fromkeys(spell(name) for spell in _ODD_SPELLINGS.values()))
+
+
+def _three_spellings(name: str) -> list[str]:
+    """The exact, the upper-case, and the last odd spelling of `name`."""
+    spellings = _odd_spellings(name)
+    return [spellings[0], spellings[1], spellings[-1]]
+
+
+def _odd_field_sets(name: str):
+    """Template fields as (key, type) lists: none, one of each spelling and type, an
+    unrelated password field, and three spellings at once in two type patterns."""
+    spellings = _odd_spellings(name)
+    yield []
+    yield [("unrelated_field", "password")]
+    for key in spellings:
+        for field_type in _TYPES:
+            yield [(key, field_type)]
+    for pattern in (("password", "string", "password"), ("string", "password", "string")):
+        yield list(zip(_three_spellings(name), pattern, strict=True))
+
+
+def _odd_stored_keys(name: str):
+    """The stored keys: one of each spelling, and three at once in two orders."""
+    spellings = _odd_spellings(name)
+    for key in spellings:
+        yield [key]
+    yield _three_spellings(name)
+    yield _three_spellings(name)[::-1]
+
+
+def _odd_device_cases(name: str):
+    for fields in _odd_field_sets(name):
+        for stored in _odd_stored_keys(name):
+            for kind, value in _ODD_VALUES.items():
+                for minimal in (False, True):
+                    field_data = {key: value(i) for i, key in enumerate(stored)}
+                    device = (
+                        {"field_data": field_data}
+                        if minimal
+                        else {**_DEVICE, "field_data": field_data}
+                    )
+                    template = {
+                        "sections": [{"fields": [{"key": k, "type": t} for k, t in fields]}]
+                    }
+                    args = (device, _DEVICE_ID, _USER_ID, None if minimal else _RESERVATION_ID)
+                    yield (fields, stored, kind, minimal), args, template
+
+
+def _odd_recipe_cases(name: str):
+    for fields in _odd_field_sets(name):
+        for kind, value in _ODD_VALUES.items():
+            for secret in _ODD_SECRETS:
+                for minimal in (False, True):
+                    template = {
+                        "sections": [
+                            {
+                                "fields": [
+                                    {"key": k, "type": t, "default": value(i)}
+                                    for i, (k, t) in enumerate(fields)
+                                ]
+                            }
+                        ]
+                    }
+                    secret_data = (
+                        None if secret is None else {k: value(v) for k, v in secret.items()}
+                    )
+                    hypervisor = {} if minimal else _HYPERVISOR
+                    args = (template, hypervisor, secret_data, "request-1", "res-1", "user-1")
+                    yield (fields, kind, secret, minimal), args, template
+
+
+def _check_by_variable(case, new_ctx, new_keys, main_ctx, main_keys, bare) -> list[str]:
+    """Every variable of the environment holds what main's held or the builder's own
+    value; every entry main masked is still masked unless the builder wrote it; every
+    builder-written value is carried and stored unmasked."""
+    problems = []
+    if list(dict(new_ctx).items()) != list(main_ctx.items()):
+        problems.append(f"{case}: the builder's context changed")
+    new_env = context_to_env_vars(new_ctx, exclude=new_keys)
+    main_env = _main_context_to_env_vars(main_ctx, exclude=main_keys)
+    new_stored = redact_context_for_logging(new_ctx, new_keys)
+    main_stored = _main_redact_context_for_logging(main_ctx, main_keys)
+    bare, bare_secret_keys = bare
+    if new_ctx.written != set(bare) - bare_secret_keys:
+        problems.append(f"{case}: reports {sorted(new_ctx.written)}")
+    builder_env = context_to_env_vars({key: new_ctx[key] for key in new_ctx.written})
+    for variable, value in new_env.items():
+        if variable in builder_env and builder_env[variable] == value:
+            continue
+        if variable not in main_env or main_env[variable] != value:
+            problems.append(f"{case}: {variable} holds what main did not carry")
+    for key, value in main_stored.items():
+        if value == _MASK and key not in new_ctx.written and new_stored[key] != _MASK:
+            problems.append(f"{case}: {key} is unmasked, main masked it")
+    for key in new_ctx.written:
+        if new_ctx[key] != bare[key]:
+            problems.append(f"{case}: {key} holds a field's value")
+        if new_env.get(key.upper()) != builder_env[key.upper()]:
+            problems.append(f"{case}: the environment lacks the builder's {key}")
+        if new_stored[key] != new_ctx[key]:
+            problems.append(f"{case}: the stored input masks the builder's {key}")
+    return problems
+
+
+def test_the_odd_spellings_are_the_ones_described():
+    assert "pa\u017f\u017fword".upper() == "pa\u00dfword".upper() == "PASSWORD"
+    assert "dev\u0131ce_\u0131d".upper() == "DEVICE_ID"
+    assert "to\u212aen".upper() != "TOKEN"
+    assert _odd_spellings("password")[3:] == ["pa\u017f\u017fword", "pa\u00dfword"]
+    assert len(_odd_spellings("secret_token")) == 5
+
+
+@pytest.mark.parametrize("name", _CANDIDATE_NAMES)
+def test_the_device_builders_exclusion_only_adds_protection_to_main_for_odd_inputs(name):
+    """Stored keys spelled with letters whose case mapping is not one to one, values
+    that are None, empty, or a list, three spellings at once, and stored keys with no
+    template field: the environment and the stored input carry nothing main kept out."""
+    problems = []
+    count = 0
+    for case, args, template in _odd_device_cases(name):
+        count += 1
+        bare = (build_context({**args[0], "field_data": {}}, *args[1:]), set())
+        problems += _check_by_variable(
+            case,
+            build_context(*args),
+            extract_password_keys(template),
+            _main_build_context(*args),
+            _main_extract_password_keys(template),
+            bare,
+        )
+    assert count > 300
+    assert problems == [], problems[:10]
+
+
+@pytest.mark.parametrize("name", _CANDIDATE_NAMES)
+def test_the_recipe_builders_exclusion_only_adds_protection_to_main_for_odd_inputs(name):
+    """The recipe's version, with secret keys spelled the same odd ways."""
+    problems = []
+    count = 0
+    for case, args, template in _odd_recipe_cases(name):
+        count += 1
+        new_ctx, new_secret = _build_recipe_context(*args)
+        main_ctx, main_secret = _main_build_recipe_context(*args)
+        problems += _check_by_variable(
+            case,
+            new_ctx,
+            extract_password_keys(template) | new_secret,
+            main_ctx,
+            _main_extract_password_keys(template) | main_secret,
+            _build_recipe_context({"sections": []}, *args[1:]),
+        )
+    assert count > 300
     assert problems == [], problems[:10]
 
 
