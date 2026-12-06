@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from herd_common.column_text import ColumnText
 from herd_common.timeutil import to_utc_instant
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
@@ -101,7 +102,7 @@ class DynamicRequestSpec(BaseModel):
 class ReservationCreate(BaseModel):
     device_ids: list[uuid.UUID] = Field(max_length=200)
     topology_id: uuid.UUID | None = None
-    purpose: str | None = Field(default=None, max_length=2000)
+    purpose: ColumnText | None = Field(default=None, max_length=2000)
     start_time: datetime
     end_time: datetime
     # Dynamic instance requests (ADR 0004). Each entry materializes one
@@ -193,7 +194,7 @@ class ReservationCreate(BaseModel):
 
 class ReservationUpdate(BaseModel):
     end_time: datetime | None = None
-    purpose: str | None = Field(default=None, max_length=2000)
+    purpose: ColumnText | None = Field(default=None, max_length=2000)
     device_ids: list[uuid.UUID] | None = Field(default=None, max_length=200)
 
     @field_validator("end_time")

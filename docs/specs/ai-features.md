@@ -1494,6 +1494,23 @@ a driver.
   a run that fails records the tokens its attempts reported (AI-QUOTA-5). \
   Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`) \
   Pinned by: `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_usage_recorded_and_quota_enforced`, `test_failed_draft_validator_unreachable_meters_the_attempt`)
+- **AI-TEXT-1.** A request whose text field bound for a database column holds a NUL
+  character answers 422 with one item `{"type": "text_holds_nul", "loc": ["body",
+  "<field>"], "msg": "Value holds a NUL character, which no database column takes"}`
+  before the route runs: an assistant `question` (stored in the conversation's `jsonb`
+  turns), a recipe draft's `prompt` and `hypervisor_type` (stored in text columns),
+  a commit's `topology_name` and `purpose` (forwarded to cabling and reservations,
+  which store them in text columns), and a commit device's `config` when any string
+  or key in it, at any depth, holds one (`loc` `["body", "devices", <index>,
+  "config"]`; forwarded to execution as a `configure` run's `method_kwargs`, which the
+  driver turns into the lines its transcript stores, CFG-EXEC-14), refused before the
+  first call. PostgreSQL refuses
+  a NUL in a text column (SQLSTATE 22021) and in a `jsonb` value (22P05); before issue
+  #1764 each answered 500 or, for a commit, the forwarded write's refusal. Text sent
+  only to the model (a refine's feedback, a generate prompt, a classification's
+  purpose and categories, an identity suggestion) is not stored and is not refused. \
+  Enforced in: `services/ai-orchestrator/app/schemas/assistant.py` (`AssistantRequest`); `services/ai-orchestrator/app/routes/recipes.py` (`DraftRequest`); `services/ai-orchestrator/app/schemas/generate.py` (`CommitRequest`, `CommitDevice`); `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul_deep`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
+  Pinned by: `services/ai-orchestrator/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_request_with_a_nul_is_a_422_naming_the_field`, `test_a_commit_whose_device_config_holds_a_nul_is_a_422_before_any_commit`)
 
 **Out of scope.** The driver upload itself (`inventory.md`) and the validator's checks
 (`device-configuration.md`). Recipes for any connection type other than Hypervisor.

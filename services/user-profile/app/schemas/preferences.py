@@ -1,9 +1,10 @@
 import json
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from herd_common.column_text import refuse_nul_deep
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 # Bounds for preference payloads. These are self-scoped (a user can only set
 # their own row), so the caps exist to keep a single row from holding an
@@ -12,6 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 _MAX_KEYS = 200
 _MAX_PAGE_SIZE = 500
 _MAX_BLOB_BYTES = 64 * 1024  # 64 KB serialized cap per dict field
+
+# A preference object is written to a jsonb column, which refuses a NUL character in
+# any string or key it holds (issue #1764): such an object is refused with one 422
+# item of type `text_holds_nul` at the field.
+JsonbObject = Annotated[dict, AfterValidator(refuse_nul_deep)]
 
 
 def _validate_page_sizes(value: dict | None) -> dict | None:
@@ -53,9 +59,9 @@ class PreferencesResponse(BaseModel):
 
 
 class PreferencesReplaceRequest(BaseModel):
-    saved_filters: dict = Field(default_factory=dict)
-    page_sizes: dict = Field(default_factory=dict)
-    extras: dict = Field(default_factory=dict)
+    saved_filters: JsonbObject = Field(default_factory=dict)
+    page_sizes: JsonbObject = Field(default_factory=dict)
+    extras: JsonbObject = Field(default_factory=dict)
 
     @field_validator("page_sizes")
     @classmethod
@@ -69,9 +75,9 @@ class PreferencesReplaceRequest(BaseModel):
 
 
 class PreferencesPatchRequest(BaseModel):
-    saved_filters: dict | None = None
-    page_sizes: dict | None = None
-    extras: dict | None = None
+    saved_filters: JsonbObject | None = None
+    page_sizes: JsonbObject | None = None
+    extras: JsonbObject | None = None
 
     @field_validator("page_sizes")
     @classmethod

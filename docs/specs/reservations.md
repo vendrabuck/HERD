@@ -440,6 +440,17 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   so its creates follow this rule too. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`, `as_utc_instant`, `request_utc_instant`); `services/common/herd_common/timeutil.py` (`to_utc_instant`) \
   Pinned by: `services/reservations/tests/test_reservation_create_utc.py` (`test_schema_converts_each_field_in_every_form_to_its_utc_instant`, `test_a_naive_create_time_is_utc_not_the_host_zone`, `test_every_pair_of_forms_is_judged_by_the_instants`, `test_the_past_grace_and_the_start_ahead_bound_are_judged_by_the_instant`, `test_a_create_time_with_no_utc_equivalent_is_a_validation_error`, `test_an_end_time_at_the_edge_of_the_utc_range_is_accepted`, `test_a_scheduled_create_answers_and_stores_the_instant_in_every_form`, `test_a_start_now_in_every_form_takes_the_start_now_path`, `test_a_start_past_the_bound_is_refused_in_every_form`, `test_the_conflict_check_is_judged_by_the_instant_in_every_form`, `test_route_answers_422_for_a_create_time_with_no_utc_equivalent`); `tests/integration/test_reservation_lifecycle.py` (`test_a_start_now_with_no_offset_is_booked_as_utc`)
+- **RES-CREATE-21.** A create or a `PATCH /{reservation_id}` whose `purpose` holds a NUL
+  character, anywhere in the string, answers 422 with one item `{"type":
+  "text_holds_nul", "loc": ["body", "purpose"], "msg": "Value holds a NUL character,
+  which no database column takes"}` before the route runs, and stores or changes
+  nothing; so does the list's `search` and the purpose review's `category` filter, at
+  `["query", "<name>"]`, before any query. PostgreSQL refuses a NUL in
+  `reservations.purpose` and in a bound value it compares (SQLSTATE 22021); before
+  issue #1764 each answered 500. A `purpose_category` is held to the configured
+  taxonomy before any write or query and needs no such rule. \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`, `ReservationUpdate`); `services/reservations/app/routers/reservations.py` (`get_my_reservations`); `services/reservations/app/routers/purpose_review.py` (`list_purpose_review`); `services/common/herd_common/column_text.py` (`ColumnText`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
+  Pinned by: `services/reservations/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_create_with_a_nul_purpose_is_a_422_and_stores_nothing`, `test_an_update_with_a_nul_purpose_is_a_422`, `test_a_filter_holding_a_nul_is_a_422_naming_it`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live

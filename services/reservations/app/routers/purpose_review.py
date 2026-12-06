@@ -11,6 +11,7 @@ into routers/reservations.py, which is already large.
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from herd_common.column_text import ColumnText
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -51,7 +52,7 @@ NO_SUGGESTION_DETAIL = "Reservation has no suggestion to accept"
 async def list_purpose_review(
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
-    category: str | None = Query(None),
+    category: ColumnText | None = Query(None),
     db: AsyncSession = Depends(get_db),
     _admin: dict = Depends(require_admin),
 ):
