@@ -28,7 +28,7 @@ export function ConfirmDialog({
   const descId = useId();
   // Escape, the platform's close requests, and any native close all reach
   // onCancel once each; the dialog stays open while `open` is true.
-  const keyHandlers = useModalDialog(dialogRef, open, onCancel);
+  const dialogProps = useModalDialog(dialogRef, open, onCancel);
 
   return (
     <dialog
@@ -36,7 +36,7 @@ export function ConfirmDialog({
       className="m-auto rounded-lg shadow-xl border border-gray-200 p-0 backdrop:bg-black/40 max-w-sm w-full"
       aria-labelledby={titleId}
       aria-describedby={descId}
-      {...keyHandlers}
+      {...dialogProps}
     >
       <div className="p-6">
         <h2 id={titleId} className="text-lg font-semibold text-gray-900 mb-2">

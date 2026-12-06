@@ -19,14 +19,14 @@ export function Modal({ open, onClose, title, children, className, bodyClassName
   const titleId = useId();
   // Escape, the platform's close requests, and any native close all reach
   // onClose once each; the dialog stays open while `open` is true.
-  const keyHandlers = useModalDialog(dialogRef, open, onClose);
+  const dialogProps = useModalDialog(dialogRef, open, onClose);
 
   return (
     <dialog
       ref={dialogRef}
       className={`m-auto rounded-lg shadow-xl border border-gray-200 p-0 backdrop:bg-black/40 w-full ${className ?? "max-w-lg"}`}
       aria-labelledby={titleId}
-      {...keyHandlers}
+      {...dialogProps}
     >
       <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200">
         <h2 id={titleId} className="text-lg font-semibold text-gray-900">

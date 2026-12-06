@@ -436,10 +436,21 @@ describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
     renderPage();
     const dialog = (await openCreate()) as HTMLDialogElement;
     fillForm(dialog, { name: "slow-bot", principal: "u-user" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    const create = within(dialog).getByRole("button", { name: "Create" });
+    create.focus();
+    fireEvent.click(create);
     const creating = await within(dialog).findByRole("button", { name: "Creating..." });
 
-    for (let i = 0; i < 3; i += 1) fireEvent.keyDown(creating, { key: "Escape" });
+    // Chrome moves focus from the clicked Create button to the body once it
+    // is disabled; jsdom keeps it there, so blur() stands in for that. The
+    // dialog takes focus back, and Escape then targets it.
+    expect(document.activeElement).toBe(creating);
+    creating.blur();
+    await flushPending(10);
+    expect(document.activeElement).toBe(dialog);
+    for (let i = 0; i < 3; i += 1) {
+      expect(fireEvent.keyDown(document.activeElement as Element, { key: "Escape" })).toBe(false);
+    }
     expect(dialog.open).toBe(true);
     // What Chrome does on a repeated Escape with no click between: it closes
     // the dialog itself, with no cancelable `cancel` first. jsdom has no close

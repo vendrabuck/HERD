@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { Fragment, StrictMode, useState } from "react";
+import { act, fireEvent, render, screen, within, type RenderOptions } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -19,7 +19,28 @@ import { BulkImportExport } from "@/components/ui/BulkImportExport";
  * stand that in with `dialog.close()` from outside, which takes the same
  * native-close path, and the e2e Escape-twice step in
  * tests/e2e/test_api_tokens_playwright.py is the pin in a real browser.
+ *
+ * Focus retention: in Chrome, a focused control inside the dialog that
+ * disables itself (the Create button while its request is out) loses focus to
+ * the body at the next frame, with a `focusout` whose relatedTarget is null,
+ * and the next Escape then targets the body, outside the dialog's keydown
+ * handlers. jsdom keeps focus on a control that is disabled, so the tests
+ * stand that in with blur(), which moves focus to the body and fires the
+ * same `focusout`.
+ *
+ * Every test runs twice, plainly and under <StrictMode> (the app's mode in
+ * development), which mounts, unmounts, and mounts each effect again: a
+ * listener whose effect does not clean up is then installed twice.
  */
+
+const MODES = [
+  ["plain", Fragment],
+  ["under StrictMode", StrictMode],
+] as const;
+let wrapper: RenderOptions["wrapper"] = Fragment;
+function renderIn(ui: React.ReactElement) {
+  return render(ui, { wrapper });
+}
 
 const FOCUSABLE = "button:not([disabled]), input:not([disabled]), select, textarea, [tabindex]";
 const previouslyFocused = new WeakMap<HTMLDialogElement, Element | null>();
@@ -101,7 +122,7 @@ function dialogEl(name: string): HTMLDialogElement {
 
 function openOwner(refusing: boolean, children?: React.ReactNode) {
   const onClose = vi.fn();
-  render(
+  renderIn(
     <Owner refusing={refusing} onClose={onClose}>
       {children}
     </Owner>,
@@ -114,7 +135,11 @@ function openOwner(refusing: boolean, children?: React.ReactNode) {
   return { onClose, opener, dialog, field };
 }
 
-describe("useModalDialog through Modal", () => {
+describe.each(MODES)("useModalDialog through Modal, %s", (_mode, Wrapper) => {
+  beforeEach(() => {
+    wrapper = Wrapper;
+  });
+
   it("an Escape asks the owner once and cancels the key's default action; a refusing owner keeps it open", () => {
     const { onClose, dialog, field } = openOwner(true);
     field.focus();
@@ -291,7 +316,7 @@ describe("useModalDialog through Modal", () => {
     }
     const onOuter = vi.fn();
     const onInner = vi.fn();
-    render(<Nested onOuter={onOuter} onInner={onInner} />);
+    renderIn(<Nested onOuter={onOuter} onInner={onInner} />);
     const outer = dialogEl("Outer");
     const inner = dialogEl("Inner");
     escape(within(inner).getByRole("button", { name: "Cancel" }));
@@ -307,7 +332,7 @@ describe("useModalDialog through Modal", () => {
 
   it("closing through open=false asks nothing and does not reopen", async () => {
     const onClose = vi.fn();
-    const { rerender } = render(
+    const { rerender } = renderIn(
       <Modal open={true} title="Plain" onClose={onClose}>
         body
       </Modal>,
@@ -323,12 +348,91 @@ describe("useModalDialog through Modal", () => {
     expect(dialog.open).toBe(false);
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("the dialog takes focus itself but is not a Tab stop", () => {
+    const { dialog } = openOwner(true);
+    expect(dialog.tabIndex).toBe(-1);
+  });
+
+  it("focus that falls from a control in the dialog to the body comes back to the dialog, and the next Escape is a close request", async () => {
+    const { onClose, dialog } = openOwner(true);
+    const button = within(dialog).getByRole("button", { name: "Close dialog" });
+    button.focus();
+    // Chrome: the focused control disables itself and focus falls to the body.
+    button.blur();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.activeElement).toBe(dialog);
+    for (let i = 0; i < 3; i += 1) expect(escape(document.activeElement as Element)).toBe(false);
+    expect(onClose).toHaveBeenCalledTimes(3);
+    expect(dialog.open).toBe(true);
+  });
+
+  it("focus that leaves for another element, or stays where it was, is left alone", async () => {
+    const { dialog, field } = openOwner(true);
+    const button = within(dialog).getByRole("button", { name: "Close dialog" });
+    button.focus();
+    field.focus();
+    // The window losing focus: focusout with no relatedTarget, but the
+    // document still holds the field as its focused element.
+    field.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("a dialog its owner closed does not take focus back", async () => {
+    const onClose = vi.fn();
+    const { rerender } = renderIn(
+      <Modal open={true} title="Plain" onClose={onClose}>
+        <input aria-label="Inside" />
+      </Modal>,
+    );
+    const dialog = dialogEl("Plain");
+    const inside = within(dialog).getByLabelText("Inside");
+    inside.focus();
+    rerender(
+      <Modal open={false} title="Plain" onClose={onClose}>
+        <input aria-label="Inside" />
+      </Modal>,
+    );
+    inside.blur();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(dialog.open).toBe(false);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("with nested dialogs, focus lost in the inner one comes back to the inner one", async () => {
+    renderIn(
+      <Modal open={true} title="Outer" onClose={vi.fn()}>
+        <button type="button">Outer button</button>
+        <ConfirmDialog open={true} title="Inner" description="Sure?" onConfirm={vi.fn()} onCancel={vi.fn()} />
+      </Modal>,
+    );
+    const inner = dialogEl("Inner");
+    const cancel = within(inner).getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    cancel.blur();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.activeElement).toBe(inner);
+  });
 });
 
-describe("useModalDialog through ConfirmDialog and BulkImportExport", () => {
+describe.each(MODES)("useModalDialog through ConfirmDialog and BulkImportExport, %s", (_mode, Wrapper) => {
+  beforeEach(() => {
+    wrapper = Wrapper;
+  });
+
   it("a ConfirmDialog whose owner refuses stays open through Escapes and a native close", async () => {
     const onCancel = vi.fn();
-    render(
+    renderIn(
       <ConfirmDialog open={true} title="Refusing" description="d" onConfirm={vi.fn()} onCancel={onCancel} />,
     );
     const dialog = dialogEl("Refusing");
@@ -341,7 +445,7 @@ describe("useModalDialog through ConfirmDialog and BulkImportExport", () => {
   });
 
   it("the bulk import dialog closed natively ends closed with its state reset, and Import opens it again", async () => {
-    render(
+    renderIn(
       <BulkImportExport
         resourceLabel="devices"
         onExport={vi.fn().mockResolvedValue(undefined)}

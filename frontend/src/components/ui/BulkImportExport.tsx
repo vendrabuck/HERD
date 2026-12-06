@@ -49,7 +49,7 @@ export function BulkImportExport({
   };
   // Escape, the platform's close requests, and any native close all reach
   // close() once each, so the open flag never disagrees with the dialog.
-  const keyHandlers = useModalDialog(dialogRef, open, close);
+  const dialogProps = useModalDialog(dialogRef, open, close);
 
   const handleExport = async (fmt: BulkFormat) => {
     try {
@@ -117,7 +117,7 @@ export function BulkImportExport({
         ref={dialogRef}
         className="m-auto rounded-lg shadow-xl border border-gray-200 p-0 backdrop:bg-black/40 max-w-2xl w-full"
         aria-labelledby={titleId}
-        {...keyHandlers}
+        {...dialogProps}
       >
         <div className="p-6">
           <h2 id={titleId} className="text-lg font-semibold text-gray-900 mb-1">

@@ -22,12 +22,16 @@ const answeredEscapes = new WeakSet<Event>();
  *   default action of every Escape whose target is inside the dialog, so the
  *   browser's own close request (which, on a repeated Escape with no user
  *   activation between, closes the dialog without a cancelable `cancel`
- *   event) never starts. The bubble-phase handler turns the key press into one close
- *   request, unless a widget inside the dialog stopped its propagation (it
- *   handled the key itself), a nested dialog already answered it, or an
- *   input method is composing text (Escape then ends the composition only).
- *   An Escape whose target is outside the dialog (the body, when nothing has
- *   focus) is left to the browser and the native-close rule below.
+ *   event) never starts. The bubble-phase handler turns the key press into
+ *   one close request, unless a widget inside the dialog stopped its
+ *   propagation (it handled the key itself), a nested dialog already
+ *   answered it, or an input method is composing text (Escape then ends the
+ *   composition only).
+ * - Focus stays inside the dialog, so Escape targets it: the dialog takes
+ *   focus itself (`tabIndex` -1, not a Tab stop), and when focus leaves an
+ *   element inside it for nothing (Chrome moves focus to the body when the
+ *   focused control is disabled, as the Create button is while its request
+ *   is out) the dialog focuses itself again before the next key press.
  * - A `cancel` event the page may refuse (the platform's close request from
  *   elsewhere, such as the Android back gesture) is refused and reported.
  * - Any native close the hook did not make itself (a close request the page
@@ -37,13 +41,24 @@ const answeredEscapes = new WeakSet<Event>();
  *   it that last had it (when that element can still take focus), and the
  *   close is reported as one close request.
  *
- * Returns the two keydown handlers for the `<dialog>` element.
+ * Known limits:
+ * - A focused element removed from the dialog fires no event in Chrome, so
+ *   focus stays on the body; an Escape then is left to the browser, which
+ *   may close the dialog natively, and the rule above shows it again.
+ * - A native close of the OUTER of two nested dialogs by page code reshows
+ *   it above the inner one.
+ * - An allowing owner whose dialog is closed natively sees it reopen and
+ *   then close.
+ *
+ * Returns the props for the `<dialog>` element: `tabIndex` and the two
+ * keydown handlers.
  */
 export function useModalDialog(
   dialogRef: RefObject<HTMLDialogElement | null>,
   open: boolean,
   onCloseRequest: () => void,
 ): {
+  tabIndex: -1;
   onKeyDownCapture: (e: KeyboardEvent<HTMLDialogElement>) => void;
   onKeyDown: (e: KeyboardEvent<HTMLDialogElement>) => void;
 } {
@@ -73,6 +88,24 @@ export function useModalDialog(
     const handleFocusIn = (e: FocusEvent) => {
       if (e.target instanceof HTMLElement) lastFocusRef.current = e.target;
     };
+    // Focus that leaves an element of this dialog for nothing comes back to
+    // the dialog itself. Chrome moves focus to the body, firing focusout,
+    // when the focused control is disabled (the Create button while its
+    // request is out); an Escape there would target the body, beyond the
+    // keydown handlers, and the browser would close the dialog natively.
+    // Only a focusout toward nothing counts: one toward another element, even
+    // in the same task as a later loss, must not act on the later loss. With
+    // nested dialogs the inner one's listener runs first and takes the
+    // focus; a dialog under another modal one is inert and never holds it.
+    const handleFocusOut = (e: FocusEvent) => {
+      if (e.relatedTarget !== null) return;
+      queueMicrotask(() => {
+        // A closed dialog is not rendered, so a browser does not focus it.
+        const active = document.activeElement;
+        if (active !== null && active !== document.body) return;
+        dialog.focus({ preventScroll: true });
+      });
+    };
     const handleCancel = (e: Event) => {
       e.preventDefault();
       // A cancel the page cannot refuse is followed by the native close,
@@ -88,10 +121,12 @@ export function useModalDialog(
       requestRef.current();
     };
     dialog.addEventListener("focusin", handleFocusIn);
+    dialog.addEventListener("focusout", handleFocusOut);
     dialog.addEventListener("cancel", handleCancel);
     dialog.addEventListener("close", handleClose);
     return () => {
       dialog.removeEventListener("focusin", handleFocusIn);
+      dialog.removeEventListener("focusout", handleFocusOut);
       dialog.removeEventListener("cancel", handleCancel);
       dialog.removeEventListener("close", handleClose);
     };
@@ -108,5 +143,5 @@ export function useModalDialog(
     requestRef.current();
   }, []);
 
-  return { onKeyDownCapture, onKeyDown };
+  return { tabIndex: -1, onKeyDownCapture, onKeyDown };
 }
