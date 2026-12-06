@@ -31,6 +31,7 @@ import json
 import time
 import uuid
 from contextlib import ExitStack
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -59,6 +60,8 @@ from app.services.wiring_retry_service import is_retryable_failure
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 RealAsyncClient = httpx.AsyncClient
 
@@ -397,11 +400,19 @@ async def _seed_failed_release_row() -> uuid.UUID:
         return row.id
 
 
-async def _post_retry(stack: ExitStack) -> httpx.Response:
+async def _post_retry(stack: ExitStack, reader: StubUpstreamReader) -> httpx.Response:
+    """POST the manual retry route, whose reattempt reads through `reader`."""
     from app.main import app
     from app.routers import executions as ex_router
 
     stack.enter_context(patch.object(ex_router, "make_session_ctx_factory", _db_session_factory))
+    stack.enter_context(
+        patch.object(
+            ex_router,
+            "reattempt_reservation",
+            partial(ex_router.reattempt_reservation, reader=reader),
+        )
+    )
     async with RealAsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -433,22 +444,8 @@ async def test_wiring_retry_with_a_stalled_download_returns_the_transient_outcom
         mock_settings.driver_cache_path = str(cache_root)
         mock_settings.inventory_service_url = "http://inventory"
         mock_settings.internal_api_token = "token"
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_device",
-                new=AsyncMock(return_value=SWITCH),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE)
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_fork_intended_wires",
-                new=AsyncMock(return_value=[]),
-            )
+        reader = StubUpstreamReader(
+            devices=always(SWITCH), templates=always(TEMPLATE), fork_intents=always([])
         )
         stack.enter_context(
             patch(
@@ -462,7 +459,7 @@ async def test_wiring_retry_with_a_stalled_download_returns_the_transient_outcom
         stack.enter_context(
             patch("app.services.driver_loader.httpx.AsyncClient", side_effect=peer.client)
         )
-        resp = await _post_retry(stack)
+        resp = await _post_retry(stack, reader)
         elapsed = time.monotonic() - started
 
     assert resp.status_code == 200, resp.text
@@ -491,15 +488,12 @@ async def test_wiring_retry_with_a_stalled_switch_read_answers_503():
             patch.object(upstream, "INTERNAL_READ_DEADLINE_SECONDS", SHORT_DEADLINE)
         )
         stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_fork_intended_wires",
-                new=AsyncMock(return_value=[]),
-            )
-        )
-        stack.enter_context(
             patch("app.services.nats_consumer.httpx.AsyncClient", side_effect=peer.client)
         )
-        resp = await _post_retry(stack)
+        # The REAL switch read, over a client on the dripping peer.
+        async with peer.client() as client:
+            reader = StubUpstreamReader(fork_intents=always([]), client=client)
+            resp = await _post_retry(stack, reader)
 
     assert resp.status_code == 503
     detail = resp.json()["detail"]

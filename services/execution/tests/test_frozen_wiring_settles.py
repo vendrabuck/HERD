@@ -40,13 +40,14 @@ from app.services.l1_assignment_service import TEARDOWN_PENDING_DISCONNECT
 from app.services.l2_membership_service import TEARDOWN_PENDING_VLAN_REMOVAL
 from app.services.nats_consumer import (
     WIRING_UNRESOLVABLE_REASON,
-    _FetchContext,
     _teardown_from_ledgers,
     handle_reservation_event,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -128,17 +129,17 @@ def _recorder(fail: set[str] | None = None, on_call=None):
     return execute_fn, calls
 
 
-def _patches(execute_fn, stack: ExitStack) -> None:
+def _patches(execute_fn, stack: ExitStack) -> StubUpstreamReader:
+    """Enter the driver and handler patches on `stack`; return the stub reader for the
+    switch and template reads."""
     for p in (
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=TEMPLATE)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch("app.services.nats_consumer.apply_reservation_event_tiers", new=AsyncMock()),
         patch("app.services.nats_consumer._execute_dynamic_teardown", new=AsyncMock()),
     ):
         stack.enter_context(p)
+    return StubUpstreamReader(devices=_device, templates=always(TEMPLATE))
 
 
 async def _freeze(reservation=RES) -> None:
@@ -259,25 +260,26 @@ async def _seed_foreign() -> None:
 
 async def _terminal_event(execute_fn) -> None:
     with ExitStack() as stack:
-        _patches(execute_fn, stack)
+        reader = _patches(execute_fn, stack)
         await handle_reservation_event(
             {"event": "reservation.cancelled", "reservation_id": str(RES), "user_id": "u"},
             _db_session_factory(),
+            reader=reader,
         )
 
 
 async def _teardown(execute_fn) -> None:
     with ExitStack() as stack:
-        _patches(execute_fn, stack)
-        await _teardown_from_ledgers(str(RES), _FetchContext(None), _db_session_factory())
+        reader = _patches(execute_fn, stack)
+        await _teardown_from_ledgers(str(RES), reader, _db_session_factory())
 
 
 async def _tick(execute_fn) -> dict:
     from app.services.wiring_retry_service import run_wiring_retry_tick
 
     with ExitStack() as stack:
-        _patches(execute_fn, stack)
-        return await run_wiring_retry_tick(_db_session_factory())
+        reader = _patches(execute_fn, stack)
+        return await run_wiring_retry_tick(_db_session_factory(), reader=reader)
 
 
 async def _key_based_build_failure(layer: str, *, error="driver timeout", allocation=None):
@@ -345,14 +347,14 @@ async def test_teardown_park_survives_an_undrivable_switch(layer):
     row_id = await _seed(layer, "FAILED", "ACTIVE")
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        _patches(execute_fn, stack)
+        reader = _patches(execute_fn, stack)
         stack.enter_context(
             patch(
                 "app.services.driver_loader.load_driver",
                 new=AsyncMock(side_effect=RuntimeError("load")),
             )
         )
-        await _teardown_from_ledgers(str(RES), _FetchContext(None), _db_session_factory())
+        await _teardown_from_ledgers(str(RES), reader, _db_session_factory())
     assert calls == []
     status, intended, _attempts, last_error = await _row(layer, row_id)
     assert (status, intended) == ("FAILED", "RELEASED")
@@ -373,11 +375,11 @@ async def test_teardown_park_before_the_driver_call_is_durable(layer):
 
     execute_fn, _calls = _recorder()
     with ExitStack() as stack:
-        _patches(execute_fn, stack)
+        reader = _patches(execute_fn, stack)
         stack.enter_context(
             patch("app.services.nats_consumer._run_driver_with_retry", side_effect=_driver)
         )
-        await _teardown_from_ledgers(str(RES), _FetchContext(None), _db_session_factory())
+        await _teardown_from_ledgers(str(RES), reader, _db_session_factory())
     assert observed["row"] == ("FAILED", "RELEASED", 0, TEARDOWN_REASON[layer])
     assert (await _row(layer, row_id))[0] == "RELEASED"
 
@@ -641,10 +643,10 @@ async def test_a_late_reconcile_delta_failure_after_the_freeze_is_a_pending_rele
         return SUCCESS
 
     with ExitStack() as stack:
-        _patches(execute_fn, stack)
+        reader = _patches(execute_fn, stack)
         from app.services.wiring_retry_service import run_wiring_retry_tick
 
-        await run_wiring_retry_tick(_db_session_factory())
+        await run_wiring_retry_tick(_db_session_factory(), reader=reader)
     assert sorted(removed) == sorted([ROUTE["destination"], r2["destination"]])
     assert (await _row("l3", row_id))[0] == "RELEASED"
 
@@ -673,8 +675,8 @@ async def _reconcile_build_that_fails(layer: str, allocation=None) -> None:
 
     failing, calls = _recorder(fail={BUILD_ACTION[layer]})
     with ExitStack() as stack:
-        _patches(failing, stack)
-        ctx = _FetchContext(None)
+        reader = _patches(failing, stack)
+        ctx = reader
         if layer == "l1":
             await _apply_wiring_pairs(
                 str(RES),

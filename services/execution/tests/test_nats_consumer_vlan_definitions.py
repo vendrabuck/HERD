@@ -25,7 +25,6 @@ from app.services.nats_consumer import (
     TransientUpstreamError,
     _derive_l2_definition_scope,
     _derive_l2_memberships,
-    _FetchContext,
     _release_orphaned_allocations,
     handle_wiring_changed,
 )
@@ -48,6 +47,7 @@ from tests._driver_audit import (
     run_input_params,
     utc,
 )
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -168,19 +168,16 @@ def _recorder(fail=None, fail_on_switch=None):
     return execute_fn, calls
 
 
-def _patches(execute_fn, fork_wires, device_fetch=_device_fetch, template=TEMPLATE_DATA):
+def _reader(fork_wires, device_fetch=_device_fetch, template=TEMPLATE_DATA):
+    return StubUpstreamReader(
+        devices=device_fetch, templates=always(template), fork_intents=always(fork_wires)
+    )
+
+
+def _patches(execute_fn):
     return [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=fork_wires),
-        ),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ]
 
@@ -191,11 +188,12 @@ async def _reconcile(fork_wires, fork_version=1, execute_fn=None, calls=None, **
     from contextlib import ExitStack
 
     with ExitStack() as stack:
-        for p in _patches(execute_fn, fork_wires, **patch_kwargs):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         await handle_wiring_changed(
             {"reservation_id": RES_ID, "fork_version": fork_version},
             _db_session_factory(),
+            reader=_reader(fork_wires, **patch_kwargs),
         )
     return calls
 
@@ -220,13 +218,10 @@ async def _membership_rows():
 
 async def test_scope_membership_only_switch():
     """A DUT-to-L2 hop puts the switch in BOTH the membership set and the scope."""
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch)
     wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1")]
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        scope = await _derive_l2_definition_scope(wires, ctx)
-        memberships = await _derive_l2_memberships(wires, ctx)
+    scope = await _derive_l2_definition_scope(wires, ctx)
+    memberships = await _derive_l2_memberships(wires, ctx)
     assert scope == {SW_L2}
     assert memberships == {(SW_L2, "0/0/1")}
 
@@ -234,12 +229,9 @@ async def test_scope_membership_only_switch():
 async def test_scope_includes_trunk_transit_switches():
     """The chain's transit-only switch is in the scope but contributes no membership:
     the trunk exclusion is correct for membership and deliberately dropped for scope."""
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        scope = await _derive_l2_definition_scope(CHAIN_WIRES, ctx)
-        memberships = await _derive_l2_memberships(CHAIN_WIRES, ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    scope = await _derive_l2_definition_scope(CHAIN_WIRES, ctx)
+    memberships = await _derive_l2_memberships(CHAIN_WIRES, ctx)
     assert scope == {SW_L2, SW_MID, SW_L2_B}
     assert memberships == {(SW_L2, "0/0/1"), (SW_L2_B, "0/0/1")}
     assert SW_MID not in {sid for sid, _p in memberships}, "transit-only: no membership"
@@ -247,12 +239,9 @@ async def test_scope_includes_trunk_transit_switches():
 
 async def test_scope_through_l1_hop_credits_only_l2_side():
     """DUT - L1 - L2: the L1 matrix switch is never in the L2 definition scope."""
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch)
     wires = [_wire(DUT1, "eth0", SW_L1, "1/0/1"), _wire(SW_L1, "1/0/2", SW_L2, "0/0/1")]
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        scope = await _derive_l2_definition_scope(wires, ctx)
+    scope = await _derive_l2_definition_scope(wires, ctx)
     assert scope == {SW_L2}
 
 
@@ -316,9 +305,11 @@ async def test_create_failure_retry_defines_then_joins():
     # The retry's build-intent revalidation (issue #491) reads the fork, so the intended
     # wires must still carry the membership or the reattempt would (correctly) park it.
     with ExitStack() as stack:
-        for p in _patches(retry_fn, [_wire(DUT1, "eth0", SW_L2, "0/0/1")]):
+        for p in _patches(retry_fn):
             stack.enter_context(p)
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+        result = await reattempt_reservation(
+            RES_ID, _db_session_factory(), reader=_reader([_wire(DUT1, "eth0", SW_L2, "0/0/1")])
+        )
 
     actions = [c[0] for c in retry_calls]
     assert "create_vlan" in actions and "add_to_vlan" in actions
@@ -427,10 +418,10 @@ async def test_delete_skipped_when_vlan_reallocated_on_fabric(caplog):
     from contextlib import ExitStack
 
     with ExitStack() as stack:
-        for p in _patches(execute_fn, []):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         with caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"):
-            await _release_orphaned_allocations({va_id}, lambda: _HookedCtx(), _FetchContext(None))
+            await _release_orphaned_allocations({va_id}, lambda: _HookedCtx(), _reader([]))
 
     assert calls == [], "no driver call: the delete is superseded by the re-allocation"
     async with TestSessionLocal() as s:
@@ -475,11 +466,11 @@ async def _release(va_ids, fetch, factory=None):
     from contextlib import ExitStack
 
     with ExitStack() as stack:
-        for p in _patches(execute_fn, [])[:-1]:
+        for p in _patches(execute_fn)[:-1]:
             stack.enter_context(p)
         stack.enter_context(patch("app.services.vlan_service.fetch_fabric_id", new=fetch))
         await _release_orphaned_allocations(
-            set(va_ids), factory or _db_session_factory(), _FetchContext(None)
+            set(va_ids), factory or _db_session_factory(), _reader([])
         )
     return calls
 
@@ -619,10 +610,11 @@ UPSTREAM_TEXT = "inventory answered 500: db password=hunter2 at 10.9.8.7"
 UPSTREAM_FAILED_ACTION = "vlan_delete_upstream_failed"
 
 
-def _inventory_failing_for(failing: set[str], read: str):
-    """Patches for inventory's switch and template reads. For a switch in `failing`,
-    the `read` named ("device" or "template") raises TransientUpstreamError carrying
-    UPSTREAM_TEXT; every other read answers from DEVICES and TEMPLATE_DATA."""
+def _inventory_failing_for(failing: set[str], read: str, fork_wires=None):
+    """A stub reader for inventory's switch and template reads. For a switch in
+    `failing`, the `read` named ("device" or "template") raises TransientUpstreamError
+    carrying UPSTREAM_TEXT; every other read answers from DEVICES and TEMPLATE_DATA.
+    `fork_wires`, when given, is the fork's intended wiring."""
 
     async def _device(device_id, client=None):
         if str(device_id) in failing:
@@ -636,11 +628,11 @@ def _inventory_failing_for(failing: set[str], read: str):
             raise TransientUpstreamError(UPSTREAM_TEXT)
         return TEMPLATE_DATA
 
-    return [
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(side_effect=_template)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(side_effect=_template)),
-    ]
+    return StubUpstreamReader(
+        devices=_device,
+        templates=_template,
+        fork_intents=always(fork_wires) if fork_wires is not None else None,
+    )
 
 
 async def _release_in_order(va_ids, failing, read="device", execute_fn=None, calls=None):
@@ -651,8 +643,6 @@ async def _release_in_order(va_ids, failing, read="device", execute_fn=None, cal
     if execute_fn is None:
         execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        for p in _inventory_failing_for(failing, read):
-            stack.enter_context(p)
         stack.enter_context(
             patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d"))
         )
@@ -666,7 +656,7 @@ async def _release_in_order(va_ids, failing, read="device", execute_fn=None, cal
             )
         )
         await _release_orphaned_allocations(
-            list(va_ids), _db_session_factory(), _FetchContext(None)
+            list(va_ids), _db_session_factory(), _inventory_failing_for(failing, read)
         )
     return calls
 
@@ -800,13 +790,13 @@ async def test_reconcile_release_tail_upstream_failure_still_stamps_the_version(
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        for p in _patches(execute_fn, []):
-            stack.enter_context(p)
-        for p in _inventory_failing_for({SW_MID}, "device"):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         with caplog.at_level(logging.ERROR, logger="app.services.nats_consumer"):
             await handle_wiring_changed(
-                {"reservation_id": RES_ID, "fork_version": 2}, _db_session_factory()
+                {"reservation_id": RES_ID, "fork_version": 2},
+                _db_session_factory(),
+                reader=_inventory_failing_for({SW_MID}, "device", fork_wires=[]),
             )
 
     assert [c[1] for c in calls if c[0] == "delete_vlan"] == [SW_L2]
@@ -841,14 +831,11 @@ async def test_release_does_not_catch_an_exception_other_than_transient_upstream
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
         stack.enter_context(
-            patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device))
-        )
-        stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
         with pytest.raises(RuntimeError, match="not an upstream outage"):
             await _release_orphaned_allocations(
-                [first, second], _db_session_factory(), _FetchContext(None)
+                [first, second], _db_session_factory(), StubUpstreamReader(devices=_device)
             )
 
     assert calls == []
@@ -893,29 +880,15 @@ class _CountingInventory:
         return self.template_reads.count(f"tmpl-{switch_id}")
 
 
+def _inventory_reader(inventory: _CountingInventory):
+    return StubUpstreamReader(devices=inventory.device, templates=inventory.template)
+
+
 async def _release_pass(va_ids, inventory: _CountingInventory, ctx=None):
-    """One release pass over `va_ids` in the order given, on `ctx` (a fresh
-    _FetchContext unless the test passes the one it shares between passes)."""
+    """One release pass over `va_ids` in the order given, on `ctx` (a fresh stub reader
+    over `inventory` unless the test passes the one it shares between passes)."""
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_device",
-                new=AsyncMock(side_effect=inventory.device),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                new=AsyncMock(side_effect=inventory.template),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_template",
-                new=AsyncMock(side_effect=inventory.template),
-            )
-        )
         stack.enter_context(
             patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d"))
         )
@@ -929,7 +902,9 @@ async def _release_pass(va_ids, inventory: _CountingInventory, ctx=None):
             )
         )
         await _release_orphaned_allocations(
-            list(va_ids), _db_session_factory(), ctx if ctx is not None else _FetchContext(None)
+            list(va_ids),
+            _db_session_factory(),
+            ctx if ctx is not None else _inventory_reader(inventory),
         )
     return calls
 
@@ -972,13 +947,13 @@ async def test_release_pass_reads_a_failed_switch_once_however_many_allocations(
 async def test_next_release_pass_reads_the_failed_switch_again(read, shared_context, caplog):
     """The memory of a failed read ends with its pass: a later pass over another
     allocation on the same switch reads it again, also when both passes run on the
-    SAME _FetchContext object (one event's apply tails, or one retry tick), and with
+    SAME reader object (one event's apply tails, or one retry tick), and with
     inventory recovered its delete runs and the switch is trimmed."""
-    ctx = _FetchContext(None) if shared_context else None
     first = [
         await _seed_allocation(RES_ID, uuid.uuid4(), 100 + i, [SW_MID], [SW_MID]) for i in range(2)
     ]
     inventory = _CountingInventory({SW_MID}, read)
+    ctx = _inventory_reader(inventory) if shared_context else None
     with caplog.at_level(logging.ERROR, logger="app.services.nats_consumer"):
         await _release_pass(first, inventory, ctx)
     assert inventory.reads_of(SW_MID) == 1
@@ -1105,9 +1080,9 @@ async def test_release_orphaned_allocations_no_active_row_is_a_defensive_no_op()
     from contextlib import ExitStack
 
     with ExitStack() as stack:
-        for p in _patches(execute_fn, []):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
-        await _release_orphaned_allocations({va_id}, _db_session_factory(), _FetchContext(None))
+        await _release_orphaned_allocations({va_id}, _db_session_factory(), _reader([]))
 
     assert calls == [], "nothing to release: no driver call may fire"
 
@@ -1165,13 +1140,11 @@ async def _competing_join(db, allocation_id):
 async def _release_with(va_ids, *extra_patches):
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        for p in _patches(execute_fn, []):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         for p in extra_patches:
             stack.enter_context(p)
-        await _release_orphaned_allocations(
-            list(va_ids), _db_session_factory(), _FetchContext(None)
-        )
+        await _release_orphaned_allocations(list(va_ids), _db_session_factory(), _reader([]))
     return calls
 
 
@@ -1301,7 +1274,7 @@ async def test_two_interleaved_release_passes_release_and_undefine_once(caplog):
 
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        for p in _patches(execute_fn, []):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         stack.enter_context(
             patch("app.services.vlan_service.release_allocation_if_orphaned", new=_gated)
@@ -1309,12 +1282,8 @@ async def test_two_interleaved_release_passes_release_and_undefine_once(caplog):
         with caplog.at_level(logging.INFO, logger="app.services.nats_consumer"):
             await asyncio.wait_for(
                 asyncio.gather(
-                    _release_orphaned_allocations(
-                        [alloc], _db_session_factory(), _FetchContext(None)
-                    ),
-                    _release_orphaned_allocations(
-                        [alloc], _db_session_factory(), _FetchContext(None)
-                    ),
+                    _release_orphaned_allocations([alloc], _db_session_factory(), _reader([])),
+                    _release_orphaned_allocations([alloc], _db_session_factory(), _reader([])),
                 ),
                 timeout=30,
             )
@@ -1421,14 +1390,14 @@ async def _define(va_ids, *extra_patches, execute_fn=None, calls=None, fetch=Non
     if execute_fn is None:
         execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        for p in _patches(execute_fn, []):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         if fetch is not None:
             stack.enter_context(patch("app.services.vlan_service.fetch_fabric_id", new=fetch))
         for p in extra_patches:
             stack.enter_context(p)
         failures = await _define_pending_for_allocations(
-            set(va_ids), _FetchContext(None), _db_session_factory()
+            set(va_ids), _reader([]), _db_session_factory()
         )
     return failures, calls
 
@@ -1545,10 +1514,10 @@ async def test_joins_of_a_switch_whose_define_lost_are_parked_not_driven():
     ]
     execute_fn, calls = _recorder()
     with ExitStack() as stack:
-        for p in _patches(execute_fn, []):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         stack.enter_context(_release_before_recording(SW_MID))
-        await _apply_l2_memberships(RES_ID, [], adds, _FetchContext(None), _db_session_factory())
+        await _apply_l2_memberships(RES_ID, [], adds, _reader([]), _db_session_factory())
 
     adds_driven = [(c[1], c[2]) for c in calls if c[0] == "add_to_vlan"]
     assert adds_driven == [(SW_L2, "0/0/1")]

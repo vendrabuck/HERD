@@ -27,6 +27,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._upstream_stub import StubUpstreamReader, always
+
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
     echo=False,
@@ -139,22 +141,16 @@ def _patches(execute_fn, fork_wires=None):
 
     stack = ExitStack()
     for p in [
-        patch("app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device)),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=DEFAULT_FORK_WIRES if fork_wires is None else fork_wires),
-        ),
     ]:
         stack.enter_context(p)
+    # The upstream reads: `with _patches(...) as up` hands `up.reader` to the code.
+    stack.reader = StubUpstreamReader(
+        devices=_device,
+        templates=always(TEMPLATE_DATA),
+        fork_intents=always(DEFAULT_FORK_WIRES if fork_wires is None else fork_wires),
+    )
     return stack
 
 
@@ -228,8 +224,8 @@ async def test_build_direction_retry_drives_add_and_ends_active():
     va = await _seed_alloc()
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", va)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert ("add_to_vlan", "0/0/1") in calls
     row = await _l2_row(rid)
     assert row.status == "ACTIVE"
@@ -244,8 +240,8 @@ async def test_release_direction_retry_drives_remove_and_frees_last_allocation()
     va = await _seed_alloc()
     rid = await _seed_l2_failed("0/0/1", "RELEASED", va)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert ("remove_from_vlan", "0/0/1") in calls
     row = await _l2_row(rid)
     assert row.status == "RELEASED"
@@ -264,8 +260,8 @@ async def test_release_retry_repeat_failure_stays_failed_released():
     va = await _seed_alloc()
     rid = await _seed_l2_failed("0/0/1", "RELEASED", va, attempts=2)
     execute_fn, _calls = _recorder(fail={("remove_from_vlan", "0/0/1")})
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     row = await _l2_row(rid)
     assert row.status == "FAILED"
     assert row.intended == "RELEASED"
@@ -279,8 +275,8 @@ async def test_retry_non_retryable_pinned_reason_makes_no_driver_call():
     va = await _seed_alloc()
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", va, attempts=0, err=WIRING_UNRESOLVABLE_REASON)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert calls == [], "no driver call for a non-retryable intent"
     row = await _l2_row(rid)
     assert row.status == "FAILED"
@@ -308,9 +304,9 @@ async def test_frozen_pure_build_l2_raises():
     await _seed_l2_failed("0/0/1", "ACTIVE", va)
     await _seed_state(frozen=True)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
+    with _patches(execute_fn) as up:
         with pytest.raises(WiringReservationFrozen):
-            await reattempt_reservation(RES_ID, _db_session_factory())
+            await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert calls == [], "no driver call for a frozen pure-build retry"
 
 
@@ -320,8 +316,8 @@ async def test_frozen_processes_release_reports_build_frozen():
     release_id = await _seed_l2_failed("0/0/2", "RELEASED", va)
     await _seed_state(frozen=True)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     outcomes = {r["id"]: r["outcome"] for r in result["results"]}
     assert outcomes[str(build_id)] == "frozen"
     assert outcomes[str(release_id)] == "released"
@@ -339,8 +335,8 @@ async def test_release_superseded_settles_without_driver_call():
     # Another reservation now holds the same (switch, port) ACTIVE: the port was reclaimed.
     await _seed_l2_active("0/0/1", va2, reservation_id=OTHER_RES)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert calls == [], "no driver call: the re-wire already removed the old membership"
     assert result["results"][0]["outcome"] == "superseded"
     row = await _l2_row(rid)
@@ -376,8 +372,8 @@ async def test_tick_labels_layers_and_counts_per_layer(monkeypatch):
         await s.commit()
 
     execute_fn, _calls = _recorder()
-    with _patches(execute_fn):
-        stats = await run_wiring_retry_tick(_db_session_factory())
+    with _patches(execute_fn) as up:
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     assert stats["rows_due"] == 2
     assert stats["l1_rows_retried"] == 1
@@ -407,9 +403,9 @@ async def test_nil_allocation_build_retry_reresolves_and_joins_real_vlan():
     heals to the resolved vlan_assignment (never vlan 0 pointing at the nil allocation)."""
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", uuid.UUID(int=0))
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
+    with _patches(execute_fn) as up:
         with patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)):
-            result = await reattempt_reservation(RES_ID, _db_session_factory())
+            result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     # The fabric's VLAN was allocated fresh by the re-resolution; capture it.
     async with TestSessionLocal() as s:
@@ -434,13 +430,13 @@ async def test_nil_allocation_build_retry_resolution_failure_makes_no_driver_cal
     no-allocation reason and reports still_failed, with zero driver calls for it."""
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", uuid.UUID(int=0), attempts=2)
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
+    with _patches(execute_fn) as up:
         # Force re-resolution to yield no allocation for the switch.
         with patch(
             "app.services.nats_consumer._resolve_add_allocations",
             new=AsyncMock(return_value={}),
         ):
-            result = await reattempt_reservation(RES_ID, _db_session_factory())
+            result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     assert calls == [], "no driver call when the allocation cannot be resolved"
     row = await _l2_row(rid)
@@ -459,18 +455,18 @@ async def test_nil_allocation_build_retry_fabric_outage_fails_closed():
 
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", uuid.UUID(int=0), attempts=2)
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
+    with _patches(execute_fn) as up:
         with patch(
             "app.services.vlan_service.fetch_fabric_id",
             new=AsyncMock(side_effect=TransientUpstreamError("fabric lookup: upstream 503")),
         ):
             with pytest.raises(TransientUpstreamError, match="upstream 503"):
-                await reattempt_reservation(RES_ID, _db_session_factory())
+                await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
         with patch(
             "app.services.vlan_service.fetch_fabric_id",
             new=AsyncMock(side_effect=TransientUpstreamError("fabric lookup: upstream 503")),
         ):
-            stats = await run_wiring_retry_tick(_db_session_factory())
+            stats = await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
 
     assert calls == [], "no driver call while the fabric is unknown"
     assert stats["rows_due"] == 1, "the tick did pick the row up"
@@ -493,8 +489,8 @@ async def test_l2_build_intent_gone_parks_and_makes_no_driver_call():
     va = await _seed_alloc()
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", va, attempts=3)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, fork_wires=[]):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, fork_wires=[]) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     assert calls == [], "no driver call for a join whose intent is gone"
     row = await _l2_row(rid)
@@ -512,10 +508,10 @@ async def test_l2_parked_stale_join_settles_and_frees_allocation_on_next_pass():
     va = await _seed_alloc()
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", va, attempts=3)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn, fork_wires=[]):
-        await reattempt_reservation(RES_ID, _db_session_factory())
-    with _patches(execute_fn, fork_wires=[]):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, fork_wires=[]) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
+    with _patches(execute_fn, fork_wires=[]) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     assert ("remove_from_vlan", "0/0/1") in calls
     assert not any(a == "add_to_vlan" for a, _p in calls)
@@ -534,9 +530,9 @@ async def test_l2_nil_allocation_stale_build_flips_released_and_mints_no_allocat
     dead intent (issue #491)."""
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", uuid.UUID(int=0), attempts=3)
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn, fork_wires=[]):
+    with _patches(execute_fn, fork_wires=[]) as up:
         with patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)):
-            result = await reattempt_reservation(RES_ID, _db_session_factory())
+            result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     assert calls == [], "no driver call and no re-resolution for dead intent"
     row = await _l2_row(rid)
@@ -557,12 +553,9 @@ async def test_l2_fetch_failure_blocks_builds_but_releases_still_run():
     build_id = await _seed_l2_failed("0/0/1", "ACTIVE", va)
     release_id = await _seed_l2_failed("0/0/2", "RELEASED", va)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        with patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(side_effect=TransientUpstreamError("cabling down")),
-        ):
-            result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        reader = up.reader.replace(fork_intents=always(TransientUpstreamError("cabling down")))
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=reader)
 
     assert ("add_to_vlan", "0/0/1") not in calls
     assert ("remove_from_vlan", "0/0/2") in calls
@@ -583,8 +576,8 @@ async def test_superseded_settlement_undefines_provably_defined_vlan():
     await _seed_l2_failed("0/0/1", "RELEASED", va1)
     await _seed_l2_active("0/0/1", va2, reservation_id=OTHER_RES)
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert result["results"][0]["outcome"] == "superseded"
     actions = [a for a, _ in calls]
     assert "delete_vlan" in actions, "the freed allocation's provable definition is undefined"
@@ -616,8 +609,8 @@ async def test_reattempt_l2_rows_skips_id_deleted_before_refresh():
         await s.commit()
 
     execute_fn, calls = _recorder()
-    with _patches(execute_fn):
-        outcomes = await _reattempt_l2_rows(rows, _db_session_factory())
+    with _patches(execute_fn) as up:
+        outcomes = await _reattempt_l2_rows(rows, _db_session_factory(), ctx=up.reader.fresh())
 
     assert outcomes == [], "a row missing on refresh contributes no outcome, not an error"
     # Issue #817 changed this deliberately: the per-row drive claim is a
@@ -679,10 +672,10 @@ async def test_a_retry_join_that_loses_its_allocation_writes_only_the_row_it_loa
     claims = WiringRowClaims()
     execute_fn, calls = _recorder()
     with (
-        _patches(execute_fn),
+        _patches(execute_fn) as up,
         _release_at_record_time(va, release_row="0/0/1" if row_released_meanwhile else None),
     ):
-        await _reattempt_l2_rows(rows, _db_session_factory(), claims=claims)
+        await _reattempt_l2_rows(rows, _db_session_factory(), claims=claims, ctx=up.reader.fresh())
 
     assert ("add_to_vlan", "0/0/1") in calls
     async with TestSessionLocal() as s:
@@ -745,9 +738,9 @@ async def test_a_failed_join_on_a_released_allocation_is_re_resolved_before_its_
         "0/0/1", "ACTIVE", released, attempts=1, err=JOIN_LOST_ALLOCATION_RELEASED
     )
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
+    with _patches(execute_fn) as up:
         with patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)):
-            result = await reattempt_reservation(RES_ID, _db_session_factory())
+            result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     async with TestSessionLocal() as s:
         fresh = (
@@ -777,8 +770,8 @@ async def test_a_stale_failed_join_on_a_released_allocation_is_removed_from_its_
         "0/0/1", "ACTIVE", released, attempts=1, err=JOIN_LOST_ALLOCATION_RELEASED
     )
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn, fork_wires=[]):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, fork_wires=[]) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     parked = await _l2_row(rid)
     assert (parked.status, parked.intended, parked.last_error) == (
         "FAILED",
@@ -787,8 +780,8 @@ async def test_a_stale_failed_join_on_a_released_allocation_is_removed_from_its_
     )
     assert calls == []
 
-    with _patches(execute_fn, fork_wires=[]):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn, fork_wires=[]) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert [c for c in calls if c[0] in ("add_to_vlan", "remove_from_vlan")] == [
         ("remove_from_vlan", "0/0/1", released_vlan)
     ]
@@ -993,8 +986,8 @@ async def test_a_lost_join_on_a_reservation_frozen_meanwhile_is_left_for_removal
     assert (row.status, row.intended, row.vlan_assignment_id) == ("FAILED", "RELEASED", va)
 
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 100)]
     (row,) = await _own_rows()
     assert (row.status, row.vlan_assignment_id) == ("RELEASED", va)
@@ -1024,8 +1017,8 @@ async def test_a_lost_retry_join_is_undone_and_its_failed_undo_stays_owed(undo_o
     execute_fn, calls = _vlan_recorder() if undo_ok else _vlan_recorder_failing("remove_from_vlan")
     async with TestSessionLocal() as s:
         rows = [await s.get(L2PortAssignment, rid)]
-    with _patches(execute_fn), _release_at_record_time(va):
-        await _reattempt_l2_rows(rows, _db_session_factory())
+    with _patches(execute_fn) as up, _release_at_record_time(va):
+        await _reattempt_l2_rows(rows, _db_session_factory(), ctx=up.reader.fresh())
 
     assert _membership_ops(calls) == [
         ("add_to_vlan", "0/0/1", 100),
@@ -1054,8 +1047,8 @@ async def test_an_owed_removal_converges_remove_then_re_allocate_then_add():
 
     # Tick 1: the removal fails.
     execute_fn, calls = _vlan_recorder_failing("remove_from_vlan")
-    with _patches(execute_fn):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
     row = await _l2_row(rid)
     assert (row.intended, row.last_error, row.vlan_assignment_id) == (
@@ -1066,8 +1059,8 @@ async def test_an_owed_removal_converges_remove_then_re_allocate_then_add():
 
     # Tick 2: the removal succeeds; the row is a pending join, still on the old number.
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
     row = await _l2_row(rid)
     assert (row.status, row.intended, row.last_error, row.attempts) == (
@@ -1081,10 +1074,10 @@ async def test_an_owed_removal_converges_remove_then_re_allocate_then_add():
     # Tick 3: re-allocated, then added on the new number.
     execute_fn, calls = _vlan_recorder()
     with (
-        _patches(execute_fn),
+        _patches(execute_fn) as up,
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     async with TestSessionLocal() as s:
         fresh = (
             await s.execute(select(VlanAssignment).where(VlanAssignment.status == "ACTIVE"))
@@ -1098,15 +1091,15 @@ async def test_a_reconcile_add_for_a_port_that_owes_a_removal_is_not_driven():
     """The apply drives no add, no define, and no build write for such a port: the row
     stays on the old number, owing the removal."""
     from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
-    from app.services.nats_consumer import _apply_l2_memberships, _FetchContext
+    from app.services.nats_consumer import _apply_l2_memberships
 
     released, _ = await _seed_released_alloc()
     rid = await _owed_row(released)
     fresh = await _seed_alloc(vlan_id=300)
     add = {"switch_device_id": SW_L2, "port": "0/0/1", "vlan_assignment_id": fresh, "vlan_id": 300}
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
-        await _apply_l2_memberships(RES_ID, [], [add], _FetchContext(None), _db_session_factory())
+    with _patches(execute_fn) as up:
+        await _apply_l2_memberships(RES_ID, [], [add], up.reader.fresh(), _db_session_factory())
     assert calls == []
     row = await _l2_row(rid)
     assert (row.intended, row.last_error, row.vlan_assignment_id) == (
@@ -1149,14 +1142,14 @@ async def test_the_flip_and_the_failure_writes_keep_a_row_on_the_number_it_owes_
 
 
 async def test_the_teardown_removes_a_port_that_owes_a_removal():
-    from app.services.nats_consumer import _FetchContext, _teardown_from_ledgers
+    from app.services.nats_consumer import _teardown_from_ledgers
 
     released, released_vlan = await _seed_released_alloc()
     rid = await _owed_row(released)
     await _seed_state(frozen=True)
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
-        await _teardown_from_ledgers(RES_ID, _FetchContext(None), _db_session_factory())
+    with _patches(execute_fn) as up:
+        await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
     assert (await _l2_row(rid)).status == "RELEASED"
 
@@ -1224,8 +1217,8 @@ async def test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_
         foreign_before = await _l2_row(foreign)
 
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
 
     if reason == "plain":
         superseded = holder.startswith("same_port") and not holder.endswith("failed_membership")
@@ -1357,8 +1350,10 @@ async def test_a_cancelled_undo_records_the_removal_as_owed_and_stays_cancelled(
             rows = [await s.get(L2PortAssignment, rid)]
 
         async def _retry():
-            with _patches(execute_fn), _release_at_record_time(va), interrupt:
-                await _reattempt_l2_rows(rows, _db_session_factory(), claims=WiringRowClaims())
+            with _patches(execute_fn) as up, _release_at_record_time(va), interrupt:
+                await _reattempt_l2_rows(
+                    rows, _db_session_factory(), claims=WiringRowClaims(), ctx=up.reader.fresh()
+                )
 
         work = _retry()
 
@@ -1490,16 +1485,16 @@ async def test_a_failed_undo_written_by_key_takes_a_concurrent_active_row_and_co
     )
 
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 100)]
 
     execute_fn, calls = _vlan_recorder()
     with (
-        _patches(execute_fn),
+        _patches(execute_fn) as up,
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("add_to_vlan", "0/0/1", 300)]
     (row,) = await _own_rows()
     assert (row.id, row.status, row.vlan_assignment_id) == (b_row, "ACTIVE", fresh)
@@ -1639,7 +1634,7 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
         )
 
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
+    with _patches(execute_fn) as up:
         if planned_from == "reconcile":
             async with TestSessionLocal() as s:
                 await _apply_one_vlan_action(
@@ -1657,7 +1652,9 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
                     n1,
                 )
         else:
-            await _reattempt_l2_rows([loaded], _db_session_factory(), claims=WiringRowClaims())
+            await _reattempt_l2_rows(
+                [loaded], _db_session_factory(), claims=WiringRowClaims(), ctx=up.reader.fresh()
+            )
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 1402)]
     row = await _l2_row(rid)
     assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
@@ -1672,8 +1669,8 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
         (await s.get(L2PortAssignment, rid)).claimed_until = None
         await s.commit()
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 2222)]
     row = await _l2_row(rid)
     assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
@@ -1774,7 +1771,6 @@ async def test_a_settlement_with_no_driver_call_spares_a_row_moved_onto_a_real_n
     from app.services import nats_consumer
     from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL, record_l2_failed
     from app.services.nats_consumer import (
-        _FetchContext,
         _reconcile_l2_memberships,
         _teardown_from_ledgers,
     )
@@ -1820,22 +1816,23 @@ async def test_a_settlement_with_no_driver_call_spares_a_row_moved_onto_a_real_n
 
     execute_fn, calls = _vlan_recorder()
     with (
-        _patches(execute_fn, fork_wires=[]),
+        _patches(execute_fn, fork_wires=[]) as up,
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ):
         if site == "retry":
             async with TestSessionLocal() as s:
                 rows = [await s.get(L2PortAssignment, rid)]
-            with patch("app.services.nats_consumer._fetch_fork_intended_wires", new=_no_intent):
-                await _reattempt_l2_rows(rows, _db_session_factory())
+            await _reattempt_l2_rows(
+                rows, _db_session_factory(), ctx=up.reader.replace(fork_intents=_no_intent)
+            )
         else:
             with patch("app.services.nats_consumer._vlan_ids_for", new=_vlan_ids_for):
                 if site == "reconcile":
                     await _reconcile_l2_memberships(
-                        RES_ID, [], _FetchContext(None), _db_session_factory()
+                        RES_ID, [], up.reader.fresh(), _db_session_factory()
                     )
                 else:
-                    await _teardown_from_ledgers(RES_ID, _FetchContext(None), _db_session_factory())
+                    await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
     assert _membership_ops(calls) == []
     row = await _l2_row(rid)
     expected = {
@@ -1874,8 +1871,8 @@ async def test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_stil
     caplog.set_level(logging.WARNING, logger="app.services.l2_membership_service")
 
     execute_fn, calls = _vlan_recorder_failing("remove_from_vlan")
-    with _patches(execute_fn):
-        await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
     row = await _l2_row(rid)
     assert (row.status, row.intended, row.last_error) == ("FAILED", "RELEASED", err)
@@ -1885,8 +1882,8 @@ async def test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_stil
     assert len(lines) == 1 and "boom" not in lines[0].getMessage()
 
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn):
-        result = await reattempt_reservation(RES_ID, _db_session_factory())
+    with _patches(execute_fn) as up:
+        result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
     assert result["results"][0]["outcome"] != "superseded"
 

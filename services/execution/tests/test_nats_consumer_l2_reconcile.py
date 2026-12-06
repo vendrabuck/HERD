@@ -20,7 +20,6 @@ from app.services.nats_consumer import (
     WIRING_UNRESOLVABLE_REASON,
     _apply_l2_memberships,
     _derive_l2_memberships,
-    _FetchContext,
     handle_wiring_changed,
 )
 from sqlalchemy import delete, select
@@ -40,6 +39,7 @@ from tests._driver_audit import (
     read_runs,
     run_input_params,
 )
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -142,19 +142,16 @@ def _l2_recorder(fail=None):
     return execute_fn, calls
 
 
-def _patches(execute_fn, fork_wires, device_fetch=_device_fetch, template=TEMPLATE_DATA):
+def _reader(fork_wires, device_fetch=_device_fetch, template=TEMPLATE_DATA):
+    return StubUpstreamReader(
+        devices=device_fetch, templates=always(template), fork_intents=always(fork_wires)
+    )
+
+
+def _patches(execute_fn):
     return [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=template)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=fork_wires),
-        ),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ]
 
@@ -165,11 +162,12 @@ async def _reconcile(fork_wires, fork_version=1, execute_fn=None, calls=None, **
     from contextlib import ExitStack
 
     with ExitStack() as stack:
-        for p in _patches(execute_fn, fork_wires, **patch_kwargs):
+        for p in _patches(execute_fn):
             stack.enter_context(p)
         await handle_wiring_changed(
             {"reservation_id": RES_ID, "fork_version": fork_version},
             _db_session_factory(),
+            reader=_reader(fork_wires, **patch_kwargs),
         )
     return calls
 
@@ -188,31 +186,22 @@ async def _active_memberships():
 
 
 async def test_derive_dut_to_l2_joins_switch_port():
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l2_memberships([_wire(DUT1, "eth0", SW_L2, "0/0/1")], ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    m = await _derive_l2_memberships([_wire(DUT1, "eth0", SW_L2, "0/0/1")], ctx)
     assert m == {(SW_L2, "0/0/1")}
 
 
 async def test_derive_l2_to_l2_trunk_contributes_nothing():
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l2_memberships([_wire(SW_L2, "0/0/9", SW_L2_B, "0/0/9")], ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    m = await _derive_l2_memberships([_wire(SW_L2, "0/0/9", SW_L2_B, "0/0/9")], ctx)
     assert m == set(), "an inter-switch trunk is assumed provisioned, no membership"
 
 
 async def test_derive_through_l1_joins_only_l2_side():
     """DUT - L1 - L2: two hops; only the L2-side terminal port joins."""
     wires = [_wire(DUT1, "eth0", SW_L1, "1/0/1"), _wire(SW_L1, "1/0/2", SW_L2, "0/0/1")]
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l2_memberships(wires, ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    m = await _derive_l2_memberships(wires, ctx)
     assert m == {(SW_L2, "0/0/1")}
 
 
@@ -220,11 +209,8 @@ async def test_derive_dedups_shared_membership():
     """Two hops implying the same (switch, port) collapse to one membership; the full
     reconcile diffs the SET, so releasing one hop cannot remove a still-implied member."""
     wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1"), _wire(DUT2, "eth1", SW_L2, "0/0/1")]
-    ctx = _FetchContext(None)
-    with patch(
-        "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-    ):
-        m = await _derive_l2_memberships(wires, ctx)
+    ctx = StubUpstreamReader(devices=_device_fetch)
+    m = await _derive_l2_memberships(wires, ctx)
     assert m == {(SW_L2, "0/0/1")}
 
 
@@ -345,7 +331,7 @@ async def _reconcile_with_fabric(fork_wires, fabric_fetch, res_id=RES_ID, fork_v
     from contextlib import ExitStack
 
     execute_fn, calls = _l2_recorder()
-    patches = _patches(execute_fn, fork_wires)[:-1] + [
+    patches = _patches(execute_fn)[:-1] + [
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(side_effect=fabric_fetch))
     ]
     with ExitStack() as stack:
@@ -354,6 +340,7 @@ async def _reconcile_with_fabric(fork_wires, fabric_fetch, res_id=RES_ID, fork_v
         await handle_wiring_changed(
             {"reservation_id": res_id, "fork_version": fork_version},
             _db_session_factory(),
+            reader=_reader(fork_wires),
         )
     return calls
 
@@ -423,7 +410,7 @@ async def test_allocation_fails_closed_when_fabric_lookup_fails():
             return resp
 
     execute_fn, calls = _l2_recorder()
-    patches = _patches(execute_fn, [_wire(DUT1, "eth0", SW_L2, "0/0/1")])[:-1] + [
+    patches = _patches(execute_fn)[:-1] + [
         patch("app.services.vlan_service.httpx.AsyncClient", new=lambda *a, **kw: _Cabling503())
     ]
     with ExitStack() as stack:
@@ -431,7 +418,9 @@ async def test_allocation_fails_closed_when_fabric_lookup_fails():
             stack.enter_context(p)
         with pytest.raises(TransientUpstreamError, match="upstream 503"):
             await handle_wiring_changed(
-                {"reservation_id": RES_ID, "fork_version": 1}, _db_session_factory()
+                {"reservation_id": RES_ID, "fork_version": 1},
+                _db_session_factory(),
+                reader=_reader([_wire(DUT1, "eth0", SW_L2, "0/0/1")]),
             )
 
     assert [c for c in calls if c[0] in ("add_to_vlan", "create_vlan")] == []
@@ -648,18 +637,8 @@ async def test_apply_l2_memberships_switch_not_found_parks_adds_and_removes_fail
         return None if str(device_id) == gone_switch else DEVICES.get(str(device_id))
 
     execute_fn, calls = _l2_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=device_fetch, templates=always(TEMPLATE_DATA))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):
@@ -707,17 +686,8 @@ async def test_reconcile_template_not_found_parks_add_failed():
 
     execute_fn, calls = _l2_recorder()
     patches = [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=None)),
-        patch("app.services.wiring.upstream._fetch_template", new=AsyncMock(return_value=None)),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=[_wire(DUT1, "eth0", SW_L2, "0/0/1")]),
-        ),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ]
     with ExitStack() as stack:
@@ -726,6 +696,7 @@ async def test_reconcile_template_not_found_parks_add_failed():
         await handle_wiring_changed(
             {"reservation_id": RES_ID, "fork_version": 1},
             _db_session_factory(),
+            reader=_reader([_wire(DUT1, "eth0", SW_L2, "0/0/1")], template=None),
         )
 
     assert calls == [], "a missing template must never be driven"
@@ -748,24 +719,10 @@ async def test_reconcile_driver_load_raises_parks_add_failed_no_driver_call():
     execute_fn, calls = _l2_recorder()
     patches = [
         patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
-        patch(
             "app.services.driver_loader.load_driver",
             new=AsyncMock(side_effect=DriverPackageError("package corrupt")),
         ),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=[_wire(DUT1, "eth0", SW_L2, "0/0/1")]),
-        ),
         patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ]
     with ExitStack() as stack:
@@ -774,6 +731,7 @@ async def test_reconcile_driver_load_raises_parks_add_failed_no_driver_call():
         await handle_wiring_changed(
             {"reservation_id": RES_ID, "fork_version": 1},
             _db_session_factory(),
+            reader=_reader([_wire(DUT1, "eth0", SW_L2, "0/0/1")], template=TEMPLATE_DATA),
         )
 
     assert calls == [], "a driver that cannot load must never be driven"
@@ -833,22 +791,8 @@ async def test_reconcile_no_allocation_for_fabric_parks_add_failed_no_driver_cal
 
     execute_fn, calls = _l2_recorder()
     patches = [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=[_wire(DUT1, "eth0", SW_L2, "0/0/1")]),
-        ),
         patch(
             "app.services.nats_consumer._resolve_add_allocations",
             new=AsyncMock(return_value={}),
@@ -860,6 +804,7 @@ async def test_reconcile_no_allocation_for_fabric_parks_add_failed_no_driver_cal
         await handle_wiring_changed(
             {"reservation_id": RES_ID, "fork_version": 1},
             _db_session_factory(),
+            reader=_reader([_wire(DUT1, "eth0", SW_L2, "0/0/1")], template=TEMPLATE_DATA),
         )
 
     assert calls == [], "an unresolved allocation must never be driven"
@@ -912,18 +857,8 @@ async def test_apply_l2_memberships_add_already_active_is_skipped_no_driver_call
         await s.commit()
 
     execute_fn, calls = _l2_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch, templates=always(TEMPLATE_DATA))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):
@@ -989,18 +924,8 @@ async def test_apply_l2_memberships_remove_not_live_is_skipped_no_driver_call():
         await s.commit()
 
     execute_fn, calls = _l2_recorder()
-    ctx = _FetchContext(None)
+    ctx = StubUpstreamReader(devices=_device_fetch, templates=always(TEMPLATE_DATA))
     with (
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=_device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
-        patch(
-            "app.services.wiring.upstream._fetch_template",
-            new=AsyncMock(return_value=TEMPLATE_DATA),
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ):

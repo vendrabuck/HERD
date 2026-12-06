@@ -66,10 +66,12 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
-from app.services.nats_consumer import _FetchContext, _release_reservation_orphaned_allocations
+from app.services.nats_consumer import _release_reservation_orphaned_allocations
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from tests._upstream_stub import StubUpstreamReader, always
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -198,32 +200,16 @@ class _Harness:
     async def _fetch_fabric(self, device_id):
         return self._fabrics[str(device_id)]
 
+    def reader(self):
+        """A new stub reader for this harness's switches, template, and fork wires."""
+        return StubUpstreamReader(
+            devices=self._fetch_device,
+            templates=always({"id": "tmpl-live", "name": "T", "sections": []}),
+            fork_intents=self._fetch_wires,
+        )
+
     def patches(self, release=None):
         stack = ExitStack()
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_device",
-                new=AsyncMock(side_effect=self._fetch_device),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_fork_intended_wires",
-                new=AsyncMock(side_effect=self._fetch_wires),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.nats_consumer._fetch_template",
-                new=AsyncMock(return_value={"id": "tmpl-live", "name": "T", "sections": []}),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "app.services.wiring.upstream._fetch_template",
-                new=AsyncMock(return_value={"id": "tmpl-live", "name": "T", "sections": []}),
-            )
-        )
         stack.enter_context(
             patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d"))
         )
@@ -383,7 +369,7 @@ def _lost_race_records(caplog):
 
 
 async def _check(h: _Harness, get_db):
-    await _release_reservation_orphaned_allocations(str(h.reservation), _FetchContext(None), get_db)
+    await _release_reservation_orphaned_allocations(str(h.reservation), h.reader(), get_db)
 
 
 @pytest.mark.parametrize("join", ["failed_nil", "failed_real", "active"])
@@ -679,7 +665,7 @@ async def test_a_first_join_in_flight_loses_to_the_check_and_is_undone(session_f
                         str(h.reservation),
                         [],
                         [add],
-                        _FetchContext(None),
+                        h.reader(),
                         _session_ctx(async_sessionmaker(replica_1, expire_on_commit=False)),
                     )
                 )
@@ -793,6 +779,7 @@ async def test_a_retried_nil_join_whose_port_a_save_removes_loses_to_the_check(s
                     reattempt_reservation(
                         h.reservation,
                         _session_ctx(async_sessionmaker(retry_engine, expire_on_commit=False)),
+                        reader=h.reader(),
                     )
                 )
                 assert await asyncio.to_thread(h.blocked.wait, COORDINATION_TIMEOUT)
@@ -801,7 +788,7 @@ async def test_a_retried_nil_join_whose_port_a_save_removes_loses_to_the_check(s
                 await _reconcile_l2_memberships(
                     str(h.reservation),
                     [],
-                    _FetchContext(None),
+                    h.reader(),
                     _session_ctx(async_sessionmaker(save_engine, expire_on_commit=False)),
                 )
                 released = (await _allocation(session_factory, alloc.id)).status
@@ -849,7 +836,7 @@ async def test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight(sess
                     _reconcile_l2_memberships(
                         str(h.reservation),
                         list(h.wires),
-                        _FetchContext(None),
+                        h.reader(),
                         _session_ctx(async_sessionmaker(reconcile_engine, expire_on_commit=False)),
                     )
                 )
@@ -858,7 +845,7 @@ async def test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight(sess
                 await _freeze(session_factory, h.reservation)
                 await _teardown_from_ledgers(
                     str(h.reservation),
-                    _FetchContext(None),
+                    h.reader(),
                     _session_ctx(async_sessionmaker(teardown_engine, expire_on_commit=False)),
                 )
                 released = (await _allocation(session_factory, alloc.id)).status
@@ -886,7 +873,9 @@ async def test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight(sess
         h.block = None
         h.calls.clear()
         with h.patches():
-            await reattempt_reservation(h.reservation, _session_ctx(session_factory))
+            await reattempt_reservation(
+                h.reservation, _session_ctx(session_factory), reader=h.reader()
+            )
         assert h.actions() == ["remove_from_vlan"]
         assert [c[2] for c in h.calls if c[0] == "remove_from_vlan"] == [alloc.vlan_id]
         (row,) = await _own_memberships(session_factory, h)
@@ -949,14 +938,14 @@ async def test_a_live_reservation_keeps_another_allocation_while_its_row_owes_a_
         async def _retry():
             async with session_factory() as s:
                 rows = [await s.get(L2PortAssignment, row_id)]
-            await _reattempt_l2_rows(rows, _session_ctx(session_factory))
+            await _reattempt_l2_rows(rows, _session_ctx(session_factory), ctx=h.reader())
             await _hide_failed(session_factory, h)
 
         with h.patches():
             await _reconcile_l2_memberships(
                 str(h.reservation),
                 list(h.wires),
-                _FetchContext(None),
+                h.reader(),
                 _session_ctx(session_factory),
             )
             assert h.calls == [], "no add for a port that owes, and no delete_vlan of N'"

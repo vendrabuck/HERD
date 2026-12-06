@@ -337,3 +337,78 @@ class Driver:
     )
     assert run.error == "driver process exited 0 with an answer that is not JSON"
     await assert_text_stored_nowhere(TestSessionLocal, text="FOREIGN")
+
+
+# --- the recorded class name, through the run path (CFG-SBX-7) ---
+
+# Every refused name below holds this text, so a scan for it covers every form.
+_NAME_MARK = "NAMEMARK"
+
+
+def _raising_a_class_named(name: str) -> str:
+    """A driver whose method raises an exception class whose `__name__` is `name`."""
+    return f"""
+import json
+
+_NAME = json.loads({json.dumps(name)!r})
+
+
+class _Named(type):
+    @property
+    def __name__(cls):
+        return _NAME
+
+
+class _Raised(Exception, metaclass=_Named):
+    pass
+
+
+class Driver:
+    def __init__(self, context):
+        pass
+
+    def login(self):
+        raise _Raised("message-MSGMARK")
+"""
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        _NAME_MARK + "E" * (129 - len(_NAME_MARK)),
+        _NAME_MARK + " Space",
+        _NAME_MARK + "\nLine",
+        _NAME_MARK + "\x00Nul",
+        "<b>" + _NAME_MARK + "</b>",
+        _NAME_MARK + "é",
+        _NAME_MARK + "\ud800",
+    ],
+    ids=["129_characters", "space", "newline", "nul", "markup", "non_ascii", "lone_surrogate"],
+)
+async def test_a_class_name_not_recorded_is_stored_and_logged_nowhere(monkeypatch, caplog, name):
+    """A run whose driver raised a class the sandbox does not record is FAILED with
+    the fixed error and no output, and nothing of the name is in any row or any
+    log record."""
+    with caplog.at_level(logging.DEBUG):
+        run = await _run(monkeypatch, _raising_a_class_named(name), "login")
+    assert (run.status, run.error, run.output) == (
+        "FAILED",
+        "driver raised an exception whose class name is not recorded",
+        None,
+    )
+    await assert_text_stored_nowhere(TestSessionLocal, text=_NAME_MARK)
+    for record in caplog.records:
+        assert _NAME_MARK not in record.getMessage()
+        assert all(_NAME_MARK not in str(value) for value in vars(record).values())
+
+
+async def test_the_longest_class_name_recorded_is_stored_and_logged(monkeypatch, caplog):
+    """The counterpart: a 128-character class name is the run's error and the
+    service's one log line for the raise, so the scans above read real records."""
+    name = _NAME_MARK + "E" * (128 - len(_NAME_MARK))
+    with caplog.at_level(logging.ERROR, logger="app.services.execution_service"):
+        run = await _run(monkeypatch, _raising_a_class_named(name), "login")
+    assert (run.status, run.error, run.output) == ("FAILED", f"driver raised {name}", None)
+    assert [r.getMessage() for r in caplog.records if _NAME_MARK in r.getMessage()] == [
+        f"Driver call raised {name} on run {run.id}: message-MSGMARK"
+    ]

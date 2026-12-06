@@ -3,19 +3,23 @@
 The errors that classify an inventory, cabling, reservations, or secrets answer
 (TransientUpstreamError NAKs the message, PermanentEventError dead-letters it), the
 one internal GET helper and its status judges, the inventory, cabling, hypervisor, and
-secret fetchers, ForkIntent, and the per-event _FetchContext with its release-pass view
-_ReleasePassReads. Moved here unchanged from `app.services.nats_consumer`, which
-re-exports every name for one release.
+secret fetchers, ForkIntent, the UpstreamReader every layer reads through with its
+release-pass view _ReleasePassReads, and open_reader, which the entry points open a
+reader with. Moved here from `app.services.nats_consumer`, which re-exports the moved
+names for one release; the reader was the private _FetchContext until step 1b.
 
-A test that stands in for one of these functions patches it where the calling code
-looks it up: here for a read through _FetchContext (its get_device, get_template, and
-get_latest_config call _fetch_device, _fetch_template, and _fetch_latest_config from
-this module), and on nats_consumer for a call nats_consumer makes itself.
-`tests/unit/test_patch_targets_are_live.py` refuses a patch on a module that only
-re-exports the name.
+The dynamic-instance and wiring layers call no fetcher: they read through the
+UpstreamReader they were given (the event corroboration check in nats_consumer still
+calls _get_internal itself), so a test hands the code it calls a stub reader
+(tests/_upstream_stub.py) instead of patching a fetcher. A test that pins a fetcher
+itself, or the reader's own memoization, patches the fetcher here, where
+UpstreamReader's read_* methods look it up. `tests/unit/test_patch_targets_are_live.py`
+refuses a patch on a module that only re-exports the name.
 """
 
 import asyncio
+import contextlib
+import copy
 
 import httpx
 
@@ -394,29 +398,40 @@ async def _fetch_fork_intended_wires(reservation_id: str, client=None) -> ForkIn
         return ForkIntent(wires, l3_routes)
 
 
-class _FetchContext:
-    """Per-event fetch context: one shared httpx client plus memoization caches.
+class UpstreamReader:
+    """The reads one reservation event, or one layer's pass of a retry, makes of
+    inventory, cabling, and the secrets service (issue #137; public since issue #1341
+    step 1b, before that the private _FetchContext).
 
-    Created once per reservation lifecycle event (issue #137) so the layered
-    wiring reconcile and terminal teardown passes reuse a single connection pool
-    and never re-fetch the same switch device or the same latest-config twice.
-    This is a performance critical optimization: dense topologies resolve many
-    hops to a handful of switches, and without memoization each switch would be
-    fetched N times. The caches map:
-      - device_cache: device_id -> device dict | None
-      - config_cache: device_id -> latest config version dict | None
+    Every layer that reads upstream state (the dynamic-instance create and teardown,
+    the L1, L2, and L3 applies and reconciles, the retry channels' reattempts, and the
+    ledger teardown) receives one as a parameter from its caller and reads through
+    it; only the entry points open one, through open_reader. A test hands an entry
+    point or a layer its own reader (tests/_upstream_stub.py) instead of patching the
+    module a read is written in.
 
-    A None entry in device_cache or config_cache is a real cached "not found"
-    (404), so a missing far end or config is classified at most once per
-    event. The client is owned by the caller (handle_reservation_event); these
-    helpers never close it.
+    The read_* methods are the one seam where the reader sends a request: each call
+    is one read through the fetcher of this module (_fetch_device, _fetch_template,
+    _fetch_latest_config, _fetch_hypervisor, _fetch_secret_value,
+    _fetch_fork_intended_wires) over the reader's client, and that fetcher decides
+    what each answer means (a record, None, or TransientUpstreamError); nothing is
+    remembered. The get_* methods memoize on top of read_device, read_latest_config,
+    and read_template: dense topologies resolve many hops to a handful of switches,
+    and without memoization each switch would be read once per hop. The caches map:
+      - device_cache: device_id to device dict | None
+      - config_cache: device_id to latest config version dict | None
+      - template_cache: template_id to template dict | None
+
+    A None entry in a cache is a real cached "not found" (404), so a missing far end,
+    config, or template is classified at most once per reader. The client is owned by
+    whoever opened it (open_reader); the reader never closes it.
 
     A read that raises is NOT remembered here: the next read of that record requests
-    it again. The context outlives a single decision (in the retry tick one context
-    serves every reservation of a layer and the release of superseded rows), and a
-    failure remembered across those would turn one reservation's retryable blip into
-    another allocation's permanent skip. The one place that remembers failures is a
-    release pass, through its own _ReleasePassReads view (issue #1358).
+    it again. A reader outlives a single decision (in the retry tick one reader serves
+    every reservation of a layer and the release of superseded rows), and a failure
+    remembered across those would turn one reservation's retryable blip into another
+    allocation's permanent skip. The one place that remembers failures is a release
+    pass, through its own _ReleasePassReads view (issue #1358).
     """
 
     def __init__(self, client):
@@ -429,45 +444,102 @@ class _FetchContext:
     def client(self):
         return self._client
 
-    async def _read_once(self, key: str, cache: dict, fetch) -> dict | None:
-        """Return cache[key], fetching it until a read answers (a 404 included)."""
+    def fresh(self) -> "UpstreamReader":
+        """A reader of the same class over the same client with empty caches.
+
+        Every other attribute is shared with this reader (a shallow copy), so a test's
+        stub keeps its tables and its record of reads. open_reader gives each pass of
+        an entry point one of these when the entry point's caller supplied a reader.
+        """
+        other = copy.copy(self)
+        other._device_cache = {}
+        other._config_cache = {}
+        other._template_cache = {}
+        return other
+
+    async def _read_once(self, key: str, cache: dict, read) -> dict | None:
+        """Return cache[key], reading it until a read answers (a 404 included)."""
         if key not in cache:
-            cache[key] = await fetch(key, self._client)
+            cache[key] = await read(key)
         return cache[key]
 
     async def get_device(self, device_id: str) -> dict | None:
-        """Return a far-end device, classifying it at most once per event."""
-        return await self._read_once(device_id, self._device_cache, _fetch_device)
+        """Return a far-end device, classifying it at most once per reader."""
+        return await self._read_once(device_id, self._device_cache, self.read_device)
 
     async def get_latest_config(self, device_id: str) -> dict | None:
-        """Return a device's latest config version, fetching at most once per event."""
-        return await self._read_once(device_id, self._config_cache, _fetch_latest_config)
+        """Return a device's latest config version, reading it at most once per reader."""
+        return await self._read_once(device_id, self._config_cache, self.read_latest_config)
 
     async def get_template(self, template_id: str) -> dict | None:
-        """Return a switch template, fetching it at most once per event."""
-        return await self._read_once(template_id, self._template_cache, _fetch_template)
+        """Return a switch template, reading it at most once per reader."""
+        return await self._read_once(template_id, self._template_cache, self.read_template)
+
+    async def read_device(self, device_id: str) -> dict | None:
+        """One read of a device (_fetch_device), not remembered."""
+        return await _fetch_device(device_id, self._client)
+
+    async def read_template(self, template_id: str) -> dict | None:
+        """One read of a template (_fetch_template), not remembered."""
+        return await _fetch_template(template_id, self._client)
+
+    async def read_latest_config(self, device_id: str) -> dict | None:
+        """One read of a device's latest config version (_fetch_latest_config)."""
+        return await _fetch_latest_config(device_id, self._client)
+
+    async def read_hypervisor(self, hypervisor_id: str) -> dict | None:
+        """One read of a hypervisor's internal record (_fetch_hypervisor)."""
+        return await _fetch_hypervisor(hypervisor_id, self._client)
+
+    async def read_secret_value(self, secret_id: str) -> dict | None:
+        """One read of a secret's data mapping (_fetch_secret_value)."""
+        return await _fetch_secret_value(secret_id, self._client)
+
+    async def read_fork_intent(self, reservation_id: str) -> ForkIntent:
+        """One read of a reservation fork's intended wiring (_fetch_fork_intended_wires)."""
+        return await _fetch_fork_intended_wires(reservation_id, self._client)
+
+
+@contextlib.asynccontextmanager
+async def open_reader(reader: UpstreamReader | None = None):
+    """Open the UpstreamReader for one event, or for one layer's pass of a retry.
+
+    With no reader, opens one httpx client for the block, yields a new UpstreamReader
+    over it, and closes the client when the block ends, also when the block raises.
+    Before issue #1341 step 1b each event handler opened its client inline, and each
+    retry pass opened its own partway through the pass; an entry point of the retry
+    service now opens one around a layer's whole pass. With a reader (the entry
+    point's caller supplied one), yields reader.fresh(), a reader of the same class
+    over the same client with empty caches, and closes nothing, so each pass memoizes
+    on its own either way.
+    """
+    if reader is not None:
+        yield reader.fresh()
+        return
+    async with httpx.AsyncClient() as client:
+        yield UpstreamReader(client)
 
 
 class _ReleasePassReads:
-    """One allocation release pass's view of a _FetchContext (issue #1358).
+    """One allocation release pass's view of an UpstreamReader (issue #1358).
 
     _release_orphaned_allocations builds a new one on every call. Reads go through
-    the context, so the context's caches of answered reads are shared, but this view
+    the reader, so the reader's caches of answered reads are shared, but this view
     keeps its OWN map of reads that raised TransientUpstreamError, empty when the pass
     starts. Within the pass a remembered switch or template read is not requested
     again: the later read raises a new error of the same class with the same
     arguments, chained to the first, so an inventory outage costs one read timeout per
     switch per pass instead of one per allocation on that switch.
 
-    The map is never written to the context and never read from it, so a failure from
+    The map is never written to the reader and never read from it, so a failure from
     outside the pass (an apply's read, another reservation's read in the same retry
     tick) is never consulted here, and none is carried to the next pass, even one
-    that shares the same context object. In a release pass a skipped delete_vlan is
+    that shares the same reader object. In a release pass a skipped delete_vlan is
     never re-driven (WIRE-VLAN-12), so a remembered failure must not outlive the pass
     that saw it. Any other exception is not remembered.
     """
 
-    def __init__(self, ctx: _FetchContext):
+    def __init__(self, ctx: UpstreamReader):
         self._ctx = ctx
         self._failed: dict[tuple[str, str], TransientUpstreamError] = {}
 

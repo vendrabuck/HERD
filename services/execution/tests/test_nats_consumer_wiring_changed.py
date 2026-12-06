@@ -39,6 +39,7 @@ from tests._driver_audit import (
     read_runs,
     run_input_params,
 )
+from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -210,30 +211,19 @@ def _sandbox_recorder(fail_pairs=None, fail_actions=None):
     return execute_fn, calls
 
 
-def _patches(execute_fn, device_fetch, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA):
-    ps = [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch("app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=template)),
+def _patches(execute_fn):
+    return [
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
     ]
-    if fork_raises is not None:
-        ps.append(
-            patch(
-                "app.services.nats_consumer._fetch_fork_intended_wires",
-                new=AsyncMock(side_effect=fork_raises),
-            )
-        )
-    else:
-        ps.append(
-            patch(
-                "app.services.nats_consumer._fetch_fork_intended_wires",
-                new=AsyncMock(return_value=fork_wires or []),
-            )
-        )
-    return ps
+
+
+def _reader(device_fetch, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA):
+    return StubUpstreamReader(
+        devices=device_fetch,
+        templates=always(template),
+        fork_intents=fork_raises if fork_raises is not None else always(fork_wires or []),
+    )
 
 
 async def _seed_state(last_applied=None, frozen=False):
@@ -294,13 +284,14 @@ async def _run(
     event, execute_fn, device_fetch=None, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA
 ):
     device_fetch = device_fetch or _device_lookup()
-    ps = _patches(
-        execute_fn, device_fetch, fork_wires=fork_wires, fork_raises=fork_raises, template=template
+    reader = _reader(
+        device_fetch, fork_wires=fork_wires, fork_raises=fork_raises, template=template
     )
+    ps = _patches(execute_fn)
     for p in ps:
         p.start()
     try:
-        await handle_reservation_event(event, _db_session_factory())
+        await handle_reservation_event(event, _db_session_factory(), reader=reader)
     finally:
         for p in reversed(ps):
             p.stop()
@@ -1016,28 +1007,23 @@ async def test_driver_load_raise_parks_pairs_failed_without_nak(
     execute_fn, calls = _sandbox_recorder()
     device_fetch = _device_lookup()
 
+    reader = StubUpstreamReader(
+        devices=device_fetch, templates=always(TEMPLATE_DATA), fork_intents=always([])
+    )
     ps = [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
         patch(
             "app.services.driver_loader.load_driver",
             new=AsyncMock(side_effect=load_exc),
         ),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.nats_consumer._fetch_fork_intended_wires",
-            new=AsyncMock(return_value=[]),
-        ),
     ]
     for p in ps:
         p.start()
     try:
         # Should not raise (a load failure is a per-switch failure, not an upstream NAK).
-        await handle_reservation_event(_event(1, released=[], built=PAIR_12), _db_session_factory())
+        await handle_reservation_event(
+            _event(1, released=[], built=PAIR_12), _db_session_factory(), reader=reader
+        )
     finally:
         for p in reversed(ps):
             p.stop()
@@ -1142,11 +1128,13 @@ async def test_inventory_auth_error_on_switch_read_raises_and_pins_nothing(resou
                 new=AsyncMock(return_value="/tmp/driver"),
             ),
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-            patch(
-                "app.services.nats_consumer._fetch_fork_intended_wires",
-                new=AsyncMock(return_value=PAIR_12),
-            ),
         ]
+
+    def run_reader():
+        # The REAL device and template reads, over a client on the transport.
+        return StubUpstreamReader(
+            fork_intents=always(PAIR_12), client=real_client(transport=transport)
+        )
 
     execute_fn, calls = _sandbox_recorder()
     ps = run_patches(execute_fn)
@@ -1155,7 +1143,7 @@ async def test_inventory_auth_error_on_switch_read_raises_and_pins_nothing(resou
     try:
         with pytest.raises(TransientUpstreamError) as exc_info:
             await handle_reservation_event(
-                _event(1, released=[], built=PAIR_12), _db_session_factory()
+                _event(1, released=[], built=PAIR_12), _db_session_factory(), reader=run_reader()
             )
     finally:
         for p in reversed(ps):
@@ -1176,7 +1164,9 @@ async def test_inventory_auth_error_on_switch_read_raises_and_pins_nothing(resou
     for p in ps:
         p.start()
     try:
-        await handle_reservation_event(_event(1, released=[], built=PAIR_12), _db_session_factory())
+        await handle_reservation_event(
+            _event(1, released=[], built=PAIR_12), _db_session_factory(), reader=run_reader()
+        )
     finally:
         for p in reversed(ps):
             p.stop()
@@ -1259,33 +1249,18 @@ async def test_fork_fetch_403_naks_heal_and_preserves_wiring():
     GET answers 403 raises (NAK), fires no driver action, leaves the ACTIVE ledger rows
     untouched, and does not stamp the version, so the heal re-stages after the token is
     fixed (issue #460: the pre-fix behavior tore down all live wiring and stamped)."""
-    import app.services.nats_consumer as nc
-
     await _seed_state(last_applied=0)
     await _seed_active("0/0/1", "0/0/2")
     execute_fn, calls = _sandbox_recorder()
     device_fetch = _device_lookup()
-
-    class _StubAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return _StubClient(403)
-
-        async def __aexit__(self, *args):
-            return False
+    # The REAL fork read, over a client whose every GET answers 403.
+    reader = StubUpstreamReader(
+        devices=device_fetch, templates=always(TEMPLATE_DATA), client=_StubClient(403)
+    )
 
     ps = [
-        patch(
-            "app.services.wiring.upstream._fetch_device", new=AsyncMock(side_effect=device_fetch)
-        ),
-        patch(
-            "app.services.nats_consumer._fetch_template", new=AsyncMock(return_value=TEMPLATE_DATA)
-        ),
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch.object(nc.httpx, "AsyncClient", _StubAsyncClient),
     ]
     for p in ps:
         p.start()
@@ -1293,7 +1268,7 @@ async def test_fork_fetch_403_naks_heal_and_preserves_wiring():
         with pytest.raises(TransientUpstreamError):
             # Delta-less heal: always the full-reconcile path, whose first fetch is the fork.
             await handle_reservation_event(
-                _event(5, released=None, built=None), _db_session_factory()
+                _event(5, released=None, built=None), _db_session_factory(), reader=reader
             )
     finally:
         for p in reversed(ps):
