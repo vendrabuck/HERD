@@ -19,11 +19,10 @@ from app.models import Secret
 from app.services.keyring import bootstrap_keyring
 from herd_common.column_text import (
     ENCRYPTED_OR_HASHED,
-    NUL_TEXT_MESSAGE,
-    NUL_TEXT_TYPE,
     OWN_RULE,
     TEXT_COLUMN,
     classification_problems,
+    nul_text_refusal,
     request_text_fields,
 )
 from httpx import ASGITransport, AsyncClient
@@ -92,11 +91,6 @@ async def client(session_factory):
     app.dependency_overrides.clear()
 
 
-def _nul_items(resp) -> list[tuple]:
-    assert resp.status_code == 422, resp.text
-    return [(e["type"], tuple(e["loc"]), e["msg"]) for e in resp.json()["detail"]]
-
-
 NUL_TEXT = ["\x00", "a\x00", "\x00a"]
 
 
@@ -114,7 +108,7 @@ async def test_a_create_with_a_nul_in_its_description_is_a_422_and_stores_nothin
         json={"name": "pve-root", "type": "password", "data": {"p": "x"}, "description": text},
         headers=_admin(),
     )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ("body", "description"), NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "description"))
     assert await _rows(session_factory) == []
 
 
@@ -133,7 +127,7 @@ async def test_an_internal_create_with_a_nul_in_its_description_is_a_422_and_sto
         },
         headers=TOKEN,
     )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ("body", "description"), NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "description"))
     assert await _rows(session_factory) == []
 
 
@@ -150,7 +144,7 @@ async def test_an_update_with_a_nul_in_its_description_is_a_422_and_changes_noth
     resp = await client.put(
         f"/secrets/{created.json()['id']}", json={"description": text}, headers=_admin()
     )
-    assert _nul_items(resp) == [(NUL_TEXT_TYPE, ("body", "description"), NUL_TEXT_MESSAGE)]
+    assert (resp.status_code, resp.json()) == (422, nul_text_refusal("body", "description"))
     async with session_factory() as session:
         descriptions = (await session.execute(select(Secret.description))).scalars().all()
         assert descriptions == ["kept"]

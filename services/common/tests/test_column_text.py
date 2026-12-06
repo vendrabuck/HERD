@@ -23,6 +23,7 @@ from herd_common.column_text import (
     ColumnText,
     TextField,
     classification_problems,
+    nul_text_refusal,
     refuse_nul,
     refuse_nul_deep,
     request_text_fields,
@@ -62,6 +63,18 @@ def test_a_string_with_no_nul_passes_unchanged(text):
 def test_the_wording_is_cablings_since_topo_shape_9():
     assert NUL_TEXT_TYPE == "text_holds_nul"
     assert NUL_TEXT_MESSAGE == "Value holds a NUL character, which no database column takes"
+
+
+def test_the_refusal_body_is_one_item_of_exactly_type_loc_and_msg():
+    assert nul_text_refusal("body", "items", 0, "name") == {
+        "detail": [
+            {
+                "type": "text_holds_nul",
+                "loc": ["body", "items", 0, "name"],
+                "msg": "Value holds a NUL character, which no database column takes",
+            }
+        ]
+    }
 
 
 @pytest.mark.parametrize(

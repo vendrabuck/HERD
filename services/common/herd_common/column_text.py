@@ -28,7 +28,8 @@ path parameters, through every dependency, and returns each string leaf, with wh
 one of these refusals guards it; each service's `test_request_text_nul.py` holds the
 classification of its leaves as data and fails, through `classification_problems`, on
 a leaf it does not list and on a leaf of a class that must refuse that no refusal
-guards (docs/specs/CONVENTIONS.md, shared helpers).
+guards (docs/specs/CONVENTIONS.md, shared helpers). Those tests compare the body of a
+refused request with `nul_text_refusal(*loc)`.
 """
 
 from __future__ import annotations
@@ -70,6 +71,13 @@ def refuse_nul(value: str) -> str:
     if "\x00" in value:
         raise PydanticCustomError(NUL_TEXT_TYPE, NUL_TEXT_MESSAGE)
     return value
+
+
+def nul_text_refusal(*loc: str | int) -> dict[str, Any]:
+    """The body of the 422 a NUL refusal at `loc` answers, through the ONE validation
+    handler (each item exactly `{type, loc, msg}`): what a test compares a response's
+    JSON with."""
+    return {"detail": [{"type": NUL_TEXT_TYPE, "loc": list(loc), "msg": NUL_TEXT_MESSAGE}]}
 
 
 def _holds_nul(value: Any) -> bool:
