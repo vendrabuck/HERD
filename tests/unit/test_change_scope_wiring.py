@@ -40,12 +40,17 @@ What it pins:
   same command in both modes.
 - The release gate's per-suite bound (`$(SUITE_BOUND)`, in front of the command of
   test-root, coverage-restarter, coverage-ai-mock, and each coverage-<svc>) adds
-  nothing outside the gate. `make -n` is run from the repository root with MAKEFLAGS,
-  MFLAGS, GNUMAKEFLAGS, MAKELEVEL, MAKEFILES, MAKEOVERRIDES, SUITE_SECONDS, and
-  GATE_SUITE_SECONDS removed from the environment, once as is and once with
-  `CI=true` and `GITHUB_ACTIONS=true`; each time `make -n test-root` must print
-  exactly `uv run pytest tests/unit/ -v`, `make -n coverage-parallel` (with and
-  without `COV_XML=1`, as CI's backend job runs it) exactly the sixteen commands the
+  nothing outside the gate. `make -n` is run from the repository root with every
+  variable the Makefile expands (`$(NAME)` or `${NAME}`, so COV_XML, COV_HTML,
+  SUITE_SECONDS, and GATE_SUITE_SECONDS among them) and MAKEFLAGS, MFLAGS,
+  GNUMAKEFLAGS, MAKELEVEL, MAKEFILES, and MAKEOVERRIDES removed from the environment
+  this suite inherits (in CI it runs under `make ... COV_XML=1`, which exports
+  COV_XML to it), then three environments added: none, CI's (`CI=true`,
+  `GITHUB_ACTIONS=true`, `COV_XML=1`), and a gate suite's (`COV_HTML=0`,
+  `SUITE_SECONDS=1800`, `GATE_SUITE_SECONDS=1800`). Every run names `COV_XML` and
+  `COV_HTML` on make's command line. Each time `make -n test-root` must print
+  exactly `uv run pytest tests/unit/ -v`, `make -n coverage-parallel` (with
+  `COV_XML=` and with `COV_XML=1`, as CI's backend job runs it) exactly the sixteen commands the
   targets ran before the bound existed, in make's order (the services read from the
   Makefile's `SERVICES`), and `make -n coverage` and `make -n test` must start with
   the commands of their bounded prerequisites and name `run_bounded` nowhere. The
@@ -129,8 +134,9 @@ Limits:
   `SUITE_SECONDS` text scan is the one check that reads every file under `.github/`).
 - The bound pins see what make prints in the two environments named, not every
   environment: a definition whose name is built at run time (say from
-  `$(addprefix ...)`), which the line scan cannot see, and which is conditioned on a
-  variable other than CI and GITHUB_ACTIONS, would be missed. A SUITE_SECONDS that
+  `$(addprefix ...)`), which the line scan cannot see, and which is conditioned on an
+  environment variable the Makefile never names as `$(NAME)` other than CI and
+  GITHUB_ACTIONS, would be missed. A SUITE_SECONDS that
   arrives in an exported MAKEFLAGS has make's command line as its origin, as the
   gate's own sub-make passes it on, so it does bound the suites; the workflow scan
   covers CI's files, and a developer's shell is not read. The pins compare make's
@@ -645,28 +651,45 @@ def test_the_docs_only_step_runs_the_guards_coverage_parallel_runs():
 # `_gate-backend-coverage` sub-make) stands in front of the command of every suite
 # target. Outside the gate it must expand to nothing, so each suite runs the command it
 # ran before the bound existed, byte for byte. These pins read what make itself prints
-# under `-n`, in a scrubbed environment (no make variables a parent make passes on, no
-# SUITE_SECONDS or GATE_SUITE_SECONDS), as a developer's shell and as CI's.
+# under `-n`. The environment make gets is controlled: every variable the Makefile
+# expands (`$(NAME)` or `${NAME}` anywhere in it, so COV_XML, COV_HTML, SUITE_SECONDS,
+# and GATE_SUITE_SECONDS among them) and every variable a parent make passes on is
+# removed from the test's own environment, which is not the same in CI (where this
+# suite runs under `make ... coverage-parallel COV_XML=1`, which exports COV_XML=1 to
+# it, and under the gate, which exports COV_HTML=0 and SUITE_SECONDS) as on a
+# developer's machine. Then each environment below is added, and each run names
+# COV_XML and COV_HTML on make's command line, the two variables that legitimately
+# change the coverage commands.
 SUITE_BOUND_LINE = (
     "SUITE_BOUND = $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),"
     "exec python3 -I $(CURDIR)/scripts/run_bounded.py --seconds $(SUITE_SECONDS) --name $@ -- ))"
 )
-_SCRUBBED = {
-    "MAKEFLAGS",
-    "MFLAGS",
-    "GNUMAKEFLAGS",
-    "MAKELEVEL",
-    "MAKEFILES",
-    "MAKEOVERRIDES",
-    "SUITE_SECONDS",
-    "GATE_SUITE_SECONDS",
+_PARENT_MAKE = {"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEFILES", "MAKEOVERRIDES"}
+# What a suite's process gets in each place: nothing of make's; CI's runner (the job
+# sets no `env:`; COV_XML=1 comes from its make command line); and a suite of the gate's
+# own phase (COV_HTML=0 and SUITE_SECONDS from the phase's sub-make, which make exports
+# to its recipes). Each exported value, a SUITE_SECONDS above all, must change nothing.
+ENVIRONMENTS = {
+    "developer": {},
+    "CI": {"CI": "true", "GITHUB_ACTIONS": "true", "COV_XML": "1"},
+    "gate suite": {"COV_HTML": "0", "SUITE_SECONDS": "1800", "GATE_SUITE_SECONDS": "1800"},
 }
-ENVIRONMENTS = {"developer": {}, "CI": {"CI": "true", "GITHUB_ACTIONS": "true"}}
+WITHOUT_XML = ("COV_XML=", "COV_HTML=1")
+WITH_XML = ("COV_XML=1", "COV_HTML=1")
+
+
+def make_variable_names(makefile: str) -> set[str]:
+    """Every name the Makefile expands as `$(NAME)` or `${NAME}` (a shell's `$${NAME}`
+    in a recipe is not make's)."""
+    return set(re.findall(r"(?<!\$)\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]", makefile))
 
 
 def make_dry_run(*args: str, extra: dict[str, str]) -> str:
-    """What `make -n ARGS` prints from the repository root in a scrubbed environment."""
-    env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED}
+    """What `make -n ARGS` prints from the repository root, with every variable the
+    Makefile expands and every variable of a parent make removed from the environment
+    and `extra` added."""
+    scrubbed = make_variable_names(MAKEFILE_PATH.read_text()) | _PARENT_MAKE
+    env = {k: v for k, v in os.environ.items() if k not in scrubbed}
     env.update(extra)
     done = subprocess.run(
         ["make", "--no-print-directory", "-C", str(REPO_ROOT), "-n", *args],
@@ -732,14 +755,19 @@ def test_every_suite_target_runs_its_own_command_with_nothing_in_front(where):
     # changes what make prints here.
     extra = ENVIRONMENTS[where]
     makefile = MAKEFILE_PATH.read_text()
+    # The recipes' own variables are among those the environment loses.
+    assert {"COV_XML", "COV_HTML", "SUITE_SECONDS", "CURDIR"} <= make_variable_names(makefile)
     html, xml = suite_commands(makefile, False), suite_commands(makefile, True)
-    assert make_dry_run("test-root", extra=extra) == "uv run pytest tests/unit/ -v\n"
-    assert make_dry_run("coverage-parallel", extra=extra) == "\n".join(html) + "\n"
-    assert make_dry_run("coverage-parallel", "COV_XML=1", extra=extra) == "\n".join(xml) + "\n"
-    printed = make_dry_run("coverage", extra=extra)
+    printed = make_dry_run("test-root", *WITHOUT_XML, extra=extra)
+    assert printed == "uv run pytest tests/unit/ -v\n"
+    printed = make_dry_run("coverage-parallel", *WITHOUT_XML, extra=extra)
+    assert printed == "\n".join(html) + "\n"
+    printed = make_dry_run("coverage-parallel", *WITH_XML, extra=extra)
+    assert printed == "\n".join(xml) + "\n"
+    printed = make_dry_run("coverage", *WITHOUT_XML, extra=extra)
     assert printed.startswith("\n".join(html[:3]) + "\n"), printed
     assert "run_bounded" not in printed
-    printed = make_dry_run("test", extra=extra)
+    printed = make_dry_run("test", *WITHOUT_XML, extra=extra)
     assert printed.startswith(html[0] + "\n"), printed
     assert "run_bounded" not in printed
 

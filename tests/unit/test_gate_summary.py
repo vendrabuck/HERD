@@ -4010,6 +4010,9 @@ def _phase_line() -> str:
     return lines[at + 1]
 
 
+_PHASE_VARIABLES = {"COV_XML", "COV_HTML", "SUITE_SECONDS", "GATE_SUITE_SECONDS", "GATE_JOBS"}
+
+
 class _GatePhase:
     """Real make running the gate's backend phase over the stub suites, under `shell`,
     with every suite allowed to start at once (GATE_JOBS=16), or running `target` of
@@ -4035,7 +4038,10 @@ class _GatePhase:
             path.chmod(0o755)
         outer = self.dir / "outer.mk"
         outer.write_text(f"everything:\n\t{_phase_line()}\n")
-        environ = dict(processes.env)
+        # The Makefile variables the phase's recipes read, which the pytest running this
+        # test inherits from the make above it (CI's `coverage-parallel COV_XML=1`, the
+        # gate's COV_HTML=0 and SUITE_SECONDS), are removed; a test sets what it needs.
+        environ = {k: v for k, v in processes.env.items() if k not in _PHASE_VARIABLES}
         environ.update(
             PATH=f"{bin_dir}{os.pathsep}{environ.get('PATH', '')}",
             STEP_DIR=str(self.dir),
