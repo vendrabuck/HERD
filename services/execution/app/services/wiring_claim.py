@@ -92,6 +92,7 @@ want "rows nobody else is driving", so they are the only ones that filter.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator, Iterable
@@ -255,8 +256,10 @@ def l3_pin_claim_budget(route_operations: int) -> timedelta:
     configures at most that many routes. Only a retry pass claims (the reconcile's own
     drives, deltas included, take no claim), and it drives a provision (the residue
     removals, then its route set) or a deprovision (the row's recorded routes); the
-    terminal teardown's park holds a pin for this budget of its recorded routes, a
-    deprovision too (`teardown_park_stamp`, issue #1814). So at
+    wiring_changed reconcile's stale park, made at the pin's own step, holds the pin
+    for this budget of its recorded routes, a deprovision too (`park_hold_stamp`,
+    issue #1823), while the terminal teardown holds it one switch's walk at a time
+    (`switch_walk_budget`, renewed by `ParkHolds.renew`). So at
     the defaults a retry provision that removes nothing holds its claim at most 1,530
     minutes (about 25.5 hours), and one that removes a residue of 1,000 routes and
     configures a disjoint 1,000 at most 3,057 minutes (about 51 hours). Removals are not
@@ -286,31 +289,87 @@ def unclaimed(model, now: datetime):
     return or_(model.claimed_until.is_(None), model.claimed_until <= now)
 
 
-def teardown_park_stamp(
+def switch_preparation_ms() -> int:
+    """The worst case, in whole milliseconds, of what a wiring apply does for one switch
+    before that switch's login (issue #1823): the switch read and the template read,
+    each bounded by `wiring.upstream.INTERNAL_READ_DEADLINE_SECONDS`, and the driver
+    load on a cache miss, whose download is bounded by
+    `driver_loader.DRIVER_DOWNLOAD_DEADLINE_SECONDS` and whose config-schema run is one
+    sandboxed driver action (counted as one action's worst case, `_worst_case_ms`, with
+    the untimed-overhead allowance, which also covers the extraction, the validation,
+    and the database reads around them)."""
+    from app.services.driver_loader import DRIVER_DOWNLOAD_DEADLINE_SECONDS
+    from app.services.wiring.upstream import INTERNAL_READ_DEADLINE_SECONDS
+
+    reads_ms = round(2 * INTERNAL_READ_DEADLINE_SECONDS * 1000)
+    download_ms = round(DRIVER_DOWNLOAD_DEADLINE_SECONDS * 1000)
+    return reads_ms + download_ms + _worst_case_ms(1, L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS)
+
+
+def switch_walk_budget(driver_actions: int) -> timedelta:
+    """The hold the terminal teardown keeps on the rows it parked and has not reached
+    yet, for one switch of its walk (issue #1823).
+
+    The teardown parks a layer's FAILED rows before any driver call of that layer
+    (WIRE-TEARDOWN-6: a row a dying pass never reaches is then left in a shape the
+    retry channels finish on a frozen reservation), and then drives the layer switch
+    by switch. A hold sized for one row's drive (`claim_budget`) could lapse before
+    the pass reaches a row on a late switch, and a hold sized for the whole layer
+    leaves every row held for that long when the process dies. So the hold covers one
+    switch at a time: the park's stamp is this budget for the layer's largest switch,
+    and at the start of every switch the apply renews the stamps of the rows on that
+    switch and the switches after it (`ParkHolds.renew`) to the renewal's time plus
+    this budget for that switch.
+
+    The budget is `driver_actions` driver actions (the switch's login, its removals
+    and builds, its logout, `_worst_case_ms` each, with the untimed-overhead
+    allowance `L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS`) plus two switch preparations
+    (`switch_preparation_ms`: this switch's reads and driver load, and the next
+    switch's, so the stamp still stands while the next switch is prepared and
+    renewed), rounded up to the next whole minute strictly after, and never shorter
+    than the one-row budget (`claim_budget()`). At the defaults one switch with one
+    row (three actions) is 13 minutes, one with 50 rows 88 minutes, and an L3 pin of
+    1,000 routes 1,539 minutes (about 25.7 hours).
+
+    What it costs: a process that dies mid-teardown leaves the rows it had not
+    reached held for at most this budget of the switch it died on, counted from that
+    switch's start (or the park's budget, when it died before its first switch), and
+    the retry tick takes them only after that (a pass that ends any other way clears
+    its holds at once, `ParkHolds.clear`). The bound holds as long as each action's
+    time outside its timers stays inside the allowance, the same condition
+    `l3_pin_claim_budget` states for a claim.
+    """
+    total_ms = (
+        _worst_case_ms(driver_actions, L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS)
+        + 2 * switch_preparation_ms()
+    )
+    return max(_next_whole_minute_after(total_ms), claim_budget())
+
+
+def park_hold_stamp(
     current: datetime | None, budget: timedelta, now: datetime | None = None
 ) -> datetime | None:
-    """The `claimed_until` a terminal teardown's park writes (issue #1814).
+    """The `claimed_until` a park writes for a pass that then drives the row's removal
+    itself, with no claim (issues #1814 and #1823).
 
-    The teardown parks a FAILED intended-ACTIVE row intended RELEASED and then drives
-    its removal itself, with no claim. A park that cleared the stamp left the row, for
-    that whole drive, matching the retry tick's due select and the claim's
-    compare-and-swap (status FAILED, unclaimed, release direction admitted), so the
-    tick could drive the same removal at the same time. So the park keeps the row
-    held: it answers now plus `budget` when the row is unclaimed (`current` null or
-    not after `now`, the `unclaimed` predicate). The teardown's release, or its
-    key-based failure write, clears the stamp as every such write does (WIRE-CLAIM-2).
+    The terminal teardown and the wiring_changed reconcile park a FAILED
+    intended-ACTIVE row intended RELEASED and then drive its removal themselves, with
+    no claim. A park that cleared the stamp left the row, for that whole drive,
+    matching the retry tick's due select and the claim's compare-and-swap (status
+    FAILED, unclaimed, release direction admitted), so the tick could drive the same
+    removal at the same time. So the park keeps the row held: it answers now plus
+    `budget` when the row is unclaimed (`current` null or not after `now`, the
+    `unclaimed` predicate). The pass's release, or its key-based failure write, clears
+    the stamp as every such write does (WIRE-CLAIM-2).
 
-    A row another pass holds a live claim on (`current` after `now`) answers None: the
-    park clears that claim, as every park did before #1814. Of the teardown's parks only
-    the L3 one can meet such a row (the L1 and L2 parks run inside `write_guard` with
-    an empty ledger, which admits only an unclaimed row), and only on a pin still
-    intended ACTIVE, which only a retry pass's claim holds (the L3 park leaves a pin
-    already intended RELEASED as it is); this keeps main's handling of a pin a retry
-    pass holds (WIRE-TEARDOWN-6, section 13 of the wiring specification).
+    A row another pass holds a live claim on (`current` after `now`) answers None.
+    The parks then clear that claim on a row still intended ACTIVE (a retry pass's
+    build claim, as every park did before #1814; the teardown's L1 and L2 parks never
+    meet one, since they run inside `write_guard` with an empty ledger), and leave a
+    row already intended RELEASED as it is (another pass is driving that removal).
 
-    The teardown that wrote a hold also clears it when it ends, whether it returned or
-    raised (`TeardownHolds`), so a hold outlives its teardown only when the process
-    died first.
+    The pass that wrote a hold also clears it when it ends, whether it returned or
+    raised (`ParkHolds`), so a hold outlives its pass only when the process died first.
 
     SQLite drops the time zone a Postgres `timestamptz` keeps; both are UTC here.
     """
@@ -323,29 +382,116 @@ def teardown_park_stamp(
     return now + budget
 
 
-class TeardownHolds:
-    """The holds one terminal teardown pass wrote, so the pass can clear them (#1814).
+class ParkHolds:
+    """The holds one pass's parks wrote, so the pass can clear them (#1814, #1823).
 
-    The teardown's parks (`park_stale_l1_build`, `park_stale_l2_build`,
-    `park_stale_route_build`, given this ledger as `hold`) leave each row they park
-    held (`teardown_park_stamp`) and `record` the row and the exact stamp after their
-    commit. The removal the teardown then drives clears the stamp when it records its
+    The passes that park a row and then drive its removal themselves, with no claim
+    (the terminal teardown and the wiring_changed reconcile), hand this ledger to the
+    parks (`park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build`, as
+    `hold`), which leave each row they park held (`park_hold_stamp`) and `record` the
+    row and the exact stamp after their commit. One ledger serves the whole pass, every
+    layer. The removal the pass then drives clears the stamp when it records its
     outcome, but a pass that ends early (an upstream read that raises and nacks the
     message, a cancellation) records no outcome for the rows it had not reached yet,
     and a release that matched nothing (another writer re-pointed the row) clears
-    nothing. `clear` is run when the pass ends for any reason, success included: each
-    recorded row whose `claimed_until` is still exactly the stamp this pass wrote is
-    set back to null, by one compare-and-swap UPDATE per row, so a stamp a later claim
-    wrote after this pass's hold was cleared or had expired is left as it is. A row
-    the pass no longer holds is never touched.
+    nothing. `clear` is run when the pass ends for any reason, success included
+    (`park_holds_cleared_at_end`): each recorded row whose `claimed_until` is still
+    exactly the stamp this pass wrote is set back to null, by one compare-and-swap
+    UPDATE per row, so a stamp a later claim wrote after this pass's hold was cleared
+    or had expired is left as it is. A row the pass no longer holds is never touched.
+
+    The terminal teardown also keeps its holds alive one switch at a time (`renew`,
+    issue #1823): each park records the row with its key (`key`, whose first element
+    is the row's switch id), and at the start of every switch the apply renews the
+    rows of that switch and the switches after it. A renewal is a compare-and-swap on
+    the stamp this pass last wrote, so it never extends or overwrites a stamp another
+    pass wrote; a row whose renewal matches nothing is no longer this pass's, is
+    dropped from `held`, and its key joins `lost`, which the apply reads at the row's
+    own step (`is_lost`) to drive and write nothing for it.
     """
 
     def __init__(self) -> None:
         self.held: list[tuple[type, uuid.UUID, datetime]] = []
+        self.keys: dict[tuple[type, uuid.UUID], tuple] = {}
+        self.lost: set[tuple[type, tuple]] = set()
 
-    def record(self, model, row_id: uuid.UUID, stamp: datetime) -> None:
-        """Remember a hold a park of this pass committed on `row_id`."""
+    def record(self, model, row_id: uuid.UUID, stamp: datetime, key: tuple | None = None) -> None:
+        """Remember a hold a park of this pass committed on `row_id`, with the row's
+        key as the apply keys its work (L1: switch id and canonical pair; L2: switch
+        id, port, and allocation id; L3: switch id and row id). A second record of the
+        same row replaces the first: only the latest stamp is this pass's."""
+        self.held = [entry for entry in self.held if (entry[0], entry[1]) != (model, row_id)]
         self.held.append((model, row_id, stamp))
+        if key is not None:
+            self.keys[(model, row_id)] = key
+
+    def is_lost(self, model, key: tuple) -> bool:
+        """True when a renewal found the row of `key` no longer held by this pass."""
+        return (model, key) in self.lost
+
+    async def renew(
+        self, get_db_session, model, switch_ids: Iterable[str], budget: timedelta
+    ) -> None:
+        """Renew the holds of `model`'s rows on `switch_ids` (issue #1823).
+
+        Called by the apply at the start of a switch with that switch and every switch
+        it has not started yet, so only rows the pass has not reached are renewed. Each
+        such row's `claimed_until` is set to now plus `budget` by one compare-and-swap
+        UPDATE on the stamp this pass last wrote for it, all in one transaction, and the
+        ledger takes the new stamp right after the commit, before the session closes (so
+        `clear` then matches it, even when closing the session raises). A row
+        whose UPDATE matches nothing (its hold expired and another pass claimed or
+        parked it, or a writer cleared or replaced the stamp) is no longer this pass's:
+        it is dropped from `held` and its key joins `lost`, and the apply drives and
+        writes nothing for it. A database error propagates (the pass then ends and its
+        clear runs); the ledger is left as it was, matching the rolled-back rows.
+        """
+        wanted = set(switch_ids)
+        targets = [
+            (row_id, stamp)
+            for entry_model, row_id, stamp in self.held
+            if entry_model is model
+            and (key := self.keys.get((model, row_id))) is not None
+            and key[0] in wanted
+        ]
+        if not targets:
+            return
+        renewed_to = datetime.now(timezone.utc) + budget
+        renewed: set[uuid.UUID] = set()
+        async with get_db_session() as db:
+            for row_id, stamp in targets:
+                result = await db.execute(
+                    update(model)
+                    .where(model.id == row_id, model.claimed_until == stamp)
+                    .values(claimed_until=renewed_to)
+                    .execution_options(synchronize_session=False)
+                )
+                if result.rowcount:
+                    renewed.add(row_id)
+            await db.commit()
+            # The ledger takes the committed stamps before the session's exit, which can
+            # still raise (a cancellation while the session closes): `clear` must match
+            # what the database now holds, or the rows stay held one switch's walk.
+            lost = {row_id for row_id, _stamp in targets} - renewed
+            self.held = [
+                (
+                    entry_model,
+                    row_id,
+                    renewed_to if entry_model is model and row_id in renewed else stamp,
+                )
+                for entry_model, row_id, stamp in self.held
+                if not (entry_model is model and row_id in lost)
+            ]
+            for row_id in lost:
+                self.lost.add((model, self.keys[(model, row_id)]))
+        for row_id in lost:
+            logger.info(
+                "wiring pass: row %s of %s is no longer held by this pass; not driving it "
+                "(issue #1823)",
+                row_id,
+                model.__tablename__,
+                extra={"action": "park_hold_renewal_lost"},
+            )
 
     async def clear(self, get_db_session) -> int:
         """Set each recorded row's `claimed_until` back to null where it is still this
@@ -353,8 +499,8 @@ class TeardownHolds:
 
         Never raises an Exception: the pass is ending, often with an exception of its
         own that must not be replaced, and a hold this cannot clear still expires by
-        time. A failure is logged once, with the action `teardown_hold_clear_failed`
-        and the class name only. A cancellation of the clear itself propagates.
+        time. A failure is logged once, with the action `park_hold_clear_failed` and
+        the class name only. A cancellation of the clear itself propagates.
         """
         if not self.held:
             return 0
@@ -372,17 +518,116 @@ class TeardownHolds:
                 await db.commit()
         except Exception as exc:
             logger.error(
-                "terminal teardown: could not clear the holds its parks wrote on %d wiring "
-                "rows (%s); each expires by time (issue #1814)",
+                "wiring pass: could not clear the holds its parks wrote on %d wiring "
+                "rows (%s); each expires by time (issues #1814, #1823)",
                 len(self.held),
                 type(exc).__name__,
                 extra={
-                    "action": "teardown_hold_clear_failed",
+                    "action": "park_hold_clear_failed",
                     "error_class": type(exc).__name__,
                 },
             )
             return 0
         return cleared
+
+
+@asynccontextmanager
+async def park_holds_cleared_at_end(get_db_session) -> AsyncIterator[ParkHolds]:
+    """One pass's `ParkHolds`, cleared when the pass ends (issues #1814, #1823).
+
+    Yields a fresh ledger for the body (the terminal teardown's three layers, or the
+    wiring_changed reconcile's three layers) and runs `ParkHolds.clear` when the body
+    returns, raises an Exception (an upstream failure that nacks the message), or is
+    cancelled; the exception or cancellation then goes on unchanged. GeneratorExit,
+    KeyboardInterrupt, and SystemExit run no clear (the coroutine is being closed or
+    the process is ending; nothing may be awaited), so their holds expire by time, as a
+    dead process's do.
+    """
+    holds = ParkHolds()
+    try:
+        yield holds
+    except (Exception, asyncio.CancelledError):
+        await holds.clear(get_db_session)
+        raise
+    await holds.clear(get_db_session)
+
+
+class RemovalParks:
+    """The rows one pass parks immediately before it drives their removal (#1823).
+
+    The wiring_changed reconcile's stale-build settlement (WIRE-STALE-1 to
+    WIRE-STALE-3) parks a FAILED intended-ACTIVE row whose intent is gone intended
+    RELEASED and then removes it itself, with no claim. Parked at the start of the pass,
+    the row was due for the retry tick (attempts 0, unclaimed, release direction) for
+    as long as the pass spent on the switches ahead of it. So the reconcile only
+    `plan`s the row here, keyed as the apply keys its work (L1: switch id and
+    canonical pair; L2: switch id, port, and allocation id; L3: switch id), and the
+    shared apply (`_apply_wiring_pairs`, `_apply_l2_memberships`, `_apply_l3_adjacency`)
+    calls `park` at the row's own step: on L1 and L2 right before the row's removal
+    gate on its switch (after the switch's login and any earlier removal on it; on an
+    undrivable switch or a failed login, right before the failure write), on L3 right
+    after the switch's driver load, before its login. The park writes the hold
+    (`park_hold_stamp`, one row's budget: `claim_budget()`, an L3 pin's
+    `l3_pin_claim_budget` of its routes) into the pass's `ParkHolds`, so the hold
+    starts at the row's own drive and lasts until its release or failure write, or
+    until the pass ends (the ledger's clear), or, when the process dies, one row's
+    budget.
+
+    `park` answers the row the apply then removes, or None when the row must not be
+    removed by this pass: it is gone or RELEASED, or it is already intended RELEASED
+    under another pass's live claim (L1 and L2), or FAILED and no longer intended
+    ACTIVE (L3). A row answered None is added to `declined`, and the apply drives
+    nothing and writes nothing for it. A row that has become ACTIVE since the
+    reconcile read it (a retry that read the intent before the save built it
+    meanwhile) is answered as it is, not parked and not held, and the apply removes it
+    through its ordinary release gate, as before #1823: no retry channel selects or
+    claims an ACTIVE row (both require FAILED), so it needs no hold. `park` is called
+    once per planned key.
+    """
+
+    def __init__(self, park, reason: str, holds: ParkHolds) -> None:
+        self._park = park
+        self.reason = reason
+        self.holds = holds
+        self.rows: dict = {}
+        self.declined: set = set()
+
+    def plan(self, key, row_id: uuid.UUID) -> None:
+        """Park `row_id` when the apply reaches `key`."""
+        self.rows[key] = row_id
+
+    def planned(self, key) -> bool:
+        return key in self.rows
+
+    async def park(self, db: AsyncSession, key):
+        """Park and hold the row planned for `key` in `db`; answer it, or None."""
+        row_id = self.rows.pop(key)
+        parked = await self._park(db, row_id, self.reason, hold=self.holds)
+        if parked is None or parked.status not in ("FAILED", "ACTIVE"):
+            self.declined.add(key)
+            return None
+        return parked
+
+
+async def park_planned(
+    parks: RemovalParks | None,
+    db: AsyncSession,
+    key,
+    *,
+    holds: ParkHolds | None = None,
+    model=None,
+) -> bool:
+    """The apply's step for one removal (#1823): True when it may go on, having parked
+    the row first if `parks` plans one for `key`; False when the planned park was
+    declined, or when `holds` (the terminal teardown's ledger) lost the row of `key`
+    to another pass at a renewal (`ParkHolds.is_lost`), so the apply drives and writes
+    nothing for it. True when nothing is planned or lost for `key` (every other
+    removal, and every caller that passes neither)."""
+    if holds is not None and holds.is_lost(model, key):
+        return False
+    if parks is None or not parks.planned(key):
+        return True
+    return await parks.park(db, key) is not None
 
 
 def direction_admits(model, intended: str):
@@ -516,10 +761,12 @@ class WiringRowClaims:
     intends, except a FAILED intended-ACTIVE row on a frozen reservation, which no
     retry drives (as on main).
 
-    The ordinary consumer path never constructs one of these and never claims or
-    checks a claim, so a reconcile can still write a row a retry pass holds (its
-    key-based failure write and its stale park clear `claimed_until`); see
-    `claim_write_clauses` for exactly what is and is not covered.
+    The ordinary consumer path never constructs one of these and never claims, so a
+    reconcile can still write a row a retry pass holds (its key-based failure write
+    clears `claimed_until`, and so does its stale park of a row still intended ACTIVE
+    under a retry pass's build claim; a stale park of a row another pass holds in the
+    release direction writes nothing, issue #1823); see `claim_write_clauses` for
+    exactly what is and is not covered.
     """
 
     def __init__(self, budget: timedelta | None = None) -> None:

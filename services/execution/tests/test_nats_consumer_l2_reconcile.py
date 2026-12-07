@@ -556,49 +556,6 @@ async def test_reconcile_settles_stale_failed_join_through_remove():
     assert await _l2_rows("FAILED") == []
 
 
-async def test_the_reconciles_stale_park_leaves_the_row_unclaimed_while_it_removes():
-    """The full reconcile's stale park of a join (issue #491) clears the row's claim and
-    writes no hold, then drives remove_from_vlan with no claim. Inside that driver call
-    the row is FAILED intended RELEASED, attempts 0, unclaimed, and the retry tick's due
-    select answers it on this reservation, which is not frozen: the park-then-tick
-    window section 13 of the wiring specification lists as a known limit. Issue #1814
-    held only the terminal teardown's parks and deliberately left this one alone; a
-    change that holds the row through this park replaces this test."""
-    from contextlib import ExitStack
-
-    from app.services.l2_membership_service import due_failed_l2_rows
-    from app.services.nats_consumer import WIRING_STALE_BUILD_REASON
-
-    va = await _seed_alloc()
-    rid = await _seed_l2_failed("0/0/7", va)
-    observed: dict = {}
-
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
-        if action == "remove_from_vlan":
-            async with TestSessionLocal() as s:
-                row = await s.get(L2PortAssignment, rid)
-                observed["row"] = (
-                    row.status,
-                    row.intended,
-                    row.attempts,
-                    row.last_error,
-                    row.claimed_until,
-                )
-                observed["due"] = {r.id for r in await due_failed_l2_rows(s, 1000, 10)}
-                await s.rollback()
-        return True, 1, None, {"success": True, "output": {}, "error": None, "duration_ms": 1}
-
-    with ExitStack() as stack:
-        stack.enter_context(
-            patch("app.services.nats_consumer._run_driver_with_retry", side_effect=_driver)
-        )
-        await _reconcile([])
-
-    assert observed["row"] == ("FAILED", "RELEASED", 0, WIRING_STALE_BUILD_REASON, None)
-    assert rid in observed["due"], "the tick can select the row the reconcile is driving"
-    assert [r.id for r in await _l2_rows("RELEASED")] == [rid]
-
-
 async def test_reconcile_still_rebuilds_failed_join_that_is_still_intended():
     """The asymmetry pin (issue #491): the remove diff is widened with FAILED
     intended-ACTIVE rows, but the ADD diff keeps comparing intended against ACTIVE rows

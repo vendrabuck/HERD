@@ -10,7 +10,7 @@ backfill reconstruction (a pure, unit-testable helper).
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -20,12 +20,12 @@ from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.services._uuid_utils import as_uuid as _as_uuid
 from app.services.wiring_claim import (
-    TeardownHolds,
+    ParkHolds,
     WiringRowClaims,
     claim_budget,
     claim_write_clauses,
     direction_guarded_values,
-    teardown_park_stamp,
+    park_hold_stamp,
     unclaimed,
 )
 from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
@@ -977,7 +977,8 @@ async def park_stale_l1_build(
     assignment_id: uuid.UUID,
     reason: str,
     *,
-    hold: TeardownHolds | None = None,
+    hold: ParkHolds | None = None,
+    hold_budget: timedelta | None = None,
 ) -> L1ConnectionAssignment | None:
     """Flip a FAILED intended-ACTIVE row to intended RELEASED: its build intent is gone.
 
@@ -993,30 +994,64 @@ async def park_stale_l1_build(
     discipline; the widened reconcile release settles it on a later pass), RELEASED means
     it is already settled.
 
-    `hold` (issue #1814) is passed only by the terminal teardown, which drives the
-    row's disconnect itself right after this park, with no claim: the row is then left
-    held for one row's drive (`claimed_until` now plus `wiring_claim.claim_budget()`,
-    `wiring_claim.teardown_park_stamp`) instead of unclaimed, so neither the retry tick's
-    due select nor a claim takes it while the teardown drives it, and the stamp is
-    recorded in `hold` after the commit. The teardown's release or failure write clears
-    the stamp, and so does the teardown's `TeardownHolds.clear` when it ends before
-    either. Every other caller hands the row to the release channels and drops the
-    claim (issue #817).
+    `hold` (a `wiring_claim.ParkHolds`) is passed by the two passes that drive the
+    row's disconnect themselves right after this park, with no claim: the terminal
+    teardown (issue #1814) and the wiring_changed reconcile (issue #1823). The row is
+    then read under its lock (nothing on SQLite) and:
+
+      - a row still intended ACTIVE that no pass holds is parked and left held
+        (`claimed_until` now plus `hold_budget`, or one row's `claim_budget()` when
+        none is given, `wiring_claim.park_hold_stamp`), so neither the retry tick's due
+        select nor a claim takes it while the pass drives it; a row still intended
+        ACTIVE under a live claim (a retry pass's build claim) is parked with that
+        claim cleared and no hold, as before #1814;
+      - a FAILED row another writer moved into the release direction since the pass
+        read it keeps its direction, attempts, and reason, and is held the same way
+        when no pass holds it; under another pass's live claim it is left as it is and
+        None is answered, since that pass is driving the same removal;
+      - a row no longer FAILED is answered as it is after a commit that releases its
+        lock: the reconcile removes an ACTIVE one (a retry built it since the pass
+        read it) through its ordinary release gate, unheld, as before #1823, since no
+        retry channel selects or claims an ACTIVE row.
+
+    Each stamp is recorded in `hold` after the commit, with the row's key (switch id
+    and canonical pair), which the teardown's renewals use (`ParkHolds.renew`). The
+    pass's release or failure write clears the stamp, and so does `ParkHolds.clear`
+    when the pass ends before either. Every other caller (the retry channels' stale
+    park) passes no `hold`, re-parks any FAILED row, and drops the claim (issue #817).
     """
-    result = await db.execute(
-        select(L1ConnectionAssignment).where(L1ConnectionAssignment.id == assignment_id)
-    )
+    stmt = select(L1ConnectionAssignment).where(L1ConnectionAssignment.id == assignment_id)
+    if hold is not None:
+        # Locked, so a claim cannot land between the stamp's read and this write: the
+        # claim waits, then finds the row held.
+        stmt = stmt.with_for_update()
+    result = await db.execute(stmt)
     row = result.scalar_one_or_none()
     if row is None or row.status != "FAILED":
+        if hold is not None:
+            # Release the row lock now (a commit keeps the returned row loaded; a
+            # rollback would expire it): the caller may drive an ACTIVE row's removal
+            # next, for minutes, in this session.
+            await db.commit()
+        return row
+    budget = hold_budget if hold_budget is not None else claim_budget()
+    stamp = park_hold_stamp(row.claimed_until, budget) if hold is not None else None
+    key = (str(row.switch_device_id), *canonical_port_pair(row.port_a, row.port_b))
+    if hold is not None and row.intended != "ACTIVE":
+        if stamp is None:
+            await db.rollback()
+            return None
+        row.claimed_until = stamp
+        await db.commit()
+        hold.record(L1ConnectionAssignment, row.id, stamp, key)
         return row
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    stamp = teardown_park_stamp(row.claimed_until, claim_budget()) if hold is not None else None
     row.claimed_until = stamp
     await db.commit()
     if hold is not None and stamp is not None:
-        hold.record(L1ConnectionAssignment, row.id, stamp)
+        hold.record(L1ConnectionAssignment, row.id, stamp, key)
     logger.warning(
         "Build intent gone for L1 assignment %s (switch %s pair (%s, %s), reservation %s); "
         "parked FAILED intended RELEASED for the release-direction channels",
