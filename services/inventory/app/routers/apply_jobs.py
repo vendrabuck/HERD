@@ -32,7 +32,7 @@ from app.schemas.device_config import (
     ApplyJobsInternalSummary,
     PaginatedApplyJobs,
 )
-from app.services.db_refusal import FOREIGN_KEY_VIOLATION, sqlstate_of
+from app.services.db_refusal import FOREIGN_KEY_VIOLATION, read_committed, sqlstate_of
 from app.services.device_visibility import check_device_read_visibility
 from app.services.manage_guard import (
     _assert_driver_can_configure,
@@ -184,6 +184,20 @@ async def _commit_new_job(db: AsyncSession, gone: HTTPException) -> None:
         raise gone from exc
 
 
+async def _read_back_job(
+    db: AsyncSession, job_id: uuid.UUID, gone: HTTPException
+) -> DeviceConfigApplyJob:
+    """The job a schedule or a confirm just committed, read back (issue #1829). A job
+    goes with its device and its version (ON DELETE CASCADE; no route deletes a job or
+    a version on its own), so a job that is gone means another request deleted the
+    device after the commit: the answer is `gone`, the route's own not-found refusal,
+    the same one `_commit_new_job` answers for a device deleted before the commit."""
+    stored = await read_committed(db, DeviceConfigApplyJob, job_id)
+    if stored is None:
+        raise gone
+    return stored
+
+
 @router.post(
     "/devices/{device_id}/config-versions/{version_id}/schedule",
     response_model=ApplyJobResponse,
@@ -298,9 +312,9 @@ async def schedule_apply_job(
         author_name=payload.get("username", ""),
     )
     db.add(job)
-    await _commit_new_job(db, HTTPException(status_code=404, detail="Device not found"))
-    await db.refresh(job)
-    return ApplyJobResponse.model_validate(job)
+    gone = HTTPException(status_code=404, detail="Device not found")
+    await _commit_new_job(db, gone)
+    return ApplyJobResponse.model_validate(await _read_back_job(db, job.id, gone))
 
 
 @router.get(
@@ -457,9 +471,11 @@ async def confirm_dry_run_apply(
     )
     db.add(promoted)
     # The source job goes with its device (ON DELETE CASCADE), so a device deleted
-    # after the read above leaves no source: the answer is this route's own 404.
-    await _commit_new_job(db, HTTPException(status_code=404, detail="Apply job not found"))
-    await db.refresh(promoted)
+    # after the read above, or after the commit, leaves no source: the answer is this
+    # route's own 404.
+    gone = HTTPException(status_code=404, detail="Apply job not found")
+    await _commit_new_job(db, gone)
+    promoted = await _read_back_job(db, promoted.id, gone)
     logger.info(
         "apply_job_promoted_from_dry_run",
         extra={

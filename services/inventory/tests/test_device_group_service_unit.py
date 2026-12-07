@@ -171,12 +171,13 @@ async def test_update_device_group_duplicate_name():
 
 @pytest.mark.asyncio
 async def test_update_device_group_refusal_without_a_name_names_the_current_group():
-    """issue #1654: a refusal at commit for a body that does not name the group
-    names the group's current name, read before the commit (never 'None', and
-    never a read of the row the rollback expired)."""
+    """issue #1654: a name clash at commit (a unique violation, the only refusal
+    answered as one, issue #1829) for a body that does not name the group names the
+    group's current name, read before the commit (never 'None', and never a read of
+    the row the rollback expired)."""
     async with TestSessionLocal() as db:
         group = await create_device_group(db, "Lab1", "orig")
-        refusal = IntegrityError("UPDATE device_groups SET ...", {}, Exception("refused"))
+        refusal = IntegrityError("UPDATE device_groups SET ...", {}, _UniqueViolation("refused"))
         with patch.object(db, "commit", side_effect=refusal):
             with pytest.raises(HTTPException) as exc:
                 await update_device_group(db, group, DeviceGroupUpdate(description="new"))

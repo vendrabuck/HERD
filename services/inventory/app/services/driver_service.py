@@ -23,7 +23,12 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.driver_package import VALID_CONNECTION_TYPES, ConnectionType, DriverPackage
 from app.models.template import DeviceTemplate
-from app.services.db_refusal import FOREIGN_KEY_VIOLATION, read_committed, sqlstate_of
+from app.services.db_refusal import (
+    FOREIGN_KEY_VIOLATION,
+    UNIQUE_VIOLATION,
+    read_committed,
+    sqlstate_of,
+)
 from app.storage import delete_object, download_object, run_on_storage_thread, upload_object
 
 logger = logging.getLogger(__name__)
@@ -303,18 +308,26 @@ async def create_driver(
     db.add(package)
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
         try:
             await run_on_storage_thread(delete_object, storage_key)
         except Exception:
             pass
+        # Only a unique violation (SQLSTATE 23505) is a taken name; any other refusal
+        # propagates, its archive removed all the same (issue #1829).
+        if sqlstate_of(exc) != UNIQUE_VIOLATION:
+            raise
         raise HTTPException(
             status_code=409,
             detail=f"Driver with name '{name}' already exists",
-        )
-    await db.refresh(package)
-    return package
+        ) from exc
+    # Read back: another request may have deleted the package (and its archive) since
+    # the commit (issue #1829); the answer is then the unknown package's.
+    stored = await read_committed(db, DriverPackage, driver_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Driver package not found")
+    return stored
 
 
 async def _assert_templates_allow_connection_type(
@@ -391,12 +404,16 @@ async def update_driver(
     except StaleDataError:
         await db.rollback()
         raise HTTPException(status_code=404, detail="Driver package not found")
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
+        # Only a unique violation (SQLSTATE 23505) is a taken name; any other refusal
+        # propagates (issue #1829).
+        if sqlstate_of(exc) != UNIQUE_VIOLATION:
+            raise
         raise HTTPException(
             status_code=409,
             detail=f"Driver with name '{name}' already exists",
-        )
+        ) from exc
     stored = await read_committed(db, DriverPackage, driver_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Driver package not found")

@@ -184,8 +184,12 @@ async def create_hypervisor(
     except IntegrityError as exc:
         await db.rollback()
         raise _hypervisor_write_refused(exc, data.name) from exc
-    await db.refresh(hypervisor)
-    return hypervisor
+    # Read back: another request may have deleted the hypervisor since the commit
+    # (issue #1829); the answer is then the unknown hypervisor's.
+    stored = await read_committed(db, Hypervisor, hypervisor.id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Hypervisor not found")
+    return stored
 
 
 async def update_hypervisor(

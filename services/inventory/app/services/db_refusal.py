@@ -9,11 +9,17 @@ bulk importer's row reasons (INV-BULK-28), the device create and update answers
 and device config writes (``template_service._integrity_kind``), the template and
 hypervisor deletes (INV-TPL-19, INV-HYP-7), the driver delete (INV-DRV-13), the
 port writes (INV-PORT-3), the config version and apply job writes (CFG-VER-5,
-CFG-JOB-7, CFG-JOB-12), and the device group bulk add (INV-GRP-6, INV-GRP-7) all
-classify through ``sqlstate_of``. ``read_committed`` is the read-back after a commit
-that another request's delete can overtake: the device and port creates and the
-template, hypervisor, device, device group, driver, and port updates (INV-DEV-2,
-INV-PORT-3, INV-PORT-7, INV-TPL-15, INV-HYP-5, INV-DEV-8, INV-GRP-18, INV-DRV-10).
+CFG-JOB-7, CFG-JOB-12), the device group create, update, bulk add, and grant add
+(INV-GRP-2, INV-GRP-6, INV-GRP-7), the driver upload and update (INV-DRV-8), and the
+"No Pool" membership and startup seed (INV-DEV-4, INV-GRP-14) all classify through
+``sqlstate_of``. ``read_committed`` is the read-back after a commit that another
+request's delete can overtake: the device, dynamic instance, port, template,
+hypervisor, device group, driver, config version, and apply job creates, the
+template, hypervisor, device, device group, driver, and port updates, the internal
+status write, and the scheduler's claim (INV-DEV-2, INV-DEV-4, INV-DYN-6, INV-PORT-3,
+INV-PORT-7, INV-TPL-3, INV-TPL-15, INV-HYP-2, INV-HYP-5, INV-DEV-8, INV-GRP-2,
+INV-GRP-18, INV-DRV-8, INV-DRV-10, INV-STATUS-5, CFG-VER-5, CFG-JOB-7, CFG-JOB-12,
+CFG-STATE-2).
 """
 
 import uuid

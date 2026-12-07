@@ -112,9 +112,11 @@ in the same order (INV-STATUS-11).
   from the previous release: an upgrade recreates inventory before reservations, and a
   reservations of the previous release still sends this route, reading any 404 on an
   `AVAILABLE` write as a device already gone. It is to be removed in the release after
-  this one. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_status_internal`); `services/inventory/app/services/inventory_service.py` (`set_device_status`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update`, `test_internal_status_update_to_available`, `test_internal_status_update_to_maintenance`, `test_internal_status_update_nonexistent_device`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
+  this one. A device another request deleted after the write read it answers the same
+  404: the UPDATE then changes no row (SQLAlchemy's `StaleDataError`), or the read-back
+  after the commit (`db_refusal.read_committed`) finds none (issue #1829). \
+  Enforced in: `services/inventory/app/routers/devices.py` (`update_device_status_internal`); `services/inventory/app/services/inventory_service.py` (`set_device_status`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_status_update`, `test_internal_status_update_to_available`, `test_internal_status_update_to_maintenance`, `test_internal_status_update_nonexistent_device`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_around_its_internal_status_write_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_around_its_internal_status_write_answers_404`)
 - **INV-STATUS-6.** When `HERD_FAULT_INJECTION` is on (`1`, `true`, `yes`, or `on`) and
   the device's name contains `__herd_fault_status__`, `POST /devices/{id}/status`
   answers 503 and writes nothing, and so does a `POST /devices/status/batch` that lists
@@ -311,9 +313,12 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateCreate`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_default_type_device`, `test_create_template_with_type_port`); `services/inventory/tests/test_dynamic_templates.py` (`test_create_dynamic_template`)
 - **INV-TPL-3.** A template name is unique; a duplicate answers 409
-  `Template with name '<name>' already exists`. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`create_template`, `_integrity_http_error`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_duplicate_name`); `services/inventory/tests/test_template_integrity_errors.py` (`test_create_duplicate_name_still_409`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
+  `Template with name '<name>' already exists`. A template another request deleted
+  between the create's commit and its read-back (`db_refusal.read_committed`) answers
+  404 `Template not found`, never a 500 (issue #1829, a decision: the unknown
+  template's own refusal). \
+  Enforced in: `services/inventory/app/services/template_service.py` (`create_template`, `_integrity_http_error`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_duplicate_name`); `services/inventory/tests/test_template_integrity_errors.py` (`test_create_duplicate_name_still_409`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`)
 - **INV-TPL-4.** A template has at least one section, and every section name is
   non-blank. \
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`, `validate_name_not_empty`) \
@@ -625,9 +630,17 @@ deleted, and can be booked.
   `unknown`; the 422 names the template and asks for vendor and model. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_create_device_blocked_when_template_vendor_unknown`, `test_create_device_succeeds_when_template_identity_known`)
-- **INV-DEV-4.** A new device joins the `No Pool` device group, when that group exists. \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`); `services/inventory/app/services/device_group_service.py` (`add_device_to_no_pool`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_new_device_auto_assigned_to_no_pool`); `services/inventory/tests/test_device_group_service_unit.py` (`test_add_device_to_no_pool_no_group`)
+- **INV-DEV-4.** A new device joins the `No Pool` device group, when that group exists.
+  The membership is committed after the device, so the database can refuse it: a
+  unique violation (SQLSTATE 23505, the device already a member) or a foreign-key
+  refusal (23503: another request deleted the device, or the group, after the device's
+  commit), both through `db_refusal.sqlstate_of`, leaves the membership out; any other
+  refusal propagates, a 500. The create reads its device back after the membership
+  (`db_refusal.read_committed`), since a refused membership's rollback expires the
+  device the session held: a device gone answers 404 `Device not found`, never a 500
+  (issue #1829). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`, `_read_back_created_device`); `services/inventory/app/services/device_group_service.py` (`add_device_to_no_pool`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_new_device_auto_assigned_to_no_pool`); `services/inventory/tests/test_device_group_service_unit.py` (`test_add_device_to_no_pool_no_group`, `test_add_device_to_no_pool_duplicate`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_its_no_pool_membership_answers_404`, `test_a_device_create_joins_no_pool_and_answers_the_stored_row`, `test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one`, `test_a_unique_violation_keeps_its_documented_answer`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_its_no_pool_membership_answers_404`)
 - **INV-DEV-5.** Create records the caller's id and `username` claim as `created_by`
   and `created_by_name`, and leaves `modified_by` and `modified_by_name` null. \
   Enforced in: `services/inventory/app/routers/devices.py` (`create_new_device`); `services/inventory/app/services/inventory_service.py` (`create_device`) \
@@ -1162,9 +1175,13 @@ to one or more user groups; that grant is what lets a non-admin see a device.
 - **INV-GRP-2.** A group name is unique (409 `Device group '<name>' already exists`), and
   a description is at most 2000 characters. On an update the 409 names the name the
   body sent, or the group's current name when the body sends none (issue #1654: it
-  read `'None'`). \
-  Enforced in: `services/inventory/app/schemas/device_group.py` (`DeviceGroupCreate`); `services/inventory/app/services/device_group_service.py` (`create_device_group`, `update_device_group`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_create_device_group_duplicate_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_duplicate_name`, `test_update_device_group_refusal_without_a_name_names_the_current_group`); `services/inventory/tests/test_schema_bounds.py` (`test_device_group_description_over_cap_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
+  read `'None'`). Only a unique violation (SQLSTATE 23505, through
+  `db_refusal.sqlstate_of`) is that 409, on create and on update; any other refusal
+  propagates, a 500 (issue #1829). A group another request deleted between the
+  create's commit and its read-back (`db_refusal.read_committed`) answers 404 `Device
+  group not found`. \
+  Enforced in: `services/inventory/app/schemas/device_group.py` (`DeviceGroupCreate`); `services/inventory/app/services/device_group_service.py` (`create_device_group`, `update_device_group`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_create_device_group_duplicate_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_update_device_group_duplicate_name`, `test_update_device_group_refusal_without_a_name_names_the_current_group`); `services/inventory/tests/test_schema_bounds.py` (`test_device_group_description_over_cap_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one`, `test_a_unique_violation_keeps_its_documented_answer`, `test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`)
 - **INV-GRP-3.** Deleting a group removes its memberships and grants. \
   Enforced in: `services/inventory/app/models/device_group.py` (`DeviceGroup`); `services/inventory/app/services/device_group_service.py` (`delete_device_group`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_delete_device_group_cascades`)
@@ -1179,11 +1196,15 @@ to one or more user groups; that grant is what lets a non-admin see a device.
 - **INV-GRP-6.** A concurrent add of the same membership, or of the same grant, is
   recounted after the unique-constraint conflict instead of answering 500: `added` is
   the number of requested ids this group then holds, and `skipped` the rest of the
-  distinct requested ids. For a device add, only a unique violation (SQLSTATE 23505,
-  through `db_refusal.sqlstate_of`) is recounted; a foreign-key refusal is INV-GRP-7's,
-  and any other refusal propagates, a 500 (issue #1829). \
+  distinct requested ids. Only a unique violation (SQLSTATE 23505, through
+  `db_refusal.sqlstate_of`) is recounted, for a device add and for a grant. For a
+  device add a foreign-key refusal is INV-GRP-7's. A grant references only its group (a
+  user group id is not checked, INV-GRP-9), so for a grant a foreign-key refusal means
+  the group was deleted by another request after the route read it, refused at the
+  flush the next grant check makes or at the commit: nothing is added and the answer
+  is 404 `Device group not found`. Any other refusal propagates, a 500 (issue #1829). \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_add_devices`, `bulk_add_user_groups`) \
-  Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_devices_concurrent_duplicate_skips_gracefully`, `test_bulk_add_devices_recount_reads_only_this_group_and_the_requested_ids`, `test_bulk_add_user_groups_concurrent_duplicate_skips_gracefully`, `test_bulk_add_user_groups_recount_reads_only_this_group_and_the_requested_ids`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_bulk_add_refused_for_another_reason_propagates`)
+  Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_bulk_add_devices_concurrent_duplicate_skips_gracefully`, `test_bulk_add_devices_recount_reads_only_this_group_and_the_requested_ids`, `test_bulk_add_user_groups_concurrent_duplicate_skips_gracefully`, `test_bulk_add_user_groups_recount_reads_only_this_group_and_the_requested_ids`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_bulk_add_refused_for_another_reason_propagates`, `test_a_group_deleted_before_the_grant_add_writes_answers_404`, `test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one`, `test_a_unique_violation_keeps_its_documented_answer`)
 - **INV-GRP-7.** Every requested device id is resolved before anything is inserted. When
   any id names no device the request answers 422 `Devices not found: <ids>` (every
   unknown id, sorted, comma separated) and no device in that request is added: the
@@ -1223,9 +1244,12 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
   Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_hidden_device_404_matches_unknown_id_404`, `test_device_groups_for_device_non_admin_visible_returns_group_data`)
 - **INV-GRP-14.** The service creates the `No Pool` group at startup when no group has
-  that name. \
+  that name. Only a unique violation at its commit (SQLSTATE 23505, through
+  `db_refusal.sqlstate_of`: another replica's group committed first) is taken for the
+  group being there; any other refusal propagates and fails the startup (issue
+  #1829). \
   Enforced in: `services/inventory/app/main.py` (`_seed_no_pool`) \
-  Pinned by: `tests/e2e/test_device_groups.py` (`test_device_groups_list_shows_no_pool`)
+  Pinned by: `tests/e2e/test_device_groups.py` (`test_device_groups_list_shows_no_pool`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one`, `test_a_unique_violation_keeps_its_documented_answer`)
 - **INV-GRP-15.** A device left in no group, by a bulk remove or a group delete, is not
   put back into `No Pool`, and is then visible to admins only. \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_remove_devices`, `delete_device_group`) \
@@ -1359,12 +1383,16 @@ download, delete); routes under `/drivers`. The package format is in
   Enforced in: `services/inventory/app/services/driver_service.py` (`_parse_driver_metadata`, `_read_tar_metadata`, `_read_tar_member`, `_read_metadata_bytes`, `tar_ceiling_detail`, `MAX_DRIVER_METADATA_BYTES`, `create_driver`, `replace_driver_file`); `services/common/herd_common/bounded_tar.py` (`BoundedTarWalk`, `DRIVER_PACKAGE_CEILINGS`, `TarCeilings`, `TarCeilingError`, `ceiling_text`) \
   Pinned by: `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_persists_the_declared_capability_flags`, `test_parse_supports_dry_run_malformed_json_returns_false`, `test_parse_supports_dry_run_corrupt_zip_returns_false`, `test_parse_supports_dry_run_non_dict_metadata_returns_false`, `test_the_two_capability_flags_are_read_independently`); `services/inventory/tests/test_driver_archive_ceilings.py` (`test_a_package_past_a_ceiling_is_refused_on_upload_and_nothing_is_stored`, `test_a_package_past_a_ceiling_on_file_replace_leaves_the_stored_file`, `test_a_refused_package_is_read_no_further_than_its_ceiling`, `test_a_global_size_record_is_refused_at_upload`, `test_the_stream_ceiling_stops_the_read_at_100_mib`, `test_a_member_declaring_a_terabyte_is_refused_before_the_read_passes_over_it`, `test_a_package_at_every_ceiling_uploads_with_its_flags`, `test_one_entry_past_the_ceiling_is_refused_even_after_the_metadata`, `test_the_read_holds_one_member_at_a_time`, `test_the_last_entry_of_the_name_is_the_one_read`, `test_a_last_entry_over_the_bound_is_refused_after_a_small_one`, `test_a_link_named_driver_metadata_reads_as_no_metadata`, `test_a_link_named_driver_metadata_is_passed_over_by_a_later_file`, `test_a_truncated_package_uploads_with_its_flags_closed`, `test_a_package_gzipped_twice_uploads_with_its_flags_closed`); `services/common/tests/test_bounded_tar_walk.py` (`test_the_driver_package_ceilings_are_the_documented_values`, `test_each_ceiling_has_a_fixed_text_naming_it_and_its_value`, `test_a_global_size_record_is_refused`, `test_a_backward_seek_is_charged_as_a_rewind`, `test_the_walk_holds_one_member_at_a_time`); `tests/integration/test_driver_archive_ceilings.py` (`test_packages_past_a_ceiling_are_refused_and_inventory_stays_up`); `services/inventory/tests/test_driver_metadata_bounds.py` (`test_metadata_bound_is_the_documented_constant_and_fits_the_tar_read_bound`, `test_oversized_metadata_is_refused_and_nothing_is_stored`, `test_metadata_exactly_at_the_bound_still_uploads`, `test_oversized_metadata_on_file_replace_leaves_the_stored_file`, `test_a_large_declared_size_is_refused_before_it_is_decompressed`, `test_an_entry_holding_more_than_it_declares_is_refused_by_the_read_cap`, `test_a_real_zip_understating_its_entry_decompresses_only_up_to_the_read_cap`, `test_a_tar_header_record_over_the_read_bound_is_refused_at_upload`, `test_a_tar_header_record_over_the_read_bound_is_never_read_into_memory`, `test_a_pax_header_under_the_read_bound_still_uploads`, `test_malformed_metadata_still_uploads_with_flags_closed`)
 - **INV-DRV-8.** A package name is unique; a duplicate answers 409
-  `Driver with name '<name>' already exists`. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_create_driver_duplicate_name`); `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_duplicate_name`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
+  `Driver with name '<name>' already exists`. Only a unique violation (SQLSTATE 23505,
+  through `db_refusal.sqlstate_of`) is that 409, on an upload and on a metadata update;
+  any other refusal propagates, a 500 (issue #1829). A package another request deleted
+  between the upload's commit and its read-back (`db_refusal.read_committed`) answers
+  404 `Driver package not found`. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`, `update_driver`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_create_driver_duplicate_name`); `services/inventory/tests/test_driver_service_unit.py` (`test_create_driver_duplicate_name`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one`, `test_a_unique_violation_keeps_its_documented_answer`, `test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`)
 - **INV-DRV-9.** The archive is stored under `<driver id>/<file name>` before the row is
-  committed, and a duplicate-name refusal deletes it again (a failed delete is
-  ignored). \
+  committed, and a refusal at that commit, a duplicate name or any other, deletes it
+  again (a failed delete is ignored). \
   Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`) \
   Pinned by: none
 - **INV-DRV-10.** A metadata update may change the name, description, and connection
@@ -1587,9 +1615,12 @@ under `/hypervisors`.
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`list_hypervisors`) \
   Pinned by: `services/inventory/tests/test_list_order_tiebreak.py` (`test_hypervisors_list_breaks_created_at_ties_by_id`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **INV-HYP-2.** A hypervisor name is unique (409
-  `Hypervisor with name '<name>' already exists`); the type is free text. \
-  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `update_hypervisor`) \
-  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_duplicate_name_409`, `test_create_hypervisor`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
+  `Hypervisor with name '<name>' already exists`); the type is free text. A
+  hypervisor another request deleted between the create's commit and its read-back
+  (`db_refusal.read_committed`) answers 404 `Hypervisor not found`, never a 500 (issue
+  #1829). \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `update_hypervisor`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_duplicate_name_409`, `test_create_hypervisor`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`)
 - **INV-HYP-3.** Registration asks the secrets service whether `secret_id` exists: a 404
   answers 422 `Secret does not exist`. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`validate_secret_exists`) \
@@ -2158,9 +2189,11 @@ instance lifecycle is `dynamic-resources.md`'s.
   name that is taken answers 409 `Device with name '<name>' already exists`. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`) \
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_create_omitted_request_id_always_creates`, `test_internal_create_explicit_name_collision_new_request_id_409`)
-- **INV-DYN-6.** A new dynamic-instance device joins `No Pool` like any device. \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`) \
-  Pinned by: none
+- **INV-DYN-6.** A new dynamic-instance device joins `No Pool` like any device, and is
+  read back after it as INV-DEV-4 says: a device another request deleted since its
+  commit answers 404 `Device not found`, never a 500 (issue #1829). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_read_back_created_device`) \
+  Pinned by: `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_create_joins_no_pool_and_answers_the_stored_row`, `test_a_device_deleted_before_its_no_pool_membership_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_its_no_pool_membership_answers_404`)
 - **INV-DYN-7.** The internal delete answers 204 for a dynamic-instance device, 404 for
   an unknown id, and 409 `Device is not a dynamic instance` for any other device. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`delete_dynamic_instance_device`); `services/inventory/app/routers/devices.py` (`delete_dynamic_device_internal`) \
@@ -2365,14 +2398,14 @@ other error carries `detail` as a string or as the object shown.
 | 403 | `Admin or superadmin role required` | a non-admin on an admin route | INV-AUTH-2, INV-HYP-1 |
 | 403 | `Cannot query visible devices for another user` | a non-admin asks for another user's visible devices | INV-VIS-8 |
 | 403 | `Invalid internal token` | an internal route with a wrong token, or with none configured | INV-INT-1 |
-| 404 | `Device not found` | unknown device on read, update, delete, port create, internal read, status write; a hidden device for a non-admin; a device another request deleted while an update of it, a port create (before its commit or its read-back), or a device create (before its read-back) was under way | INV-DEV-2, INV-DEV-8, INV-DEL-1, INV-PORT-2, INV-PORT-3, INV-INT-2, INV-STATUS-5, INV-VIS-6, INV-DYN-7 |
+| 404 | `Device not found` | unknown device on read, update, delete, port create, internal read, status write; a hidden device for a non-admin; a device another request deleted while an update or a status write of it, a port create (before its commit or its read-back), or a device or dynamic instance create (before its read-back) was under way | INV-DEV-2, INV-DEV-4, INV-DEV-8, INV-DEL-1, INV-PORT-2, INV-PORT-3, INV-INT-2, INV-STATUS-5, INV-VIS-6, INV-DYN-6, INV-DYN-7 |
 | 404 | `Device <id> not found` | the by-device group lookup on an unknown or hidden device | INV-GRP-10, INV-GRP-13 |
 | 404 | `{"error": "devices_not_found", "device_ids"}` | a status batch naming an id no device has; nothing written | INV-STATUS-10 |
 | 404 | `Port not found` | unknown port, or a port on a hidden device; a port deleted while an update of it was under way | INV-PORT-2, INV-PORT-7, INV-PORT-8 |
-| 404 | `Template not found` | unknown template on read, update, or delete, one deleted while an update or a delete of it was under way included | INV-TPL-1, INV-TPL-15, INV-TPL-19 |
-| 404 | `Driver package not found` | unknown driver package, one deleted while a metadata update, a file replace, or a delete of it was under way included | INV-DRV-1, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
-| 404 | `Hypervisor not found` | unknown hypervisor, one deleted while an update or a delete of it was under way included | INV-HYP-5, INV-HYP-7, INV-HYP-8 |
-| 404 | `Device group not found` | unknown device group on read, update, delete, or a bulk route; one deleted while an update of it or a bulk add to it was under way | INV-GRP-1, INV-GRP-3, INV-GRP-4, INV-GRP-7, INV-GRP-8, INV-GRP-9, INV-GRP-18 |
+| 404 | `Template not found` | unknown template on read, update, or delete, one deleted while its create (before its read-back), an update, or a delete of it was under way included | INV-TPL-1, INV-TPL-3, INV-TPL-15, INV-TPL-19 |
+| 404 | `Driver package not found` | unknown driver package, one deleted while its upload (before its read-back), a metadata update, a file replace, or a delete of it was under way included | INV-DRV-1, INV-DRV-8, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
+| 404 | `Hypervisor not found` | unknown hypervisor, one deleted while its create (before its read-back), an update, or a delete of it was under way included | INV-HYP-2, INV-HYP-5, INV-HYP-7, INV-HYP-8 |
+| 404 | `Device group not found` | unknown device group on read, update, delete, or a bulk route; one deleted while its create (before its read-back), an update of it, or a device or grant bulk add to it was under way | INV-GRP-1, INV-GRP-2, INV-GRP-3, INV-GRP-4, INV-GRP-6, INV-GRP-7, INV-GRP-8, INV-GRP-9, INV-GRP-18 |
 | 409 | `{"error": "device_in_use", "reservation_ids", "transit_reservation_ids"}` | delete of a device a live reservation depends on | INV-DEL-3 |
 | 409 | `{"error": "device_cabled", "connection_count", "connection_ids"}` | delete of a device a connection names | INV-DEL-4 |
 | 409 | `{"error": "port_cabled", "connection_count", "connection_ids"}` | delete or rename of a port a connection names | INV-PORT-8, INV-PORT-10 |
@@ -2384,14 +2417,14 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Template with name '<name>' already exists` or `Template violates a database constraint` | duplicate template name; another integrity error | INV-TPL-3 |
 | 409 | `Cannot delete template: devices still reference it` or `... ports still reference it` | template delete while referenced, a reference committed after its counts included | INV-TPL-19 |
 | 409 | `A password field of a dynamic template cannot be removed, renamed, or retyped while instance devices of the template exist; ...` | a dynamic template update that does not keep a password field while an instance device of it exists | INV-TPL-31 |
-| 409 | `Driver with name '<name>' already exists` | duplicate driver name on upload or rename | INV-DRV-8, INV-DRV-10 |
+| 409 | `Driver with name '<name>' already exists` | duplicate driver name on upload or rename (a unique violation only) | INV-DRV-8, INV-DRV-10 |
 | 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced, a template committed during the delete included (the foreign key refuses the row delete) | INV-DRV-13 |
 | 409 | `Driver file was replaced by another request during this upload; this file was not applied, upload it again` | a file replace whose row another replace changed after this one read it; nothing is changed by this one | INV-DRV-12 |
 | 409 | `Cannot change connection_type: device templates use this driver, ...` or `Cannot change connection_type: dynamic templates use this driver, ...` | a driver connection-type change that breaks a template using it | INV-DRV-11 |
 | 409 | `Hypervisor with name '<name>' already exists` | duplicate hypervisor name | INV-HYP-2, INV-HYP-14 |
 | 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
 | 409 | `Cannot delete hypervisor: templates still reference it` | hypervisor delete while referenced, a template committed after its count included | INV-HYP-7 |
-| 409 | `Device group '<name>' already exists` | duplicate group name | INV-GRP-2 |
+| 409 | `Device group '<name>' already exists` | duplicate group name on create or rename (a unique violation only) | INV-GRP-2 |
 | 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3, INV-DRV-25 |
 | 422 | `Devices not found: <ids>` | group bulk add naming a device that does not exist, or one another request deleted before the add's rows were written | INV-GRP-7 |
 | 422 | `Template not found`, `Template is not a device template`, `Template is not a port template`, `Template is not a dynamic template` | device, port, or dynamic-instance create from the wrong template | INV-DEV-2, INV-PORT-3, INV-DYN-1 |
@@ -2526,11 +2559,10 @@ exist); #1025 tracks the corrections.
 - INV-GRP-15: a device left in no group is not returned to `No Pool`.
 - INV-GRP-16: renaming or deleting `No Pool`.
 - INV-DRV-9: the storage key, the store-before-commit order, and the cleanup on a
-  duplicate name.
+  refused commit.
 - INV-DRV-17: a user-role download and the download content type.
 - INV-DRV-18: capability flags and uploader on a file replacement.
 - INV-HYP-11: blank hypervisor fields.
 - INV-BULK-3: export content (clear passwords).
 - INV-DEL-8: the guard and the delete are not atomic.
-- INV-DYN-6: dynamic-instance devices join `No Pool`.
 - INV-DYN-9: the generated-name attempt cap.

@@ -211,19 +211,26 @@ async def create_device(
         # Only a unique violation is a taken name; anything else answers the
         # generic detail (INV-DEV-11), as on update.
         raise _device_write_refused(exc, data.name) from exc
-    # Read back: another request may have deleted the device since the commit
-    # (issue #1829); the answer is then the unknown device's.
-    stored = await read_committed(db, Device, device.id)
-    if stored is None:
-        raise HTTPException(status_code=404, detail="Device not found")
-    device = stored
+    device_id = device.id
 
     # Auto-assign to "No Pool" default device group
     from app.services.device_group_service import add_device_to_no_pool
 
-    await add_device_to_no_pool(db, device.id)
+    await add_device_to_no_pool(db, device_id)
 
-    return device
+    return await _read_back_created_device(db, device_id)
+
+
+async def _read_back_created_device(db: AsyncSession, device_id: uuid.UUID) -> Device:
+    """A device a create just committed, read back after its "No Pool" membership
+    (issue #1829). Another request may have deleted the device since the create's
+    commit, and a membership the database refused rolled back and expired the
+    instance this session held; the answer is then the stored row, or, when the
+    device is gone, the unknown device's 404."""
+    stored = await read_committed(db, Device, device_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return stored
 
 
 async def update_device(
@@ -316,9 +323,10 @@ async def _insert_dynamic_device(
 ) -> Device | None:
     """Insert one RESERVED dynamic-instance device.
 
-    Returns the Device, or None when the commit hit a unique violation (the name,
-    or the request_id, is taken), so the caller can look for a device holding the
-    request_id and otherwise treat the name as taken (issue #275). The violation is
+    Returns the Device as committed (the caller reads it back,
+    ``_read_back_created_device``), or None when the commit hit a unique violation
+    (the name, or the request_id, is taken), so the caller can look for a device
+    holding the request_id and otherwise treat the name as taken (issue #275). The violation is
     classified by its SQLSTATE alone (``db_refusal.sqlstate_of``), never its text;
     any other integrity error raises the generic refusal (``_device_write_refused``,
     INV-DEV-11) at once, never a retry under the next name.
@@ -339,7 +347,6 @@ async def _insert_dynamic_device(
         if sqlstate_of(exc) != UNIQUE_VIOLATION:
             raise _device_write_refused(exc, name) from exc
         return None
-    await db.refresh(device)
     return device
 
 
@@ -460,11 +467,12 @@ async def create_dynamic_instance_device(
                 detail=f"Could not generate a unique device name for prefix '{prefix}'",
             )
 
+    device_id = device.id
     # Auto-assign to "No Pool" default device group, like every device.
     from app.services.device_group_service import add_device_to_no_pool
 
-    await add_device_to_no_pool(db, device.id)
-    return device
+    await add_device_to_no_pool(db, device_id)
+    return await _read_back_created_device(db, device_id)
 
 
 async def delete_dynamic_instance_device(db: AsyncSession, device_id: uuid.UUID) -> str:
@@ -491,9 +499,15 @@ async def set_device_status(
     if not device:
         return None
     device.status = status
-    await db.commit()
-    await db.refresh(device)
-    return device
+    # The device can be deleted by another request after the read above: the UPDATE
+    # then changes no row, or the read-back finds none, and the answer is the
+    # unknown device's (issue #1829).
+    try:
+        await db.commit()
+    except StaleDataError:
+        await db.rollback()
+        return None
+    return await read_committed(db, Device, device_id)
 
 
 async def set_device_statuses(

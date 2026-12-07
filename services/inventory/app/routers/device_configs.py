@@ -36,6 +36,7 @@ from app.services.apply_outcome import (
     unreachable_error,
 )
 from app.services.config_diff import render_unified_diff
+from app.services.db_refusal import read_committed
 from app.services.device_visibility import check_device_read_visibility
 from app.services.manage_guard import (
     IMMEDIATE_APPLY_FORBIDDEN_DETAIL,
@@ -303,6 +304,17 @@ async def _commit_new_version(
     raise HTTPException(status_code=409, detail=VERSION_ALLOCATION_CONFLICT_DETAIL)
 
 
+async def _read_back_version(db: AsyncSession, version_id: uuid.UUID) -> DeviceConfigVersion:
+    """The version a create or restore just committed, read back (issue #1829). A
+    version goes with its device (ON DELETE CASCADE), so a version that is gone
+    means another request deleted the device after the commit: the answer is the
+    route's unknown-device 404."""
+    stored = await read_committed(db, DeviceConfigVersion, version_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return stored
+
+
 @router.post(
     "/devices/{device_id}/config-versions",
     response_model=DeviceConfigVersionDetail,
@@ -353,8 +365,7 @@ async def create_config_version(
     # not apply anything. `apply_config_version` flips it after a successful
     # run.
     await _commit_new_version(db, device_id, version)
-    await db.refresh(version)
-    return DeviceConfigVersionDetail.model_validate(version)
+    return DeviceConfigVersionDetail.model_validate(await _read_back_version(db, version.id))
 
 
 @router.post(
@@ -435,8 +446,7 @@ async def restore_config_version(
     # See note in create_config_version: restore writes a draft, it does not
     # apply, so the current-config pointer stays where it was.
     await _commit_new_version(db, device_id, new_version)
-    await db.refresh(new_version)
-    return DeviceConfigVersionDetail.model_validate(new_version)
+    return DeviceConfigVersionDetail.model_validate(await _read_back_version(db, new_version.id))
 
 
 @router.post(

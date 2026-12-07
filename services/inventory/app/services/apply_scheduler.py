@@ -43,6 +43,7 @@ from app.services.apply_outcome import (
     refusal_error,
     unreachable_error,
 )
+from app.services.db_refusal import read_committed
 from app.services.published_schema import driver_for_device
 
 logger = logging.getLogger(__name__)
@@ -367,7 +368,14 @@ async def fire_job(
     if claim.rowcount == 0:
         logger.info("apply job %s already claimed by another scheduler; skipping", job_id)
         return
-    await db.refresh(job)
+    # Read back: a job goes with its device (ON DELETE CASCADE), and another request
+    # may have deleted the device since the claim's commit (issue #1829). There is
+    # then nothing to fire and no row to write an outcome to.
+    stored = await read_committed(db, DeviceConfigApplyJob, job_id)
+    if stored is None:
+        logger.info("apply job %s was deleted after its claim; skipping", job_id)
+        return
+    job = stored
 
     if job.reservation_id is not None:
         active = await _reservation_active(client, job.reservation_id)

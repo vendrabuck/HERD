@@ -190,8 +190,12 @@ async def create_template(db: AsyncSession, data: TemplateCreate) -> DeviceTempl
     except IntegrityError as exc:
         await db.rollback()
         raise _integrity_http_error(exc, data.name)
-    await db.refresh(template)
-    return template
+    # Read back: another request may have deleted the template since the commit
+    # (issue #1829); the answer is then the unknown template's.
+    stored = await read_committed(db, DeviceTemplate, template.id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Template not found")
+    return stored
 
 
 def stored_field_keys(sections: list | None) -> list[str]:

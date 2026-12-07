@@ -23,7 +23,14 @@ sets null, INV-DEV-12):
 Two same-row overlaps are here too: a create whose device another request deletes
 between its commit and its read-back, and a PUT of a template, hypervisor, device,
 device group, or driver whose row is deleted before or after its commit; each answers
-the resource's 404 (issue #1829).
+the resource's 404 (issue #1829). So do every other read-back after a commit (a config
+version create or restore, a schedule, a dry-run confirm, a template, hypervisor,
+device group, or driver create, the internal status write) and a device deleted before
+its "No Pool" membership commits; a job whose device is deleted after the scheduler's
+claim is not fired. Each write that tells a duplicate apart (a device group create or
+update, a driver upload or update, a grant add, the "No Pool" membership, the startup
+seed) answers a duplicate only for a unique violation, and a grant add whose group is
+deleted answers the group's 404.
 
 The races here run through the real routes on a file-backed SQLite with foreign keys
 enforced, each sequenced at a fixed point: the other request's row is committed from a
@@ -41,20 +48,24 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from app import main as main_module
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device, DeviceStatus
 from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
-from app.models.device_group import DeviceGroup, DeviceGroupDevice
+from app.models.device_group import DeviceGroup, DeviceGroupDevice, DeviceGroupPermission
 from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.routers import apply_jobs, device_configs
+from app.schemas.device_group import DeviceGroupUpdate
 from app.services import (
+    apply_scheduler,
     device_group_service,
+    driver_service,
     hypervisor_service,
     port_service,
     template_service,
@@ -932,3 +943,404 @@ async def test_a_row_deleted_before_or_after_its_update_commits_answers_404(
     assert pending == []
     assert (resp.status_code, resp.json()) == (404, {"detail": detail})
     assert await _count(sessions, model, model.id == row_id) == 0
+
+
+# ---- every other read-back after a commit (CFG-VER-5, CFG-JOB-7, CFG-JOB-12, ...) ----
+
+
+@pytest.mark.parametrize("write", list(CONFIG_WRITES))
+async def test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404(
+    client, sessions, configurable_device, write
+):
+    """The write committed, then another request deleted the device, which took the
+    new version or job with it (ON DELETE CASCADE): the read-back finds no row and the
+    answer is the route's not-found 404, the same one a device deleted before the
+    commit gets, never a 500."""
+    device, version, dry_run = configurable_device
+    url, body = _config_write(write, device, version, dry_run)
+    with (
+        patch(
+            "app.routers.device_configs.find_blocking_reservations_for_device",
+            new=AsyncMock(return_value=[]),
+        ),
+        _after_the_first_commit(lambda: _delete_row(sessions, Device, device.id)) as pending,
+    ):
+        resp = await client.post(url, json=body)
+
+    assert pending == []
+    assert (resp.status_code, resp.json()) == CONFIG_WRITES[write]
+    assert await _count(sessions, DeviceConfigVersion) == 0
+    assert await _count(sessions, DeviceConfigApplyJob) == 0
+
+
+def _upload_stored(key: str, data: bytes, content_type: str = "") -> None:
+    return None
+
+
+async def _post_create(client, sessions, created: str):
+    """POST one create; (model, the name it stores, the resource's 404 detail)."""
+    name = f"{created.replace(' ', '-')}-{uuid.uuid4().hex[:8]}"
+    if created == "template":
+        resp = await client.post(
+            "/templates",
+            json={
+                "name": name,
+                "template_type": "port",
+                "sections": [{"name": "Port", "fields": []}],
+            },
+        )
+        return resp, DeviceTemplate, name, "Template not found"
+    if created == "hypervisor":
+        with patch.object(hypervisor_service, "validate_secret_exists", new=AsyncMock()):
+            resp = await client.post(
+                "/hypervisors",
+                json={
+                    "name": name,
+                    "endpoint": "https://hv.example",
+                    "hypervisor_type": "proxmox",
+                    "secret_id": str(uuid.uuid4()),
+                },
+            )
+        return resp, Hypervisor, name, "Hypervisor not found"
+    if created == "device group":
+        resp = await client.post("/device-groups", json={"name": name})
+        return resp, DeviceGroup, name, "Device group not found"
+    with (
+        patch.object(driver_service, "upload_object", new=_upload_stored),
+        patch.object(driver_service, "delete_object", new=_upload_stored),
+    ):
+        resp = await client.post(
+            "/drivers",
+            data={"name": name, "connection_type": "Management"},
+            files={"file": ("d.zip", b"PK\x03\x04driver", "application/zip")},
+        )
+    return resp, DriverPackage, name, "Driver package not found"
+
+
+CREATED = ["template", "hypervisor", "device group", "driver"]
+
+
+@pytest.mark.parametrize("created", CREATED)
+async def test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404(
+    client, sessions, created
+):
+    """Another request deletes the row right after the create committed it: the
+    read-back finds none and the answer is the resource's own 404, never a 500."""
+    model = {
+        "template": DeviceTemplate,
+        "hypervisor": Hypervisor,
+        "device group": DeviceGroup,
+        "driver": DriverPackage,
+    }[created]
+
+    async def delete_what_was_created():
+        async with sessions() as s:
+            await s.execute(delete(model))
+            await s.commit()
+
+    with _after_the_first_commit(delete_what_was_created) as pending:
+        resp, model, _, detail = await _post_create(client, sessions, created)
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, {"detail": detail})
+    assert await _count(sessions, model) == 0
+
+
+@pytest.mark.parametrize("when", ["before the commit", "after the commit"])
+async def test_a_device_deleted_around_its_internal_status_write_answers_404(
+    client, sessions, device_template, when
+):
+    """The internal status write read the device, and another request deleted it
+    before or after the write's commit: the UPDATE changes no row (StaleDataError),
+    or the read-back finds none; either way the answer is the unknown device's 404
+    (INV-STATUS-5), never a 500."""
+    (device,) = await _add(sessions, _device(device_template.id))
+    step = lambda: _delete_row(sessions, Device, device.id)  # noqa: E731
+    guard = (
+        _before_the_first_commit(step)
+        if when == "before the commit"
+        else _after_the_first_commit(step)
+    )
+    with guard as pending:
+        resp = await client.post(
+            f"/devices/{device.id}/status",
+            headers={"X-Internal-Token": "test-token"},
+            json={"status": "RESERVED"},
+        )
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, DEVICE_NOT_FOUND)
+    assert await _count(sessions, Device, Device.id == device.id) == 0
+
+
+async def test_a_job_deleted_between_its_claim_and_the_read_back_is_not_fired(
+    sessions, configurable_device
+):
+    """The scheduler claimed a due job, then another request deleted its device, which
+    took the job with it: the read-back finds no job, so nothing is fired, no outcome
+    is written, and the scheduler raises nothing (no crash write, no crash log)."""
+    device, version, _ = configurable_device
+    (job,) = await _add(
+        sessions,
+        DeviceConfigApplyJob(
+            device_id=device.id,
+            version_id=version.id,
+            scheduled_for=datetime.now(timezone.utc) - timedelta(seconds=1),
+            created_by=uuid.UUID(ADMIN["sub"]),
+        ),
+    )
+    upstream = AsyncMock()
+    async with sessions() as db:
+        claimed = await db.get(DeviceConfigApplyJob, job.id)
+        with _after_the_first_commit(lambda: _delete_row(sessions, Device, device.id)) as pending:
+            await apply_scheduler.fire_job(db, claimed, upstream)
+    assert pending == []
+    assert upstream.mock_calls == []
+    assert await _count(sessions, DeviceConfigApplyJob) == 0
+
+
+# ---- a device deleted before its "No Pool" membership is written (INV-DEV-4) ----
+
+
+@contextmanager
+def _before_the_no_pool_lookup(step):
+    """The write awaits `step()` once, just before it looks up the "No Pool" group."""
+    real = device_group_service.get_no_pool_group
+    pending = [step]
+
+    async def lookup(db):
+        if pending:
+            await pending.pop()()
+        return await real(db)
+
+    with patch.object(device_group_service, "get_no_pool_group", lookup):
+        yield pending
+
+
+@pytest.fixture
+async def no_pool(sessions):
+    (group,) = await _add(sessions, DeviceGroup(name="No Pool"))
+    return group
+
+
+async def _post_device_create(client, sessions, create: str, device_template):
+    """POST a device create or a dynamic instance create; (response, template id)."""
+    if create == "device create":
+        resp = await client.post(
+            "/devices",
+            json={
+                "name": f"dev-{uuid.uuid4().hex[:8]}",
+                "template_id": str(device_template.id),
+                "topology_type": "PHYSICAL",
+                "field_data": {},
+            },
+        )
+        return resp
+    return await client.post(
+        "/devices/internal",
+        headers={"X-Internal-Token": "test-token"},
+        json={
+            "template_id": str(device_template.id),
+            "reservation_id": str(uuid.uuid4()),
+            "field_data": {},
+        },
+    )
+
+
+@pytest.fixture
+async def dynamic_template(sessions, hypervisor):
+    return await _commit_a_dynamic_template(sessions, hypervisor.id)
+
+
+@pytest.mark.parametrize("create", ["device create", "dynamic instance create"])
+async def test_a_device_deleted_before_its_no_pool_membership_answers_404(
+    client, sessions, no_pool, device_template, dynamic_template, create
+):
+    """The create committed the device, then another request deleted it before the
+    "No Pool" membership was written: the foreign key refuses the membership
+    (SQLSTATE 23503), its rollback expires the device the session held, and the
+    read-back that follows finds no row; the answer is the unknown device's 404,
+    never a 500, and nothing is stored."""
+    template = device_template if create == "device create" else dynamic_template
+
+    async def delete_the_new_device():
+        async with sessions() as s:
+            await s.execute(delete(Device).where(Device.template_id == template.id))
+            await s.commit()
+
+    with _before_the_no_pool_lookup(delete_the_new_device) as pending:
+        resp = await _post_device_create(client, sessions, create, template)
+
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, DEVICE_NOT_FOUND)
+    assert await _count(sessions, Device, Device.template_id == template.id) == 0
+    assert await _count(sessions, DeviceGroupDevice) == 0
+
+
+@pytest.mark.parametrize("create", ["device create", "dynamic instance create"])
+async def test_a_device_create_joins_no_pool_and_answers_the_stored_row(
+    client, sessions, no_pool, device_template, dynamic_template, create
+):
+    """The control: with nothing deleted, the create answers 201 with the stored row
+    and the device is a member of "No Pool" (INV-DEV-4, INV-DYN-6)."""
+    template = device_template if create == "device create" else dynamic_template
+    resp = await _post_device_create(client, sessions, create, template)
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["template_id"] == str(template.id)
+    assert body["created_at"] is not None
+    members = DeviceGroupDevice.device_id == uuid.UUID(body["id"])
+    assert await _count(sessions, DeviceGroupDevice, members) == 1
+
+
+# ---- only a unique violation is a taken name or an existing membership ----
+
+
+async def _refusable_write(sessions, write: str, device_template):
+    """Seed what `write` needs and return it as a coroutine function: the service
+    function (or the startup seed) whose first commit the caller's guard refuses."""
+    if write == "device group create":
+        return lambda: _in_session(
+            sessions, lambda db: device_group_service.create_device_group(db, "grp-x", None)
+        )
+    if write == "device group update":
+        (group,) = await _add(sessions, DeviceGroup(name=f"grp-{uuid.uuid4().hex[:8]}"))
+
+        async def update(db):
+            stored = await db.get(DeviceGroup, group.id)
+            await device_group_service.update_device_group(
+                db, stored, DeviceGroupUpdate(description="x")
+            )
+
+        return lambda: _in_session(sessions, update)
+    if write == "driver create":
+        return lambda: _in_session(
+            sessions,
+            lambda db: driver_service.create_driver(
+                db, "drv-x", None, "Management", "d.zip", b"PK\x03\x04x", "admin", 1024
+            ),
+        )
+    if write == "driver update":
+        (driver,) = await _add(sessions, _driver())
+        return lambda: _in_session(
+            sessions, lambda db: driver_service.update_driver(db, driver.id, "drv-renamed", None)
+        )
+    if write == "no pool membership":
+        await _add(sessions, DeviceGroup(name="No Pool"))
+        (device,) = await _add(sessions, _device(device_template.id))
+        return lambda: _in_session(
+            sessions, lambda db: device_group_service.add_device_to_no_pool(db, device.id)
+        )
+    if write == "user group grant":
+        (group,) = await _add(sessions, DeviceGroup(name=f"grp-{uuid.uuid4().hex[:8]}"))
+        return lambda: _in_session(
+            sessions,
+            lambda db: device_group_service.bulk_add_user_groups(db, group.id, [uuid.uuid4()]),
+        )
+
+    async def seed():
+        with patch.object(main_module, "AsyncSessionLocal", sessions):
+            await main_module._seed_no_pool()
+
+    return seed
+
+
+async def _in_session(sessions, write):
+    async with sessions() as db:
+        return await write(db)
+
+
+REFUSABLE = [
+    "device group create",
+    "device group update",
+    "driver create",
+    "driver update",
+    "no pool membership",
+    "user group grant",
+    "no pool seed",
+]
+
+
+@pytest.mark.parametrize("write", REFUSABLE)
+async def test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one(
+    sessions, device_template, write
+):
+    """A refusal of another class (here 23514) is not a taken name, an existing
+    membership, or a concurrent duplicate: it propagates as raised (a 500 on a route),
+    never the duplicate answer (issue #1829)."""
+    refusal = _refusal("23514")
+    run = await _refusable_write(sessions, write, device_template)
+    with (
+        patch.object(driver_service, "upload_object", new=_upload_stored),
+        patch.object(driver_service, "delete_object", new=_upload_stored),
+        _commit_refused(refusal) as done,
+        pytest.raises(IntegrityError) as raised,
+    ):
+        await run()
+    assert done == [True]
+    assert raised.value is refusal
+
+
+@pytest.mark.parametrize("write", REFUSABLE)
+async def test_a_unique_violation_keeps_its_documented_answer(sessions, device_template, write):
+    """The other half: a unique violation (23505) still answers what it always did, a
+    taken name's 409, or, for a membership, a grant, and the startup seed, nothing
+    raised at all."""
+    run = await _refusable_write(sessions, write, device_template)
+    with (
+        patch.object(driver_service, "upload_object", new=_upload_stored),
+        patch.object(driver_service, "delete_object", new=_upload_stored),
+        _commit_refused(_refusal("23505")) as done,
+    ):
+        if write in ("no pool membership", "user group grant", "no pool seed"):
+            await run()
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await run()
+            assert refused.value.status_code == 409
+            assert refused.value.detail.endswith("already exists")
+    assert done == [True]
+
+
+@pytest.mark.parametrize("where", ["commit", "flush"])
+async def test_a_group_deleted_before_the_grant_add_writes_answers_404(client, sessions, where):
+    """The group is deleted by another request after the grant add read it: the
+    foreign key refuses the grant row at the commit, or at the flush the next grant
+    check makes, and the answer is the unknown group's 404, never a duplicate's
+    recount; nothing is added (INV-GRP-6)."""
+    (group,) = await _add(sessions, DeviceGroup(name=f"grp-{uuid.uuid4().hex[:8]}"))
+    first, second = uuid.uuid4(), uuid.uuid4()
+    step = lambda: _delete_row(sessions, DeviceGroup, group.id)  # noqa: E731
+    guard = (
+        _commit_refused(_refusal("23503"), step)
+        if where == "commit"
+        else _before_the_grant_check_of(second, step)
+    )
+    with guard as hooked:
+        resp = await client.post(
+            f"/device-groups/{group.id}/permissions/bulk",
+            json={"user_group_ids": [str(first), str(second)]},
+        )
+    assert hooked == [True]
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Device group not found"})
+    assert await _count(sessions, DeviceGroupPermission) == 0
+
+
+@contextmanager
+def _before_the_grant_check_of(user_group_id, step):
+    """The grant add awaits `step()` once, just before its existence check for
+    `user_group_id`; that check's query flushes the rows added before it."""
+    done: list[bool] = []
+
+    async def execute(self, statement, *args, **kwargs):
+        if (
+            not done
+            and isinstance(statement, Select)
+            and DeviceGroupPermission.__table__ in statement.get_final_froms()
+            and str(user_group_id.hex)
+            in str(statement.compile(compile_kwargs={"literal_binds": True}))
+        ):
+            done.append(True)
+            await step()
+        return await _REAL_EXECUTE(self, statement, *args, **kwargs)
+
+    with patch.object(AsyncSession, "execute", execute):
+        yield done
