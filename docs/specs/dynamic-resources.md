@@ -395,9 +395,15 @@ goes live.
   (the create result's `field_data`, or an empty object), and `request_id`, and no
   `name`, so inventory generates the name (`inventory.md`, INV-DYN-2). The returned
   `field_data` is stored as given, keys the template does not declare included
-  (INV-DYN-3), and reads redact only the template's `password` keys, so a recipe must
+  (INV-DYN-3), and a non-admin read masks only the template's `password` keys and a key
+  equal to one of them in another case (INV-RED-4 in `inventory.md`), so a recipe must
   return a credential only under a declared password key or keep it in the secrets
   service ([DRIVERS.md](../DRIVERS.md), Credentials in returned field_data; issue #1056).
+  A template update that does not keep one of the template's password fields is refused
+  while an instance device of it exists, and that update and the instance create are
+  serialized on the template row (INV-TPL-31 in `inventory.md`), so a value an instance
+  stores under one of its template's password keys stays under a key the template types
+  as `password`.
   A returned key named like a reserved driver-context name (INV-TPL-5) is stored too: it
   is driver-produced, not a template author's field, and in the instance's later driver
   calls `build_context` writes its metadata over it (issue #1785). \

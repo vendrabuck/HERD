@@ -23,11 +23,7 @@ from app.schemas.device import (
 )
 from app.services.device_delete_guard import assert_device_deletable
 from app.services.device_visibility import _resolve_visible_device_ids
-from app.services.field_redaction import (
-    REDACTED_VALUE,
-    password_field_keys,
-    redact_field_data,
-)
+from app.services.field_redaction import redact_row_field_data
 from app.services.inventory_service import (
     create_device,
     create_dynamic_instance_device,
@@ -46,12 +42,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["devices"])
 
 _FAULT_STATUS_SENTINEL = "__herd_fault_status__"
-
-# The masking rule lives once in app.services.field_redaction; these names are
-# kept so the call sites in this module and any older importer stay valid.
-_REDACTED_VALUE = REDACTED_VALUE
-_password_field_keys = password_field_keys
-_redact_field_data = redact_field_data
 
 
 def _fault_injection_enabled() -> bool:
@@ -144,19 +134,12 @@ class InternalDeviceBatchEntry(BaseModel):
     status: DeviceStatus
 
 
-def _device_to_response(
-    device: Device,
-    *,
-    redact_passwords: bool = False,
-    password_keys: set[str] | None = None,
-) -> DeviceResponse:
+def _device_to_response(device: Device, *, redact_passwords: bool = False) -> DeviceResponse:
     template_poll = device.template.poll_interval_seconds if device.template else None
     resolved_poll = device.poll_interval_seconds or template_poll
     field_data = device.field_data
     if redact_passwords:
-        if password_keys is None:
-            password_keys = _password_field_keys(device.template)
-        field_data = _redact_field_data(field_data, password_keys)
+        field_data = redact_row_field_data(device.template, field_data)
     return DeviceResponse(
         id=device.id,
         name=device.name,
@@ -239,18 +222,10 @@ async def get_devices(
     if is_admin:
         items = [_device_to_response(d) for d in devices]
     else:
-        # Redact password-typed field values for non-admins. Resolve each
-        # template's password-key set once per template_id: the template is
-        # eager-loaded on Device (lazy="joined"), so this reads already-loaded
-        # data and adds no per-device query.
-        pw_key_cache: dict[uuid.UUID, set[str]] = {}
-        items = []
-        for d in devices:
-            keys = pw_key_cache.get(d.template_id)
-            if keys is None:
-                keys = _password_field_keys(d.template)
-                pw_key_cache[d.template_id] = keys
-            items.append(_device_to_response(d, redact_passwords=True, password_keys=keys))
+        # Mask the values a non-admin read never shows (field_redaction). The
+        # template is eager-loaded on Device (lazy="joined"), so this reads
+        # already-loaded data and adds no per-device query.
+        items = [_device_to_response(d, redact_passwords=True) for d in devices]
 
     return PaginatedDeviceResponse(
         items=items,
@@ -405,18 +380,11 @@ async def get_devices_batch(
 
     if is_admin:
         return DeviceBatchResponse(items=[_device_to_response(d) for d in devices])
-    # Redact password-typed field values for non-admins, resolving each
-    # template's password-key set once per template_id (same pattern as the
-    # list route; the template is eager-loaded so this adds no queries).
-    pw_key_cache: dict[uuid.UUID, set[str]] = {}
-    items = []
-    for d in devices:
-        keys = pw_key_cache.get(d.template_id)
-        if keys is None:
-            keys = _password_field_keys(d.template)
-            pw_key_cache[d.template_id] = keys
-        items.append(_device_to_response(d, redact_passwords=True, password_keys=keys))
-    return DeviceBatchResponse(items=items)
+    # Mask the values a non-admin read never shows, as on the list route (the
+    # template is eager-loaded, so this adds no queries).
+    return DeviceBatchResponse(
+        items=[_device_to_response(d, redact_passwords=True) for d in devices]
+    )
 
 
 @router.get("/devices/{device_id}", response_model=DeviceResponse)
@@ -444,8 +412,9 @@ async def get_device_by_id(
         visible_ids = await _resolve_visible_device_ids(db, user_id, authorization)
         if device.id not in visible_ids:
             raise HTTPException(status_code=404, detail="Device not found")
-        # Non-admins may see the device but not its secrets: mask password-typed
-        # field values while keeping the keys so the response shape is stable.
+        # Non-admins may see the device but not its secrets: mask the values
+        # field_redaction treats as password-typed, keeping the keys so the
+        # response shape is stable.
         return _device_to_response(device, redact_passwords=True)
     return _device_to_response(device)
 
