@@ -19,9 +19,11 @@ from herd_common.bounded_tar import (
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.driver_package import VALID_CONNECTION_TYPES, ConnectionType, DriverPackage
 from app.models.template import DeviceTemplate
+from app.services.db_refusal import FOREIGN_KEY_VIOLATION, read_committed, sqlstate_of
 from app.storage import delete_object, download_object, run_on_storage_thread, upload_object
 
 logger = logging.getLogger(__name__)
@@ -381,16 +383,24 @@ async def update_driver(
         if connection_type != package.connection_type:
             await _assert_templates_allow_connection_type(db, driver_id, connection_type)
         package.connection_type = connection_type
+    # The driver can be deleted by another request after the read above: the UPDATE
+    # then changes no row, or the read-back finds none, and the answer is the
+    # unknown driver's (issue #1829).
     try:
         await db.commit()
+    except StaleDataError:
+        await db.rollback()
+        raise HTTPException(status_code=404, detail="Driver package not found")
     except IntegrityError:
         await db.rollback()
         raise HTTPException(
             status_code=409,
             detail=f"Driver with name '{name}' already exists",
         )
-    await db.refresh(package)
-    return package
+    stored = await read_committed(db, DriverPackage, driver_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Driver package not found")
+    return stored
 
 
 async def replace_driver_file(
@@ -570,20 +580,26 @@ async def delete_driver(db: AsyncSession, driver_id: uuid.UUID) -> None:
     )
     try:
         deleted_key = (await db.execute(gone)).scalar_one_or_none()
-    except IntegrityError:
+    except IntegrityError as exc:
         # A template committed after the count above: the foreign key refuses the
-        # delete, and the answer is the count check's.
+        # delete, and the answer is the count check's. Only a foreign-key refusal
+        # (SQLSTATE 23503) is "in use"; any other refusal propagates (issue #1829).
         await db.rollback()
-        raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL)
+        if sqlstate_of(exc) != FOREIGN_KEY_VIOLATION:
+            raise
+        raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL) from exc
     if deleted_key is None:
         # Another delete committed after the read above.
         await db.rollback()
         raise HTTPException(status_code=404, detail="Driver package not found")
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL)
+        if sqlstate_of(exc) != FOREIGN_KEY_VIOLATION:
+            # Nothing was deleted: the row and its archive stay together.
+            raise
+        raise HTTPException(status_code=409, detail=DRIVER_IN_USE_DETAIL) from exc
     except Exception as exc:
         # The commit may have happened, so the archive is kept and logged.
         _log_kept_archives(driver_id, "a driver delete", exc)

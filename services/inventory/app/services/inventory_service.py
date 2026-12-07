@@ -7,12 +7,13 @@ from fastapi import HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.device import Device, DeviceStatus, TopologyType
 from app.models.driver_package import ConnectionType, DriverPackage
 from app.models.template import DeviceTemplate
 from app.schemas.device import DEVICE_NAME_MAX_LENGTH, DeviceCreate, DeviceUpdate
-from app.services.db_refusal import UNIQUE_VIOLATION, sqlstate_of
+from app.services.db_refusal import UNIQUE_VIOLATION, read_committed, sqlstate_of
 
 logger = logging.getLogger(__name__)
 
@@ -210,7 +211,12 @@ async def create_device(
         # Only a unique violation is a taken name; anything else answers the
         # generic detail (INV-DEV-11), as on update.
         raise _device_write_refused(exc, data.name) from exc
-    await db.refresh(device)
+    # Read back: another request may have deleted the device since the commit
+    # (issue #1829); the answer is then the unknown device's.
+    stored = await read_committed(db, Device, device.id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    device = stored
 
     # Auto-assign to "No Pool" default device group
     from app.services.device_group_service import add_device_to_no_pool
@@ -247,15 +253,20 @@ async def update_device(
     device_name = update_data.get("name", device.name)
     for field, value in update_data.items():
         setattr(device, field, value)
+    # The device can be deleted by another request after the read above: the UPDATE
+    # then changes no row, or the read-back finds none, and the answer is the
+    # unknown device's (issue #1829).
     try:
         await db.commit()
+    except StaleDataError:
+        await db.rollback()
+        return None
     except IntegrityError as exc:
         await db.rollback()
         # Only a unique violation is a name clash. Anything else keeps a generic
         # 409 so it is never mislabeled as a duplicate name (issue #1016).
         raise _device_write_refused(exc, device_name) from exc
-    await db.refresh(device)
-    return device
+    return await read_committed(db, Device, device_id)
 
 
 async def delete_device(db: AsyncSession, device_id: uuid.UUID) -> bool:

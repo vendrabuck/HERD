@@ -12,6 +12,7 @@ from herd_common.field_masking import DYNAMIC_TEMPLATE_TYPE, password_keys_not_k
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.device import Device
 from app.models.driver_package import ConnectionType, DriverPackage
@@ -24,7 +25,12 @@ from app.schemas.template import (
     field_key_is_valid,
     section_field_keys,
 )
-from app.services.db_refusal import FOREIGN_KEY_VIOLATION, UNIQUE_VIOLATION, sqlstate_of
+from app.services.db_refusal import (
+    FOREIGN_KEY_VIOLATION,
+    UNIQUE_VIOLATION,
+    read_committed,
+    sqlstate_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -387,13 +393,18 @@ async def update_template(
     conflict_name = data.name or template.name
     for field, value in update_data.items():
         setattr(template, field, value)
+    # The template can be deleted by another request after the read above: the
+    # UPDATE then changes no row, or the read-back finds none, and the answer is the
+    # unknown template's (issue #1829).
     try:
         await db.commit()
+    except StaleDataError:
+        await db.rollback()
+        return None
     except IntegrityError as exc:
         await db.rollback()
         raise _integrity_http_error(exc, conflict_name)
-    await db.refresh(template)
-    return template
+    return await read_committed(db, DeviceTemplate, template_id)
 
 
 # The 409 details of a template delete while a device or a port references it.

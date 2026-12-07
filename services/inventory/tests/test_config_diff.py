@@ -230,10 +230,11 @@ def _integrity_error(sqlstate: str) -> IntegrityError:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sqlstate", ["23502", "23503", "23514"], ids=["not-null", "fk", "check"])
+@pytest.mark.parametrize("sqlstate", ["23502", "23514"], ids=["not-null", "check"])
 async def test_a_refusal_that_is_not_a_unique_violation_propagates_without_a_retry(sqlstate):
-    """A NOT NULL, foreign-key, or CHECK refusal is not a number collision: it is
-    raised as it came, after one attempt, never retried into the 409."""
+    """A NOT NULL or CHECK refusal is not a number collision: it is raised as it
+    came, after one attempt, never retried into the 409. (A foreign-key refusal is
+    the device deleted under the write: the test below.)"""
     failure = _integrity_error(sqlstate)
     async with TestSessionLocal() as db:
         version = DeviceConfigVersion(
@@ -246,6 +247,29 @@ async def test_a_refusal_that_is_not_a_unique_violation_propagates_without_a_ret
         with patch.object(db, "commit", new=commit), pytest.raises(IntegrityError) as caught:
             await _commit_new_version(db, version.device_id, version)
     assert caught.value is failure
+    assert commit.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_key_refusal_answers_the_unknown_device_404_without_a_retry():
+    """A foreign-key refusal means the device was deleted after the route read it
+    (issue #1829): after one attempt, never retried, it answers the route's own 404
+    `Device not found`."""
+    from fastapi import HTTPException
+
+    failure = _integrity_error("23503")
+    async with TestSessionLocal() as db:
+        version = DeviceConfigVersion(
+            device_id=uuid.uuid4(),
+            connection_type="Management",
+            config={},
+            created_by=uuid.uuid4(),
+        )
+        commit = AsyncMock(side_effect=failure)
+        with patch.object(db, "commit", new=commit), pytest.raises(HTTPException) as caught:
+            await _commit_new_version(db, version.device_id, version)
+    assert (caught.value.status_code, caught.value.detail) == (404, "Device not found")
+    assert caught.value.__cause__ is failure
     assert commit.await_count == 1
 
 

@@ -267,8 +267,11 @@ async def _commit_new_version(
     ix_device_config_versions_device_version (declared on the model, ensured by
     migration 0023) is the arbiter: the loser's commit raises a unique violation,
     rolls back, recomputes max+1 against the winner's committed row, and tries
-    again. Only a unique violation is retried; any other integrity error
-    propagates. Past the cap the caller gets 409
+    again. Only a unique violation is retried. A foreign-key refusal means the
+    device was deleted after the route read it (a version references only its
+    device and, on a restore, a version of the same device, which goes with it):
+    the answer is the route's unknown-device 404 (issue #1829). Any other
+    integrity error propagates. Past the cap the caller gets 409
     VERSION_ALLOCATION_CONFLICT_DETAIL rather than a 500 or a duplicate number.
     """
     for attempt in range(_MAX_VERSION_ALLOCATE_ATTEMPTS):
@@ -279,7 +282,10 @@ async def _commit_new_version(
             return
         except IntegrityError as exc:
             await db.rollback()
-            if _integrity_kind(exc) != "unique":
+            kind = _integrity_kind(exc)
+            if kind == "foreign_key":
+                raise HTTPException(status_code=404, detail="Device not found") from exc
+            if kind != "unique":
                 raise
             logger.info(
                 "config version number %s for device %s collided (attempt %d)",

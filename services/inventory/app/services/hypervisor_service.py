@@ -7,13 +7,19 @@ from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.config import settings
 from app.models.device_group import DeviceGroup
 from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
 from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
-from app.services.db_refusal import FOREIGN_KEY_VIOLATION, UNIQUE_VIOLATION, sqlstate_of
+from app.services.db_refusal import (
+    FOREIGN_KEY_VIOLATION,
+    UNIQUE_VIOLATION,
+    read_committed,
+    sqlstate_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -206,13 +212,18 @@ async def update_hypervisor(
     conflict_name = update_data.get("name", hypervisor.name)
     for field, value in update_data.items():
         setattr(hypervisor, field, value)
+    # The hypervisor can be deleted by another request after the read above: the
+    # UPDATE then changes no row, or the read-back finds none, and the answer is the
+    # unknown hypervisor's (issue #1829).
     try:
         await db.commit()
+    except StaleDataError:
+        await db.rollback()
+        return None
     except IntegrityError as exc:
         await db.rollback()
         raise _hypervisor_write_refused(exc, conflict_name) from exc
-    await db.refresh(hypervisor)
-    return hypervisor
+    return await read_committed(db, Hypervisor, hypervisor_id)
 
 
 # The 409 detail of a hypervisor delete while a template references it.

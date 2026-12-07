@@ -28,8 +28,20 @@ The pairs, one per foreign key that can refuse:
   the create's insert makes the create answer 422;
 - device delete and port create, port bulk create, and port update (`ports.device_id`,
   ON DELETE CASCADE): a device deleted after the write read it makes a create answer
-  the port 409 and an update the unknown port's 404; a port committed first is
-  removed with its device, whose delete answers 204.
+  its unknown-device 404 and an update the unknown port's 404; a port committed first
+  is removed with its device, whose delete answers 204;
+- device delete and config version create or restore, schedule, and dry-run confirm:
+  the route's 404 (`Device not found`, or `Apply job not found` for the confirm, whose
+  source job goes with the device);
+- device or group delete and group bulk add (`device_group_devices`): the 422 naming
+  the device, or the group's 404. On PostgreSQL the refusal comes at the flush the
+  "No Pool" lookup makes; a flushed membership row holds its device and group until
+  the commit, so a delete then waits instead.
+
+And the same-row overlaps: a device deleted between a device create, a port create or
+bulk create, or a port update and its read-back answers 404; a template, hypervisor,
+device, device group, or driver deleted before or after its PUT commits answers that
+resource's 404.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED). Used-ledger scoping (docs/specs/TESTING.md, issue #819): every
@@ -44,6 +56,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -52,11 +65,14 @@ from app.database import get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device, DeviceStatus
+from app.models.device_config_apply_job import DeviceConfigApplyJob
+from app.models.device_config_version import DeviceConfigVersion
+from app.models.device_group import DeviceGroup, DeviceGroupDevice
 from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
 from app.models.port import Port
 from app.models.template import DeviceTemplate
-from app.services import inventory_service, port_service
+from app.services import device_group_service, inventory_service, port_service
 from herd_common.enums import TopologyType
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, func, select
@@ -432,7 +448,7 @@ async def test_a_port_committed_after_the_counts_makes_the_template_delete_answe
 
 @pytest.mark.parametrize("write", ["create", "bulk create"])
 @pytest.mark.parametrize("deleted", ["port template", "device"])
-async def test_a_reference_deleted_after_the_port_write_read_it_answers_409(
+async def test_a_reference_deleted_after_the_port_write_read_it_answers_its_refusal(
     client, session_factory, tag, device_and_port_template, write, deleted
 ):
     device, port_template = device_and_port_template
@@ -444,7 +460,11 @@ async def test_a_reference_deleted_after_the_port_write_read_it_answers_409(
         refused = await client.post(url, json=body)
 
     assert pending == []
-    assert (refused.status_code, refused.json()) == (409, PORT_REFUSED)
+    if deleted == "device":
+        # The create's own unknown-device refusal (issue #1829).
+        assert (refused.status_code, refused.json()) == (404, {"detail": "Device not found"})
+    else:
+        assert (refused.status_code, refused.json()) == (409, PORT_REFUSED)
     assert await _count(session_factory, Port, Port.name.contains(tag)) == 0
 
 
@@ -548,3 +568,272 @@ async def test_a_hypervisor_deleted_before_the_template_create_inserts_answers_4
         {"detail": "Referenced hypervisor or driver does not exist"},
     )
     assert await _count(session_factory, DeviceTemplate, DeviceTemplate.name == name) == 0
+
+
+# ---- a device deleted before a config write commits (CFG-VER-5, CFG-JOB-1, CFG-JOB-11) ----
+
+
+@contextmanager
+def _after_the_first_commit(step):
+    """The write's first commit goes through, then `step()` runs (another request,
+    between the commit and the write's read-back); later commits pass through."""
+    pending = [step]
+
+    async def commit(self):
+        await _REAL_COMMIT(self)
+        if pending:
+            await pending.pop()()
+
+    with patch.object(AsyncSession, "commit", commit):
+        yield pending
+
+
+@pytest.fixture
+async def configurable_device(session_factory, tag, device_template):
+    """A device of this test whose driver can configure, with one config version and
+    one successful dry-run job of it (the source a promote reads); both go with the
+    device."""
+    (device,) = await _add(session_factory, _device(tag, device_template.id))
+    (version,) = await _add(
+        session_factory,
+        DeviceConfigVersion(
+            device_id=device.id,
+            version_number=1,
+            connection_type="Management",
+            config={"vlan": 100},
+            created_by=uuid.UUID(ADMIN["sub"]),
+        ),
+    )
+    (dry_run,) = await _add(
+        session_factory,
+        DeviceConfigApplyJob(
+            device_id=device.id,
+            version_id=version.id,
+            # Long past, and finished: the live scheduler fires only pending jobs.
+            scheduled_for=datetime.now(timezone.utc) - timedelta(days=1),
+            dry_run=True,
+            status="success",
+            created_by=uuid.UUID(ADMIN["sub"]),
+        ),
+    )
+    return device, version, dry_run
+
+
+CONFIG_WRITES = {
+    "config version create": (404, {"detail": "Device not found"}),
+    "config version restore": (404, {"detail": "Device not found"}),
+    "schedule": (404, {"detail": "Device not found"}),
+    "promote": (404, {"detail": "Apply job not found"}),
+}
+
+
+def _config_write(write: str, device, version, dry_run) -> tuple[str, dict]:
+    if write == "config version create":
+        return f"/devices/{device.id}/config-versions", {"config": {"vlan": 200}}
+    if write == "config version restore":
+        return f"/devices/{device.id}/config-versions/{version.id}/restore", {}
+    if write == "schedule":
+        when = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        return f"/devices/{device.id}/config-versions/{version.id}/schedule", {
+            "scheduled_for": when
+        }
+    return f"/apply-jobs/{dry_run.id}/confirm", {}
+
+
+@pytest.mark.parametrize("write", list(CONFIG_WRITES))
+async def test_a_device_deleted_before_a_config_write_commits_answers_its_not_found(
+    client, session_factory, configurable_device, write
+):
+    device, version, dry_run = configurable_device
+    url, body = _config_write(write, device, version, dry_run)
+    with (
+        patch(
+            "app.routers.device_configs.find_blocking_reservations_for_device",
+            new=AsyncMock(return_value=[]),
+        ),
+        _before_the_first_commit(
+            lambda: _delete_row(session_factory, Device, device.id)
+        ) as pending,
+    ):
+        resp = await client.post(url, json=body)
+
+    assert pending == []
+    assert (resp.status_code, resp.json()) == CONFIG_WRITES[write]
+    mine = DeviceConfigVersion.device_id == device.id
+    assert await _count(session_factory, DeviceConfigVersion, mine) == 0
+    jobs = DeviceConfigApplyJob.device_id == device.id
+    assert await _count(session_factory, DeviceConfigApplyJob, jobs) == 0
+
+
+# ---- the device group bulk add (INV-GRP-5) ----
+
+
+@pytest.fixture
+async def group(session_factory, tag, ledger):
+    (row,) = await _add(session_factory, DeviceGroup(name=f"pg-live-ref-grp-{tag}"))
+    try:
+        yield row
+    finally:
+        await _delete_row(session_factory, DeviceGroup, row.id)
+
+
+@contextmanager
+def _before_the_no_pool_lookup(step):
+    """The bulk add awaits `step()` once, just before it looks up the "No Pool" group;
+    that query flushes the membership rows added before it."""
+    real = device_group_service.get_no_pool_group
+    pending = [step]
+
+    async def lookup(db):
+        if pending:
+            await pending.pop()()
+        return await real(db)
+
+    with patch.object(device_group_service, "get_no_pool_group", lookup):
+        yield pending
+
+
+@pytest.mark.parametrize("deleted", ["device", "group"])
+async def test_a_reference_deleted_before_the_bulk_add_writes_answers_its_refusal(
+    client, session_factory, tag, device_template, group, deleted
+):
+    """A requested device, or the group, deleted by another request after the bulk add
+    read them: the foreign key refuses the membership row when the next query flushes
+    it, and the answer is the unknown-device 422 naming it, or the unknown group's
+    404; nothing is added. (On PostgreSQL the refusal comes at that flush: once a row
+    is flushed it holds its device and group against a delete until the commit.)"""
+    (device,) = await _add(session_factory, _device(tag, device_template.id))
+    model, row_id = (Device, device.id) if deleted == "device" else (DeviceGroup, group.id)
+    with _before_the_no_pool_lookup(lambda: _delete_row(session_factory, model, row_id)) as pending:
+        resp = await client.post(
+            f"/device-groups/{group.id}/devices/bulk", json={"device_ids": [str(device.id)]}
+        )
+
+    assert pending == []
+    if deleted == "device":
+        expected = (422, {"detail": f"Devices not found: {device.id}"})
+    else:
+        expected = (404, {"detail": "Device group not found"})
+    assert (resp.status_code, resp.json()) == expected
+    members = DeviceGroupDevice.device_id == device.id
+    assert await _count(session_factory, DeviceGroupDevice, members) == 0
+
+
+# ---- a create's read-back after its commit (INV-DEV-1, INV-PORT-3, INV-PORT-7) ----
+
+
+@pytest.mark.parametrize("write", ["device create", "port create", "port bulk create"])
+async def test_a_device_deleted_between_the_create_commit_and_its_read_back_answers_404(
+    client, session_factory, tag, device_template, device_and_port_template, write
+):
+    device, port_template = device_and_port_template
+    name = f"pg-live-ref-dev-{tag}-late"
+    if write == "device create":
+        url, body = (
+            "/devices",
+            {
+                "name": name,
+                "template_id": str(device_template.id),
+                "topology_type": "PHYSICAL",
+                "field_data": {},
+            },
+        )
+    else:
+        url, body = _port_write(
+            "create" if write == "port create" else "bulk create", device.id, port_template.id, tag
+        )
+
+    async def delete_the_device():
+        async with session_factory() as s:
+            where = Device.name == name if write == "device create" else Device.id == device.id
+            await s.execute(delete(Device).where(where))
+            await s.commit()
+
+    with _after_the_first_commit(delete_the_device) as pending:
+        resp = await client.post(url, json=body)
+
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Device not found"})
+    assert await _count(session_factory, Port, Port.name.contains(tag)) == 0
+
+
+async def test_a_device_deleted_between_the_port_update_commit_and_its_read_back_answers_404(
+    client, session_factory, tag, device_and_port_template
+):
+    device, port_template = device_and_port_template
+    (port,) = await _add(session_factory, _port(tag, device.id, port_template.id))
+    step = lambda: _delete_row(session_factory, Device, device.id)  # noqa: E731
+    with _after_the_first_commit(step) as pending:
+        resp = await client.put(f"/ports/{port.id}", json={"name": f"pg-live-ref-port-{tag}-r"})
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Port not found"})
+
+
+# ---- an update whose own row is deleted before or after its commit ----
+
+
+async def _updatable(session_factory, tag, resource: str, device_template):
+    """(model, row id, url, body, the resource's 404 detail); every name carries the tag."""
+    renamed = f"pg-live-ref-{tag}-renamed"
+    if resource == "template":
+        (row,) = await _add(session_factory, _template(tag, "port"))
+        return (
+            DeviceTemplate,
+            row.id,
+            f"/templates/{row.id}",
+            {"description": "x"},
+            ("Template not found"),
+        )
+    if resource == "hypervisor":
+        (row,) = await _add(session_factory, _hypervisor(tag))
+        return (
+            Hypervisor,
+            row.id,
+            f"/hypervisors/{row.id}",
+            {"name": renamed},
+            ("Hypervisor not found"),
+        )
+    if resource == "device":
+        (row,) = await _add(session_factory, _device(tag, device_template.id))
+        return Device, row.id, f"/devices/{row.id}", {"name": renamed}, "Device not found"
+    if resource == "device group":
+        (row,) = await _add(session_factory, DeviceGroup(name=f"pg-live-ref-grp-{tag}"))
+        return (
+            DeviceGroup,
+            row.id,
+            f"/device-groups/{row.id}",
+            {"name": renamed},
+            ("Device group not found"),
+        )
+    (row,) = await _add(session_factory, _driver(tag))
+    return (
+        DriverPackage,
+        row.id,
+        f"/drivers/{row.id}",
+        {"description": "x"},
+        ("Driver package not found"),
+    )
+
+
+@pytest.mark.parametrize("when", ["before the commit", "after the commit"])
+@pytest.mark.parametrize("resource", ["template", "hypervisor", "device", "device group", "driver"])
+async def test_a_row_deleted_before_or_after_its_update_commits_answers_404(
+    client, session_factory, tag, device_template, resource, when
+):
+    model, row_id, url, body, detail = await _updatable(
+        session_factory, tag, resource, device_template
+    )
+    step = lambda: _delete_row(session_factory, model, row_id)  # noqa: E731
+    guard = (
+        _before_the_first_commit(step)
+        if when == "before the commit"
+        else _after_the_first_commit(step)
+    )
+    try:
+        with guard as pending:
+            resp = await client.put(url, json=body)
+        assert pending == []
+        assert (resp.status_code, resp.json()) == (404, {"detail": detail})
+        assert await _count(session_factory, model, model.id == row_id) == 0
+    finally:
+        await _delete_row(session_factory, model, row_id)

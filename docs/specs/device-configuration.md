@@ -417,9 +417,16 @@ internal route of section 7.
   restore whose number collides rolls back, recomputes, and tries again, at most five
   times; then it answers 409
   `Could not allocate a config version number under concurrent writes; retry the request`.
-  Only a unique violation is retried. \
-  Enforced in: `services/inventory/app/routers/device_configs.py` (`_commit_new_version`, `_next_version_number`, `VERSION_ALLOCATION_CONFLICT_DETAIL`); `services/inventory/app/models/device_config_version.py` (`DeviceConfigVersion`); `services/inventory/migrations/versions/0023_config_version_unique_index.py` (`upgrade`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_model_declares_unique_device_version_index`, `test_create_all_schema_refuses_duplicate_version_number`, `test_create_retries_after_version_number_collision`, `test_restore_retries_after_version_number_collision`, `test_create_answers_409_when_version_allocation_keeps_colliding`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_get_distinct_numbers`); `services/inventory/tests/test_config_diff.py` (`test_a_refusal_that_is_not_a_unique_violation_propagates_without_a_retry`, `test_a_unique_violation_is_retried`)
+  Only a unique violation is retried. A foreign-key refusal (SQLSTATE 23503, through
+  `db_refusal.sqlstate_of`) means the device was deleted by another request after the
+  create or restore read it (a version references only its device and a version of
+  the same device, which goes with it): the write is rolled back and answers the
+  route's own 404 `Device not found`, never a 500 (issue #1829, a decision: the route's
+  unknown-device refusal). Any other refusal propagates, a 500. A device deleted
+  between the commit and the answer's read-back is not covered: that read-back still
+  answers 500. \
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`_commit_new_version`, `_next_version_number`, `VERSION_ALLOCATION_CONFLICT_DETAIL`); `services/inventory/app/services/template_service.py` (`_integrity_kind`); `services/inventory/app/models/device_config_version.py` (`DeviceConfigVersion`); `services/inventory/migrations/versions/0023_config_version_unique_index.py` (`upgrade`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_model_declares_unique_device_version_index`, `test_create_all_schema_refuses_duplicate_version_number`, `test_create_retries_after_version_number_collision`, `test_restore_retries_after_version_number_collision`, `test_create_answers_409_when_version_allocation_keeps_colliding`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_get_distinct_numbers`); `services/inventory/tests/test_config_diff.py` (`test_a_refusal_that_is_not_a_unique_violation_propagates_without_a_retry`, `test_a_foreign_key_refusal_answers_the_unknown_device_404_without_a_retry`, `test_a_unique_violation_is_retried`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_config_write_refused_for_another_reason_propagates`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`)
 - **CFG-VER-6.** The list answers the device's versions newest number first, without
   their `config`, as `{items, total, skip, limit}`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`list_config_versions`) \
@@ -767,9 +774,14 @@ apply-job routes of sections 5 and 7.
   Pinned by: `services/inventory/tests/test_dry_run_gate.py` (`test_schedule_dry_run_rejected_against_non_supporting_driver`, `test_schedule_dry_run_rejected_when_metadata_absent`, `test_schedule_dry_run_succeeds_against_supporting_driver`)
 - **CFG-JOB-7.** A schedule stores the device, the version, `scheduled_for` as sent,
   the `reservation_id`, `dry_run`, status `pending`, the caller as `created_by`, and the
-  token's `username` as `author_name`, and answers 201 with the job. \
-  Enforced in: `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_schedule_apply_job`); `tests/e2e/test_device_config_apply_playwright.py` (`test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`); `services/inventory/tests/test_device_audit.py` (`test_config_version_restore_and_schedule_stamp_the_acting_user`)
+  token's `username` as `author_name`, and answers 201 with the job. A device deleted
+  by another request after the schedule read it makes the foreign key refuse the job
+  at the commit (SQLSTATE 23503, through `db_refusal.sqlstate_of`; a version goes only
+  with its device, so 23503 always means the device): the write is rolled back and
+  answers the route's own 404 `Device not found` (issue #1829, a decision). Any other
+  refusal propagates, a 500. \
+  Enforced in: `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`, `_commit_new_job`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_schedule_apply_job`); `tests/e2e/test_device_config_apply_playwright.py` (`test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`); `services/inventory/tests/test_device_audit.py` (`test_config_version_restore_and_schedule_stamp_the_acting_user`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_config_write_refused_for_another_reason_propagates`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`)
 - **CFG-JOB-8.** A device's job list is ordered by `scheduled_for`, latest first, and
   jobs scheduled for the same instant by id ascending, so `skip` and `limit` pages never
   overlap or skip (issue #1589); an unknown device is 404 `Device not found`. \
@@ -795,9 +807,14 @@ apply-job routes of sections 5 and 7.
 - **CFG-JOB-12.** A confirm writes a new `pending` real job (not a dry run) for the same
   device and version, due 10 seconds from now, carrying the source's `reservation_id`
   and the confirming user as `created_by`, answers 201 with it, leaves the source
-  unchanged, and logs `apply_job_promoted_from_dry_run`. \
-  Enforced in: `services/inventory/app/routers/apply_jobs.py` (`confirm_dry_run_apply`) \
-  Pinned by: `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_promotes_dry_run_to_real_apply`, `test_confirm_leaves_source_dry_run_intact`, `test_confirm_non_admin_owner_allowed`); `tests/e2e/test_device_config_apply_playwright.py` (`test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply`)
+  unchanged, and logs `apply_job_promoted_from_dry_run`. A device deleted by another
+  request after the confirm read the source makes the foreign key refuse the new job
+  at the commit; the source job went with the device (ON DELETE CASCADE), so the write
+  is rolled back and answers this route's own 404 `Apply job not found` (issue #1829,
+  a decision: the route has no unknown-device refusal of its own). Any other refusal
+  propagates, a 500. \
+  Enforced in: `services/inventory/app/routers/apply_jobs.py` (`confirm_dry_run_apply`, `_commit_new_job`) \
+  Pinned by: `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_promotes_dry_run_to_real_apply`, `test_confirm_leaves_source_dry_run_intact`, `test_confirm_non_admin_owner_allowed`); `tests/e2e/test_device_config_apply_playwright.py` (`test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`)
 - **CFG-JOB-13.** A confirm repeats none of the schedule-time checks (horizon,
   reservation, driver gate, dry-run support) and does not check device visibility; the
   scheduler's fire-time checks still apply to the new job. \
@@ -2060,10 +2077,10 @@ status.
 | 403 | `Reservation not owned by caller` | a run list or transcript for a reservation the caller does not own | CFG-RUN-1, CFG-TX-5 |
 | 403 | `Admin or superadmin role required` | a non-admin run detail or retry | CFG-RUN-4, CFG-RUN-5 |
 | 403 | `Invalid internal token` | an internal route with a wrong token | CFG-VER-14, CFG-EXEC-6, CFG-VAL-1 |
-| 404 | `Device not found` | an unknown device, or a hidden one for a non-admin read | CFG-AUTH-5, CFG-AUTH-8, CFG-VER-14, CFG-JOB-8 |
+| 404 | `Device not found` | an unknown device, or a hidden one for a non-admin read; a version create or restore, or a schedule, whose device another request deleted before its commit | CFG-AUTH-5, CFG-AUTH-8, CFG-VER-5, CFG-VER-14, CFG-JOB-7, CFG-JOB-8 |
 | 404 | `Config version not found` | an unknown version, or one of another device | CFG-AUTH-8, CFG-VER-7, CFG-VER-8 |
 | 404 | `No config versions for device` | the internal latest read of a device with no versions | CFG-VER-14 |
-| 404 | `Apply job not found` | an unknown job, or a job of a hidden device on the read | CFG-AUTH-5, CFG-JOB-9, CFG-JOB-10, CFG-JOB-11 |
+| 404 | `Apply job not found` | an unknown job, or a job of a hidden device on the read; a confirm whose device (and so its source job) another request deleted before its commit | CFG-AUTH-5, CFG-JOB-9, CFG-JOB-10, CFG-JOB-11, CFG-JOB-12 |
 | 404 | `Driver package not found` | the schema proxy for an unknown driver | CFG-SCHEMA-9 |
 | 404 | `Device <id> not found`, `Template <id> not found` | execution cannot find the device or its template | CFG-EXEC-4 |
 | 404 | `Execution run not found` | an unknown run, or, on a non-admin transcript read, a run on a device the caller may not see | CFG-RUN-4, CFG-RUN-5, CFG-TX-5 |

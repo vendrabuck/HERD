@@ -269,6 +269,13 @@ async def test_bulk_add_devices_removes_from_no_pool():
         assert dev1.id not in device_ids
 
 
+class _UniqueViolation(Exception):
+    """An asyncpg-shaped unique violation: bulk_add_devices tells a duplicate from
+    other refusals by this SQLSTATE alone (issue #1829)."""
+
+    sqlstate = "23505"
+
+
 async def _commit_raising_integrity_error_once(db):
     """Return a side_effect coroutine that raises IntegrityError on first commit.
 
@@ -282,7 +289,7 @@ async def _commit_raising_integrity_error_once(db):
     async def side_effect():
         if not state["fired"]:
             state["fired"] = True
-            raise IntegrityError("INSERT ...", {}, Exception("UNIQUE constraint failed"))
+            raise IntegrityError("INSERT ...", {}, _UniqueViolation("refused"))
         await real_commit()
 
     return side_effect
@@ -646,7 +653,7 @@ def _commit_as_a_concurrent_writer(db, rows):
         for row in rows:
             db.add(row)
         await real_commit()
-        raise IntegrityError("INSERT ...", {}, Exception("UNIQUE constraint failed"))
+        raise IntegrityError("INSERT ...", {}, _UniqueViolation("refused"))
 
     return side_effect
 

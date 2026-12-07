@@ -10,8 +10,20 @@ sets null, INV-DEV-12):
 - `device_templates.hypervisor_id` to `hypervisors.id`: a hypervisor delete
   overlapping a dynamic template create (INV-HYP-7);
 - `ports.device_id` to `devices.id` (ON DELETE CASCADE): a device delete overlapping
-  a port create or a port bulk create, refused at the port's insert, and a port update
-  whose row the cascade removed (INV-PORT-3, INV-PORT-7).
+  a port create or a port bulk create, refused at the port's insert (the create's
+  unknown-device 404), and a port update whose row the cascade removed (INV-PORT-3,
+  INV-PORT-7);
+- `device_config_versions.device_id` and `device_config_apply_jobs.device_id`: a device
+  delete overlapping a config version create or restore, a schedule, or a dry-run
+  confirm (CFG-VER-5, CFG-JOB-7, CFG-JOB-12);
+- `device_group_devices` to `devices.id` and `device_groups.id`: a device or group
+  delete overlapping a group bulk add, refused at the commit or at the flush a later
+  membership check makes (INV-GRP-6, INV-GRP-7).
+
+Two same-row overlaps are here too: a create whose device another request deletes
+between its commit and its read-back, and a PUT of a template, hypervisor, device,
+device group, or driver whose row is deleted before or after its commit; each answers
+the resource's 404 (issue #1829).
 
 The races here run through the real routes on a file-backed SQLite with foreign keys
 enforced, each sequenced at a fixed point: the other request's row is committed from a
@@ -25,6 +37,7 @@ same way with another SQLSTATE. The same races on two real PostgreSQL sessions a
 
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -32,17 +45,27 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device, DeviceStatus
+from app.models.device_config_apply_job import DeviceConfigApplyJob
+from app.models.device_config_version import DeviceConfigVersion
+from app.models.device_group import DeviceGroup, DeviceGroupDevice
 from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
 from app.models.port import Port
 from app.models.template import DeviceTemplate
-from app.services import hypervisor_service, port_service, template_service
+from app.routers import apply_jobs, device_configs
+from app.services import (
+    device_group_service,
+    hypervisor_service,
+    port_service,
+    template_service,
+)
 from fastapi import HTTPException
 from herd_common.enums import TopologyType
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, event, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.sql import Select
 from sqlalchemy.sql.dml import Delete
 
 ADMIN = {"sub": "00000000-0000-0000-0000-000000000001", "username": "admin", "role": "admin"}
@@ -50,6 +73,7 @@ TEMPLATE_DEVICES = {"detail": "Cannot delete template: devices still reference i
 TEMPLATE_PORTS = {"detail": "Cannot delete template: ports still reference it"}
 HYPERVISOR_IN_USE = {"detail": "Cannot delete hypervisor: templates still reference it"}
 PORT_REFUSED = {"detail": "Port violates a database constraint"}
+DEVICE_NOT_FOUND = {"detail": "Device not found"}
 
 _REAL_EXECUTE = AsyncSession.execute
 _REAL_COMMIT = AsyncSession.commit
@@ -476,14 +500,14 @@ async def device_with_port_template(sessions, device_template, port_template):
 
 @pytest.mark.parametrize("deleted", ["device", "port template"])
 @pytest.mark.parametrize("write", ["create", "bulk create"])
-async def test_a_port_write_whose_reference_was_deleted_after_its_read_answers_409(
+async def test_a_port_write_whose_reference_was_deleted_after_its_read_answers_its_refusal(
     client, sessions, device_with_port_template, deleted, write
 ):
     """The device (whose delete would cascade to the port) or the port template is
     deleted by another request after the port write read it: the foreign key refuses
-    the insert at the commit, the write answers 409 `Port violates a database
-    constraint`, as a device create answers the same overlap (INV-DEV-11), and no port
-    is stored."""
+    the insert at the commit and no port is stored. A device gone answers the create's
+    own unknown-device 404; a template gone answers 409 `Port violates a database
+    constraint`, as a device create answers the same overlap (INV-DEV-11)."""
     device, port_template = device_with_port_template
     if deleted == "device":
         step = lambda: _delete_row(sessions, Device, device.id)  # noqa: E731
@@ -500,8 +524,10 @@ async def test_a_port_write_whose_reference_was_deleted_after_its_read_answers_4
         resp = await client.post(url, json=body)
 
     assert pending == []
-    assert resp.status_code == 409
-    assert resp.json() == PORT_REFUSED
+    if deleted == "device":
+        assert (resp.status_code, resp.json()) == (404, DEVICE_NOT_FOUND)
+    else:
+        assert (resp.status_code, resp.json()) == (409, PORT_REFUSED)
     assert await _count(sessions, Port) == 0
 
 
@@ -556,3 +582,353 @@ async def test_a_port_update_refused_at_its_commit_answers_409(sessions, device_
         with _commit_refused(_refusal("23514")), pytest.raises(HTTPException) as refused:
             await port_service.update_port(db, port.id, PortUpdate(field_data={}))
     assert (refused.value.status_code, refused.value.detail) == (409, PORT_REFUSED["detail"])
+
+
+# ---- a device deleted before a config write commits (CFG-VER-5, CFG-JOB-1, CFG-JOB-11) ----
+
+
+@contextmanager
+def _after_the_first_commit(step):
+    """The write's first commit goes through, then `step()` runs (another request,
+    between the commit and the write's read-back); later commits pass through."""
+    pending = [step]
+
+    async def commit(self):
+        await _REAL_COMMIT(self)
+        if pending:
+            await pending.pop()()
+
+    with patch.object(AsyncSession, "commit", commit):
+        yield pending
+
+
+@pytest.fixture
+async def configurable_device(sessions, device_template):
+    """A device whose driver can configure, with one config version and one successful
+    dry-run job of that version (the source a promote reads)."""
+    (device,) = await _add(sessions, _device(device_template.id))
+    (version,) = await _add(
+        sessions,
+        DeviceConfigVersion(
+            device_id=device.id,
+            version_number=1,
+            connection_type="Management",
+            config={"vlan": 100},
+            created_by=uuid.UUID(ADMIN["sub"]),
+        ),
+    )
+    (dry_run,) = await _add(
+        sessions,
+        DeviceConfigApplyJob(
+            device_id=device.id,
+            version_id=version.id,
+            scheduled_for=datetime.now(timezone.utc),
+            dry_run=True,
+            status="success",
+            created_by=uuid.UUID(ADMIN["sub"]),
+        ),
+    )
+    return device, version, dry_run
+
+
+def _config_write(write: str, device, version, dry_run) -> tuple[str, dict]:
+    if write == "config version create":
+        return f"/devices/{device.id}/config-versions", {"config": {"vlan": 200}}
+    if write == "config version restore":
+        return f"/devices/{device.id}/config-versions/{version.id}/restore", {}
+    if write == "schedule":
+        when = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        return f"/devices/{device.id}/config-versions/{version.id}/schedule", {
+            "scheduled_for": when
+        }
+    return f"/apply-jobs/{dry_run.id}/confirm", {}
+
+
+# Each config write and the answer for a device deleted before its commit: the route's
+# own unknown-device refusal, or, for the promote, whose source job is deleted with its
+# device, the route's unknown-job refusal.
+CONFIG_WRITES = {
+    "config version create": (404, {"detail": "Device not found"}),
+    "config version restore": (404, {"detail": "Device not found"}),
+    "schedule": (404, {"detail": "Device not found"}),
+    "promote": (404, {"detail": "Apply job not found"}),
+}
+
+
+@pytest.mark.parametrize("write", list(CONFIG_WRITES))
+async def test_a_device_deleted_before_a_config_write_commits_answers_its_not_found(
+    client, sessions, configurable_device, write
+):
+    """The device is deleted by another request after the write read it: the foreign
+    key refuses the insert at the commit and the answer is the route's not-found 404,
+    never a 500; nothing is stored (the delete took the device's versions and jobs)."""
+    device, version, dry_run = configurable_device
+    url, body = _config_write(write, device, version, dry_run)
+    with (
+        patch(
+            "app.routers.device_configs.find_blocking_reservations_for_device",
+            new=AsyncMock(return_value=[]),
+        ),
+        _before_the_first_commit(lambda: _delete_row(sessions, Device, device.id)) as pending,
+    ):
+        resp = await client.post(url, json=body)
+
+    assert pending == []
+    assert (resp.status_code, resp.json()) == CONFIG_WRITES[write]
+    assert await _count(sessions, DeviceConfigVersion) == 0
+    assert await _count(sessions, DeviceConfigApplyJob) == 0
+
+
+@pytest.mark.parametrize("write", ["config version", "apply job"])
+async def test_a_config_write_refused_for_another_reason_propagates(
+    sessions, configurable_device, write
+):
+    """Only a foreign-key refusal (SQLSTATE 23503) is a deleted device: any other
+    refusal at the commit propagates (a 500), and nothing is stored."""
+    device, version, _ = configurable_device
+    refusal = _refusal("23514")
+    async with sessions() as db:
+        with _commit_refused(refusal), pytest.raises(IntegrityError) as raised:
+            if write == "config version":
+                new = DeviceConfigVersion(
+                    device_id=device.id,
+                    connection_type="Management",
+                    config={"vlan": 300},
+                    created_by=uuid.UUID(ADMIN["sub"]),
+                )
+                await device_configs._commit_new_version(db, device.id, new)
+            else:
+                db.add(
+                    DeviceConfigApplyJob(
+                        device_id=device.id,
+                        version_id=version.id,
+                        scheduled_for=datetime.now(timezone.utc) + timedelta(hours=1),
+                        created_by=uuid.UUID(ADMIN["sub"]),
+                    )
+                )
+                await apply_jobs._commit_new_job(db, HTTPException(status_code=404))
+    assert raised.value is refusal
+    assert await _count(sessions, DeviceConfigVersion) == 1
+    assert await _count(sessions, DeviceConfigApplyJob) == 1
+
+
+# ---- the device group bulk add (INV-GRP-5, INV-GRP-6) ----
+
+
+@contextmanager
+def _before_the_existence_check_of(device_id, step):
+    """The bulk add awaits `step()` once, just before its membership check for
+    `device_id`; that check's query flushes the rows added before it."""
+    done: list[bool] = []
+
+    async def execute(self, statement, *args, **kwargs):
+        if (
+            not done
+            and isinstance(statement, Select)
+            and DeviceGroupDevice.__table__ in statement.get_final_froms()
+            and str(device_id.hex) in str(statement.compile(compile_kwargs={"literal_binds": True}))
+        ):
+            done.append(True)
+            await step()
+        return await _REAL_EXECUTE(self, statement, *args, **kwargs)
+
+    with patch.object(AsyncSession, "execute", execute):
+        yield done
+
+
+@pytest.mark.parametrize("where", ["commit", "flush"])
+async def test_a_device_deleted_before_the_bulk_add_writes_answers_422_naming_it(
+    client, sessions, device_template, where
+):
+    """A requested device deleted by another request after the bulk add resolved it:
+    the foreign key refuses the membership row at the commit, or at the flush the next
+    membership check makes, and the answer is the documented unknown-device 422 naming
+    it; nothing is added (INV-GRP-5)."""
+    first, second = await _add(sessions, _device(device_template.id), _device(device_template.id))
+    (group,) = await _add(sessions, DeviceGroup(name=f"grp-{uuid.uuid4().hex[:8]}"))
+    step = lambda: _delete_row(sessions, Device, first.id)  # noqa: E731
+    # By its commit the bulk add has written (the "No Pool" removal), and SQLite's one
+    # writer lock keeps a second connection out until then: the refusal at the commit
+    # is made by refusing the commit after the delete, as the database would.
+    guard = (
+        _commit_refused(_refusal("23503"), step)
+        if where == "commit"
+        else _before_the_existence_check_of(second.id, step)
+    )
+    with guard as hooked:
+        resp = await client.post(
+            f"/device-groups/{group.id}/devices/bulk",
+            json={"device_ids": [str(first.id), str(second.id)]},
+        )
+
+    assert hooked == [True]
+    assert (resp.status_code, resp.json()) == (422, {"detail": f"Devices not found: {first.id}"})
+    assert (
+        await _count(sessions, DeviceGroupDevice, DeviceGroupDevice.device_group_id == group.id)
+        == 0
+    )
+
+
+async def test_a_group_deleted_before_the_bulk_add_commits_answers_404(
+    client, sessions, device_template
+):
+    (device,) = await _add(sessions, _device(device_template.id))
+    (group,) = await _add(sessions, DeviceGroup(name=f"grp-{uuid.uuid4().hex[:8]}"))
+    step = lambda: _delete_row(sessions, DeviceGroup, group.id)  # noqa: E731
+    with _commit_refused(_refusal("23503"), step):
+        resp = await client.post(
+            f"/device-groups/{group.id}/devices/bulk", json={"device_ids": [str(device.id)]}
+        )
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Device group not found"})
+    assert await _count(sessions, DeviceGroupDevice) == 0
+
+
+async def test_a_bulk_add_refused_for_another_reason_propagates(sessions, device_template):
+    """Only 23505 is a duplicate (recounted) and 23503 a deleted device or group; any
+    other refusal propagates, and nothing is added."""
+    (device,) = await _add(sessions, _device(device_template.id))
+    (group,) = await _add(sessions, DeviceGroup(name=f"grp-{uuid.uuid4().hex[:8]}"))
+    refusal = _refusal("23514")
+    async with sessions() as db:
+        with _commit_refused(refusal), pytest.raises(IntegrityError) as raised:
+            await device_group_service.bulk_add_devices(db, group.id, [device.id])
+    assert raised.value is refusal
+    assert await _count(sessions, DeviceGroupDevice) == 0
+
+
+# ---- a create's read-back after its commit (INV-DEV-1, INV-PORT-3) ----
+
+
+def _create_write(write: str, device, port_template, device_template) -> tuple[str, dict]:
+    if write == "device create":
+        return "/devices", {
+            "name": "dev-late",
+            "template_id": str(device_template.id),
+            "topology_type": "PHYSICAL",
+            "field_data": {},
+        }
+    body = {"template_id": str(port_template.id), "field_data": {}}
+    if write == "port create":
+        return f"/devices/{device.id}/ports", {**body, "name": "eth0"}
+    return f"/devices/{device.id}/ports/bulk", {
+        **body,
+        "name_prefix": "eth",
+        "starting_index": 0,
+        "instances": 3,
+    }
+
+
+@pytest.mark.parametrize("write", ["device create", "port create", "port bulk create"])
+async def test_a_row_deleted_between_the_create_commit_and_its_read_back_answers_404(
+    client, sessions, device_template, device_with_port_template, write
+):
+    """Another request deletes the device right after the create committed (for a port,
+    its device's delete cascades to the port): the read-back finds no row and the
+    answer is the unknown device's 404, not a 500."""
+    device, port_template = device_with_port_template
+    url, body = _create_write(write, device, port_template, device_template)
+
+    async def delete_the_device():
+        async with sessions() as s:
+            target = device.id if write != "device create" else None
+            if target is None:
+                target = (
+                    await s.execute(select(Device.id).where(Device.name == "dev-late"))
+                ).scalar_one()
+            await s.execute(delete(Device).where(Device.id == target))
+            await s.commit()
+
+    with _after_the_first_commit(delete_the_device) as pending:
+        resp = await client.post(url, json=body)
+
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, DEVICE_NOT_FOUND)
+    assert await _count(sessions, Port) == 0
+
+
+async def test_a_port_deleted_between_the_update_commit_and_its_read_back_answers_404(
+    client, sessions, device_with_port_template
+):
+    device, port_template = device_with_port_template
+    (port,) = await _add(
+        sessions,
+        Port(name="eth0", device_id=device.id, template_id=port_template.id, field_data={}),
+    )
+    with (
+        patch.object(port_service, "assert_port_uncabled", new=AsyncMock(return_value=None)),
+        _after_the_first_commit(lambda: _delete_row(sessions, Device, device.id)) as pending,
+    ):
+        resp = await client.put(f"/ports/{port.id}", json={"name": "eth9"})
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Port not found"})
+
+
+# ---- an update whose own row is deleted before or after its commit ----
+
+
+async def _updatable(sessions, resource: str, device_template):
+    """(model, row id, url, body, the resource's 404 detail)."""
+    if resource == "template":
+        (row,) = await _add(sessions, _template("port"))
+        return (
+            DeviceTemplate,
+            row.id,
+            f"/templates/{row.id}",
+            {"description": "x"},
+            ("Template not found"),
+        )
+    if resource == "hypervisor":
+        (row,) = await _add(sessions, _hypervisor())
+        return (
+            Hypervisor,
+            row.id,
+            f"/hypervisors/{row.id}",
+            {"name": "hv-renamed"},
+            ("Hypervisor not found"),
+        )
+    if resource == "device":
+        (row,) = await _add(sessions, _device(device_template.id))
+        return Device, row.id, f"/devices/{row.id}", {"name": "dev-renamed"}, "Device not found"
+    if resource == "device group":
+        (row,) = await _add(sessions, DeviceGroup(name=f"grp-{uuid.uuid4().hex[:8]}"))
+        return (
+            DeviceGroup,
+            row.id,
+            f"/device-groups/{row.id}",
+            {"name": "grp-renamed"},
+            ("Device group not found"),
+        )
+    (row,) = await _add(sessions, _driver())
+    return (
+        DriverPackage,
+        row.id,
+        f"/drivers/{row.id}",
+        {"description": "x"},
+        ("Driver package not found"),
+    )
+
+
+UPDATABLE = ["template", "hypervisor", "device", "device group", "driver"]
+
+
+@pytest.mark.parametrize("when", ["before the commit", "after the commit"])
+@pytest.mark.parametrize("resource", UPDATABLE)
+async def test_a_row_deleted_before_or_after_its_update_commits_answers_404(
+    client, sessions, device_template, resource, when
+):
+    """Another request deletes the row the PUT read: before the commit the UPDATE
+    changes no row (SQLAlchemy's StaleDataError), after it the read-back finds none;
+    either way the answer is the resource's own 404, never a 500, as a port update
+    answers (INV-PORT-7)."""
+    model, row_id, url, body, detail = await _updatable(sessions, resource, device_template)
+    step = lambda: _delete_row(sessions, model, row_id)  # noqa: E731
+    guard = (
+        _before_the_first_commit(step)
+        if when == "before the commit"
+        else _after_the_first_commit(step)
+    )
+    with guard as pending:
+        resp = await client.put(url, json=body)
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, {"detail": detail})
+    assert await _count(sessions, model, model.id == row_id) == 0
