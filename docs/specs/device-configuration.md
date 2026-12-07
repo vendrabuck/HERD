@@ -1578,7 +1578,7 @@ is WIRE-DRIVER-7 in `provisioning-and-wiring.md`.
   `has_schema: false`; the L3 VRF capability check returns the text as the drive
   gate's reason, which the retry tick records with one attempt counted, so it stops at
   `WIRING_RETRY_MAX_ATTEMPTS` and the downloads with it, and a reconcile records with
-  none, WIRE-L3-14). The execution service log line names both digests. A mismatch
+  none, WIRE-L3-14). The execution service log line names the digest of the bytes it downloaded; the expected one is on the device's or template's record. A mismatch
   that persists means the stored archive and the driver's recorded SHA256 disagree,
   and a file replace of the right package repairs it. \
   Enforced in: `services/execution/app/services/driver_loader.py` (`load_driver`, `is_sha256_hex`, `DriverDigestInvalidError`, `DriverDigestMismatchError`, `is_permanent_load_failure`) \

@@ -634,12 +634,14 @@ async def load_driver(
     # and template read), so a plain comparison is used.
     downloaded_sha256 = hashlib.sha256(package_bytes).hexdigest()
     if downloaded_sha256 != driver_sha256:
+        # Only the digest computed here is logged. The expected one comes from the
+        # caller's device or template record, which the code scanner treats as
+        # sensitive by its source; an operator reads it from that record.
         logger.error(
-            "Downloaded package for driver %s has SHA256 %s, not the expected %s; "
-            "nothing was extracted or cached",
+            "Downloaded package for driver %s has SHA256 %s, which is not the SHA256 "
+            "its record names; nothing was extracted or cached",
             driver_id,
             downloaded_sha256,
-            driver_sha256,
         )
         raise DriverDigestMismatchError(
             f"Downloaded package for driver {driver_id} does not hash to the expected "
