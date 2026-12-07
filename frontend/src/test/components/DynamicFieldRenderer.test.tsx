@@ -259,3 +259,73 @@ describe("DynamicFieldRenderer fields keyed like inherited members", () => {
     expect(Object.getOwnPropertyDescriptor(next, name)?.value).toBe(true);
   });
 });
+
+// Issue #1828 review: the form follows the display rule's classification
+// (INV-DEV-18). A key either of whose definitions counts as `password`, and a
+// field whose type is missing or not a known one, gets the password input
+// (placeholder "password"), or the `********` span when read-only, so its
+// value is never in clear and an admin can still type one.
+describe("DynamicFieldRenderer password classification", () => {
+  const STORED = "stored-value-never-in-clear";
+  const twice = (first: string, second: string): SectionDefinition[] => [
+    { name: "A", fields: [{ key: "k", label: "First k", type: first } as FieldDefinition] },
+    { name: "B", fields: [{ key: "k", label: "Second k", type: second } as FieldDefinition] },
+  ];
+  const odd = (type: unknown): SectionDefinition[] => [
+    {
+      name: "Odd",
+      fields: [{ key: "odd", label: "Odd field", ...(type === undefined ? {} : { type }) } as FieldDefinition],
+    },
+  ];
+
+  it.each([
+    ["string then password", twice("string", "password")],
+    ["password then string", twice("password", "string")],
+  ])("renders both definitions of a key defined as %s as password inputs", (_kind, sections) => {
+    render(<DynamicFieldRenderer sections={sections} fieldData={{ k: STORED }} onChange={() => {}} />);
+    for (const label of ["First k", "Second k"]) {
+      const input = screen.getByLabelText(label);
+      expect(input).toHaveAttribute("type", "password");
+      expect(input).toHaveAttribute("placeholder", "password");
+    }
+    expect(document.querySelector('input[type="text"]')).toBeNull();
+  });
+
+  it("keeps a key defined twice as text when neither definition is a password", () => {
+    render(
+      <DynamicFieldRenderer sections={twice("string", "string")} fieldData={{ k: STORED }} onChange={() => {}} />,
+    );
+    expect(screen.getByLabelText("First k")).toHaveAttribute("type", "text");
+    expect(screen.getByLabelText("Second k")).toHaveAttribute("type", "text");
+  });
+
+  it.each([
+    ["a missing type", undefined],
+    ["an unknown type", "text"],
+    ["a type that is not a string", 7],
+  ])("renders a field with %s as a password input an admin can type into", async (_kind, type) => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<DynamicFieldRenderer sections={odd(type)} fieldData={{ odd: STORED }} onChange={onChange} />);
+    const input = screen.getByLabelText("Odd field") as HTMLInputElement;
+    expect(input).toHaveAttribute("type", "password");
+    expect(input).toHaveAttribute("placeholder", "password");
+    expect(input.value).toBe(STORED);
+    await user.type(input, "Z");
+    expect(onChange).toHaveBeenLastCalledWith({ odd: `${STORED}Z` });
+  });
+
+  it.each([
+    ["a key defined as string and password", twice("string", "password"), ["First k", "Second k"]],
+    ["a missing type", odd(undefined), ["Odd field"]],
+    ["an unknown type", odd("text"), ["Odd field"]],
+  ])("shows %s read-only as ********, never the stored text", (_kind, sections, labels) => {
+    render(<DynamicFieldRenderer sections={sections} fieldData={{ k: STORED, odd: STORED }} readOnly />);
+    // The read-only form of a password field is a span, which a label cannot
+    // name, so the masks are counted: one per field.
+    for (const label of labels) expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.getAllByText("********")).toHaveLength(labels.length);
+    expect(document.body).not.toHaveTextContent(STORED);
+    expect(document.querySelector("input")).toBeNull();
+  });
+});

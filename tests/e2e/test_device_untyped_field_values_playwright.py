@@ -156,9 +156,35 @@ def _seed(page, suffix: str) -> dict:
     return seed
 
 
-def _teardown(page, seed: dict) -> None:
-    """Delete the copy and the device (their ports go with them), port template,
-    template, and driver, in that order. Each refusal is printed, never hidden."""
+def _delete_copies_named(page, seed: dict, copy_name: str) -> None:
+    """Delete every device named `copy_name` that `seed` does not already record. A
+    Duplicate whose answer the test never saw (a timeout after the create committed)
+    leaves a copy only its name finds, and that copy would block the template and
+    driver deletes. Each refusal is printed, never hidden."""
+    resp = pw_api(
+        page,
+        "GET",
+        "/inventory/devices",
+        params={"search": copy_name, "limit": 100},
+        allow_errors=True,
+    )
+    if resp.status_code != 200:
+        log_cleanup_failure("device copy lookup", copy_name, resp)
+        return
+    for device in resp.json().get("items", []):
+        if device.get("name") == copy_name and device.get("id") != seed.get("copy_device_id"):
+            deleted = pw_api(
+                page, "DELETE", f"/inventory/devices/{device['id']}", allow_errors=True
+            )
+            log_cleanup_failure("device copy", device["id"], deleted)
+
+
+def _teardown(page, seed: dict, copy_name: str | None = None) -> None:
+    """Delete the copy (looked up by `copy_name` too when given) and the device (their
+    ports go with them), port template, template, and driver, in that order. Each
+    refusal is printed, never hidden."""
+    if copy_name is not None:
+        _delete_copies_named(page, seed, copy_name)
     for kind, key, path in (
         ("device copy", "copy_device_id", "/inventory/devices/"),
         ("device", "device_id", "/inventory/devices/"),
@@ -239,6 +265,11 @@ def test_a_ports_password_value_is_masked_for_an_admin_like_the_devices_own(pw_p
         _teardown(pw_page, seed)
 
 
+def _isolated(text: str) -> str:
+    """`text` between U+2068 and U+2069, as the page's `isolated` writes it."""
+    return f"\u2068{text}\u2069"
+
+
 def _refuse_preference_writes(route):
     if route.request.method == "GET":
         route.continue_()
@@ -253,6 +284,7 @@ def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page
     copies every other value, the port included."""
     pw_login(pw_page)
     suffix = uuid.uuid4().hex[:8]
+    device_name = f"pw-untyped-dev-{suffix}"
     seed: dict = {}
     pw_page.route("**/api/user-profile/preferences**", _refuse_preference_writes)
     try:
@@ -270,9 +302,18 @@ def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page
             f"/inventory/templates/{seed['port_template_id']}",
             json={"sections": _port_section("snmp_community")},
         )
-        device_name = f"pw-untyped-dev-{suffix}"
 
         pw_page.goto(f"{HOST_BASE_URL}/inventory")
+        # A saved status, template, or topology filter (one leaked by another test,
+        # issue #1070) would hide the new row. Clear it locally through the Filters
+        # region's control; the preference write it causes is refused by the route
+        # above, so the saved value is untouched.
+        pw_page.wait_for_load_state("networkidle")
+        panel_clear = pw_page.get_by_role("region", name="Filters").get_by_role(
+            "button", name="Clear filters"
+        )
+        if panel_clear.count():
+            panel_clear.click()
         pw_page.get_by_placeholder("Search devices by name...").fill(device_name)
         row = pw_page.get_by_role("row").filter(has_text=device_name)
         expect(row).to_have_count(1, timeout=WAIT_MS)
@@ -289,11 +330,14 @@ def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page
         assert copy["field_data"] == {"host": "e2e-host"}
 
         # The toast comes after the last port create, so the ports are read after it.
+        # Each port name and key is isolated between U+2068 and U+2069 (CONVENTIONS,
+        # Toasts), which the page's text carries.
         expect(
             pw_page.locator(TOAST_BARS).filter(
                 has_text=(
                     "Device duplicated with 1 port(s). Values with no template field were "
-                    f"left out: the device: password; port {PORT_NAME}: community."
+                    f"left out: the device: {_isolated('password')}; "
+                    f"port {_isolated(PORT_NAME)}: {_isolated('community')}."
                 )
             )
         ).to_be_visible(timeout=WAIT_MS)
@@ -303,4 +347,4 @@ def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page
         expect(pw_page.locator("body")).not_to_contain_text(STORED_VALUE)
     finally:
         pw_page.unroute("**/api/user-profile/preferences**", _refuse_preference_writes)
-        _teardown(pw_page, seed)
+        _teardown(pw_page, seed, copy_name=f"Copy of {device_name}")

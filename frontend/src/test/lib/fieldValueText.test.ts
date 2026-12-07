@@ -3,10 +3,15 @@
 // `NON_PASSWORD_FIELD_TYPES`) in src/lib/untypedFieldKeys.ts, shared by the
 // device page's fields and its ports section (INV-DEV-13, INV-PORT-11).
 //
-// The type list must be inventory's (INV-RED-4): the last test reads
-// `NON_PASSWORD_FIELD_TYPES` out of services/common/herd_common/field_masking.py
-// and compares. That file sits outside this app's Vite root and this tsconfig
-// carries no Node types, so the read goes through process.getBuiltinModule with
+// The type list must be inventory's (INV-RED-4): `is the same list as
+// inventory's NON_PASSWORD_FIELD_TYPES` reads `NON_PASSWORD_FIELD_TYPES` out of
+// services/common/herd_common/field_masking.py and compares. Its limit: the
+// read accepts one assignment of the name (a second statement that assigns it
+// fails the test) whose value is `frozenset({...})` around a set display of
+// plain double-quoted literals, on one line or several, with or without a
+// type annotation; any other shape fails rather than being read wrongly, and
+// the parity read's own tests pin each case. That file sits outside this
+// app's Vite root and this tsconfig carries no Node types, so the read goes through process.getBuiltinModule with
 // a local type, as src/test/manual/manualSearch.test.ts reads the manual.
 import { describe, expect, it } from "vitest";
 import {
@@ -61,6 +66,21 @@ describe("fieldValueText (issue #1828)", () => {
     ["a number field holding zero", "mtu", 0, "0"],
     ["a boolean field holding true", "lacp", true, "Yes"],
     ["a boolean field holding false", "lacp", false, "No"],
+    // A field retyped to boolean keeps what it stored: only a stored boolean
+    // reads as Yes or No, anything else shows as stored.
+    ["a boolean field holding the string false", "lacp", "false", "false"],
+    ["a boolean field holding the string 0", "lacp", "0", "0"],
+    ["a boolean field holding the number 0", "lacp", 0, "0"],
+    ["a boolean field holding the string true", "lacp", "true", "true"],
+    ["a boolean field holding the number 1", "lacp", 1, "1"],
+    ["a boolean field holding an object", "lacp", { on: true }, '{"on":true}'],
+    ["a boolean field holding a list", "lacp", [true, "x"], '[true,"x"]'],
+    ["a string field holding an object", "speed", { a: 1, b: [2] }, '{"a":1,"b":[2]}'],
+    ["a string field holding a list", "speed", ["10G", 1], '["10G",1]'],
+    ["a string field holding an empty list", "speed", [], "[]"],
+    ["a number field holding a string", "mtu", "9000", "9000"],
+    ["a dropdown field holding a boolean", "mode", true, "true"],
+    ["a password field holding an object", "secret", { a: 1 }, MASKED_FIELD_VALUE],
     ["a dropdown field", "mode", "trunk", "trunk"],
     ["a field with no type", "untyped", "v1", MASKED_FIELD_VALUE],
     ["a field whose type is not a known one", "legacy", "v2", MASKED_FIELD_VALUE],
@@ -140,6 +160,51 @@ describe("definedFieldTypes (issue #1828)", () => {
   });
 });
 
+// The parity read, and its limits: the backend file must assign
+// NON_PASSWORD_FIELD_TYPES exactly once, at the start of a line, as
+// `frozenset({...})` around a set display of plain double-quoted literals; the
+// assignment may span lines, carry a type annotation, and end the set with a
+// trailing comma. Any other shape (a second statement that reassigns the name,
+// a computed set, a single-quoted literal) fails here instead of being read
+// wrongly.
+const BACKEND_FILE = "services/common/herd_common/field_masking.py";
+const FRONTEND_FILE = "frontend/src/lib/untypedFieldKeys.ts";
+const PARITY_MESSAGE =
+  `NON_PASSWORD_FIELD_TYPES differs between ${BACKEND_FILE} and ${FRONTEND_FILE}: ` +
+  "edit both files so they list the same types";
+
+function backendNonPasswordTypes(source: string): string[] {
+  const assignments = source.match(/^NON_PASSWORD_FIELD_TYPES\b/gm) ?? [];
+  if (assignments.length !== 1) {
+    throw new Error(
+      `${BACKEND_FILE} must assign NON_PASSWORD_FIELD_TYPES exactly once at the start of a line, ` +
+        `found ${assignments.length}; keep it one statement so ${FRONTEND_FILE} can mirror it`,
+    );
+  }
+  const match =
+    /^NON_PASSWORD_FIELD_TYPES(?:\s*:[^=\n]+)?\s*=\s*frozenset\(\s*\{([^}]*)\}\s*,?\s*\)/m.exec(source);
+  if (match === null) {
+    throw new Error(
+      `NON_PASSWORD_FIELD_TYPES in ${BACKEND_FILE} is not frozenset({...}) of plain string literals; ` +
+        `edit it and ${FRONTEND_FILE} together`,
+    );
+  }
+  return match[1]
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item !== "")
+    .map((item) => {
+      // \x22 is the double quote, spelled so this regex holds no quote
+      // character for the spec drift guard's literal scan to pair.
+      const quoted = /^\x22([^\x22]*)\x22$/.exec(item);
+      if (quoted === null) {
+        throw new Error(`not a plain double-quoted literal in ${BACKEND_FILE}: ${item}`);
+      }
+      return quoted[1];
+    })
+    .sort();
+}
+
 describe("NON_PASSWORD_FIELD_TYPES (issue #1828)", () => {
   it("is exactly the template schema's types other than password", () => {
     expect(EVERY_NON_PASSWORD_TYPE_LISTED).toBe(true);
@@ -151,21 +216,46 @@ describe("NON_PASSWORD_FIELD_TYPES (issue #1828)", () => {
   });
 
   it("is the same list as inventory's NON_PASSWORD_FIELD_TYPES (INV-RED-4)", () => {
-    const source = nodeFs.readFileSync(
-      new URL("../../../../services/common/herd_common/field_masking.py", HERE),
-      "utf-8",
-    );
-    const match = /^NON_PASSWORD_FIELD_TYPES = frozenset\(\{([^}]*)\}\)$/m.exec(source);
-    expect(match, "NON_PASSWORD_FIELD_TYPES = frozenset({...}) not found").not.toBeNull();
-    const backend = (match as RegExpExecArray)[1]
-      .split(",")
-      .map((item) => item.trim())
-      .filter((item) => item !== "")
-      .map((item) => {
-        const quoted = /^"([^"]*)"$/.exec(item);
-        expect(quoted, `not a plain string literal: ${item}`).not.toBeNull();
-        return (quoted as RegExpExecArray)[1];
-      });
-    expect([...NON_PASSWORD_FIELD_TYPES].sort()).toEqual(backend.sort());
+    const source = nodeFs.readFileSync(new URL(`../../../../${BACKEND_FILE}`, HERE), "utf-8");
+    expect([...NON_PASSWORD_FIELD_TYPES].sort(), PARITY_MESSAGE).toEqual(backendNonPasswordTypes(source));
+  });
+});
+
+describe("the parity read of field_masking.py (issue #1828)", () => {
+  const FRONTEND = [...NON_PASSWORD_FIELD_TYPES].sort();
+  const ONE_LINE = 'NON_PASSWORD_FIELD_TYPES = frozenset({"string", "number", "boolean", "dropdown"})';
+
+  it.each([
+    ["the one-line form", `X = 1\n${ONE_LINE}\n`],
+    [
+      "a multi-line reformat with a trailing comma",
+      'NON_PASSWORD_FIELD_TYPES = frozenset(\n    {\n        "string",\n        "number",\n        "boolean",\n        "dropdown",\n    }\n)\n',
+    ],
+    [
+      "a type annotation",
+      'NON_PASSWORD_FIELD_TYPES: frozenset[str] = frozenset({"string", "number", "boolean", "dropdown"})\n',
+    ],
+    ["a use of the name further down", `${ONE_LINE}\n\ndef f(t):\n    return t in NON_PASSWORD_FIELD_TYPES\n`],
+  ])("reads %s as the frontend's list", (_kind, source) => {
+    expect(backendNonPasswordTypes(source)).toEqual(FRONTEND);
+  });
+
+  it("differs from the frontend's list when the backend adds a type or drops one", () => {
+    const added = ONE_LINE.replace('"dropdown"', '"dropdown", "ipv4"');
+    const dropped = ONE_LINE.replace(', "dropdown"', "");
+    expect(backendNonPasswordTypes(added)).not.toEqual(FRONTEND);
+    expect(backendNonPasswordTypes(added)).toContain("ipv4");
+    expect(backendNonPasswordTypes(dropped)).not.toEqual(FRONTEND);
+    expect(backendNonPasswordTypes(dropped)).not.toContain("dropdown");
+  });
+
+  it.each([
+    ["a second statement that reassigns the name", `${ONE_LINE}\nNON_PASSWORD_FIELD_TYPES = frozenset({"string"})\n`],
+    ["an augmented reassignment", `${ONE_LINE}\nNON_PASSWORD_FIELD_TYPES |= {"ipv4"}\n`],
+    ["no assignment", 'OTHER = frozenset({"string"})\n'],
+    ["a computed set", "NON_PASSWORD_FIELD_TYPES = frozenset(TYPES)\n"],
+    ["a single-quoted literal", "NON_PASSWORD_FIELD_TYPES = frozenset({'string', \"number\"})\n"],
+  ])("refuses %s", (_kind, source) => {
+    expect(() => backendNonPasswordTypes(source)).toThrow(BACKEND_FILE);
   });
 });

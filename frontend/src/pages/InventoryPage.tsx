@@ -19,10 +19,13 @@ import { useAuthStore } from "@/stores/authStore";
 import { copyName } from "@/lib/copyName";
 import {
   copyOutcomeText,
+  copySections,
   fieldDataForCopy,
+  portsForCopy,
   type DroppedKeys,
   type PortCopyFailure,
 } from "@/lib/deviceCopy";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { errorDetail, loadFailureDetail } from "@/lib/errors";
 import { toastErrorUntilDismissed, toastSuccessUntilDismissed } from "@/lib/toastUntilDismissed";
 import { isAdminRole } from "@/lib/roles";
@@ -271,8 +274,9 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showC
 
 /**
  * Each template's sections by id, read fresh (`GET /templates/{id}`), one read
- * per distinct id, all at once. A read that fails, or answers sections that
- * are not a list, maps to null: the copy then leaves nothing out (INV-LIST-20).
+ * per distinct id, all at once. A read that fails, or answers something that is
+ * not of a template's shape (`copySections`), maps to null: the copy then
+ * leaves nothing out (INV-LIST-20).
  */
 async function readTemplateSections(
   ids: readonly string[],
@@ -282,8 +286,7 @@ async function readTemplateSections(
   return new Map(
     distinct.map((id, i) => {
       const read = reads[i];
-      const sections = read.status === "fulfilled" ? read.value?.sections : undefined;
-      return [id, Array.isArray(sections) ? sections : null];
+      return [id, read.status === "fulfilled" ? copySections(read.value) : null];
     }),
   );
 }
@@ -532,20 +535,29 @@ export function InventoryPage() {
   // judged against the template as it is now. Each copy leaves out the keys
   // its template does not define, which a create refuses (INV-FIELD-1); a
   // template that cannot be read leaves out nothing, so inventory judges the
-  // values as stored and a refusal is reported with its reason.
+  // values as stored and a refusal is reported with its reason. A failure
+  // before the device create writes nothing and says so; a failure while a
+  // port is copied counts as that port's failure.
   const handleCopy = async (device: Device) => {
     let ports: Port[];
     try {
-      ports = await fetchPorts(device.id);
+      ports = portsForCopy(await fetchPorts(device.id));
     } catch (err) {
       toast.error(`Could not read the device's ports, so nothing was copied. ${loadFailureDetail(err)}`);
       return;
     }
-    const sections = await readTemplateSections([
-      device.template_id,
-      ...ports.map((port) => port.template_id),
-    ]);
-    const deviceCopy = fieldDataForCopy(device.field_data, sections.get(device.template_id) ?? null);
+    let sections: Map<string, SectionDefinition[] | null>;
+    let deviceCopy: ReturnType<typeof fieldDataForCopy>;
+    try {
+      sections = await readTemplateSections([
+        device.template_id,
+        ...ports.map((port) => port.template_id),
+      ]);
+      deviceCopy = fieldDataForCopy(device.field_data, sections.get(device.template_id) ?? null);
+    } catch (err) {
+      toast.error(`Could not read the device's values, so nothing was copied. ${loadFailureDetail(err)}`);
+      return;
+    }
 
     let newDevice: Device;
     try {
@@ -561,11 +573,11 @@ export function InventoryPage() {
     }
 
     const dropped: DroppedKeys[] =
-      deviceCopy.dropped.length > 0 ? [{ label: "the device", keys: deviceCopy.dropped }] : [];
+      deviceCopy.dropped.length > 0 ? [{ port: null, keys: deviceCopy.dropped }] : [];
     const failures: PortCopyFailure[] = [];
     for (const port of ports) {
-      const portCopy = fieldDataForCopy(port.field_data, sections.get(port.template_id) ?? null);
       try {
+        const portCopy = fieldDataForCopy(port.field_data, sections.get(port.template_id) ?? null);
         await createPort.mutateAsync({
           deviceId: newDevice.id,
           data: {
@@ -575,16 +587,17 @@ export function InventoryPage() {
           },
         });
         if (portCopy.dropped.length > 0) {
-          dropped.push({ label: `port ${port.name}`, keys: portCopy.dropped });
+          dropped.push({ port: port.name, keys: portCopy.dropped });
         }
       } catch (err) {
         failures.push({ name: port.name, reason: loadFailureDetail(err) });
       }
     }
 
+    // Port names and keys are operator text (CONVENTIONS, Toasts).
     const text = copyOutcomeText({ portCount: ports.length, failures, dropped });
-    if (failures.length > 0) toastErrorUntilDismissed(text);
-    else if (dropped.length > 0) toastSuccessUntilDismissed(text);
+    if (failures.length > 0) toastErrorUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
+    else if (dropped.length > 0) toastSuccessUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
     else toast.success(text);
   };
 

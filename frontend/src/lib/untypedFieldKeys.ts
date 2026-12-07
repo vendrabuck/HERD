@@ -59,8 +59,11 @@ export function definedFieldTypes(sections: unknown): Map<string, unknown> {
  *
  * - An empty value (missing, null, or the empty string) shows `-`.
  * - Any other value shows in clear only when `types` defines `key` with one of
- *   `NON_PASSWORD_FIELD_TYPES`: a boolean field's value as `Yes` or `No`,
- *   every other as `String(value)`.
+ *   `NON_PASSWORD_FIELD_TYPES`: a stored boolean under a `boolean` field as
+ *   `Yes` or `No`; every other value as stored, whatever the field's type (a
+ *   field retyped from `string` to `boolean` that still holds `"false"` shows
+ *   `false`, never `Yes`): an object or a list as `JSON.stringify` of it, any
+ *   other value as `String(value)`.
  * - Every other value shows as `MASKED_FIELD_VALUE`: a password field, a field
  *   whose type is missing or unknown, a key the template does not define, and
  *   any value of a row whose template is not loaded.
@@ -80,7 +83,8 @@ export function fieldValueText(
   if (types === null || !types.has(key)) return MASKED_FIELD_VALUE;
   const fieldType = types.get(key);
   if (isPasswordType(fieldType)) return MASKED_FIELD_VALUE;
-  if (fieldType === "boolean") return value ? "Yes" : "No";
+  if (fieldType === "boolean" && typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "object") return JSON.stringify(value);
   return String(value);
 }
 

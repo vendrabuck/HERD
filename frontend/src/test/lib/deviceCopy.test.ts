@@ -6,9 +6,12 @@ import {
   COPY_KEYS_SHOWN,
   COPY_LIST_MAX_LENGTH,
   copyOutcomeText,
+  copySections,
   droppedKeysText,
   fieldDataForCopy,
   portFailuresText,
+  portsForCopy,
+  UnreadablePortsError,
 } from "@/lib/deviceCopy";
 import type { SectionDefinition } from "@/types/template.types";
 
@@ -52,63 +55,178 @@ describe("fieldDataForCopy (issue #1827)", () => {
   });
 });
 
+// Operator text in the toast (port names, keys) is isolated (CONVENTIONS,
+// Toasts): written out here with escapes, never through the product's helper.
+const FSI = "\u2068";
+const PDI = "\u2069";
+const RLO = "\u202E";
+const iso = (text: string) => `${FSI}${text}${PDI}`;
+
+/** True when every isolate `text` opens is closed, paired as the bidi algorithm pairs them. */
+function isolatesClosed(text: string): boolean {
+  let open = 0;
+  for (const point of Array.from(text)) {
+    if (point === "\u2066" || point === "\u2067" || point === FSI) open++;
+    else if (point === PDI && open > 0) open--;
+  }
+  return open === 0;
+}
+
 describe("Duplicate toast text (issue #1827)", () => {
   it("names at most COPY_KEYS_SHOWN keys per entry and COPY_ENTRIES_SHOWN entries", () => {
     expect(COPY_KEYS_SHOWN).toBe(3);
     expect(COPY_ENTRIES_SHOWN).toBe(3);
-    expect(droppedKeysText([{ label: "the device", keys: ["a", "b", "c"] }])).toBe(
-      "the device: a, b, c",
+    expect(droppedKeysText([{ port: null, keys: ["a", "b", "c"] }])).toBe(
+      `the device: ${iso("a")}, ${iso("b")}, ${iso("c")}`,
     );
-    expect(droppedKeysText([{ label: "the device", keys: ["a", "b", "c", "d", "e"] }])).toBe(
-      "the device: a, b, c, and 2 more",
+    expect(droppedKeysText([{ port: null, keys: ["a", "b", "c", "d", "e"] }])).toBe(
+      `the device: ${iso("a")}, ${iso("b")}, ${iso("c")}, and 2 more`,
     );
-    const four = ["p1", "p2", "p3", "p4"].map((p) => ({ label: `port ${p}`, keys: ["k"] }));
-    expect(droppedKeysText(four.slice(0, 3))).toBe("port p1: k; port p2: k; port p3: k");
-    expect(droppedKeysText(four)).toBe("port p1: k; port p2: k; port p3: k; and 1 more");
+    const four = ["p1", "p2", "p3", "p4"].map((p) => ({ port: p, keys: ["k"] }));
+    const three = `port ${iso("p1")}: ${iso("k")}; port ${iso("p2")}: ${iso("k")}; port ${iso("p3")}: ${iso("k")}`;
+    expect(droppedKeysText(four.slice(0, 3))).toBe(three);
+    expect(droppedKeysText(four)).toBe(`${three}; and 1 more`);
+  });
+
+  it("isolates each port name and key, so a direction control in one reorders nothing after it", () => {
+    const name = `eth${RLO}0`;
+    const key = `k${RLO}ey`;
+    expect(droppedKeysText([{ port: name, keys: [key] }])).toBe(`port ${iso(name)}: ${iso(key)}`);
+    expect(portFailuresText([{ name, reason: "Unknown fields: x" }])).toBe(`${iso(name)} (Unknown fields: x)`);
+    expect(
+      copyOutcomeText({
+        portCount: 2,
+        failures: [{ name, reason: "r" }],
+        dropped: [{ port: null, keys: [key] }],
+      }),
+    ).toBe(
+      `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso(name)} (r). ` +
+        `Values with no template field were left out: the device: ${iso(key)}.`,
+    );
   });
 
   it("cuts a list longer than COPY_LIST_MAX_LENGTH characters, counting code points", () => {
     const long = "\u{1D11E}".repeat(400);
-    const text = droppedKeysText([{ label: `port ${long}`, keys: ["k"] }]);
+    const text = droppedKeysText([{ port: long, keys: ["k"] }]);
     expect(Array.from(text)).toHaveLength(COPY_LIST_MAX_LENGTH);
-    expect(text.endsWith("...")).toBe(true);
-    const fits = "x".repeat(COPY_LIST_MAX_LENGTH - "port : k".length);
-    expect(droppedKeysText([{ label: `port ${fits}`, keys: ["k"] }])).toBe(`port ${fits}: k`);
+    expect(text.endsWith(`${PDI}...`)).toBe(true);
+    const fits = "x".repeat(COPY_LIST_MAX_LENGTH - "port : ".length - 4 - 1);
+    expect(droppedKeysText([{ port: fits, keys: ["k"] }])).toBe(`port ${iso(fits)}: ${iso("k")}`);
     const failure = portFailuresText([{ name: long, reason: "r" }]);
     expect(Array.from(failure)).toHaveLength(COPY_LIST_MAX_LENGTH);
   });
 
+  it.each([
+    ["a port name", [{ port: `${RLO}${"n".repeat(400)}`, keys: ["k"] }], 1],
+    ["a key", [{ port: null, keys: [`${RLO}${"n".repeat(400)}`] }], 1],
+    ["a name that opens isolates of its own", [{ port: `\u2067\u2066${"n".repeat(400)}`, keys: ["k"] }], 3],
+    // The name's own first U+2069 closes the isolate around it, so the cut
+    // falls outside every isolate and there is nothing to close.
+    ["a name that closes more than it opens", [{ port: `${PDI}${PDI}${"n".repeat(400)}`, keys: ["k"] }], 0],
+  ])("closes every isolate a cut inside %s leaves open, within COPY_LIST_MAX_LENGTH", (_kind, entries, closers) => {
+    const text = droppedKeysText(entries);
+    expect(Array.from(text)).toHaveLength(COPY_LIST_MAX_LENGTH);
+    expect(text.endsWith(`n${PDI.repeat(closers)}...`)).toBe(true);
+    expect(isolatesClosed(text)).toBe(true);
+  });
+
+  it("closes the isolate a cut leaves open in the port failures list", () => {
+    const text = portFailuresText([{ name: `${RLO}${"n".repeat(400)}`, reason: "r" }]);
+    expect(Array.from(text)).toHaveLength(COPY_LIST_MAX_LENGTH);
+    expect(text.endsWith(`${PDI}...`)).toBe(true);
+    expect(isolatesClosed(text)).toBe(true);
+  });
+
+  it("adds no closer when the cut falls outside every isolate", () => {
+    // A short name, then a long reason that the cut falls inside: the head
+    // keeps every point up to COPY_LIST_MAX_LENGTH - 3, then `...`.
+    const text = portFailuresText([{ name: "eth0", reason: "r".repeat(400) }]);
+    const prefix = `${iso("eth0")} (`;
+    expect(text).toBe(`${prefix}${"r".repeat(COPY_LIST_MAX_LENGTH - 3 - Array.from(prefix).length)}...`);
+  });
+
   it("names each refused port with its reason, at most COPY_ENTRIES_SHOWN", () => {
     const failures = ["a", "b", "c", "d", "e"].map((name) => ({ name, reason: `no ${name}` }));
-    expect(portFailuresText(failures.slice(0, 1))).toBe("a (no a)");
-    expect(portFailuresText(failures)).toBe("a (no a); b (no b); c (no c); and 2 more");
+    expect(portFailuresText(failures.slice(0, 1))).toBe(`${iso("a")} (no a)`);
+    expect(portFailuresText(failures)).toBe(
+      `${iso("a")} (no a); ${iso("b")} (no b); ${iso("c")} (no c); and 2 more`,
+    );
   });
 
   it.each([
     [{ portCount: 0, failures: [], dropped: [] }, "Device duplicated"],
     [{ portCount: 2, failures: [], dropped: [] }, "Device duplicated with 2 port(s)"],
     [
-      { portCount: 0, failures: [], dropped: [{ label: "the device", keys: ["x"] }] },
-      "Device duplicated. Values with no template field were left out: the device: x.",
+      { portCount: 0, failures: [], dropped: [{ port: null, keys: ["x"] }] },
+      `Device duplicated. Values with no template field were left out: the device: ${iso("x")}.`,
     ],
     [
-      { portCount: 2, failures: [], dropped: [{ label: "port eth0", keys: ["x", "y"] }] },
-      "Device duplicated with 2 port(s). Values with no template field were left out: port eth0: x, y.",
+      { portCount: 2, failures: [], dropped: [{ port: "eth0", keys: ["x", "y"] }] },
+      `Device duplicated with 2 port(s). Values with no template field were left out: port ${iso("eth0")}: ${iso("x")}, ${iso("y")}.`,
     ],
     [
       { portCount: 3, failures: [{ name: "eth1", reason: "Required field missing: speed" }], dropped: [] },
-      "Device duplicated, but 1 of 3 port(s) failed to copy: eth1 (Required field missing: speed).",
+      `Device duplicated, but 1 of 3 port(s) failed to copy: ${iso("eth1")} (Required field missing: speed).`,
     ],
     [
       {
         portCount: 3,
         failures: [{ name: "eth1", reason: "Unknown fields: z" }],
-        dropped: [{ label: "the device", keys: ["x"] }],
+        dropped: [{ port: null, keys: ["x"] }],
       },
-      "Device duplicated, but 1 of 3 port(s) failed to copy: eth1 (Unknown fields: z). " +
-        "Values with no template field were left out: the device: x.",
+      `Device duplicated, but 1 of 3 port(s) failed to copy: ${iso("eth1")} (Unknown fields: z). ` +
+        `Values with no template field were left out: the device: ${iso("x")}.`,
     ],
   ])("words outcome %# as its toast text", (outcome, text) => {
     expect(copyOutcomeText(outcome)).toBe(text);
+  });
+});
+
+describe("the answers a copy reads (issue #1827 review)", () => {
+  const FIELD = { key: "speed", label: "Speed", type: "string" };
+
+  it("reads the sections of a template-shaped answer", () => {
+    const sections = [{ name: "Link", fields: [FIELD] }, { name: "No fields key" }];
+    expect(copySections({ id: "t", sections })).toBe(sections);
+    expect(copySections({ id: "t", sections: [] })).toEqual([]);
+  });
+
+  it.each([
+    ["no answer", null],
+    ["a list", [{ name: "S", fields: [FIELD] }]],
+    ["no sections", { id: "t" }],
+    ["null sections", { id: "t", sections: null }],
+    ["sections that are an object", { id: "t", sections: { name: "S", fields: [FIELD] } }],
+    ["a null section", { id: "t", sections: [null] }],
+    ["a string section", { id: "t", sections: ["S"] }],
+    ["a list section", { id: "t", sections: [[FIELD]] }],
+    ["fields that are not a list", { id: "t", sections: [{ name: "S", fields: FIELD }] }],
+    ["a null field", { id: "t", sections: [{ name: "S", fields: [FIELD, null] }] }],
+    ["a field with no key", { id: "t", sections: [{ name: "S", fields: [{ label: "L", type: "string" }] }] }],
+    ["a field whose key is not a string", { id: "t", sections: [{ name: "S", fields: [{ key: 5 }] }] }],
+  ])("reads an answer with %s as unreadable (null)", (_kind, answer) => {
+    expect(copySections(answer)).toBeNull();
+  });
+
+  const PORT = { id: "p1", name: "eth0", template_id: "pt-1", field_data: { speed: "1G" } };
+
+  it("passes a list of ports through", () => {
+    const ports = [PORT, { ...PORT, id: "p2", name: "eth1", field_data: {} }];
+    expect(portsForCopy(ports)).toBe(ports);
+    expect(portsForCopy([])).toEqual([]);
+  });
+
+  it.each([
+    ["no answer", null],
+    ["an object", { items: [PORT] }],
+    ["a string", "eth0"],
+    ["a null port", [PORT, null]],
+    ["a port with no name", [{ ...PORT, name: undefined }]],
+    ["a port whose name is not a string", [{ ...PORT, name: 7 }]],
+    ["a port whose template id is not a string", [{ ...PORT, template_id: null }]],
+    ["a port whose field data is null", [{ ...PORT, field_data: null }]],
+    ["a port whose field data is a list", [{ ...PORT, field_data: ["1G"] }]],
+  ])("refuses a ports answer with %s", (_kind, answer) => {
+    expect(() => portsForCopy(answer)).toThrow(UnreadablePortsError);
   });
 });
