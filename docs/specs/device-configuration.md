@@ -99,9 +99,9 @@ write their own runs, `provisioning-and-wiring.md` and `dynamic-resources.md`):
 | job `pending` | job `running` | the apply scheduler (`fire_job`) | conditional update on `pending` | nothing | CFG-STATE-2 |
 | job `pending` | job `cancelled` | `DELETE /apply-jobs/{id}` | creator or admin; conditional update on `pending` | nothing | CFG-STATE-3, CFG-STATE-4 |
 | job `running` | job `pending` | the stale sweep | `fired_at` null and claimed (`claimed_at`) over 300 seconds ago | nothing | CFG-STATE-5 |
-| job `running` | job `skipped` | the apply scheduler | reservation not active, or creator not authorized | nothing | CFG-STATE-6 |
-| job `running` | job `success` or `failed` | the apply scheduler | the execute outcome | nothing | CFG-STATE-7 |
-| any job status | job `failed` | the scheduler loop after `fire_job` raised | none (by id) | nothing | CFG-STATE-8 |
+| job `running` | job `skipped` | the apply scheduler | reservation not active, or creator not authorized; conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-6, CFG-STATE-7 |
+| job `running` | job `success` or `failed` | the apply scheduler | the execute outcome; conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-7 |
+| job `running` | job `failed` | the scheduler loop after `fire_job` raised | conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-8 |
 | (none) | run `PENDING` | `run_driver_action` | the action gate passed | nothing | CFG-RUNSTATE-1 |
 | run `PENDING` | run `FAILED` | `run_driver_action` | driver load failed, or `configure` input refused | nothing | CFG-RUNSTATE-2 |
 | run `PENDING` | run `RUNNING` | `run_driver_action` | none | nothing | CFG-RUNSTATE-3 |
@@ -109,13 +109,17 @@ write their own runs, `provisioning-and-wiring.md` and `dynamic-resources.md`):
 | run `RUNNING` | run `SUCCESS`, `FAILED`, or `TIMEOUT` | `run_driver_action` | the sandbox result | nothing | CFG-RUNSTATE-4 |
 | run `PENDING` or `RUNNING` | run `FAILED` | `run_driver_action` (`_fail_run_unexpected`) | an unexpected exception; conditional update on `PENDING` or `RUNNING` | nothing | CFG-RUNSTATE-5 |
 
-**Concurrency.** The scheduler's claim and the cancel are compare-and-swap updates on
-`pending`, so exactly one of them wins a pending job. `_due_jobs` also selects with
-`FOR UPDATE SKIP LOCKED` on Postgres, but the lock is released at the first commit
-inside `fire_job`, so the claim is what keeps two schedulers off one job. Every other
-job write and every run write reads the row and overwrites it, except the final
-`FAILED` write after an unexpected exception (CFG-RUNSTATE-5), which is conditional on
-`PENDING` or `RUNNING`.
+**Concurrency.** Every write of a job's status is a compare-and-swap on the status it
+moves from. The scheduler's claim and the cancel are conditional on `pending`, so
+exactly one of them wins a pending job. The stale sweep is conditional on `running`.
+Every write after a claim (the terminal write and the crash write) is conditional on
+`running` and on the `claimed_at` that claim wrote, so a claim never writes a job it no
+longer holds: one the stale sweep re-queued, or that another scheduler claimed since
+(issue #1834). `_due_jobs` also selects with `FOR UPDATE SKIP LOCKED` on Postgres, but
+the listing's session ends before any claim, so the claim is what keeps two schedulers
+off one job. Every run write reads the row and overwrites it, except the final `FAILED`
+write after an unexpected exception (CFG-RUNSTATE-5), which is conditional on `PENDING`
+or `RUNNING`.
 
 **Rules.**
 
@@ -127,7 +131,7 @@ job write and every run write reads the row and overwrites it, except the final
   `status = 'pending'`; when it changes no row, another scheduler won and this one fires
   nothing. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_due_jobs`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_bails_when_already_claimed`, `test_due_jobs_returns_only_pending_and_due`, `test_claim_takes_only_the_job_being_fired`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_bails_when_already_claimed`, `test_due_jobs_returns_only_pending_and_due`, `test_claim_takes_only_the_job_being_fired`, `test_each_job_status_write_moves_only_the_status_it_moves_from`)
 - **CFG-STATE-3.** A cancel sets a job read as `pending` to `cancelled`; any other status
   is refused (CFG-JOB-10). \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`cancel_apply_job`) \
@@ -154,14 +158,32 @@ job write and every run write reads the row and overwrites it, except the final
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skipped_when_reservation_not_active`, `test_fire_job_skips_when_creator_no_longer_authorized`)
 - **CFG-STATE-7.** Otherwise a claimed job becomes `failed` (version gone, driver cannot
   configure, or any non-success execute outcome) or `success`, with `run_id`, `error`,
-  and `fired_at` written together. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_post_internal_execute`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_success`, `test_fire_job_failed_when_execution_returns_500`, `test_fire_job_fails_when_version_was_deleted`, `test_fire_job_fails_when_driver_cannot_configure`)
-- **CFG-STATE-8.** When `fire_job` raises, the loop marks that job `failed` with
-  `scheduler crash` from a fresh session, by job id and with no status guard, and moves
-  on to the next job; a failure of that write is only logged. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_mark_failed_in_fresh_session`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_recovers_when_fire_job_crashes`, `test_mark_failed_in_fresh_session_records_failure`, `test_mark_failed_in_fresh_session_swallows_session_error`)
+  and `fired_at` written together. This write, and the `skipped` write of CFG-STATE-6,
+  is one update conditional on `status = 'running'` and on the `claimed_at` the claim
+  wrote. When it changes no row (the stale sweep re-queued the job, and another claim
+  may hold it now), nothing of the outcome is stored: the job row, the version's
+  `last_apply_run_id`, and the device's current config pointer (CFG-SCHED-10) are left
+  to the claim that holds the job. \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_finish`, `_held_by_this_claim`, `_post_internal_execute`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_success`, `test_fire_job_failed_when_execution_returns_500`, `test_fire_job_fails_when_version_was_deleted`, `test_fire_job_fails_when_driver_cannot_configure`, `test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_a_terminal_write_for_a_job_no_longer_this_claims_stores_nothing`)
+- **CFG-STATE-8.** When `fire_job` raises, the loop closes that job's session (which
+  rolls it back), then marks the job `failed` with `scheduler crash` and `fired_at` from
+  a fresh session, with one update conditional on `status = 'running'` and on the
+  `claimed_at` this claim wrote; the job id and the claim time are fixed before
+  anything that can raise, so a crash inside a flush is recorded like any other. Then
+  it moves on to the next job; a failure of that write is only logged (issue #1834).
+  So the crash write changes a job only while this claim holds it: a job whose claim
+  raised stays as it is (`pending` is tried at the next tick; `cancelled`, `success`,
+  `failed`, and `skipped` are never changed, so a cancel answered 204 stays
+  `cancelled`, CFG-STATE-4), and a job another scheduler claimed since is not touched.
+  A job whose execute call had answered keeps that answer when its terminal write was
+  stored before the crash (committed, including a commit whose acknowledgement was
+  lost); when the crash came before that write was stored (the terminal write or its
+  commit failed with nothing stored, a refused pointer move included), the job is
+  recorded `failed` with `scheduler crash`, although execution may have run the
+  configuration. \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_fire_jobs`, `_mark_failed_in_fresh_session`, `_held_by_this_claim`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_recovers_when_fire_job_crashes`, `test_mark_failed_in_fresh_session_records_failure`, `test_mark_failed_in_fresh_session_swallows_session_error`, `test_mark_failed_in_fresh_session_writes_only_the_named_job`, `test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_a_job_cancelled_between_the_listing_and_a_claim_that_raises_stays_cancelled`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`, `test_a_terminal_write_refused_at_its_flush_is_recorded_as_a_crash`); `services/inventory/tests/test_device_configs.py` (`test_a_cancel_answered_204_stays_cancelled_when_the_claim_then_raises`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`)
 - **CFG-RUNSTATE-1.** `run_driver_action` writes the run row as `PENDING` only after the
   action gate (CFG-GATE-4) passed, and before it loads the driver. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `create_execution_run`) \
@@ -786,10 +808,12 @@ re-checking at fire time that the job may still run.
   Enforced in: `services/inventory/app/main.py` (`run_scheduler_loop`); `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_fires_due_jobs`)
 - **CFG-SCHED-2.** Each tick runs the stale sweep (CFG-STATE-5), then takes at most 10
-  `pending` jobs whose time has come, oldest `scheduled_for` first, and fires them one
-  after another. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_due_jobs`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_due_jobs_returns_only_pending_and_due`, `test_run_scheduler_loop_fires_due_jobs`)
+  `pending` jobs whose time has come, oldest `scheduled_for` first, in a session that
+  ends before any claim, and fires them one after another, each in a session of its
+  own, so a job that raises (an aborted transaction, a dropped connection, row locks)
+  never fails or holds up the claim of the next (issue #1834). \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_list_due_job_ids`, `_due_jobs`, `_fire_jobs`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_due_jobs_returns_only_pending_and_due`, `test_run_scheduler_loop_fires_due_jobs`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`)
 - **CFG-SCHED-3.** A tick that fails waits twice as long as the last, up to ten
   intervals or 300 seconds, whichever is larger; a good tick resets the wait. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`) \

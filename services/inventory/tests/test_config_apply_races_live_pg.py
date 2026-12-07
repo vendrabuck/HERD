@@ -13,6 +13,14 @@ a real Postgres, through the production functions:
     (`fire_job`) race for one pending job, in both orders. Exactly one wins: a 204
     cancel means nothing reached execution; a claim that won means the cancel answered
     409 and the job fired.
+  - #1834, rules CFG-SCHED-2 and CFG-STATE-8: a batch fired by `_fire_jobs` in which
+    one job's claim fails with a statement error. PostgreSQL aborts that job's
+    transaction (SQLite does not), so a batch on one session would fail every later
+    claim; with a session per job the other jobs are claimed and fired, the job whose
+    claim failed stays `pending`, never `failed`. A first job whose session still holds
+    the listing's row locks when it fails (a failure that is not a statement error,
+    so the transaction is open) does not leave the crash write or the next claim
+    waiting on them.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED). Gate-ledger scoping (issue #819): the gate runs this against
@@ -38,19 +46,28 @@ from app.models.device_config_version import DeviceConfigVersion
 from app.models.template import DeviceTemplate
 from app.routers import device_configs
 from app.routers.apply_jobs import cancel_apply_job
+from app.services import apply_scheduler
 from app.services.apply_scheduler import fire_job
 from fastapi import HTTPException
 from herd_common.enums import TopologyType
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
 
 # The unit-suite conftest sets DB_SCHEMA="", so the mapped tables carry no schema;
-# the live database keeps them under "inventory".
-_CONNECT_ARGS = {"server_settings": {"search_path": "inventory"}}
+# the live database keeps them under "inventory". The server ends a session left idle
+# inside a transaction for 30 seconds, so a test that fails while a session it lost
+# track of holds row locks (the scheduler stall of #1834) fails instead of leaving
+# its teardown waiting on those locks.
+_CONNECT_ARGS = {
+    "server_settings": {
+        "search_path": "inventory",
+        "idle_in_transaction_session_timeout": "30000",
+    }
+}
 
 TERMINAL_JOB_STATUSES = ("success", "failed", "skipped", "cancelled")
 # How long a blocked task is given to prove it is blocked.
@@ -295,3 +312,85 @@ async def test_claim_holds_the_row_first_cancel_answers_409(session_factory, dev
     )
     execute.assert_awaited_once()
     assert await _status(session_factory, job_id) == "success"
+
+
+async def _pending_jobs(session_factory, device_id, count: int) -> list[uuid.UUID]:
+    """`count` pending jobs on one version of the device, in creation order."""
+    async with session_factory() as s:
+        version = _new_version(device_id, 0)
+        version.version_number = 1
+        s.add(version)
+        await s.flush()
+        jobs = [
+            DeviceConfigApplyJob(
+                device_id=device_id,
+                version_id=version.id,
+                scheduled_for=datetime.now(timezone.utc) + LEAD,
+                status="pending",
+                created_by=uuid.UUID(ADMIN["sub"]),
+            )
+            for _ in range(count)
+        ]
+        s.add_all(jobs)
+        await s.commit()
+        return [job.id for job in jobs]
+
+
+def _claim_fails_for(job_id: uuid.UUID, *, holding_locks_on: list[uuid.UUID] | None = None):
+    """fire_job whose claim for `job_id` fails; every other job is fired for real.
+
+    By default the claim fails with a statement error (division by zero, SQLSTATE
+    22012), which aborts the session's transaction. With `holding_locks_on`, the
+    session first locks those rows FOR UPDATE, as the listing does, and the claim
+    then fails in Python, so the transaction stays open and keeps its locks (an
+    aborted PostgreSQL transaction has already let go of its locks)."""
+    real = apply_scheduler.fire_job
+
+    async def fire(db, job, client, *, claimed_at):
+        if job.id == job_id:
+            if holding_locks_on:
+                await db.execute(
+                    select(DeviceConfigApplyJob.id)
+                    .where(DeviceConfigApplyJob.id.in_(holding_locks_on))
+                    .with_for_update()
+                )
+                raise RuntimeError("the claim failed")
+            await db.execute(text("SELECT 1 / 0"))
+        await real(db, job, client, claimed_at=claimed_at)
+
+    return patch.object(apply_scheduler, "fire_job", fire)
+
+
+async def test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired(
+    session_factory, device_id, execute
+):
+    first, broken, last = await _pending_jobs(session_factory, device_id, 3)
+
+    with _claim_fails_for(broken):
+        await asyncio.wait_for(
+            apply_scheduler._fire_jobs(session_factory, [first, broken, last], client=None),
+            timeout=20,
+        )
+
+    assert await _status(session_factory, first) == "success"
+    assert await _status(session_factory, broken) == "pending"
+    assert await _status(session_factory, last) == "success"
+    assert execute.await_count == 2
+
+
+async def test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing(
+    session_factory, device_id, execute
+):
+    first, second = await _pending_jobs(session_factory, device_id, 2)
+
+    with _claim_fails_for(first, holding_locks_on=[first, second]):
+        # Bounded: a crash write or a claim waiting on the failed session's locks
+        # would wait for as long as that session stayed open.
+        await asyncio.wait_for(
+            apply_scheduler._fire_jobs(session_factory, [first, second], client=None),
+            timeout=20,
+        )
+
+    assert await _status(session_factory, first) == "pending"
+    assert await _status(session_factory, second) == "success"
+    execute.assert_awaited_once()

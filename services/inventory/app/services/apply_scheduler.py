@@ -64,10 +64,10 @@ async def _due_jobs(db: AsyncSession, now: datetime, limit: int = 10) -> list[De
     ignores FOR UPDATE; tests cover the lost-race path via the conditional
     UPDATE in `fire_job` instead.
 
-    Locks release on the next commit on this session. The per-job loop calls
-    `fire_job`, which commits at each terminal flip, so locks on remaining rows
-    in this batch are released between jobs. The conditional UPDATE in
-    `fire_job`'s claim step closes the resulting window.
+    The locks last only as long as the listing's transaction: the loop lists in a
+    session of its own (`_list_due_job_ids`) that ends before any job is claimed,
+    and each job is then fired in a session of its own (`_fire_jobs`). The
+    conditional UPDATE in `fire_job`'s claim step closes the resulting window.
     """
     rows = await db.execute(
         select(DeviceConfigApplyJob)
@@ -220,66 +220,129 @@ async def _resweep_stale_running(
     return result.rowcount or 0
 
 
+def _held_by_this_claim(job_id: uuid.UUID, claimed_at: datetime):
+    """The guard of every write after a claim (issue #1834): the job is still
+    `running` and still carries the `claimed_at` this claim wrote. A job the stale
+    sweep re-queued (which clears `claimed_at`), or that another scheduler claimed
+    since (which writes its own), is no longer this claim's to write."""
+    return (
+        DeviceConfigApplyJob.id == job_id,
+        DeviceConfigApplyJob.status == "running",
+        DeviceConfigApplyJob.claimed_at == claimed_at,
+    )
+
+
 async def _mark_failed_in_fresh_session(
     session_factory: async_sessionmaker[AsyncSession],
     job_id: uuid.UUID,
+    claimed_at: datetime,
     error: str,
-) -> None:
-    """Record a job failure using a fresh session.
+) -> bool:
+    """Record a crash of `fire_job` as `failed`, from a fresh session, for a job
+    this scheduler claimed and has not finished (issue #1834).
 
-    Used after fire_job raises so we do not depend on the session that just
-    crashed. Swallows secondary errors: this is best-effort cleanup, the
-    resweep will catch anything we still miss.
+    The write is a compare-and-swap on `status = 'running'` and on the
+    `claimed_at` the claim wrote, so it changes only a job this scheduler holds:
+    a job whose claim raised stays as it is (`pending` is tried at the next tick;
+    `cancelled`, `success`, `failed`, and `skipped` are never changed), and a job
+    whose terminal write was already stored keeps that outcome. Returns whether a
+    row was written. Swallows secondary errors: this is best-effort cleanup, and a
+    job left `running` is re-queued by the stale sweep.
     """
     try:
         async with session_factory() as fresh:
-            await fresh.execute(
+            result = await fresh.execute(
                 update(DeviceConfigApplyJob)
-                .where(DeviceConfigApplyJob.id == job_id)
+                .where(*_held_by_this_claim(job_id, claimed_at))
                 .values(
                     status="failed",
                     error=error,
                     fired_at=datetime.now(timezone.utc),
                 )
+                .execution_options(synchronize_session=False)
             )
             await fresh.commit()
     except Exception:
         logger.exception("could not record fire_job crash for job %s", job_id)
+        return False
+    if not result.rowcount:
+        logger.info("apply job %s is not running under this claim; crash not recorded", job_id)
+        return False
+    return True
+
+
+async def _finish(
+    db: AsyncSession,
+    job_id: uuid.UUID,
+    claimed_at: datetime,
+    status: str,
+    error: str | None,
+    run_id: uuid.UUID | None = None,
+) -> bool:
+    """Write a claimed job's terminal status, `error`, `run_id`, and `fired_at`
+    together, as a compare-and-swap on this claim (`_held_by_this_claim`). Does not
+    commit. Returns False, writing nothing, when the job is no longer this claim's."""
+    result = await db.execute(
+        update(DeviceConfigApplyJob)
+        .where(*_held_by_this_claim(job_id, claimed_at))
+        .values(
+            status=status,
+            error=error,
+            run_id=run_id,
+            fired_at=datetime.now(timezone.utc),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if not result.rowcount:
+        logger.warning(
+            "apply job %s is no longer running under this claim; outcome %s not recorded",
+            job_id,
+            status,
+        )
+        return False
+    return True
 
 
 async def fire_job(
     db: AsyncSession,
     job: DeviceConfigApplyJob,
     client: httpx.AsyncClient,
+    *,
+    claimed_at: datetime | None = None,
 ) -> None:
     """Drive a single due job through to terminal state.
 
     The claim step is a conditional UPDATE: only flip to `running` if the row
     is still `pending`. If another replica raced us and won the lock, the
     UPDATE affects 0 rows and we return without firing. This is the canonical
-    optimistic-concurrency claim, paired with the FOR UPDATE SKIP LOCKED in
-    `_due_jobs` it makes the claim race-safe.
+    optimistic-concurrency claim; the claim, not the FOR UPDATE SKIP LOCKED in
+    `_due_jobs`, is what keeps two schedulers off one job.
+
+    The claim writes `claimed_at` (the caller's value, so the crash path in
+    `_fire_jobs` can name the claim it made; now when none is given), and every
+    later write of the job is a compare-and-swap on `running` and that value
+    (`_finish`), so this claim never overwrites a job it no longer holds.
     """
+    job_id = job.id
+    claimed_at = claimed_at or datetime.now(timezone.utc)
     claim = await db.execute(
         update(DeviceConfigApplyJob)
         .where(
-            DeviceConfigApplyJob.id == job.id,
+            DeviceConfigApplyJob.id == job_id,
             DeviceConfigApplyJob.status == "pending",
         )
-        .values(status="running", claimed_at=datetime.now(timezone.utc))
+        .values(status="running", claimed_at=claimed_at)
     )
     await db.commit()
     if claim.rowcount == 0:
-        logger.info("apply job %s already claimed by another scheduler; skipping", job.id)
+        logger.info("apply job %s already claimed by another scheduler; skipping", job_id)
         return
     await db.refresh(job)
 
     if job.reservation_id is not None:
         active = await _reservation_active(client, job.reservation_id)
         if not active:
-            job.status = "skipped"
-            job.error = "reservation not currently active"
-            job.fired_at = datetime.now(timezone.utc)
+            await _finish(db, job_id, claimed_at, "skipped", "reservation not currently active")
             await db.commit()
             return
 
@@ -288,17 +351,13 @@ async def fire_job(
     # time a deferred job fires, and the reservation_id branch above only
     # re-verifies that specific reservation, not the creator's standing.
     if not await _creator_still_authorized(job):
-        job.status = "skipped"
-        job.error = CREATOR_UNAUTHORIZED_ERROR
-        job.fired_at = datetime.now(timezone.utc)
+        await _finish(db, job_id, claimed_at, "skipped", CREATOR_UNAUTHORIZED_ERROR)
         await db.commit()
         return
 
     version = await db.get(DeviceConfigVersion, job.version_id)
     if version is None:
-        job.status = "failed"
-        job.error = "config version no longer exists"
-        job.fired_at = datetime.now(timezone.utc)
+        await _finish(db, job_id, claimed_at, "failed", "config version no longer exists")
         await db.commit()
         return
 
@@ -314,17 +373,17 @@ async def fire_job(
     if device is not None:
         driver = driver_for_device(device)
         if driver is not None and not connection_type_supports_configure(driver.connection_type):
-            job.status = "failed"
-            job.error = DRIVER_CANNOT_CONFIGURE_ERROR
-            job.fired_at = datetime.now(timezone.utc)
+            await _finish(db, job_id, claimed_at, "failed", DRIVER_CANNOT_CONFIGURE_ERROR)
             await db.commit()
             return
 
     new_status, run_id, error = await _post_internal_execute(client, job, version.config)
-    job.status = new_status
-    job.run_id = run_id
-    job.error = error
-    job.fired_at = datetime.now(timezone.utc)
+    if not await _finish(db, job_id, claimed_at, new_status, error, run_id):
+        # The job is no longer this claim's (the stale sweep re-queued it): its
+        # outcome, and the records that go with it, are left to the claim that
+        # holds it now.
+        await db.commit()
+        return
     if new_status == "success":
         if run_id is not None:
             version.last_apply_run_id = run_id
@@ -334,6 +393,46 @@ async def fire_job(
         if not job.dry_run:
             await move_current_config_pointer(db, job.device_id, version.id)
     await db.commit()
+
+
+async def _list_due_job_ids(
+    session_factory: async_sessionmaker[AsyncSession], now: datetime
+) -> list[uuid.UUID]:
+    """Run the stale sweep, then list the ids of the due jobs. The listing's session
+    ends here, so its row locks are released before any claim (issue #1834)."""
+    async with session_factory() as db:
+        await _resweep_stale_running(db, now)
+        return [job.id for job in await _due_jobs(db, now)]
+
+
+async def _fire_jobs(
+    session_factory: async_sessionmaker[AsyncSession],
+    job_ids: list[uuid.UUID],
+    client: httpx.AsyncClient,
+) -> None:
+    """Fire each job in a session of its own, one after another (issue #1834).
+
+    One session per job, not one for the batch: a job whose `fire_job` raises
+    leaves whatever it did to its own session (an aborted transaction, a dropped
+    connection, expired instances, row locks), and that session is closed, which
+    rolls it back, before the crash is recorded and before the next job is
+    touched. So one job's failure never fails another job's claim, and the crash
+    write never waits on a lock that session held. The job id and the claim time
+    are fixed before anything that can raise.
+    """
+    for job_id in job_ids:
+        claimed_at = datetime.now(timezone.utc)
+        try:
+            async with session_factory() as db:
+                job = await db.get(DeviceConfigApplyJob, job_id)
+                if job is None:
+                    continue
+                await fire_job(db, job, client, claimed_at=claimed_at)
+        except Exception:
+            logger.exception("fire_job crashed for job %s", job_id)
+            await _mark_failed_in_fresh_session(
+                session_factory, job_id, claimed_at, "scheduler crash"
+            )
 
 
 async def run_scheduler_loop(session_factory: async_sessionmaker[AsyncSession]) -> None:
@@ -352,19 +451,10 @@ async def run_scheduler_loop(session_factory: async_sessionmaker[AsyncSession]) 
         tick_failed = False
         try:
             now = datetime.now(timezone.utc)
-            async with session_factory() as db:
-                await _resweep_stale_running(db, now)
-                due = await _due_jobs(db, now)
-                if due:
-                    async with httpx.AsyncClient() as client:
-                        for job in due:
-                            try:
-                                await fire_job(db, job, client)
-                            except Exception:
-                                logger.exception("fire_job crashed for job %s", job.id)
-                                await _mark_failed_in_fresh_session(
-                                    session_factory, job.id, "scheduler crash"
-                                )
+            due_ids = await _list_due_job_ids(session_factory, now)
+            if due_ids:
+                async with httpx.AsyncClient() as client:
+                    await _fire_jobs(session_factory, due_ids, client)
         except asyncio.CancelledError:
             logger.info("apply scheduler cancelled; exiting loop")
             raise
