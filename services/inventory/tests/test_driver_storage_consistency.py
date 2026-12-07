@@ -650,16 +650,28 @@ async def test_a_delete_commits_the_row_delete_before_it_removes_the_archive(cli
     assert _files_under(local_root) == []
 
 
-DELETE_REFUSALS = [
-    pytest.param(
-        lambda: _statement_raising(Delete, IntegrityError("DELETE", {}, Exception(ERROR_TEXT))),
-        id="statement",
-    ),
-    pytest.param(
-        lambda: _commit_raising(IntegrityError("COMMIT", {}, Exception(ERROR_TEXT))),
-        id="commit",
-    ),
-]
+class _Refusal(Exception):
+    """An asyncpg-shaped refusal: its class is its SQLSTATE, its text is the sentinel."""
+
+    def __init__(self, sqlstate: str) -> None:
+        super().__init__(ERROR_TEXT)
+        self.sqlstate = sqlstate
+
+
+def _delete_refusals(sqlstate: str) -> list:
+    return [
+        pytest.param(
+            lambda: _statement_raising(Delete, IntegrityError("DELETE", {}, _Refusal(sqlstate))),
+            id="statement",
+        ),
+        pytest.param(
+            lambda: _commit_raising(IntegrityError("COMMIT", {}, _Refusal(sqlstate))),
+            id="commit",
+        ),
+    ]
+
+
+DELETE_REFUSALS = _delete_refusals("23503")
 
 
 @pytest.mark.parametrize("refusal", DELETE_REFUSALS)
@@ -680,6 +692,24 @@ async def test_a_refused_row_delete_answers_the_in_use_409_and_keeps_row_and_arc
     download = await client.get(f"/drivers/{driver_id}/download")
     assert download.status_code == 200
     assert download.content == V1
+
+
+@pytest.mark.parametrize("refusal", _delete_refusals("23514"))
+async def test_a_row_delete_refused_for_another_reason_answers_500_and_keeps_row_and_archive(
+    client, local_root, refusal
+):
+    """Only a foreign-key refusal (SQLSTATE 23503) is "in use" (issue #1829): another
+    integrity error at the statement or the commit is not the 409, and the row and its
+    archive stay together."""
+    driver_id = (await _create(client, "pkg.zip", V1)).json()["id"]
+
+    with refusal():
+        resp = await client.delete(f"/drivers/{driver_id}")
+
+    assert resp.status_code == 500
+    assert resp.text == "Internal Server Error"
+    await _assert_row_on_its_archive(local_root, driver_id, V1)
+    assert _files_under(local_root) == [f"{driver_id}/pkg.zip"]
 
 
 async def test_a_failed_row_delete_answers_500_and_keeps_row_and_archive(client, local_root):

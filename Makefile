@@ -1817,6 +1817,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_driver_archive_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_dynamic_template_instance_lock_live_pg.py -v -p no:randomly) && \
+	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_reference_overlap_races_live_pg.py -v -p no:randomly) && \
 	(cd services/secrets && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_secret_names_live_pg.py -v -p no:randomly) && \
 	(cd services/secrets && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
