@@ -41,8 +41,10 @@ from app.services.driver_structure import (
 )
 from app.services.recipe_result import (
     FIELD_DATA_RULE,
+    REPORT_MAX_DEPTH,
     created_instance_ref,
     field_data_problem,
+    nested_deeper_than,
     output_shape_problem,
     recipe_reported_success,
     recipe_session_succeeded,
@@ -469,8 +471,9 @@ def _run_dry_run_lifecycle(package_dir: Path) -> dict:
         if error is None and rule is not None:
             error = rule
         # The report carries an output as an object or null and each transcript row as
-        # an object (CFG-VAL-9). Anything else the driver returned or wrote is the
-        # step's failure, named by its JSON type, and is left out (issue #1836).
+        # an object, each nested at most REPORT_MAX_DEPTH levels deep (CFG-VAL-9).
+        # Anything else the driver returned or wrote is the step's failure, named by its
+        # JSON type or its depth, and is left out (issue #1836).
         output_problem = output_shape_problem(action, result)
         transcript, transcript_problem = transcript_object_rows(action, result)
         shape_problems = [p for p in (output_problem, transcript_problem) if p is not None]
@@ -503,6 +506,15 @@ def _extract_schema_section(package_dir: Path) -> dict:
     schema = output.get("schema")
     if not isinstance(schema, dict):
         return {"present": False, "schema": None, "error": "config_schema() returned a non-dict"}
+    if nested_deeper_than(schema, REPORT_MAX_DEPTH):
+        # The report's model cannot serialize a value much deeper (CFG-VAL-9, issue
+        # #1836 review), so a schema past the report's bound is left out and named.
+        return {
+            "present": False,
+            "schema": None,
+            "error": f"config_schema() returned a value nested deeper than {REPORT_MAX_DEPTH} "
+            "levels",
+        }
     return {"present": True, "schema": sendable_driver_value(schema), "error": None}
 
 

@@ -8,9 +8,10 @@ than the consumer would pass a recipe that then fails every real provision.
 A recipe is third-party code, so a value of the wrong shape in what one of its methods
 returned or wrote is judged here too: a create's `field_data` that cannot be sent to
 inventory (`field_data_problem`, issue #1835), and, for the package validation report,
-an output or a transcript row that is not an object (`output_shape_problem`,
-`transcript_object_rows`, issue #1836). Each is that method's failure, named by fixed
-text with the JSON type or the key path, never the value.
+an output or a transcript row that is not an object or is nested deeper than
+REPORT_MAX_DEPTH (`output_shape_problem`, `transcript_object_rows`, issue #1836). Each
+is that method's failure, named by fixed text with the JSON type or the key path, never
+the value.
 """
 
 import json
@@ -20,20 +21,55 @@ import re
 from app.models.dynamic_instance import DynamicInstance
 from app.services.driver_sandbox import storable_driver_value
 from app.services.execution_service import driver_result_failed
+from app.services.wiring.upstream import PermanentEventError
 
 # A character no UTF-8 text can carry: a surrogate code point (U+D800 to U+DFFF). A
 # driver's JSON answer can hold one as an escape (`"\ud800"`), and the parent's
 # `json.loads` turns it into one (issue #1835).
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
+# How deep a driver-produced value the package validation report carries: an output,
+# a transcript row, or a config schema whose objects and arrays nest deeper than this
+# (the value itself is level 1) is the step's failure and is left out of the report.
+# The report's model serializes its `dict` fields with pydantic-core, which refuses
+# past 255 levels and answers 500 (measured through the real route: an output, a
+# transcript row, or a schema 255 levels deep answers 200, one 256 deep answers 500),
+# so 64 leaves that limit four times over (CFG-VAL-9, issue #1836).
+REPORT_MAX_DEPTH = 64
+
+# How deep a create's `field_data` may nest (the object itself is level 1). Inventory
+# stores a deeper one and then cannot serialize the device it answers with (its
+# response model refuses past 255 levels, measured the same way: it commits the device
+# and answers 500, which the consumer would retry as transient). One under
+# REPORT_MAX_DEPTH, so a create output holding an accepted field_data always fits the
+# validation report (issue #1835).
+FIELD_DATA_MAX_DEPTH = REPORT_MAX_DEPTH - 1
+
+# A key path in a problem text names each key by at most this many characters of it
+# (then `...`), and at most this many segments at each end of the path (with `...`
+# between), so the text stays short whatever the value holds.
+_PATH_KEY_CHARACTERS = 64
+_PATH_END_SEGMENTS = 8
+
 # What a refused `field_data` breaks, worded for the validation report (and so for the
 # recipe-authoring repair prompt) after the problem `field_data_problem` names.
 FIELD_DATA_RULE = (
-    'create_instance must return "field_data" as an object (or leave it out) whose every '
-    "key and string holds no surrogate code point and whose every number is finite: it is "
-    "sent to inventory as UTF-8 JSON, which can carry neither; the execution consumer "
-    "treats anything else as a failed create"
+    'create_instance must return "field_data" as an object, or leave it out or return a '
+    'falsy value (null, false, 0, "", or []), which is sent as an empty object; in the '
+    f"object, nesting may go at most {FIELD_DATA_MAX_DEPTH} levels deep, no key or string "
+    "may hold a surrogate code point, and every number must be finite: it is sent to "
+    "inventory as UTF-8 JSON, which can carry neither a surrogate nor a number that is not "
+    "finite, and its depth is bounded well under the depth inventory can answer for; the "
+    "execution consumer treats anything else as a failed create"
 )
+
+
+class RecipeResultRefused(PermanentEventError):
+    """A recipe create_instance result the consumer refuses for its shape: a success
+    without a usable instance_ref (DYN-CREATE-19) or a field_data that cannot be sent
+    (DYN-CREATE-31). Permanent, so the event is dead-lettered on its first delivery, and
+    a class of its own, so the stored failure reason (`provisioning failed:
+    RecipeResultRefused`, class name only) names the problem's kind."""
 
 
 def recipe_reported_success(result: dict) -> bool:
@@ -128,23 +164,28 @@ def field_data_problem(result: dict) -> str | None:
     encode never reaches inventory's own checks. Judged here, once, for the consumer
     and the package validator:
 
-    - a falsy `field_data` (missing, null, false, 0, an empty string or array) is sent
-      as an empty object, as it always was, and is no problem;
+    - a falsy `field_data` (a missing key, null, false, 0, an empty string, an empty
+      array, or an empty object) is sent as an empty object, as it always was, and is
+      no problem;
     - any other value that is not an object is refused (inventory would answer 422);
     - in an object, at any depth, a key or a string holding a surrogate code point
       (U+D800 to U+DFFF, which no UTF-8 text can carry) and a number that is not finite
-      (NaN, Infinity, -Infinity) are refused.
+      (NaN, Infinity, -Infinity) are refused;
+    - so is an object or array nested deeper than FIELD_DATA_MAX_DEPTH levels (the
+      field_data object itself is level 1): inventory stores such a field_data and then
+      cannot serialize the device it answers with (its limit is 255 levels), and that
+      500 would be retried as transient.
 
-    Nothing else is refused, so the rule is never stricter than inventory for a value
-    the request can carry: a NUL character, any integer, and any nesting the parent
-    could decode all pass here, and inventory judges them itself (a nesting too deep
-    for the encoder, if one ever arrives, is the device create's backstop to refuse,
-    `nats_consumer._create_dynamic_device`).
+    Nothing else is refused: a NUL character and any integer pass here, and inventory
+    judges them itself. The depth bound is the one place the rule is stricter than
+    inventory's request model, deliberately and well under the depth inventory can
+    answer for.
 
     The answer is fixed text naming the first problem in document order by the JSON
     type or the key path (`field_data["vm"]["disks"][0]`, each key as its JSON text,
-    so a key's own NUL or surrogate is an escape), never the value. Iterative, so a
-    value as deep as the JSON decoder allows never meets the recursion limit here.
+    so a key's own NUL or surrogate is an escape), never the value; the path is cut as
+    `_field_data_path` says. Iterative, so a value as deep as the JSON decoder allows
+    never meets the recursion limit here.
     """
     output = result.get("output")
     if not isinstance(output, dict):
@@ -154,10 +195,13 @@ def field_data_problem(result: dict) -> str | None:
         return None
     if not isinstance(field_data, dict):
         return f"field_data is {json_type_name(field_data)}, not an object"
-    # (value, path, is_key); a path is a chain of (parent path, key or index).
-    pending: list[tuple[object, tuple | None, bool]] = [(field_data, None, False)]
+    # (value, path, is_key, level); a path is a chain of (parent path, key or index),
+    # and the level is the nesting level a container there would have.
+    pending: list[tuple[object, tuple | None, bool, int]] = [(field_data, None, False, 1)]
     while pending:
-        value, path, is_key = pending.pop()
+        value, path, is_key, level = pending.pop()
+        if isinstance(value, (dict, list)) and level > FIELD_DATA_MAX_DEPTH:
+            return f"{_field_data_path(path)} is nested deeper than {FIELD_DATA_MAX_DEPTH} levels"
         if isinstance(value, str):
             if _SURROGATE.search(value):
                 where = f"the key {_field_data_path(path)}" if is_key else _field_data_path(path)
@@ -166,25 +210,63 @@ def field_data_problem(result: dict) -> str | None:
             if not math.isfinite(value):
                 return f"{_field_data_path(path)} is a number that is not finite (NaN or Infinity)"
         elif isinstance(value, dict):
-            children: list[tuple[object, tuple | None, bool]] = []
+            children: list[tuple[object, tuple | None, bool, int]] = []
             for key, item in value.items():
                 child = (path, key)
-                children.append((key, child, True))
-                children.append((item, child, False))
+                children.append((key, child, True, level + 1))
+                children.append((item, child, False, level + 1))
             pending.extend(reversed(children))
         elif isinstance(value, list):
             pending.extend(
-                (item, (path, index), False) for index, item in reversed(list(enumerate(value)))
+                (item, (path, index), False, level + 1)
+                for index, item in reversed(list(enumerate(value)))
             )
     return None
 
 
 def _field_data_path(path: tuple | None) -> str:
+    """`field_data` followed by one `[...]` segment per key or index on `path`. A key is
+    written as the JSON text of its first `_PATH_KEY_CHARACTERS` characters, followed by
+    `...` when it is longer; a path of more than twice `_PATH_END_SEGMENTS` segments
+    keeps that many at each end with `...` between. So the text is short whatever the
+    value holds (issue #1835 review: a 1 MB key used to make a 1 MB problem)."""
     segments: list[str] = []
     while path is not None:
         path, segment = path
-        segments.append(f"[{json.dumps(segment) if isinstance(segment, str) else segment}]")
-    return "field_data" + "".join(reversed(segments))
+        if isinstance(segment, str):
+            text = json.dumps(segment[:_PATH_KEY_CHARACTERS])
+            if len(segment) > _PATH_KEY_CHARACTERS:
+                text += "..."
+            segments.append(f"[{text}]")
+        else:
+            segments.append(f"[{segment}]")
+    segments.reverse()
+    if len(segments) > 2 * _PATH_END_SEGMENTS:
+        segments = [
+            *segments[:_PATH_END_SEGMENTS],
+            "...",
+            *segments[-_PATH_END_SEGMENTS:],
+        ]
+    return "field_data" + "".join(segments)
+
+
+def nested_deeper_than(value: object, limit: int) -> bool:
+    """Whether `value`'s objects and arrays nest deeper than `limit` levels, `value`
+    itself being level 1 when it is one (a string or a number is level 0). Iterative, and
+    it stops at the first container past the limit."""
+    pending: list[tuple[object, int]] = [(value, 1)]
+    while pending:
+        item, level = pending.pop()
+        if isinstance(item, dict):
+            children = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        if level > limit:
+            return True
+        pending.extend((child, level + 1) for child in children)
+    return False
 
 
 def output_shape_problem(action: str, result: dict) -> str | None:
@@ -192,36 +274,59 @@ def output_shape_problem(action: str, result: dict) -> str | None:
     None when it can (issue #1836).
 
     Every driver method must return an object (docs/DRIVERS.md), and the validation
-    report carries a step's output as an object or null. So an object, and no answer at
-    all (output None: the call raised, failed in the sandbox, or the method returned
-    None), pass; an array, a string, a number, or a boolean is the step's failure,
-    named by its JSON type only.
+    report carries a step's output as an object or null, nested at most
+    REPORT_MAX_DEPTH levels deep. So an object within that depth, and no answer at all
+    (output None: the call raised, failed in the sandbox, or the method returned None),
+    pass; an array, a string, a number, or a boolean is the step's failure, named by its
+    JSON type only, and so is an object nested deeper (issue #1836 review).
     """
     output = result.get("output")
-    if output is None or isinstance(output, dict):
+    if output is None:
         return None
-    return f"{action} returned {json_type_name(output)}; a driver method must return an object"
+    if not isinstance(output, dict):
+        return f"{action} returned {json_type_name(output)}; a driver method must return an object"
+    if nested_deeper_than(output, REPORT_MAX_DEPTH):
+        return (
+            f"{action} returned a value nested deeper than {REPORT_MAX_DEPTH} levels; a "
+            f"driver method must return an object nested at most {REPORT_MAX_DEPTH} levels "
+            "deep"
+        )
+    return None
+
+
+def _row_problem(row: object) -> str | None:
+    if not isinstance(row, dict):
+        return f"{json_type_name(row)}, not an object"
+    if nested_deeper_than(row, REPORT_MAX_DEPTH):
+        return f"an object nested deeper than {REPORT_MAX_DEPTH} levels"
+    return None
 
 
 def transcript_object_rows(action: str, result: dict) -> tuple[list[dict], str | None]:
-    """The transcript rows of a driver call that are objects, and why the call fails
-    when any row is not one (issue #1836), else None.
+    """The transcript rows of a driver call that the validation report can carry, and
+    why the call fails when any row is left out (issue #1836), else None.
 
     A transcript row is an object (`driver_transcript.record_command` writes one), and
-    the validation report carries each row as an object; a driver that writes its
-    transcript file itself can write any JSON value on a line. Such a row is left out of
+    the validation report carries each row as an object nested at most REPORT_MAX_DEPTH
+    levels deep; a driver that writes its transcript file itself can write any JSON
+    value on a line. A row that is not an object, or is nested deeper, is left out of
     the report and is the step's failure, named by its 1-based place among the rows and
-    its JSON type only.
+    its JSON type only; the rest of them are counted.
     """
     transcript = result.get("transcript") or []
-    rows = [row for row in transcript if isinstance(row, dict)]
+    problems = [_row_problem(row) for row in transcript]
+    rows = [row for row, problem in zip(transcript, problems) if problem is None]
     if len(rows) == len(transcript):
         return rows, None
-    first = next(i for i, row in enumerate(transcript) if not isinstance(row, dict))
+    first = next(i for i, problem in enumerate(problems) if problem is not None)
     others = len(transcript) - len(rows) - 1
-    more = f", and so {'is' if others == 1 else 'are'} {others} more" if others else ""
+    more = (
+        f", and {others} more {'row' if others == 1 else 'rows'} cannot be reported"
+        if others
+        else ""
+    )
     return rows, (
-        f"transcript row {first + 1} of {action} is {json_type_name(transcript[first])}, "
-        f"not an object{more}; a transcript row must be an object, and rows that are not "
-        "are left out of this report"
+        f"transcript row {first + 1} of {action} is {problems[first]}{more}; a transcript "
+        f"row must be an object nested at most {REPORT_MAX_DEPTH} levels deep, and rows "
+        "that are not are left out of this report"
     )

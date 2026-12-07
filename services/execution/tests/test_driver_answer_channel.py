@@ -412,3 +412,97 @@ async def test_the_longest_class_name_recorded_is_stored_and_logged(monkeypatch,
     assert [r.getMessage() for r in caplog.records if _NAME_MARK in r.getMessage()] == [
         f"Driver call raised {name} on run {run.id}: message-MSGMARK"
     ]
+
+
+# --- an answer this process cannot read (issue #1836 review) ---
+
+# A driver that lifts its own digit limit returns an integer the parent's json.loads
+# refuses with ValueError (past 4300 digits).
+_BIG_INTEGER_DRIVER = """
+import sys
+
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        sys.set_int_max_str_digits(0)
+        return {"success": True, "n": 10**5000}
+"""
+
+# A driver that writes, as its whole answer, an array nested past the parent's
+# recursion limit and ends the process before the runner answers.
+_DEEP_ANSWER_DRIVER = (
+    FIND_ANSWER_FD
+    + """
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        os.write(_find_answer_fd(), b"[" * 200000 + b"]" * 200000)
+        os._exit(0)
+"""
+)
+
+# A driver that writes a whole failure answer holding an integer past the digit limit,
+# then ends the process with status 1, as the runner does after a failure answer.
+_BIG_INTEGER_FAILURE_ANSWER_DRIVER = (
+    FIND_ANSWER_FD
+    + """
+class Driver:
+    def __init__(self, context):
+        pass
+    def login(self):
+        answer = (
+            b'#driver-raised {"exception_class": "RuntimeError", "message": "m", "n": '
+            + b"9" * 5000
+            + b"}"
+        )
+        os.write(_find_answer_fd(), answer)
+        os._exit(1)
+"""
+)
+
+
+@pytest.mark.parametrize(
+    "driver",
+    [_BIG_INTEGER_DRIVER, _DEEP_ANSWER_DRIVER],
+    ids=["integer-past-the-digit-limit", "nesting-past-the-recursion-limit"],
+)
+def test_an_answer_this_process_cannot_read_is_the_fixed_not_json_failure(driver):
+    """The parent's json.loads raised ValueError (digit limit) or RecursionError, out of
+    the sandbox: a 500 through the validation route. It is the fixed not-JSON failure."""
+    result = execute_driver_method(_make_driver_dir(driver), "login", {})
+    assert (result["success"], result["output"], result["error"]) == (
+        False,
+        None,
+        driver_sandbox.ANSWER_UNPARSABLE_ERROR,
+    )
+
+
+def test_a_failure_answer_this_process_cannot_read_is_no_failure_answer():
+    """The twin in `_parse_failure_answer`: the marker followed by JSON the parent cannot
+    read is not a failure answer, so the exit status decides, as for any other text."""
+    assert driver_sandbox.FAILURE_ANSWER_MARKER == "#driver-raised "
+    result = execute_driver_method(
+        _make_driver_dir(_BIG_INTEGER_FAILURE_ANSWER_DRIVER), "login", {}
+    )
+    assert (result["success"], result["output"], result["error"]) == (
+        False,
+        None,
+        "driver process exited with status 1",
+    )
+    assert "exception_class" not in result
+
+
+async def test_a_run_whose_answer_cannot_be_read_is_stored_failed_with_the_fixed_error(
+    monkeypatch,
+):
+    """Through run_driver_action: before the fix the ValueError escaped the sandbox
+    after the run was set RUNNING, and the run guard stored `execution failed:
+    ValueError`. Now the run is FAILED with the fixed not-JSON error and no output."""
+    run = await _run(monkeypatch, _BIG_INTEGER_DRIVER, "login")
+    assert (run.status, run.error, run.output) == (
+        "FAILED",
+        driver_sandbox.ANSWER_UNPARSABLE_ERROR,
+        None,
+    )

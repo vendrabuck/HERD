@@ -2329,11 +2329,19 @@ async def test_create_success_without_instance_ref_dead_letters_on_first_deliver
     assert [c[0] for c in calls].count("create_instance") == 1
     posted.assert_awaited_once()
     assert posted.await_args.kwargs["succeeded"] is False
-    assert posted.await_args.kwargs["error"] == "provisioning failed: PermanentEventError"
+    assert posted.await_args.kwargs["error"] == "provisioning failed: RecipeResultRefused"
     assert (await _rows())[0].status == "CREATING"
 
 
 # --- a field_data the device create cannot carry (issue #1835) ------------------
+
+
+def _nested_arrays(depth: int) -> object:
+    value: object = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
 
 # (id, field_data as the recipe returned it, the problem named). Each is built through
 # the child's JSON answer and the parent's read below, as a real create's is.
@@ -2347,6 +2355,13 @@ _REFUSED_FIELD_DATA = [
     ),
     ("surrogate-value", {"name": "a\ud800b"}, 'field_data["name"] holds a surrogate'),
     ("surrogate-key", {"k\ud800": "v"}, 'the key field_data["k\\ud800"] holds a surrogate'),
+    ("low-surrogate-value", {"name": "a\udcffb"}, 'field_data["name"] holds a surrogate'),
+    ("low-surrogate-key", {"k\udcff": "v"}, 'the key field_data["k\\udcff"] holds a surrogate'),
+    (
+        "nested-past-the-bound",
+        {"d": _nested_arrays(63), "ip": "10.0.0.9"},
+        'field_data["d"]' + "[0]" * 7 + "..." + "[0]" * 8 + " is nested deeper than 63 levels",
+    ),
     ("array", ["10.0.0.9"], "field_data is an array, not an object"),
     ("string", "10.0.0.9", "field_data is a string, not an object"),
 ]
@@ -2403,7 +2418,7 @@ async def test_create_field_data_that_cannot_be_sent_dead_letters_on_first_deliv
     assert sent == []
     posted.assert_awaited_once()
     assert posted.await_args.kwargs["succeeded"] is False
-    assert posted.await_args.kwargs["error"] == "provisioning failed: PermanentEventError"
+    assert posted.await_args.kwargs["error"] == "provisioning failed: RecipeResultRefused"
     row = (await _rows())[0]
     assert (row.status, row.instance_ref, row.device_id) == ("CREATING", "vm-100", None)
     [record] = _formatted(caplog, "dynamic_instance_create_field_data_refused")
@@ -2415,8 +2430,24 @@ async def test_create_field_data_that_cannot_be_sent_dead_letters_on_first_deliv
 
 @pytest.mark.parametrize(
     "field_data",
-    [{"name": "a\x00b", "n": 2**63}, None, [], ""],
-    ids=["nul-and-wide-integer", "null", "empty-array", "empty-string"],
+    [
+        {"name": "a\x00b", "n": 2**63},
+        {"d": _nested_arrays(62)},
+        None,
+        [],
+        "",
+        0,
+        False,
+    ],
+    ids=[
+        "nul-and-wide-integer",
+        "nested-to-the-bound",
+        "null",
+        "empty-array",
+        "empty-string",
+        "zero",
+        "false",
+    ],
 )
 async def test_create_field_data_the_device_create_can_carry_is_sent(field_data):
     """The rule is never stricter than inventory: a NUL and an integer past 64 bits are
@@ -2440,6 +2471,38 @@ async def test_create_field_data_the_device_create_can_carry_is_sent(field_data)
     assert json.loads(request.content)["field_data"] == (field_data or {})
     row = (await _rows())[0]
     assert (row.status, row.instance_ref) == ("ACTIVE", "vm-100")
+
+
+async def test_a_create_that_breaks_both_rules_is_refused_for_its_missing_ref(caplog):
+    """The order of the create rules (issue #1835 review): a create with no ref and a
+    field_data that cannot be sent is refused for the missing ref (DYN-CREATE-19), as
+    the validator reports it, never for its field_data; the row has no ref to record."""
+    create = {
+        "success": True,
+        "output": json.loads(json.dumps({"success": True, "field_data": {"x": float("nan")}})),
+        "error": None,
+        "duration_ms": 5,
+    }
+    calls, execute = _recipe_execute({"create_instance": create})
+    posted = AsyncMock()
+    js = MagicMock()
+    js.publish = AsyncMock()
+    msg = _provision_msg(1)
+    patches = _create_patches(execute)
+    patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
+        )
+
+    assert result == "dlq"
+    assert posted.await_args.kwargs["error"] == "provisioning failed: RecipeResultRefused"
+    assert len(_formatted(caplog, "dynamic_instance_create_missing_ref")) == 1
+    assert _formatted(caplog, "dynamic_instance_create_field_data_refused") == []
+    row = (await _rows())[0]
+    assert (row.status, row.instance_ref) == ("CREATING", None)
 
 
 # --- provision_requested gate outage (issue #937 review) -------------------------

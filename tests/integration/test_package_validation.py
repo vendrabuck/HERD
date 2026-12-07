@@ -163,6 +163,7 @@ async def test_wrong_shaped_answers_return_red_report_live(base_url):
     assert status["error"] == (
         "status returned an array; a driver method must return an object; transcript "
         "row 1 of status is a string, not an object; a transcript row must be an "
-        "object, and rows that are not are left out of this report"
+        "object nested at most 64 levels deep, and rows that are not are left out of this "
+        "report"
     )
     assert all(isinstance(row, dict) for row in status["transcript"])

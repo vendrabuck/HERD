@@ -7,10 +7,13 @@ answer with `json.dumps(result, default=str)` (`_runner.py`) and the parent read
 with `json.loads` (`driver_sandbox.execute_driver_method`), so a NaN or a lone
 surrogate arrives as a Python `nan` or a surrogate code point.
 
-The rule must agree with the encoder in both directions: every value it refuses
-(other than a non-object, which inventory's request model refuses with 422) is one
-httpx cannot encode, and every value it accepts is one httpx encodes and inventory's
-request model takes (a NUL, any integer, deep nesting).
+The rule must agree with the encoder in both directions: every value it refuses for
+its content (a non-object, which inventory's request model refuses with 422, and a
+nesting deeper than FIELD_DATA_MAX_DEPTH aside) is one httpx cannot encode, and every
+value it accepts is one httpx encodes and inventory's request model takes (a NUL, any
+integer, nesting up to the bound). The depth bound is the one place the rule is
+stricter than inventory's request model, by decision: inventory stores a deeper
+field_data and then cannot serialize the device it answers with, past 255 levels.
 """
 
 import json
@@ -18,9 +21,17 @@ import math
 
 import httpx
 import pytest
-from app.services.recipe_result import field_data_problem, json_type_name
+from app.services.recipe_result import (
+    field_data_problem,
+    json_type_name,
+    nested_deeper_than,
+)
+from pydantic import BaseModel
 
 SURROGATE = "\ud800"
+# A low surrogate: what `surrogateescape` makes of a byte that is not UTF-8 (0xFF here),
+# the case docs/DRIVERS.md names.
+LOW_SURROGATE = "\udcff"
 NAN = float("nan")
 
 
@@ -35,10 +46,19 @@ def _created(field_data, *, present=True) -> dict:
 
 
 def _deep(depth: int) -> dict:
+    """A field_data `depth` + 1 levels deep: the object, then `depth` nested arrays."""
     value: object = 1
     for _ in range(depth):
         value = [value]
     return {"d": value}
+
+
+def _deep_objects(depth: int) -> dict:
+    """A field_data `depth` levels deep made of objects only."""
+    value: dict = {}
+    for _ in range(depth - 1):
+        value = {"k": value}
+    return value
 
 
 _NOT_FINITE = "is a number that is not finite (NaN or Infinity)"
@@ -65,6 +85,16 @@ UNENCODABLE = [
         "surrogate-key-nested-in-an-object",
         {"a": {"b" + SURROGATE: 1}},
         f'the key field_data["a"]["b\\ud800"] {_SURROGATE_TEXT}',
+    ),
+    (
+        "low-surrogate-in-value",
+        {"name": "a" + LOW_SURROGATE + "b"},
+        f'field_data["name"] {_SURROGATE_TEXT}',
+    ),
+    (
+        "low-surrogate-in-key",
+        {"k" + LOW_SURROGATE: "v"},
+        f'the key field_data["k\\udcff"] {_SURROGATE_TEXT}',
     ),
     ("nan", {"load": NAN}, f'field_data["load"] {_NOT_FINITE}'),
     ("infinity", {"load": float("inf")}, f'field_data["load"] {_NOT_FINITE}'),
@@ -93,7 +123,8 @@ ACCEPTED = [
     ("integer-past-64-bits", {"n": 2**63}),
     ("integer-of-4300-digits", {"n": 10**4299}),
     ("largest-finite-float", {"n": 1.7976931348623157e308}),
-    ("nested-900-deep", _deep(900)),
+    ("nested-to-the-bound", _deep(62)),
+    ("objects-nested-to-the-bound", _deep_objects(63)),
     ("empty-object", {}),
 ]
 
@@ -177,9 +208,62 @@ def test_the_problem_never_quotes_a_value():
     problem.encode("utf-8")
 
 
+# The bound, FIELD_DATA_MAX_DEPTH, written out, so a change to it fails here.
+_TOO_DEEP = "is nested deeper than 63 levels"
+
+
+def test_the_depth_bound_is_measured_from_the_field_data_object():
+    """Both sides of the bound (issue #1835 review): a field_data 63 levels deep, of
+    arrays or of objects, is accepted; one level more is refused, naming the first
+    container past the bound by its path, cut to its first and last eight segments."""
+    assert field_data_problem(_created(_deep(62))) is None
+    assert field_data_problem(_created(_deep_objects(63))) is None
+    # The container at level 64 is field_data["d"] followed by 62 indexes.
+    assert field_data_problem(_created(_deep(63))) == (
+        'field_data["d"]' + "[0]" * 7 + "..." + "[0]" * 8 + f" {_TOO_DEEP}"
+    )
+    assert field_data_problem(_created(_deep_objects(64))) == (
+        "field_data" + '["k"]' * 8 + "..." + '["k"]' * 8 + f" {_TOO_DEEP}"
+    )
+    # An empty container past the bound is past it too: its depth is the container's.
+    shallow_then_empty = _deep(62)
+    inner = shallow_then_empty["d"]
+    for _ in range(61):
+        inner = inner[0]
+    inner[0] = {}  # in place of the 1 at the bottom, so at level 64
+    assert field_data_problem(_created(shallow_then_empty)) == (
+        'field_data["d"]' + "[0]" * 7 + "..." + "[0]" * 8 + f" {_TOO_DEEP}"
+    )
+
+
+def test_a_depth_problem_is_named_in_document_order():
+    deep = _deep(63)["d"]
+    assert field_data_problem(_created({"a": NAN, "b": deep})) == f'field_data["a"] {_NOT_FINITE}'
+    assert field_data_problem(_created({"b": deep, "a": NAN})).endswith(_TOO_DEEP)
+
+
+class _DictField(BaseModel):
+    """A response model field typed `dict`, as inventory's device response carries
+    field_data and the validation report carries an output."""
+
+    value: dict
+
+
+def test_the_depth_bound_is_under_what_a_dict_field_can_serialize():
+    """The bound's margin, measured: pydantic-core serializes a `dict` field holding a
+    value 255 levels deep and refuses one 256 deep. FIELD_DATA_MAX_DEPTH (63) and
+    REPORT_MAX_DEPTH (64) are a quarter of that or less, and a field_data at the bound
+    serializes."""
+    _DictField(value=_deep(254)).model_dump_json()
+    with pytest.raises(ValueError, match="Maximum serialization depth exceeded"):
+        _DictField(value=_deep(255)).model_dump_json()
+    _DictField(value=_deep(62)).model_dump_json()
+
+
 def test_a_value_as_deep_as_the_decoder_allows_is_judged_without_recursion():
-    """Iterative: a value about as deep as the JSON decoder itself reads, here, is
-    walked to its leaf (the depth is measured, in steps of 100, not assumed)."""
+    """Iterative: a value about as deep as the JSON decoder itself reads, here (the
+    depth is measured, in steps of 100, not assumed), is refused by its depth without
+    meeting the recursion limit, and `nested_deeper_than` walks it to its leaf."""
     depth = 0
     while True:
         try:
@@ -191,13 +275,36 @@ def test_a_value_as_deep_as_the_decoder_allows_is_judged_without_recursion():
     output = json.loads('{"field_data": {"d": ' + "[" * depth + "NaN" + "]" * depth + "}}")
     assert math.isnan(_leaf(output["field_data"]["d"]))
     problem = field_data_problem({"success": True, "output": output})
-    assert problem == 'field_data["d"]' + "[0]" * depth + f" {_NOT_FINITE}"
+    assert problem == 'field_data["d"]' + "[0]" * 7 + "..." + "[0]" * 8 + f" {_TOO_DEEP}"
+    assert nested_deeper_than(output, depth + 2) is False
+    assert nested_deeper_than(output, depth + 1) is True
 
 
 def _leaf(value):
     while isinstance(value, list):
         value = value[0]
     return value
+
+
+def test_the_problem_text_is_bounded_whatever_the_keys_hold():
+    """Issue #1835 review: a 1 MB key made a 1,000,057 character problem, logged twice.
+    Each key is named by the JSON text of its first 64 characters and `...`, and a path
+    keeps eight segments at each end."""
+    long_key = "k" * 1_000_000
+    problem = field_data_problem(_created({long_key: NAN}))
+    assert problem == f'field_data["{"k" * 64}"...] {_NOT_FINITE}'
+    # The longest text a key can make: 64 NULs, each a six-character escape.
+    nul_key = "\x00" * 100
+    nul_segment = '["' + "\\u0000" * 64 + '"...]'
+    value: object = NAN
+    for _ in range(30):
+        value = {nul_key: value}
+    problem = field_data_problem(_created(value))
+    assert problem == ("field_data" + nul_segment * 8 + "..." + nul_segment * 8 + f" {_NOT_FINITE}")
+    assert len(problem) < 6_500
+    # A surrogate past a key's first 64 characters still refuses it, by the cut path.
+    problem = field_data_problem(_created({"k" * 64 + LOW_SURROGATE: 1}))
+    assert problem == f'the key field_data["{"k" * 64}"...] {_SURROGATE_TEXT}'
 
 
 @pytest.mark.parametrize(

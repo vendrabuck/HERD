@@ -40,6 +40,7 @@ from app.models.route_assignment import RouteAssignment
 from app.services.execution_service import driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.recipe_result import (
+    RecipeResultRefused,
     created_instance_ref,
     field_data_problem,
     recipe_reported_success,
@@ -1255,12 +1256,13 @@ async def _provision_one_instance(
                     "reservation_id": str(reservation_id),
                 },
             )
-            raise PermanentEventError(
+            raise RecipeResultRefused(
                 f"recipe create_instance returned no instance_ref for request {request_id}"
             )
         output = create.get("output") or {}
-        # A falsy field_data (missing, null, an empty array) is an empty object; any
-        # other value is judged by field_data_problem below before it is sent.
+        # A falsy field_data (a missing key, null, false, 0, "", [], or {}) is sent as
+        # an empty object; any other value is judged by field_data_problem below before
+        # it is sent.
         field_data = output.get("field_data") or {}
 
         # Persist the hypervisor-side handle immediately: if the device create
@@ -1288,12 +1290,15 @@ async def _provision_one_instance(
     problem = field_data_problem(create)
     if problem is not None:
         # A field_data the device create cannot carry (a surrogate code point, a
-        # number that is not finite, a value that is not an object) is a deterministic
-        # recipe defect, like a success without a ref (issue #1835): every redelivery
-        # would run create_instance again and get the same answer. Dead-letter on the
-        # first delivery; the row keeps its instance_ref in CREATING, so teardown
-        # destroys the instance by ref once the reservation fails. The problem names a
-        # key path or a JSON type, never the value, and goes to the message only.
+        # number that is not finite, a value that is not an object, nesting deeper than
+        # FIELD_DATA_MAX_DEPTH, a bound under the depth inventory can answer for) is a
+        # deterministic recipe defect, like a success
+        # without a ref (issue #1835): every redelivery would run create_instance again
+        # and get the same answer. Dead-letter on the first delivery, with the
+        # RecipeResultRefused class as the stored reason; the row keeps its
+        # instance_ref in CREATING, so teardown destroys the instance by ref once the
+        # reservation fails. The problem names a key path or a JSON type, never the
+        # value, and goes to the message only.
         logger.error(
             "create_instance for request %s returned a field_data that cannot be sent "
             "to inventory (%s); treating it as a failed create",
@@ -1305,7 +1310,7 @@ async def _provision_one_instance(
                 "reservation_id": str(reservation_id),
             },
         )
-        raise PermanentEventError(
+        raise RecipeResultRefused(
             f"recipe create_instance returned a field_data that cannot be sent to "
             f"inventory for request {request_id}: {problem}"
         )
