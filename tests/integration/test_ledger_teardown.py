@@ -369,6 +369,93 @@ async def test_cancel_releases_all_three_ledgers(
         await delete_devices_checked(admin_client, [sw["id"] for sw in switches])
 
 
+async def test_wiring_with_port_names_of_the_full_width_applies_and_tears_down(
+    base_url, admin_token, admin_client, fresh_devices, teardown_drivers
+):
+    """Issue #1822: switch ports named with 255 characters, the width cabling and
+    inventory hold, are wired and released. Before the fix the ledger insert after a
+    successful connect_ports or add_to_vlan was refused (the ledger columns were
+    varchar(128)), the wiring pass stopped, and the teardown had no row to release."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+
+    a1, a2, b1, b2 = await fresh_devices(4)
+    l1_sw = await _create_switch(
+        admin_client, teardown_drivers["l1"]["id"], "l1wide", {"model": "t"}
+    )
+    l2_sw = await _create_switch(
+        admin_client, teardown_drivers["l2"]["id"], "l2wide", {"model": "t"}
+    )
+    switches = [l1_sw, l2_sw]
+    # Unique per run, exactly 255 characters each.
+    tag = uuid.uuid4().hex[:8]
+    wide = {key: f"{key}-{tag}-".ljust(255, "x") for key in ("l1a", "l1b", "l2a", "l2b")}
+    assert {len(v) for v in wide.values()} == {255}
+    connections = []
+    rid = None
+    topology_id = None
+    try:
+        connections.append(await _connect(admin_client, a1["id"], "eth0", l1_sw["id"], wide["l1a"]))
+        connections.append(await _connect(admin_client, a2["id"], "eth0", l1_sw["id"], wide["l1b"]))
+        connections.append(await _connect(admin_client, b1["id"], "eth0", l2_sw["id"], wide["l2a"]))
+        connections.append(await _connect(admin_client, b2["id"], "eth0", l2_sw["id"], wide["l2b"]))
+
+        topology_id = await _create_topology(admin_client, {"nodes": [], "edges": []})
+        device_ids = [d["id"] for d in (a1, a2, b1, b2)] + [s["id"] for s in switches]
+        res = await _reserve(admin_client, device_ids, topology_id)
+        rid = res["id"]
+        assert await _poll_active(admin_client, rid), "reservation never activated"
+
+        canvas = {
+            "nodes": [_node(d["id"]) for d in (a1, a2, b1, b2)],
+            "edges": [_edge(1, a1["id"], a2["id"]), _edge(2, b1["id"], b2["id"])],
+        }
+        saved = await _save_fork(admin_client, rid, canvas)
+        assert saved.status_code == 200, saved.text
+        assert await _poll_runs(admin_client, rid, "connect_ports", 1), "L1 never built"
+        assert await _poll_runs(admin_client, rid, "add_to_vlan", 2), "L2 never joined"
+
+        def _layers_active(status: dict) -> bool:
+            rows = status.get("connections", [])
+            return {c["layer"] for c in rows} == {"l1", "l2"} and all(
+                c["status"] == "ACTIVE" for c in rows
+            )
+
+        deadline = asyncio.get_event_loop().time() + 25.0
+        status = await _wiring_status(admin_client, rid)
+        while not _layers_active(status) and asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(0.5)
+            status = await _wiring_status(admin_client, rid)
+        assert _layers_active(status), f"the wide-port wiring never recorded ACTIVE: {status}"
+
+        cancelled = await admin_client.delete(f"/reservations/{rid}")
+        assert cancelled.status_code == 204, cancelled.text
+        assert await _poll_runs(admin_client, rid, "disconnect_ports", 1), "L1 never disconnected"
+        assert await _poll_runs(admin_client, rid, "remove_from_vlan", 2), "L2 never left"
+
+        def _all_released(status: dict) -> bool:
+            rows = status.get("connections", [])
+            return {c["layer"] for c in rows} == {"l1", "l2"} and all(
+                c["status"] == "RELEASED" for c in rows
+            )
+
+        deadline = asyncio.get_event_loop().time() + 25.0
+        status = await _wiring_status(admin_client, rid)
+        while not _all_released(status) and asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(0.5)
+            status = await _wiring_status(admin_client, rid)
+        assert _all_released(status), f"every wide-port row must end RELEASED: {status}"
+    finally:
+        if rid:
+            await admin_client.delete(f"/reservations/{rid}")
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_devices_checked(admin_client, [sw["id"] for sw in switches])
+
+
 @pytest.mark.timeout(150)
 async def test_cancel_while_every_build_is_failed_releases_every_row(
     base_url, admin_token, admin_client, fresh_devices, teardown_drivers

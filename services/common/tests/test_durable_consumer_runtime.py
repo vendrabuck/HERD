@@ -26,6 +26,7 @@ import pytest
 from herd_common.background_tasks import TASK_CRASHED_ACTION
 from herd_common.jetstream import (
     DurableSubscription,
+    PermanentMessageError,
     consumer_start_retry_delays,
     heartbeat_interval,
     process_durable_batch,
@@ -345,6 +346,34 @@ async def test_a_failing_handler_at_max_deliver_is_dead_lettered_and_acked(deliv
     msg.nak.assert_not_awaited()
     [record] = [r for r in caplog.records if r.name == _LOG.name]
     assert (record.action, record.delivered) == ("nats_dlq_exhausted", delivery)
+
+
+@pytest.mark.parametrize("delivery", [1, 2, MAX_DELIVER - 1, MAX_DELIVER])
+async def test_a_permanent_failure_is_dead_lettered_on_the_delivery_it_is_raised(delivery, caplog):
+    """Issue #1822: a handler that raises PermanentMessageError is dead-lettered and
+    acked on that delivery, the first included, never NAKed to max_deliver."""
+    msg = _Msg(_event(), num_delivered=delivery)
+    js = AsyncMock()
+    order: list[str] = []
+    js.publish.side_effect = lambda *a, **k: order.append("publish")
+    msg.ack.side_effect = lambda *a, **k: order.append("ack")
+
+    with caplog.at_level(logging.WARNING, logger=_LOG.name):
+        outcome, _ = await _settle(
+            msg, AsyncMock(side_effect=PermanentMessageError("refused")), js=js
+        )
+
+    assert outcome == "dlq"
+    js.publish.assert_awaited_once_with("x.dlq.test", msg.data)
+    assert order == ["publish", "ack"]
+    msg.nak.assert_not_awaited()
+    [record] = [r for r in caplog.records if r.name == _LOG.name]
+    assert (record.levelno, record.action, record.delivered, record.dlq_subject) == (
+        logging.ERROR,
+        "nats_dlq_permanent",
+        delivery,
+        "x.dlq.test",
+    )
 
 
 async def test_a_failed_dead_letter_publish_is_logged_and_the_message_still_acked(caplog):

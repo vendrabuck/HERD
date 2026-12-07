@@ -4,6 +4,7 @@ from datetime import datetime
 
 from herd_common.timeutil import to_utc_instant
 
+from app.models.notification import Notification
 from app.services.dispatchers.base import DispatchMessage
 from app.services.health_recipients import resolve_health_recipients
 
@@ -122,17 +123,40 @@ def _render_expiring_soon(event: dict) -> tuple[str, str]:
     )
 
 
+# The width of `notifications.title`, read from the model, and the marker that ends a
+# device name cut to fit it (issue #1822).
+TITLE_MAX_LENGTH: int = Notification.__table__.c.title.type.length
+CUT_NAME_MARKER = "..."
+
+
+def _health_title(name: str, verb: str) -> str:
+    """`Device <name> <verb>`, at most TITLE_MAX_LENGTH characters (issue #1822).
+
+    Inventory holds a device name to 255 characters and the title column to 256, so
+    the name alone could fill it. A name that does not fit beside the fixed text is cut
+    to the longest prefix that does with CUT_NAME_MARKER after it, so the title is
+    exactly TITLE_MAX_LENGTH characters; a name that fits is kept whole. Length is
+    counted in characters (code points), as PostgreSQL counts a `varchar(n)`, so a cut
+    never splits a character, a non-BMP one included.
+    """
+    fixed = len("Device ") + len(" ") + len(verb)
+    budget = TITLE_MAX_LENGTH - fixed
+    if len(name) > budget:
+        name = name[: budget - len(CUT_NAME_MARKER)] + CUT_NAME_MARKER
+    return f"Device {name} {verb}"
+
+
 def _render_health_transition(event: dict) -> tuple[str, str]:
-    name = event.get("device_name") or "device"
+    name = str(event.get("device_name") or "device")
     new_status = event.get("new_status", "UNKNOWN")
     if event.get("transition_kind") == "recovery":
         return (
-            f"Device {name} recovered",
+            _health_title(name, "recovered"),
             f"{name} returned to {new_status} after a health failure.",
         )
     fails = event.get("consecutive_failures", "?")
     return (
-        f"Device {name} unhealthy",
+        _health_title(name, "unhealthy"),
         f"{name} is now {new_status} after {fails} consecutive failed health checks.",
     )
 
