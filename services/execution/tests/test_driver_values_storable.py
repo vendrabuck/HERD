@@ -28,6 +28,8 @@ from app.services.driver_sandbox import (
     INTEGER_COLUMN_MAX,
     INTEGER_COLUMN_MIN,
     _read_transcript,
+    driver_value_text,
+    sendable_driver_value,
     storable_driver_value,
 )
 from app.services.execution_service import driver_result_failed, insert_command_log
@@ -165,6 +167,22 @@ def test_an_instance_ref_is_accepted_only_as_its_column_stores_it(ref, accepted)
     create), never a cut or escaped one (DYN-RESULT-2)."""
     result = {"success": True, "output": {"success": True, "instance_ref": ref}}
     assert created_instance_ref(result) == (ref if accepted else None)
+
+
+def test_a_sendable_value_keeps_its_structure_at_any_depth():
+    """`sendable_driver_value` escapes every string and key and keeps the rest, and it
+    is iterative: a value nested far deeper than the recursion limit is walked whole
+    (CFG-VAL-9)."""
+    depth = 100_000
+    value: object = {"k\x00": ["a\ud800", 7, None, 1.5, True]}
+    for _ in range(depth):
+        value = [{"n": value}]
+    sent = sendable_driver_value(value)
+    for _ in range(depth):
+        assert isinstance(sent, list) and len(sent) == 1
+        sent = sent[0]["n"]
+    assert sent == {"k\\u0000": ["a\\ud800", 7, None, 1.5, True]}
+    assert driver_value_text({"k": "\x00"}) == '{"k": "\\u0000"}'
 
 
 # The transcript: read as parsed, every value made storable, a refused row costs itself --
