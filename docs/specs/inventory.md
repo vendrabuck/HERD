@@ -188,8 +188,8 @@ in the same order (INV-STATUS-11).
 | DELETE | `/ports/{id}` | admin | 204 | INV-AUTH-2, INV-PORT-8 |
 | GET | `/templates` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-TPL-27, INV-RED-5 |
 | GET | `/templates/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-RED-5 |
-| POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
-| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-TPL-31, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5 |
+| POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-TPL-32, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
+| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-TPL-31, INV-TPL-32, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5 |
 | DELETE | `/templates/{id}` | admin | 204 | INV-AUTH-2, INV-TPL-19 |
 | GET | `/drivers` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
@@ -216,7 +216,7 @@ in the same order (INV-STATUS-11).
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
 | GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-CSV-1, INV-CSV-2 |
-| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3 |
+| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
 `GET /devices` takes `template_id`, `topology_type`, `status`, `dut_only`, `search`,
@@ -357,10 +357,11 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   other key in that character set is valid, the names of members every JavaScript object
   inherits (`constructor`, `toString`, `__proto__`) included: the user interface reads
   and sends them as data (INV-FIELD-8). \
-  Enforced in: `services/inventory/app/schemas/template.py` (`validate_key_format`, `field_key_is_valid`, `field_key_characters_detail`, `validate_unique_field_keys`, `refuse_newline_and_reserved_field_keys`, `section_field_keys`); `services/inventory/app/services/template_service.py` (`_refuse_added_field_keys`, `stored_field_keys`, `report_reserved_field_keys`); `services/inventory/app/main.py` (`lifespan`); `services/common/herd_common/driver_context.py` (`RESERVED_FIELD_KEYS`, `reserved_field_keys`) \
+  Enforced in: `services/inventory/app/schemas/template.py` (`validate_key_format`, `field_key_is_valid`, `field_key_characters_detail`, `validate_unique_field_keys`, `refuse_newline_and_reserved_field_keys`, `section_field_keys`); `services/inventory/app/services/template_service.py` (`_refuse_added_field_keys`, `stored_field_keys`, `report_stored_field_keys`); `services/inventory/app/main.py` (`lifespan`); `services/common/herd_common/driver_context.py` (`RESERVED_FIELD_KEYS`, `reserved_field_keys`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_invalid_field_key`, `test_create_template_duplicate_field_keys`); `services/inventory/tests/test_template_schema_validators.py` (`test_field_key_empty_rejected`); `services/inventory/tests/test_refusal_wording.py` (`test_duplicate_field_keys_are_refused_naming_only_the_repeats`); `services/inventory/tests/test_devices.py` (`test_field_keys_named_like_inherited_object_members_are_ordinary_keys`); `services/inventory/tests/test_template_reserved_field_keys.py` (`test_create_refuses_a_reserved_field_key_naming_it`, `test_create_names_every_reserved_key_once_in_order`, `test_the_secret_prefix_is_refused_on_a_dynamic_template_only`, `test_create_accepts_keys_that_only_resemble_a_reserved_one`, `test_a_port_template_may_use_a_reserved_name`, `test_update_refuses_adding_a_reserved_field_key_and_changes_nothing`, `test_a_stored_reserved_key_keeps_loading_and_an_update_that_keeps_it_is_accepted`, `test_a_reserved_key_stored_in_section_2_may_be_kept_or_moved`, `test_a_stored_reserved_key_may_be_renamed_away`, `test_an_update_beside_a_stored_reserved_key_refuses_only_the_added_ones`, `test_a_reserved_key_added_in_section_2_beside_a_stored_one_is_refused`, `test_an_update_of_a_port_template_may_add_a_reserved_name`, `test_create_refuses_a_field_key_with_a_newline_or_other_character`, `test_create_names_every_key_with_a_newline_once_in_order`, `test_create_accepts_the_plain_key`, `test_update_refuses_adding_a_field_key_with_a_newline`, `test_a_stored_key_ending_in_a_newline_loads_stays_editable_and_can_be_renamed`, `test_a_bulk_import_refuses_a_row_that_creates_or_adds_a_reserved_key`, `test_a_bulk_import_refuses_a_row_that_creates_a_key_ending_in_a_newline`, `test_startup_reports_each_stored_template_holding_a_reserved_key`, `test_startup_report_never_raises_on_a_database_error`, `test_a_malformed_stored_template_is_skipped_and_the_check_goes_on`, `test_the_service_runs_the_report_at_startup`); `services/common/tests/test_driver_context.py` (`test_a_reserved_name_is_refused_in_every_case`, `test_a_name_that_only_resembles_a_reserved_one_is_not_refused`, `test_refused_keys_are_listed_once_each_in_first_seen_order`); `services/execution/tests/test_driver_context_metadata_keys.py` (`test_the_reserved_list_is_exactly_the_names_the_code_writes`, `test_no_herd_key_is_written_into_a_dict_outside_the_context_builders`, `test_the_builders_write_only_the_field_keys_and_the_secret_entries_as_templates`, `test_real_calls_agree_with_the_scan`); `tests/integration/test_driver_flow.py` (`test_a_template_may_not_add_a_field_key_the_driver_context_reserves`)
 - **INV-TPL-6.** The same key may appear in two sections; device validation then treats
-  it as one field defined by the later section. \
+  it as one field defined by the later section. Two different keys that differ only in
+  case are INV-TPL-32. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
   Pinned by: none
 - **INV-TPL-7.** A `dropdown` field needs a non-empty options list with no blank option;
@@ -551,6 +552,31 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   own, while a dry run holds every row it updated until the rehearsal ends. \
   Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_password_field_change_with_instances`, `PASSWORD_FIELD_IN_USE_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/common/herd_common/field_masking.py` (`password_keys_not_kept`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`) \
   Pinned by: `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_the_update_wait_and_then_refuse_it`, `test_an_open_update_makes_the_instance_create_wait_and_store_the_new_fields`, `test_a_generated_name_retry_reads_the_template_again_after_its_rollback`, `test_an_update_that_waited_judges_the_sections_stored_while_it_waited`); `services/common/tests/test_field_masking.py` (`test_each_change_to_a_templates_fields_keeps_or_drops_its_password_keys`, `test_a_duplicate_stored_key_is_one_password_key`, `test_a_stored_template_with_no_password_field_keeps_everything`); `services/inventory/tests/test_dynamic_template_password_fields.py` (`test_a_password_field_change_is_refused_while_an_instance_exists`, `test_a_password_field_change_is_allowed_with_no_instance`, `test_a_password_field_change_is_allowed_once_the_instances_are_torn_down`, `test_an_edit_that_keeps_every_password_field_is_allowed_with_an_instance`, `test_an_update_without_sections_is_allowed_with_an_instance`, `test_a_device_templates_password_field_change_is_not_refused`, `test_a_template_import_row_that_renames_a_password_field_is_rejected`, `test_the_refusal_text_is_the_one_the_service_raises`)
+- **INV-TPL-32.** A `device` or `dynamic` template may not hold two different field
+  keys that differ only in case (`ip` and `IP`), in one section or in two: the sandbox
+  names each variable of the driver child's environment by the key upper-cased, so the
+  two would be one variable holding whichever value came last, and the masking
+  (INV-RED-4) treats them as one key. Two keys differ only in case when
+  `herd_common.field_masking.any_case_match` joins them (`str.upper` or `str.casefold`
+  gives them one form), the same comparison the masking makes, so the refusal is never
+  looser than it; keys a chain of such matches links form one group. The same key
+  repeated in two sections is one key (INV-TPL-6). Create answers 422 at `["body"]` with
+  `Field keys that differ only in case: <groups>`, each group's keys once in the order
+  given, groups in the order of their first key, separated by `; ` (`ip, IP; mask,
+  MASK`); a body that also breaks INV-TPL-5 gets that refusal alone. An update refuses
+  only a group that holds a key no section of the stored template already holds,
+  exactly, naming the whole group: `PUT /templates/{id}` answers 422 with the same words
+  and changes nothing, and a template import answers 200 with the row rejected and those
+  words as its reason. A template stored with such a pair keeps loading, and an update
+  that keeps the pair, moves it between sections, re-cases one key alone, or renames one
+  key away is accepted. When the inventory service starts it logs one WARNING per stored
+  `device` or `dynamic` template holding such a group, naming the template id, its type,
+  and the groups, never a value, through the same check as INV-TPL-5's report. A `port`
+  template's fields reach no driver and may hold such keys. What a driver receives for a
+  stored pair, and for the other ways two such keys still meet in one driver call, is
+  stated in `docs/DRIVERS.md`, Field keys that differ only in case (issue #1802). \
+  Enforced in: `services/common/herd_common/field_masking.py` (`keys_differing_only_in_case`); `services/common/herd_common/driver_context.py` (`case_colliding_field_keys`, `case_colliding_field_keys_detail`); `services/inventory/app/schemas/template.py` (`refuse_case_colliding_field_keys`); `services/inventory/app/services/template_service.py` (`_refuse_added_field_keys`, `report_stored_field_keys`) \
+  Pinned by: `services/common/tests/test_driver_context.py` (`test_the_groups_are_the_classes_any_case_match_links`, `test_keys_the_environment_folds_together_are_always_one_group`, `test_each_fold_alone_joins_a_pair_the_grouping_keeps`, `test_groups_list_each_key_once_in_first_seen_order`, `test_a_key_repeated_exactly_is_one_key`, `test_a_driver_template_reports_each_group`, `test_a_template_whose_fields_reach_no_driver_has_no_group`, `test_added_keeps_only_the_groups_holding_an_added_key`, `test_the_detail_names_each_group`); `services/inventory/tests/test_template_case_colliding_field_keys.py` (`test_create_refuses_keys_that_differ_only_in_case_naming_them`, `test_create_accepts_keys_that_are_not_case_only_spellings`, `test_a_port_template_may_hold_keys_that_differ_only_in_case`, `test_a_body_breaking_two_rules_gets_the_reserved_refusal_alone`, `test_update_refuses_adding_keys_that_differ_only_in_case_and_changes_nothing`, `test_a_stored_pair_keeps_loading_and_an_update_that_adds_no_key_to_it_is_accepted`, `test_a_key_re_cased_alone_is_not_a_pair`, `test_an_update_beside_a_stored_pair_refuses_only_the_groups_it_adds_to`, `test_an_update_of_a_port_template_may_add_keys_that_differ_only_in_case`, `test_a_bulk_import_refuses_a_row_that_creates_or_adds_keys_that_differ_only_in_case`, `test_startup_reports_each_stored_template_holding_keys_that_differ_only_in_case`); `services/inventory/tests/test_template_reserved_field_keys.py` (`test_startup_reports_each_stored_template_holding_a_reserved_key`); `services/execution/tests/test_field_keys_differing_only_in_case_env.py` (`test_a_stored_pair_of_fields_gives_the_variable_the_later_stored_value`, `test_a_stored_pair_with_a_password_field_has_no_variable`, `test_a_recipe_key_beside_a_template_field_gives_the_later_stored_value`, `test_a_key_a_device_template_does_not_define_never_takes_the_fields_variable`, `test_a_recipe_context_gives_the_variable_the_later_fields_default`)
 
 **Out of scope.** The AI identity suggestion in the editor (`ai-features.md`). What a
 dynamic template does at booking time (`dynamic-resources.md`).

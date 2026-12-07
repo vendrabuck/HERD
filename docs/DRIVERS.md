@@ -663,6 +663,39 @@ device, `_build_recipe_context` for a recipe):
   spelled otherwise (`SECRET_TOKEN`), whose key matches the secret entry's in another
   case; both are masked in the stored input, and the driver finds both in its context.
 
+### Field keys that differ only in case
+
+The child's environment names each context entry upper-cased, so two keys that differ
+only in case (`ip` and `IP`) would be one variable, `HERD_IP`. Inventory therefore
+refuses a device or dynamic template that adds such a pair, in one section or in two,
+with 422 `Field keys that differ only in case: <keys>` (INV-TPL-32). For every template
+saved under that rule, each field has a variable of its own (unless it is withheld as
+password-typed), and the context file carries every field under its own spelling.
+
+Two such keys can still meet in one driver call; the context file always holds both,
+each under its own spelling, and the environment holds:
+
+- a template stored with such a pair before the rule (the inventory service logs it at
+  startup): `HERD_IP` holds the value of the key that comes later in the context. For
+  a device that is the key order of its stored `field_data`, not the template's
+  order; for a recipe's context it is the
+  template's section and field order, since the defaults stand in for `field_data`.
+  When either field of the pair is password-typed, both are withheld and there is no
+  variable;
+- a dynamic instance whose recipe returned a key that differs only in case from a field
+  of its template (a returned key is not a template field, so inventory does not refuse
+  it): the same rule over the instance's stored `field_data`, which is the recipe's
+  returned `field_data` in its own order followed by the template's defaults for the
+  fields it left out;
+- a device whose stored `field_data` holds a key its device template does not define
+  (a field renamed or re-cased after the value was written) beside a field the
+  template does define: the variable holds the field's value, whichever came first,
+  since the undefined key is withheld by its own key (see "Credentials in returned
+  field_data").
+
+A driver that must tell such values apart reads them from its context, never from the
+environment.
+
 ### Variable naming
 
 - The `HERD_` prefix is reserved. Do not create variables starting with `HERD_` in your

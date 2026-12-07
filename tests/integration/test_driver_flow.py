@@ -174,3 +174,47 @@ async def test_a_template_may_not_add_a_field_key_the_driver_context_reserves(ad
         if template_id:
             await _delete_template(admin_client, template_id)
         await _delete_driver(admin_client, driver["id"])
+
+
+async def test_a_template_may_not_add_field_keys_that_differ_only_in_case(admin_client):
+    """INV-TPL-32 (#1802) through the gateway: the inventory image refuses two field keys
+    that differ only in case, across two sections on create and in one section on an
+    update that adds one, naming the keys."""
+    suffix = uuid.uuid4().hex[:8]
+    driver = await _upload_driver(admin_client, name=f"int-driver-{suffix}")
+    template_id = None
+
+    def field(key: str) -> dict:
+        return {"key": key, "label": key, "type": "string"}
+
+    try:
+        body = {
+            "name": f"int-tmpl-{suffix}",
+            "template_type": "device",
+            "driver_id": driver["id"],
+            "vendor": "IntegrationVendor",
+            "model": "IntegrationModel",
+            "sections": [
+                {"name": "General", "fields": [field("ip")]},
+                {"name": "More", "fields": [field("IP")]},
+            ],
+        }
+        resp = await admin_client.post("/inventory/templates", json=body)
+        assert resp.status_code == 422, resp.text
+        [item] = resp.json()["detail"]
+        assert item["msg"] == "Value error, Field keys that differ only in case: ip, IP"
+
+        template = await _create_template(admin_client, driver["id"], f"int-tmpl-{suffix}")
+        template_id = template["id"]
+        sections = [{"name": "General", "fields": [field("model"), field("Model")]}]
+        resp = await admin_client.put(
+            f"/inventory/templates/{template_id}", json={"sections": sections}
+        )
+        assert (resp.status_code, resp.json()) == (
+            422,
+            {"detail": "Field keys that differ only in case: model, Model"},
+        )
+    finally:
+        if template_id:
+            await _delete_template(admin_client, template_id)
+        await _delete_driver(admin_client, driver["id"])
