@@ -4,16 +4,22 @@ import uuid
 import httpx
 from fastapi import HTTPException
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.config import settings
 from app.models.device_group import DeviceGroup
 from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
 from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
-from app.services.db_refusal import UNIQUE_VIOLATION, sqlstate_of
+from app.services.db_refusal import (
+    FOREIGN_KEY_VIOLATION,
+    UNIQUE_VIOLATION,
+    read_committed,
+    sqlstate_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -178,8 +184,12 @@ async def create_hypervisor(
     except IntegrityError as exc:
         await db.rollback()
         raise _hypervisor_write_refused(exc, data.name) from exc
-    await db.refresh(hypervisor)
-    return hypervisor
+    # Read back: another request may have deleted the hypervisor since the commit
+    # (issue #1829); the answer is then the unknown hypervisor's.
+    stored = await read_committed(db, Hypervisor, hypervisor.id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Hypervisor not found")
+    return stored
 
 
 async def update_hypervisor(
@@ -206,13 +216,22 @@ async def update_hypervisor(
     conflict_name = update_data.get("name", hypervisor.name)
     for field, value in update_data.items():
         setattr(hypervisor, field, value)
+    # The hypervisor can be deleted by another request after the read above: the
+    # UPDATE then changes no row, or the read-back finds none, and the answer is the
+    # unknown hypervisor's (issue #1829).
     try:
         await db.commit()
+    except StaleDataError:
+        await db.rollback()
+        return None
     except IntegrityError as exc:
         await db.rollback()
         raise _hypervisor_write_refused(exc, conflict_name) from exc
-    await db.refresh(hypervisor)
-    return hypervisor
+    return await read_committed(db, Hypervisor, hypervisor_id)
+
+
+# The 409 detail of a hypervisor delete while a template references it.
+HYPERVISOR_IN_USE_DETAIL = "Cannot delete hypervisor: templates still reference it"
 
 
 async def delete_hypervisor(db: AsyncSession, hypervisor_id: uuid.UUID) -> bool:
@@ -228,10 +247,26 @@ async def delete_hypervisor(db: AsyncSession, hypervisor_id: uuid.UUID) -> bool:
     )
     template_count = count_result.scalar()
     if template_count and template_count > 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Cannot delete hypervisor: templates still reference it",
+        raise HTTPException(status_code=409, detail=HYPERVISOR_IN_USE_DETAIL)
+    # One DELETE statement, then the commit (issue #1829). A template committed by
+    # another request after the count above makes the foreign key refuse the delete,
+    # at the statement or at the commit, and the answer is the count check's. Only a
+    # foreign-key refusal (SQLSTATE 23503) is "still referenced"; any other refusal
+    # propagates.
+    try:
+        gone = await db.execute(
+            delete(Hypervisor)
+            .where(Hypervisor.id == hypervisor_id)
+            .execution_options(synchronize_session=False)
         )
-    await db.delete(hypervisor)
-    await db.commit()
+        if not gone.rowcount:
+            # Another delete committed after the read above.
+            await db.rollback()
+            return False
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if sqlstate_of(exc) != FOREIGN_KEY_VIOLATION:
+            raise
+        raise HTTPException(status_code=409, detail=HYPERVISOR_IN_USE_DETAIL) from exc
     return True

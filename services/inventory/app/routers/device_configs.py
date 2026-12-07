@@ -36,6 +36,7 @@ from app.services.apply_outcome import (
     unreachable_error,
 )
 from app.services.config_diff import render_unified_diff
+from app.services.db_refusal import read_committed
 from app.services.device_visibility import check_device_read_visibility
 from app.services.manage_guard import (
     IMMEDIATE_APPLY_FORBIDDEN_DETAIL,
@@ -267,8 +268,11 @@ async def _commit_new_version(
     ix_device_config_versions_device_version (declared on the model, ensured by
     migration 0023) is the arbiter: the loser's commit raises a unique violation,
     rolls back, recomputes max+1 against the winner's committed row, and tries
-    again. Only a unique violation is retried; any other integrity error
-    propagates. Past the cap the caller gets 409
+    again. Only a unique violation is retried. A foreign-key refusal means the
+    device was deleted after the route read it (a version references only its
+    device and, on a restore, a version of the same device, which goes with it):
+    the answer is the route's unknown-device 404 (issue #1829). Any other
+    integrity error propagates. Past the cap the caller gets 409
     VERSION_ALLOCATION_CONFLICT_DETAIL rather than a 500 or a duplicate number.
     """
     for attempt in range(_MAX_VERSION_ALLOCATE_ATTEMPTS):
@@ -279,7 +283,10 @@ async def _commit_new_version(
             return
         except IntegrityError as exc:
             await db.rollback()
-            if _integrity_kind(exc) != "unique":
+            kind = _integrity_kind(exc)
+            if kind == "foreign_key":
+                raise HTTPException(status_code=404, detail="Device not found") from exc
+            if kind != "unique":
                 raise
             logger.info(
                 "config version number %s for device %s collided (attempt %d)",
@@ -295,6 +302,17 @@ async def _commit_new_version(
         extra={"action": "config_version_allocation_exhausted"},
     )
     raise HTTPException(status_code=409, detail=VERSION_ALLOCATION_CONFLICT_DETAIL)
+
+
+async def _read_back_version(db: AsyncSession, version_id: uuid.UUID) -> DeviceConfigVersion:
+    """The version a create or restore just committed, read back (issue #1829). A
+    version goes with its device (ON DELETE CASCADE), so a version that is gone
+    means another request deleted the device after the commit: the answer is the
+    route's unknown-device 404."""
+    stored = await read_committed(db, DeviceConfigVersion, version_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return stored
 
 
 @router.post(
@@ -347,8 +365,7 @@ async def create_config_version(
     # not apply anything. `apply_config_version` flips it after a successful
     # run.
     await _commit_new_version(db, device_id, version)
-    await db.refresh(version)
-    return DeviceConfigVersionDetail.model_validate(version)
+    return DeviceConfigVersionDetail.model_validate(await _read_back_version(db, version.id))
 
 
 @router.post(
@@ -429,8 +446,7 @@ async def restore_config_version(
     # See note in create_config_version: restore writes a draft, it does not
     # apply, so the current-config pointer stays where it was.
     await _commit_new_version(db, device_id, new_version)
-    await db.refresh(new_version)
-    return DeviceConfigVersionDetail.model_validate(new_version)
+    return DeviceConfigVersionDetail.model_validate(await _read_back_version(db, new_version.id))
 
 
 @router.post(
