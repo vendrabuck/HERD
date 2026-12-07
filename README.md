@@ -13,7 +13,7 @@ Every organization that runs a lab hits the same two questions and cannot answer
 
 HERD is the front door for both. Any employee can browse the inventory, build a topology, reserve equipment, and use it without tribal knowledge. Leadership gets utilization reporting by user, device, topology type, day, and group, with CSV export, so the budget conversation has data behind it.
 
-The differentiator is the **AI topology pipeline**. A user describes what they need in plain language, optionally attaching a support case PDF or a test specification. The model proposes roles and templates against live inventory, and the orchestrator resolves those roles to concrete devices that the live cabling graph can actually connect, checking wireability again against the saved canvas before any reservation exists. A human reviews the proposal as ghost nodes on the canvas. On Accept, the orchestrator transactionally creates the topology, books the reservation, and optionally pushes per-device configurations through the execution service. End to end, it goes from requirements to a configured, working lab, with a human checkpoint and full rollback.
+The differentiator is the **AI topology pipeline**. A user describes what they need in plain language, optionally attaching a support case PDF or a test specification. The model proposes roles and templates against live inventory, and the orchestrator resolves those roles to concrete devices that the live cabling graph can actually connect, checking wireability again against the saved canvas before any reservation exists. A human reviews the proposal as ghost nodes on the canvas. On Accept, the orchestrator creates the topology, saves and validates its canvas, and books the reservation, deleting the new topology if any of those steps fails. It can then push per-device configurations through the execution service, recording each push's result without undoing the booking.
 
 Industry classification: inventory control, automation, and work efficiency. HERD is not a security product.
 
@@ -39,7 +39,7 @@ What HERD does, feature by feature, is in [FEATURES.md](FEATURES.md); what is pl
 
 ## Quickstart
 
-You need Docker Compose 2.27.1 or later, GNU make, and `python3` 3.9 or later. [FRESH_SETUP.md](FRESH_SETUP.md) lists every prerequisite and explains each step.
+You need Docker Compose 2.27.1 or later, GNU make, `openssl`, and `python3` 3.9 or later. [FRESH_SETUP.md](FRESH_SETUP.md) lists every prerequisite and explains each step.
 
 ```bash
 git clone https://github.com/vendrabuck/HERD.git && cd HERD
@@ -48,7 +48,7 @@ make up     # makes a self-signed TLS certificate if there is none, then builds 
 make seed   # optional, needs uv: demo users, devices, cabling, and topologies
 ```
 
-Open `https://localhost`, accept the certificate warning (or trust the certificate, [FRESH_SETUP.md](FRESH_SETUP.md) step 3), and sign in with the email and password `make init` printed. A fresh clone has no ignore file, so keep `.env` out of any commit.
+Open `https://localhost`, accept the certificate warning (or trust the certificate, [FRESH_SETUP.md](FRESH_SETUP.md) step 3), and sign in with the email and password `make init` printed. A fresh clone has no `.gitignore`, so keep `.env` out of any commit.
 
 ## Architecture
 
@@ -77,18 +77,18 @@ HERD is tested at five levels.
 
 | Level | What runs | Where it runs |
 |---|---|---|
-| Unit | 13 backend pytest suites (the twelve services plus the shared `common` package) on in-memory SQLite; the frontend's vitest suite, run twice, under UTC and under `America/Los_Angeles`; the repo-root suite, 97 test modules under `tests/unit/`, mostly guards that scan the code for conventions | every pull request |
-| Functional | Each service's suite drives its own HTTP API in process; OpenAPI contract snapshots under `tests/contract/` fail when a public field is added, removed, or retyped | every pull request |
-| Integration | Cross-service tests under `tests/integration/` against a running stack; 38 live-PostgreSQL suites (`services/*/tests/*_live_pg.py`) for races, locks, and migration parity on a real database | the cross-service tests and the migration parity suite on every pull request; all of them in the nightly and the release gate |
-| Stress and load | Locust under `tests/load/`, headless, with a p95 latency budget per request type ([docs/LOAD_TESTING.md](docs/LOAD_TESTING.md)) | the nightly, the release gate |
+| Unit | 13 backend pytest suites (the twelve services plus the shared `common` package), those with a database on in-memory SQLite; the frontend's vitest suite, run twice, under UTC and under `America/Los_Angeles`; the repo-root suite under `tests/unit/` (97 test modules on 2026-12-07): guards that scan the code for conventions, plus tests of the scripts, seed tools, and checked-in drivers | every pull request |
+| Functional | Each service's suite drives its own HTTP API in process; OpenAPI contract snapshots under `tests/contract/` fail when an endpoint or a schema field is added or removed, a field's required flag changes, or a non-nullable field changes type | every pull request |
+| Integration | Cross-service tests under `tests/integration/` against a running stack; the live-PostgreSQL suites (`services/*/tests/*_live_pg.py`, 38 on 2026-12-07) for races, locks, and migration parity on a real database | the cross-service tests and the migration parity suite on every pull request; all of them in the nightly and the release gate |
+| Stress and load | Locust under `tests/load/`, headless, with p95 latency budgets on the request types it sees often enough to judge (`tests/load/p95_budgets.json`, [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md)) | the nightly, the release gate |
 | Browser end-to-end | Selenium and Playwright under `tests/e2e/`: a smoke pass over every routed page; the tests that need an empty stack on an unseeded one, then the whole suite on a seeded one | smoke on every pull request; full suite in the nightly and the release gate |
 
-- **Pull request CI** runs four jobs. `backend`, `frontend`, and `integration` are required checks; `nos-dialect`, which drives real Nokia SR Linux and FRRouting nodes from the checked-in lab, is advisory. A pull request merges only when every check is green, advisory ones included.
+- **Pull request CI.** The CI workflow runs four jobs on each pull request, and CodeQL analyzes each one as well. `backend`, `frontend`, and `integration` are required checks; `nos-dialect`, which drives real Nokia SR Linux and FRRouting nodes from the checked-in lab, is advisory. A pull request merges only when every check is green, advisory ones included. A pull request that touches only documents runs only the repo-root guards.
 - **The release gate**, `make everything`, runs all of the above on a fresh stack in one pass, plus coverage, the live LDAP and OpenID Connect labs, and the network-OS lab. It passed on commit `d132bd31` on 2026-12-07 in 45 minutes with no failures.
 - **The nightly** (`.github/workflows/nightly.yml`) runs the heavy suites that pull request CI skips, every day at 08:00 UTC.
-- **As-built specifications.** Ten area specifications under [docs/specs/](docs/specs/README.md) held 2,001 numbered rules on 2026-12-07 (for example `RES-STATUS-3`). Each rule names the code that enforces it and the test that pins it, and a rule with no test says so. A drift guard, `tests/unit/test_spec_references.py`, fails the build when a spec names a path, symbol, or test that no longer exists.
-- **Mutation testing.** Mutation scores (mutants killed over killed plus survived) measured between 2026-11-28 and 2026-12-04: reservations 0.843, inventory 0.869, execution 0.780. Three of the twelve services are measured so far. A pull request that fixes a test carries a mutation proof: the test fails with the guarded code changed and passes without it.
-- **Adversarial review.** Every change is reviewed by someone trying to break it before it merges; a new guard is attacked in both directions, with a broken input that should fail and an honest change that should pass.
+- **As-built specifications.** Ten area specifications under [docs/specs/](docs/specs/README.md) held 2,001 numbered rules on 2026-12-07 (for example `RES-STATUS-3`). Each rule still in force names the code that enforces it and the test that pins it, and a rule with no test says so. A drift guard, `tests/unit/test_spec_references.py`, fails the build when a spec names a path, symbol, or test that no longer exists.
+- **Mutation testing.** Mutation scores (mutants killed over killed plus survived) measured between 2026-11-28 and 2026-12-04: reservations 0.843, inventory 0.869, execution 0.780. Those three are the services measured by 2026-12-04; the other nine are not measured yet. A pull request that fixes a test carries a mutation proof: the test fails with the guarded code changed and passes without it.
+- **Adversarial review.** The merge rule for a code change is adversarial review: a reviewer tries to break it before it merges, and a new guard is attacked in both directions, with a broken input that should fail and an honest change that should pass. Dependency bumps merge on green checks.
 
 How to write and run tests at each level is in [docs/specs/TESTING.md](docs/specs/TESTING.md); the gates, CI, and release procedure are in [docs/specs/DEVELOPMENT.md](docs/specs/DEVELOPMENT.md); known gaps are in [docs/GAPS.md](docs/GAPS.md).
 

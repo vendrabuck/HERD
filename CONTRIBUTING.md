@@ -6,7 +6,7 @@ Thank you for looking. This file says how to set up, how to test, and what a pul
 
 1. Follow [FRESH_SETUP.md](FRESH_SETUP.md) to get a stack running: `make init`, then `make up`.
 2. For local tests and linting, install the Python and frontend dependencies: `make install` (`uv sync --all-extras`) and `make frontend-install`. The frontend needs Node.js 22.22.2 or later and npm 11.11.0 or later; `frontend/.npmrc` sets `engine-strict`, so an older toolchain is refused.
-3. The repository tracks no ignore file, so a fresh clone or fork has no ignore rules. Put the patterns you need in `.git/info/exclude` (`.env`, `__pycache__/`, `node_modules/`, `.venv/`, and the others [DEVELOPMENT.md](docs/specs/DEVELOPMENT.md) lists under "Git, GitHub, and worktree gotchas"), and stage files by name rather than with `git add -A`.
+3. The repository tracks no `.gitignore`, so a fresh clone or fork has no ignore rules. Put the patterns you need in `.git/info/exclude` (`.env`, `__pycache__/`, `node_modules/`, `.venv/`, and the others [DEVELOPMENT.md](docs/specs/DEVELOPMENT.md) lists under "Git, GitHub, and worktree gotchas"), and stage files by name rather than with `git add -A`.
 
 A bare `make` prints every target with a one-line description.
 
@@ -41,7 +41,7 @@ Every pytest configuration in the repository turns a warning into a failure. The
 
 - `main` is protected: every change arrives through a pull request, and the `backend`, `frontend`, and `integration` checks are required. A pull request that touches only documents runs CI in a docs-only mode in which every job still reports ([DEVELOPMENT.md](docs/specs/DEVELOPMENT.md), "CI, nightly, and CodeQL").
 - A pull request merges only when every check is green, the advisory `nos-dialect` job included. Never on red or pending.
-- Every pull request is reviewed adversarially before it merges: the reviewer tries to break the change, and attacks each new guard in both directions, with a broken input that should fail and an honest change that should pass. A guard's docstring, its specification rule, and its changelog line must each be exactly true of what it checks.
+- Every code change is reviewed adversarially before it merges (dependency bumps merge on green checks): the reviewer tries to break the change, and attacks each new guard in both directions, with a broken input that should fail and an honest change that should pass. A guard's docstring, its specification rule, and its changelog line must each be exactly true of what it checks.
 - After the merge the branch is deleted.
 
 ## Issues

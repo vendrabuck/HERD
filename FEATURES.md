@@ -541,7 +541,7 @@ one per area; all ten areas are written.
   config service logs plain text through the Python standard library
   with no handler of its own, so only its WARNING and higher lines reach the container
   log.
-- **Paginated lists** (Shipped): list endpoints return one page of rows with the
+- **Paginated lists** (Shipped): the main list endpoints return one page of rows with the
   total count. Most take a `limit` from 1 to 500, default 50; the notifications list
   and the purpose review queue cap it at 200, and cabling's internal active-fork list
   takes up to 1,000, default 200. The frontend's pagination bar is hidden when a list is empty,
