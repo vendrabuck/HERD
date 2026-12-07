@@ -712,6 +712,41 @@ async def test_driver_result_failure_lands_failed_row():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "last_error"),
+    [
+        ({"code": 7, "detail": "port down"}, '{"code": 7, "detail": "port down"}'),
+        (["a", "\ud800"], '["a", "\\ud800"]'),
+        ("port said \ud800 and \x00", "port said \\ud800 and \\u0000"),
+        (7, "7"),
+    ],
+    ids=["dict", "list", "surrogate-and-nul", "number"],
+)
+async def test_a_driver_error_that_is_not_storable_text_lands_as_text_on_the_failed_row(
+    error, last_error
+):
+    """Issue #1804: the error a driver returned reaches `last_error` as text the column
+    stores (`driver_sandbox.storable_driver_value`), so the failure is recorded with the
+    driver's own words, never lost to a write the database refuses."""
+    await _seed_state(last_applied=0)
+
+    def execute_fn(driver_path, action, context, **kwargs):
+        if action == "connect_ports":
+            return {
+                "success": True,
+                "output": {"success": False, "error": error},
+                "error": None,
+                "duration_ms": 1,
+            }
+        return SUCCESS_RESULT
+
+    await _run(_event(1, released=[], built=PAIR_12), execute_fn)
+    [failed] = await _assignments("FAILED")
+    assert failed.last_error == last_error
+    assert await _last_applied() == 1
+
+
+@pytest.mark.asyncio
 async def test_release_direction_driver_failure_lands_failed_row_intended_released():
     """Issue #369: a disconnect that fails on an ACTIVE pair lands a FAILED row
     tagged intended RELEASED, not the build-direction default, and is not

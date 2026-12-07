@@ -420,6 +420,17 @@ driver that ends its own process with status 0 (`sys.exit(0)`, `os._exit(0)`) be
 method returns has no answer, and the run fails with
 `driver process exited 0 without an answer`.
 
+How the service stores what your driver produces (CFG-EXEC-15): the `error` you return
+with a falsy `success`, and each value of a `record_command` row, are stored as text: a
+string as it is, any other value as its JSON text (`{"code": 7}`), and a NUL character
+or a lone surrogate as its six-character JSON escape (`\u0000`, `\ud800`); a missing or
+falsy `error` is stored as `driver reported failure`, and `exit_status` is cut to 20
+characters. `duration_ms` is stored as a whole number of milliseconds within a 32-bit
+signed integer (a float is rounded); any other value is stored as empty. A transcript
+line that is not one JSON object is skipped, and a row the database still refuses is
+the only row lost (CFG-EXEC-12). Return `error` as a string and pass `record_command`
+strings and an integer `duration_ms` to have them stored exactly.
+
 When your method returns or raises, the child winds down and then ends at once
 (CFG-SBX-6). It does not wait for a thread you started yourself: one still running when
 your method returns or raises is cut off where it is, so its `record_command` rows, file

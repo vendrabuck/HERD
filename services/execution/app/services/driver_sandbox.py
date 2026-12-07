@@ -5,8 +5,10 @@ import copy
 import errno
 import json
 import logging
+import math
 import os
 import queue
+import re
 import selectors
 import signal
 import subprocess
@@ -16,6 +18,7 @@ import time
 from pathlib import Path
 
 from herd_common.field_masking import any_case_match, folded_key
+from sqlalchemy import Integer, String
 
 from app.config import settings
 
@@ -1005,20 +1008,64 @@ def extract_config_schema(driver_path: str, timeout: int | None = None) -> dict:
 # fail the write that records the run (issue #1764, CFG-EXEC-15).
 NUL_MARKER = "\\u0000"
 
+# A surrogate code point (U+D800 to U+DFFF). A Python string can hold one (JSON's
+# `"\ud800"` decodes to it) but no UTF-8 text can, so asyncpg cannot send it to a
+# text column (issue #1804); it becomes its JSON escape, as a NUL does.
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
-def storable_driver_text(value: object) -> object:
-    """`value` with each NUL character replaced by `NUL_MARKER` when it is a string;
-    any other value unchanged.
+# The values an `integer` column takes (PostgreSQL's int4).
+INTEGER_COLUMN_MIN = -(2**31)
+INTEGER_COLUMN_MAX = 2**31 - 1
 
-    The one cleaning of driver-produced text bound for a text column: a transcript
-    row's strings (`_read_transcript`) and the error a driver returned
-    (`execution_service.driver_result_failed`), which a run, a recipe step, and a
-    wiring row store. A driver writes what it likes into both (a command it builds
-    from its arguments, a device's own answer).
+
+def storable_driver_value(value: object, column) -> object:
+    """`value`, which a driver produced, made storable in `column` whatever its type.
+
+    The ONE conversion of a driver-produced value bound for a database column (issue
+    #1804, CFG-EXEC-15). A driver writes what it likes into its transcript and the
+    error it returns, and the JSON it is read from can carry any of its types, a
+    string holding a NUL or a lone surrogate included. `column` is the model's mapped
+    column (`ExecutionCommand.duration_ms`), whose type decides:
+
+    - a text column (`Text`, `String(n)`): None stays None; a string is kept; any
+      other value becomes its JSON text (`json.dumps` with its default ASCII escapes,
+      as a run's `output` is stored). Each NUL becomes `NUL_MARKER` and each surrogate
+      code point its six-character JSON escape (`\\ud800`); a `String(n)` column's
+      value is then cut to its first n characters;
+    - an `integer` column: an int (never a bool) within `INTEGER_COLUMN_MIN` and
+      `INTEGER_COLUMN_MAX` is kept, a finite float is rounded to the nearest int and
+      kept when that is within them, and every other value becomes None.
+
+    Any other column type raises TypeError. A caller that must store a value exactly
+    or not at all (an identity) compares the result with the value instead.
     """
-    if isinstance(value, str) and "\x00" in value:
-        return value.replace("\x00", NUL_MARKER)
-    return value
+    column_type = column.type
+    if type(column_type) is Integer:
+        return _storable_integer(value)
+    if isinstance(column_type, String):
+        return _storable_text(value, column_type.length)
+    raise TypeError(f"no driver value conversion for a {type(column_type).__name__} column")
+
+
+def _storable_text(value: object, length: int | None) -> str | None:
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    text = text.replace("\x00", NUL_MARKER)
+    text = _SURROGATE.sub(lambda match: f"\\u{ord(match.group()):04x}", text)
+    return text if length is None else text[:length]
+
+
+def _storable_integer(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        value = round(value)
+    if isinstance(value, int) and INTEGER_COLUMN_MIN <= value <= INTEGER_COLUMN_MAX:
+        return value
+    return None
 
 
 def driver_raised_text(exception_class: str) -> str:
@@ -1097,27 +1144,33 @@ def _parse_failure_answer(stdout: str | None) -> dict | None:
 def _read_transcript(path: str | None) -> list[dict]:
     """Parse the transcript JSONL file the subprocess wrote to.
 
-    Each line is one command-response row from `driver_transcript.record_command`.
-    Malformed lines are skipped with a warning; the transcript is observational
-    and must not fail a run. Each string value of a row has its NUL characters
-    replaced (`storable_driver_text`), since the rows go to text columns.
+    Each line is one command-response row from `driver_transcript.record_command`;
+    a driver may also write the file itself. The transcript is observational and
+    must not fail a run (issue #1804): a byte that is not UTF-8 is read as a
+    surrogate code point (`surrogateescape`), and a line that is not one JSON
+    document (a decode error, an integer past the digit limit, nesting past the
+    recursion limit) is skipped with a warning naming its line number and the
+    error's class, never its text. A row is returned as parsed: `insert_command_log`
+    makes each value storable in its column (`storable_driver_value`).
     """
     if not path or not os.path.exists(path):
         return []
     rows: list[dict] = []
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            for number, line in enumerate(f, start=1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     row = json.loads(line)
-                except json.JSONDecodeError:
-                    logger.warning("Skipping malformed transcript line: %r", line[:200])
+                except (ValueError, RecursionError) as exc:
+                    logger.warning(
+                        "Skipping transcript line %d that is not JSON (%s)",
+                        number,
+                        type(exc).__name__,
+                    )
                     continue
-                if isinstance(row, dict):
-                    row = {key: storable_driver_text(value) for key, value in row.items()}
                 rows.append(row)
     except OSError as exc:
         logger.warning("Failed to read transcript file %s: %s", path, exc)

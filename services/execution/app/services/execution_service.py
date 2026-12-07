@@ -33,7 +33,7 @@ from app.services.driver_sandbox import (
     DryRunRefused,
     PasswordKeys,
     execute_driver_method,
-    storable_driver_text,
+    storable_driver_value,
     withheld_context_keys,
     written_context_keys,
 )
@@ -170,53 +170,83 @@ async def insert_command_log(
     run_id: uuid.UUID,
     rows: list[dict],
 ) -> int:
-    """Bulk-insert per-command transcript rows for a run.
+    """Insert per-command transcript rows for a run; return how many were stored.
 
     `rows` comes straight from `driver_sandbox.execute_driver_method`'s return
     dict under the `transcript` key. Each row may have any subset of keys
     {command, response, duration_ms, exit_status}; only `command` is required.
-    Rows missing `command` are skipped with a warning. Returns the number of
-    rows actually inserted.
+    A row that is not an object, or whose `command` is missing or falsy, is skipped
+    with a warning. Each value is made storable in its column by
+    `driver_sandbox.storable_driver_value` (CFG-EXEC-15): a missing or falsy
+    `exit_status` is `ok`.
 
-    The seq is assigned by insertion order (1-based). Callers should not rely
-    on this ordering reflecting wall-clock time across concurrent runs of the
-    same driver; per-run order is preserved.
+    The seq is the row's place among the rows with a command (1-based), kept when a
+    row is not stored, so a gap shows where it was. Callers should not rely on this
+    ordering reflecting wall-clock time across concurrent runs of the same driver;
+    per-run order is preserved.
 
-    The rows are flushed inside a SAVEPOINT (CFG-EXEC-12). A row the database
-    refuses (a value its column cannot take: a number past `integer`, a string
-    asyncpg cannot encode) rolls back that savepoint alone and is raised to the
-    caller, which logs it; the session's own transaction stays usable, so the
-    caller still records the run's outcome. A plain rollback would do the same
-    here only because the run's RUNNING write is already committed, and it would
-    expire the run object, whose next attribute read is a load an async session
-    cannot make implicitly.
+    The rows are flushed together inside a SAVEPOINT (CFG-EXEC-12). When the
+    database refuses that flush, the savepoint alone is rolled back and each row is
+    flushed again in a savepoint of its own, so a row the database refuses costs only
+    itself; the refused rows are logged by count and the error's class name, never a
+    value. The session's own transaction stays usable either way, so the caller still
+    records the run's outcome. A plain rollback would expire the run object, whose
+    next attribute read is a load an async session cannot make implicitly.
     """
     if not rows:
         return 0
-    objs: list[ExecutionCommand] = []
+    values: list[dict] = []
     seq = 0
     for row in rows:
-        command = row.get("command")
+        command = row.get("command") if isinstance(row, dict) else None
         if not command:
-            logger.warning("Skipping command-log row with no command: %r", row)
+            logger.warning(
+                "Skipping command-log row with no command",
+                extra={"run_id": str(run_id), "row_type": type(row).__name__},
+            )
             continue
         seq += 1
-        objs.append(
-            ExecutionCommand(
-                run_id=run_id,
-                seq=seq,
-                command=str(command),
-                response=row.get("response"),
-                duration_ms=row.get("duration_ms"),
-                exit_status=str(row.get("exit_status") or "ok")[:20],
-            )
+        values.append(
+            {
+                "run_id": run_id,
+                "seq": seq,
+                "command": storable_driver_value(command, ExecutionCommand.command),
+                "response": storable_driver_value(row.get("response"), ExecutionCommand.response),
+                "duration_ms": storable_driver_value(
+                    row.get("duration_ms"), ExecutionCommand.duration_ms
+                ),
+                "exit_status": storable_driver_value(
+                    row.get("exit_status") or "ok", ExecutionCommand.exit_status
+                ),
+            }
         )
-    if not objs:
+    if not values:
         return 0
-    async with db.begin_nested():
-        db.add_all(objs)
+    try:
+        async with db.begin_nested():
+            db.add_all([ExecutionCommand(**value) for value in values])
+        stored = len(values)
+    except Exception as exc:
+        stored = 0
+        refused_classes: list[str] = [type(exc).__name__]
+        for value in values:
+            try:
+                async with db.begin_nested():
+                    db.add(ExecutionCommand(**value))
+                stored += 1
+            except Exception as row_exc:
+                refused_classes.append(type(row_exc).__name__)
+        logger.warning(
+            "Command-log rows the database refused were not stored",
+            extra={
+                "run_id": str(run_id),
+                "row_count": len(values),
+                "refused_count": len(values) - stored,
+                "error_classes": sorted(set(refused_classes)),
+            },
+        )
     await db.commit()
-    return len(objs)
+    return stored
 
 
 async def list_command_log(
@@ -441,16 +471,21 @@ def driver_result_failed(result: dict) -> tuple[bool, str | None]:
     stricter missing-key-is-failure rule on top of it.
 
     Returns (True, error) on a sandbox failure (raise/timeout/signal) or a
-    driver-result failure, else (False, None). The error a driver returned is
-    driver-produced text that a run row and a wiring row store, so a NUL
-    character in it comes back as `driver_sandbox.NUL_MARKER`
-    (`storable_driver_text`, CFG-EXEC-15).
+    driver-result failure, else (False, None). The error a driver returned is a
+    driver-produced value that a run row's `error` and a wiring row's `last_error`
+    (both text columns) store, so it comes back as text storable there
+    (`driver_sandbox.storable_driver_value`, CFG-EXEC-15): a string with each NUL and
+    surrogate escaped, any other value as its JSON text. A missing or falsy one (None,
+    an empty string, 0, false, an empty list or object) is `driver reported failure`.
     """
     if not result.get("success"):
         return True, result.get("error") or "driver reported failure"
     output = result.get("output")
     if isinstance(output, dict) and "success" in output and not output["success"]:
-        return True, storable_driver_text(output.get("error")) or "driver reported failure"
+        error = output.get("error")
+        if not error:
+            return True, "driver reported failure"
+        return True, storable_driver_value(error, ExecutionRun.error)
     return False, None
 
 

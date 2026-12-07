@@ -6,6 +6,8 @@ AI-drafted recipe before it ever runs) apply the SAME rule. A validator looser
 than the consumer would pass a recipe that then fails every real provision.
 """
 
+from app.models.dynamic_instance import DynamicInstance
+from app.services.driver_sandbox import storable_driver_value
 from app.services.execution_service import driver_result_failed
 
 
@@ -53,14 +55,20 @@ def created_instance_ref(result: dict) -> str | None:
     as a failed create (issue #937): the consumer leaves the ledger row CREATING
     for a keyed teardown, and the package validator fails the draft, instead of
     an ACTIVE row carrying a live instance nothing can address. So is a ref that
-    holds a NUL character (issue #1764): `dynamic_instances.instance_ref` is a text
-    column PostgreSQL refuses one in, and a ref is an identity, so it is not
-    rewritten the way a transcript line is (`driver_sandbox.storable_driver_text`).
+    `dynamic_instances.instance_ref` (a `String(255)`) cannot store as it is: one
+    holding a NUL character (issue #1764), one holding a surrogate code point, or
+    one longer than 255 characters (issue #1804). A ref is an identity, so it is
+    never rewritten or cut the way a transcript line is: it is accepted only when
+    `driver_sandbox.storable_driver_value` returns it unchanged.
     """
     output = result.get("output")
     if not isinstance(output, dict):
         return None
     ref = output.get("instance_ref")
-    if isinstance(ref, str) and ref.strip() and "\x00" not in ref:
+    if (
+        isinstance(ref, str)
+        and ref.strip()
+        and storable_driver_value(ref, DynamicInstance.instance_ref) == ref
+    ):
         return ref
     return None
