@@ -7,33 +7,15 @@ row's values, and a name read from text would follow whatever a value spells. Th
 bulk importer's row reasons (INV-BULK-28), the device create and update answers
 (INV-DEV-11), the dynamic-instance create (INV-DYN-4, INV-DYN-10), and the template
 and device config writes (``template_service._integrity_kind``) all classify through
-``sqlstate_of``.
+``sqlstate_of``, which lives in ``herd_common.db_refusal`` (issue #1822) and is
+imported here with ``SQLITE_SQLSTATES``.
 """
 
-from sqlalchemy.exc import DBAPIError
+from herd_common.db_refusal import SQLITE_SQLSTATES, sqlstate_of
 
 # A unique constraint refused the row.
 UNIQUE_VIOLATION = "23505"
 # A foreign key refused the row.
 FOREIGN_KEY_VIOLATION = "23503"
 
-# SQLite's extended error codes (`sqlite3.Error.sqlite_errorname`) for the SQLSTATE
-# classes the callers distinguish.
-SQLITE_SQLSTATES = {
-    "SQLITE_CONSTRAINT_UNIQUE": "23505",
-    "SQLITE_CONSTRAINT_PRIMARYKEY": "23505",
-    "SQLITE_CONSTRAINT_FOREIGNKEY": "23503",
-    "SQLITE_CONSTRAINT_NOTNULL": "23502",
-    "SQLITE_CONSTRAINT_CHECK": "23514",
-    "SQLITE_TOOBIG": "22001",
-}
-
-
-def sqlstate_of(exc: DBAPIError) -> str | None:
-    """The SQLSTATE of a refused statement: asyncpg's, or SQLite's error code mapped
-    to the same classes. None when the driver gives neither."""
-    orig = exc.orig
-    sqlstate = getattr(orig, "sqlstate", None)
-    if isinstance(sqlstate, str):
-        return sqlstate
-    return SQLITE_SQLSTATES.get(getattr(orig, "sqlite_errorname", None) or "")
+__all__ = ["FOREIGN_KEY_VIOLATION", "SQLITE_SQLSTATES", "UNIQUE_VIOLATION", "sqlstate_of"]

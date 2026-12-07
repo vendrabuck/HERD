@@ -18,10 +18,11 @@ from app.schemas.preferences import NotificationPreferences
 from app.services import nats_consumer
 from app.services.dispatchers.base import DispatchMessage
 from app.services.preferences_client import PreferencesClient, set_preferences_client
-from herd_common.jetstream import DurableSubscription
+from herd_common.jetstream import DurableSubscription, PermanentMessageError
 from herd_common.outbox import event_dedupe_key
 from herd_common.schema_init import SchemaInitOutcome, SchemaInitResult
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -400,6 +401,133 @@ async def test_process_message_naks_when_prefs_client_fails():
     assert result == "nak"
     msg.nak.assert_awaited_once_with(delay=nats_consumer.NATS_NAK_BACKOFF_SECONDS[0])
     js.publish.assert_not_awaited()
+
+
+# --- issue #1822: a database refusal of a value of the row is permanent ---
+
+
+class _Orig(Exception):
+    pass
+
+
+def _db_refusal(sqlstate: str) -> DBAPIError:
+    orig = _Orig("value too long for type character varying(256)")
+    orig.sqlstate = sqlstate
+    return DBAPIError("INSERT INTO notifications ...", {}, orig)
+
+
+class _RefusingDispatcher(_StubDispatcher):
+    """Raises `_db_refusal(sqlstate)` for the users in `refuse`, records the rest."""
+
+    def __init__(self, refuse, sqlstate="22001", channel="in_app"):
+        super().__init__(channel)
+        self.refuse = set(refuse)
+        self.sqlstate = sqlstate
+        self.attempted: list[uuid.UUID] = []
+
+    async def send(self, session_factory, message):
+        self.attempted.append(message.user_id)
+        if message.user_id in self.refuse:
+            raise _db_refusal(self.sqlstate)
+        await super().send(session_factory, message)
+
+
+def _health_payload() -> dict:
+    return {
+        "event": "device.health_transition",
+        "device_id": str(uuid.uuid4()),
+        "device_name": "sw-01",
+        "new_status": "UNREACHABLE",
+        "transition_kind": "bad_news",
+        "consecutive_failures": 3,
+    }
+
+
+@pytest.fixture
+def three_recipients(monkeypatch):
+    users = [uuid.uuid4(), uuid.uuid4(), uuid.uuid4()]
+    monkeypatch.setattr(
+        nats_consumer.event_router, "resolve_health_recipients", AsyncMock(return_value=users)
+    )
+    set_preferences_client(
+        _StubPrefsClient(
+            NotificationPreferences.with_defaults({"channels": {"in_app": True, "email": True}})
+        )
+    )
+    return users
+
+
+@pytest.mark.parametrize("refused_index", [0, 1, 2])
+async def test_a_refused_write_costs_only_that_recipients_channel(
+    three_recipients, refused_index, caplog
+):
+    users = three_recipients
+    in_app = _RefusingDispatcher(refuse=[users[refused_index]])
+    email = _StubDispatcher("email")
+
+    with caplog.at_level(logging.ERROR, logger=nats_consumer.logger.name):
+        with pytest.raises(PermanentMessageError) as caught:
+            await nats_consumer.handle_event(
+                _health_payload(), _session_factory, "k-1", dispatchers=[in_app, email]
+            )
+
+    assert str(caught.value) == nats_consumer.REFUSED_BY_DATABASE_TEXT
+    assert in_app.attempted == users
+    assert [m.user_id for m in in_app.sent] == [u for u in users if u != users[refused_index]]
+    assert [m.user_id for m in email.sent] == users
+    [record] = [r for r in caplog.records if r.name == nats_consumer.logger.name]
+    assert (record.action, record.channel, record.user_id, record.sqlstate) == (
+        "notification_refused_by_database",
+        "in_app",
+        str(users[refused_index]),
+        "22001",
+    )
+    assert "character varying" not in record.getMessage()
+
+
+@pytest.mark.parametrize("sqlstate", ["22001", "22021", "22P05", "22003"])
+async def test_every_data_exception_is_permanent(three_recipients, sqlstate):
+    in_app = _RefusingDispatcher(refuse=three_recipients, sqlstate=sqlstate)
+    with pytest.raises(PermanentMessageError):
+        await nats_consumer.handle_event(
+            _health_payload(), _session_factory, "k-1", dispatchers=[in_app]
+        )
+    assert in_app.attempted == three_recipients
+
+
+@pytest.mark.parametrize("sqlstate", ["08006", "40001", "57P01", "23502"])
+async def test_another_database_error_propagates_at_once(three_recipients, sqlstate):
+    """Not class 22: raised as before, so the message is retried; the loop stops at
+    the recipient that failed (the later ones are reached on the redelivery)."""
+    users = three_recipients
+    in_app = _RefusingDispatcher(refuse=[users[1]], sqlstate=sqlstate)
+    email = _StubDispatcher("email")
+    with pytest.raises(DBAPIError):
+        await nats_consumer.handle_event(
+            _health_payload(), _session_factory, "k-1", dispatchers=[in_app, email]
+        )
+    assert in_app.attempted == users[:2]
+    assert [m.user_id for m in email.sent] == users[:1]
+
+
+async def test_a_refused_delivery_is_dead_lettered_on_its_first_delivery(three_recipients):
+    msg = _FakeMsg(json.dumps(_health_payload()).encode(), num_delivered=1)
+    js = AsyncMock()
+    in_app = _RefusingDispatcher(refuse=three_recipients[:1])
+
+    result = await nats_consumer.process_message(
+        msg,
+        js,
+        functools.partial(nats_consumer.handle_event, dispatchers=[in_app]),
+        _session_factory,
+        dlq_subject=nats_consumer.HEALTH_DLQ_SUBJECT,
+    )
+
+    assert result == "dlq"
+    js.publish.assert_awaited_once_with(nats_consumer.HEALTH_DLQ_SUBJECT, msg.data)
+    msg.ack.assert_awaited_once()
+    msg.nak.assert_not_awaited()
+    assert [m.user_id for m in in_app.sent] == three_recipients[1:]
 
 
 # --- idempotency: dedupe key resolution (outbox event_id, issue #21) ---

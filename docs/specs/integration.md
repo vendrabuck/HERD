@@ -872,7 +872,8 @@ runtime of section 8.5 (issue #1350); startup in `services/notifications/app/mai
   Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`, `NATS_DLQ_SUBJECT`, `HEALTH_DLQ_SUBJECT`); `services/common/herd_common/jetstream.py` (`process_durable_message`) \
   Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_process_message_poison_goes_to_dlq`, `test_process_message_poison_publishes_to_notifications_dlq_subject`, `test_consumer_loop_passes_health_dlq_subject_for_health_subscription`)
 - **INTEG-NCONSUME-8.** A handler error before the fifth delivery naks with a delay from
-  `NATS_NAK_BACKOFF_SECONDS`; at the fifth the message is dead-lettered and acked. \
+  `NATS_NAK_BACKOFF_SECONDS`; at the fifth the message is dead-lettered and acked. A
+  database refusal of a value of the row is the exception (INTEG-NCONSUME-13). \
   Enforced in: `services/notifications/app/services/nats_consumer.py` (`process_message`, `NATS_NAK_BACKOFF_SECONDS`); `services/common/herd_common/jetstream.py` (`process_durable_message`, `nak_delay`) \
   Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_process_message_nak_on_transient_error`, `test_process_message_nak_on_transient_error_third_delivery`, `test_process_message_dlq_on_max_deliver_exhausted`, `test_process_message_max_deliver_publishes_to_notifications_dlq_subject`)
 - **INTEG-NCONSUME-9.** A dead-lettered message is published to the dead-letter subject
@@ -893,6 +894,21 @@ runtime of section 8.5 (issue #1350); startup in `services/notifications/app/mai
   propagates, so the message naks and is retried. \
   Enforced in: `services/notifications/app/services/nats_consumer.py` (`_dispatch`) \
   Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_handle_event_propagates_prefs_client_failure`, `test_process_message_naks_when_prefs_client_fails`)
+
+- **INTEG-NCONSUME-13.** A recipient's channel write that the database refuses for a
+  value of the row (SQLSTATE class 22, such as 22001 for a value longer than its column,
+  read by `herd_common.db_refusal.is_data_exception` through `sqlstate_of`, never from
+  the error's text) costs only that channel of that recipient: it is logged
+  `notification_refused_by_database` with the channel, the user id, the event name, and
+  the SQLSTATE, and the recipient's other channels and every other recipient are still
+  delivered. Then the handler raises `PermanentMessageError` with the fixed text
+  `the database refused a value built from this message`, and the shared runtime
+  publishes the message to the dead-letter subject and acks it on that delivery, logged
+  `nats_dlq_permanent`, instead of retrying it as INTEG-NCONSUME-8 does: the same values
+  are refused on every delivery (#1822). Any other error is raised at once as before, so
+  a recipient after it waits for the redelivery. \
+  Enforced in: `services/notifications/app/services/nats_consumer.py` (`_dispatch`, `handle_event`, `REFUSED_BY_DATABASE_TEXT`); `services/common/herd_common/db_refusal.py` (`is_data_exception`, `sqlstate_of`, `DATA_EXCEPTION_CLASS`); `services/common/herd_common/jetstream.py` (`PermanentMessageError`, `process_durable_message`) \
+  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_a_refused_write_costs_only_that_recipients_channel`, `test_every_data_exception_is_permanent`, `test_another_database_error_propagates_at_once`, `test_a_refused_delivery_is_dead_lettered_on_its_first_delivery`); `services/notifications/tests/test_notification_title_width_live_pg.py` (`test_a_refused_in_app_row_is_read_as_a_data_exception`); `services/common/tests/test_db_refusal.py` (`test_every_class_22_sqlstate_is_a_data_exception`, `test_another_sqlstate_is_not_a_data_exception`, `test_no_sqlstate_from_the_driver_is_not_a_data_exception`); `services/common/tests/test_durable_consumer_runtime.py` (`test_a_permanent_failure_is_dead_lettered_on_the_delivery_it_is_raised`)
 
 **Out of scope.** The shared helpers' own behavior (`operations-and-observability.md`).
 
@@ -973,9 +989,16 @@ everyone with a live reservation on it is told.
   Pinned by: `services/notifications/tests/test_health_recipients.py` (`test_resolver_returns_deduped_union`); `services/notifications/tests/test_event_router_health.py` (`test_bad_news_event_fans_out_to_all_recipients`); `tests/integration/test_health_alerting_flow.py` (`test_bad_news_event_reaches_admin_in_app`, `test_active_reservation_holder_also_receives`)
 - **INTEG-HEALTH-2.** A `recovery` transition is titled `Device <name> recovered`; any
   other is titled `Device <name> unhealthy` and names the consecutive failure count; a
-  missing `device_name` reads `device`. \
-  Enforced in: `services/notifications/app/services/event_router.py` (`_render_health_transition`) \
-  Pinned by: `services/notifications/tests/test_event_router_health.py` (`test_recovery_event_uses_different_renderer`, `test_event_missing_device_name_falls_back`); `tests/integration/test_health_alerting_flow.py` (`test_recovery_event_reaches_admin_in_app`)
+  missing `device_name` reads `device`. The title always fits `notifications.title`
+  (`varchar(256)`, `TITLE_MAX_LENGTH`, read from the model), by decision rather than a
+  wider column (#1822): a name too long to fit beside the fixed text (more than 239
+  characters, where inventory takes 255) is cut to the longest prefix that fits with
+  `...` after it, so the title is exactly 256 characters; a name that fits is kept
+  whole. Characters are counted as PostgreSQL counts a `varchar`, in code points, so a
+  cut never splits one. The body keeps the whole name; its widest value is within its
+  column (`tests/unit/test_derived_column_widths.py`). \
+  Enforced in: `services/notifications/app/services/event_router.py` (`_render_health_transition`, `_health_title`, `TITLE_MAX_LENGTH`, `CUT_NAME_MARKER`) \
+  Pinned by: `services/notifications/tests/test_event_router_health.py` (`test_recovery_event_uses_different_renderer`, `test_event_missing_device_name_falls_back`, `test_title_width_is_read_from_the_model`, `test_every_device_name_length_gives_a_title_within_the_column`, `test_a_name_that_fits_is_kept_whole_and_one_longer_is_cut_with_the_marker`, `test_a_cut_never_splits_a_character_outside_the_basic_plane`); `services/notifications/tests/test_notification_title_width_live_pg.py` (`test_the_longest_title_is_stored_and_the_uncut_one_is_refused`, `test_handle_event_stores_every_recipients_row_for_the_longest_name`); `tests/unit/test_derived_column_widths.py` (`test_a_templated_sentence_fits_its_column`, `test_a_cut_to_fit_column_names_the_test_that_pins_the_cut`); `tests/integration/test_health_alerting_flow.py` (`test_recovery_event_reaches_admin_in_app`)
 - **INTEG-HEALTH-3.** An event with no `device_id`, or one that is not a UUID, produces
   nothing, logged `health_event_no_device_id` or `health_event_invalid_device_id`. \
   Enforced in: `services/notifications/app/services/event_router.py` (`_build_health_messages`) \
@@ -1461,6 +1484,7 @@ the log action.
 | acked, dead-lettered | `nats_poison_message` | the body is not JSON, or is JSON but not an object | INTEG-CONSUME-6, INTEG-CONSUME-7, INTEG-NCONSUME-6, INTEG-NCONSUME-7 |
 | nacked with delay | `nats_message_nak` | a handler error before the fifth delivery | INTEG-CONSUME-8, INTEG-NCONSUME-8 |
 | acked, dead-lettered | `nats_dlq_exhausted` | a handler error at the fifth delivery | INTEG-CONSUME-8, INTEG-NCONSUME-8 |
+| acked, dead-lettered on that delivery, other recipients delivered | `notification_refused_by_database`, then `nats_dlq_permanent` | the database refused a value of a notification row (SQLSTATE class 22) | INTEG-NCONSUME-13 |
 | acked, ledger row `dead` | `webhook_delivery_dead` | every POST attempt to a receiver failed | INTEG-HOOK-14 |
 | acked, ledger row `failed` | `webhook_destination_refused` | the destination was not allowed when the delivery was due | INTEG-HOOK-23 |
 | acked, ledger row `failed` | `webhook_signing_key_missing` | the subscription's signing key is gone | INTEG-HOOK-27 |
