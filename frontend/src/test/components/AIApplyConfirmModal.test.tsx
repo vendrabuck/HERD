@@ -17,6 +17,7 @@ import { server } from "../mocks/server";
 import { AIApplyConfirmModal } from "@/components/reservations/AIApplyConfirmModal";
 import type { ApplyJob } from "@/api/deviceConfigJobs";
 import { toastText } from "../toastText";
+import { ALREADY_CANCELLED_DETAIL } from "@/api/deviceConfigJobs";
 
 const PENDING = {
   job_id: "job-1",
@@ -327,6 +328,7 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     await waitFor(() => expect(screen.queryByText("Loading...")).not.toBeInTheDocument());
     if (enabled) expect(cancelButton()).toBeEnabled();
     else expect(cancelButton()).toBeDisabled();
+    expect(cancelButton()).not.toHaveAttribute("aria-disabled");
   });
 
   it.each([
@@ -346,7 +348,7 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     const { onClose } = renderModal();
     await waitFor(() => expect(cancelButton()).toBeEnabled());
     const button = cancelButton();
-    // Both clicks in one task: the disabled state is drawn a task later.
+    // Both clicks in one task: the held state is drawn a task later.
     fireEvent.click(button);
     fireEvent.click(button);
     await waitFor(() => expect(onClose).toHaveBeenCalled());
@@ -355,7 +357,7 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
-  it("while the cancel is out, Cancel dry-run is disabled and reads Cancelling..., also in a review closed and opened again", async () => {
+  it("while the cancel is out, Cancel dry-run is held (aria-disabled, never disabled, focus kept) and reads Cancelling..., also in a review closed and opened again", async () => {
     let answer: () => void = () => {};
     const gate = new Promise<void>((resolve) => {
       answer = resolve;
@@ -378,21 +380,67 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     }
     render(<Toggle />);
     await waitFor(() => expect(cancelButton()).toBeEnabled());
-    fireEvent.click(cancelButton());
+    const button = cancelButton();
+    expect(button).not.toHaveAttribute("aria-disabled");
+    button.focus();
+    fireEvent.click(button);
     await waitFor(() => expect(deletes).toBe(1));
-    await waitFor(() => expect(cancelButton()).toBeDisabled());
-    expect(cancelButton()).toHaveTextContent("Cancelling...");
-    fireEvent.click(cancelButton());
+    await waitFor(() => expect(button).toHaveAttribute("aria-disabled", "true"));
+    expect(button).not.toBeDisabled();
+    expect(button).toHaveTextContent("Cancelling...");
+    // jsdom moves focus off a control that can no longer take it at its next
+    // rendering tick (1000/60 ms); a held control keeps it past several ticks.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
     fireEvent.click(screen.getByRole("button", { name: "toggle review", hidden: true }));
     fireEvent.click(screen.getByRole("button", { name: "toggle review", hidden: true }));
     await waitFor(() => expect(gets).toBeGreaterThan(0));
-    expect(cancelButton()).toBeDisabled();
+    expect(cancelButton()).toHaveAttribute("aria-disabled", "true");
     expect(cancelButton()).toHaveTextContent("Cancelling...");
     fireEvent.click(cancelButton());
     stored = "cancelled";
     answer();
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Dry-run cancelled."));
     expect(deletes).toBe(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a cancel that committed behind a lost answer, clicked again before the read lands, reads as done", async () => {
+    deleteAnswer = () => {
+      if (deletes > 1) return HttpResponse.json({ detail: ALREADY_CANCELLED_DETAIL }, { status: 409 });
+      stored = "cancelled";
+      return HttpResponse.error();
+    };
+    const { onClose } = renderModal();
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    holdReads();
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastText(toastError.mock.calls[0][0])).toBe(LOST);
+    // The read the lost answer started is still out: the review still shows the job waiting.
+    await waitFor(() => expect(cancelButton()).not.toHaveAttribute("aria-disabled"));
+    expect(screen.getByText("Waiting for dry-run to complete...")).toBeInTheDocument();
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Dry-run cancelled."));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(deletes).toBe(2);
+    expect(screen.getByText("Dry-run cancelled.")).toBeInTheDocument();
+    expect(cancelButton()).toBeDisabled();
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("a first cancel answered 409 because the job is already cancelled (another tab) reads as done", async () => {
+    deleteAnswer = () => HttpResponse.json({ detail: ALREADY_CANCELLED_DETAIL }, { status: 409 });
+    const { onClose } = renderModal();
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    holdReads();
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Dry-run cancelled."));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Dry-run cancelled.")).toBeInTheDocument();
+    expect(cancelButton()).toBeDisabled();
+    await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
     expect(toastError).not.toHaveBeenCalled();
   });
 
@@ -453,7 +501,8 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
   });
 
   const REFUSALS: [string, number, string][] = [
-    ...["running", "success", "failed", "skipped", "cancelled"].map(
+    // A 409 for a job already cancelled reads as done (the tests above).
+    ...["running", "success", "failed", "skipped"].map(
       (s) => [`a 409 for a job that is ${s}`, 409, `Job is '${s}', not cancellable`] as [string, number, string],
     ),
     ["a 403", 403, "Not authorized to cancel this job"],
@@ -501,5 +550,6 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     expect(onClose).not.toHaveBeenCalled();
     // The cancel is no longer out: the review acts on the job it shows.
     expect(cancelButton()).toBeEnabled();
+    expect(cancelButton()).not.toHaveAttribute("aria-disabled");
   });
 });

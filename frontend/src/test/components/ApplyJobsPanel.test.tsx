@@ -22,6 +22,24 @@ import { PageCapNotice } from "@/components/ui/PageCapNotice";
 import type { ApplyJob } from "@/api/deviceConfigJobs";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 import { toastText } from "../toastText";
+import { useAuthStore } from "@/stores/authStore";
+import { AIApplyConfirmModal } from "@/components/reservations/AIApplyConfirmModal";
+import { ALREADY_CANCELLED_DETAIL } from "@/api/deviceConfigJobs";
+
+/** The signed-in user every test starts as: the creator `makeJob` names, without an admin role. */
+const CREATOR = "abcdef0123456789";
+
+function signIn(id: string, role: string) {
+  useAuthStore.setState({
+    user: { id, role, username: "someone", email: "someone@example.com" },
+    accessToken: "t",
+    isAuthenticated: true,
+  } as never);
+}
+
+beforeEach(() => {
+  signIn(CREATOR, "user");
+});
 
 const DEVICE_ID = "device-1";
 const JOBS_URL = `/api/inventory/devices/${DEVICE_ID}/apply-jobs`;
@@ -555,23 +573,166 @@ describe("ApplyJobsPanel cancel (CFG-UI-5, issue #1812)", () => {
   ])(
     "after a 204, while the read after it %s, the row shows cancelled and offers no Cancel, so no repeat can be sent",
     async (_label, answer, settle) => {
+      // The job cancelled is the second of two, so a write that reaches only the first row fails here.
+      stored = [makeJob({ id: "job-a", author_name: "alice" }), makeJob({ id: "job-b", author_name: "bob" })];
       renderPanel();
-      await screen.findByText("alice");
+      await screen.findByText("bob");
       holdReads();
       readAnswer = answer;
-      fireEvent.click(cancelIn("alice")!);
+      fireEvent.click(cancelIn("bob")!);
       await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
       await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
       if (settle) {
         releaseReads();
         await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Could not refresh scheduled applies."));
       }
-      expect(statusIn("alice")).toBe("cancelled");
-      expect(cancelIn("alice")).toBeNull();
-      expect(deletes).toEqual(["job-a"]);
+      expect(statusIn("bob")).toBe("cancelled");
+      expect(cancelIn("bob")).toBeNull();
+      expect(statusIn("alice")).toBe("pending");
+      expect(cancelIn("alice")).not.toBeNull();
+      expect(deletes).toEqual(["job-b"]);
       expect(toastError).not.toHaveBeenCalled();
     },
   );
+
+  it("a 204 records the page as read, so the refresh notice clears before any poll answers and shows again when the read after it fails", async () => {
+    const client = newClient();
+    render(<Toggle client={client} />);
+    await screen.findByText("alice");
+    readAnswer = "server";
+    await act(() => client.refetchQueries({ queryKey: ["devices", DEVICE_ID, "apply-jobs"] }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Could not refresh scheduled applies.");
+    holdReads();
+    fireEvent.click(cancelIn("alice")!);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
+    await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+    // The read the cancel started is out and no poll has answered: the notice is gone.
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(statusIn("alice")).toBe("cancelled");
+    releaseReads();
+    expect(await screen.findByRole("status")).toHaveTextContent("Could not refresh scheduled applies.");
+    expect(statusIn("alice")).toBe("cancelled");
+  });
+
+  it("a cancel that committed behind a lost answer, clicked again before the read lands, reads as done", async () => {
+    // The route as it behaves: the first DELETE commits and its answer is lost,
+    // the second finds the job cancelled.
+    deleteAnswer = () => {
+      if (deletes.length > 1) return HttpResponse.json({ detail: ALREADY_CANCELLED_DETAIL }, { status: 409 });
+      stored = [makeJob({ id: "job-a", author_name: "alice", status: "cancelled" })];
+      return HttpResponse.error();
+    };
+    renderPanel();
+    await screen.findByText("alice");
+    holdReads();
+    fireEvent.click(cancelIn("alice")!);
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastText(toastError.mock.calls[0][0])).toBe(LOST);
+    // The read the lost answer started is still out: the row still reads pending and acts.
+    await waitFor(() => expect(cancelIn("alice")).not.toHaveAttribute("aria-disabled"));
+    expect(statusIn("alice")).toBe("pending");
+    fireEvent.click(cancelIn("alice")!);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
+    expect(deletes).toEqual(["job-a", "job-a"]);
+    expect(statusIn("alice")).toBe("cancelled");
+    expect(cancelIn("alice")).toBeNull();
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("a first cancel answered 409 because the job is already cancelled (another tab) reads as done", async () => {
+    deleteAnswer = () => HttpResponse.json({ detail: ALREADY_CANCELLED_DETAIL }, { status: 409 });
+    stored = [makeJob({ id: "job-a", author_name: "alice" }), makeJob({ id: "job-b", author_name: "bob" })];
+    renderPanel();
+    await screen.findByText("bob");
+    holdReads();
+    fireEvent.click(cancelIn("bob")!);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
+    expect(statusIn("bob")).toBe("cancelled");
+    expect(cancelIn("bob")).toBeNull();
+    expect(statusIn("alice")).toBe("pending");
+    await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a 204 shows the job cancelled in every cached copy that holds it: its own read and every device list page, and no other", async () => {
+    const client = newClient();
+    const other = makeJob({ id: "job-z", author_name: "zed" });
+    client.setQueryData(["apply-jobs", "job-b"], makeJob({ id: "job-b", author_name: "bob" }));
+    client.setQueryData(["apply-jobs", "job-z"], other);
+    client.setQueryData([...["devices", DEVICE_ID, "apply-jobs"], 50, 50], page([other, makeJob({ id: "job-b", author_name: "bob" })]));
+    client.setQueryData(["devices", "device-2", "apply-jobs", 0, 50], page([other]));
+    client.setQueryData(["devices", DEVICE_ID], { id: DEVICE_ID, items: [makeJob({ id: "job-b" })] });
+    stored = [makeJob({ id: "job-a", author_name: "alice" }), makeJob({ id: "job-b", author_name: "bob" })];
+    render(<Toggle client={client} />);
+    await screen.findByText("bob");
+    holdReads();
+    fireEvent.click(cancelIn("bob")!);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
+    const statuses = (key: unknown[]) =>
+      (client.getQueryData(key) as { items: ApplyJob[] }).items.map((j) => `${j.id}:${j.status}`);
+    expect((client.getQueryData(["apply-jobs", "job-b"]) as ApplyJob).status).toBe("cancelled");
+    expect(client.getQueryData(["apply-jobs", "job-z"])).toBe(other);
+    expect(statuses(["devices", DEVICE_ID, "apply-jobs", 0, 50])).toEqual(["job-a:pending", "job-b:cancelled"]);
+    expect(statuses(["devices", DEVICE_ID, "apply-jobs", 50, 50])).toEqual(["job-z:pending", "job-b:cancelled"]);
+    expect(statuses(["devices", "device-2", "apply-jobs", 0, 50])).toEqual(["job-z:pending"]);
+    // A device read that is not a job list is not written.
+    expect((client.getQueryData(["devices", DEVICE_ID]) as { items: ApplyJob[] }).items[0].status).toBe("pending");
+  });
+
+  it("a cancel sent from the dry-run review holds the panel's Cancel for that job, and only that job", async () => {
+    stored = [makeJob({ id: "job-a", author_name: "alice" }), makeJob({ id: "job-b", author_name: "bob", dry_run: true })];
+    server.use(http.get("/api/inventory/apply-jobs/job-b", () => HttpResponse.json(makeJob({ id: "job-b", dry_run: true }))));
+    const answer = gatedDelete(() => new HttpResponse(null, { status: 204 }));
+    const client = newClient();
+    render(
+      <QueryClientProvider client={client}>
+        <ApplyJobsPanel deviceId={DEVICE_ID} />
+        <AIApplyConfirmModal
+          pendingApply={{ job_id: "job-b", version_id: "ver-1", device_id: DEVICE_ID, dry_run: true, scheduled_for: "2030-01-02T03:04:00Z" }}
+          planText="plan"
+          onClose={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("bob");
+    const review = screen.getByRole("button", { name: "Cancel dry-run", hidden: true });
+    await waitFor(() => expect(review).toBeEnabled());
+    fireEvent.click(review);
+    await waitFor(() => expect(deletes).toEqual(["job-b"]));
+    await waitFor(() => expect(cancelIn("bob")).toHaveAttribute("aria-disabled", "true"));
+    expect(cancelIn("alice")).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(cancelIn("bob")!);
+    stored = [makeJob({ id: "job-a", author_name: "alice" }), makeJob({ id: "job-b", author_name: "bob", status: "cancelled" })];
+    answer();
+    await waitFor(() => expect(cancelIn("bob")).toBeNull());
+    expect(statusIn("bob")).toBe("cancelled");
+    expect(deletes).toEqual(["job-b"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  // Who may cancel, by the route's rule (CFG-JOB-10): the job's creator, or an
+  // admin or superadmin, with no device grant and no visibility check.
+  it.each([
+    ["user", "own", true],
+    ["user", "another user's", false],
+    ["admin", "own", true],
+    ["admin", "another user's", true],
+    ["superadmin", "own", true],
+    ["superadmin", "another user's", true],
+    ["Admin (another case)", "another user's", false],
+  ])("a %s sees Cancel on a pending job that is %s: %s", async (role, whose, shown) => {
+    signIn(whose === "own" ? CREATOR : "someone-else", role === "Admin (another case)" ? "Admin" : role);
+    renderPanel();
+    await screen.findByText("alice");
+    expect(cancelIn("alice") !== null).toBe(shown);
+  });
+
+  it("with no signed-in user, no Cancel is offered", async () => {
+    useAuthStore.setState({ user: null } as never);
+    renderPanel();
+    await screen.findByText("alice");
+    expect(cancelIn("alice")).toBeNull();
+  });
 
   it("a read that was out when the cancel committed cannot land over the cancelled status, also when the panel was left meanwhile", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -621,8 +782,10 @@ describe("ApplyJobsPanel cancel (CFG-UI-5, issue #1812)", () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
+  // A 409 for a job already cancelled reads as done (the tests above); every
+  // other refusal shows the server's text.
   const REFUSALS: [string, number, string][] = [
-    ...STATUSES.filter((s) => s !== "pending").map(
+    ...STATUSES.filter((s) => s !== "pending" && s !== "cancelled").map(
       (s) => [`a 409 for a job that is ${s}`, 409, `Job is '${s}', not cancellable`] as [string, number, string],
     ),
     ["a 403", 403, "Not authorized to cancel this job"],

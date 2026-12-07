@@ -759,22 +759,29 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     fallback: "Failed to delete webhook",
     lost: lostText("the webhook"),
   },
+  // The job cancelled is the second of two rows, so a cache write that
+  // reaches only the first row fails the repeat case.
   "components/device-config/ApplyJobsPanel.tsx#useCancelApplyJob": {
     element: () => <ApplyJobsPanel deviceId="dev-1" />,
     path: "/inventory/:id",
     entry: "/inventory/dev-1",
     read: {
       path: "/api/inventory/devices/dev-1/apply-jobs",
-      answer: () => page([APPLY_JOB]),
-      after: () => page([{ ...APPLY_JOB, status: "cancelled" }]),
+      answer: () => page([OTHER_APPLY_JOB, APPLY_JOB]),
+      after: () => page([OTHER_APPLY_JOB, { ...APPLY_JOB, status: "cancelled" }]),
     },
     others: () => [],
     removal: { method: "delete", path: "/api/inventory/apply-jobs/:id", ok: noContent },
     start: async (repeat) => {
-      await press(repeat, "button", "Cancel");
+      const cell = repeat ? screen.queryByText("admin") : await screen.findByText("admin");
+      const button = cell ? within(cell.closest("tr") as HTMLElement).queryByRole("button", { name: "Cancel" }) : null;
+      if (button) fireEvent.click(button);
     },
     done: { toast: "Cancelled" },
-    shown: () => screen.queryByText("cancelled") !== null && screen.queryByRole("button", { name: "Cancel" }) === null,
+    shown: () => {
+      const row = screen.getByText("admin").closest("tr") as HTMLElement;
+      return within(row).queryByText("cancelled") !== null && within(row).queryByRole("button", { name: "Cancel" }) === null;
+    },
     fallback: "Cancel failed",
     lost: lostText("the scheduled apply", "cancelled"),
   },
@@ -816,6 +823,22 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     fallback: "Failed to cancel dry-run",
     lost: "No usable answer came back, so the dry-run may have been cancelled. Check its status here before trying again.",
   },
+};
+
+const OTHER_APPLY_JOB = {
+  id: "job-0",
+  device_id: "dev-1",
+  version_id: "ver-1",
+  scheduled_for: "2030-01-02T00:00:00Z",
+  reservation_id: null,
+  dry_run: false,
+  status: "pending",
+  run_id: null,
+  error: null,
+  created_by: "user-1",
+  author_name: "operator",
+  created_at: NOW,
+  fired_at: null,
 };
 
 const APPLY_JOB = {

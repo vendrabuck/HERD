@@ -11,6 +11,8 @@ import type { ApplyJob } from "@/api/deviceConfigJobs";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { PageCapNotice } from "@/components/ui/PageCapNotice";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
+import { isAdminRole } from "@/lib/roles";
+import { useAuthStore } from "@/stores/authStore";
 import { loadState, noItems } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
@@ -33,8 +35,14 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
   // PageCapNotice says when more jobs exist than the page holds.
   const query = useApplyJobs(deviceId, 0, APPLY_JOBS_PAGE_SIZE);
   const queryClient = useQueryClient();
-  const cancelJob = useCancelApplyJob(deviceId);
+  const cancelJob = useCancelApplyJob();
   const cancelsOut = useCancelsOut();
+  const user = useAuthStore((s) => s.user);
+  // The route's own rule (CFG-JOB-10): only the job's creator, or an admin or
+  // superadmin, may cancel; it checks no device grant and no visibility, so
+  // this is exactly the set it accepts and the Cancel of any other job, which
+  // would always answer 403, is not offered.
+  const mayCancel = (job: ApplyJob) => isAdminRole(user?.role) || job.created_by === user?.id;
   const state = loadState(query, noItems);
 
   // Hidden only on an answered empty list: a failed read shows LoadError, and a
@@ -49,13 +57,14 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
   // A job's Cancel is held while a cancel of that job is out, from this panel
   // or from anywhere else under the QueryClient (useCancelsOut), and its click
   // checks the mutation cache itself (isCancelOut), so a repeat sends nothing
-  // even before the held state is drawn; a 204 shows the job cancelled before
-  // the mutation settles, so its Cancel is gone, not held, from then on
-  // (issue #1812). The route
-  // refuses (403, 404, 409, 422) before its compare-and-swap changes
-  // anything, a 409 after it only when the swap changed nothing, and it has
-  // no 503 of its own, so the shared outcome rule holds: a refusal shows the
-  // server's detail, any other failure says the cancel may have happened.
+  // even before the held state is drawn. A 204, or the route's 409 for a job
+  // already cancelled (isAlreadyCancelled, which the hook reads as done), shows
+  // the job cancelled before the mutation settles, so its Cancel is gone, not
+  // held, from then on (issue #1812). The route refuses (403, 404, 409, 422)
+  // before its compare-and-swap changes anything, a 409 after it only when the
+  // swap changed nothing, and it has no 503 of its own, so the shared outcome
+  // rule holds: a refusal shows the server's detail, any other failure says
+  // the cancel may have happened.
   const handleCancel = async (job: ApplyJob) => {
     if (isCancelOut(queryClient, job.id)) return;
     try {
@@ -112,7 +121,7 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
                       {j.run_id ? j.run_id.slice(0, 8) : "-"}
                     </td>
                     <td className="py-1 text-right">
-                      {j.status === "pending" && (
+                      {j.status === "pending" && mayCancel(j) && (
                         <button
                           type="button"
                           {...holdControl(cancelsOut.has(j.id), () => void handleCancel(j))}

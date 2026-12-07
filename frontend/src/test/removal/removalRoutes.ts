@@ -391,8 +391,8 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     request: "DELETE /api/inventory/apply-jobs/{id}",
     route: "services/inventory/app/routers/apply_jobs.py cancel_apply_job",
     rule: "4xx-or-503",
-    why: "401, 422 (id), 404, 403, and 409 (not pending) before the compare-and-swap; the swap commits before the answer, and a 409 or 404 after it only when the swap changed nothing (CFG-STATE-4); no 503 of its own",
-    repeatGuard: `${APPLY_JOB_CANCEL_GUARD}; a 204 shows the job cancelled in every cached page of the list before the mutation settles, so the row no longer offers Cancel, whether or not the read after it lands`,
+    why: "401, 422 (id), 404, 403, and 409 (not pending) before the compare-and-swap; the swap commits before the answer, and a 409 or 404 after it only when the swap changed nothing (CFG-STATE-4); no 503 of its own. Its 409 for a job already cancelled is read as done, not as a refusal (isAlreadyCancelled)",
+    repeatGuard: `${APPLY_JOB_CANCEL_GUARD}; a 204, or the 409 for a job already cancelled (read as done), shows the job cancelled in every cached copy that holds it before the mutation settles, so the row no longer offers Cancel, whether or not the read after it lands`,
     status: "moved",
   },
   {
@@ -403,7 +403,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     rule: "4xx-or-503",
     why: "as for the apply jobs panel",
     repeatGuard:
-      "Cancel dry-run is disabled unless the job reads pending (or has not been read yet), and while a cancel of the job is out (useCancelsOut); a 204 shows the job cancelled before the mutation settles, so it stays disabled, and the review closes",
+      "Cancel dry-run is disabled unless the job reads pending (or has not been read yet), and held (aria-disabled, its click ignored) while a cancel of the job is out, from the review or the panel (useCancelsOut, and isCancelOut at the click); a 204, or the 409 for a job already cancelled (read as done), shows the job cancelled before the mutation settles, so it stays disabled, and the review closes",
     status: "moved",
   },
 ];
