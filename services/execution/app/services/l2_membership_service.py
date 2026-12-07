@@ -33,9 +33,12 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.services._uuid_utils import as_uuid as _as_uuid
 from app.services.l1_assignment_service import get_wiring_state
 from app.services.wiring_claim import (
+    TeardownHolds,
     WiringRowClaims,
+    claim_budget,
     claim_write_clauses,
     direction_guarded_values,
+    teardown_park_stamp,
     unclaimed,
 )
 from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
@@ -1099,6 +1102,8 @@ async def park_stale_l2_build(
     db: AsyncSession,
     assignment_id: uuid.UUID,
     reason: str,
+    *,
+    hold: TeardownHolds | None = None,
 ) -> L2PortAssignment | None:
     """Flip a FAILED intended-ACTIVE membership to intended RELEASED: its intent is gone.
 
@@ -1114,6 +1119,19 @@ async def park_stale_l2_build(
     its lock. Callers must NOT park a nil-allocation row through here:
     with no resolvable VLAN number there is nothing for the release channel to drive, so
     such rows are settled directly via release_l2_membership instead.
+
+    `hold` (issue #1814) is passed only by the terminal teardown, which drives the
+    row's remove_from_vlan itself right after this park, with no claim: the row is then
+    left held for one remove's drive (`claimed_until` now plus
+    `wiring_claim.claim_budget()`, `wiring_claim.teardown_park_stamp`) instead of
+    unclaimed, so neither the retry tick's due select nor a claim takes it while the
+    teardown drives it. The teardown also drives a FAILED row another writer moved into
+    the release direction before this park, and a row that owes a lost join's removal
+    (JOIN_UNDO_PENDING_REMOVAL), so with `hold` such a row is held the same way, with its
+    direction, attempts, and reason kept. Each stamp is recorded in `hold` after the
+    commit. The teardown's release or failure write clears the stamp, and so does the
+    teardown's `TeardownHolds.clear` when it ends before either. Every other caller
+    hands the row to the release channels and drops the claim (issue #817).
     """
     # Issue #1413: read under the row lock (nothing on SQLite), and park only a row that
     # is still a pending build: one another writer moved into the release direction
@@ -1122,14 +1140,23 @@ async def park_stale_l2_build(
         select(L2PortAssignment).where(L2PortAssignment.id == assignment_id).with_for_update()
     )
     row = result.scalar_one_or_none()
-    if row is None or row.status != "FAILED" or row.intended != "ACTIVE":
+    if row is None or row.status != "FAILED":
+        return row
+    if row.intended != "ACTIVE":
+        stamp = teardown_park_stamp(row.claimed_until, claim_budget()) if hold is not None else None
+        if stamp is not None:
+            row.claimed_until = stamp
+            await db.commit()
+            hold.record(L2PortAssignment, row.id, stamp)
         return row
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    # Parking hands the row to the release channel; drop the claim (issue #817).
-    row.claimed_until = None
+    stamp = teardown_park_stamp(row.claimed_until, claim_budget()) if hold is not None else None
+    row.claimed_until = stamp
     await db.commit()
+    if hold is not None and stamp is not None:
+        hold.record(L2PortAssignment, row.id, stamp)
     logger.warning(
         "Build intent gone for L2 membership %s (switch %s port %s, reservation %s); "
         "parked FAILED intended RELEASED for the release-direction channels",
