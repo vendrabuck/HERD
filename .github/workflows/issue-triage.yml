@@ -1,0 +1,83 @@
+# Bug priority labels: every open issue labelled `bug` carries exactly one of P0 to
+# P4, and an open issue without `bug` carries none (docs/specs/DEVELOPMENT.md,
+# "Issue triage and bug priority"). This job lists every open issue and runs
+# scripts/check_bug_priority_labels.py over the list; a red run names each issue
+# that breaks the rule and which rule it breaks, in the log and in the step summary.
+# Label the issue to clear it: the next label change or the daily run goes green.
+#
+# Triggers:
+# - schedule, once a day at 15:37 UTC, away from the nightly's 08:00 and from the
+#   top of the hour, when GitHub delays scheduled runs most;
+# - issues `labeled`, `unlabeled`, and `reopened`, so a label change is judged
+#   within minutes;
+# - workflow_dispatch, to run it by hand.
+# Not `opened`: an issue filed with labels (`gh issue create --label`) sets them as
+# it is created, which `labeled` reports, while one filed through the web form is
+# often labelled a moment after it is opened, and a run on `opened` would read it
+# half labelled and go red for nothing. An issue opened with no label at all breaks
+# no rule, and the daily run catches anything the events miss.
+# A run on an issue event first waits a minute, and the concurrency group cancels a
+# run still in progress when a newer one starts, so a burst of label changes (adding
+# `bug` and then a P label, or swapping one P label for another) is judged once,
+# after it settles, rather than red between the two clicks.
+#
+# Never a pull request check: no pull_request, pull_request_target, or push
+# trigger, so it never runs or reports on a pull request and a red run blocks no
+# merge. Never add it to the ruleset's required checks: it would never report there,
+# and every pull request would wait on it. It never writes to the tracker: the token
+# can read contents and issues only, and the job comments on and labels nothing.
+#
+# The listing must be complete: gh stops at --limit, so the script is given the same
+# limit and refuses (exit 2) a list that reached it. An issue event's title and body
+# are untrusted text; no `run:` line uses a `${{ }}` expression, and the job reads
+# no event field: it reads the tracker again.
+#
+# tests/unit/test_issue_triage_wiring.py pins this file; the script's own tests are
+# tests/unit/test_check_bug_priority_labels.py.
+name: Issue triage
+
+on:
+  schedule:
+    - cron: "37 15 * * *"
+  issues:
+    types: [labeled, unlabeled, reopened]
+  workflow_dispatch:
+
+permissions: {}
+
+# The newest run reads the whole tracker again, so an older one still in progress
+# has nothing left to say and is cancelled (a cancelled run is not a failure).
+concurrency:
+  group: issue-triage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bug-priority-labels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    env:
+      # The listing's --limit and the script's: a list that reaches it may be cut
+      # short, so the script refuses it. Far above the open issue count.
+      ISSUE_LIMIT: "1000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The job never pushes, so the token is not left in the checkout.
+          persist-credentials: false
+
+      - name: Let a burst of label changes settle
+        if: github.event_name == 'issues'
+        run: sleep 60
+
+      - name: List the open issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit "$ISSUE_LIMIT" --json number,title,labels > "$RUNNER_TEMP/open-issues.json"
+
+      # The runner's own python3, as the change-scope action runs its classifier: the
+      # script is standard library only, so nothing is installed.
+      - name: Check the bug priority labels
+        run: python3 -I scripts/check_bug_priority_labels.py --limit "$ISSUE_LIMIT" "$RUNNER_TEMP/open-issues.json"
