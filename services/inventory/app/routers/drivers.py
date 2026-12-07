@@ -1,10 +1,11 @@
 import logging
 import uuid
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
-from herd_common.column_text import ColumnText
+from herd_common.column_text import ColumnText, column_text
 from herd_common.device_config import CONFIG_SCHEMAS
 from herd_common.internal_auth import internal_token_matches
 from herd_common.validation_errors import extends_body_limit
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.dependencies.auth import get_current_user_payload, require_admin
+from app.models.driver_package import FILENAME_MAX_LENGTH, NAME_MAX_LENGTH
 from app.schemas.driver_package import DriverPackageInfo, DriverUpdate, PaginatedDriverResponse
 from app.services.driver_service import (
     create_driver,
@@ -24,10 +26,38 @@ from app.services.driver_service import (
     update_driver,
 )
 from app.services.published_schema import published_schema_for_driver
+from app.storage import FILE_NAME_MAX_BYTES
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["drivers"])
+
+# The 422 details of an uploaded driver's file name longer than its column holds, in
+# characters, and longer than the object store's file name component holds, in UTF-8
+# bytes (INV-DRV-25).
+FILENAME_TOO_LONG_DETAIL = f"Invalid file name: at most {FILENAME_MAX_LENGTH} characters"
+FILENAME_TOO_MANY_BYTES_DETAIL = (
+    f"Invalid file name: at most {FILE_NAME_MAX_BYTES} bytes in UTF-8, "
+    "the most the driver store holds in a file name"
+)
+
+
+def _bounded_filename(file: UploadFile) -> str:
+    """The upload's file name, or the 422 when it is longer than either judge of it
+    holds (#1803): `driver_packages.filename`, which PostgreSQL holds to
+    `FILENAME_MAX_LENGTH` characters (SQLSTATE 22001 at the commit, after the archive
+    is already stored), and the object store, whose key ends in the file name and
+    which holds that component to `FILE_NAME_MAX_BYTES` UTF-8 bytes (local storage's
+    write fails with OSError 36 past it). The column is checked first, so a name past
+    both gets its text; since a character is at least one byte, the byte bound is the
+    tighter of the two. Refused here, before the archive is read, nothing is stored
+    or written. The name's other rules are `_validate_filename`'s."""
+    filename = file.filename or "driver.zip"
+    if len(filename) > FILENAME_MAX_LENGTH:
+        raise HTTPException(status_code=422, detail=FILENAME_TOO_LONG_DETAIL)
+    if len(filename.encode("utf-8")) > FILE_NAME_MAX_BYTES:
+        raise HTTPException(status_code=422, detail=FILENAME_TOO_MANY_BYTES_DETAIL)
+    return filename
 
 
 @router.get("/drivers", response_model=PaginatedDriverResponse)
@@ -97,20 +127,21 @@ async def get_driver_config_schema_proxy(
 @extends_body_limit(lambda: settings.driver_max_size_bytes)
 async def create_new_driver(
     file: UploadFile,
-    name: Annotated[ColumnText, Form()],
+    name: Annotated[column_text(NAME_MAX_LENGTH), Form()],
     description: Annotated[ColumnText | None, Form()] = None,
     connection_type: str = Form(...),
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(require_admin),
 ):
     """Upload a new driver package. Admin only."""
+    filename = _bounded_filename(file)
     file_data = await file.read()
     package = await create_driver(
         db,
         name,
         description,
         connection_type,
-        file.filename or "driver.zip",
+        filename,
         file_data,
         user.get("username", "unknown"),
         settings.driver_max_size_bytes,
@@ -157,11 +188,12 @@ async def replace_driver_file_endpoint(
     user: dict = Depends(require_admin),
 ):
     """Replace a driver package file. Admin only."""
+    filename = _bounded_filename(file)
     file_data = await file.read()
     package = await replace_driver_file(
         db,
         driver_id,
-        file.filename or "driver.zip",
+        filename,
         file_data,
         user.get("username", "unknown"),
         settings.driver_max_size_bytes,
@@ -172,6 +204,18 @@ async def replace_driver_file_endpoint(
         extra={"action": "driver_file_replace", "driver_id": str(driver_id)},
     )
     return package
+
+
+def _attachment(filename: str) -> str:
+    """The `Content-Disposition` of a package download, as Starlette's `FileResponse`
+    builds it: `attachment; filename="<name>"` for a name that URL quoting leaves as
+    it is, else `attachment; filename*=utf-8''<percent-encoded UTF-8>` (RFC 6266). A
+    header is sent in latin-1, so a name with any other character, which an upload
+    takes (INV-DRV-25), used to make both download routes answer 500."""
+    quoted = quote(filename)
+    if quoted != filename:
+        return f"attachment; filename*=utf-8''{quoted}"
+    return f'attachment; filename="{filename}"'
 
 
 @router.get("/drivers/{driver_id}/download")
@@ -186,7 +230,7 @@ async def download_driver_file(
     return Response(
         content=data,
         media_type=content_type,
-        headers={"Content-Disposition": f'attachment; filename="{package.filename}"'},
+        headers={"Content-Disposition": _attachment(package.filename)},
     )
 
 
@@ -204,7 +248,7 @@ async def download_driver_file_internal(
     return Response(
         content=data,
         media_type=content_type,
-        headers={"Content-Disposition": f'attachment; filename="{package.filename}"'},
+        headers={"Content-Disposition": _attachment(package.filename)},
     )
 
 

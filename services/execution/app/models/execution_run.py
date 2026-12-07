@@ -9,6 +9,11 @@ from app.database import Base
 
 _schema = settings.db_schema or None
 
+# The widths of the columns a manual execute writes its request's action and ports
+# to; `ManualExecuteRequest` bounds each field by them (#1803).
+ACTION_MAX_LENGTH = 50
+PORT_MAX_LENGTH = 255
+
 
 class ExecutionRun(Base):
     __tablename__ = "execution_runs"
@@ -41,7 +46,7 @@ class ExecutionRun(Base):
     device_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
     driver_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     driver_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    action: Mapped[str] = mapped_column(String(50), nullable=False)
+    action: Mapped[str] = mapped_column(String(ACTION_MAX_LENGTH), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")
     reservation_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), nullable=True, index=True
@@ -50,8 +55,8 @@ class ExecutionRun(Base):
     input_params: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     output: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    port_a: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    port_b: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    port_a: Mapped[str | None] = mapped_column(String(PORT_MAX_LENGTH), nullable=True)
+    port_b: Mapped[str | None] = mapped_column(String(PORT_MAX_LENGTH), nullable=True)
     # NATS "<stream>:<sequence>" of the source reservation event, stable across
     # redeliveries. Written on the login, create_instance, and logout runs of a
     # dynamic-instance create (`_provision_one_instance`); null for every other run

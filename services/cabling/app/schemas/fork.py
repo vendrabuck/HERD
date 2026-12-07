@@ -2,10 +2,11 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+from app.models.fork import CREATED_BY_MAX_LENGTH
 from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
 from app.schemas.topology import InvalidEdge
 from app.services.canvas_shape import CanvasData
-from herd_common.column_text import ColumnText
+from herd_common.column_text import column_text
 from pydantic import BaseModel, Field
 
 
@@ -22,7 +23,8 @@ class ForkCreate(BaseModel):
     reservation_id: uuid.UUID
     parent_topology_id: uuid.UUID | None = None
     parent_version_id: uuid.UUID | None = None
-    created_by: ColumnText | None = None
+    # Written to fork_connections.created_by and fork_l3_routes.created_by (#1803).
+    created_by: column_text(CREATED_BY_MAX_LENGTH) | None = None
     member_device_ids: UUIDStrList
 
 
@@ -186,7 +188,8 @@ class ForkSaveRequest(BaseModel):
     """
 
     canvas_data: CanvasData
-    created_by: ColumnText | None = None
+    # Written to fork_connections.created_by and fork_l3_routes.created_by (#1803).
+    created_by: column_text(CREATED_BY_MAX_LENGTH) | None = None
     member_device_ids: UUIDStrList
 
 

@@ -225,7 +225,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/connections/internal/by-port?device_id&port_name` | `X-Internal-Token` | inventory (port delete and rename guard) | `{connection_count, connection_ids}` | TOPO-CONNINT-2 |
 | GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size}` | TOPO-FABRIC-1 |
 | POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create and device-set PATCH) | `TopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-SHAPE-6 |
-| POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-SHAPE-8 |
+| POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-SHAPE-8, TOPO-SHAPE-11 |
 | GET | `/internal/forks?skip&limit` | `X-Internal-Token` | reservations (archive reconcile, wiring heal) | `{reservation_ids, forks, total, skip, limit}` | TOPO-LISTF-1 |
 | GET | `/internal/forks/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard) | `{reservation_ids, connection_count, connection_ids}` | TOPO-BYDEV-1, TOPO-BYDEV-2 |
 | POST | `/internal/forks/devices/batch` | `X-Internal-Token` | reservations (utilization report) | `{devices: {reservation_id: [device_id]}}` | TOPO-DEVB-1 |
@@ -233,7 +233,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/internal/forks/{reservation_id}/versions/{version_id}` | `X-Internal-Token` | reservations | one fork version with its canvas | TOPO-FORK-10, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/versions/{version_id}/restore` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges, draft_restored_from_id}` | TOPO-FORK-12, TOPO-MARKER-1, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-8 |
 | PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8 |
-| POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8 |
+| POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11 |
 | POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-4, TOPO-FVER-4, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/archive` | `X-Internal-Token` | reservations (terminal transitions, sweep) | `{fork_id, reservation_id, status}` or 204 | TOPO-FSTATE-2 |
 
@@ -851,9 +851,17 @@ editor's Routing panel (section 8.16).
   objects with only `destination`, `next_hop`, `interface`, `virtual_router`;
   `destination` and `interface` are required non-empty strings, the other two optional
   strings or null, all at most 64 characters and none holding a NUL character (each is
-  written to a column of the fork's route rows). Anything else is malformed. \
-  Enforced in: `services/cabling/app/services/l3_intent.py` (`_parse_node_l3_full`, `_require_string`, `_ALLOWED_ROUTE_KEYS`, `_MAX_FIELD_LENGTH`) \
-  Pinned by: `services/cabling/tests/test_l3_intent.py` (`test_malformed_route_field_holding_a_nul`, `test_malformed_l3_not_an_object`, `test_malformed_l3_extra_top_level_key`, `test_malformed_routes_not_a_list`, `test_malformed_route_unexpected_key`, `test_malformed_route_missing_destination`, `test_malformed_route_empty_destination`, `test_malformed_route_destination_too_long`, `test_malformed_route_interface_wrong_type`, `test_malformed_route_next_hop_null_is_allowed`)
+  written to a `varchar(64)` column of the fork's route rows), and `destination` holds
+  no `%`: an IPv6 zone id names the link of one link-local address, has no meaning in
+  a route's destination prefix (the route's egress is `interface`), and the canonical
+  form of TOPO-L3-2 keeps it and appends `/128`, so a 64-character `fe80::1%<zone>`
+  became 68 characters, which PostgreSQL refused in `fork_l3_routes.destination`
+  (SQLSTATE 22001) at fork activation or save before issue #1803. Such a destination
+  is malformed, `'destination' must not hold an IPv6 zone id ('%')`, in the strict
+  parser, the tolerant one, and validation alike (TOPO-L3-6). Without a zone id the
+  canonical form is at most 43 characters. Anything else is malformed. \
+  Enforced in: `services/cabling/app/services/l3_intent.py` (`_parse_node_l3_full`, `_require_string`, `_ALLOWED_ROUTE_KEYS`, `_MAX_FIELD_LENGTH`, `ZONE_ID_REFUSAL`) \
+  Pinned by: `services/cabling/tests/test_l3_intent.py` (`test_a_destination_holding_a_zone_id_is_malformed`, `test_a_zone_id_canonical_form_was_longer_than_the_column`, `test_every_destination_the_parser_passes_fits_its_column`, `test_a_zone_id_destination_is_malformed_in_every_parse_path`, `test_malformed_route_field_holding_a_nul`, `test_malformed_l3_not_an_object`, `test_malformed_l3_extra_top_level_key`, `test_malformed_routes_not_a_list`, `test_malformed_route_unexpected_key`, `test_malformed_route_missing_destination`, `test_malformed_route_empty_destination`, `test_malformed_route_destination_too_long`, `test_malformed_route_interface_wrong_type`, `test_malformed_route_next_hop_null_is_allowed`); `services/cabling/tests/test_l3_route_key_width_live_pg.py` (`test_a_zone_id_destination_never_reaches_the_route_row`)
 - **TOPO-L3-2.** An empty optional field is stored as null, and a parseable destination
   is rewritten to its canonical network; an unparseable one is kept as written. \
   Enforced in: `services/cabling/app/services/l3_intent.py` (`_require_string`, `_parse_node_l3_full`) \
@@ -2523,6 +2531,26 @@ sections 8.4 to 8.14.
   canvas and make no canvas any easier to read. \
   Enforced in: `services/cabling/app/services/canvas_shape.py` (`canvas_problem`, `stored_shape_problem`) \
   Pinned by: `services/cabling/tests/test_canvas_shape.py` (`test_any_string_passes_as_a_kind`, `test_any_json_value_passes_as_a_node_or_edge_type`); `services/cabling/tests/test_canvas_shape_routes.py` (`test_kinds_the_editor_does_not_list_are_stored_as_sent`)
+- **TOPO-SHAPE-11.** A fork create and a fork save whose `created_by` is longer than 150
+  characters answer 422 with one item `{"type": "string_too_long", "loc": ["body",
+  "created_by"], "msg": "String should have at most 150 characters"}` and write
+  nothing: the author is written to `fork_connections.created_by` and
+  `fork_l3_routes.created_by`, both `varchar(150)`, which PostgreSQL holds to their
+  width (SQLSTATE 22001). A value of exactly 150 characters is taken. The routes take
+  the internal token and reservations sends a user id, so no user request reached
+  this before issue #1803; it is bounded so that no request string cabling writes is
+  longer than its column. `test_request_text_nul.py` checks that for every string leaf
+  the request-text walk reads, and that every `String(n)` column of cabling's models is
+  written by such a leaf or exempt with its reason. The walk does not enter a canvas
+  (a `canvas` leaf), so what a fork writes from one is held by the canvas's own checks,
+  which that file's exemptions name: an edge id, written to `fork_connections.edge_key`,
+  by `canvas_shape` (TOPO-SHAPE-1, at most 255 characters on every canvas a request sends and
+  on the parent canvas a fork copies), and a route's four fields, written to
+  `fork_l3_routes`, by `l3_intent`'s parser (TOPO-L3-1, each at most 64 characters, a
+  destination with no zone id). A fork wiring row's ports come from the physical
+  connections a resolved path crosses, which TOPO-CONN-2 holds to 255. \
+  Enforced in: `services/cabling/app/schemas/fork.py` (`ForkCreate`, `ForkSaveRequest`); `services/cabling/app/models/fork.py` (`CREATED_BY_MAX_LENGTH`); `services/common/herd_common/column_text.py` (`column_text`, `written_to`, `classification_problems`, `column_coverage_problems`); `services/cabling/tests/test_request_text_nul.py` (`COLUMN_EXEMPTIONS`) \
+  Pinned by: `services/cabling/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_every_string_column_is_written_by_a_classified_leaf_or_exempt`, `test_a_fork_whose_author_is_one_past_its_column_is_a_422_and_stores_nothing`, `test_a_fork_whose_author_is_at_its_column_length_is_created_and_saved`); `services/cabling/tests/test_fork_author_bound_live_pg.py` (`test_a_fork_author_one_past_its_columns_is_a_422_with_no_statement`, `test_postgres_takes_an_author_at_the_column_length_and_refuses_one_more`)
 
 **Out of scope.** The editor's own handling of a canvas it loads is sections 8.17 and
 8.20.
@@ -2569,6 +2597,7 @@ other error carries `detail` as a string or the object shown.
 | 422 | `{"error": "l3_intent_malformed", "node_id", "message"}` | fork save with malformed routing intent | TOPO-FORK-14 |
 | 422 | validation list, one item of type `canvas_shape` | a canvas body without the shape | TOPO-SHAPE-5 |
 | 422 | validation list, one item of type `text_holds_nul` | a name or description holding a NUL character | TOPO-SHAPE-9 |
+| 422 | validation list, one item of type `string_too_long` | a fork create or save whose `created_by` is past 150 characters | TOPO-SHAPE-11 |
 | 422 | validation list | a schema bound: name lengths, bulk item count, pair count, unknown sort or owner value, missing `member_device_ids`, missing internal token header, devices batch size | TOPO-CONN-2, TOPO-CONN-12, TOPO-PATH-7, TOPO-LIST-4, TOPO-CRUD-1, TOPO-FORK-3, TOPO-FORK-13, TOPO-DEVB-1 |
 | 500 | `internal: missing Authorization header while resolving device visibility` | a non-admin request reaching a visibility-filtered route with no header (only a test harness does this) | TOPO-VIS-1 |
 | 503 | the route's own visibility wording, for example `Could not verify device visibility; connections were not returned. Retry the request.` | a non-admin's visibility lookup failed | TOPO-CONN-7, TOPO-CONN-9, TOPO-FORK-25, TOPO-PATH-11, TOPO-VAL-11, TOPO-BULK-11 |

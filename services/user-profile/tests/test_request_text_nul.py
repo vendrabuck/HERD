@@ -19,6 +19,7 @@ from app.routers.preferences import get_current_user_payload
 from herd_common.column_text import (
     JSONB_COLUMN,
     classification_problems,
+    column_coverage_problems,
     nul_text_refusal,
     request_text_fields,
 )
@@ -34,8 +35,17 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason
+# (issue #1803). The models have none today; a new one is named here or written_to.
+COLUMN_EXEMPTIONS: dict[str, str] = {}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 USER_ID = uuid.uuid4()

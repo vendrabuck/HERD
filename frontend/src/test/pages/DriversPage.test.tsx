@@ -163,6 +163,12 @@ describe("DriversPage", () => {
     expect(mockToastError).toHaveBeenCalledWith("Name is required");
   });
 
+  it("upload name input holds at most the 255 characters of driver_packages.name", () => {
+    render(<DriversPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Upload Driver" }));
+    expect(screen.getByLabelText("Name")).toHaveAttribute("maxLength", "255");
+  });
+
   it("upload validates connection type required", () => {
     render(<DriversPage />);
     fireEvent.click(screen.getByRole("button", { name: "Upload Driver" }));
