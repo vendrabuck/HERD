@@ -1,8 +1,8 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { http, HttpResponse } from "msw";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
@@ -13,7 +13,7 @@ const toastError = vi.fn();
 vi.mock("react-hot-toast", () => ({
   default: {
     success: (m: unknown) => toastSuccess(m),
-    error: (m: unknown) => toastError(m),
+    error: (...args: unknown[]) => toastError(...args),
   },
 }));
 
@@ -21,6 +21,7 @@ import { ApplyJobsPanel } from "@/components/device-config/ApplyJobsPanel";
 import { PageCapNotice } from "@/components/ui/PageCapNotice";
 import type { ApplyJob } from "@/api/deviceConfigJobs";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
+import { toastText } from "../toastText";
 
 const DEVICE_ID = "device-1";
 const JOBS_URL = `/api/inventory/devices/${DEVICE_ID}/apply-jobs`;
@@ -366,5 +367,303 @@ describe("ApplyJobsPanel status color for a status named like an inherited membe
     const expected = await cell("unlisted_status");
     expect(expected).toContain("text-gray-700");
     for (const name of INHERITED_MEMBER_NAMES) expect(await cell(name), name).toBe(expected);
+  });
+});
+
+// Issue #1812: the panel's Cancel by the state table below, and every outcome
+// of the cancel route (CFG-JOB-10, CFG-STATE-4) through the real panel.
+//
+// | shown status | cancel of this job out | read after it out | Cancel        |
+// |--------------|------------------------|-------------------|---------------|
+// | pending      | no                     | either            | usable        |
+// | pending      | yes                    | either            | held          |
+// | any other    | either                 | either            | not shown     |
+//
+// A cancel of another job never holds this one. A 204 shows the job
+// `cancelled` before the mutation settles, so "pending after this page's own
+// 204" is not a reachable row, whether the read after it is out, has failed,
+// or was out before the cancel committed. After a failure the row acts at
+// once and the list is read again at once.
+describe("ApplyJobsPanel cancel (CFG-UI-5, issue #1812)", () => {
+  const STATUSES = ["pending", "running", "success", "failed", "skipped", "cancelled"] as const;
+  const LOST =
+    "No usable answer came back, so the scheduled apply may have been cancelled. Check the list before trying again.";
+  const UNTIL_DISMISSED = { duration: Infinity };
+
+  let deletes: string[] = [];
+  let gets = 0;
+  /** The jobs every read answers; a read takes them when it arrives. */
+  let stored: ApplyJob[] = [];
+  /** Reads after this count are held until `releaseReads`, each answering what it took. */
+  let holdReadsAfter = Infinity;
+  let readAnswer: "jobs" | "server" = "jobs";
+  let releaseReads: () => void = () => {};
+  let readsHeld: Promise<void> = Promise.resolve();
+  let deleteAnswer: () => Response | Promise<Response> = () => new HttpResponse(null, { status: 204 });
+
+  function holdReads() {
+    holdReadsAfter = gets;
+    readsHeld = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+  }
+
+  /** A DELETE answer that waits for `answer()` to be called. */
+  function gatedDelete(response: () => Response) {
+    let answer: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    deleteAnswer = async () => {
+      await gate;
+      return response();
+    };
+    return () => answer();
+  }
+
+  function useHandlers() {
+    server.use(
+      http.get(JOBS_URL, async () => {
+        gets += 1;
+        const taken = stored.map((j) => ({ ...j }));
+        const answer = readAnswer;
+        if (gets > holdReadsAfter) await readsHeld;
+        if (answer === "server") return HttpResponse.json({ detail: "inventory is restarting" }, { status: 500 });
+        return HttpResponse.json(page(taken));
+      }),
+      http.delete("/api/inventory/apply-jobs/:id", ({ params }) => {
+        deletes.push(params.id as string);
+        return deleteAnswer();
+      }),
+    );
+  }
+
+  function newClient() {
+    return createQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  }
+
+  /** The panel under a client the test keeps, with a toggle that leaves it and opens it again. */
+  function Toggle({ client }: { client: QueryClient }) {
+    const [open, setOpen] = useState(true);
+    return (
+      <QueryClientProvider client={client}>
+        <button type="button" onClick={() => setOpen((o) => !o)}>
+          toggle panel
+        </button>
+        {open && <ApplyJobsPanel deviceId={DEVICE_ID} />}
+      </QueryClientProvider>
+    );
+  }
+
+  function cancelIn(author: string): HTMLElement | null {
+    const cell = screen.queryByText(author);
+    return cell ? within(cell.closest("tr") as HTMLElement).queryByRole("button", { name: "Cancel" }) : null;
+  }
+
+  function statusIn(author: string): string {
+    return (screen.getByText(author).closest("tr") as HTMLElement).querySelectorAll("td")[1].textContent ?? "";
+  }
+
+  beforeEach(() => {
+    toastSuccess.mockClear();
+    toastError.mockClear();
+    deletes = [];
+    gets = 0;
+    stored = [makeJob({ id: "job-a", author_name: "alice" })];
+    holdReadsAfter = Infinity;
+    readAnswer = "jobs";
+    deleteAnswer = () => new HttpResponse(null, { status: 204 });
+    useHandlers();
+  });
+
+  afterEach(() => {
+    releaseReads();
+    vi.useRealTimers();
+  });
+
+  it.each(STATUSES)("a job shown %s offers Cancel only when pending, usable while no cancel of it is out", async (status) => {
+    stored = [makeJob({ id: "job-a", author_name: "alice", status })];
+    renderPanel();
+    await screen.findByText("alice");
+    const cancel = cancelIn("alice");
+    if (status === "pending") {
+      expect(cancel).not.toBeNull();
+      expect(cancel).not.toHaveAttribute("aria-disabled");
+      expect(cancel).not.toBeDisabled();
+    } else {
+      expect(cancel).toBeNull();
+    }
+  });
+
+  it("a second click while the first cancel is out sends nothing, and the 204 shows no failure", async () => {
+    const answer = gatedDelete(() => new HttpResponse(null, { status: 204 }));
+    renderPanel();
+    await screen.findByText("alice");
+    fireEvent.click(cancelIn("alice")!);
+    await waitFor(() => expect(deletes).toEqual(["job-a"]));
+    const held = cancelIn("alice")!;
+    await waitFor(() => expect(held).toHaveAttribute("aria-disabled", "true"));
+    expect(held).not.toBeDisabled();
+    fireEvent.click(held);
+    fireEvent.click(held);
+    stored = [makeJob({ id: "job-a", author_name: "alice", status: "cancelled" })];
+    answer();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
+    await waitFor(() => expect(cancelIn("alice")).toBeNull());
+    expect(statusIn("alice")).toBe("cancelled");
+    expect(deletes).toEqual(["job-a"]);
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a double click, its second click before the panel has drawn the first as out, sends one cancel", async () => {
+    renderPanel();
+    await screen.findByText("alice");
+    const cancel = cancelIn("alice")!;
+    stored = [makeJob({ id: "job-a", author_name: "alice", status: "cancelled" })];
+    // Both clicks in one task: the query cache tells its subscribers of the
+    // pending cancel in a later task, so the second click meets the control
+    // as it was drawn before the first; the click itself must see the cancel.
+    fireEvent.click(cancel);
+    fireEvent.click(cancel);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
+    await waitFor(() => expect(cancelIn("alice")).toBeNull());
+    expect(deletes).toEqual(["job-a"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a cancel out for one job holds only that job's Cancel", async () => {
+    stored = [makeJob({ id: "job-a", author_name: "alice" }), makeJob({ id: "job-b", author_name: "bob" })];
+    const answer = gatedDelete(() => new HttpResponse(null, { status: 204 }));
+    renderPanel();
+    await screen.findByText("alice");
+    fireEvent.click(cancelIn("alice")!);
+    await waitFor(() => expect(cancelIn("alice")).toHaveAttribute("aria-disabled", "true"));
+    const other = cancelIn("bob")!;
+    expect(other).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(other);
+    await waitFor(() => expect(deletes).toEqual(["job-a", "job-b"]));
+    expect(cancelIn("alice")).toHaveAttribute("aria-disabled", "true");
+    answer();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledTimes(2));
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["is still out", "jobs" as const, false],
+    ["fails", "server" as const, true],
+  ])(
+    "after a 204, while the read after it %s, the row shows cancelled and offers no Cancel, so no repeat can be sent",
+    async (_label, answer, settle) => {
+      renderPanel();
+      await screen.findByText("alice");
+      holdReads();
+      readAnswer = answer;
+      fireEvent.click(cancelIn("alice")!);
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
+      await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+      if (settle) {
+        releaseReads();
+        await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Could not refresh scheduled applies."));
+      }
+      expect(statusIn("alice")).toBe("cancelled");
+      expect(cancelIn("alice")).toBeNull();
+      expect(deletes).toEqual(["job-a"]);
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a read that was out when the cancel committed cannot land over the cancelled status, also when the panel was left meanwhile", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const client = newClient();
+    render(<Toggle client={client} />);
+    await screen.findByText("alice");
+    const answer = gatedDelete(() => new HttpResponse(null, { status: 204 }));
+    fireEvent.click(cancelIn("alice")!);
+    await waitFor(() => expect(deletes).toEqual(["job-a"]));
+    // The 10-second poll goes out before the cancel commits and takes `pending`.
+    holdReads();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+    // The panel is left while both are out, then the cancel answers 204.
+    fireEvent.click(screen.getByRole("button", { name: "toggle panel" }));
+    stored = [makeJob({ id: "job-a", author_name: "alice", status: "cancelled" })];
+    answer();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Cancelled"));
+    // The stale poll answers `pending`; the panel is opened again while its own read is out.
+    releaseReads();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    holdReads();
+    fireEvent.click(screen.getByRole("button", { name: "toggle panel" }));
+    await screen.findByText("alice");
+    expect(statusIn("alice")).toBe("cancelled");
+    expect(cancelIn("alice")).toBeNull();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a panel left and opened again while its cancel is out still holds that job's Cancel", async () => {
+    const client = newClient();
+    render(<Toggle client={client} />);
+    await screen.findByText("alice");
+    const answer = gatedDelete(() => new HttpResponse(null, { status: 204 }));
+    fireEvent.click(cancelIn("alice")!);
+    await waitFor(() => expect(deletes).toEqual(["job-a"]));
+    fireEvent.click(screen.getByRole("button", { name: "toggle panel" }));
+    fireEvent.click(screen.getByRole("button", { name: "toggle panel" }));
+    await screen.findByText("alice");
+    const held = cancelIn("alice")!;
+    expect(held).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(held);
+    stored = [makeJob({ id: "job-a", author_name: "alice", status: "cancelled" })];
+    answer();
+    await waitFor(() => expect(cancelIn("alice")).toBeNull());
+    expect(deletes).toEqual(["job-a"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  const REFUSALS: [string, number, string][] = [
+    ...STATUSES.filter((s) => s !== "pending").map(
+      (s) => [`a 409 for a job that is ${s}`, 409, `Job is '${s}', not cancellable`] as [string, number, string],
+    ),
+    ["a 403", 403, "Not authorized to cancel this job"],
+    ["a 404", 404, "Apply job not found"],
+  ];
+
+  it.each(REFUSALS)(
+    "%s shows the server's detail, reads the list again at once, and the row acts again",
+    async (_label, status, detail) => {
+      deleteAnswer = () => HttpResponse.json({ detail }, { status });
+      renderPanel();
+      await screen.findByText("alice");
+      holdReads();
+      fireEvent.click(cancelIn("alice")!);
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(detail));
+      // The read the failure started is out and unanswered: the text did not wait for it.
+      await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastSuccess).not.toHaveBeenCalled();
+      expect(cancelIn("alice")).not.toHaveAttribute("aria-disabled");
+    },
+  );
+
+  it.each([
+    ["a 500", () => new HttpResponse("Internal Server Error", { status: 500 })],
+    ["a gateway 502", () => new HttpResponse("Bad Gateway", { status: 502 })],
+    ["a gateway 504", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    ["no answer", () => HttpResponse.error()],
+  ])("%s says the cancel may have happened, until dismissed, and reads the list again at once", async (_label, response) => {
+    deleteAnswer = response;
+    renderPanel();
+    await screen.findByText("alice");
+    holdReads();
+    fireEvent.click(cancelIn("alice")!);
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    const [message, options] = toastError.mock.calls[0];
+    expect(toastText(message)).toBe(LOST);
+    expect(options).toEqual(UNTIL_DISMISSED);
+    await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+    expect(toastSuccess).not.toHaveBeenCalled();
+    // The cancel is no longer out: the row acts on what the read shows.
+    expect(cancelIn("alice")).not.toHaveAttribute("aria-disabled");
   });
 });

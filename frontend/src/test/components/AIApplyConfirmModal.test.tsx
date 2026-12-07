@@ -1,8 +1,9 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const { toastError, toastSuccess } = vi.hoisted(() => ({
   toastError: vi.fn(),
@@ -14,6 +15,8 @@ vi.mock("react-hot-toast", () => ({
 
 import { server } from "../mocks/server";
 import { AIApplyConfirmModal } from "@/components/reservations/AIApplyConfirmModal";
+import type { ApplyJob } from "@/api/deviceConfigJobs";
+import { toastText } from "../toastText";
 
 const PENDING = {
   job_id: "job-1",
@@ -224,5 +227,279 @@ describe("AIApplyConfirmModal", () => {
     fireEvent.click(screen.getByRole("button", { name: /Confirm and apply/i }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError.mock.calls[0][0]).toMatch(/not a dry-run/i);
+  });
+});
+
+// Issue #1812: Cancel dry-run by the state table below, and every outcome of
+// the cancel route (CFG-JOB-10, CFG-STATE-4) through the real review.
+//
+// | job status                        | cancel of the job out | Cancel dry-run          |
+// |-----------------------------------|-----------------------|-------------------------|
+// | pending, or not read yet          | no                    | enabled                 |
+// | pending, or not read yet          | yes                   | disabled, Cancelling... |
+// | running, success, failed,         | either                | disabled                |
+// | skipped, cancelled, any other     |                       |                         |
+//
+// A 204 shows the job `cancelled` before the mutation settles, so the review
+// never shows it pending after its own 204, whether the read after it is out
+// or has failed. After a failure the review stays open and reads the job again
+// at once.
+describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
+  const JOB_URL = "/api/inventory/apply-jobs/job-1";
+  const LOST =
+    "No usable answer came back, so the dry-run may have been cancelled. Check its status here before trying again.";
+
+  function job(status: string): ApplyJob {
+    return {
+      id: "job-1",
+      device_id: "dev-1",
+      version_id: "ver-1",
+      scheduled_for: PENDING.scheduled_for,
+      reservation_id: null,
+      dry_run: true,
+      status,
+      run_id: null,
+      error: null,
+      created_by: "u",
+      author_name: "ai",
+      created_at: "2026-05-26T12:00:00Z",
+      fired_at: null,
+    };
+  }
+
+  let deletes = 0;
+  let gets = 0;
+  let stored = "pending";
+  let readAnswer: "job" | "server" = "job";
+  let holdReadsAfter = Infinity;
+  let releaseReads: () => void = () => {};
+  let readsHeld: Promise<void> = Promise.resolve();
+  let deleteAnswer: () => Response | Promise<Response> = () => new HttpResponse(null, { status: 204 });
+
+  function holdReads() {
+    holdReadsAfter = gets;
+    readsHeld = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+  }
+
+  beforeEach(() => {
+    deletes = 0;
+    gets = 0;
+    stored = "pending";
+    readAnswer = "job";
+    holdReadsAfter = Infinity;
+    deleteAnswer = () => new HttpResponse(null, { status: 204 });
+    server.use(
+      http.get(JOB_URL, async () => {
+        gets += 1;
+        const taken = stored;
+        const answer = readAnswer;
+        if (gets > holdReadsAfter) await readsHeld;
+        if (answer === "server") return HttpResponse.json({ detail: "inventory is restarting" }, { status: 500 });
+        return HttpResponse.json(job(taken));
+      }),
+      http.delete(JOB_URL, () => {
+        deletes += 1;
+        return deleteAnswer();
+      }),
+    );
+  });
+
+  afterEach(() => {
+    releaseReads();
+  });
+
+  const cancelButton = () => screen.getByRole("button", { name: /^(Cancel dry-run|Cancelling\.\.\.)$/ });
+
+  it.each([
+    ["pending", true],
+    ["running", false],
+    ["success", false],
+    ["failed", false],
+    ["skipped", false],
+    ["cancelled", false],
+    ["a status this review does not know", false],
+  ])("a job that reads %s: Cancel dry-run enabled is %s", async (status, enabled) => {
+    stored = status;
+    renderModal();
+    await waitFor(() => expect(gets).toBe(1));
+    await waitFor(() => expect(screen.queryByText("Loading...")).not.toBeInTheDocument());
+    if (enabled) expect(cancelButton()).toBeEnabled();
+    else expect(cancelButton()).toBeDisabled();
+  });
+
+  it.each([
+    ["is out", "Loading..."],
+    ["failed", "Waiting for dry-run to complete..."],
+  ])("while no read of the job has answered with it (the first %s), Cancel dry-run is enabled: an unread job counts as pending", async (label, shown) => {
+    holdReads();
+    if (label === "failed") readAnswer = "server";
+    renderModal();
+    await waitFor(() => expect(gets).toBe(1));
+    if (label === "failed") releaseReads();
+    expect(await screen.findByText(shown)).toBeInTheDocument();
+    expect(cancelButton()).toBeEnabled();
+  });
+
+  it("a double click, its second click before the review has drawn the first as out, sends one cancel", async () => {
+    const { onClose } = renderModal();
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    const button = cancelButton();
+    // Both clicks in one task: the disabled state is drawn a task later.
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(deletes).toBe(1);
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("while the cancel is out, Cancel dry-run is disabled and reads Cancelling..., also in a review closed and opened again", async () => {
+    let answer: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    deleteAnswer = async () => {
+      await gate;
+      return new HttpResponse(null, { status: 204 });
+    };
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    function Toggle() {
+      const [open, setOpen] = useState(true);
+      return (
+        <QueryClientProvider client={client}>
+          <button type="button" onClick={() => setOpen((o) => !o)}>
+            toggle review
+          </button>
+          {open && <AIApplyConfirmModal pendingApply={PENDING} planText="plan" onClose={() => {}} />}
+        </QueryClientProvider>
+      );
+    }
+    render(<Toggle />);
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(deletes).toBe(1));
+    await waitFor(() => expect(cancelButton()).toBeDisabled());
+    expect(cancelButton()).toHaveTextContent("Cancelling...");
+    fireEvent.click(cancelButton());
+    fireEvent.click(screen.getByRole("button", { name: "toggle review", hidden: true }));
+    fireEvent.click(screen.getByRole("button", { name: "toggle review", hidden: true }));
+    await waitFor(() => expect(gets).toBeGreaterThan(0));
+    expect(cancelButton()).toBeDisabled();
+    expect(cancelButton()).toHaveTextContent("Cancelling...");
+    fireEvent.click(cancelButton());
+    stored = "cancelled";
+    answer();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Dry-run cancelled."));
+    expect(deletes).toBe(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("while the cancel is out, Confirm stays disabled even when the job reads success", async () => {
+    let answer: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    deleteAnswer = async () => {
+      await gate;
+      return HttpResponse.json({ detail: "Job is 'success', not cancellable" }, { status: 409 });
+    };
+    server.use(http.get("/api/execution/runs/run-1/commands", () => HttpResponse.json([])));
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AIApplyConfirmModal pendingApply={PENDING} planText="plan" onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(deletes).toBe(1));
+    // The dry run fired and succeeded while the cancel was out.
+    stored = "success";
+    await client.invalidateQueries({ queryKey: ["apply-jobs", "job-1"] });
+    await screen.findByText("Dry-run succeeded.");
+    expect(screen.getByRole("button", { name: "Confirm and apply" })).toBeDisabled();
+    answer();
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Job is 'success', not cancellable"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm and apply" })).toBeEnabled());
+  });
+
+  it.each([
+    ["is still out", "job" as const, false],
+    ["fails", "server" as const, true],
+  ])("after a 204, while the read after it %s, the job shows cancelled and Cancel dry-run stays disabled", async (_label, answer, settle) => {
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AIApplyConfirmModal pendingApply={PENDING} planText="plan" onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    holdReads();
+    readAnswer = answer;
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Dry-run cancelled."));
+    await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+    if (settle) {
+      releaseReads();
+      await waitFor(() => expect(client.getQueryState(["apply-jobs", "job-1"])?.status).toBe("error"));
+    }
+    expect(screen.getByText("Dry-run cancelled.")).toBeInTheDocument();
+    expect(cancelButton()).toBeDisabled();
+    fireEvent.click(cancelButton());
+    expect(deletes).toBe(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  const REFUSALS: [string, number, string][] = [
+    ...["running", "success", "failed", "skipped", "cancelled"].map(
+      (s) => [`a 409 for a job that is ${s}`, 409, `Job is '${s}', not cancellable`] as [string, number, string],
+    ),
+    ["a 403", 403, "Not authorized to cancel this job"],
+    ["a 404", 404, "Apply job not found"],
+  ];
+
+  it.each(REFUSALS)("%s shows the server's detail, keeps the review open, and reads the job again at once", async (_label, status, detail) => {
+    deleteAnswer = () => HttpResponse.json({ detail }, { status });
+    const { onClose } = renderModal();
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    holdReads();
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(detail));
+    await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("a refusal with no text of its own shows the fallback", async () => {
+    deleteAnswer = () => new HttpResponse(null, { status: 409 });
+    renderModal();
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to cancel dry-run"));
+  });
+
+  it.each([
+    ["a 500", () => new HttpResponse("Internal Server Error", { status: 500 })],
+    ["a gateway 502", () => new HttpResponse("Bad Gateway", { status: 502 })],
+    ["a gateway 504", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    ["no answer", () => HttpResponse.error()],
+  ])("%s says the cancel may have happened, until dismissed, keeps the review open, and reads the job again at once", async (_label, response) => {
+    deleteAnswer = response;
+    const { onClose } = renderModal();
+    await waitFor(() => expect(cancelButton()).toBeEnabled());
+    holdReads();
+    fireEvent.click(cancelButton());
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    const [message, options] = toastError.mock.calls[0];
+    expect(toastText(message)).toBe(LOST);
+    expect(options).toEqual({ duration: Infinity });
+    await waitFor(() => expect(gets).toBeGreaterThan(holdReadsAfter));
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    // The cancel is no longer out: the review acts on the job it shows.
+    expect(cancelButton()).toBeEnabled();
   });
 });

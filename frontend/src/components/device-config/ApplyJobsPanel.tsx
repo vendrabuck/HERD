@@ -1,11 +1,23 @@
 import toast from "react-hot-toast";
-import { APPLY_JOBS_PAGE_SIZE, useApplyJobs, useCancelApplyJob } from "@/api/deviceConfigJobs";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  APPLY_JOBS_PAGE_SIZE,
+  useApplyJobs,
+  isCancelOut,
+  useCancelApplyJob,
+  useCancelsOut,
+} from "@/api/deviceConfigJobs";
 import type { ApplyJob } from "@/api/deviceConfigJobs";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { PageCapNotice } from "@/components/ui/PageCapNotice";
-import { errorDetail } from "@/lib/errors";
+import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { loadState, noItems } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
+
+/** A cancel with no usable answer (CFG-UI-5): the route may have committed it. */
+const CANCEL_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the scheduled apply may have been cancelled. Check the list before trying again.";
 
 const STATUS_COLORS: Record<string, string> = {
   pending: "text-yellow-700",
@@ -20,7 +32,9 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
   // One page on each 10-second poll, never a walk of every page (issue #1590);
   // PageCapNotice says when more jobs exist than the page holds.
   const query = useApplyJobs(deviceId, 0, APPLY_JOBS_PAGE_SIZE);
+  const queryClient = useQueryClient();
   const cancelJob = useCancelApplyJob(deviceId);
+  const cancelsOut = useCancelsOut();
   const state = loadState(query, noItems);
 
   // Hidden only on an answered empty list: a failed read shows LoadError, and a
@@ -32,12 +46,23 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
   const page = state === "loaded" ? query.data : undefined;
   const jobs = page?.items ?? [];
 
+  // A job's Cancel is held while a cancel of that job is out, from this panel
+  // or from anywhere else under the QueryClient (useCancelsOut), and its click
+  // checks the mutation cache itself (isCancelOut), so a repeat sends nothing
+  // even before the held state is drawn; a 204 shows the job cancelled before
+  // the mutation settles, so its Cancel is gone, not held, from then on
+  // (issue #1812). The route
+  // refuses (403, 404, 409, 422) before its compare-and-swap changes
+  // anything, a 409 after it only when the swap changed nothing, and it has
+  // no 503 of its own, so the shared outcome rule holds: a refusal shows the
+  // server's detail, any other failure says the cancel may have happened.
   const handleCancel = async (job: ApplyJob) => {
+    if (isCancelOut(queryClient, job.id)) return;
     try {
       await cancelJob.mutateAsync(job.id);
       toast.success("Cancelled");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Cancel failed"));
+      toastRemovalFailure(err, CANCEL_ANSWER_LOST_TEXT, "Cancel failed");
     }
   };
 
@@ -90,8 +115,8 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
                       {j.status === "pending" && (
                         <button
                           type="button"
-                          onClick={() => handleCancel(j)}
-                          className="text-xs text-red-600 hover:text-red-800 px-2 py-0.5 rounded hover:bg-red-50"
+                          {...holdControl(cancelsOut.has(j.id), () => void handleCancel(j))}
+                          className={`text-xs text-red-600 hover:text-red-800 px-2 py-0.5 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
                         >
                           Cancel
                         </button>
