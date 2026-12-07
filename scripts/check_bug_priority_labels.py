@@ -20,8 +20,9 @@ priority. A label is an object with a string `name` (the other keys gh prints, `
 `description`, `color`, are ignored); a bare string is malformed input, since gh never
 prints one and accepting it would widen what the check trusts.
 
-Malformed input never reads as "no violations". `read_issues` refuses, with
-`InputError`: input that is not UTF-8 or not JSON; a top-level value that is not a
+Malformed input never reads as "no violations". `main` refuses input that is not
+UTF-8, not JSON, nested too deeply for the parser, or holding a number too long to
+convert; `read_issues` refuses, with `InputError`: a top-level value that is not a
 list; an entry that is not an object; an entry whose `number` is not a positive
 integer (a boolean is not one), whose `title` is not a string, or whose `labels` is
 missing or not a list; a label that is not an object with a string `name`; a label
@@ -36,11 +37,15 @@ when there is none (or it is `-`), and prints one line per violation,
 escapes) so nothing in it can start a line of its own (a line that starts with `::` is
 a workflow command on a GitHub runner); then one closing count line. When
 `GITHUB_STEP_SUMMARY` names a file it appends the same result there as a markdown
-table, in which a title's `\\` and `|` are escaped and its control characters (C0, DEL,
-C1) and line and paragraph separators (U+2028, U+2029) become spaces. Exit status: 0
-for no violation, 1 for one or more, 2 when it cannot give a verdict (anything
-`read_issues` refuses, a file that cannot be opened, a usage error, or a step summary
-that cannot be written, which wins over a 1), with the reason on standard error.
+table. A title is text there, never markup: its control characters (C0, DEL, C1) and
+line and paragraph separators (U+2028, U+2029) become spaces, and then every ASCII
+punctuation character is backslash-escaped, which GitHub flavored Markdown reads as
+that character literally (so no `<` opens HTML, no `&` starts an entity, no `[` or
+`!` starts a link or an image, no backtick starts a code span, and no `|` ends the
+cell). Exit status: 0 for no violation, 1 for one or more, 2 when it cannot give a
+verdict (anything refused above, a file that cannot be opened, a usage error, a step
+summary that cannot be written, which wins over a 1, or any other exception), with
+the reason on standard error.
 Standard library only: the workflow runs it with the runner's own `python3 -I`, with
 nothing installed.
 """
@@ -50,6 +55,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import string
 import sys
 from typing import NamedTuple
 
@@ -165,12 +171,18 @@ def _counted(n: int) -> str:
 
 
 def _cell(text: str) -> str:
-    """`text` for one markdown table cell: control characters and line and paragraph
-    separators become spaces, `\\` and `|` are escaped."""
-    plain = "".join(
-        " " if ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u2028\u2029" else c for c in text
-    )
-    return plain.replace("\\", "\\\\").replace("|", "\\|")
+    """`text` as literal text in one markdown table cell: control characters and line
+    and paragraph separators become spaces, then every ASCII punctuation character is
+    backslash-escaped."""
+    out = []
+    for c in text:
+        if ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u2028\u2029":
+            out.append(" ")
+        elif c in string.punctuation:
+            out.append("\\" + c)
+        else:
+            out.append(c)
+    return "".join(out)
 
 
 def summary_markdown(found: list[Violation] | None, count: int, error: str = "") -> str:
@@ -186,7 +198,7 @@ def summary_markdown(found: list[Violation] | None, count: int, error: str = "")
         "| Issue | Title | Rule broken |",
         "|---|---|---|",
     ]
-    rows += [f"| #{v.number} | {_cell(v.title)} | {_cell(v.text())} |" for v in found]
+    rows += [f"| #{v.number} | {_cell(v.title)} | {v.text()} |" for v in found]
     return heading + "\n".join(rows) + "\n"
 
 
@@ -221,6 +233,16 @@ def _positive(value: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """`run`, with any exception that is not a verdict turned into exit 2: an uncaught
+    exception would exit 1, the status that means violations were found."""
+    try:
+        return run(argv)
+    except Exception as exc:
+        print(f"error: the check failed: {type(exc).__name__}", file=sys.stderr)
+        return EXIT_UNREADABLE
+
+
+def run(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("path", nargs="?", help="the JSON file (default: standard input)")
     parser.add_argument(
@@ -238,6 +260,10 @@ def main(argv: list[str] | None = None) -> int:
             raise InputError("the input is not UTF-8") from None
         except json.JSONDecodeError as exc:
             raise InputError(f"the input is not JSON ({exc.msg})") from None
+        except RecursionError:
+            raise InputError("the input is nested too deeply to read") from None
+        except ValueError:
+            raise InputError("the input holds a number too long to read") from None
         found = violations(data, args.limit)
     except (InputError, OSError) as exc:
         reason = str(exc) if isinstance(exc, InputError) else f"cannot read the input: {exc}"

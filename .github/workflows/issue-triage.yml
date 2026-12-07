@@ -10,27 +10,32 @@
 #   top of the hour, when GitHub delays scheduled runs most;
 # - issues `labeled`, `unlabeled`, and `reopened`, so a label change is judged
 #   within minutes;
+# - label `edited` and `deleted`: renaming or deleting one of the repository's
+#   labels (say `P2` to `p2`) fires a `label` event;
 # - workflow_dispatch, to run it by hand.
 # Not `opened`: an issue filed with labels (`gh issue create --label`) sets them as
 # it is created, which `labeled` reports, while one filed through the web form is
 # often labelled a moment after it is opened, and a run on `opened` would read it
 # half labelled and go red for nothing. An issue opened with no label at all breaks
 # no rule, and the daily run catches anything the events miss.
-# A run on an issue event first waits a minute, and the concurrency group cancels a
-# run still in progress when a newer one starts, so a burst of label changes (adding
-# `bug` and then a P label, or swapping one P label for another) is judged once,
-# after it settles, rather than red between the two clicks.
+# A run on an issue or label event first waits a minute, and a newer run of the same
+# event cancels one still in progress, so a burst of label changes (adding `bug` and
+# then a P label, or swapping one P label for another) whose second change follows
+# the first within about a minute is judged once, after both, rather than red between
+# the two clicks. A second change later than that can leave a red run behind it,
+# which the run the second change starts follows with a green one.
 #
 # Never a pull request check: no pull_request, pull_request_target, or push
 # trigger, so it never runs or reports on a pull request and a red run blocks no
 # merge. Never add it to the ruleset's required checks: it would never report there,
-# and every pull request would wait on it. It never writes to the tracker: the token
-# can read contents and issues only, and the job comments on and labels nothing.
+# and every pull request would wait on it. It never writes to the tracker: the token's
+# scopes on contents and issues are read only (every token also reads metadata), and
+# the job comments on and labels nothing.
 #
 # The listing must be complete: gh stops at --limit, so the script is given the same
 # limit and refuses (exit 2) a list that reached it. An issue event's title and body
-# are untrusted text; no `run:` line uses a `${{ }}` expression, and the job reads
-# no event field: it reads the tracker again.
+# are untrusted text: the file reads no event field anywhere (only the event's name),
+# no `run:` line uses a `${{ }}` expression, and the job reads the tracker again.
 #
 # tests/unit/test_issue_triage_wiring.py pins this file; the script's own tests are
 # tests/unit/test_check_bug_priority_labels.py.
@@ -41,14 +46,19 @@ on:
     - cron: "37 15 * * *"
   issues:
     types: [labeled, unlabeled, reopened]
+  label:
+    types: [edited, deleted]
   workflow_dispatch:
 
 permissions: {}
 
-# The newest run reads the whole tracker again, so an older one still in progress
-# has nothing left to say and is cancelled (a cancelled run is not a failure).
+# One group per event name: the newest run of an event reads the whole tracker again,
+# so an older run of the same event still in progress has nothing left to say and is
+# cancelled (a cancelled run is not a failure). Grouping by event name, not by ref
+# (every trigger here runs on the default branch), keeps an issue or label event from
+# cancelling a scheduled or hand-started run and the red result it may be reporting.
 concurrency:
-  group: issue-triage-${{ github.ref }}
+  group: issue-triage-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -69,7 +79,7 @@ jobs:
           persist-credentials: false
 
       - name: Let a burst of label changes settle
-        if: github.event_name == 'issues'
+        if: github.event_name == 'issues' || github.event_name == 'label'
         run: sleep 60
 
       - name: List the open issues

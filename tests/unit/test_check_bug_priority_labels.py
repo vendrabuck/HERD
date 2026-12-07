@@ -19,17 +19,23 @@ What this pins:
 - The input shape: a label is an object with a string `name`, other keys ignored; a
   bare string label, and every other malformed shape `read_issues` lists, is
   refused with InputError, and `main` exits 2 on it with nothing on standard output,
-  even when an earlier entry breaks a rule. A list that reaches `--limit` exits 2.
+  even when an earlier entry breaks a rule. So does input nested too deeply for the
+  parser or holding a 5000-digit number, each with its reason, and any other
+  exception (exit 2, never the 1 that means violations). A list that reaches
+  `--limit` exits 2.
 - `main`: the exact output lines and wording of each rule, exit 0 and 1, the step
-  summary table (and its escaping), the unreadable summary, a step summary that
-  cannot be written (exit 2), a file argument, and a missing file (exit 2).
+  summary table, a title in it shown as literal text (every ASCII punctuation
+  character escaped, control characters including C1 replaced), the unreadable
+  summary, a step summary that cannot be written (exit 2), a file argument, and a
+  missing file (exit 2).
 - Functional: the script run as the workflow runs it (`python3 -I`, a file argument,
   `--limit`) in a child process, standard input and `-`, a missing file, a cut list.
 - Wiring: the script is in the Makefile's ROOT_PY and in both ruff steps of ci.yml.
 
 Limits: gh's real output shape is not fetched here (the sample is the shape
 `gh issue list --json number,title,labels` printed on 2026-12-07); the workflow's own
-run is not exercised.
+run is not exercised; that GitHub renders a backslash-escaped character literally is
+the GitHub flavored Markdown spec's rule, not checked against GitHub's renderer.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ import io
 import itertools
 import json
 import re
+import string
 import subprocess
 import sys
 from pathlib import Path
@@ -252,8 +259,37 @@ MALFORMED_BYTES.update(
         "not JSON": b"not json",
         "truncated JSON": b'[{"number": 1, "title": "t", "labels": [',
         "not UTF-8": b'[{"number": 1, "title": "\xff", "labels": []}]',
+        "nested too deeply": b"[" * 100_000 + b"]" * 100_000,
+        "a 5000-digit number": b'[{"number": ' + b"9" * 5000 + b', "title": "t", "labels": []}]',
     }
 )
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        (b"[" * 100_000 + b"]" * 100_000, "error: the input is nested too deeply to read\n"),
+        (
+            b'[{"number": ' + b"9" * 5000 + b', "title": "t", "labels": []}]',
+            "error: the input holds a number too long to read\n",
+        ),
+    ],
+    ids=["nested too deeply", "a 5000-digit number"],
+)
+def test_input_the_parser_cannot_take_exits_2_with_its_reason(raw, message, monkeypatch):
+    assert _main(raw, monkeypatch=monkeypatch) == (2, "", message)
+
+
+def test_any_other_exception_exits_2_not_1(monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cbl, "violations", broken)
+    assert _main(b"[]", monkeypatch=monkeypatch) == (
+        2,
+        "",
+        "error: the check failed: RuntimeError\n",
+    )
 
 
 @pytest.mark.parametrize("raw", list(MALFORMED_BYTES.values()), ids=list(MALFORMED_BYTES))
@@ -371,9 +407,30 @@ def test_a_title_cannot_start_a_line_or_break_the_table(monkeypatch, tmp_path):
     assert len(lines) == 2
     assert lines[0].startswith("#5 " + json.dumps(title) + ": ")
     row = summary.read_text().splitlines()[-1]
-    assert row.startswith("| #5 | a \\| b \\\\ c ::error::forged  [31m end | ")
+    assert row.startswith(r"| #5 | a \| b \\ c \:\:error\:\:forged  \[31m end | ")
     # Four unescaped pipes: the row's three cells and nothing from the title.
     assert len(re.findall(r"(?<!\\)\|", row)) == 4
+
+
+MARKUP_TITLE = "<details>[x](https://e.invalid) ![i](u) `c` &amp; @me #1 \x85end"
+
+
+def test_a_title_is_literal_text_in_the_step_summary(monkeypatch, tmp_path):
+    # Raw HTML, a link, an image, a code span, an entity, a mention, and a C1 control
+    # (NEL, which a C1 check of `< 128` would let through).
+    summary = tmp_path / "summary.md"
+    status, _out, _err = _main(
+        json.dumps([_issue(6, ["bug"], title=MARKUP_TITLE)]).encode(),
+        monkeypatch=monkeypatch,
+        summary=summary,
+    )
+    assert status == 1
+    cell = summary.read_text().splitlines()[-1].split(" | ")[1]
+    assert cell == (
+        r"\<details\>\[x\]\(https\:\/\/e\.invalid\) \!\[i\]\(u\) \`c\` \&amp\; \@me \#1  end"
+    )
+    # No ASCII punctuation is left unescaped once every escaped pair is removed.
+    assert not set(re.sub(r"\\.", "", cell)) & set(string.punctuation)
 
 
 # --- Functional: the script as the workflow runs it --------------------------------------
