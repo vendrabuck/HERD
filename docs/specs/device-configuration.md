@@ -1843,12 +1843,17 @@ the child entry point `services/execution/app/services/_runner.py`;
   `sys.exit(0)` or `os._exit(0)` before the runner answered) fails with
   `driver process exited 0 without an answer`, and one whose stdout is not one JSON
   document (something other than the runner wrote to the answer channel, or a failure
-  answer with other text around it; JSON whitespace after the document is allowed) fails with
+  answer with other text around it; JSON whitespace after the document is allowed), or is
+  one the service cannot read (an integer past Python's 4,300-digit limit, which a driver
+  can lift for itself, or nesting past the recursion limit), fails with
   `driver process exited 0 with an answer that is not JSON`; neither stores an output,
   the first 1,000 characters of an unparsable answer go to one log line's message only,
   and the child's stderr rides on the `stderr` key (issue #1701; before it, such an exit
-  succeeded with `{"raw_output": <stdout>}`, and a driver that printed lost its answer).
-  One whole JSON document is the answer whoever wrote it: a driver that writes one to the
+  succeeded with `{"raw_output": <stdout>}`, and a driver that printed lost its answer;
+  before the review of issue #1836 an answer the service could not read raised out of
+  the sandbox: a run stored `execution failed: ValueError`, and the validation route
+  answered 500). A failure answer whose object the service cannot read is no failure
+  answer, and the exit status decides. One whole JSON document is the answer whoever wrote it: a driver that writes one to the
   answer channel itself has stated its own answer. A negative exit fails with
   `driver killed by signal <N> (likely a resource limit)`, whatever its stdout holds; any other exit fails with
   `driver process exited with status <N>`, the raw output
@@ -1856,8 +1861,8 @@ the child entry point `services/execution/app/services/_runner.py`;
   stderr when a failure carries stderr and no exception class; the package validator's
   report is the one reader that shows it, after the error, by the same decision as
   CFG-VAL-8). \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`, `is_recordable_class_name`, `FAILURE_ANSWER_MARKER`, `ANSWER_MISSING_ERROR`, `ANSWER_UNPARSABLE_ERROR`, `UNRECORDED_CLASS_NAME_ERROR`, `RECORDED_CLASS_NAME_MAX_CHARS`); `services/execution/app/services/execution_service.py` (`_drive_run`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`, `test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run`, `test_an_answer_that_is_not_one_json_document_is_a_failed_run`, `test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer`, `test_one_document_and_trailing_whitespace_is_still_one_document`, `test_a_thread_that_ends_the_process_after_a_raise_never_makes_it_a_success`, `test_sys_exit_with_failure_answer_text_is_an_unstructured_exit`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run`, `test_the_logged_answer_is_cut_at_a_thousand_characters`, `test_exit_zero_with_no_answer_is_a_failed_run`, `test_exit_zero_with_one_json_document_of_any_type_is_its_answer`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_a_raise_is_read_from_the_failure_answer_whatever_stderr_holds`, `test_what_each_exit_status_and_answer_records`, `test_a_failure_answer_on_stderr_alone_is_an_unstructured_exit`, `test_parser_reads_only_one_whole_failure_answer`, `test_parser_skips_only_json_whitespace_around_a_failure_answer`, `test_exit_zero_with_only_other_whitespace_is_an_answer_that_is_not_json`, `test_the_class_name_a_real_raise_records`, `test_a_nested_class_is_recorded_by_its_own_name`, `test_the_class_name_a_failure_answer_records_at_either_status`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_child_failure_stderr_is_logged_only_without_a_structured_line`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_printing_driver_that_answers_failure_runs_failed`, `test_a_printing_status_that_answers_unreachable_degrades_the_device`, `test_a_printing_create_instance_is_judged_by_its_answer`, `test_a_printing_driver_still_publishes_its_config_schema`, `test_a_config_schema_that_exits_before_answering_publishes_no_schema`, `test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_error`, `test_an_answer_that_is_not_json_is_stored_failed_with_the_fixed_error`, `test_a_class_name_not_recorded_is_stored_and_logged_nowhere`, `test_the_longest_class_name_recorded_is_stored_and_logged`); `services/execution/tests/test_api_endpoints.py` (`test_execute_a_printing_driver_that_answers_failure_is_failed`, `test_device_check_returns_the_real_answer_of_a_printing_status`); `tests/integration/test_driver_answer_channel.py` (`test_a_driver_that_writes_to_stdout_keeps_its_answer`)
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`, `_parse_failure_answer`, `is_recordable_class_name`, `FAILURE_ANSWER_MARKER`, `ANSWER_MISSING_ERROR`, `ANSWER_UNPARSABLE_ERROR`, `UNRECORDED_CLASS_NAME_ERROR`, `RECORDED_CLASS_NAME_MAX_CHARS`); `services/execution/app/services/execution_service.py` (`_drive_run`) \
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`, `test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run`, `test_an_answer_that_is_not_one_json_document_is_a_failed_run`, `test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer`, `test_one_document_and_trailing_whitespace_is_still_one_document`, `test_a_thread_that_ends_the_process_after_a_raise_never_makes_it_a_success`, `test_sys_exit_with_failure_answer_text_is_an_unstructured_exit`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run`, `test_the_logged_answer_is_cut_at_a_thousand_characters`, `test_exit_zero_with_no_answer_is_a_failed_run`, `test_exit_zero_with_one_json_document_of_any_type_is_its_answer`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_a_raise_is_read_from_the_failure_answer_whatever_stderr_holds`, `test_what_each_exit_status_and_answer_records`, `test_a_failure_answer_on_stderr_alone_is_an_unstructured_exit`, `test_parser_reads_only_one_whole_failure_answer`, `test_parser_skips_only_json_whitespace_around_a_failure_answer`, `test_exit_zero_with_only_other_whitespace_is_an_answer_that_is_not_json`, `test_the_class_name_a_real_raise_records`, `test_a_nested_class_is_recorded_by_its_own_name`, `test_the_class_name_a_failure_answer_records_at_either_status`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_child_failure_stderr_is_logged_only_without_a_structured_line`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_printing_driver_that_answers_failure_runs_failed`, `test_a_printing_status_that_answers_unreachable_degrades_the_device`, `test_a_printing_create_instance_is_judged_by_its_answer`, `test_a_printing_driver_still_publishes_its_config_schema`, `test_a_config_schema_that_exits_before_answering_publishes_no_schema`, `test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_error`, `test_an_answer_that_is_not_json_is_stored_failed_with_the_fixed_error`, `test_a_class_name_not_recorded_is_stored_and_logged_nowhere`, `test_the_longest_class_name_recorded_is_stored_and_logged`, `test_an_answer_this_process_cannot_read_is_the_fixed_not_json_failure`, `test_a_failure_answer_this_process_cannot_read_is_no_failure_answer`, `test_a_run_whose_answer_cannot_be_read_is_stored_failed_with_the_fixed_error`); `services/execution/tests/test_api_endpoints.py` (`test_execute_a_printing_driver_that_answers_failure_is_failed`, `test_device_check_returns_the_real_answer_of_a_printing_status`); `tests/integration/test_driver_answer_channel.py` (`test_a_driver_that_writes_to_stdout_keeps_its_answer`)
 - **CFG-SBX-8.** A package's `requirements.txt` is installed into `_deps` (60 seconds,
   no resource limits, errors only logged) only when `ALLOW_DRIVER_PIP_INSTALL` is true
   and `_deps` does not exist yet, by `python -I -B -m pip install -r <requirements.txt>
@@ -2049,7 +2054,8 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
 - **CFG-VAL-7.** The package is `valid` exactly when every lifecycle step passed; the
   instance steps and the session steps are judged by the consumer's own rules
   (`dynamic-resources.md`, DYN-RESULT-3), and `status` passes when the call completed
-  and did not return `success` false. \
+  and did not return `success` false. Any step also fails when what it returned or
+  wrote does not have the report's shape (CFG-VAL-9). \
   Enforced in: `services/execution/app/services/package_validator.py` (`_step_verdict`, `_run_dry_run_lifecycle`) \
   Pinned by: `services/execution/tests/test_package_validator.py` (`test_method_exception_fails_dry_run`, `test_driver_level_failure_verdict_fails_dry_run`, `test_recipe_that_cannot_destroy_without_instance_ref_fails_validation`)
 - **CFG-VAL-8.** A step that raised reports `<ClassName>: <message>`, unlike a driver
@@ -2065,9 +2071,34 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   (a byte that is not UTF-8 is read as one, CFG-EXEC-12) as its six-character JSON
   escape, as a run stores it (CFG-EXEC-15), in every string and key at any depth, never
   cut, so the report can always be sent; before issue #1804 a surrogate answered 500
-  and a NUL in an output went out raw. \
-  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
+  and a NUL in an output went out raw. So does the text of the structural and policy
+  errors, which can quote a package file's name or a parser message: a tar member name
+  holding a byte that is not UTF-8 is read with a surrogate in it, and before issue
+  #1836 such a report answered 500. The report carries a step's output as an object or
+  null and each transcript row as an object, each nested at most `REPORT_MAX_DEPTH`
+  (64) levels deep, the object itself being level 1 (the report's model serializes its
+  objects with pydantic-core, which refuses past 255 levels; an empty object or array
+  is a level too). A method that returns an array, a string, a number, or a boolean
+  fails its step with `<method> returned <type>; a driver method must return an object`
+  and no output; one that returns an object nested deeper fails it with
+  `<method> returned a value nested deeper than 64 levels; a driver method must return
+  an object nested at most 64 levels deep` and no output. A transcript row that is not
+  an object, or is nested deeper, is left out and fails its step with
+  `transcript row <n> of <method> is <type>, not an object` or
+  `transcript row <n> of <method> is an object nested deeper than 64 levels`, naming
+  the first such row (`, and <k> more rows cannot be reported`, or `1 more row`, when
+  there are others), followed by `; a transcript row must be an object nested at most 64
+  levels deep, and rows that are not are left out of this report`, each joined after the
+  step's own error with `; `, the value named by its JSON type only
+  (`recipe_result.output_shape_problem`, `recipe_result.transcript_object_rows`). A
+  published schema nested deeper than 64 levels is left out (`present` false) with the
+  error `config_schema() returned a value nested deeper than 64 levels`, and still does
+  not gate validity. Before issue #1836 each of them answered 500, and so, until its
+  review, did any of these values nested deeper than 255 levels. A method that returns nothing (null) keeps
+  the step's own verdict. An answer the service cannot read (CFG-SBX-7) is the step's
+  failure with `driver process exited 0 with an answer that is not JSON`. \
+  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`, `_sendable_errors`, `validate_package`); `services/execution/app/services/recipe_result.py` (`output_shape_problem`, `transcript_object_rows`, `json_type_name`, `nested_deeper_than`, `REPORT_MAX_DEPTH`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`, `execute_driver_method`) \
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`, `test_an_output_that_is_not_an_object_is_named_by_its_json_type`, `test_a_transcript_row_that_is_not_an_object_is_left_out_and_named`, `test_every_row_that_is_not_an_object_is_counted`, `test_any_value_a_method_returns_answers_a_report`, `test_a_create_that_is_not_an_object_reports_both_rules`, `test_any_transcript_row_a_driver_writes_answers_a_report`, `test_a_raise_and_a_row_that_is_not_an_object_report_both`, `test_a_package_file_name_that_is_not_utf8_answers_a_report`, `test_an_output_is_reported_up_to_the_depth_bound`, `test_a_transcript_row_is_reported_up_to_the_depth_bound`, `test_an_output_of_any_depth_answers_a_report`, `test_a_transcript_row_of_any_depth_answers_a_report`, `test_a_config_schema_of_any_depth_answers_a_report`, `test_an_integer_the_parent_cannot_read_answers_a_report`); `services/execution/tests/test_recipe_field_data.py` (`test_the_depth_bound_is_under_what_a_dict_field_can_serialize`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`, `test_wrong_shaped_answers_return_red_report_live`)
 
 **Out of scope.** Uploading a validated draft, which goes through inventory's ordinary
 driver upload (`inventory.md`); validating any connection type other than Hypervisor.

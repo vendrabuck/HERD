@@ -862,26 +862,76 @@ class _Resp:
         return self._payload
 
 
+def _inventory_client(*answers):
+    """A real httpx client whose transport answers inventory's device create with
+    `answers` in turn (an int status, or an exception to raise) and records each
+    request it was sent."""
+    sent: list[httpx.Request] = []
+    pending = list(answers)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        answer = pending.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        status, payload = answer
+        return httpx.Response(status, json=payload)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), sent
+
+
 async def test_create_dynamic_device_maps_status_codes():
-    client = AsyncMock()
-    client.post = AsyncMock(return_value=_Resp(201, {"id": DEVICE_ID}))
-    got = await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, {"k": "v"}, REQUEST_ID)
-    assert got == {"id": DEVICE_ID}
-    body = client.post.await_args.kwargs["json"]
-    # request_id is carried so inventory can dedupe a redelivered create (issue #275).
-    assert body == {
-        "template_id": TEMPLATE_ID,
-        "reservation_id": RES_ID,
-        "field_data": {"k": "v"},
-        "request_id": REQUEST_ID,
-    }
+    client, sent = _inventory_client((201, {"id": DEVICE_ID}), (500, {}), (422, {}))
+    async with client:
+        got = await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, {"k": "v"}, REQUEST_ID)
+        assert got == {"id": DEVICE_ID}
+        assert sent[0].method == "POST"
+        assert sent[0].url.path == "/devices/internal"
+        assert sent[0].headers["X-Internal-Token"] == nats_consumer.settings.internal_api_token
+        assert sent[0].extensions["timeout"]["read"] == 30.0
+        # request_id is carried so inventory can dedupe a redelivered create (issue #275).
+        assert json.loads(sent[0].content) == {
+            "template_id": TEMPLATE_ID,
+            "reservation_id": RES_ID,
+            "field_data": {"k": "v"},
+            "request_id": REQUEST_ID,
+        }
 
-    client.post = AsyncMock(return_value=_Resp(500))
-    with pytest.raises(TransientUpstreamError):
-        await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, {}, REQUEST_ID)
+        with pytest.raises(TransientUpstreamError):
+            await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, {}, REQUEST_ID)
 
-    client.post = AsyncMock(return_value=_Resp(422))
-    assert await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, {}, REQUEST_ID) is None
+        assert await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, {}, REQUEST_ID) is None
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize(
+    ("field_data", "error_class"),
+    [
+        ({"load": float("nan")}, "ValueError"),
+        ({"load": float("inf")}, "ValueError"),
+        ({"name": "a\ud800b"}, "UnicodeEncodeError"),
+        ({"k\ud800": "v"}, "UnicodeEncodeError"),
+        ({"x": object()}, "TypeError"),
+    ],
+    ids=["nan", "infinity", "surrogate-value", "surrogate-key", "not-json"],
+)
+async def test_create_dynamic_device_body_that_cannot_be_encoded_is_permanent(
+    field_data, error_class
+):
+    """The backstop (issue #1835): any exception from building the request is a
+    PermanentEventError naming only its class, never a transient retry and never the
+    bare exception, and nothing is sent. `field_data_problem` refuses the first four
+    before this call; an unencodable value it does not know of (a non-JSON type here,
+    which no driver answer can hold) still lands here."""
+    client, sent = _inventory_client()
+    async with client:
+        with pytest.raises(PermanentEventError) as caught:
+            await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, field_data, REQUEST_ID)
+    assert str(caught.value) == (
+        f"create dynamic device: the request body cannot be encoded ({error_class})"
+    )
+    assert type(caught.value.__cause__).__name__ == error_class
+    assert sent == []
 
 
 async def test_delete_dynamic_device_maps_status_codes():
@@ -931,12 +981,11 @@ async def test_post_provision_result_propagates_raise_for_status():
 
 
 async def test_create_dynamic_device_raises_on_transport_error():
-    import httpx
-
-    client = AsyncMock()
-    client.post = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
-    with pytest.raises(TransientUpstreamError):
-        await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, {}, REQUEST_ID)
+    client, sent = _inventory_client(httpx.ConnectError("connection refused"))
+    async with client:
+        with pytest.raises(TransientUpstreamError):
+            await _create_dynamic_device(client, TEMPLATE_ID, RES_ID, {}, REQUEST_ID)
+    assert len(sent) == 1
 
 
 async def test_delete_dynamic_device_raises_on_transport_error():
@@ -2280,8 +2329,180 @@ async def test_create_success_without_instance_ref_dead_letters_on_first_deliver
     assert [c[0] for c in calls].count("create_instance") == 1
     posted.assert_awaited_once()
     assert posted.await_args.kwargs["succeeded"] is False
-    assert posted.await_args.kwargs["error"] == "provisioning failed: PermanentEventError"
+    assert posted.await_args.kwargs["error"] == "provisioning failed: RecipeResultRefused"
     assert (await _rows())[0].status == "CREATING"
+
+
+# --- a field_data the device create cannot carry (issue #1835) ------------------
+
+
+def _nested_arrays(depth: int) -> object:
+    value: object = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+# (id, field_data as the recipe returned it, the problem named). Each is built through
+# the child's JSON answer and the parent's read below, as a real create's is.
+_REFUSED_FIELD_DATA = [
+    ("nan", {"load": float("nan")}, 'field_data["load"] is a number that is not finite'),
+    ("infinity", {"load": float("inf")}, 'field_data["load"] is a number that is not finite'),
+    (
+        "negative-infinity-nested",
+        {"m": [{"x": float("-inf")}]},
+        'field_data["m"][0]["x"] is a number that is not finite',
+    ),
+    ("surrogate-value", {"name": "a\ud800b"}, 'field_data["name"] holds a surrogate'),
+    ("surrogate-key", {"k\ud800": "v"}, 'the key field_data["k\\ud800"] holds a surrogate'),
+    ("low-surrogate-value", {"name": "a\udcffb"}, 'field_data["name"] holds a surrogate'),
+    ("low-surrogate-key", {"k\udcff": "v"}, 'the key field_data["k\\udcff"] holds a surrogate'),
+    (
+        "nested-past-the-bound",
+        {"d": _nested_arrays(63), "ip": "10.0.0.9"},
+        'field_data["d"]' + "[0]" * 7 + "..." + "[0]" * 8 + " is nested deeper than 63 levels",
+    ),
+    ("array", ["10.0.0.9"], "field_data is an array, not an object"),
+    ("string", "10.0.0.9", "field_data is a string, not an object"),
+]
+
+
+def _create_returning(field_data) -> dict:
+    output = {"success": True, "instance_ref": "vm-100", "field_data": field_data}
+    return {
+        "success": True,
+        "output": json.loads(json.dumps(output, default=str)),
+        "error": None,
+        "duration_ms": 5,
+    }
+
+
+@pytest.mark.parametrize(
+    ("field_data", "problem"),
+    [case[1:] for case in _REFUSED_FIELD_DATA],
+    ids=[case[0] for case in _REFUSED_FIELD_DATA],
+)
+async def test_create_field_data_that_cannot_be_sent_dead_letters_on_first_delivery(
+    field_data, problem, caplog
+):
+    """DYN-CREATE-31: a create whose field_data cannot be sent is a failed create on its
+    FIRST delivery (dead-lettered with the failure callback), not a NAK into four more
+    rounds of recipe calls ending as `provisioning failed: ValueError`. create_instance
+    runs once, nothing is sent to inventory (the real device create runs on a client
+    that records every request), and the row stays CREATING with its ref, so teardown
+    destroys the instance by ref. The log names the problem by key path or type, never
+    the value."""
+    calls, execute = _recipe_execute({"create_instance": _create_returning(field_data)})
+    client, sent = _inventory_client()
+    posted = AsyncMock()
+    js = MagicMock()
+    js.publish = AsyncMock()
+    msg = _provision_msg(1)
+    patches = _create_patches(execute)[:-1]  # the real _create_dynamic_device
+    patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        async with client:
+            result = await process_reservation_message(
+                msg,
+                js,
+                partial(handle_reservation_event, reader=_upstream(client=client)),
+                _db_session_factory(),
+            )
+
+    assert result == "dlq"
+    msg.nak.assert_not_awaited()
+    js.publish.assert_awaited_once_with(NATS_DLQ_SUBJECT, msg.data)
+    assert [c[0] for c in calls] == ["login", "create_instance", "logout"]
+    assert sent == []
+    posted.assert_awaited_once()
+    assert posted.await_args.kwargs["succeeded"] is False
+    assert posted.await_args.kwargs["error"] == "provisioning failed: RecipeResultRefused"
+    row = (await _rows())[0]
+    assert (row.status, row.instance_ref, row.device_id) == ("CREATING", "vm-100", None)
+    [record] = _formatted(caplog, "dynamic_instance_create_field_data_refused")
+    assert record["request_id"] == REQUEST_ID
+    assert record["reservation_id"] == RES_ID
+    assert problem in record["message"]
+    assert "10.0.0.9" not in record["message"]
+
+
+@pytest.mark.parametrize(
+    "field_data",
+    [
+        {"name": "a\x00b", "n": 2**63},
+        {"d": _nested_arrays(62)},
+        None,
+        [],
+        "",
+        0,
+        False,
+    ],
+    ids=[
+        "nul-and-wide-integer",
+        "nested-to-the-bound",
+        "null",
+        "empty-array",
+        "empty-string",
+        "zero",
+        "false",
+    ],
+)
+async def test_create_field_data_the_device_create_can_carry_is_sent(field_data):
+    """The rule is never stricter than inventory: a NUL and an integer past 64 bits are
+    sent as given, and a falsy field_data is sent as an empty object, as before."""
+    calls, execute = _recipe_execute({"create_instance": _create_returning(field_data)})
+    client, sent = _inventory_client((201, {"id": DEVICE_ID}))
+    callback = AsyncMock()
+    patches = _create_patches(execute)[:-1]
+    patches.append(
+        patch("app.services.nats_consumer._post_provision_result_best_effort", new=callback)
+    )
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        async with client:
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=_upstream(client=client)
+            )
+
+    [request] = sent
+    assert json.loads(request.content)["field_data"] == (field_data or {})
+    row = (await _rows())[0]
+    assert (row.status, row.instance_ref) == ("ACTIVE", "vm-100")
+
+
+async def test_a_create_that_breaks_both_rules_is_refused_for_its_missing_ref(caplog):
+    """The order of the create rules (issue #1835 review): a create with no ref and a
+    field_data that cannot be sent is refused for the missing ref (DYN-CREATE-19), as
+    the validator reports it, never for its field_data; the row has no ref to record."""
+    create = {
+        "success": True,
+        "output": json.loads(json.dumps({"success": True, "field_data": {"x": float("nan")}})),
+        "error": None,
+        "duration_ms": 5,
+    }
+    calls, execute = _recipe_execute({"create_instance": create})
+    posted = AsyncMock()
+    js = MagicMock()
+    js.publish = AsyncMock()
+    msg = _provision_msg(1)
+    patches = _create_patches(execute)
+    patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            msg, js, partial(handle_reservation_event, reader=_upstream()), _db_session_factory()
+        )
+
+    assert result == "dlq"
+    assert posted.await_args.kwargs["error"] == "provisioning failed: RecipeResultRefused"
+    assert len(_formatted(caplog, "dynamic_instance_create_missing_ref")) == 1
+    assert _formatted(caplog, "dynamic_instance_create_field_data_refused") == []
+    row = (await _rows())[0]
+    assert (row.status, row.instance_ref) == ("CREATING", None)
 
 
 # --- provision_requested gate outage (issue #937 review) -------------------------

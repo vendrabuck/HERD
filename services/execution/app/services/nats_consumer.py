@@ -40,7 +40,9 @@ from app.models.route_assignment import RouteAssignment
 from app.services.execution_service import driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.recipe_result import (
+    RecipeResultRefused,
     created_instance_ref,
+    field_data_problem,
     recipe_reported_success,
     recipe_session_succeeded,
 )
@@ -674,7 +676,9 @@ async def _create_dynamic_device(
 
     Returns the created device dict (with its id) on 201. Raises
     TransientUpstreamError on a 5xx or transport error so the message NAKs; a
-    4xx returns None, which the caller treats as a permanent config error.
+    4xx returns None, which the caller treats as a permanent config error. Any
+    exception from building the request (a body that cannot be encoded) raises
+    PermanentEventError naming its class, and nothing is sent (issue #1835).
 
     request_id is the booking's dynamic-request id and makes the create
     idempotent (issue #275): a redelivered provision_requested re-posts the same
@@ -689,12 +693,24 @@ async def _create_dynamic_device(
         "request_id": request_id,
     }
     try:
-        resp = await client.post(
+        request = client.build_request(
+            "POST",
             url,
             json=body,
             headers={"X-Internal-Token": settings.internal_api_token},
             timeout=30.0,
         )
+    except Exception as exc:
+        # A body that cannot be encoded (a value no UTF-8 JSON carries, or nesting past
+        # the encoder's recursion limit) gives the same answer on every delivery, so it
+        # is permanent (issue #1835). `recipe_result.field_data_problem` refuses the
+        # values it knows of first; this is the backstop for any other. Class name only:
+        # the exception's text can quote the value.
+        raise PermanentEventError(
+            f"create dynamic device: the request body cannot be encoded ({type(exc).__name__})"
+        ) from exc
+    try:
+        resp = await client.send(request)
     except httpx.HTTPError as exc:
         raise TransientUpstreamError(f"create dynamic device: transport error: {exc}") from exc
     if resp.status_code >= 500:
@@ -1240,10 +1256,13 @@ async def _provision_one_instance(
                     "reservation_id": str(reservation_id),
                 },
             )
-            raise PermanentEventError(
+            raise RecipeResultRefused(
                 f"recipe create_instance returned no instance_ref for request {request_id}"
             )
         output = create.get("output") or {}
+        # A falsy field_data (a missing key, null, false, 0, "", [], or {}) is sent as
+        # an empty object; any other value is judged by field_data_problem below before
+        # it is sent.
         field_data = output.get("field_data") or {}
 
         # Persist the hypervisor-side handle immediately: if the device create
@@ -1267,6 +1286,34 @@ async def _provision_one_instance(
             )
             _log_lost_to_teardown(request_id)
             return None
+
+    problem = field_data_problem(create)
+    if problem is not None:
+        # A field_data the device create cannot carry (a surrogate code point, a
+        # number that is not finite, a value that is not an object, nesting deeper than
+        # FIELD_DATA_MAX_DEPTH, a bound under the depth inventory can answer for) is a
+        # deterministic recipe defect, like a success
+        # without a ref (issue #1835): every redelivery would run create_instance again
+        # and get the same answer. Dead-letter on the first delivery, with the
+        # RecipeResultRefused class as the stored reason; the row keeps its
+        # instance_ref in CREATING, so teardown destroys the instance by ref once the
+        # reservation fails. The problem names a key path or a JSON type, never the
+        # value, and goes to the message only.
+        logger.error(
+            "create_instance for request %s returned a field_data that cannot be sent "
+            "to inventory (%s); treating it as a failed create",
+            request_id,
+            problem,
+            extra={
+                "action": "dynamic_instance_create_field_data_refused",
+                "request_id": str(request_id),
+                "reservation_id": str(reservation_id),
+            },
+        )
+        raise RecipeResultRefused(
+            f"recipe create_instance returned a field_data that cannot be sent to "
+            f"inventory for request {request_id}: {problem}"
+        )
 
     device = await _create_dynamic_device(
         ctx.client, template_id, reservation_id, field_data, request_id

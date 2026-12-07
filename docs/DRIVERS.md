@@ -1774,9 +1774,28 @@ waiting on a remote hypervisor API is wall-clock time, not CPU time.
 |---|---|
 | login | `{"success": bool}` |
 | logout | `{"success": bool}` |
-| create_instance | `{"success": bool, "instance_ref": str, "field_data": dict}`; `success` must be present and true (a missing key is a failure here, unlike the physical contracts), and `instance_ref` must be a non-empty string, else the create counts as failed |
+| create_instance | `{"success": bool, "instance_ref": str, "field_data": dict}`; `success` must be present and true (a missing key is a failure here, unlike the physical contracts), and `instance_ref` must be a non-empty string, else the create counts as failed; `field_data` must be an object that can be sent as UTF-8 JSON (see "Returned field_data must be sendable" below) |
 | destroy_instance | `{"success": bool}`; `success` must be present and true, as for create; with `instance_ref=None`, success means the request-id-named instance was destroyed or does not exist |
 | status | `{"reachable": bool}`; `False` marks the device `DEGRADED` on a health poll (see "The `status` contract") |
+
+### Returned field_data must be sendable
+
+`field_data` is sent to inventory as UTF-8 JSON, so a `create_instance` whose
+`field_data` is not an object, or holds, in any key or string at any depth, a surrogate
+code point (a string decoded with `surrogateescape`, for example, whose byte that is
+not UTF-8 becomes a low surrogate such as U+DCFF), or a number that is not finite (NaN,
+Infinity, -Infinity), or nests objects and arrays more than 63 levels deep (the
+`field_data` object itself is level 1; a bound well under the 255 levels past which
+inventory stores the device but cannot answer for it), is a failed create (issue
+#1835). The instance it reported is recorded
+by its `instance_ref` before the check, so the event is dead-lettered on its first
+delivery, the reservation fails with the reason `provisioning failed:
+RecipeResultRefused`, and teardown destroys the instance by ref; the execution log
+names the problem by key path or JSON type (`dynamic_instance_create_field_data_refused`).
+A missing `field_data` key, and a `field_data` of null, false, 0, an empty string, an
+empty array, or an empty object, is sent as an empty object; a NUL or a large integer
+is sent as given for inventory to judge. The package validator applies the same rule
+to a drafted recipe's `create_instance`.
 
 ### Credentials in returned field_data
 
@@ -1844,9 +1863,16 @@ draft is ever shown for review:
   raises or fails when called without an `instance_ref`, fails validation.
   `create_instance` and `destroy_instance` are judged by the execution
   consumer's own rule (the shared `app.services.recipe_result` predicates): an
-  explicit `"success": true`, plus a non-empty string `instance_ref` from
-  create, so a draft that validates green cannot fail every real provision on
-  either. The keyed step proves signature tolerance and result shape only, not
+  explicit `"success": true`, plus a non-empty string `instance_ref` and a
+  sendable `field_data` from create, so a draft that validates green cannot fail
+  every real provision on any of them. Every step must return an object (or nothing) and
+  write only objects to its transcript, each nested at most 64 levels deep: a method
+  that returns an array, a string, a number, or a boolean, or a transcript row that is
+  not an object, fails its step, named by its JSON type, and so does an output or a
+  row nested deeper, and a `config_schema()` nested deeper is left out of the report.
+  An answer the service cannot read (an integer past Python's 4,300-digit limit, or
+  nesting past its recursion limit) fails the step as an answer that is not JSON. The
+  keyed step proves signature tolerance and result shape only, not
   that the recipe resolves the instance by name (see Determinism contract).
 - Standard-library imports only: no `_deps/` vendoring, no
   `requirements.txt`. Package-local modules and the sandbox-provided

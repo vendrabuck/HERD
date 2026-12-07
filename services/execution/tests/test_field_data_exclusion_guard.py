@@ -58,6 +58,12 @@ FIELD_DATA_READS = {
     ("services/nats_consumer.py", "_provision_one_instance"): (
         "reads a recipe's returned field_data to send it to inventory"
     ),
+    ("services/recipe_result.py", "field_data_problem"): (
+        "judges a recipe's returned field_data before it is sent to inventory"
+    ),
+    ("services/recipe_result.py", "_field_data_path"): (
+        "names the root of a key path in that judgement's answer, reading no value"
+    ),
 }
 
 
