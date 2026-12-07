@@ -2,9 +2,11 @@
 
 import asyncio
 import gzip
+import hashlib
 import io
 import json
 import logging
+import re
 import shutil
 import tarfile
 import threading
@@ -64,13 +66,49 @@ class DriverPackageError(Exception):
     """
 
 
+# A SHA256 as inventory records it for a driver package (``hexdigest()``): exactly 64
+# lowercase hexadecimal characters. Every value load_driver is given must have this
+# shape before the cache is read, so a value that can never name a package (None, the
+# callers' "unknown" fallback for a record without the key, an empty or truncated
+# string) never loads and never matches a cache row.
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def is_sha256_hex(value: object) -> bool:
+    """True when ``value`` is a str of exactly 64 lowercase hexadecimal characters."""
+    return isinstance(value, str) and _SHA256_HEX.fullmatch(value) is not None
+
+
+class DriverDigestInvalidError(RuntimeError):
+    """The SHA256 a load was given is not 64 lowercase hexadecimal characters.
+
+    Raised before the cache is read and before any download, so no cache row and no
+    directory is touched. Transient like a download failure: the value comes from the
+    device or template record the caller read, and the next attempt reads it again.
+    The stored text is ``driver load failed: DriverDigestInvalidError``.
+    """
+
+
+class DriverDigestMismatchError(RuntimeError):
+    """The downloaded archive does not hash to the SHA256 the load was given.
+
+    Raised after the download and before extraction, so nothing is extracted, no
+    cache row is written, and an existing entry for another SHA256 stays as it was.
+    Transient: a driver file replaced between the caller's read of the record and the
+    download is the ordinary cause, and the next attempt reads the record again and
+    carries the new SHA256. The stored text is
+    ``driver load failed: DriverDigestMismatchError``.
+    """
+
+
 def is_permanent_load_failure(exc: BaseException) -> bool:
     """True when a ``load_driver`` failure can never succeed on a retry (issue #1002).
 
     The one classifier for load failures. Only a ``DriverPackageError`` is
     permanent: the package is broken for its SHA256 and reproduces identically.
     Everything else ``load_driver`` can raise (the download ``RuntimeError`` when
-    inventory or package storage is unreachable, a cache-table read error) is
+    inventory or package storage is unreachable, the ``DriverDigestInvalidError`` and
+    ``DriverDigestMismatchError`` RuntimeErrors, a cache-table read error) is
     transient, and a caller must leave the work retryable.
     """
     return isinstance(exc, DriverPackageError)
@@ -95,18 +133,19 @@ async def get_cached_driver(
     driver_id: uuid.UUID,
     expected_sha256: str,
 ) -> str | None:
-    """Return the local path if the driver is cached with matching sha256, else None."""
+    """Return the local path if the driver is cached with matching sha256, else None.
+
+    A row for another SHA256 is a miss and is left exactly as it is, directory
+    included: only a load of the expected version that succeeds replaces it
+    (``_record_cache_row``), so a download that fails or does not hash to the expected
+    value leaves the entry a device whose template still names that version keeps
+    using. A row for this SHA256 whose directory is gone is deleted.
+    """
     result = await db.execute(select(DriverCache).where(DriverCache.driver_id == driver_id))
     cache_entry = result.scalar_one_or_none()
     if cache_entry is None:
         return None
     if cache_entry.sha256 != expected_sha256:
-        # Cache is stale; remove it
-        old_path = Path(cache_entry.local_path)
-        if old_path.exists():
-            shutil.rmtree(old_path, ignore_errors=True)
-        await db.delete(cache_entry)
-        await db.commit()
         return None
     # Verify the path still exists on disk
     if not Path(cache_entry.local_path).exists():
@@ -537,14 +576,35 @@ async def load_driver(
 ) -> str:
     """Load a driver package: check cache, download if needed, extract, validate, cache.
 
+    The cache holds exactly the package version ``driver_sha256`` names: an entry is
+    used only when it was recorded under that SHA256, and an entry is recorded only
+    for downloaded bytes whose SHA256 equals it, checked before anything is extracted.
+
     Returns the local path to the extracted driver directory.
-    Raises RuntimeError on a download failure (transient: inventory unreachable, or
-    the download still incomplete at DRIVER_DOWNLOAD_DEADLINE_SECONDS),
-    DriverPackageError on a structurally invalid archive or a validation failure
-    (permanent: the package can never load as-is). An exception out of the
-    config-schema extraction, a cancellation included, reaches the caller
-    unchanged once _SchemaExtraction has settled who removes the directory.
+    Raises DriverDigestInvalidError when ``driver_sha256`` is not 64 lowercase
+    hexadecimal characters (before the cache is read), RuntimeError on a download
+    failure (transient: inventory unreachable, or the download still incomplete at
+    DRIVER_DOWNLOAD_DEADLINE_SECONDS), DriverDigestMismatchError when the downloaded
+    bytes do not hash to ``driver_sha256`` (transient), DriverPackageError on a
+    structurally invalid archive or a validation failure (permanent: the package can
+    never load as-is). An exception out of the config-schema extraction, a
+    cancellation included, reaches the caller unchanged once _SchemaExtraction has
+    settled who removes the directory.
     """
+    if not is_sha256_hex(driver_sha256):
+        # The value comes from the record the caller read and could be any text, so
+        # only its type is logged.
+        logger.error(
+            "Driver %s load refused: the SHA256 given (%s) is not 64 lowercase "
+            "hexadecimal characters",
+            driver_id,
+            type(driver_sha256).__name__,
+        )
+        raise DriverDigestInvalidError(
+            f"Driver {driver_id} load refused: the SHA256 given is not 64 lowercase "
+            "hexadecimal characters"
+        )
+
     # Check cache first
     cached_path = await get_cached_driver(db, driver_id, driver_sha256)
     if cached_path:
@@ -565,6 +625,25 @@ async def load_driver(
         # cannot see.
         logger.error("Failed to download driver %s: %s", driver_id, e)
         raise RuntimeError(f"Failed to download driver {driver_id}: {type(e).__name__}") from e
+
+    # The bytes held in memory are the bytes extracted, cached, and run, so they are
+    # hashed here, before anything is written: the download carries no hash, and the
+    # driver file may have been replaced between the caller's read of the record and
+    # this download. The digest is not secret (inventory returns it in every device
+    # and template read), so a plain comparison is used.
+    downloaded_sha256 = hashlib.sha256(package_bytes).hexdigest()
+    if downloaded_sha256 != driver_sha256:
+        logger.error(
+            "Downloaded package for driver %s has SHA256 %s, not the expected %s; "
+            "nothing was extracted or cached",
+            driver_id,
+            downloaded_sha256,
+            driver_sha256,
+        )
+        raise DriverDigestMismatchError(
+            f"Downloaded package for driver {driver_id} does not hash to the expected "
+            "SHA256; nothing was extracted or cached"
+        )
 
     # Extract into a directory of this attempt's own (issue #1097). Two first
     # loads of one driver used to extract into the same <cache>/<driver id>
@@ -687,9 +766,10 @@ async def _record_cache_row(
         await db.commit()
         existing = await _read_cache_row(db, driver_id)
         if existing is None or existing.local_path == ours:
-            # existing is None only if a concurrent stale-row eviction removed the
-            # winner's row between our insert and the re-read; our extraction is
-            # valid, so serve it (the next load re-caches).
+            # existing is None only if a concurrent load deleted the winner's row
+            # between our insert and the re-read (get_cached_driver deletes a row
+            # whose directory is gone); our extraction is valid, so serve it (the
+            # next load re-caches).
             return ours
 
     if existing.sha256 == driver_sha256 and Path(existing.local_path).exists():
@@ -707,7 +787,8 @@ async def _record_cache_row(
     existing.config_schema_json = config_schema_json
     await db.commit()
     if replaced_path != ours:
-        # The replaced directory held another package (or is already gone);
-        # get_cached_driver removes a stale directory the same way.
+        # The replaced directory held another package (or is already gone). This
+        # is the only place an entry for another SHA256 is removed: after a load
+        # of the expected version has succeeded.
         shutil.rmtree(replaced_path, ignore_errors=True)
     return ours

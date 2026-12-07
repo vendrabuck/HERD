@@ -4,11 +4,15 @@ Covers the full cross-service flow: upload -> template references it ->
 replace file -> delete blocked while referenced -> delete after template removed.
 """
 
+import hashlib
 import io
+import json
 import tarfile
 import uuid
 
 import pytest
+
+from ._device_teardown import delete_device_checked
 
 pytestmark = pytest.mark.asyncio
 
@@ -109,6 +113,94 @@ async def test_replace_driver_file_updates_sha256(admin_client):
         assert updated["id"] == driver["id"]
     finally:
         await _delete_driver(admin_client, driver["id"])
+
+
+def _versioned_driver(version: int) -> bytes:
+    """A Management driver whose status names its own version."""
+    return f"""
+class Driver:
+    def __init__(self, context):
+        self.context = context
+
+    def login(self):
+        return {{"success": True}}
+
+    def logout(self):
+        return {{"success": True}}
+
+    def configure(self, **kwargs):
+        return {{"success": True}}
+
+    def backup(self):
+        return {{"success": True, "config": ""}}
+
+    def status(self):
+        return {{"version": {version}}}
+""".encode()
+
+
+async def _status_run(client, device_id: str) -> dict:
+    resp = await client.post(
+        "/execution/execute",
+        json={"device_id": device_id, "action": "status", "user_id": str(uuid.uuid4())},
+        timeout=90.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+async def test_a_run_after_a_driver_file_replace_runs_the_new_bytes(admin_client):
+    """Issue #1821: execution's cache holds exactly the package version the device's
+    template names. A status run before a file replace runs version 1 and records its
+    SHA256; the run after it runs version 2 and records version 2's SHA256, each the
+    SHA256 of the bytes uploaded."""
+    suffix = uuid.uuid4().hex[:8]
+    first, second = _tarball(_versioned_driver(1)), _tarball(_versioned_driver(2))
+    files = {"file": ("driver.tar.gz", first, "application/gzip")}
+    data = {"name": f"int-driver-{suffix}", "connection_type": "Management"}
+    resp = await admin_client.post("/inventory/drivers", files=files, data=data)
+    resp.raise_for_status()
+    driver = resp.json()
+    template_id = None
+    device_id = None
+    try:
+        assert driver["sha256"] == hashlib.sha256(first).hexdigest()
+        template_id = (await _create_template(admin_client, driver["id"], f"int-tmpl-{suffix}"))[
+            "id"
+        ]
+        resp = await admin_client.post(
+            "/inventory/devices",
+            json={
+                "name": f"int-replace-dev-{suffix}",
+                "template_id": template_id,
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "field_data": {"model": "replace"},
+            },
+        )
+        resp.raise_for_status()
+        device_id = resp.json()["id"]
+
+        before = await _status_run(admin_client, device_id)
+        assert (before["status"], json.loads(before["output"])) == ("SUCCESS", {"version": 1})
+        assert before["driver_sha256"] == hashlib.sha256(first).hexdigest()
+
+        files = {"file": ("driver.tar.gz", second, "application/gzip")}
+        resp = await admin_client.put(f"/inventory/drivers/{driver['id']}/file", files=files)
+        resp.raise_for_status()
+        assert resp.json()["sha256"] == hashlib.sha256(second).hexdigest()
+
+        after = await _status_run(admin_client, device_id)
+        assert (after["status"], json.loads(after["output"])) == ("SUCCESS", {"version": 2})
+        assert after["driver_sha256"] == hashlib.sha256(second).hexdigest()
+    finally:
+        try:
+            if device_id:
+                await delete_device_checked(admin_client, device_id)
+        finally:
+            if template_id:
+                await _delete_template(admin_client, template_id)
+            await _delete_driver(admin_client, driver["id"])
 
 
 async def test_driver_upload_rejects_bad_extension(admin_client):

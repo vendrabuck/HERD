@@ -235,10 +235,13 @@ async def test_cache_hit(db):
 
 
 @pytest.mark.asyncio
-async def test_cache_sha256_mismatch(db):
-    """Stale cache with wrong sha256 is removed and returns None."""
+async def test_cache_entry_for_another_sha256_is_a_miss_and_is_kept(db):
+    """An entry for another SHA256 is a miss and is left exactly as it is, row and
+    directory: only a load of the expected version that succeeds replaces it (issue
+    #1821), so a device whose template still names that version keeps using it."""
     driver_id = uuid.uuid4()
     with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "driver.py").write_text("class Driver: pass\n")
         cache_entry = DriverCache(
             driver_id=driver_id,
             sha256="old_hash",
@@ -248,9 +251,13 @@ async def test_cache_sha256_mismatch(db):
         await db.commit()
         result = await get_cached_driver(db, driver_id, "new_hash")
         assert result is None
-        # Cache entry should be deleted
-        check = await db.execute(select(DriverCache).where(DriverCache.driver_id == driver_id))
-        assert check.scalar_one_or_none() is None
+        db.expire_all()
+        row = (
+            await db.execute(select(DriverCache).where(DriverCache.driver_id == driver_id))
+        ).scalar_one()
+        assert (row.sha256, row.local_path) == ("old_hash", tmpdir)
+        assert (Path(tmpdir) / "driver.py").read_text() == "class Driver: pass\n"
+        assert await get_cached_driver(db, driver_id, "old_hash") == tmpdir
 
 
 @pytest.mark.asyncio

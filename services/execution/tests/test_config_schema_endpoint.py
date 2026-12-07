@@ -10,8 +10,10 @@ re-download), then reads config_schema_json back. Covered:
 - fail-open: load_driver failure returns has_schema=False, not 5xx
 """
 
+import io
 import json
 import uuid
+import zipfile
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -163,3 +165,80 @@ async def test_config_schema_fail_open_on_load_error(internal_client):
     body = resp.json()
     assert body["has_schema"] is False
     assert body["source"] == "none"
+
+
+# --- Through the real load_driver: a load that is refused never answers with the
+# schema of the version still cached (issue #1821) ---
+
+_MGMT_DRIVER = """
+class Driver:
+    def __init__(self, context):
+        self.context = context
+    def login(self): return {"success": True}
+    def logout(self): return {"success": True}
+    def configure(self, **kwargs): return {"success": True}
+    def backup(self): return {"success": True}
+    def status(self): return {"reachable": True}
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested",
+    ["mismatched-download", "not-a-sha256"],
+)
+async def test_config_schema_fails_open_and_never_answers_another_versions_schema(
+    internal_client, db, tmp_path, requested
+):
+    """The cache holds version A with a published schema. A request for version B
+    whose download does not hash to B, or a request whose sha256 is not a SHA256,
+    fails open (has_schema False) rather than answering with A's schema, and A's
+    entry is left as it was."""
+    import hashlib
+
+    driver_id = uuid.uuid4()
+    entry = tmp_path / "version-a"
+    entry.mkdir()
+    sha_a = hashlib.sha256(b"version a").hexdigest()
+    db.add(
+        DriverCache(
+            driver_id=driver_id,
+            sha256=sha_a,
+            local_path=str(entry),
+            config_schema_json=json.dumps(PUBLISHED_SCHEMA),
+        )
+    )
+    await db.commit()
+    sha256 = {
+        "mismatched-download": hashlib.sha256(b"version b").hexdigest(),
+        "not-a-sha256": "unknown",
+    }[requested]
+    # A package that would load and publish a schema of its own, so only the checks
+    # stand between the request and an answer from it.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("driver.py", _MGMT_DRIVER)
+    download = AsyncMock(return_value=buf.getvalue())
+
+    with (
+        patch("app.services.driver_loader.download_driver_package", new=download),
+        patch(
+            "app.services.driver_loader.extract_config_schema_json",
+            return_value=json.dumps({"type": "object", "title": "neither version"}),
+        ),
+        patch("app.services.driver_loader.settings") as mock_settings,
+    ):
+        mock_settings.driver_cache_path = str(tmp_path / "cache")
+        resp = await internal_client.get(
+            f"/drivers/{driver_id}/config-schema",
+            params={**_params(), "sha256": sha256},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert (body["has_schema"], body["schema"], body["source"]) == (False, None, "none")
+    assert download.await_count == (1 if requested == "mismatched-download" else 0)
+    db.expire_all()
+    row = (await db.execute(DriverCache.__table__.select())).one()
+    assert (row.sha256, row.local_path) == (sha_a, str(entry))
+    assert entry.is_dir()

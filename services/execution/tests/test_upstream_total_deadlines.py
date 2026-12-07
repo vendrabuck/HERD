@@ -27,6 +27,7 @@ as the transient error (the cancellation tests at the end of each section).
 """
 
 import asyncio
+import hashlib
 import json
 import time
 import uuid
@@ -68,6 +69,9 @@ RealAsyncClient = httpx.AsyncClient
 # The patched deadline, and the hang guard a regression runs into instead of hanging.
 SHORT_DEADLINE = 0.3
 HANG_GUARD_SECONDS = 10
+# A well-formed SHA256 for loads whose download never completes (issue #1821: the
+# loader refuses a value that is not one before it downloads).
+ANY_SHA256 = hashlib.sha256(b"any package").hexdigest()
 # Loose upper bound on a call cut at SHORT_DEADLINE: holds pinned to one core.
 ELAPSED_BOUND_SECONDS = 5
 DRIP_INTERVAL = 0.02
@@ -185,7 +189,7 @@ async def test_load_driver_maps_a_download_deadline_to_the_transient_failure(tmp
         async with TestSessionLocal() as db:
             with pytest.raises(RuntimeError) as exc:
                 await asyncio.wait_for(
-                    load_driver(db, driver_id, "sha", "driver.zip", "Layer 1 Switch"),
+                    load_driver(db, driver_id, ANY_SHA256, "driver.zip", "Layer 1 Switch"),
                     HANG_GUARD_SECONDS,
                 )
 
@@ -220,7 +224,7 @@ async def test_an_outer_timeout_shorter_than_the_download_deadline_is_the_outer_
     async def load_under_outer_timeout():
         async with TestSessionLocal() as db:
             async with asyncio.timeout(SHORT_DEADLINE):
-                await load_driver(db, uuid.uuid4(), "sha", "driver.zip", "Layer 1 Switch")
+                await load_driver(db, uuid.uuid4(), ANY_SHA256, "driver.zip", "Layer 1 Switch")
 
     with (
         patch("app.services.driver_loader.httpx.AsyncClient", side_effect=peer.client),
@@ -361,7 +365,7 @@ SWITCH = {
     "name": "sw-1",
     "template_id": "tmpl-1",
     "driver_id": DRIVER_ID,
-    "driver_sha256": "sha256abc",
+    "driver_sha256": ANY_SHA256,
     "driver_filename": "driver.zip",
     "connection_type": "Layer 1 Switch",
     "field_data": {"ip": "10.0.0.1"},

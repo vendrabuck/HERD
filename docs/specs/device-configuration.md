@@ -1386,10 +1386,16 @@ is WIRE-DRIVER-7 in `provisioning-and-wiring.md`.
 **Rules.**
 
 - **CFG-LOAD-1.** The cache is one row per driver; it is used only when its SHA256
-  equals the one the device names and its directory still exists. A different SHA256
-  deletes the directory and the row; a missing directory deletes the row. \
+  equals the one the device names and its directory still exists. A row for another
+  SHA256 is a miss and is left exactly as it is, directory included, until a load of
+  the named version succeeds and replaces it (CFG-LOAD-5), so a load that fails (a
+  download that fails or does not hash to the named SHA256, CFG-LOAD-7, or a package
+  that cannot load) leaves the entry a device whose template still names that version
+  keeps using; before issue #1821 a different SHA256 deleted the row and its directory
+  before the download. A row for the named SHA256 whose directory is missing is
+  deleted. \
   Enforced in: `services/execution/app/services/driver_loader.py` (`get_cached_driver`) \
-  Pinned by: `services/execution/tests/test_driver_loader_advanced.py` (`test_cache_miss`, `test_cache_hit`, `test_cache_sha256_mismatch`, `test_cache_path_missing`); `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_cache_hit`)
+  Pinned by: `services/execution/tests/test_driver_loader_advanced.py` (`test_cache_miss`, `test_cache_hit`, `test_cache_entry_for_another_sha256_is_a_miss_and_is_kept`, `test_cache_path_missing`); `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_cache_hit`, `test_a_failed_load_leaves_the_entry_for_another_version_exactly_as_it_was`); `services/execution/tests/test_config_schema_endpoint.py` (`test_config_schema_fails_open_and_never_answers_another_versions_schema`)
 - **CFG-LOAD-2.** A miss downloads the archive from inventory's internal download route
   with the internal token, httpx's 30 second timeout per phase, and a 120 second total
   deadline (`DRIVER_DOWNLOAD_DEADLINE_SECONDS`, a constant, issue #1498), so a response
@@ -1515,9 +1521,11 @@ is WIRE-DRIVER-7 in `provisioning-and-wiring.md`.
   are written to the driver's cache row. With no row, the row is inserted with
   `ON CONFLICT (driver_id) DO NOTHING` and read back. A row for another SHA256, or whose
   directory is gone, is updated in place to this load's directory and the replaced
-  directory is removed. \
+  directory is removed. This is the only place an entry for another SHA256 is removed,
+  and it runs only after the download was checked (CFG-LOAD-7) and the package checked
+  (CFG-LOAD-4). \
   Enforced in: `services/execution/app/services/driver_loader.py` (`load_driver`, `_record_cache_row`) \
-  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_download_and_cache`, `test_load_driver_updates_existing_cache`, `test_load_driver_updates_existing_row_under_concurrent_insert`, `test_load_driver_replaces_row_of_another_package_and_removes_its_directory`)
+  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_download_and_cache`, `test_load_driver_updates_existing_cache`, `test_load_driver_updates_existing_row_under_concurrent_insert`, `test_load_driver_replaces_row_of_another_package_and_removes_its_directory`, `test_a_good_load_of_a_new_version_replaces_the_entry_and_removes_its_directory`)
 - **CFG-LOAD-6.** Concurrent first loads of one driver both succeed: each extracts into
   its own directory (CFG-LOAD-3), their schema extractions may run at the same time on
   worker threads (CFG-SCHEMA-11), the insert that loses the unique driver id does
@@ -1525,6 +1533,40 @@ is WIRE-DRIVER-7 in `provisioning-and-wiring.md`.
   directory present, returns the winner's directory and removes its own. \
   Enforced in: `services/execution/app/services/driver_loader.py` (`load_driver`, `_record_cache_row`); `services/execution/app/models/driver_cache.py` (`DriverCache`) \
   Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_concurrent_first_loads_of_one_driver_both_succeed`, `test_load_driver_adopts_row_written_after_its_own_read`); `services/execution/tests/test_driver_load_off_loop.py` (`test_two_first_loads_extract_concurrently_and_both_succeed`)
+- **CFG-LOAD-7.** The cache holds exactly the package version the SHA256 it records
+  names (issue #1821). The SHA256 a load is given must be 64 lowercase hexadecimal
+  characters, the form inventory records; any other value (None, the callers'
+  `unknown` fallback for a record without the key, an empty, shorter, longer,
+  uppercase, or non-hexadecimal string, a value that is not a str) is refused before
+  the cache is read and before any download, with `DriverDigestInvalidError`, so it
+  never loads and never matches a row. On a miss the downloaded bytes, as held in
+  memory, are hashed before anything is extracted or written; a digest that differs
+  from the one given raises `DriverDigestMismatchError`: nothing is extracted, no
+  cache row is written, and an entry for another SHA256 stays as it was (CFG-LOAD-1).
+  The comparison is a plain one: the digest is not secret (inventory returns it in
+  every device and template read). Both errors are `RuntimeError`s and transient
+  (`is_permanent_load_failure` is false): a replace read across its commit (the device
+  read before it, the download after) is the ordinary cause, and the next attempt reads
+  the record again. The stored text is `driver load failed: DriverDigestMismatchError`
+  or `driver load failed: DriverDigestInvalidError` (the run, CFG-EXEC-9; the wiring
+  rows, WIRE-DRIVER-7, one attempt counted, so one that persists stops at
+  `WIRING_RETRY_MAX_ATTEMPTS`; a dynamic create is nacked and dead-lettered at the last
+  delivery with the class name in the failure callback, DYN-CREATE-13 and DYN-DLQ-1; a
+  teardown is nacked, DYN-DESTROY-8; the internal config-schema route answers
+  `has_schema: false`). The execution service log line names both digests. A mismatch
+  that persists means the stored archive and the driver's recorded SHA256 disagree,
+  and a file replace of the right package repairs it. \
+  Enforced in: `services/execution/app/services/driver_loader.py` (`load_driver`, `is_sha256_hex`, `DriverDigestInvalidError`, `DriverDigestMismatchError`, `is_permanent_load_failure`) \
+  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_a_download_whose_bytes_do_not_hash_to_the_expected_sha256_is_refused`, `test_one_changed_byte_anywhere_in_the_download_is_refused`, `test_a_download_whose_bytes_hash_to_the_expected_sha256_loads_and_is_recorded_under_it`, `test_mismatched_bytes_then_the_right_bytes_under_the_same_sha256_load_the_right_bytes`, `test_an_expected_value_that_is_not_a_sha256_never_loads_and_never_hits_a_row`, `test_is_sha256_hex_refuses_every_near_miss`, `test_is_sha256_hex_accepts_every_digest_inventory_records`); `services/execution/tests/test_driver_load_sanitize_run.py` (`test_run_driver_action_records_a_download_that_does_not_hash_to_the_devices_sha256`, `test_run_driver_action_for_a_device_record_without_a_sha256_never_loads`); `services/execution/tests/test_wiring_driver_load_classification.py` (`test_a_digest_failure_is_transient_with_one_attempt_and_its_own_class_name`, `test_a_digest_mismatch_that_persists_ends_at_the_retry_attempts_cap`); `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_recipe_digest_mismatch_naks_and_dead_letters_only_at_the_last_delivery`, `test_teardown_recipe_digest_mismatch_is_transient_and_leaves_the_row`); `services/execution/tests/test_config_schema_endpoint.py` (`test_config_schema_fails_open_and_never_answers_another_versions_schema`); `tests/integration/test_driver_flow.py` (`test_a_run_after_a_driver_file_replace_runs_the_new_bytes`)
+- **CFG-LOAD-8.** Entries cached before CFG-LOAD-7 load once more: execution migration
+  0026 sets every existing row's `sha256` to `unchecked`, which no load can ask for
+  (CFG-LOAD-7), so each driver's next load is a miss that downloads, checks, and
+  replaces the row in place and removes the old directory (CFG-LOAD-5); until then the
+  row and its directory stay as they are. The cost is one extra download per cached
+  driver. The downgrade is a no-op: the original values are not kept, and the previous
+  loader reads a marked row as an entry for another SHA256 and downloads once more. \
+  Enforced in: `services/execution/migrations/versions/0026_driver_cache_entries_load_once_more.py` (`upgrade`, `downgrade`, `UNCHECKED_MARKER`) \
+  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_an_entry_recorded_before_the_check_loads_once_more_and_is_replaced`); `services/execution/tests/test_driver_cache_unchecked_entries_live_pg.py` (`test_migration_0026_makes_every_entry_load_once_more_and_downgrade_keeps_the_rows`, `test_the_execution_schema_records_only_the_marker_or_a_sha256`)
 
 **Out of scope.** Driver upload, replacement, and storage (`inventory.md`, INV-DRV-1 to
 INV-DRV-18); the method contract of each connection type ([DRIVERS.md](../DRIVERS.md)).

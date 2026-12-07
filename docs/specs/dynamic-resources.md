@@ -345,9 +345,13 @@ goes live.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`); `services/execution/app/services/driver_loader.py` (`load_driver`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_broken_package_raises_permanent_with_diagnosable_message`, `test_broken_package_dlqs_on_first_delivery_with_failure_callback`, `test_create_login_payload_failure_is_a_failed_create`); `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_never_runs_driver_code_in_process`); `tests/integration/test_dynamic_resources.py` (`test_broken_recipe_package_dead_letters_on_first_delivery`)
 - **DYN-CREATE-13.** A recipe package download failure is transient: the event is
-  nacked and retried. \
+  nacked and retried. So is a download that does not hash to the template's SHA256
+  (`DriverDigestMismatchError`, CFG-LOAD-7 in
+  [device-configuration.md](device-configuration.md)): no recipe call, the row left
+  `CREATING`, and, when it persists, the event dead-lettered at the last delivery with
+  `provisioning failed: DriverDigestMismatchError` in the failure callback (DYN-DLQ-1). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`); `services/execution/app/services/driver_loader.py` (`load_driver`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_recipe_download_failure_still_naks`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_recipe_download_failure_still_naks`, `test_create_recipe_digest_mismatch_naks_and_dead_letters_only_at_the_last_delivery`)
 - **DYN-CREATE-14.** The recipe runs `login`, `create_instance`, and `logout`, in that
   order, each as its own sandbox call, each recorded as an execution run whose device id
   is the hypervisor id, with the reservation id and the event's `user_id`. A recipe
@@ -694,12 +698,13 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_driver_failure_leaves_active_and_acks`, `test_keyed_destroy_that_cannot_run_leaves_row_creating`, `test_keyed_destroy_login_failure_leaves_row_creating`, `test_legacy_recipe_keyed_destroy_raises_row_stays_creating`, `test_teardown_broken_package_still_acks_with_row_live`, `test_teardown_login_payload_failure_leaves_row_live`); `tests/integration/test_dynamic_resources.py` (`test_failed_keyed_destroy_leaves_ledger_row_creating`)
 - **DYN-DESTROY-8.** Any other recipe load failure during teardown, a package download
-  failure (`RuntimeError` from `load_driver`) first of all, raises
+  failure (`RuntimeError` from `load_driver`) first of all, a download that does not
+  hash to the template's SHA256 included, raises
   `TransientUpstreamError` with the exception's class name only, before any recipe call
   and with the row unchanged, so the terminal event is nacked and the redelivery
   destroys the instance, as the create path retries it (DYN-CREATE-13; issue #1029). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`); `services/execution/app/services/driver_loader.py` (`load_driver`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_recipe_download_failure_naks_then_redelivery_destroys`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_recipe_download_failure_naks_then_redelivery_destroys`, `test_teardown_recipe_digest_mismatch_is_transient_and_leaves_the_row`)
 - **DYN-DESTROY-9.** A row without a ref left live logs
   `dynamic_instance_keyed_destroy_failed` with `request_id`, `reservation_id`,
   `ledger_status`, and a `reason` of `recipe_config_missing`, `recipe_load_failed`,
