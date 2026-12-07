@@ -1,10 +1,13 @@
 """Unit tests for the L3 routing-intent canvas parser (ADR 0014 phase 1, issue #34)."""
 
+import ipaddress
 import json
 import uuid
 
 import pytest
+from app.models.fork import ForkL3Route
 from app.services.l3_intent import (
+    ZONE_ID_REFUSAL,
     L3IntentMalformed,
     RouteSpec,
     _parse_node_l3_full,
@@ -16,6 +19,7 @@ from app.services.l3_intent import (
     route_limit_message,
     walk_l3_nodes,
 )
+from herd_common.column_text import column_length
 from herd_common.l3_route_limit import MAX_ROUTES_PER_SWITCH
 
 DEVICE_A = uuid.uuid4()
@@ -479,6 +483,76 @@ def test_destination_canonicalized_when_parseable():
 def test_destination_kept_verbatim_when_not_parseable():
     routes = parse_node_l3("n1", {"routes": [{"destination": "not-an-ip", "interface": "eth0"}]})
     assert routes[0].destination == "not-an-ip"
+
+
+# --- a destination is stored as parsed, so it must fit its column (issue #1803) ---
+
+_DESTINATION_WIDTH = column_length(ForkL3Route.destination)
+# A zone id at the field's 64-character limit; its canonical network kept the zone and
+# appended `/128`, 68 characters.
+_ZONE_AT_THE_LIMIT = "fe80::1%" + "a" * 56
+
+
+@pytest.mark.parametrize(
+    "destination",
+    ["fe80::1%eth0", "fe80::1%1/64", "fe80::%a", _ZONE_AT_THE_LIMIT, "not-an-ip%x"],
+    ids=["named-zone", "numbered-zone-with-prefix", "one-character-zone", "at-the-limit", "text"],
+)
+def test_a_destination_holding_a_zone_id_is_malformed(destination):
+    assert len(destination) <= 64
+    with pytest.raises(L3IntentMalformed) as exc:
+        parse_node_l3("n1", {"routes": [{"destination": destination, "interface": "eth0"}]})
+    assert (
+        exc.value.message == ZONE_ID_REFUSAL == "'destination' must not hold an IPv6 zone id ('%')"
+    )
+
+
+def test_a_zone_id_canonical_form_was_longer_than_the_column():
+    """Why the zone id is refused rather than canonicalized: the form the parser wrote
+    before issue #1803 does not fit `fork_l3_routes.destination`."""
+    assert len(_ZONE_AT_THE_LIMIT) == 64
+    assert (
+        len(str(ipaddress.ip_network(_ZONE_AT_THE_LIMIT, strict=False)))
+        == 68
+        > (_DESTINATION_WIDTH)
+    )
+
+
+@pytest.mark.parametrize(
+    ("destination", "canonical"),
+    [
+        ("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"),
+        ("255.255.255.255", "255.255.255.255/32"),
+        ("x" * 64, "x" * 64),
+    ],
+    ids=["longest-ipv6", "longest-ipv4", "unparseable-at-the-limit"],
+)
+def test_every_destination_the_parser_passes_fits_its_column(destination, canonical):
+    """Without a zone id the canonical form is at most 43 characters, and an
+    unparseable destination is kept as written, at most 64."""
+    routes = parse_node_l3("n1", {"routes": [{"destination": destination, "interface": "eth0"}]})
+    assert routes[0].destination == canonical
+    assert len(canonical) <= _DESTINATION_WIDTH
+
+
+def test_a_zone_id_destination_is_malformed_in_every_parse_path(caplog):
+    zoned = _switch_node(
+        "n1", DEVICE_A, {"routes": [{"destination": "fe80::1%eth0", "interface": "eth0"}]}
+    )
+    plain = _switch_node(
+        "n2", DEVICE_B, {"routes": [{"destination": "10.0.0.0/24", "interface": "eth0"}]}
+    )
+    canvas = _canvas([zoned, plain])
+    with pytest.raises(L3IntentMalformed) as exc:
+        parse_l3_intent(canvas)
+    assert (exc.value.node_id, exc.value.message) == ("n1", ZONE_ID_REFUSAL)
+    with caplog.at_level("WARNING", logger="app.services.l3_intent"):
+        assert set(parse_l3_intent_tolerant(canvas)) == {DEVICE_B}
+    assert any("n1" in record.getMessage() for record in caplog.records)
+    _candidates, malformed = walk_l3_nodes(canvas)
+    assert [(node, device, exc.message) for node, device, exc in malformed] == [
+        ("n1", DEVICE_A, ZONE_ID_REFUSAL)
+    ]
 
 
 # --- S4: route_key includes virtual_router (JSON-packed, no separator ban) ---

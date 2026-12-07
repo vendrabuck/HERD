@@ -5,30 +5,47 @@ PostgreSQL refuses a NUL in a bound text value (SQLSTATE 22021), in a WHERE clau
 much as in a write; SQLite takes one, so these unit tests pin the refusal at the request
 parameter. `CLASSIFICATION` is the space: the walk over the app's routes
 (`herd_common.column_text.request_text_fields`) must find exactly these leaves, and each
-leaf classified as bound for a text or jsonb column must carry the refusal.
+leaf classified as bound for a text or jsonb column must carry the refusal. Every
+`String(n)` column of the models is named by a leaf written to it or exempt
+(`COLUMN_EXEMPTIONS`, issue #1803); the grant's two columns are written from fixed
+sets, whose longest member is held to the column.
 """
 
 import uuid
 
 import pytest
-from app.database import get_db
+from app.database import Base, get_db
 from app.main import app
+from app.models.grant import ResourceGrant
 from app.routers.grants import bearer_scheme, get_current_user_payload, require_admin
+from app.schemas.grant import VALID_PERMISSIONS, VALID_RESOURCE_TYPES
 from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.column_text import (
     COMPARED_WITH_TEXT,
     FIXED_SET,
     classification_problems,
+    column_coverage_problems,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from httpx import ASGITransport, AsyncClient
 
 _RESOURCE_TYPE = (FIXED_SET, "VALID_RESOURCE_TYPES, refused by the schema's validator")
 _PERMISSION = (FIXED_SET, "VALID_PERMISSIONS, refused by the schema's validator")
 CLASSIFICATION = {
-    "GrantCreateRequest.resource_type": _RESOURCE_TYPE,
-    "GrantCreateRequest.permission": _PERMISSION,
+    "GrantCreateRequest.resource_type": written_to(
+        ResourceGrant.resource_type,
+        kind=FIXED_SET,
+        held_to=max(map(len, VALID_RESOURCE_TYPES)),
+        note="VALID_RESOURCE_TYPES, refused by the schema's validator",
+    ),
+    "GrantCreateRequest.permission": written_to(
+        ResourceGrant.permission,
+        kind=FIXED_SET,
+        held_to=max(map(len, VALID_PERMISSIONS)),
+        note="VALID_PERMISSIONS, refused by the schema's validator",
+    ),
     "CheckRequest.resource_type": _RESOURCE_TYPE,
     "CheckRequest.permission": _PERMISSION,
     "BatchCheckRequest.resource_type": _RESOURCE_TYPE,
@@ -42,8 +59,16 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason.
+COLUMN_EXEMPTIONS: dict[str, str] = {}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 USER_ID = uuid.uuid4()

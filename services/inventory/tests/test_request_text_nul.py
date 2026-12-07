@@ -12,6 +12,7 @@ the two refusals.
 """
 
 import io
+import typing
 import uuid
 
 import pytest
@@ -21,12 +22,13 @@ from app.main import app
 from app.models.device import Device
 from app.models.device_config_version import DeviceConfigVersion
 from app.models.device_group import DeviceGroup
-from app.models.driver_package import DriverPackage
+from app.models.driver_package import VALID_CONNECTION_TYPES, DriverPackage
 from app.models.hypervisor import Hypervisor
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.schemas import column_bounds
 from app.services.driver_service import FILENAME_NUL_DETAIL
+from app.storage import FILE_NAME_MAX_BYTES
 from herd_common.column_text import (
     COMPARED_WITH_TEXT,
     FILE,
@@ -35,6 +37,7 @@ from herd_common.column_text import (
     OWN_RULE,
     THROUGH_A_DRIVER,
     classification_problems,
+    column_coverage_problems,
     column_length,
     nul_text_refusal,
     request_text_fields,
@@ -52,11 +55,23 @@ _FILE = (FILE, "its content is parsed by the import; its file name is never stor
 # storage_key) and used as a path. The walk sees one leaf per upload, so the upload is
 # classified by its name's rule: `_validate_filename` refuses a NUL with a 422
 # (INV-DRV-3). The content is the archive, stored as bytes.
-_DRIVER_FILE = (
-    OWN_RULE,
-    "file name: driver_packages.filename and storage_key, _validate_filename refuses a "
-    "NUL (INV-DRV-3) and the router one longer than its column in characters or than "
-    "the object store's file name in bytes (INV-DRV-25); content: the stored archive",
+_DRIVER_FILE = written_to(
+    DriverPackage.filename,
+    kind=OWN_RULE,
+    # The router refuses a file name of more UTF-8 bytes, so of more characters too.
+    held_to=FILE_NAME_MAX_BYTES,
+    note=(
+        "the file name, and as the last part of storage_key; _validate_filename refuses "
+        "a NUL (INV-DRV-3), and _bounded_filename one longer than its column in "
+        "characters or than the object store's file name in bytes (INV-DRV-25); "
+        "content: the stored archive"
+    ),
+)
+_CONNECTION_TYPE = written_to(
+    DriverPackage.connection_type,
+    kind=FIXED_SET,
+    held_to=max(map(len, VALID_CONNECTION_TYPES)),
+    note="VALID_CONNECTION_TYPES",
 )
 
 
@@ -113,10 +128,10 @@ CLASSIFICATION = {
     "DeviceConfigRestoreRequest.description": written_to(DeviceConfigVersion.description),
     "DriverUpdate.name": written_to(DriverPackage.name),
     "DriverUpdate.description": written_to(DriverPackage.description),
-    "DriverUpdate.connection_type": (FIXED_SET, "VALID_CONNECTION_TYPES"),
+    "DriverUpdate.connection_type": _CONNECTION_TYPE,
     "POST /drivers body name": written_to(DriverPackage.name),
     "POST /drivers body description": written_to(DriverPackage.description),
-    "POST /drivers body connection_type": (FIXED_SET, "VALID_CONNECTION_TYPES"),
+    "POST /drivers body connection_type": _CONNECTION_TYPE,
     "POST /drivers body file": _DRIVER_FILE,
     "PUT /drivers/{driver_id}/file body file": _DRIVER_FILE,
     "POST /devices/import body file": _FILE,
@@ -134,9 +149,45 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no leaf of the walk names, each with the reason (issue
+# #1803). This is inventory's one exemption table; `test_column_bounds.py` keeps none.
+_FROM_TOKEN = "the caller's username from the token, which auth holds to varchar(100)"
+COLUMN_EXEMPTIONS = {
+    "devices.created_by_name": _FROM_TOKEN,
+    "devices.modified_by_name": _FROM_TOKEN,
+    "device_config_versions.author_name": _FROM_TOKEN,
+    "device_config_apply_jobs.author_name": _FROM_TOKEN,
+    "driver_packages.uploaded_by": _FROM_TOKEN,
+    "device_config_apply_jobs.status": "a job status the service sets",
+    "device_config_versions.connection_type": (
+        "the device's driver's connection type, one of VALID_CONNECTION_TYPES"
+    ),
+    "device_templates.template_type": (
+        "written from TemplateCreate.template_type, a Literal, which the walk records no "
+        "leaf for: test_the_template_type_literal_fits_its_column holds its members"
+    ),
+    "driver_packages.sha256": "the archive's SHA-256 the service computes, 64 hex digits",
+    "driver_packages.storage_key": (
+        "the key the service builds from the file name, at most 70 characters longer "
+        "(test_the_file_name_bound_leaves_room_for_the_storage_key)"
+    ),
+}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     fields = request_text_fields(app, refusers=[column_bounds._refuse_nul])
     assert classification_problems(fields, CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
+
+
+def test_the_template_type_literal_fits_its_column():
+    from app.schemas.template import TemplateCreate
+
+    members = typing.get_args(TemplateCreate.model_fields["template_type"].annotation)
+    assert members and max(map(len, members)) <= column_length(DeviceTemplate.template_type)
 
 
 ADMIN = {"sub": "00000000-0000-0000-0000-000000000001", "username": "admin", "role": "admin"}

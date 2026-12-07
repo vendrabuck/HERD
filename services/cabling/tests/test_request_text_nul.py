@@ -31,6 +31,7 @@ from herd_common.column_text import (
     FILE,
     FIXED_SET,
     classification_problems,
+    column_coverage_problems,
     column_length,
     nul_text_refusal,
     request_text_fields,
@@ -90,8 +91,47 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason
+# (issue #1803). A canvas is a `CANVAS` leaf the walk does not enter: what a fork
+# writes from one is held by the check named in its reason.
+_FROM_TOKEN = "the caller's username from the token, which auth holds to varchar(100)"
+_ROUTE_FIELD = (
+    "read from a canvas node's data.l3, which l3_intent's parser holds to 64 "
+    "characters, refusing an IPv6 zone id in a destination (TOPO-L3-1, TOPO-SHAPE-11)"
+)
+COLUMN_EXEMPTIONS = {
+    "connections.created_by": _FROM_TOKEN,
+    "connections.modified_by": "written by no route today",
+    "topologies.owner_name": _FROM_TOKEN,
+    "topology_templates.owner_name": _FROM_TOKEN,
+    "topology_versions.author_name": _FROM_TOKEN,
+    "reservation_fork.status": "a fork status the service sets",
+    "fork_connections.layer": "L1, set by the wiring resolver",
+    "fork_connections.port_a": (
+        "a port of the physical connection a resolved path crosses, read from "
+        "connections.port_a or port_b, which ConnectionCreate holds to 255"
+    ),
+    "fork_connections.port_b": (
+        "a port of the physical connection a resolved path crosses, read from "
+        "connections.port_a or port_b, which ConnectionCreate holds to 255"
+    ),
+    "fork_connections.edge_key": (
+        "a canvas edge id, which canvas_shape holds to MAX_EDGE_ID_LENGTH (255) on "
+        "every canvas a request sends and on the parent canvas a fork copies (TOPO-SHAPE-1)"
+    ),
+    "fork_l3_routes.destination": _ROUTE_FIELD,
+    "fork_l3_routes.interface": _ROUTE_FIELD,
+    "fork_l3_routes.next_hop": _ROUTE_FIELD,
+    "fork_l3_routes.virtual_router": _ROUTE_FIELD,
+}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 ADMIN = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin"}

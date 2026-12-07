@@ -6,8 +6,11 @@ unit tests pin the refusal at the schema, and `test_request_text_nul_live_pg.py`
 to the database's own refusal. `CLASSIFICATION` is the space: the walk over the app's
 routes (`herd_common.column_text.request_text_fields`) must find exactly these leaves,
 and each leaf classified as bound for a text or jsonb column must carry the refusal.
+Every `String(n)` column of the models is named by a leaf written to it or exempt
+(`COLUMN_EXEMPTIONS`, issue #1803).
 """
 
+import typing
 import uuid
 
 import jwt
@@ -16,11 +19,15 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models import Secret
+from app.schemas.secret import SecretType
 from app.services.keyring import bootstrap_keyring
+from app.services.managed import MANAGING_SERVICES
 from herd_common.column_text import (
     ENCRYPTED_OR_HASHED,
     OWN_RULE,
     classification_problems,
+    column_coverage_problems,
+    column_length,
     nul_text_refusal,
     request_text_fields,
     written_to,
@@ -58,8 +65,30 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no leaf of the walk names, each with the reason (issue
+# #1803). Both are written from a `Literal` field, which the walk records no leaf for:
+# `test_each_literal_written_to_a_column_fits_it` holds its members to the column.
+COLUMN_EXEMPTIONS = {
+    "secrets.type": "written from SecretCreate's and SecretUpdate's type, a Literal",
+    "secrets.managed_by": "written from InternalSecretCreate.managed_by, a Literal",
+}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
+
+
+@pytest.mark.parametrize(
+    ("members", "column"),
+    [(typing.get_args(SecretType), Secret.type), (MANAGING_SERVICES, Secret.managed_by)],
+    ids=["type", "managed_by"],
+)
+def test_each_literal_written_to_a_column_fits_it(members, column):
+    assert max(map(len, members)) <= column_length(column)
 
 
 def _admin() -> dict:

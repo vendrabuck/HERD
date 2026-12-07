@@ -21,6 +21,7 @@ from herd_common.column_text import (
     FIXED_SET,
     FORWARDED_TEXT,
     classification_problems,
+    column_coverage_problems,
     nul_text_refusal,
     request_text_fields,
     written_to,
@@ -51,8 +52,24 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason
+# (issue #1803). A delivery row is built from a NATS event and the delivery's result.
+COLUMN_EXEMPTIONS = {
+    "webhook_deliveries.event_id": "the NATS event's id",
+    "webhook_deliveries.event_type": "the NATS event's name, one of the forwarded events",
+    "webhook_deliveries.status": "a delivery status the service sets",
+    "webhook_deliveries.last_error": (
+        "a fixed refusal text, or delivery_error_text: an HTTP status or an exception class name"
+    ),
+}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 def _auth(role: str = "admin") -> dict:

@@ -2087,16 +2087,22 @@ update routes of section 5, `POST /devices/internal`, and both importers.
   Enforced in: `services/inventory/app/schemas/column_bounds.py` (`JsonObject`, `refuse_non_finite`, `NON_FINITE_NUMBER_MESSAGE`); `services/inventory/app/schemas/template.py` (`FieldDefinition`) \
   Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_a_number_that_is_not_finite_in_a_json_field_is_refused`, `test_a_finite_number_in_a_json_field_passes`, `test_the_non_finite_scan_needs_no_recursion`, `test_a_section_field_default_that_is_not_finite_is_refused_on_its_own`, `test_the_route_answers_the_one_422_item_naming_the_field`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_values_past_a_bound_answer_422_on_the_interactive_routes`)
 - **INV-COL-4.** A unit check fails when a string, integer, or JSON field of the
-  schemas above, or a `String(n)` column of their tables, is neither bounded by these
-  rules nor named exempt with its reason: the bulk port index and count, the
-  template type (a three-value literal), and the device audit names, which come from
-  the caller's token. The check reads each string field's column from inventory's
-  request-text classification (`test_request_text_nul.py`, `written_to`), where the
-  column is named once; that classification's shared check holds every inventory
-  request string written to a `String(n)` column, these schemas' and every other
-  route's (driver packages, INV-DRV-25), to at most `n` (issue #1803). \
-  Enforced in: `services/inventory/tests/test_column_bounds.py` (`_EXEMPT_FIELDS`, `_EXEMPT_COLUMNS`, `_PRODUCT_BOUNDS`, `_written_fields`); `services/inventory/tests/test_request_text_nul.py` (`CLASSIFICATION`) \
-  Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_every_field_of_the_covered_schemas_is_in_the_table_or_exempt`, `test_every_string_column_of_the_covered_tables_is_bounded_or_exempt`, `test_the_tables_read_from_the_classification_cover_every_covered_schema`); `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`)
+  schemas above is neither bounded by these rules nor named exempt with its reason:
+  the bulk port index and count, and the template type (a three-value literal). The
+  check reads each string field's column from inventory's request-text
+  classification (`test_request_text_nul.py`, `written_to`), where the column is named
+  once. That classification's shared checks hold every inventory request string the
+  walk reads that a route writes to a `String(n)` column, these schemas' and the
+  driver package routes', to at most `n` (issue #1803), and name every `String(n)`
+  column of every inventory table as written by a classified leaf or exempt with its
+  reason in that file's `COLUMN_EXEMPTIONS` (the audit names, which come from the
+  caller's token, the template type, written from a literal whose members
+  `test_the_template_type_literal_fits_its_column` holds to the column, and the
+  columns the service sets itself). The uploaded driver file name is no `str` leaf the
+  walk reads a bound on: `_bounded_filename` holds it (INV-DRV-25), and the
+  classification carries that bound as `held_to`. \
+  Enforced in: `services/inventory/tests/test_column_bounds.py` (`_EXEMPT_FIELDS`, `_PRODUCT_BOUNDS`, `_written_fields`); `services/inventory/tests/test_request_text_nul.py` (`CLASSIFICATION`, `COLUMN_EXEMPTIONS`); `services/common/herd_common/column_text.py` (`classification_problems`, `column_coverage_problems`) \
+  Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_every_field_of_the_covered_schemas_is_in_the_table_or_exempt`, `test_the_tables_read_from_the_classification_cover_every_covered_schema`); `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_every_string_column_is_written_by_a_classified_leaf_or_exempt`, `test_the_template_type_literal_fits_its_column`)
 - **INV-COL-5.** An update body that sends an explicit null for a field whose column is
   NOT NULL answers 422 `<field> cannot be null; omit the field to leave it unchanged`
   naming the field, before any database or other service is asked, on every update

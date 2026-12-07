@@ -31,12 +31,15 @@ one 422 item located at the field, of type `text_holds_nul` with the message
 
 `request_text_fields(app)` walks every route's request bodies, query parameters, and
 path parameters, through every dependency, and returns each string leaf, with whether
-one of these refusals guards it and the length bound pydantic holds it to; each
+one of these refusals guards it and the length bound its metadata sets (which can
+differ from what pydantic enforces: `request_text_fields` lists where); each
 service's `test_request_text_nul.py` holds the classification of its leaves as data
 and fails, through `classification_problems`, on a leaf it does not list, on a leaf
 of a class that must refuse that no refusal guards, on a leaf classified as written to
 a text column that names no column (`written_to(Model.column)`), and on a leaf written
-to a `String(n)` column whose bound is missing or larger than `n`
+to a `String(n)` column whose bound is missing or larger than `n`; and, through
+`column_coverage_problems`, on a `String(n)` column of the service's models that no
+classified leaf is written to and that its exemption table does not name
 (docs/specs/CONVENTIONS.md, shared helpers). Those tests compare the body of a refused
 request with `nul_text_refusal(*loc)`.
 """
@@ -388,8 +391,27 @@ def request_text_fields(
     union holding it, sets (see `_metadata_max_length`); a bound on a container bounds
     the container, not its elements, and a length checked in a `field_validator`, a
     `model_validator`, a pattern, or the route's own code does not count. Where two
-    bounds apply, the one pydantic enforces counts: the last item of one `Annotated`,
-    and an outer `Annotated`'s over an inner one's.
+    bounds apply, the walk reads the last item of one `Annotated`, and an outer
+    `Annotated`'s over an inner one's.
+
+    What `max_length` cannot see (#1803), each pinned in `tests/test_column_text.py`:
+
+    - where an inner bound sits in a type with a validator of its own (`ColumnText`,
+      `column_text(n)`), pydantic enforces it and an outer one both, so the tighter
+      wins; where the walk reads the looser one (a reused alias with a looser outer
+      bound, a looser `Annotated` bound beside a tighter `Field()` default, a looser
+      bound on an optional around a bounded type), it reports more than pydantic lets
+      through, so the check can ask for a bound already held (no shape measured
+      reads tighter than pydantic enforces);
+    - a `PlainValidator` or a `WrapValidator` after the bound, and a `field_validator`
+      in wrap mode, can return the value without running the bound: the walk still
+      reads it, and pydantic takes a longer value;
+    - an `AfterValidator` that lengthens the value runs after the bound: the walk reads
+      the bound, and what is stored is longer.
+
+    A leaf that is no `str` (an `UploadFile`, an `EmailStr`) has no `max_length`;
+    written to a `String(n)` column it is held by `written_to(..., held_to=...)`, and
+    written only to `text` columns it needs none.
     Header and cookie parameters are not walked, nor a body a route reads by hand.
     The walk follows every dependency of a route (a `Depends()` function or class
     declaring query, path, or body parameters).
@@ -471,17 +493,31 @@ def column_length(column: Any) -> int | None:
     return length if isinstance(length, int) else None
 
 
-def written_to(*columns: Any, note: str = "", kind: str = TEXT_COLUMN) -> tuple[str, str, tuple]:
+def written_to(
+    *columns: Any, note: str = "", kind: str = TEXT_COLUMN, held_to: int | None = None
+) -> tuple:
     """The classification of a leaf a route writes to each of `columns` (model
     attributes, `Model.name`): `(kind, reason, columns)`, the reason naming each column
-    and then `note`. `classification_problems` reads each column's length from the
-    model, so a `String(n)` column asks the leaf for a `max_length` of at most `n`.
-    `kind` is `TEXT_COLUMN` unless the leaf's NUL is handled by a rule of its own
-    (`OWN_RULE`) or it is one of a fixed set (`FIXED_SET`)."""
+    and then `note`, and `held_to` after them when it is given. `classification_problems`
+    reads each column's length from the model, so a `String(n)` column asks the leaf
+    for a `max_length` of at most `n`. `kind` is `TEXT_COLUMN` unless the leaf's NUL is
+    handled by a rule of its own (`OWN_RULE`) or it is one of a fixed set (`FIXED_SET`).
+
+    `held_to` is, for an `OWN_RULE` or `FIXED_SET` leaf only, the most characters that
+    rule or set lets through, where the walk reads no bound (an `EmailStr`, a
+    validator, a set's longest member, an uploaded file's name): the check holds it to
+    the column in place of the walk's `max_length`. Read it from the rule or the set
+    itself (`max(map(len, MEMBERS))`), never retype it, and pin the rule's bound where
+    the rule lives."""
     if not columns:
         raise TypeError("written_to takes at least one column")
+    if held_to is not None and kind not in (OWN_RULE, FIXED_SET):
+        raise TypeError(f"held_to is for a {OWN_RULE!r} or {FIXED_SET!r} leaf, not {kind!r}")
     names = ", ".join(_column_name(column) for column in columns)
-    return (kind, f"{names}; {note}" if note else names, tuple(columns))
+    reason = f"{names}; {note}" if note else names
+    if held_to is None:
+        return (kind, reason, tuple(columns))
+    return (kind, reason, tuple(columns), held_to)
 
 
 _CLASS_LIST = "the classes are " + ", ".join(repr(name) for name in sorted(CLASSES))
@@ -506,20 +542,33 @@ _TO_BOUND = (
 )
 
 
-def _bound_problem(key: str, field: TextField, columns: tuple) -> str | None:
+def _bound_problem(
+    key: str, field: TextField, columns: tuple, held_to: int | None = None
+) -> str | None:
     """The problem with `field`'s length bound against the `columns` it is written to,
-    or None: a leaf that is no `str` cannot carry one the walk reads, and a `str` leaf
-    needs a `max_length` no larger than the shortest `String(n)` among them."""
-    if field.kind != "str":
-        return (
-            f"no length bound the walk can read guards {key}, a leaf of kind "
-            f"{field.kind!r} written to {', '.join(_column_name(c) for c in columns)}"
-        )
+    or None. Only `String(n)` columns ask for a bound: a leaf written only to text
+    columns has none to meet, whatever its kind. Against a `String(n)`, a `str` leaf
+    needs a `max_length` no larger than the shortest `n` among them, and a leaf of any
+    other kind is a problem, since it carries no bound the walk can read. A `held_to`
+    (see `written_to`) stands for the leaf's bound in place of what the walk reads."""
     lengths = [(column_length(c), c) for c in columns if column_length(c) is not None]
     if not lengths:
+        # Only text columns: no length to hold the leaf to, whatever its kind.
         return None
     length, column = min(lengths, key=lambda pair: pair[0])
     where = f"{_column_name(column)} varchar({length})"
+    if held_to is not None:
+        if held_to > length:
+            return (
+                f"{key} is held to {held_to} characters by its own rule or set, written to "
+                f"{where}: hold it to {length}"
+            )
+        return None
+    if field.kind != "str":
+        return (
+            f"no length bound the walk can read guards {key}, a leaf of kind "
+            f"{field.kind!r} written to {where}"
+        )
     if field.max_length is None:
         return (
             f"no length bound guards {key}, written to {where}: give it "
@@ -540,13 +589,14 @@ def classification_problems(
     one line per problem, sorted; empty when nothing is.
 
     `classification` maps each leaf's key to `(class, reason)`, or to `(class, reason,
-    columns)` (as `written_to` builds it) for a leaf a route writes to those columns:
+    columns)` or `(class, reason, columns, held_to)` (as `written_to` builds them) for
+    a leaf a route writes to those columns:
     the class is one of `CLASSES`, and the reason says where the value goes (the
     column, or why it needs no refusal). A leaf with no entry, an entry with no leaf,
     an unknown class, an empty reason, a leaf of a `MUST_REFUSE` class that no refusal
     guards, a `TEXT_COLUMN` leaf that names no column, and a leaf written to a
-    `String(n)` column whose `max_length` is missing or larger than `n` are each a
-    problem that names the key (#1803).
+    `String(n)` column whose bound (its `held_to`, else its `max_length`) is missing
+    or larger than `n` are each a problem that names the key (#1803).
     """
     problems: list[str] = []
     for key, field in fields.items():
@@ -555,6 +605,7 @@ def classification_problems(
             continue
         kind, reason, *rest = classification[key]
         columns: tuple = rest[0] if rest else ()
+        held_to: int | None = rest[1] if len(rest) > 1 else None
         if kind not in CLASSES:
             problems.append(f"unknown class {kind!r}: {key}: {_CLASS_LIST}")
             continue
@@ -570,10 +621,81 @@ def classification_problems(
                 f"no column named for {key}, classified {kind!r} ({reason}): {_TO_NAME_COLUMNS}"
             )
         if columns:
-            bound = _bound_problem(key, field, columns)
+            bound = _bound_problem(key, field, columns, held_to)
             if bound is not None:
                 problems.append(bound)
     for key in classification:
         if key not in fields:
             problems.append(f"classified but not found: {key}")
+    return sorted(problems)
+
+
+def _string_columns(metadata: Any) -> dict[str, Any]:
+    """Every `String(n)` (`varchar(n)`) column of `metadata`'s tables, by
+    `table.column`. An `Enum` column is a `String` to SQLAlchemy, but its values are
+    the enum's members, held by the request's enum type, so it is left out; so is a
+    `String()` with no length, which is `text`."""
+    from sqlalchemy import Enum, String
+
+    found = {}
+    for table in metadata.tables.values():
+        for column in table.columns:
+            if isinstance(column.type, Enum) or not isinstance(column.type, String):
+                continue
+            if column_length(column) is not None:
+                found[f"{table.name}.{column.name}"] = column
+    return found
+
+
+_TO_COVER = (
+    "classify each request string a route writes to it as written_to(<Model>.<column>, "
+    "...) in CLASSIFICATION, or, when no request string reaches it, add it to "
+    "COLUMN_EXEMPTIONS in the service's tests/test_request_text_nul.py with the reason "
+    "(set by the server, a hash, a name from the caller's token, an id)"
+)
+
+
+def column_coverage_problems(
+    metadata: Any, classification: Mapping[str, tuple], exemptions: Mapping[str, str]
+) -> list[str]:
+    """What is wrong between a service's `String(n)` columns and its classification,
+    one line per problem, sorted; empty when nothing is (#1803).
+
+    `metadata` is the service's model metadata (`Base.metadata`, with every model
+    imported), `classification` its `CLASSIFICATION`, and `exemptions` maps
+    `table.column` to the reason no request string reaches that column. Every
+    `String(n)` column must be named by at least one `written_to` entry or be exempt,
+    not both; an exemption must name a `String(n)` column of `metadata` and give a
+    reason. Each problem names the column and says what to edit.
+
+    What it catches: a leaf whose classification names the wrong column, or calls a
+    written leaf compared, forwarded, its own rule, or a fixed set, when that leaf is
+    the only one the classification names for its real column; that column is then
+    named by none. What it cannot catch: the same mistake on a leaf whose column
+    another entry names too, and a value a route derives from a request string (the
+    exemption's reason has to say so).
+    """
+    columns = _string_columns(metadata)
+    named: dict[str, list[str]] = {}
+    for key, entry in classification.items():
+        for column in entry[2] if len(entry) > 2 else ():
+            named.setdefault(_column_name(column), []).append(key)
+    problems: list[str] = []
+    for name, column in columns.items():
+        where = f"{name} varchar({column_length(column)})"
+        if name in named and name in exemptions:
+            problems.append(
+                f"{where} is exempt but written_to by {', '.join(sorted(named[name]))}: "
+                "remove it from COLUMN_EXEMPTIONS"
+            )
+        elif name not in named and name not in exemptions:
+            problems.append(f"no request string is classified as written to {where}: {_TO_COVER}")
+    for name, reason in exemptions.items():
+        if name not in columns:
+            problems.append(
+                f"exempt but no String(n) column of the models: {name}: remove it from "
+                "COLUMN_EXEMPTIONS"
+            )
+        elif not reason.strip():
+            problems.append(f"exempt with no reason: {name}")
     return sorted(problems)

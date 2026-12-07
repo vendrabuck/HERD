@@ -17,6 +17,7 @@ import uuid
 
 import jwt
 import pytest
+from app.database import Base
 from app.main import app
 from app.models.execution_run import ExecutionRun
 from app.schemas.execution import ManualExecuteRequest
@@ -27,6 +28,7 @@ from herd_common.column_text import (
     NOT_STORED,
     THROUGH_A_DRIVER,
     classification_problems,
+    column_coverage_problems,
     column_length,
     nul_text_refusal,
     request_text_fields,
@@ -70,8 +72,46 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason
+# (issue #1803).
+_STATUS = "a status the service sets"
+_PORT_FROM_CANVAS = (
+    "a port name of the reservation's fork wiring, sent by cabling and reservations, "
+    "never by a request to this service; cabling holds a port name to 255 "
+    "characters, so a long one can pass this varchar(128): a value derived from "
+    "another service's request string, which the walk cannot see"
+)
+COLUMN_EXEMPTIONS = {
+    "device_health_status.last_status": _STATUS,
+    "device_health_status.poll_tier": "the poll tier the scheduler assigns",
+    "driver_cache.local_path": "a path the service builds under its own cache directory",
+    "driver_cache.sha256": "the archive's SHA-256 as inventory reports it, 64 hex digits",
+    "dynamic_instances.instance_ref": "the handle a hypervisor driver's create returns",
+    "dynamic_instances.status": _STATUS,
+    "execution_command_log.exit_status": "a driver's exit status, cut to 20 characters",
+    "execution_runs.dedupe_key": "the NATS event's dedupe key (event_dedupe_key)",
+    "execution_runs.driver_sha256": "the driver archive's SHA-256, 64 hex digits",
+    "execution_runs.status": _STATUS,
+    "l1_connection_assignments.intended": _STATUS,
+    "l1_connection_assignments.status": _STATUS,
+    "l1_connection_assignments.port_a": _PORT_FROM_CANVAS,
+    "l1_connection_assignments.port_b": _PORT_FROM_CANVAS,
+    "l2_port_assignments.intended": _STATUS,
+    "l2_port_assignments.status": _STATUS,
+    "l2_port_assignments.port": _PORT_FROM_CANVAS,
+    "outbox.subject": "a NATS subject the service names in its own code",
+    "route_assignments.intended": _STATUS,
+    "route_assignments.status": _STATUS,
+    "vlan_assignments.status": _STATUS,
+}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 def _admin() -> dict:

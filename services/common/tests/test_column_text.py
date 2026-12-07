@@ -28,6 +28,7 @@ from herd_common.column_text import (
     ColumnText,
     TextField,
     classification_problems,
+    column_coverage_problems,
     column_length,
     column_text,
     nul_text_refusal,
@@ -45,8 +46,10 @@ from pydantic import (
     PlainValidator,
     StringConstraints,
     ValidationError,
+    WrapValidator,
+    field_validator,
 )
-from sqlalchemy import Integer, String, Text
+from sqlalchemy import Enum, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 REFUSED_TEXT = ["\x00", "a\x00", "\x00a", "a\x00b"]
@@ -818,6 +821,9 @@ def test_a_complete_honest_classification_has_no_problems():
         "A.mode": _field("A.mode", False),
         "A.canvas": _field("A.canvas", False),
         "A.data": _field("A.data", False),
+        "A.upload": _field("A.upload", False, kind="other"),
+        "A.email": _field("A.email", False, kind="other"),
+        "A.member": _field("A.member", False),
     }
     classification = {
         "A.name": written_to(_Row.name),
@@ -831,6 +837,11 @@ def test_a_complete_honest_classification_has_no_problems():
         "A.mode": (FIXED_SET, "MODES"),
         "A.canvas": (CANVAS, "canvas check"),
         "A.data": (JSON_COLUMN, "a.data"),
+        # A leaf the walk reads no bound on: written only to a text column it needs
+        # none; written to a varchar(n) one, its own rule's or set's bound stands in.
+        "A.upload": written_to(_Row.notes, kind=OWN_RULE),
+        "A.email": written_to(_Row.label, kind=OWN_RULE, held_to=20),
+        "A.member": written_to(_Row.name, kind=FIXED_SET, held_to=10),
     }
     assert classification_problems(fields, classification) == []
 
@@ -843,6 +854,14 @@ def test_written_to_names_each_column_and_reads_its_length_from_the_model():
         (_Row.label, _Row.notes),
     )
     assert written_to(_Row.name, kind=OWN_RULE)[0] == OWN_RULE
+    assert written_to(_Row.name, kind=FIXED_SET, held_to=4) == (
+        FIXED_SET,
+        "rows.name",
+        (_Row.name,),
+        4,
+    )
+    with pytest.raises(TypeError, match="held_to is for a 'own rule' or 'fixed set' leaf"):
+        written_to(_Row.name, held_to=4)
     assert [column_length(c) for c in (_Row.name, _Row.label, _Row.notes)] == [10, 20, None]
     assert column_length(_Row.__table__.c.name) == 10
     with pytest.raises(TypeError):
@@ -881,6 +900,7 @@ def test_every_kind_of_problem_names_the_key():
         "A.loose_of_two": _field("A.loose_of_two", True, 20),
         "A.own": _field("A.own", False),
         "A.upload": _field("A.upload", False, kind="other"),
+        "A.held": _field("A.held", False, 5),
     }
     classification = {
         "A.name": written_to(_Row.name),
@@ -894,9 +914,12 @@ def test_every_kind_of_problem_names_the_key():
         "A.loose": written_to(_Row.name),
         "A.loose_of_two": written_to(_Row.label, _Row.name),
         "A.own": written_to(_Row.label, kind=OWN_RULE),
-        "A.upload": written_to(_Row.notes, kind=OWN_RULE),
+        "A.upload": written_to(_Row.label, kind=OWN_RULE),
+        "A.held": written_to(_Row.label, kind=OWN_RULE, held_to=21),
     }
     assert classification_problems(fields, classification) == [
+        "A.held is held to 21 characters by its own rule or set, written to rows.label "
+        "varchar(20): hold it to 20",
         "A.loose takes 11 characters, written to rows.name varchar(10): lower its max_length to 10",
         "A.loose_of_two takes 20 characters, written to rows.name varchar(10): lower its "
         "max_length to 10",
@@ -913,7 +936,7 @@ def test_every_kind_of_problem_names_the_key():
         "no length bound guards A.unbounded, written to rows.name varchar(10): give it "
         f"max_length=10 ({_TO_BOUND})",
         "no length bound the walk can read guards A.upload, a leaf of kind 'other' written "
-        "to rows.notes",
+        "to rows.label varchar(20)",
         "no reason given: A.blank",
         "unclassified: A.new (POST /x): add it to CLASSIFICATION in the service's "
         "tests/test_request_text_nul.py as (class, reason), or written_to(Model.column, "
@@ -936,3 +959,176 @@ def test_a_bound_on_either_side_of_the_column_length(max_length, problem):
 def test_a_text_column_asks_for_no_length_bound():
     fields = {"A.notes": _field("A.notes", True)}
     assert classification_problems(fields, {"A.notes": written_to(_Row.notes)}) == []
+
+
+@pytest.mark.parametrize(
+    ("held_to", "walk", "problem"),
+    [(11, None, True), (10, None, False), (9, None, False), (10, 50, False), (11, 5, True)],
+    ids=["one-over", "equal", "one-under", "stands-for-a-looser-walk", "over-a-tighter-walk"],
+)
+def test_held_to_stands_for_the_leaf_s_bound_on_either_side_of_the_column(held_to, walk, problem):
+    fields = {"A.member": _field("A.member", False, walk)}
+    entry = written_to(_Row.name, kind=FIXED_SET, held_to=held_to)
+    found = classification_problems(fields, {"A.member": entry})
+    assert bool(found) is problem, found
+
+
+def test_a_leaf_of_any_kind_written_only_to_text_columns_asks_for_no_bound():
+    fields = {"A.upload": _field("A.upload", False, kind="other")}
+    entry = written_to(_Row.notes, kind=OWN_RULE)
+    assert classification_problems(fields, {"A.upload": entry}) == []
+
+
+# The column coverage check (#1803) -------------------------------------------------------
+
+
+class _CoverBase(DeclarativeBase):
+    pass
+
+
+class _Mode(enum.Enum):
+    ON = "on"
+
+
+class _Covered(_CoverBase):
+    __tablename__ = "covered"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    named: Mapped[str] = mapped_column(String(10))
+    named_twice: Mapped[str] = mapped_column(String(10))
+    exempt: Mapped[str] = mapped_column(String(64))
+    both: Mapped[str] = mapped_column(String(20))
+    neither: Mapped[str] = mapped_column(String(30))
+    notes: Mapped[str] = mapped_column(Text)
+    unsized: Mapped[str] = mapped_column(String())
+    mode: Mapped[_Mode] = mapped_column(Enum(_Mode))
+
+
+_COVERING = {
+    "A.named": written_to(_Covered.named),
+    "A.first": written_to(_Covered.named_twice),
+    "A.second": written_to(_Covered.named_twice, _Covered.notes),
+    "A.both": written_to(_Covered.both, kind=OWN_RULE),
+    "A.filter": (COMPARED_WITH_TEXT, "covered.neither"),
+}
+
+
+def test_every_string_column_named_or_exempt_has_no_problems():
+    classification = {**_COVERING, "A.neither": written_to(_Covered.neither)}
+    exemptions = {"covered.exempt": "a hash the service computes"}
+    assert column_coverage_problems(_CoverBase.metadata, classification, exemptions) == []
+
+
+_TO_COVER = (
+    "classify each request string a route writes to it as written_to(<Model>.<column>, "
+    "...) in CLASSIFICATION, or, when no request string reaches it, add it to "
+    "COLUMN_EXEMPTIONS in the service's tests/test_request_text_nul.py with the reason "
+    "(set by the server, a hash, a name from the caller's token, an id)"
+)
+
+
+def test_every_kind_of_coverage_problem_names_the_column():
+    exemptions = {
+        "covered.exempt": " ",
+        "covered.both": "set by the server",
+        "covered.notes": "a text column",
+        "covered.gone": "a column that was dropped",
+    }
+    assert column_coverage_problems(_CoverBase.metadata, _COVERING, exemptions) == [
+        "covered.both varchar(20) is exempt but written_to by A.both: remove it from "
+        "COLUMN_EXEMPTIONS",
+        "exempt but no String(n) column of the models: covered.gone: remove it from "
+        "COLUMN_EXEMPTIONS",
+        "exempt but no String(n) column of the models: covered.notes: remove it from "
+        "COLUMN_EXEMPTIONS",
+        "exempt with no reason: covered.exempt",
+        "no request string is classified as written to covered.neither varchar(30): " + _TO_COVER,
+    ]
+
+
+def test_a_leaf_classified_away_from_its_only_column_leaves_the_column_named_by_none():
+    """The reviewer's experiment on cabling's ConnectionCreate.connection_type, in
+    small: the leaf pointed at a text column, or called compared, leaves its real
+    varchar column named by no entry."""
+    exemptions = {"covered.exempt": "a hash", "covered.neither": "set by the server"}
+    assert column_coverage_problems(_CoverBase.metadata, _COVERING, exemptions) == []
+    for wrong in (written_to(_Covered.notes), (COMPARED_WITH_TEXT, "covered.named")):
+        found = column_coverage_problems(
+            _CoverBase.metadata, {**_COVERING, "A.named": wrong}, exemptions
+        )
+        assert found == [
+            "no request string is classified as written to covered.named varchar(10): " + _TO_COVER
+        ]
+
+
+# What the walk's max_length cannot see (#1803) --------------------------------------------
+
+
+def _walked(model: type[BaseModel]) -> dict[str, TextField]:
+    def m(body):  # noqa: ANN001, ANN202
+        return {}
+
+    # The module defers its annotations, so the model is set as an object.
+    m.__annotations__ = {"body": model}
+    app = FastAPI()
+    app.post("/m")(m)
+    return request_text_fields(app)
+
+
+def _longest_taken(model: type[BaseModel], field: str, base: dict | None = None) -> int:
+    longest = -1
+    for n in range(0, 80):
+        try:
+            model(**{**(base or {}), field: "x" * n})
+        except ValidationError:
+            break
+        longest = n
+    return longest
+
+
+# A bound inside a type that also holds a validator is applied by that type; one
+# outside it applies too, so pydantic enforces the tighter of the two.
+_Bounded5 = Annotated[str, Field(max_length=5), AfterValidator(refuse_nul)]
+
+
+class _Looser(BaseModel):
+    alias: Annotated[_Bounded5, Field(max_length=50)] = "x"
+    default: Annotated[ColumnText, Field(max_length=40)] = Field(default="x", max_length=4)
+    optional: Annotated[Optional[column_text(5)], Field(max_length=30)] = None  # noqa: UP045
+
+
+def test_the_walk_reads_a_looser_bound_than_pydantic_enforces_where_two_apply():
+    """Pydantic enforces both bounds; the walk reads the outer or later one. The
+    reading is looser, so the check can only ask for a bound already held."""
+    fields = _walked(_Looser)
+    assert [fields[f"_Looser.{n}"].max_length for n in ("alias", "default", "optional")] == [
+        50,
+        40,
+        30,
+    ]
+    assert [_longest_taken(_Looser, n) for n in ("alias", "default", "optional")] == [5, 4, 5]
+
+
+class _Skipped(BaseModel):
+    plain: Annotated[str, Field(max_length=5), PlainValidator(lambda v: v)] = "x"
+    wrap: Annotated[str, Field(max_length=5), WrapValidator(lambda v, handler: v)] = "x"
+    wrapped: Annotated[str, Field(max_length=5)] = "x"
+
+    @field_validator("wrapped", mode="wrap")
+    @classmethod
+    def _skip(cls, value: Any, handler: Any) -> Any:
+        return value
+
+
+def test_the_walk_reads_a_bound_a_later_plain_or_wrap_validator_never_runs():
+    fields = _walked(_Skipped)
+    assert [fields[f"_Skipped.{n}"].max_length for n in ("plain", "wrap", "wrapped")] == [5, 5, 5]
+    assert [_longest_taken(_Skipped, n) for n in ("plain", "wrap", "wrapped")] == [79, 79, 79]
+
+
+class _Lengthened(BaseModel):
+    padded: Annotated[str, Field(max_length=5), AfterValidator(lambda v: v + "!!!!")] = "x"
+
+
+def test_the_walk_reads_the_bound_before_an_after_validator_that_lengthens_the_value():
+    assert _walked(_Lengthened)["_Lengthened.padded"].max_length == 5
+    assert len(_Lengthened(padded="x" * 5).padded) == 9
