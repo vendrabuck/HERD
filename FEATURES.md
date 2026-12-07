@@ -534,9 +534,19 @@ one per area; all ten areas are written.
   (Issue #620.)
 - **Structured JSON logging** (Shipped): every backend service except config emits
   JSON logs with request middleware and business-event logging; per-service log level
-  configurable. The config service logs plain text through the Python standard library
+  configurable (`LOG_LEVEL`, default INFO). The middleware writes one access line per
+  request with its method, path, status code, and duration, never a header or a body
+  (OPS-LOG-7); business events include sign-ins, device creates, updates, and
+  deletes, user group and membership changes, and reservation lifecycle steps. The
+  config service logs plain text through the Python standard library
   with no handler of its own, so only its WARNING and higher lines reach the container
   log.
+- **Paginated lists** (Shipped): list endpoints return one page of rows with the
+  total count. Most take a `limit` from 1 to 500, default 50; the notifications list
+  and the purpose review queue cap it at 200, and cabling's internal active-fork list
+  takes up to 1,000, default 200. The frontend's pagination bar is hidden when a list is empty,
+  and when every row fits on one page of a table that offers no rows-per-page
+  selector.
 - **Version and build visibility** (Shipped): the login page and the app header show
   the running version, and an admin-only About page lists the version, build, and
   build date of the frontend and of every backend service, read live from each
