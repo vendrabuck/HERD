@@ -56,11 +56,15 @@ checked against the merged code or the specification on main, not against this r
   pull requests".
 - Issue #1814 made the terminal teardown's three parks leave the row held
   (`claimed_until` set to the park's time plus one row's claim budget, an L3 pin's
-  sized for its routes) for the removal the teardown then drives, so the retry tick no
+  sized for its routes) for the removal the teardown then drives, and hold an L2 row
+  owing a lost join's removal the same way; the teardown clears each hold it wrote,
+  where the stamp is still its own, when it ends for any reason. So the retry tick no
   longer drives that removal at the same time. The teardown still takes no claim
-  through `WiringRowClaims`, and it still parks an L3 pin a retry pass holds, clearing
-  that claim, so "Checks the claim" in the Teardown row of "What the reconcile does to
-  a FAILED row today" is still "no". The reconcile's stale parks are unchanged.
+  through `WiringRowClaims`, and it still parks an L3 pin a retry pass holds for a
+  build, clearing that claim, so "Checks the claim" in the Teardown row of "What the
+  reconcile does to a FAILED row today" is still "no". The reconcile's stale parks are
+  unchanged; their park-then-tick window on a reservation that is not frozen is listed
+  in section 13 of the wiring specification.
 
 Line-number citations in the body are as of `821eed1c`.
 

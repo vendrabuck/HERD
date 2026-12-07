@@ -298,15 +298,19 @@ def teardown_park_stamp(
     tick could drive the same removal at the same time. So the park keeps the row
     held: it answers now plus `budget` when the row is unclaimed (`current` null or
     not after `now`, the `unclaimed` predicate). The teardown's release, or its
-    key-based failure write, clears the stamp as every such write does (WIRE-CLAIM-2),
-    and a teardown that stops before either leaves a stamp that expires by itself,
-    after which the tick drives the row.
+    key-based failure write, clears the stamp as every such write does (WIRE-CLAIM-2).
 
     A row another pass holds a live claim on (`current` after `now`) answers None: the
     park clears that claim, as every park did before #1814. Of the teardown's parks only
     the L3 one can meet such a row (the L1 and L2 parks run inside `write_guard` with
-    an empty ledger, which admits only an unclaimed row), and this keeps main's
-    handling of a held pin (WIRE-TEARDOWN-6, section 13 of the wiring specification).
+    an empty ledger, which admits only an unclaimed row), and only on a pin still
+    intended ACTIVE, which only a retry pass's claim holds (the L3 park leaves a pin
+    already intended RELEASED as it is); this keeps main's handling of a pin a retry
+    pass holds (WIRE-TEARDOWN-6, section 13 of the wiring specification).
+
+    The teardown that wrote a hold also clears it when it ends, whether it returned or
+    raised (`TeardownHolds`), so a hold outlives its teardown only when the process
+    died first.
 
     SQLite drops the time zone a Postgres `timestamptz` keeps; both are UTC here.
     """
@@ -317,6 +321,68 @@ def teardown_park_stamp(
         if current > now:
             return None
     return now + budget
+
+
+class TeardownHolds:
+    """The holds one terminal teardown pass wrote, so the pass can clear them (#1814).
+
+    The teardown's parks (`park_stale_l1_build`, `park_stale_l2_build`,
+    `park_stale_route_build`, given this ledger as `hold`) leave each row they park
+    held (`teardown_park_stamp`) and `record` the row and the exact stamp after their
+    commit. The removal the teardown then drives clears the stamp when it records its
+    outcome, but a pass that ends early (an upstream read that raises and nacks the
+    message, a cancellation) records no outcome for the rows it had not reached yet,
+    and a release that matched nothing (another writer re-pointed the row) clears
+    nothing. `clear` is run when the pass ends for any reason, success included: each
+    recorded row whose `claimed_until` is still exactly the stamp this pass wrote is
+    set back to null, by one compare-and-swap UPDATE per row, so a stamp a later claim
+    wrote after this pass's hold was cleared or had expired is left as it is. A row
+    the pass no longer holds is never touched.
+    """
+
+    def __init__(self) -> None:
+        self.held: list[tuple[type, uuid.UUID, datetime]] = []
+
+    def record(self, model, row_id: uuid.UUID, stamp: datetime) -> None:
+        """Remember a hold a park of this pass committed on `row_id`."""
+        self.held.append((model, row_id, stamp))
+
+    async def clear(self, get_db_session) -> int:
+        """Set each recorded row's `claimed_until` back to null where it is still this
+        pass's stamp; answer how many rows were cleared.
+
+        Never raises an Exception: the pass is ending, often with an exception of its
+        own that must not be replaced, and a hold this cannot clear still expires by
+        time. A failure is logged once, with the action `teardown_hold_clear_failed`
+        and the class name only. A cancellation of the clear itself propagates.
+        """
+        if not self.held:
+            return 0
+        cleared = 0
+        try:
+            async with get_db_session() as db:
+                for model, row_id, stamp in self.held:
+                    result = await db.execute(
+                        update(model)
+                        .where(model.id == row_id, model.claimed_until == stamp)
+                        .values(claimed_until=None)
+                        .execution_options(synchronize_session=False)
+                    )
+                    cleared += result.rowcount or 0
+                await db.commit()
+        except Exception as exc:
+            logger.error(
+                "terminal teardown: could not clear the holds its parks wrote on %d wiring "
+                "rows (%s); each expires by time (issue #1814)",
+                len(self.held),
+                type(exc).__name__,
+                extra={
+                    "action": "teardown_hold_clear_failed",
+                    "error_class": type(exc).__name__,
+                },
+            )
+            return 0
+        return cleared
 
 
 def direction_admits(model, intended: str):

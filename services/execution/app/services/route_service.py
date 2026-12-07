@@ -22,6 +22,7 @@ from app.models.route_assignment import RouteAssignment
 from app.services._uuid_utils import as_uuid as _as_uuid
 from app.services.l1_assignment_service import get_wiring_state
 from app.services.wiring_claim import (
+    TeardownHolds,
     WiringRowClaims,
     claim_write_clauses,
     direction_guarded_values,
@@ -836,7 +837,7 @@ async def park_stale_route_build(
     assignment_id: uuid.UUID,
     reason: str,
     *,
-    hold: bool = False,
+    hold: TeardownHolds | None = None,
 ) -> RouteAssignment | None:
     """Flip a FAILED intended-ACTIVE route pin to intended RELEASED: its intent is gone.
 
@@ -851,33 +852,53 @@ async def park_stale_route_build(
 
     `hold` (issue #1814) is passed only by the terminal teardown, which deprovisions the
     pin's routes itself right after this park, with no claim. The row is then read
-    under its lock (nothing on SQLite) and, when no other pass holds a live claim on
-    it, left held for the deprovision's drive (`claimed_until` now plus
-    `wiring_claim.l3_pin_claim_budget` of its recorded routes, the budget a retry's
-    claim of that deprovision takes, `wiring_claim.teardown_park_stamp`), so neither
-    the retry tick's due select nor a claim takes it while the teardown drives it. A pin
-    another pass holds keeps main's handling: its claim is cleared (WIRE-TEARDOWN-6).
-    The teardown's release or failure write clears the stamp. Every other caller hands
-    the row to the release channels and drops the claim (issue #817).
+    under its lock (nothing on SQLite), and the answer is the parked row or None:
+
+      - a pin that is gone, no longer FAILED, or no longer intended ACTIVE (another
+        teardown of the same reservation parked it first and may hold it, or another
+        writer moved it into the release direction) is left as it is and None is
+        answered, so this teardown does not deprovision it: that is the other
+        teardown's work, or release-direction work for the retry channels;
+      - a pin still intended ACTIVE that no pass holds is parked and left held for the
+        deprovision's drive (`claimed_until` now plus `wiring_claim.l3_pin_claim_budget`
+        of its recorded routes, the budget a retry's claim of that deprovision takes,
+        `wiring_claim.teardown_park_stamp`), so neither the retry tick's due select nor
+        a claim takes it while the teardown drives it; the stamp is recorded in `hold`
+        after the commit;
+      - a pin still intended ACTIVE under a live claim is one a retry pass holds for a
+        build (a teardown's hold is only ever on a pin it parked intended RELEASED). It
+        keeps main's handling: it is parked with that claim cleared and no hold written,
+        so the holder's partial-failure write still lands (WIRE-CLAIM-8,
+        WIRE-TEARDOWN-6).
+
+    The teardown's release or failure write clears the stamp, and so does the teardown's
+    `TeardownHolds.clear` when it ends before either. Every other caller hands the row to
+    the release channels and drops the claim (issue #817).
     """
     stmt = select(RouteAssignment).where(RouteAssignment.id == assignment_id)
-    if hold:
+    if hold is not None:
         # Locked, so a claim cannot land between the stamp's read and this write: the
         # claim waits, then finds the row held.
         stmt = stmt.with_for_update()
     result = await db.execute(stmt)
     row = result.scalar_one_or_none()
+    if hold is not None and (row is None or row.status != "FAILED" or row.intended != "ACTIVE"):
+        await db.rollback()
+        return None
     if row is None or row.status != "FAILED":
         return row
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    row.claimed_until = (
+    stamp = (
         teardown_park_stamp(row.claimed_until, l3_pin_claim_budget(len(row.routes or [])))
-        if hold
+        if hold is not None
         else None
     )
+    row.claimed_until = stamp
     await db.commit()
+    if hold is not None and stamp is not None:
+        hold.record(RouteAssignment, row.id, stamp)
     logger.warning(
         "Build intent gone for L3 route pin %s (switch %s, reservation %s); "
         "parked FAILED intended RELEASED for the release-direction channels",

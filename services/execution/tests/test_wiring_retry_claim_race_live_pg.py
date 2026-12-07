@@ -2180,26 +2180,30 @@ async def test_a_redrive_that_read_the_row_before_the_others_claim_loses_in_the_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry", ["tick", "manual"])
-@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+@pytest.mark.parametrize("case", ["l1", "l2", "l3", "l2_owed"])
 async def test_a_retry_inside_the_teardowns_removal_of_a_row_it_parked_drives_nothing(
-    session_factory, layer, retry
+    session_factory, case, retry
 ):
     """Issue #1814, staged with events on a used ledger. A frozen reservation's FAILED
     intended-ACTIVE row is parked by the real terminal teardown (intended RELEASED,
     attempts 0, the shape the retry channels drive on a frozen reservation), and the
-    teardown then drives its removal with no claim. The removal's driver call is held
-    by the gated stub while a whole retry runs: the scoped tick finds nothing due, or the
-    manual retry reports the row `in_progress`, because the park left the row held.
-    The removal is driven exactly once and the row ends RELEASED with no claim. Before
-    #1814 the park cleared the claim and the retry drove the same removal a second
-    time. The other frozen reservation's rows, and every other foreign row, are
-    unchanged.
+    teardown then drives its removal with no claim. The `l2_owed` case is an L2 row
+    that owes a lost join's removal (FAILED intended RELEASED already, attempts 0), which
+    the teardown holds through the same park, keeping its values, and removes. The
+    removal's driver call is held by the gated stub while a whole retry runs: the scoped
+    tick finds nothing due, or the manual retry reports the row `in_progress`, because
+    the park left the row held. The removal is driven exactly once and the row ends
+    RELEASED with no claim. Before #1814 the park cleared the claim (and no park held an
+    owed row at all), and the retry drove the same removal a second time. The other
+    frozen reservation's rows, and every other foreign row, are unchanged.
 
     The park resets attempts to 0, which a stack's own tick would select; the hold
     keeps it off the row until the teardown releases it a moment later."""
     from app.services.l1_assignment_service import freeze_reservation_wiring
+    from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
     from app.services.nats_consumer import _teardown_from_ledgers
 
+    layer = "l2" if case == "l2_owed" else case
     reservation_id = uuid.uuid4()
     model = _LEDGER[layer]
     foreign = await _seed_frozen_foreign(session_factory)
@@ -2213,6 +2217,10 @@ async def test_a_retry_inside_the_teardowns_removal_of_a_row_it_parked_drives_no
         "attempts": HIDDEN_ATTEMPTS,
         "last_error": "driver timeout",
     }
+    if case == "l2_owed":
+        # Attempts 0 is what a stack's own tick would select at once: only the hold
+        # keeps it off the row (and this process's scoped tick) during the removal.
+        common.update(intended="RELEASED", attempts=0, last_error=JOIN_UNDO_PENDING_REMOVAL)
     async with session_factory() as db:
         if layer == "l1":
             row = L1ConnectionAssignment(
@@ -2285,3 +2293,101 @@ async def test_a_retry_inside_the_teardowns_removal_of_a_row_it_parked_drives_no
     assert final_state == ("RELEASED", "RELEASED", None)
     assert foreign_after == foreign_before
     assert frozen_foreign_after == frozen_foreign_before
+
+
+@pytest.mark.asyncio
+async def test_a_claim_landing_inside_the_l3_teardown_park_waits_and_then_loses(session_factory):
+    """Issue #1814: the L3 teardown park reads the pin FOR UPDATE, so a retry's claim
+    cannot land between the park's read of the stamp and its write of the hold. Staged
+    with events: the park's read returns (the row lock taken), a claim of the pin
+    starts in another connection and is seen waiting on that lock in pg_stat_activity,
+    and only then does the park write and commit its hold. The claim then re-reads the
+    row, finds it held, and is lost; the stamp is the park's. Without the lock the claim
+    would commit first and the park would write its hold over a live claim, leaving two
+    drivers. The pin is seeded intended ACTIVE with HIDDEN_ATTEMPTS, so no stack tick
+    selects it."""
+    from app.services.route_service import TEARDOWN_PENDING_REMOVAL, park_stale_route_build
+    from app.services.wiring_claim import TeardownHolds, WiringRowClaims
+    from sqlalchemy import text
+
+    reservation_id = uuid.uuid4()
+    foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    async with session_factory() as db:
+        db.add(ReservationWiringState(reservation_id=reservation_id, frozen=True))
+        pin = RouteAssignment(
+            reservation_id=reservation_id,
+            device_id=SWITCH_ID,
+            routes=[_LATE_ROUTE],
+            status="FAILED",
+            intended="ACTIVE",
+            attempts=HIDDEN_ATTEMPTS,
+            last_error="driver timeout",
+        )
+        db.add(pin)
+        await db.commit()
+        pin_id = pin.id
+
+    claims = WiringRowClaims()
+    observed: dict = {}
+
+    async def _claim_in_another_connection():
+        async with session_factory() as other:
+            observed["claimer_pid"] = (
+                await other.execute(text("select pg_backend_pid()"))
+            ).scalar()
+            observed["claim_started"].set()
+            return await claims.claim(other, RouteAssignment, pin_id, intended="RELEASED")
+
+    async def _claim_is_waiting_on_a_lock(pid) -> bool:
+        async with session_factory() as probe:
+            wait = (
+                await probe.execute(
+                    text("select wait_event_type from pg_stat_activity where pid = :pid"),
+                    {"pid": pid},
+                )
+            ).scalar()
+            await probe.rollback()
+        return wait == "Lock"
+
+    try:
+        async with session_factory() as db:
+            real_execute = db.execute
+
+            async def _execute_then_stage_the_claim(*args, **kwargs):
+                result = await real_execute(*args, **kwargs)
+                if "claim" not in observed:
+                    observed["claim_started"] = asyncio.Event()
+                    observed["claim"] = asyncio.create_task(_claim_in_another_connection())
+                    await asyncio.wait_for(observed["claim_started"].wait(), COORDINATION_TIMEOUT)
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + COORDINATION_TIMEOUT
+                    while not await _claim_is_waiting_on_a_lock(observed["claimer_pid"]):
+                        if observed["claim"].done():
+                            observed["claim_finished_first"] = True
+                            break
+                        if loop.time() > deadline:
+                            pytest.fail("the claim never waited on the park's row lock")
+                        await asyncio.sleep(0.01)
+                return result
+
+            holds = TeardownHolds()
+            with patch.object(db, "execute", new=_execute_then_stage_the_claim):
+                parked = await park_stale_route_build(
+                    db, pin_id, TEARDOWN_PENDING_REMOVAL, hold=holds
+                )
+        claimed = await asyncio.wait_for(observed["claim"], COORDINATION_TIMEOUT)
+        async with session_factory() as db:
+            final = await db.get(RouteAssignment, pin_id)
+            final_state = (final.status, final.intended, final.attempts, final.claimed_until)
+        foreign_after = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    finally:
+        await _cleanup(session_factory, reservation_id)
+
+    assert "claim_finished_first" not in observed, "the claim did not wait for the park"
+    assert parked is not None and parked.id == pin_id
+    assert claimed is False and pin_id in claims.lost
+    assert len(holds.held) == 1
+    _model, held_id, stamp = holds.held[0]
+    assert held_id == pin_id
+    assert final_state == ("FAILED", "RELEASED", 0, stamp)
+    assert foreign_after == foreign_before

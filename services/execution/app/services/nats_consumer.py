@@ -5311,11 +5311,19 @@ async def _teardown_from_ledgers(
     RELEASED with attempts 0, the shape the retry tick selects on a frozen reservation.
     So each park keeps the row held (issue #1814, the parks' `hold`): `claimed_until`
     is the park's time plus one row's claim budget (an L3 pin's sized for its routes),
-    unless another pass holds a live claim on it (only an L3 pin can be parked so; its
-    claim is cleared as before). While held, the tick's due selects and every claim
-    skip it, and the manual retry reports it `in_progress`; this pass's release or
-    failure write clears the stamp, and a pass that stops before either leaves a stamp
-    the tick waits out. The hold starts at the park, not at the row's own driver call.
+    unless another pass holds a live claim on it (only an L3 pin still intended ACTIVE
+    can be parked so, a retry's build claim; its claim is cleared as before). An L2 row
+    that owes a lost join's removal is held the same way, through the same park, before
+    it is removed. While held, the tick's due selects and every claim skip it, and the
+    manual retry reports it `in_progress`. The hold starts at the park, not at the row's
+    own driver call. This pass's release or failure write clears the stamp; and when the
+    pass ends, by returning, by an exception, or by a cancellation, `TeardownHolds.clear`
+    sets each stamp this pass wrote back to null where it is still that stamp, so a row
+    the pass did not reach (an upstream read that raised, the message nacked) is due for
+    the next tick at once. Only a process that dies mid-pass leaves a hold, which then
+    expires by time. GeneratorExit, KeyboardInterrupt, and SystemExit run no clear (the
+    coroutine is being closed or the process is ending; nothing may be awaited), as in
+    `record_l2_membership_active`'s owed-removal write.
 
     Ordering mirrors ADR 0009 Decision 4 in release form: L1 disconnects, then L2
     membership removes plus allocation frees, then L3 pin removals. Empty ledgers no-op
@@ -5327,6 +5335,26 @@ async def _teardown_from_ledgers(
     its direction-scoped build skip cover the whole teardown window. Because this pass
     ignores frozen, the reorder does not change what it releases.
     """
+    from app.services.wiring_claim import TeardownHolds
+
+    holds = TeardownHolds()
+    try:
+        await _teardown_ledger_rows(reservation_id, ctx, get_db_session, holds)
+    except (Exception, asyncio.CancelledError):
+        await holds.clear(get_db_session)
+        raise
+    await holds.clear(get_db_session)
+
+
+async def _teardown_ledger_rows(
+    reservation_id: str,
+    ctx: UpstreamReader,
+    get_db_session,
+    holds,
+) -> None:
+    """The body of `_teardown_from_ledgers`: its three layers, in order. Every park
+    records the hold it wrote in `holds` (a `wiring_claim.TeardownHolds`), which the
+    caller clears when this returns or raises."""
     from app.services.l1_assignment_service import (
         TEARDOWN_PENDING_DISCONNECT,
         active_assignments_for_reservation,
@@ -5383,7 +5411,8 @@ async def _teardown_from_ledgers(
     # the park runs only inside write_guard with an empty claim ledger, which locks the
     # row only while it is unclaimed, so a claim taken after the read is respected too.
     # Issue #1814: the park leaves the row held (`hold`) until this pass's release or
-    # failure write, so the tick cannot select and drive the same disconnect meanwhile.
+    # failure write, or the caller's clear of `holds`, so the tick cannot select and
+    # drive the same disconnect meanwhile.
     active_l1_keys = {
         (str(row.switch_device_id), *canonical_port_pair(row.port_a, row.port_b)) for row in l1_rows
     }
@@ -5402,7 +5431,7 @@ async def _teardown_from_ledgers(
         ):
             if unclaimed_now:
                 parked = await park_stale_l1_build(
-                    db, row.id, TEARDOWN_PENDING_DISCONNECT, hold=True
+                    db, row.id, TEARDOWN_PENDING_DISCONNECT, hold=holds
                 )
         if parked is None or parked.status != "FAILED":
             continue
@@ -5447,8 +5476,34 @@ async def _teardown_from_ledgers(
                 "vlan_assignment_id": row.vlan_assignment_id,
                 "vlan_id": vlan_by_alloc.get(row.vlan_assignment_id, 0),
             }
-            for row in [*l2_rows, *l2_owed]
+            for row in l2_rows
         ]
+        # Issue #1814: an owed row is FAILED intended RELEASED, which the retry tick
+        # drives on a frozen reservation, so it is held for this pass's removal as a
+        # parked row is: inside write_guard with an empty claim ledger (a row a retry
+        # pass holds is left to that pass, whose own record settles it), through the L2
+        # park, which keeps an intended-RELEASED row's direction, attempts, and reason
+        # and only writes the hold. Only an admitted row is removed here.
+        for row in l2_owed:
+            parked = None
+            async with (
+                get_db_session() as db,
+                write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
+            ):
+                if unclaimed_now:
+                    parked = await park_stale_l2_build(
+                        db, row.id, TEARDOWN_PENDING_VLAN_REMOVAL, hold=holds
+                    )
+            if parked is None or parked.status != "FAILED":
+                continue
+            removes.append(
+                {
+                    "switch_device_id": str(row.switch_device_id),
+                    "port": row.port,
+                    "vlan_assignment_id": row.vlan_assignment_id,
+                    "vlan_id": vlan_by_alloc.get(row.vlan_assignment_id, 0),
+                }
+            )
         # Issue #1501, the L1 park above for L2, in the reconcile's stale-settlement
         # form (WIRE-STALE-2): a FAILED intended-ACTIVE membership with a resolvable
         # allocation is parked intended RELEASED and removed with the ACTIVE ones (its
@@ -5464,8 +5519,7 @@ async def _teardown_from_ledgers(
         # FAILED row, of the reservation on the same allocation still does, and the VLAN
         # is then deleted as before #1501). Issue #1814: the park leaves the row held, as
         # on L1, and so does a park that finds the row already moved into the release
-        # direction (it is removed below all the same). A row that owes a lost join's
-        # removal (`l2_owed` above) is removed with no park and no hold.
+        # direction (it is removed below all the same).
         active_l2_ports = {(str(row.switch_device_id), row.port) for row in l2_rows}
         active_l2_keys = {
             (str(row.switch_device_id), row.port, row.vlan_assignment_id) for row in l2_rows
@@ -5503,7 +5557,7 @@ async def _teardown_from_ledgers(
             ):
                 if unclaimed_now:
                     parked = await park_stale_l2_build(
-                        db, row.id, TEARDOWN_PENDING_VLAN_REMOVAL, hold=True
+                        db, row.id, TEARDOWN_PENDING_VLAN_REMOVAL, hold=holds
                     )
             if parked is None or parked.status != "FAILED":
                 continue
@@ -5544,14 +5598,17 @@ async def _teardown_from_ledgers(
     # the release-direction retry channels (which run while frozen) finish it. A pin
     # that records no routes has nothing on the switch and is released without a
     # driver session. FAILED intended-RELEASED rows are already release-direction work
-    # for those channels and are left to them, as before. Issue #1814: the park leaves
-    # the pin held for its deprovision, as on L1, unless a retry pass holds a live claim
-    # on it, whose claim is cleared as before.
+    # for those channels and are left to them, as before, and so is a pin this pass
+    # read intended ACTIVE that is intended RELEASED by the time of its park (another
+    # teardown of the reservation parked it first and holds it, issue #1814): the park
+    # answers None for it. Issue #1814: the park leaves the pin held for its
+    # deprovision, as on L1, unless a retry pass holds a live build claim on it, whose
+    # claim is cleared as before.
     for row in l3_failed:
         if row.intended != "ACTIVE":
             continue
         async with get_db_session() as db:
-            parked = await park_stale_route_build(db, row.id, TEARDOWN_PENDING_REMOVAL, hold=True)
+            parked = await park_stale_route_build(db, row.id, TEARDOWN_PENDING_REMOVAL, hold=holds)
             if parked is None or parked.status != "FAILED":
                 continue
             if not parked.routes:
