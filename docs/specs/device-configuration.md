@@ -1192,7 +1192,8 @@ which drivers import; `GET /runs/{id}/commands`.
   Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_read_transcript`) \
   Pinned by: `services/execution/tests/test_command_log.py` (`test_sandbox_captures_transcript`, `test_sandbox_empty_transcript_when_driver_silent`, `test_sandbox_cleans_up_transcript_file`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_read_transcript_parses_and_skips_malformed`, `test_read_transcript_missing_path_returns_empty`, `test_read_transcript_oserror_returns_empty`)
 - **CFG-TX-3.** Stored rows skip any entry without a `command`, are numbered from 1 in
-  the order recorded, and keep `exit_status` (`ok` when empty) cut to 20 characters. \
+  the order recorded, and keep `exit_status` (`ok` when empty) within 20 characters,
+  cut after the last whole character or escape that fits (CFG-EXEC-15). \
   Enforced in: `services/execution/app/services/execution_service.py` (`insert_command_log`) \
   Pinned by: `services/execution/tests/test_command_log.py` (`test_insert_command_log_inserts_rows_in_order`, `test_insert_command_log_skips_rows_missing_command`, `test_insert_command_log_empty_rows_is_noop`); `services/execution/tests/test_execution_service_edges.py` (`test_insert_command_log_all_rows_without_command_returns_zero`, `test_manual_run_stores_the_transcript_rows_with_their_exit_status`)
 - **CFG-TX-4.** A run's rows are deleted with the run. \

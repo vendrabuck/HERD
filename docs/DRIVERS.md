@@ -424,8 +424,8 @@ How the service stores what your driver produces (CFG-EXEC-15): the `error` you 
 with a falsy `success`, and each value of a `record_command` row, are stored as text: a
 string as it is, any other value as its JSON text (`{"code": 7}`), and a NUL character
 or a lone surrogate as its six-character JSON escape (`\u0000`, `\ud800`); a missing or
-falsy `error` is stored as `driver reported failure`, and `exit_status` is cut to 20
-characters. `duration_ms` is stored as a whole number of milliseconds within a 32-bit
+falsy `error` is stored as `driver reported failure`, and an `exit_status` longer than
+20 characters is cut after the last whole character or escape that fits in 20. `duration_ms` is stored as a whole number of milliseconds within a 32-bit
 signed integer (a float is rounded); any other value is stored as empty. A transcript
 line that is not one JSON object is skipped, and a row the database still refuses is
 the only row lost (CFG-EXEC-12). Return `error` as a string and pass `record_command`
