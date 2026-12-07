@@ -22,6 +22,8 @@ vi.mock("@/api/inventory", () => ({ hydrateCanvasNodes: hydrateCanvasNodesMock }
 
 import { server } from "../mocks/server";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
+import { useReservationFork } from "@/api/reservations";
+import { toastText } from "../toastText";
 import type { CanvasData } from "@/types/topology.types";
 import type { ForkVersionSummary } from "@/types/reservation.types";
 
@@ -554,15 +556,32 @@ describe("useForkVersionPreview restore that fails", () => {
     },
   );
 
+  const LOST =
+    "No usable answer came back, so the draft may have been replaced with the restored version. Reload the page before editing to see the stored draft.";
+
+  // The route's rule is REFUSES_WITH_4XX_ONLY (issue #1782): it answers 503
+  // for a cabling 5xx or a lost cabling answer, either of which may follow a
+  // restore cabling made, so a 503 says the draft may have been replaced.
   it.each([
     [
       "refused while the reservation is not ACTIVE (409)",
       () => HttpResponse.json({ detail: { error: "reservation_not_active" } }, { status: 409 }),
-      "Failed to restore version",
+      { text: "Failed to restore version", untilDismissed: false },
     ],
-    ["refused with a text of its own", () => HttpResponse.json({ detail: "Fork not found" }, { status: 404 }), "Fork not found"],
-    ["lost to a network error", () => HttpResponse.error(), "Failed to restore version"],
-  ])("a restore %s shows the failure once, keeps the preview on screen, and fulfils", async (_case, answer, text) => {
+    [
+      "refused with a text of its own",
+      () => HttpResponse.json({ detail: "Fork not found" }, { status: 404 }),
+      { text: "Fork not found", untilDismissed: false },
+    ],
+    [
+      "answered 503, which may follow a restore",
+      () => HttpResponse.json({ detail: "Cabling service is unavailable" }, { status: 503 }),
+      { text: LOST, untilDismissed: true },
+    ],
+    ["answered 500", () => new HttpResponse("Internal Server Error", { status: 500 }), { text: LOST, untilDismissed: true }],
+    ["answered a gateway 504", () => new HttpResponse("Gateway Timeout", { status: 504 }), { text: LOST, untilDismissed: true }],
+    ["lost to a network error", () => HttpResponse.error(), { text: LOST, untilDismissed: true }],
+  ])("a restore %s shows the failure once, keeps the preview on screen, and fulfils", async (_case, answer, shown) => {
     mockVersionDetail(V1, canvasWithNode("n1"));
     answerRestore(answer);
     const loadCanvas = vi.fn<LoadCanvas>();
@@ -575,13 +594,66 @@ describe("useForkVersionPreview restore that fails", () => {
     });
 
     expect(restores).toBe(1);
-    expect(toastError.mock.calls).toEqual([[text]]);
+    expect(
+      toastError.mock.calls.map(([message, options]) => ({
+        text: toastText(message),
+        untilDismissed: JSON.stringify(options) === JSON.stringify({ duration: Infinity }),
+      })),
+    ).toEqual([shown]);
     expect(toastSuccess).not.toHaveBeenCalled();
     // Only the preview's own load: the restore loaded nothing and left the view.
     expect(loadCanvas).toHaveBeenCalledTimes(1);
     expect(result.current.mode).toBe("preview");
     expect(result.current.previewVersion).toEqual(V1);
   });
+
+  it.each([
+    ["refused (409)", () => HttpResponse.json({ detail: "Fork is archived" }, { status: 409 })],
+    ["lost to a network error", () => HttpResponse.error()],
+  ])(
+    "a restore %s reads the fork again, and the failure shows while that read is still held (issue #1782)",
+    async (_case, answer) => {
+      let forkReads = 0;
+      let release: () => void = () => {};
+      let holding = false;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      server.use(
+        http.get(`/api/reservations/${RES_ID}/fork`, async () => {
+          forkReads += 1;
+          if (holding) await held;
+          return HttpResponse.json({ id: "f1", status: "ACTIVE", versions: [V1], draft_restored_from_id: null });
+        }),
+      );
+      mockVersionDetail(V1, canvasWithNode("n1"));
+      answerRestore(answer);
+      const { result } = renderHook(
+        () => ({
+          preview: useForkVersionPreview({
+            reservationId: RES_ID,
+            currentCanvas: canvasWithNode("current"),
+            loadCanvas: vi.fn(),
+            flushAutosave: vi.fn(),
+          }),
+          fork: useReservationFork(RES_ID),
+        }),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.fork.isSuccess).toBe(true));
+      holding = true;
+      try {
+        await act(async () => {
+          await expect(result.current.preview.restoreVersion(V1)).resolves.toBeUndefined();
+        });
+        expect(toastError).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(forkReads).toBe(2));
+        expect(result.current.fork.isFetching).toBe(true);
+      } finally {
+        release();
+      }
+    },
+  );
 
   // The restore reads the version the preview already holds and never
   // refetches it: a failed refetch would put the preview's own query in error,

@@ -7,6 +7,7 @@ import type {
   WebhookUpdate,
 } from "@/types/webhook.types";
 import { hasFields, isString, isStringList, responseStatus } from "@/lib/errors";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
@@ -105,7 +106,7 @@ export function useSetWebhookActive() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: setWebhookActive,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: WEBHOOKS_KEY }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: WEBHOOKS_KEY }),
     onError: (err) => refetchListOnNotFound(queryClient, err),
   });
 }
@@ -117,11 +118,13 @@ export function useDeleteWebhook() {
     mutationFn: deleteWebhook,
     onSuccess: (_data, id) => {
       queryClient.removeQueries({ queryKey: [...WEBHOOKS_KEY, id, "deliveries"] });
-      return queryClient.invalidateQueries({ queryKey: WEBHOOKS_KEY, exact: true });
+      readAgainWithoutWaiting(queryClient, { queryKey: WEBHOOKS_KEY, exact: true });
     },
     // Whatever the failure: a 404 means another admin deleted it, and a
     // failure with no usable answer may have deleted it (INTEG-UI-6).
-    onError: () => queryClient.invalidateQueries({ queryKey: WEBHOOKS_KEY, exact: true }),
+    // Not returned, so the page shows the failure without waiting for the
+    // read (issue #1782).
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: WEBHOOKS_KEY, exact: true }),
   });
 }
 

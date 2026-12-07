@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import type { Grant, GrantCreate } from "@/types/acl.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 
 interface GrantFilters {
@@ -45,7 +46,7 @@ export function useCreateGrant() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createGrant,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["grants"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["grants"] }),
   });
 }
 
@@ -53,6 +54,9 @@ export function useDeleteGrant() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteGrant,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["grants"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["grants"] }),
   });
 }

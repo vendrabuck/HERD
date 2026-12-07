@@ -4,16 +4,25 @@ import toast from "react-hot-toast";
 import { usePaginatedGroups, useDeleteGroup } from "@/api/groups";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
-import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the group may have been deleted. Check the list before trying again.";
 
 export function GroupsPage() {
   const navigate = useNavigate();
   const [skip, setSkip] = useState(0);
   const limit = 50;
   const groupsQuery = usePaginatedGroups(skip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(groupsQuery, ["groups"]);
   const { data } = groupsQuery;
   const state = loadState(groupsQuery, noItems);
   const groups = data?.items ?? [];
@@ -25,10 +34,10 @@ export function GroupsPage() {
     if (!deleteId) return;
     try {
       await deleteGroup.mutateAsync(deleteId);
+      listRead.succeeded();
       toast.success("Group deleted");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete group");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete group");
     }
     setDeleteId(null);
   };
@@ -91,11 +100,11 @@ export function GroupsPage() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={(e) => {
+                          {...listRead.hold((e) => {
                             e.stopPropagation();
                             setDeleteId(group.id);
-                          }}
-                          className="text-xs text-red-600 hover:text-red-800"
+                          })}
+                          className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

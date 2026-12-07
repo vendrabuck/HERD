@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import apiClient from "./client";
+import { readAgainWithoutWaiting } from "./readAgain";
 
 export interface ApplyJob {
   id: string;
@@ -87,7 +88,7 @@ export function useScheduleApplyJob(deviceId: string | undefined) {
       scheduled_for: string;
       reservation_id?: string;
     }) => scheduleJob(deviceId!, versionId, body),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["devices", deviceId, "apply-jobs"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["devices", deviceId, "apply-jobs"] }),
   });
 }
 
@@ -95,7 +96,7 @@ export function useCancelApplyJob(deviceId: string | undefined) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (jobId: string) => cancelJob(jobId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["devices", deviceId, "apply-jobs"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["devices", deviceId, "apply-jobs"] }),
   });
 }
 

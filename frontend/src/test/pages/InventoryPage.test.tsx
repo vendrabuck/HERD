@@ -28,6 +28,7 @@ vi.mock("@/api/userProfile", () => ({
 
 import { server } from "../mocks/server";
 import { flushPending } from "../flushPending";
+import { toastText } from "../toastText";
 import { InventoryPage } from "@/pages/InventoryPage";
 import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore, _flushPendingPatchForTest } from "@/stores/preferencesStore";
@@ -835,6 +836,84 @@ describe("InventoryPage", () => {
         expect(toastModule.default.error).toHaveBeenCalledWith(
           "Deleted 1, failed 1. 1 still cabled: remove their cables first",
         ),
+      );
+    });
+
+    // Issue #1782: a refused row and a row with no usable answer stay
+    // selected, a deleted row leaves the selection with the list read that
+    // follows; the Topologies and Reservations pages keep the same rule.
+    // Each error toast's text; a toast that stays until dismissed is a render function.
+    function errorToasts(error: unknown): string[] {
+      return (error as { mock: { calls: unknown[][] } }).mock.calls.map(([message]) => toastText(message));
+    }
+
+    function threeDevicesListedUntilDeleted(deleted: Set<string>) {
+      const all = [
+        makeDevice({ id: "aaaaaaaa-0000-0000-0000-000000000001", name: "dev-1" }),
+        makeDevice({ id: "aaaaaaaa-0000-0000-0000-000000000002", name: "dev-2" }),
+        makeDevice({ id: "aaaaaaaa-0000-0000-0000-000000000003", name: "dev-3" }),
+        makeDevice({ id: "aaaaaaaa-0000-0000-0000-000000000004", name: "dev-4" }),
+      ];
+      return http.get("/api/inventory/devices", () => {
+        const items = all.filter((d) => !deleted.has(d.id));
+        return HttpResponse.json({ items, total: items.length, skip: 0, limit: 50 });
+      });
+    }
+
+    async function deleteAllSelected() {
+      await waitFor(() => expect(screen.getByText("dev-1")).toBeInTheDocument());
+      fireEvent.click(screen.getAllByRole("checkbox")[0]);
+      fireEvent.click(screen.getByText("Delete Selected"));
+      const dialog = findDialogByHeading("Delete devices");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete", hidden: true }));
+    }
+
+    it("keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read", async () => {
+      const toastModule = await import("react-hot-toast");
+      const deleted = new Set<string>();
+      server.use(
+        threeDevicesListedUntilDeleted(deleted),
+        http.delete("/api/inventory/devices/:id", ({ params }) => {
+          const id = String(params.id);
+          if (id.endsWith("1")) return HttpResponse.json({ detail: "in use" }, { status: 409 });
+          if (id.endsWith("2")) return HttpResponse.error();
+          deleted.add(id);
+          // dev-4: deleted, but its answer is lost.
+          if (id.endsWith("4")) return HttpResponse.error();
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+      renderWithProviders(<InventoryPage />);
+      await deleteAllSelected();
+      await waitFor(() =>
+        expect(errorToasts(toastModule.default.error)).toEqual([
+          "Deleted 1, failed 1. No usable answer came back for 2 device(s), so they may have been deleted. Check the list before trying again.",
+        ]),
+      );
+      await waitFor(() => expect(screen.queryByText("dev-3")).not.toBeInTheDocument());
+      expect(screen.queryByText("dev-4")).not.toBeInTheDocument();
+      expect(screen.getByText("2 selected")).toBeInTheDocument();
+      const row = (name: string) => screen.getByText(name).closest("tr") as HTMLElement;
+      expect(within(row("dev-1")).getByRole("checkbox")).toBeChecked();
+      expect(within(row("dev-2")).getByRole("checkbox")).toBeChecked();
+    });
+
+    it("says they may have been deleted, in the plural, when two rows get no usable answer", async () => {
+      const toastModule = await import("react-hot-toast");
+      server.use(
+        threeDevicesListedUntilDeleted(new Set()),
+        http.delete("/api/inventory/devices/:id", ({ params }) =>
+          String(params.id).endsWith("1") || String(params.id).endsWith("2")
+            ? new HttpResponse("Bad Gateway", { status: 502 })
+            : new HttpResponse(null, { status: 204 }),
+        ),
+      );
+      renderWithProviders(<InventoryPage />);
+      await deleteAllSelected();
+      await waitFor(() =>
+        expect(errorToasts(toastModule.default.error)).toEqual([
+          "Deleted 2 device(s). No usable answer came back for 2 device(s), so they may have been deleted. Check the list before trying again.",
+        ]),
       );
     });
 
