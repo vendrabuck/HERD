@@ -12,16 +12,19 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from app.database import Base
 from app.main import app
 from app.models.reservation import Reservation
 from herd_common.column_text import (
     CANVAS,
+    COMPARED_WITH_TEXT,
     FIXED_SET,
     NOT_STORED,
-    TEXT_COLUMN,
     classification_problems,
+    column_coverage_problems,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from sqlalchemy import select
 
@@ -30,9 +33,9 @@ from tests._harness import TestSessionLocal
 _CANVAS = (CANVAS, "forwarded to cabling, whose canvas check judges it (TOPO-SHAPE)")
 _CATEGORY = (FIXED_SET, "the configured taxonomy, checked before any write or query")
 CLASSIFICATION = {
-    "ReservationCreate.purpose": (TEXT_COLUMN, "reservations.purpose"),
+    "ReservationCreate.purpose": written_to(Reservation.purpose),
     "ReservationCreate.purpose_category": _CATEGORY,
-    "ReservationUpdate.purpose": (TEXT_COLUMN, "reservations.purpose"),
+    "ReservationUpdate.purpose": written_to(Reservation.purpose),
     "PurposeCategoryUpdate.purpose_category": _CATEGORY,
     "PurposeReviewAcceptBody.purpose_category": _CATEGORY,
     "ProvisionResultRequest.error": (NOT_STORED, "only its class name is logged"),
@@ -40,18 +43,32 @@ CLASSIFICATION = {
     "ForkCanvasBody.canvas_data{value}": _CANVAS,
     "ForkSaveBody.canvas_data{key}": _CANVAS,
     "ForkSaveBody.canvas_data{value}": _CANVAS,
-    "GET / query search": (TEXT_COLUMN, "matched against reservations.purpose"),
+    "GET / query search": (COMPARED_WITH_TEXT, "matched against reservations.purpose"),
     "GET / query purpose_category": _CATEGORY,
     "GET /admin/purpose-review query category": (
-        TEXT_COLUMN,
+        COMPARED_WITH_TEXT,
         "compared with the suggestion's top_category, read as text",
     ),
     "GET /reports/utilization.csv query section": (FIXED_SET, "the section pattern"),
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason
+# (issue #1803).
+COLUMN_EXEMPTIONS = {
+    "reservations.owner_name": (
+        "the caller's username from the token, which auth holds to users.username varchar(100)"
+    ),
+    "outbox.subject": "a NATS subject the service names in its own code",
+}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 ADMIN = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin"}

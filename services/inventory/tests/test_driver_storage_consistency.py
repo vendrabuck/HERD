@@ -25,8 +25,9 @@ files themselves:
   a delete, and a delete overlapping a replace each end with the surviving row on its
   own archive and exactly the archives no row names removed (INV-DRV-12,
   INV-DRV-13);
-- file names at the length an upload can store, multi-byte ones included, replace
-  as they upload, and one byte longer is refused by both alike (INV-DRV-12).
+- file names at the most bytes the store holds, multi-byte ones included, upload,
+  replace, and download, and one byte longer is the 422 of both alike, storing
+  nothing (INV-DRV-12, INV-DRV-25).
 
 The upload's own storage failure is pinned here too; its duplicate-name cleanup is
 INV-DRV-9's.
@@ -52,6 +53,7 @@ import uuid
 import zipfile
 from contextlib import contextmanager
 from unittest.mock import patch
+from urllib.parse import unquote
 
 import pytest
 from app import storage
@@ -515,26 +517,47 @@ async def test_a_new_archive_that_cannot_be_removed_after_a_refused_replace_is_l
     )
 
 
-# --- file name length: a replace stores what an upload stores ---
+# --- file name length: the bound is the store's, for upload and replace alike ---
 
-# On a file system with a 255-byte name limit, the longest file name an upload can
-# store is 233 bytes: the atomic write's temporary name adds 22 (`.<name>.<16 hex>.tmp`).
+# The longest file name the store holds, in UTF-8 bytes: a path component holds 255,
+# and the atomic write's temporary name adds 22 (`.<name>.<16 hex>.tmp`), so 233.
 LONGEST = 233
 NAME_BOUNDS = [
-    pytest.param("a" * (LONGEST - 4) + ".zip", id="ascii-233-bytes"),
+    pytest.param("a" * (LONGEST - 4) + ".zip", id="ascii"),
     # 114 two-byte characters, one one-byte, and ".zip": 233 bytes, 119 characters.
-    pytest.param("é" * 114 + "a.zip", id="multibyte-233-bytes"),
+    pytest.param("\u00e9" * 114 + "a.zip", id="two-byte"),
+    # 57 four-byte characters, one one-byte, and ".zip": 233 bytes, 62 characters.
+    pytest.param("\U0001d11e" * 57 + "a.zip", id="four-byte"),
 ]
+# The same names one byte longer.
+PAST_BOUNDS = [
+    pytest.param("a" * (LONGEST + 1 - 4) + ".zip", id="ascii"),
+    pytest.param("\u00e9" * 115 + ".zip", id="two-byte"),
+    pytest.param("\U0001d11e" * 57 + "ab.zip", id="four-byte"),
+]
+TOO_MANY_BYTES = {
+    "detail": f"Invalid file name: at most {LONGEST} bytes in UTF-8, "
+    "the most the driver store holds in a file name"
+}
+
+
+def test_the_file_name_bound_is_the_component_limit_less_the_temporary_name():
+    """233 on a file system whose names hold 255 bytes, derived from the temporary name
+    the write uses, not retyped."""
+    temporary = storage._temporary_name("pkg.zip")
+    assert len(temporary.encode()) - len(b"pkg.zip") == 22
+    assert storage.FILE_NAME_MAX_BYTES == storage.PATH_COMPONENT_MAX_BYTES - 22 == LONGEST
 
 
 @pytest.mark.parametrize("filename", NAME_BOUNDS)
-async def test_a_file_name_an_upload_stores_is_replaced_under_the_same_name(
+async def test_a_file_name_at_the_bound_is_uploaded_and_replaced_and_downloads(
     client, local_root, filename
 ):
     assert len(filename.encode()) == LONGEST
     created = await _create(client, filename, V1)
     assert created.status_code == 201, created.text
     driver_id = created.json()["id"]
+    assert (await client.get(f"/drivers/{driver_id}/download")).content == V1
 
     resp = await _replace(client, driver_id, filename, V2)
 
@@ -543,28 +566,72 @@ async def test_a_file_name_an_upload_stores_is_replaced_under_the_same_name(
     row = await _assert_row_on_its_archive(local_root, driver_id, V2)
     assert _files_under(local_root) == [row.storage_key]
     download = await client.get(f"/drivers/{driver_id}/download")
-    assert download.content == V2
+    assert (download.status_code, download.content) == (200, V2)
+    assert _attachment_name(download.headers["content-disposition"]) == filename
 
 
-async def test_a_file_name_one_byte_past_the_bound_is_refused_alike_by_upload_and_replace(
-    client, local_root
+def _attachment_name(disposition: str) -> str:
+    """The file name a `Content-Disposition: attachment` header names, either form."""
+    plain = re.fullmatch(r'attachment; filename="([^"]*)"', disposition)
+    if plain:
+        return plain.group(1)
+    extended = re.fullmatch(r"attachment; filename\*=utf-8''(\S+)", disposition)
+    assert extended, disposition
+    return unquote(extended.group(1), errors="strict")
+
+
+DOWNLOAD_NAMES = [
+    pytest.param("pkg.zip", 'attachment; filename="pkg.zip"', id="ascii"),
+    pytest.param("caf\u00e9.zip", "attachment; filename*=utf-8''caf%C3%A9.zip", id="latin-1"),
+    pytest.param("\U0001d11e.zip", "attachment; filename*=utf-8''%F0%9D%84%9E.zip", id="four-byte"),
+]
+
+
+@pytest.mark.parametrize(("filename", "disposition"), DOWNLOAD_NAMES)
+async def test_both_download_routes_name_any_stored_file_name_in_their_header(
+    client, local_root, monkeypatch, filename, disposition
 ):
-    too_long = "a" * (LONGEST + 1 - 4) + ".zip"
+    """A header is sent in latin-1: a file name an upload takes with any other
+    character is percent-encoded as RFC 6266's `filename*`, so the download answers
+    the archive instead of 500 (INV-DRV-2)."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "internal_api_token", "download-token")
+    created = await _create(client, filename, V1)
+    assert created.status_code == 201, created.text
+    driver_id = created.json()["id"]
+
+    for path, headers in (
+        (f"/drivers/{driver_id}/download", {}),
+        (f"/drivers/{driver_id}/internal-download", {"X-Internal-Token": "download-token"}),
+    ):
+        resp = await client.get(path, headers=headers)
+        assert (resp.status_code, resp.content) == (200, V1), path
+        assert resp.headers["content-disposition"] == disposition
+        assert _attachment_name(disposition) == filename
+
+
+@pytest.mark.parametrize("too_long", PAST_BOUNDS)
+async def test_a_file_name_one_byte_past_the_bound_is_refused_alike_by_upload_and_replace(
+    client, local_root, too_long
+):
+    """A 422 before anything is stored; without the bound local storage raises
+    OSError 36 (ENAMETOOLONG) and the route answers 500."""
+    assert len(too_long.encode()) == LONGEST + 1
 
     created = await _create(client, too_long, V1)
 
-    assert created.status_code == 500
-    assert created.text == "Internal Server Error"
+    assert (created.status_code, created.json()) == (422, TOO_MANY_BYTES)
     assert await _row_count() == 0
     assert _files_under(local_root) == []
 
     driver_id = (await _create(client, "old.zip", V1)).json()["id"]
     replaced = await _replace(client, driver_id, too_long, V2)
 
-    assert replaced.status_code == 500
-    assert replaced.text == "Internal Server Error"
+    assert (replaced.status_code, replaced.json()) == (422, TOO_MANY_BYTES)
     await _assert_row_on_its_archive(local_root, driver_id, V1)
     assert _files_under(local_root) == [f"{driver_id}/old.zip"]
+    assert _dirs_under(local_root) == [driver_id]
 
 
 # --- delete ---

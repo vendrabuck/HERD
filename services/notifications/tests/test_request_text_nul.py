@@ -15,11 +15,13 @@ import uuid
 
 import jwt
 import pytest
+from app.database import Base
 from app.main import app
 from app.routers import notifications as notifications_router
 from herd_common.column_text import (
     JSONB_COLUMN,
     classification_problems,
+    column_coverage_problems,
     nul_text_refusal,
     request_text_fields,
 )
@@ -35,8 +37,34 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason
+# (issue #1803). Every one is built by the service from a NATS event.
+_FROM_EVENT = "built from a NATS event, never from a request to this service"
+COLUMN_EXEMPTIONS = {
+    "notifications.event_type": f"{_FROM_EVENT}: the event's name, one of the rendered events",
+    "notifications.dedupe_key": f"{_FROM_EVENT}: the event's dedupe key",
+    "notifications.title": (
+        f"{_FROM_EVENT}: a fixed text, or `Device <name> unhealthy` (and `recovered`) "
+        "with inventory's device name, which inventory holds to 255 characters, so a "
+        "long name can pass this varchar(256): a value derived from another service's "
+        "request string, which the walk cannot see"
+    ),
+    "notifications.body": (
+        f"{_FROM_EVENT}: a fixed text with the device name (at most 255 characters), a "
+        "status, a count, and a time, far within 2048"
+    ),
+    "outbound_deliveries.channel": "the dispatcher's own channel name",
+    "outbound_deliveries.event_type": f"{_FROM_EVENT}: the event's name",
+    "outbound_deliveries.dedupe_key": f"{_FROM_EVENT}: the event's dedupe key",
+}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 @pytest.mark.parametrize("key", ["\x00", "reservation.created\x00", "\x00reservation.created"])

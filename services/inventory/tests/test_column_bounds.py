@@ -7,9 +7,13 @@ character more is the exact 422 item; a NUL character in any string field writte
 to a text or varchar column is the exact item; a poll interval at the `integer`
 column's largest value passes and one more is the exact item; a number that is not
 finite anywhere in `field_data` or a section field's default is the exact item.
-Two completeness checks tie the table to the code: every string, integer, and JSON
-field of those schemas is in the table or named as exempt with its reason, and every
-`String(n)` column of those tables is bounded by exactly `n` or named as exempt.
+A completeness check ties the table to the code: every string, integer, and JSON
+field of those schemas is in the table or named as exempt with its reason. The string
+fields and their columns are read from the request-text classification
+(`test_request_text_nul.py`), where each is named once; its shared checks hold every
+inventory request string to its column and name every `String(n)` column of every
+inventory table as written or exempt (#1803), and this file adds the equality, the
+values at each bound, and the routes and importers of these five tables.
 
 Functional: the same refusals through the real interactive routes, each answering
 422 with exactly the one item naming the field, and through both importers, CSV and
@@ -32,9 +36,6 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device
-from app.models.device_group import DeviceGroup
-from app.models.hypervisor import Hypervisor
-from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.schemas.column_bounds import INT32_MAX, NON_FINITE_NUMBER_MESSAGE, NUL_CHARACTER_MESSAGE
 from app.schemas.device import DeviceCreate, DeviceUpdate, InternalDeviceCreate
@@ -42,10 +43,13 @@ from app.schemas.device_group import DeviceGroupCreate, DeviceGroupUpdate
 from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
 from app.schemas.port import BulkPortCreate, PortCreate, PortUpdate
 from app.schemas.template import FieldDefinition, SectionDefinition, TemplateCreate, TemplateUpdate
+from herd_common.column_text import column_length
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import Enum, Integer, String
+from sqlalchemy import Integer, String
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests.test_request_text_nul import CLASSIFICATION
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 engine = create_async_engine(TEST_DATABASE_URL, echo=False)
@@ -70,41 +74,45 @@ _BASE: dict[type[BaseModel], dict[str, Any]] = {
     HypervisorUpdate: {},
 }
 
+# The column each string field of these schemas is written to is named ONCE, in the
+# request-text classification (`test_request_text_nul.py`, `written_to`), whose shared
+# check also holds every other inventory route's strings to their columns (#1803).
+# These lists are read from it, so a field and its column cannot disagree between the
+# two tests.
+_SCHEMAS = {schema.__name__: schema for schema in _BASE}
+# The product's own bound, where it is shorter than the column (a bulk port prefix
+# leaves room for the index, INV-PORT-5) or the column has none.
+_PRODUCT_BOUNDS = {
+    (BulkPortCreate, "name_prefix"): 200,
+    (DeviceGroupCreate, "description"): 2000,
+    (DeviceGroupUpdate, "description"): 2000,
+}
+
+
+def _written_fields() -> list[tuple[type[BaseModel], str, Any]]:
+    """(schema, field, column) for each classified field of these schemas."""
+    found = []
+    for key, (_kind, _reason, *columns) in CLASSIFICATION.items():
+        model, _, field = key.partition(".")
+        if model in _SCHEMAS and columns:
+            (column,) = columns[0]
+            found.append((_SCHEMAS[model], field, column.__clause_element__()))
+    return found
+
+
 # Every string field written to a `String(n)` column: (schema, field, column, bound).
-# The bound is the column's length, except where the product's own bound is
-# shorter (a bulk port prefix leaves room for the index, INV-PORT-5).
+# The bound is the column's length, except where the product's own bound is shorter.
 _STRING_FIELDS = [
-    (DeviceCreate, "name", Device.__table__.c.name, 255),
-    (DeviceUpdate, "name", Device.__table__.c.name, 255),
-    (InternalDeviceCreate, "name", Device.__table__.c.name, 255),
-    *(
-        (schema, field, DeviceTemplate.__table__.c[field], 255)
-        for schema in (TemplateCreate, TemplateUpdate)
-        for field in ("name", "vendor", "model", "part_number")
-    ),
-    (PortCreate, "name", Port.__table__.c.name, 255),
-    (PortUpdate, "name", Port.__table__.c.name, 255),
-    (BulkPortCreate, "name_prefix", Port.__table__.c.name, 200),
-    (DeviceGroupCreate, "name", DeviceGroup.__table__.c.name, 100),
-    (DeviceGroupUpdate, "name", DeviceGroup.__table__.c.name, 100),
-    *(
-        (schema, field, Hypervisor.__table__.c[field], length)
-        for schema in (HypervisorCreate, HypervisorUpdate)
-        for field, length in (("name", 255), ("endpoint", 512), ("hypervisor_type", 50))
-    ),
+    (schema, field, column, _PRODUCT_BOUNDS.get((schema, field), column_length(column)))
+    for schema, field, column in _written_fields()
+    if column_length(column) is not None
 ]
 # Every string field written to a `Text` column: (schema, field, column, the
 # product's own length bound or None).
 _TEXT_FIELDS = [
-    *(
-        (schema, field, DeviceTemplate.__table__.c[field], None)
-        for schema in (TemplateCreate, TemplateUpdate)
-        for field in ("icon", "description")
-    ),
-    (DeviceGroupCreate, "description", DeviceGroup.__table__.c.description, 2000),
-    (DeviceGroupUpdate, "description", DeviceGroup.__table__.c.description, 2000),
-    (HypervisorCreate, "description", Hypervisor.__table__.c.description, None),
-    (HypervisorUpdate, "description", Hypervisor.__table__.c.description, None),
+    (schema, field, column, _PRODUCT_BOUNDS.get((schema, field)))
+    for schema, field, column in _written_fields()
+    if column_length(column) is None
 ]
 # Every integer field written to an `Integer` column.
 _INT_FIELDS = [
@@ -130,13 +138,6 @@ _EXEMPT_FIELDS = {
     (BulkPortCreate, "instances"): "a count of ports to create, at most 200",
     (TemplateCreate, "template_type"): "a Literal of three short values",
 }
-# String columns of the covered tables that no request schema writes.
-_EXEMPT_COLUMNS = {
-    "devices.created_by_name": "the caller's name from the token, not the request",
-    "devices.modified_by_name": "the caller's name from the token, not the request",
-    "device_templates.template_type": "written from TemplateCreate's three-value Literal",
-}
-_TABLES = (Device, DeviceTemplate, Port, DeviceGroup, Hypervisor)
 
 
 def _case_id(schema: type, field: str) -> str:
@@ -198,6 +199,11 @@ def test_a_string_bound_is_its_column_length_or_shorter(schema, field, column, b
         assert bound < column.type.length
     else:
         assert bound == column.type.length
+
+
+def test_the_tables_read_from_the_classification_cover_every_covered_schema():
+    assert {schema for schema, _, _, _ in _STRING_FIELDS + _TEXT_FIELDS} == set(_BASE)
+    assert set(_PRODUCT_BOUNDS) <= {(s, f) for s, f, _, _ in _STRING_FIELDS + _TEXT_FIELDS}
 
 
 @pytest.mark.parametrize(
@@ -303,21 +309,6 @@ def test_every_field_of_the_covered_schemas_is_in_the_table_or_exempt():
             if kinds and (schema, field) not in covered and (schema, field) not in _EXEMPT_FIELDS:
                 missing.append(_case_id(schema, field))
     assert missing == []
-
-
-def test_every_string_column_of_the_covered_tables_is_bounded_or_exempt():
-    bounded = {f"{c.table.name}.{c.name}" for _, _, c, _ in _STRING_FIELDS}
-    unbounded = []
-    for model in _TABLES:
-        for column in model.__table__.columns:
-            key = f"{model.__table__.name}.{column.name}"
-            # An Enum column is a String to SQLAlchemy; its schema field is the enum.
-            if isinstance(column.type, Enum):
-                continue
-            if isinstance(column.type, String) and column.type.length is not None:
-                if key not in bounded and key not in _EXEMPT_COLUMNS:
-                    unbounded.append(key)
-    assert unbounded == []
 
 
 # Functional: through the interactive routes ---------------------------------------
