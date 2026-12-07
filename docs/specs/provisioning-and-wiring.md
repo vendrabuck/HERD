@@ -117,7 +117,9 @@ These are the only two status writes on an allocation; no transition leaves `REL
 | From | To | Performed by | Guard | Stages | Rule |
 |---|---|---|---|---|---|
 | null or in the past | now plus the claim budget (an L3 pin's sized for its whole drive) | `WiringRowClaims.claim` | row status `FAILED`, and the direction the call site drives is admitted (the row intends it, or it is a release on a frozen reservation) | nothing | WIRE-CLAIM-1, WIRE-CLAIM-3 |
-| any | null | every success flip and release (the reconcile's and a retry holder's alike), and every key-based failure write and park the reconcile makes | none | nothing | WIRE-CLAIM-2 |
+| null or in the past | the park's time plus the claim budget (an L3 pin's sized for a deprovision of its recorded routes) | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` called by the terminal teardown with `hold`, its `TeardownHolds` ledger, which records the row and the stamp (on L2 also over a FAILED row already intended `RELEASED`, a lost join's owed removal included, whose other values it keeps) | row status `FAILED`; L1 and L2: inside `write_guard` with an empty ledger, so unclaimed and locked; L3: read under its row lock, and still intended `ACTIVE` | nothing | WIRE-CLAIM-2, WIRE-TEARDOWN-6 |
+| the stamp a teardown's park wrote | null | `TeardownHolds.clear`, when that teardown pass ends (it returned, raised an Exception, or was cancelled) | `claimed_until` still equals that exact stamp | nothing | WIRE-CLAIM-2, WIRE-TEARDOWN-6 |
+| any | null | every success flip and release (the reconcile's, the teardown's, and a retry holder's alike), every key-based failure write and park the reconcile makes, and the terminal teardown's L3 park of a pin still intended `ACTIVE` that a retry pass holds a live claim on | none | nothing | WIRE-CLAIM-2 |
 | the writing retry pass's own stamp, null, or in the past | null | a retry pass's failure write by row id, stale park, or supersession, nil-allocation, or unapplied-pin release | the row's `claimed_until` equals the stamp in the pass's `WiringRowClaims.held`, or (for a row the pass does not hold) is null or in the past, and the failure write's direction is admitted (WIRE-CLAIM-10); for the L3 holder's write after a partly failed switch, the stamp or null or in the past | nothing | WIRE-CLAIM-2, WIRE-CLAIM-8, WIRE-CLAIM-9, WIRE-CLAIM-10 |
 
 **Concurrency.** Inside one replica the consumer handles one message at a time; the
@@ -589,9 +591,17 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   stale park, and frozen park of an own FAILED row sets `claimed_until` to null (a
   failure write by row id only when WIRE-CLAIM-8 lets it write).
   `record_route_reconciled`'s frozen branch does not, and no retry claims the rows it
-  writes. \
-  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`record_l1_connect`, `release_l1_connection`, `record_l1_failed`, `park_stale_l1_build`); `services/execution/app/services/l2_membership_service.py` (`record_l2_membership_active`, `release_l2_membership`, `record_l2_failed`, `park_stale_l2_build`); `services/execution/app/services/route_service.py` (`record_route_active`, `release_route_membership`, `record_route_failed`, `park_stale_route_build`) \
-  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_l1_success_flip_clears_the_claim`, `test_l1_release_clears_the_claim`, `test_l1_row_identity_failure_write_clears_the_claim`, `test_l1_key_upsert_failure_write_clears_the_claim`, `test_l2_stale_build_park_clears_the_claim`, `test_l3_success_flip_clears_the_claim`, `test_l3_release_clears_the_claim`)
+  writes. The terminal teardown's parks are the one exception (#1814): called with
+  `hold` (the pass's `TeardownHolds`), a park of a row no other pass holds sets
+  `claimed_until` to the park's time plus the claim budget (WIRE-CLAIM-3) and records
+  the row and that stamp. The release or key-based failure write of the removal the
+  teardown then drives sets it to null, and when the pass ends for any reason (it
+  returned, raised an Exception, or was cancelled) `TeardownHolds.clear` sets each
+  recorded row's `claimed_until` to null where it still equals that exact stamp, so a
+  stamp a later claim wrote is left as it is (WIRE-TEARDOWN-6). Only a process that
+  dies mid-pass leaves a hold, which then expires by time. \
+  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`record_l1_connect`, `release_l1_connection`, `record_l1_failed`, `park_stale_l1_build`); `services/execution/app/services/l2_membership_service.py` (`record_l2_membership_active`, `release_l2_membership`, `record_l2_failed`, `park_stale_l2_build`); `services/execution/app/services/route_service.py` (`record_route_active`, `release_route_membership`, `record_route_failed`, `park_stale_route_build`); `services/execution/app/services/wiring_claim.py` (`teardown_park_stamp`, `TeardownHolds`); `services/execution/app/services/nats_consumer.py` (`_teardown_from_ledgers`) \
+  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_l1_success_flip_clears_the_claim`, `test_l1_release_clears_the_claim`, `test_l1_row_identity_failure_write_clears_the_claim`, `test_l1_key_upsert_failure_write_clears_the_claim`, `test_l2_stale_build_park_clears_the_claim`, `test_l3_success_flip_clears_the_claim`, `test_l3_release_clears_the_claim`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_only_the_teardowns_park_keeps_the_row_held`, `test_a_failed_teardown_removal_clears_the_hold_for_the_next_tick`, `test_an_l2_park_of_a_row_already_in_the_release_direction`, `test_a_teardown_that_raised_after_its_park_leaves_the_row_due_at_once`, `test_a_cancelled_teardown_clears_the_holds_it_wrote`, `test_the_teardowns_clear_leaves_a_stamp_it_did_not_write`, `test_a_teardown_clears_the_hold_its_release_did_not_reach`, `test_a_teardown_clear_that_fails_is_logged_and_raises_nothing`, `test_a_hold_nobody_cleared_expires_by_time`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_the_reconciles_stale_park_leaves_the_row_unclaimed_while_it_disconnects`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_the_reconciles_stale_park_leaves_the_row_unclaimed_while_it_removes`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_the_reconciles_stale_park_leaves_the_pin_unclaimed_while_it_deprovisions`)
 - **WIRE-CLAIM-3.** The claim budget of a drive of N driver actions is three attempts
   times N times `EXECUTION_TIMEOUT_SECONDS`, plus N times the in-line backoff (0.6 s),
   plus, while `ALLOW_DRIVER_PIP_INSTALL` is on, N times the dependency install's 60
@@ -634,7 +644,10 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   the per-switch route limit (WIRE-L3-20, #1493): one provision configures at most
   1,000 distinct routes. Only a retry pass claims (the reconcile's own drives, deltas
   included, take no claim), driving a provision (its residue removals, then its route
-  set) or a deprovision (the row's recorded routes). So at the defaults a retry
+  set) or a deprovision (the row's recorded routes); the terminal teardown's park holds
+  a pin for `l3_pin_claim_budget` of its recorded routes, the budget of the same
+  deprovision, and an L1 row or L2 membership for the three-action budget (#1814,
+  WIRE-TEARDOWN-6). So at the defaults a retry
   provision that removes nothing holds its claim at most 1,530 minutes (about 25.5
   hours), and one that removes a residue of 1,000 routes and configures a disjoint
   1,000 at most 3,057 minutes (about 51 hours). Removals are never limited, so a
@@ -643,8 +656,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   limit when the pin was stored before the limit existed, and can grow past it because
   each failed provision records its own set plus the removals that did not confirm (a
   known limit). \
-  Enforced in: `services/execution/app/services/wiring_claim.py` (`claim_budget`, `l3_pin_claim_budget`, `install_ms_per_action`, `WiringRowClaims`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_run_driver_with_retry`) \
-  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_with_pip_install_on_the_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_claim_budget_covers_one_row_worst_case_drive`, `test_claim_budget_scales_with_the_driver_timeout`, `test_the_one_row_budget_is_unchanged_for_l1_and_l2`, `test_l3_pin_claim_budget_is_r_plus_two_actions_rounded_up`, `test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_l1_and_l2_rows_claim_with_their_row_budget`, `test_a_per_call_budget_sets_only_that_claims_stamp`, `test_a_sized_l3_claim_still_expires_at_its_stamp`, `test_the_smallest_l3_slack_at_the_default_timeout_is_four_tenths_of_a_second`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim`, `test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults`)
+  Enforced in: `services/execution/app/services/wiring_claim.py` (`claim_budget`, `l3_pin_claim_budget`, `install_ms_per_action`, `WiringRowClaims`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_run_driver_with_retry`); `services/execution/app/services/route_service.py` (`park_stale_route_build`) \
+  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_with_pip_install_on_the_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_claim_budget_covers_one_row_worst_case_drive`, `test_claim_budget_scales_with_the_driver_timeout`, `test_the_one_row_budget_is_unchanged_for_l1_and_l2`, `test_l3_pin_claim_budget_is_r_plus_two_actions_rounded_up`, `test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_l1_and_l2_rows_claim_with_their_row_budget`, `test_a_per_call_budget_sets_only_that_claims_stamp`, `test_a_sized_l3_claim_still_expires_at_its_stamp`, `test_the_smallest_l3_slack_at_the_default_timeout_is_four_tenths_of_a_second`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim`, `test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_an_l3_teardown_park_is_held_for_the_deprovision_of_its_routes`)
 
 ## 5. API surface
 
@@ -1659,8 +1672,8 @@ WIRE-FREEZE-1.
 - **WIRE-TEARDOWN-6.** Teardown also removes what a FAILED intended-`ACTIVE` row may have
   left, on every layer, and on L2 the port of a row that owes the removal of a lost
   join's add (`JOIN_UNDO_PENDING_REMOVAL`, WIRE-VLAN-4), removed from its released
-  allocation's number with the ACTIVE rows, with no park (the frozen reservation's
-  success then releases it): a build that did not confirm may still have landed (a driver
+  allocation's number with the ACTIVE rows (the frozen reservation's success then
+  releases it): a build that did not confirm may still have landed (a driver
   call that timed out, WIRE-CLAIM-9), and an L3 pin records the routes a failed
   provision or delta may have installed (WIRE-L3-10, WIRE-LEDGER-15). Before any driver
   call of its layer it parks each such row `FAILED` intended `RELEASED`, attempts 0
@@ -1668,7 +1681,34 @@ WIRE-FREEZE-1.
   under `TEARDOWN_PENDING_VLAN_REMOVAL`, `park_stale_route_build` under
   `TEARDOWN_PENDING_REMOVAL`), then removes it with the ACTIVE rows: a disconnect, a
   `remove_from_vlan` against the row's own allocation (which then joins the emptied
-  allocation check, WIRE-VLAN-4), or a deprovision of the stored routes. A removal of
+  allocation check, WIRE-VLAN-4), or a deprovision of the stored routes. The removal
+  takes no claim, and a parked row is the shape the retry channels drive on a frozen
+  reservation, so since #1814 the park also leaves the row held: `claimed_until` is the
+  park's time plus the claim budget (WIRE-CLAIM-3; an L3 pin's is `l3_pin_claim_budget`
+  of its stored routes). While the hold lasts the retry tick's due select and every
+  claim skip the row, and the manual retry reports it `in_progress`. The removal's
+  release, or its key-based failure write, clears the stamp (WIRE-CLAIM-2), so a failed
+  removal is due for the next tick. Each park records the row and its exact stamp in the
+  pass's `TeardownHolds`, and when the pass ends for any reason (it returned, raised an
+  Exception such as an upstream failure that nacks the message, or was cancelled)
+  `TeardownHolds.clear` sets each recorded row's `claimed_until` back to null where it
+  is still that stamp. So a row the pass parked and did not reach, or whose release
+  matched nothing because another writer re-pointed it, is due for the next tick at
+  once, and a stamp a later claim wrote is left as it is. A clear that fails is logged
+  (`teardown_hold_clear_failed`, class name only) and raises nothing. Only a process
+  that dies mid-pass (or a coroutine closed with GeneratorExit, KeyboardInterrupt, or
+  SystemExit, which run no clear) leaves a hold, and the tick drives the row once it
+  expires. On L2 a FAILED row another writer moved into the release direction between
+  the teardown's read and its park, and a row that owes a lost join's removal, keeps its
+  direction, attempts, and reason, is held the same way (inside `write_guard` with an
+  empty claim ledger, so a row a retry pass holds is left to that pass), and is removed
+  with the others. On L3 the park reads the pin under its row lock: a pin no longer
+  intended `ACTIVE` by then (another teardown of the reservation, on another replica,
+  parked it first and holds it, or another writer moved it into the release direction)
+  is left as it is and this teardown does not deprovision it; a pin still intended
+  `ACTIVE` under a live claim is one a retry pass holds for a build (a teardown's hold
+  is only ever on a pin it parked intended `RELEASED`), and is parked with that claim
+  cleared and no hold, as before #1814 (section 13). A removal of
   something that was never built is the idempotent no-op the stale settlement already
   relies on (WIRE-STALE-1 to WIRE-STALE-3). With no driver call it releases an L2 row
   whose allocation is the nil placeholder or no longer exists, whatever its reason (no
@@ -1697,15 +1737,15 @@ WIRE-FREEZE-1.
   (the holder's write clears the claim): the reservation's other memberless
   allocations are released, and the row's own allocation is kept while the row names
   it (WIRE-VLAN-4, clause 3). An expired claim is no claim. On L3
-  the teardown parks every FAILED intended-`ACTIVE` pin, held or not, as before #1501
-  (section 13). A failed removal stays
+  the teardown parks every pin still FAILED intended `ACTIVE` at its park, held or not,
+  as before #1501 (section 13). A failed removal stays
   release-direction, which the retry channels drive while frozen (WIRE-TEARDOWN-4); a
   redelivered teardown reads a parked row as release-direction work and leaves it to
   them, so it makes no driver call for it. L1 and L2 rows are covered since #1501;
   before, they stayed FAILED intended `ACTIVE`, which no pass drives on a frozen
   reservation. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_from_ledgers`); `services/execution/app/services/l1_assignment_service.py` (`park_stale_l1_build`, `TEARDOWN_PENDING_DISCONNECT`); `services/execution/app/services/l2_membership_service.py` (`park_stale_l2_build`, `release_l2_membership`, `TEARDOWN_PENDING_VLAN_REMOVAL`); `services/execution/app/services/route_service.py` (`park_stale_route_build`, `TEARDOWN_PENDING_REMOVAL`); `services/execution/app/services/wiring_claim.py` (`write_guard`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_teardown_removes_every_route_a_failed_delta_may_have_left`, `test_teardown_removal_failure_parks_release_direction_and_tick_finishes_it`, `test_teardown_parks_failed_build_with_the_teardown_reason_before_driving`, `test_teardown_releases_a_failed_build_with_no_routes_without_a_driver_call`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_teardown_releases_a_failed_build_row`, `test_teardown_park_before_the_driver_call_is_durable`, `test_a_failed_teardown_removal_counts_only_its_own_attempts`, `test_teardown_park_survives_an_undrivable_switch`, `test_a_failed_teardown_removal_is_finished_by_the_tick`, `test_a_redelivered_teardown_is_a_no_op`, `test_teardown_leaves_a_pinned_reason_build_row_alone`, `test_teardown_releases_an_unresolvable_allocation_join_without_a_driver_call`, `test_teardown_removes_a_failed_and_an_active_l1_row_in_one_login`, `test_after_the_teardown_and_a_tick_every_row_is_released`, `test_a_held_build_whose_failure_lands_late_is_left_failed_as_before`, `test_a_held_build_whose_success_lands_late_is_a_pending_release`, `test_a_build_whose_claim_expired_is_parked_and_removed`, `test_a_failed_build_twinned_by_an_active_row_of_its_key_is_left_alone`, `test_an_l2_failed_build_on_another_allocation_of_an_active_port_is_removed`); `services/execution/tests/test_wiring_retry_l2.py` (`test_the_teardown_removes_a_port_that_owes_a_removal`); `tests/integration/test_l3_intent_execution.py` (`test_cancel_after_a_failed_route_change_removes_every_route_ever_configured`); `tests/integration/test_ledger_teardown.py` (`test_cancel_while_every_build_is_failed_releases_every_row`); `tests/integration/test_failed_teardown.py` (`test_l1_failed_event_disconnects_applied_pairs_and_failed_builds`)
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_from_ledgers`); `services/execution/app/services/l1_assignment_service.py` (`park_stale_l1_build`, `TEARDOWN_PENDING_DISCONNECT`); `services/execution/app/services/l2_membership_service.py` (`park_stale_l2_build`, `release_l2_membership`, `TEARDOWN_PENDING_VLAN_REMOVAL`); `services/execution/app/services/route_service.py` (`park_stale_route_build`, `TEARDOWN_PENDING_REMOVAL`); `services/execution/app/services/wiring_claim.py` (`write_guard`, `teardown_park_stamp`, `TeardownHolds`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_teardown_removes_every_route_a_failed_delta_may_have_left`, `test_teardown_removal_failure_parks_release_direction_and_tick_finishes_it`, `test_teardown_parks_failed_build_with_the_teardown_reason_before_driving`, `test_teardown_releases_a_failed_build_with_no_routes_without_a_driver_call`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_teardown_releases_a_failed_build_row`, `test_teardown_park_before_the_driver_call_is_durable`, `test_a_failed_teardown_removal_counts_only_its_own_attempts`, `test_teardown_park_survives_an_undrivable_switch`, `test_a_failed_teardown_removal_is_finished_by_the_tick`, `test_a_redelivered_teardown_is_a_no_op`, `test_teardown_leaves_a_pinned_reason_build_row_alone`, `test_teardown_releases_an_unresolvable_allocation_join_without_a_driver_call`, `test_teardown_removes_a_failed_and_an_active_l1_row_in_one_login`, `test_after_the_teardown_and_a_tick_every_row_is_released`, `test_a_held_build_whose_failure_lands_late_is_left_failed_as_before`, `test_a_held_build_whose_success_lands_late_is_a_pending_release`, `test_a_build_whose_claim_expired_is_parked_and_removed`, `test_a_failed_build_twinned_by_an_active_row_of_its_key_is_left_alone`, `test_an_l2_failed_build_on_another_allocation_of_an_active_port_is_removed`, `test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it`, `test_a_teardown_that_raised_after_its_park_leaves_the_row_due_at_once`, `test_a_hold_nobody_cleared_expires_by_time`, `test_a_cancelled_teardown_clears_the_holds_it_wrote`, `test_the_teardowns_clear_leaves_a_stamp_it_did_not_write`, `test_a_teardown_clears_the_hold_its_release_did_not_reach`, `test_a_failed_teardown_removal_clears_the_hold_for_the_next_tick`, `test_only_the_teardowns_park_keeps_the_row_held`, `test_an_l3_teardown_park_of_a_pin_another_pass_holds_clears_its_claim`, `test_an_l3_teardown_park_leaves_a_pin_already_intended_released`, `test_a_teardown_that_read_a_pin_another_teardown_then_parked_drives_nothing`, `test_the_teardown_leaves_an_owed_l2_row_a_retry_pass_holds`, `test_an_l2_park_of_a_row_already_in_the_release_direction`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_retry_inside_the_teardowns_removal_of_a_row_it_parked_drives_nothing`, `test_a_claim_landing_inside_the_l3_teardown_park_waits_and_then_loses`); `services/execution/tests/test_wiring_retry_l2.py` (`test_the_teardown_removes_a_port_that_owes_a_removal`); `tests/integration/test_l3_intent_execution.py` (`test_cancel_after_a_failed_route_change_removes_every_route_ever_configured`); `tests/integration/test_ledger_teardown.py` (`test_cancel_while_every_build_is_failed_releases_every_row`); `tests/integration/test_failed_teardown.py` (`test_l1_failed_event_disconnects_applied_pairs_and_failed_builds`)
 
 **Out of scope.** Dynamic-instance teardown, which runs after this (`dynamic-resources.md`);
 the fork archive (`reservations.md`, RES-FORK-11).
@@ -2572,10 +2612,38 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     on a port with an ACTIVE row. A held nil row is not reachable through the retry tick,
     which never claims a pinned-reason row.
   - The teardown claims nothing on L3 (issue #1481), as before #1501: it parks and
-    removes a pin a retry pass holds. The holder's success is re-recorded as a pending
-    release (WIRE-LEDGER-4), and its partial-failure write still lands over the parked
-    pin (WIRE-CLAIM-8's wider condition, intended `ACTIVE`), where a deprovision not
-    yet driven then skips it.
+    removes a pin a retry pass holds for a build (still intended `ACTIVE` at the park).
+    The holder's success is re-recorded as a pending release (WIRE-LEDGER-4), and its
+    partial-failure write still lands over the parked pin (WIRE-CLAIM-8's wider
+    condition, intended `ACTIVE`), where a deprovision not yet driven then skips it. The
+    park clears the holder's claim and writes no hold of its own (#1814 holds only a pin
+    no pass holds), so during the teardown's deprovision the retry tick can also select
+    the pin and drive the same removal.
+  - The teardown's hold (WIRE-TEARDOWN-6, #1814) starts at the park and lasts one claim
+    budget, sized for that row's own removal (an L3 pin's for its routes), while the
+    teardown can drive other removals of the layer before that row's (on other
+    switches, of ACTIVE rows, of rows parked earlier): a row whose removal starts after
+    its hold lapsed can be driven by the retry tick at the same time, as before #1814.
+    The pass's clear of its holds does not narrow this: it runs when the pass ends,
+    after that removal. The same double removal remains where the teardown removes a
+    FAILED row it holds nothing on: the held L3 pin above.
+  - The reconcile's stale-build settlement (WIRE-STALE-1 to WIRE-STALE-3) parks a FAILED
+    intended-`ACTIVE` row intended `RELEASED`, attempts 0, with its claim cleared and no
+    hold (`park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` with no
+    `hold`), then drives the removal with no claim. On a reservation that is not frozen
+    the parked row is due for the retry tick from the park's commit until the removal's
+    release or failure write, so a tick in that window can drive the same removal. #1814
+    held only the terminal teardown's parks. Pinned by
+    `test_the_reconciles_stale_park_leaves_the_row_unclaimed_while_it_disconnects`,
+    `test_the_reconciles_stale_park_leaves_the_row_unclaimed_while_it_removes`, and
+    `test_the_reconciles_stale_park_leaves_the_pin_unclaimed_while_it_deprovisions`.
+  - A removal doubled in any of these windows is idempotent on the device. When the
+    pass that takes no claim (the teardown or the reconcile) is the later of the two
+    and its removal fails after the tick's released the row, its key-based failure
+    write finds no row of the key that is not `RELEASED` and inserts a new FAILED
+    intended-`RELEASED` row, which the tick then removes again. When the tick is the
+    later and its removal fails after the other released the row, its failure write is
+    by row id, matches no FAILED row, and writes nothing.
 - Only an event's status is corroborated, not its device ids (WIRE-GATE-5), and NATS
   itself has no authentication. Recorded in the comment above
   `_EVENT_CORROBORATION_RULES` and in [SECURITY.md](../../SECURITY.md).

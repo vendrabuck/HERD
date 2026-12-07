@@ -28,7 +28,14 @@ handler function" idiom the rest of this live-PG suite uses) to prove both
 the write and the ``ForkL3RouteResponse`` read-back round-trip the field
 byte-for-byte.
 
-This file creates exactly one throwaway ``reservation_fork`` row (random UUID
+It also proves the destination's width (issue #1803): a destination holding an IPv6
+zone id is refused by the parser, and the form the parser wrote for one before, the
+canonical network with the zone kept and ``/128`` appended (68 characters for a
+64-character ``fe80::1%<zone>``), is refused by PostgreSQL with SQLSTATE 22001 in
+``fork_l3_routes.destination`` (``varchar(64)``), while the longest canonical form
+of a destination without a zone id is stored.
+
+Each test creates exactly one throwaway ``reservation_fork`` row (random UUID
 reservation_id, no cross-schema FK) and deletes it in a ``finally``;
 ``fork_versions`` and ``fork_l3_routes`` rows cascade-delete with their fork
 (``ON DELETE CASCADE`` on both ``fork_id`` columns).
@@ -36,16 +43,23 @@ reservation_id, no cross-schema FK) and deletes it in a ``finally``;
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 
 import pytest
 from app.models.fork import ForkStatus_ACTIVE, ForkVersion, ReservationFork
 from app.routes.forks import get_fork_internal
-from app.services.fork_save_service import resolve_canvas_wiring
+from app.services.fork_save_service import l3_row_from_spec, resolve_canvas_wiring
 from app.services.fork_save_service import save_fork as _real_save_fork
-from app.services.l3_intent import parse_l3_intent
+from app.services.l3_intent import (
+    L3IntentMalformed,
+    RouteSpec,
+    parse_l3_intent,
+    parse_node_l3,
+)
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
@@ -184,5 +198,36 @@ async def test_worst_case_virtual_router_round_trips_through_save_and_internal_g
         assert route.next_hop is None
         assert route.virtual_router == virtual_router
         assert len(route.virtual_router) == 64
+    finally:
+        await _delete_fork(session_factory, fork_id)
+
+
+@pytest.mark.asyncio
+async def test_a_zone_id_destination_never_reaches_the_route_row(session_factory):
+    zoned = "fe80::1%" + "a" * 56
+    with pytest.raises(L3IntentMalformed):
+        parse_node_l3("n1", {"routes": [{"destination": zoned, "interface": "eth0"}]})
+    [longest] = parse_node_l3(
+        "n1", {"routes": [{"destination": ":".join(["ffff"] * 8), "interface": "eth0"}]}
+    )
+    assert len(longest.destination) == 43
+    before_the_refusal = RouteSpec(
+        destination=str(ipaddress.ip_network(zoned, strict=False)),
+        next_hop=None,
+        interface="eth0",
+        virtual_router=None,
+    )
+    assert len(before_the_refusal.destination) == 68
+
+    _reservation_id, fork_id = await _make_empty_active_fork(session_factory)
+    try:
+        async with session_factory() as db:
+            db.add(l3_row_from_spec(fork_id, uuid.uuid4(), longest, "zone-id-test"))
+            await db.flush()
+            db.add(l3_row_from_spec(fork_id, uuid.uuid4(), before_the_refusal, "zone-id-test"))
+            with pytest.raises(DBAPIError) as exc:
+                await db.flush()
+            await db.rollback()
+        assert exc.value.orig.sqlstate == "22001"
     finally:
         await _delete_fork(session_factory, fork_id)

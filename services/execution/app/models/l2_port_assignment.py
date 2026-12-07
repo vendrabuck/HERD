@@ -76,8 +76,10 @@ class L2PortAssignment(Base):
     channels take: a retry stamps it `now + budget` under a compare-and-swap
     immediately before this row's own driver call and every record path clears it,
     so the manual channel and the background tick can never drive the same row at
-    once. NULL means unclaimed; a stamp in the past is expired and reclaimable, so
-    a process that dies mid-drive needs no reaper.
+    once. The terminal teardown's park of a FAILED row also stamps it, for the
+    removal the teardown then drives with no claim (issue #1814). NULL means
+    unclaimed; a stamp in the past is expired and reclaimable, so a process that dies
+    mid-drive needs no reaper.
     """
 
     __tablename__ = "l2_port_assignments"

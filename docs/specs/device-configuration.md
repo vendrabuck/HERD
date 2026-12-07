@@ -225,7 +225,7 @@ Execution routes:
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-15, CFG-GATE-4 |
+| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-16, CFG-GATE-4 |
 | GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3 |
 | GET | `/runs/{id}` | admin | 200 | CFG-RUN-4 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
@@ -253,7 +253,7 @@ None. Inventory has no NATS connection, and the driver-action routes publish not
 | GET | `/devices/{id}/config-versions/latest/internal` (inventory) | `X-Internal-Token` | execution's wiring consumer, cabling's routing-intent validation | the highest-numbered version, `config` included | CFG-VER-14 |
 | GET | `/devices/{id}/apply-jobs/internal` (inventory) | `X-Internal-Token` | ai-orchestrator (purpose classification) | `{count, names}` | CFG-JOB-14 |
 | GET | `/drivers/{id}/config-schema?sha256&filename&connection_type` (execution) | `X-Internal-Token` | inventory (the schema proxy and config validation) | `{driver_id, sha256, has_schema, schema, source}` | CFG-SCHEMA-10 |
-| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-GATE-4 |
+| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-GATE-4 |
 | POST | `/internal/validate-package` (execution) | `X-Internal-Token` | ai-orchestrator (recipe drafting) | the validation report | CFG-VAL-1 to CFG-VAL-9 |
 
 Execution's `POST /device-check` (an on-demand login, status, and logout of one device)
@@ -1058,6 +1058,18 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   with a driver value. \
   Enforced in: `services/execution/app/services/driver_sandbox.py` (`NUL_MARKER`, `INTEGER_COLUMN_MIN`, `INTEGER_COLUMN_MAX`, `storable_driver_value`); `services/execution/app/services/execution_service.py` (`driver_result_failed`, `insert_command_log`) \
   Pinned by: `services/execution/tests/test_driver_text_nul.py` (`test_the_marker_is_the_json_escape_of_a_nul`, `test_driver_text_has_each_nul_replaced_and_nothing_else`, `test_a_transcript_row_is_read_as_parsed`, `test_the_error_a_driver_returned_comes_back_with_each_nul_replaced`, `test_a_dry_run_whose_driver_builds_a_nul_ends_success_with_the_marker_stored`, `test_a_failure_whose_driver_error_holds_a_nul_ends_failed_with_the_marker`, `test_a_response_that_is_not_text_is_stored_as_its_json_text`); `services/execution/tests/test_driver_values_storable.py` (`test_every_sink_gets_a_storable_value_of_every_class`, `test_the_sinks_are_every_text_and_integer_column_a_driver_value_reaches`, `test_the_error_a_driver_returned_is_storable_text_of_every_class`, `test_a_falsy_driver_error_is_the_fixed_text`, `test_insert_command_log_stores_a_row_of_every_value_class`, `test_a_driver_error_of_any_class_fails_the_run_with_the_drivers_text`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_a_driver_error_that_is_not_storable_text_lands_as_text_on_the_failed_row`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_postgres_refuses_a_nul_in_a_transcript_command`, `test_a_dry_run_whose_driver_builds_a_nul_ends_success_with_the_marker_stored`, `test_a_driver_error_holding_a_nul_is_stored_with_the_marker`, `test_a_driver_error_of_any_class_is_stored_as_text_on_postgres`, `test_each_sink_refuses_the_raw_value_and_takes_the_converted_one`)
+- **CFG-EXEC-16.** `POST /execute` and `POST /execute/internal` whose `action` is longer
+  than 50 characters, or whose `port_a` or `port_b` is longer than 255, answer 422 with
+  one item `{"type": "string_too_long", "loc": ["body", "<field>"], "msg": "String
+  should have at most <n> characters"}` before any device read, run row, or driver
+  call. Each is written to its column of the run (`execution_runs.action`
+  `varchar(50)`, `port_a` and `port_b` `varchar(255)`), which PostgreSQL holds to its
+  width (SQLSTATE 22001); before issue #1803 such a value answered 500 when the run row
+  was written. A value of exactly the column's width, counted in characters, is taken.
+  The run list's `status` filter is only compared with `execution_runs.status` and is
+  not bounded: an over-long value matches no run. \
+  Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/execution/app/models/execution_run.py` (`ACTION_MAX_LENGTH`, `PORT_MAX_LENGTH`); `services/common/herd_common/column_text.py` (`column_text`, `written_to`, `classification_problems`) \
+  Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_field_at_its_column_length_passes_and_one_more_is_the_one_item`, `test_an_execute_one_past_a_column_is_a_422_before_any_run`, `test_an_execute_at_each_column_length_reaches_the_run_unchanged`); `services/execution/tests/test_request_column_bounds_live_pg.py` (`test_an_execute_one_past_a_column_is_a_422_with_no_statement`, `test_postgres_takes_a_run_at_the_column_length_and_refuses_one_more`, `test_an_over_long_status_filter_matches_no_run`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
@@ -1964,6 +1976,7 @@ status.
 | 422 | `reservation_id must reference a reservation you own that includes this device`, `reservation_id must reference a reservation that includes this device` (an admin) | a `POST /execute` naming a reservation that fails CFG-EXEC-3 | CFG-EXEC-3 |
 | 422 | `this driver does not advertise dry-run support; refuse to fire a dry-run that would hit the wire` | a dry-run schedule for a driver without dry-run support | CFG-JOB-6 |
 | 422 | `internal execute is restricted to action='configure'` | `POST /execute/internal` of another action | CFG-EXEC-6 |
+| 422 | validation list, one item of type `string_too_long` | a `POST /execute` or `POST /execute/internal` whose `action` is past 50 characters or whose `port_a` or `port_b` is past 255 | CFG-EXEC-16 |
 | 422 | `Only the Hypervisor connection type is supported for package validation`; `package_b64 is not valid base64`; `package exceeds the <N> byte validation limit`; `package is empty` | a validation request the route refuses | CFG-VAL-1, CFG-VAL-2 |
 | 500 | `Internal API token not configured` | an execution internal route when execution has no token | CFG-EXEC-6, CFG-VAL-1 |
 | 503 | `Could not verify the reservation; nothing was scheduled. Retry the request.` | a schedule whose reservation cannot be checked | CFG-JOB-4 |

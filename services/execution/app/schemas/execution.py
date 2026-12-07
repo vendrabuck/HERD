@@ -2,9 +2,11 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
-from herd_common.column_text import ColumnText, refuse_nul_deep
+from herd_common.column_text import column_text, refuse_nul_deep
 from herd_common.device_config import withhold_legacy_refusal_text
 from pydantic import AfterValidator, BaseModel, field_serializer, field_validator
+
+from app.models.execution_run import ACTION_MAX_LENGTH, PORT_MAX_LENGTH
 
 
 class ExecutionRunResponse(BaseModel):
@@ -71,11 +73,13 @@ class DeviceCheckResponse(BaseModel):
 
 class ManualExecuteRequest(BaseModel):
     device_id: uuid.UUID
-    action: ColumnText
+    # Written to execution_runs.action and port_a, port_b before the run starts: each
+    # is bounded by its column, which PostgreSQL holds to (CFG-EXEC-16, #1803).
+    action: column_text(ACTION_MAX_LENGTH)
     user_id: uuid.UUID
     reservation_id: uuid.UUID | None = None
-    port_a: ColumnText | None = None
-    port_b: ColumnText | None = None
+    port_a: column_text(PORT_MAX_LENGTH) | None = None
+    port_b: column_text(PORT_MAX_LENGTH) | None = None
     # The driver's keyword arguments, stored as `json` but turned by the driver into
     # command lines its transcript writes to a text column: a NUL character in any
     # string or key is refused before any run (CFG-EXEC-14).

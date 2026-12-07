@@ -176,6 +176,41 @@ async def _poll_runs(
     return matched
 
 
+async def _settled_runs(
+    client,
+    reservation_id: str,
+    action: str,
+    *,
+    count: int,
+    settle: float = 3.0,
+    timeout: float = 45.0,
+    interval: float = 0.5,
+) -> list[dict]:
+    """Every run of `action` for the reservation, once they have stopped changing.
+
+    Polls until there are at least `count` such runs, none of them PENDING or RUNNING,
+    and the same set of run ids is read again after `settle` seconds (longer than one
+    retry tick's drive of a row, as `retire_failed_rows_from_the_tick` settles), so a
+    run another channel started meanwhile is in the answer. Returns the last read
+    (possibly short or unsettled on timeout; callers assert).
+    """
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    runs: list[dict] = []
+    while loop.time() < deadline:
+        runs = await _runs(client, reservation_id, action)
+        if len(runs) >= count and all(r["status"] not in ("PENDING", "RUNNING") for r in runs):
+            await asyncio.sleep(settle)
+            again = await _runs(client, reservation_id, action)
+            if {r["id"] for r in again} == {r["id"] for r in runs} and all(
+                r["status"] not in ("PENDING", "RUNNING") for r in again
+            ):
+                return again
+            continue
+        await asyncio.sleep(interval)
+    return runs
+
+
 def _method_kwargs(run: dict) -> dict:
     return run["input_params"]["method_kwargs"]
 
@@ -427,13 +462,19 @@ async def test_l1_failed_event_disconnects_applied_pairs_and_failed_builds(
     RELEASED and drives disconnect_ports for its pair (WIRE-TEARDOWN-6). The broken
     switch raises on connect_ports only (`mock_raise_actions`), and the stateless mock
     acknowledges a disconnect of a pair it never connected, so that disconnect is a
-    SUCCESS run and both rows end RELEASED on the wiring-status surface. A redelivered
-    terminal event is then a no-op on both switches.
+    SUCCESS run and both rows end RELEASED on the wiring-status surface. Each switch is
+    disconnected exactly once: since issue #1814 the teardown's park leaves the broken
+    row held until its own disconnect is recorded, so the background retry tick cannot
+    drive that disconnect a second time meanwhile. A redelivered terminal event is then
+    a no-op on both switches: the set of disconnect runs, read once it stopped changing
+    before the redelivery, is the same after it.
 
     Before the cancel, the broken row is pushed past the retry tick's attempts cap
     with manual retries (`retire_failed_rows_from_the_tick`): the teardown leaves a row
     alone while a retry pass holds a live claim on it, so a cancel inside a tick's
-    drive of the row would see that documented outcome instead. A FAILED row with a
+    drive of the row would see that documented outcome instead. That keeps the tick
+    off the row only until the teardown parks it, since the park resets its attempts
+    to 0; from then on the park's hold does (#1814). A FAILED row with a
     pinned (non-retryable) reason is left alone by the teardown; this seam cannot
     produce one on a real switch pair (the stack's driver upload refuses a package
     that cannot load), so that case is pinned by the execution unit suite
@@ -489,10 +530,16 @@ async def test_l1_failed_event_disconnects_applied_pairs_and_failed_builds(
         # still-ACTIVE row would now be acked, unverified, by the corroboration
         # gate rather than driving any teardown.
         await _cancel_for_real(admin_client, res_id)
-        disconnects = await _poll_runs(admin_client, res_id, "disconnect_ports", count=2)
-        assert {str(r["device_id"]) for r in disconnects} == {sw_ok["id"], sw_broken["id"]}, (
-            "teardown must disconnect the applied pair and the failed build's pair"
+        disconnects = await _settled_runs(admin_client, res_id, "disconnect_ports", count=2)
+        assert sorted(str(r["device_id"]) for r in disconnects) == sorted(
+            [sw_ok["id"], sw_broken["id"]]
+        ), (
+            "teardown must disconnect the applied pair and the failed build's pair, each "
+            "exactly once (a second disconnect of the parked pair means a retry drove it "
+            "while the teardown did)"
         )
+        assert all(r["status"] == "SUCCESS" for r in disconnects), disconnects
+        before_redelivery = {r["id"] for r in disconnects}
 
         def _pairs(runs, switch_id):
             return {
@@ -509,10 +556,11 @@ async def test_l1_failed_event_disconnects_applied_pairs_and_failed_builds(
         assert all(c["status"] == "RELEASED" for c in l1_rows), l1_rows
 
         # Redelivery: a duplicate terminal event for the now-CANCELLED reservation.
-        # Both rows are RELEASED, so the teardown finds nothing to drive. Ordering
-        # anchor (issue #1147): book a later wired reservation on the healthy switch
-        # and wait for its connect; the consumer handles the stream in order, so the
-        # redelivered event was fully processed by then.
+        # Both rows are RELEASED, so the teardown finds nothing to drive: the disconnect
+        # runs after it are exactly the settled set read above. Ordering anchor (issue
+        # #1147): book a later wired reservation on the healthy switch and wait for its
+        # connect; the consumer handles the stream in order, so the redelivered event
+        # was fully processed by then.
         await _publish_event("reservation.failed", res_id, device_ids)
         dut_c, dut_d = await fresh_devices(2)
         connections.append(await _connect(admin_client, dut_c["id"], "eth0", sw_ok["id"], "ok-p3"))
@@ -524,10 +572,8 @@ async def test_l1_failed_event_disconnects_applied_pairs_and_failed_builds(
         assert await _poll_runs(admin_client, anchor["id"], "connect_ports"), (
             "anchor reservation was never provisioned"
         )
-        after = await _runs(admin_client, res_id, "disconnect_ports")
-        assert sorted(str(r["device_id"]) for r in after) == sorted(
-            [sw_ok["id"], sw_broken["id"]]
-        ), "a redelivered terminal event drove another disconnect"
+        after = {r["id"] for r in await _runs(admin_client, res_id, "disconnect_ports")}
+        assert after == before_redelivery, "the redelivered terminal event drove a disconnect"
     finally:
         if anchor:
             await admin_client.delete(f"/reservations/{anchor['id']}")

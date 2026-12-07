@@ -20,9 +20,12 @@ from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.services._uuid_utils import as_uuid as _as_uuid
 from app.services.wiring_claim import (
+    TeardownHolds,
     WiringRowClaims,
+    claim_budget,
     claim_write_clauses,
     direction_guarded_values,
+    teardown_park_stamp,
     unclaimed,
 )
 from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
@@ -973,6 +976,8 @@ async def park_stale_l1_build(
     db: AsyncSession,
     assignment_id: uuid.UUID,
     reason: str,
+    *,
+    hold: TeardownHolds | None = None,
 ) -> L1ConnectionAssignment | None:
     """Flip a FAILED intended-ACTIVE row to intended RELEASED: its build intent is gone.
 
@@ -987,6 +992,16 @@ async def park_stale_l1_build(
     untouched: ACTIVE means a concurrent writer proved the pair connects (the #412
     discipline; the widened reconcile release settles it on a later pass), RELEASED means
     it is already settled.
+
+    `hold` (issue #1814) is passed only by the terminal teardown, which drives the
+    row's disconnect itself right after this park, with no claim: the row is then left
+    held for one row's drive (`claimed_until` now plus `wiring_claim.claim_budget()`,
+    `wiring_claim.teardown_park_stamp`) instead of unclaimed, so neither the retry tick's
+    due select nor a claim takes it while the teardown drives it, and the stamp is
+    recorded in `hold` after the commit. The teardown's release or failure write clears
+    the stamp, and so does the teardown's `TeardownHolds.clear` when it ends before
+    either. Every other caller hands the row to the release channels and drops the
+    claim (issue #817).
     """
     result = await db.execute(
         select(L1ConnectionAssignment).where(L1ConnectionAssignment.id == assignment_id)
@@ -997,9 +1012,11 @@ async def park_stale_l1_build(
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    # Parking hands the row to the release channel; drop the claim (issue #817).
-    row.claimed_until = None
+    stamp = teardown_park_stamp(row.claimed_until, claim_budget()) if hold is not None else None
+    row.claimed_until = stamp
     await db.commit()
+    if hold is not None and stamp is not None:
+        hold.record(L1ConnectionAssignment, row.id, stamp)
     logger.warning(
         "Build intent gone for L1 assignment %s (switch %s pair (%s, %s), reservation %s); "
         "parked FAILED intended RELEASED for the release-direction channels",
