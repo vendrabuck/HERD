@@ -23,7 +23,7 @@ from herd_common.bounded_tar import (
     TarReadLimitError,
 )
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES as MAX_TAR_READ_BYTES
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -576,9 +576,10 @@ async def load_driver(
 ) -> str:
     """Load a driver package: check cache, download if needed, extract, validate, cache.
 
-    The cache holds exactly the package version ``driver_sha256`` names: an entry is
-    used only when it was recorded under that SHA256, and an entry is recorded only
-    for downloaded bytes whose SHA256 equals it, checked before anything is extracted.
+    A cache entry is used only for the version its SHA256 names: it is served only to
+    a load given that SHA256, and recorded only for downloaded bytes whose SHA256
+    equals it, checked before anything is extracted. A hit does not read the entry's
+    directory from disk again.
 
     Returns the local path to the extracted driver directory.
     Raises DriverDigestInvalidError when ``driver_sha256`` is not 64 lowercase
@@ -691,8 +692,9 @@ async def load_driver(
 
     # Record the cache row (issue #1097): a real insert-or-nothing on the unique
     # driver_id, then a re-read, so a concurrent first load of the same driver
-    # never fails on the unique constraint. The loser adopts the winner's row
-    # when it holds the same package, and discards its own extraction.
+    # never fails on the unique constraint; a row for another version is replaced
+    # by a compare-and-swap (issue #1821). A load that finds the row holding its own
+    # package adopts it and discards its own extraction.
     local_path = await _record_cache_row(
         db,
         driver_id=driver_id,
@@ -727,6 +729,12 @@ async def _read_cache_row(db: AsyncSession, driver_id: uuid.UUID) -> DriverCache
     return result.scalar_one_or_none()
 
 
+# How many times _record_cache_row reads the cache row and tries to write it before it
+# serves its extraction unrecorded (CFG-LOAD-5). Each try that fails does so because
+# another load changed or deleted the row between this load's read and its write.
+CACHE_ROW_WRITE_ATTEMPTS = 3
+
+
 async def _record_cache_row(
     db: AsyncSession,
     *,
@@ -739,56 +747,98 @@ async def _record_cache_row(
     """Write the driver's cache row for a freshly extracted package; return the
     directory the caller should load from.
 
+    Each try reads the row and then:
+
     - No row: insert ours with ON CONFLICT DO NOTHING, commit, and re-read. When
-      the re-read row is ours, we won.
-    - A row for the SAME sha256 whose directory exists (a concurrent first load
-      won the insert): adopt it and remove our own extraction, so one directory
+      the re-read row is ours, we won; when another load's insert won, the row it
+      wrote is judged below; when the row is gone again, the next try starts over.
+    - A row for the SAME sha256 whose directory exists (a concurrent load recorded
+      this version first): adopt it and remove our own extraction, so one directory
       serves the package.
-    - Any other row (a different sha256, or a directory that is gone): update it
-      in place to ours, the behavior load_driver always had for a stale row.
+    - Any other row (a different sha256, or a directory that is gone): replace it
+      with ONE compare-and-swap UPDATE on the row id and the sha256 and local_path
+      this try read, writing all four columns, so the row always holds one version's
+      sha256, directory, metadata, and config schema together. One row updated:
+      commit, then remove the replaced directory (never before the commit) and serve
+      ours. None updated (another load changed the row after our read): the next try
+      reads the row as it is now, adopting it when it now holds this version.
+
+    After CACHE_ROW_WRITE_ATTEMPTS tries that each found the row changed, our
+    extraction is served for this call without being recorded. No row names that
+    directory, so no later load removes it, and it cannot be removed here: the caller
+    runs the driver from it after this returns, and the loader is not told when that
+    ends. It stays under the cache path until it is removed by hand. Any exception
+    (a failed commit, a cancellation) removes our extraction and leaves the replaced
+    directory in place.
     """
     ours = str(dest_dir)
-    existing = await _read_cache_row(db, driver_id)
-    if existing is None:
-        await db.execute(
-            _insert_cache_row_if_absent(
-                db.get_bind().dialect.name,
-                {
-                    "id": uuid.uuid4(),
-                    "driver_id": driver_id,
-                    "sha256": driver_sha256,
-                    "local_path": ours,
-                    "metadata_json": metadata_json,
-                    "config_schema_json": config_schema_json,
-                },
+    try:
+        for _ in range(CACHE_ROW_WRITE_ATTEMPTS):
+            existing = await _read_cache_row(db, driver_id)
+            if existing is None:
+                await db.execute(
+                    _insert_cache_row_if_absent(
+                        db.get_bind().dialect.name,
+                        {
+                            "id": uuid.uuid4(),
+                            "driver_id": driver_id,
+                            "sha256": driver_sha256,
+                            "local_path": ours,
+                            "metadata_json": metadata_json,
+                            "config_schema_json": config_schema_json,
+                        },
+                    )
+                )
+                await db.commit()
+                existing = await _read_cache_row(db, driver_id)
+                if existing is None:
+                    # Another load's insert won and the row was deleted since
+                    # (get_cached_driver deletes a row whose directory is gone).
+                    continue
+                if existing.local_path == ours:
+                    return ours
+
+            if existing.sha256 == driver_sha256 and Path(existing.local_path).exists():
+                logger.info(
+                    "Driver cache row written by a concurrent load; adopting it",
+                    extra={"driver_id": str(driver_id), "path": existing.local_path},
+                )
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                return existing.local_path
+
+            replaced_path = existing.local_path
+            swapped = await db.execute(
+                update(DriverCache)
+                .where(
+                    DriverCache.id == existing.id,
+                    DriverCache.sha256 == existing.sha256,
+                    DriverCache.local_path == replaced_path,
+                )
+                .values(
+                    sha256=driver_sha256,
+                    local_path=ours,
+                    metadata_json=metadata_json,
+                    config_schema_json=config_schema_json,
+                )
+                .execution_options(synchronize_session=False)
             )
-        )
-        await db.commit()
-        existing = await _read_cache_row(db, driver_id)
-        if existing is None or existing.local_path == ours:
-            # existing is None only if a concurrent load deleted the winner's row
-            # between our insert and the re-read (get_cached_driver deletes a row
-            # whose directory is gone); our extraction is valid, so serve it (the
-            # next load re-caches).
-            return ours
-
-    if existing.sha256 == driver_sha256 and Path(existing.local_path).exists():
-        logger.info(
-            "Driver cache row written by a concurrent load; adopting it",
-            extra={"driver_id": str(driver_id), "path": existing.local_path},
-        )
+            await db.commit()
+            if swapped.rowcount == 1:
+                if replaced_path != ours:
+                    # The replaced directory held another package (or is already
+                    # gone). This is the only place an entry for another SHA256 is
+                    # removed: after a load of the expected version has succeeded
+                    # and its row is committed.
+                    shutil.rmtree(replaced_path, ignore_errors=True)
+                return ours
+    except BaseException:
         shutil.rmtree(dest_dir, ignore_errors=True)
-        return existing.local_path
+        raise
 
-    replaced_path = existing.local_path
-    existing.sha256 = driver_sha256
-    existing.local_path = ours
-    existing.metadata_json = metadata_json
-    existing.config_schema_json = config_schema_json
-    await db.commit()
-    if replaced_path != ours:
-        # The replaced directory held another package (or is already gone). This
-        # is the only place an entry for another SHA256 is removed: after a load
-        # of the expected version has succeeded.
-        shutil.rmtree(replaced_path, ignore_errors=True)
+    logger.warning(
+        "Driver cache row changed by concurrent loads on every one of %d tries; "
+        "serving this load's directory unrecorded",
+        CACHE_ROW_WRITE_ATTEMPTS,
+        extra={"driver_id": str(driver_id), "path": ours},
+    )
     return ours

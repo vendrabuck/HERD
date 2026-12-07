@@ -17,7 +17,11 @@ whose `driver_cache` table is filled with rows of several drivers at the 0025 sh
 - a first load whose download does not hash to the expected SHA256 leaves the marked
   row and its directory exactly as they were, and a good download after it replaces
   them;
-- the downgrade is a no-op: every row is read back unchanged.
+- the downgrade is a no-op: every row is read back unchanged;
+- concurrent first loads after the upgrade, every one past its read of the marked row
+  before any writes, replace it through the loader's compare-and-swap: five loads of
+  one version leave one directory and every caller on it, and a load of another
+  version that wrote meanwhile never leaves a row mixing two versions' columns.
 
 Used cache table (issue #819, docs/specs/TESTING.md): in the gate this suite runs
 against the gate's already-used execution schema. It never writes that schema (its
@@ -31,11 +35,14 @@ HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.util
 import io
+import json
 import uuid
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -43,7 +50,13 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from app.models.driver_cache import DriverCache
-from app.services.driver_loader import DriverDigestMismatchError, is_sha256_hex, load_driver
+from app.services import driver_loader
+from app.services.driver_loader import (
+    DEFAULT_DRIVER_METADATA,
+    DriverDigestMismatchError,
+    is_sha256_hex,
+    load_driver,
+)
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -85,10 +98,12 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-def _package(tag: str) -> bytes:
+def _package(tag: str, metadata: dict | None = None) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("driver.py", DRIVER_PY + f"\nVERSION = {tag!r}\n")
+        if metadata is not None:
+            zf.writestr("driver_metadata.json", json.dumps(metadata))
     return buf.getvalue()
 
 
@@ -240,3 +255,169 @@ async def test_migration_0026_makes_every_entry_load_once_more_and_downgrade_kee
             ).scalar_one()
         await execution.dispose()
     assert exists == 0
+
+
+@asynccontextmanager
+async def _scratch_cache():
+    """An engine on a scratch schema of its own holding an empty `driver_cache`,
+    created and committed, dropped after."""
+    scratch = f"driver_cache_cas_{uuid.uuid4().hex[:12]}"
+    execution = _engine(EXECUTION_SCHEMA)
+    await assert_connected_schema(execution, EXECUTION_SCHEMA)
+    async with execution.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{scratch}"'))
+    engine = _engine(scratch)
+    try:
+        await assert_connected_schema(engine, scratch)
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda c: DriverCache.metadata.create_all(c, tables=[DriverCache.__table__])
+            )
+        yield engine
+    finally:
+        await engine.dispose()
+        async with execution.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{scratch}" CASCADE'))
+        async with execution.connect() as conn:
+            exists = (
+                await conn.execute(
+                    text("SELECT count(*) FROM information_schema.schemata WHERE schema_name = :s"),
+                    {"s": scratch},
+                )
+            ).scalar_one()
+        await execution.dispose()
+        assert exists == 0
+
+
+async def _seed_marked_row(engine, cache_root: Path, driver_id: uuid.UUID) -> Path:
+    """A row as migration 0026 leaves it, with its directory and default metadata."""
+    old_dir = cache_root / f"{driver_id}-before-0026"
+    old_dir.mkdir()
+    (old_dir / "driver.py").write_text(DRIVER_PY + "\nVERSION = 'cached'\n")
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO driver_cache (id, driver_id, sha256, local_path, metadata_json, "
+                "config_schema_json) VALUES (:id, :d, :s, :p, :m, NULL)"
+            ),
+            {
+                "id": uuid.uuid4(),
+                "d": driver_id,
+                "s": _migration.UNCHECKED_MARKER,
+                "p": str(old_dir),
+                "m": json.dumps(DEFAULT_DRIVER_METADATA),
+            },
+        )
+    return old_dir
+
+
+async def test_concurrent_first_loads_after_the_upgrade_share_one_directory(tmp_path):
+    n = 5
+    driver_id = uuid.uuid4()
+    package = _package("new")
+    sha = hashlib.sha256(package).hexdigest()
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    real_read = driver_loader._read_cache_row
+    arrived = 0
+    all_read = asyncio.Event()
+
+    async def _read(session, did):
+        nonlocal arrived
+        row = await real_read(session, did)
+        arrived += 1
+        if arrived == n:
+            all_read.set()
+        await all_read.wait()
+        return row
+
+    async with _scratch_cache() as engine:
+        old_dir = await _seed_marked_row(engine, cache_root, driver_id)
+        (row_id,) = [r[0] for r in await _rows(engine)]
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def _one():
+            async with sessions() as session:
+                return await load_driver(session, driver_id, sha, "driver.zip", "Layer 1 Switch")
+
+        with (
+            patch.object(
+                driver_loader, "download_driver_package", new=AsyncMock(return_value=package)
+            ),
+            patch.object(driver_loader, "extract_config_schema_json", return_value=None),
+            patch.object(driver_loader, "_read_cache_row", new=_read),
+            patch("app.services.driver_loader.settings") as mock_settings,
+        ):
+            mock_settings.driver_cache_path = str(cache_root)
+            paths = await asyncio.wait_for(asyncio.gather(*[_one() for _ in range(n)]), 60)
+
+        rows = await _rows(engine)
+    assert len(set(paths)) == 1
+    assert [p.name for p in cache_root.iterdir()] == [Path(paths[0]).name]
+    assert not old_dir.exists()
+    assert [(r[0], r[2], r[3]) for r in rows] == [(row_id, sha, paths[0])]
+
+
+async def test_two_versions_racing_after_the_upgrade_leave_one_versions_row(tmp_path):
+    driver_id = uuid.uuid4()
+    package_x = _package("x", {"supports_dry_run": False, "supports_vrf": True})
+    package_y = _package("y")
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    real_read = driver_loader._read_cache_row
+    y_has_read = asyncio.Event()
+    x_is_done = asyncio.Event()
+    reads = 0
+
+    async def _read(session, did):
+        nonlocal reads
+        reads += 1
+        row = await real_read(session, did)
+        if reads == 1:
+            y_has_read.set()
+            await x_is_done.wait()
+        return row
+
+    def _schema(driver_dir):
+        if "VERSION = 'x'" in (Path(driver_dir) / "driver.py").read_text():
+            return '{"fields": {"x": {"type": "string"}}}'
+        return None
+
+    async with _scratch_cache() as engine:
+        old_dir = await _seed_marked_row(engine, cache_root, driver_id)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def _one(package):
+            async with sessions() as session:
+                return await load_driver(
+                    session,
+                    driver_id,
+                    hashlib.sha256(package).hexdigest(),
+                    "driver.zip",
+                    "Layer 1 Switch",
+                )
+
+        with (
+            patch.object(
+                driver_loader,
+                "download_driver_package",
+                new=AsyncMock(side_effect=[package_y, package_x]),
+            ),
+            patch.object(driver_loader, "extract_config_schema_json", new=_schema),
+            patch.object(driver_loader, "_read_cache_row", new=_read),
+            patch("app.services.driver_loader.settings") as mock_settings,
+        ):
+            mock_settings.driver_cache_path = str(cache_root)
+            y_task = asyncio.create_task(_one(package_y))
+            await asyncio.wait_for(y_has_read.wait(), 60)
+            x_path = await asyncio.wait_for(_one(package_x), 60)
+            x_is_done.set()
+            y_path = await asyncio.wait_for(y_task, 60)
+
+        ((_id, _d, sha, local_path, metadata_json, config_schema_json, _at),) = await _rows(engine)
+    assert (sha, local_path) == (hashlib.sha256(package_y).hexdigest(), y_path)
+    assert json.loads(metadata_json) == DEFAULT_DRIVER_METADATA
+    assert config_schema_json is None
+    assert [p.name for p in cache_root.iterdir()] == [Path(y_path).name]
+    assert not old_dir.exists()
+    assert not Path(x_path).exists()

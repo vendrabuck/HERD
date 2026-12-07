@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import tempfile
 import uuid
 import zipfile
@@ -12,6 +13,7 @@ import pytest
 from app.database import Base
 from app.models.driver_cache import DriverCache
 from app.services.driver_loader import (
+    DEFAULT_DRIVER_METADATA,
     DriverPackageError,
     download_driver_package,
     driver_load_failure_text,
@@ -109,6 +111,14 @@ def _make_zip(driver_code: str) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("driver.py", driver_code)
+    return buf.getvalue()
+
+
+def _make_zip_with_metadata(driver_code: str, metadata: dict) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("driver.py", driver_code)
+        zf.writestr("driver_metadata.json", json.dumps(metadata))
     return buf.getvalue()
 
 
@@ -1282,6 +1292,287 @@ async def test_an_entry_recorded_before_the_check_loads_once_more_and_is_replace
     assert [(r[2], r[3]) for r in await _all_cache_rows(db)] == [(_sha(PACKAGE_A), path)]
     assert await _load(db, cache_root, download, driver_id, _sha(PACKAGE_A)) == path
     assert download.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 31, 63])
+async def test_a_download_one_hex_character_away_from_the_expected_sha256_is_refused(
+    db, tmp_path, index
+):
+    """The whole digest is compared: an expected value equal to the download's own
+    SHA256 but for ONE hexadecimal character, at the first, a middle, or the last
+    position, is a mismatch: nothing extracted, no row."""
+    from app.services import driver_loader
+    from app.services.driver_loader import DriverDigestMismatchError
+
+    real = _sha(PACKAGE_A)
+    expected = real[:index] + ("0" if real[index] != "0" else "1") + real[index + 1 :]
+    assert len(expected) == 64 and expected != real
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    extract = patch.object(
+        driver_loader, "extract_driver_package", wraps=driver_loader.extract_driver_package
+    )
+    with extract as extract_spy, pytest.raises(DriverDigestMismatchError):
+        await _load(db, cache_root, AsyncMock(return_value=PACKAGE_A), uuid.uuid4(), expected)
+
+    assert extract_spy.call_count == 0
+    assert list(cache_root.iterdir()) == []
+    assert await _all_cache_rows(db) == []
+
+
+# --- Replacing an entry for another version under concurrency (issue #1821) ---
+#
+# Every replace goes through ONE compare-and-swap UPDATE on the row id and the sha256
+# and directory the load read, writing all four columns (CFG-LOAD-5, CFG-LOAD-6).
+
+
+async def _file_engine(tmp_path):
+    """A file-backed SQLite engine, so concurrent sessions are separate connections."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cache.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    return engine, async_sessionmaker(engine, expire_on_commit=False)
+
+
+def _schema_by_version(driver_dir) -> str | None:
+    """The schema step, patched: version X publishes a schema, every other none."""
+    if "VERSION = 'x'" in (Path(driver_dir) / "driver.py").read_text():
+        return json.dumps({"fields": {"x": {"type": "string"}}})
+    return None
+
+
+PACKAGE_X = _make_zip_with_metadata(
+    VALID_L1_DRIVER + "\nVERSION = 'x'\n", {"supports_dry_run": False, "supports_vrf": True}
+)
+PACKAGE_Y = _make_zip(VALID_L1_DRIVER + "\nVERSION = 'y'\n")
+
+
+async def _seed_entry_for_another_version(sessions, driver_id, cache_root: Path) -> Path:
+    """The row migration 0026 leaves (`unchecked`), with its directory and the
+    default metadata, the state every first load after the upgrade replaces."""
+    old_dir = cache_root / f"{driver_id}-before"
+    old_dir.mkdir()
+    (old_dir / "driver.py").write_text(VALID_L1_DRIVER)
+    async with sessions() as session:
+        session.add(
+            DriverCache(
+                driver_id=driver_id,
+                sha256="unchecked",
+                local_path=str(old_dir),
+                metadata_json=json.dumps(DEFAULT_DRIVER_METADATA),
+                config_schema_json=None,
+            )
+        )
+        await session.commit()
+    return old_dir
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", [2, 5])
+async def test_concurrent_loads_of_one_version_over_another_versions_entry_share_one_directory(
+    tmp_path, n
+):
+    """N loads of one version, every one past its read of the row for another version
+    before any writes: one replaces the row, every other finds its write refused,
+    re-reads, and adopts the winner. Every caller gets the same directory, it is the
+    only one left on disk, and the replaced directory is gone."""
+    import asyncio
+
+    from app.services import driver_loader
+
+    engine, sessions = await _file_engine(tmp_path)
+    driver_id = uuid.uuid4()
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    old_dir = await _seed_entry_for_another_version(sessions, driver_id, cache_root)
+
+    real_read = driver_loader._read_cache_row
+    arrived = 0
+    all_read = asyncio.Event()
+
+    async def _read(session, did):
+        nonlocal arrived
+        row = await real_read(session, did)
+        arrived += 1
+        if arrived == n:
+            all_read.set()
+        await all_read.wait()
+        return row
+
+    async def _one():
+        async with sessions() as session:
+            return await load_driver(
+                session, driver_id, _sha(PACKAGE_Y), "driver.zip", "Layer 1 Switch"
+            )
+
+    try:
+        with (
+            patch.object(
+                driver_loader, "download_driver_package", new=AsyncMock(return_value=PACKAGE_Y)
+            ),
+            patch.object(driver_loader, "extract_config_schema_json", return_value=None),
+            patch.object(driver_loader, "_read_cache_row", new=_read),
+            patch("app.services.driver_loader.settings") as mock_settings,
+        ):
+            _patch_loader_settings(mock_settings, str(cache_root))
+            paths = await asyncio.wait_for(asyncio.gather(*[_one() for _ in range(n)]), 30)
+
+        assert len(set(paths)) == 1
+        assert [p.name for p in cache_root.iterdir()] == [Path(paths[0]).name]
+        assert not old_dir.exists()
+        async with sessions() as session:
+            row = (await session.execute(select(DriverCache))).scalar_one()
+        assert (row.sha256, row.local_path) == (_sha(PACKAGE_Y), paths[0])
+        assert (Path(paths[0]) / "driver.py").read_text().endswith("VERSION = 'y'\n")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_two_versions_racing_leave_a_row_whose_four_columns_belong_to_one_version(
+    tmp_path,
+):
+    """A load of Y reads the row for another version, then a load of X replaces that
+    row completely (its own metadata declaring VRF support, and a schema), then the
+    load of Y writes. Y's write must not land on the snapshot it read: the row ends
+    holding Y's sha256, directory, metadata, and schema together, and only Y's
+    directory is left. Writing only the columns that differ from a stale snapshot
+    would leave Y's sha256 beside X's metadata and schema."""
+    import asyncio
+
+    from app.services import driver_loader
+
+    engine, sessions = await _file_engine(tmp_path)
+    driver_id = uuid.uuid4()
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    old_dir = await _seed_entry_for_another_version(sessions, driver_id, cache_root)
+
+    real_read = driver_loader._read_cache_row
+    y_has_read = asyncio.Event()
+    x_is_done = asyncio.Event()
+    reads = 0
+
+    async def _read(session, did):
+        nonlocal reads
+        reads += 1
+        row = await real_read(session, did)
+        if reads == 1:
+            # The load of Y: hold its snapshot until X has replaced the row.
+            y_has_read.set()
+            await x_is_done.wait()
+        return row
+
+    async def _one(package):
+        async with sessions() as session:
+            return await load_driver(
+                session, driver_id, _sha(package), "driver.zip", "Layer 1 Switch"
+            )
+
+    try:
+        with (
+            patch.object(
+                driver_loader,
+                "download_driver_package",
+                new=AsyncMock(side_effect=[PACKAGE_Y, PACKAGE_X]),
+            ),
+            patch.object(driver_loader, "extract_config_schema_json", new=_schema_by_version),
+            patch.object(driver_loader, "_read_cache_row", new=_read),
+            patch("app.services.driver_loader.settings") as mock_settings,
+        ):
+            _patch_loader_settings(mock_settings, str(cache_root))
+            y_task = asyncio.create_task(_one(PACKAGE_Y))
+            await asyncio.wait_for(y_has_read.wait(), 30)
+            x_path = await asyncio.wait_for(_one(PACKAGE_X), 30)
+            x_is_done.set()
+            y_path = await asyncio.wait_for(y_task, 30)
+
+        async with sessions() as session:
+            row = (await session.execute(select(DriverCache))).scalar_one()
+        assert (row.sha256, row.local_path) == (_sha(PACKAGE_Y), y_path)
+        assert json.loads(row.metadata_json) == DEFAULT_DRIVER_METADATA
+        assert row.config_schema_json is None
+        assert (Path(y_path) / "driver.py").read_text().endswith("VERSION = 'y'\n")
+        assert [p.name for p in cache_root.iterdir()] == [Path(y_path).name]
+        assert not old_dir.exists()
+        assert not Path(x_path).exists()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_commit_on_the_replace_leaves_the_entry_and_its_directory(db, tmp_path):
+    """The replaced directory is removed only after the replace is committed: a commit
+    that fails leaves the row and the directory of the other version exactly as they
+    were, and removes this load's own extraction."""
+    driver_id = uuid.uuid4()
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    await _load(db, cache_root, AsyncMock(return_value=PACKAGE_A), driver_id, _sha(PACKAGE_A))
+    rows_before = await _all_cache_rows(db)
+    tree_before = _tree(cache_root)
+
+    real_commit = db.commit
+    with (
+        patch.object(db, "commit", new=AsyncMock(side_effect=ConnectionError("commit failed"))),
+        pytest.raises(ConnectionError),
+    ):
+        await _load(db, cache_root, AsyncMock(return_value=PACKAGE_B), driver_id, _sha(PACKAGE_B))
+    await db.rollback()
+    assert db.commit == real_commit
+
+    assert await _all_cache_rows(db) == rows_before
+    assert _tree(cache_root) == tree_before
+
+
+@pytest.mark.asyncio
+async def test_a_row_changed_by_other_loads_on_every_try_is_left_to_them(db, tmp_path):
+    """The compare-and-swap is retried a bounded number of times: when another load
+    changes the row between every read and write, this load stops after
+    CACHE_ROW_WRITE_ATTEMPTS reads, writes nothing over the other loads' row, and
+    serves its own extraction for this call, unrecorded."""
+    from app.services import driver_loader
+    from app.services.driver_loader import CACHE_ROW_WRITE_ATTEMPTS
+    from sqlalchemy import update
+
+    driver_id = uuid.uuid4()
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    db.add(DriverCache(driver_id=driver_id, sha256="unchecked", local_path="/gone"))
+    await db.commit()
+
+    real_read = driver_loader._read_cache_row
+    reads = 0
+
+    async def _read(session, did):
+        nonlocal reads
+        reads += 1
+        row = await real_read(session, did)
+        # Another load replaces the row right after this read.
+        await session.execute(
+            update(DriverCache)
+            .where(DriverCache.driver_id == did)
+            .values(sha256=_sha(b"other %d" % reads), local_path=f"/other-{reads}")
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
+        return row
+
+    with patch.object(driver_loader, "_read_cache_row", new=_read):
+        import asyncio
+
+        path = await asyncio.wait_for(
+            _load(db, cache_root, AsyncMock(return_value=PACKAGE_A), driver_id, _sha(PACKAGE_A)),
+            30,
+        )
+
+    assert reads == CACHE_ROW_WRITE_ATTEMPTS == 3
+    assert Path(path).parent == cache_root
+    assert (Path(path) / "driver.py").read_text().endswith("VERSION = 'a'\n")
+    assert [(r[2], r[3]) for r in await _all_cache_rows(db)] == [
+        (_sha(b"other %d" % reads), f"/other-{reads}")
+    ]
 
 
 # The value class the expected SHA256 is judged on, each refused before the cache is

@@ -150,10 +150,11 @@ async def _status_run(client, device_id: str) -> dict:
 
 
 async def test_a_run_after_a_driver_file_replace_runs_the_new_bytes(admin_client):
-    """Issue #1821: execution's cache holds exactly the package version the device's
-    template names. A status run before a file replace runs version 1 and records its
-    SHA256; the run after it runs version 2 and records version 2's SHA256, each the
-    SHA256 of the bytes uploaded."""
+    """Issue #1821, CFG-LOAD-5: a file replace replaces execution's cache entry. A status
+    run before the replace runs version 1 and records its SHA256; the run after it runs
+    version 2 and records version 2's SHA256, each the SHA256 of the bytes uploaded.
+    The digest check itself (CFG-LOAD-7) is pinned by the unit and functional suites:
+    this run passes on a loader without it too."""
     suffix = uuid.uuid4().hex[:8]
     first, second = _tarball(_versioned_driver(1)), _tarball(_versioned_driver(2))
     files = {"file": ("driver.tar.gz", first, "application/gzip")}
