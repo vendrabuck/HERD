@@ -10,6 +10,7 @@ verdict on PostgreSQL.
 """
 
 import json
+import logging
 import os
 import tempfile
 import uuid
@@ -32,10 +33,10 @@ from app.services.driver_sandbox import (
 from app.services.execution_service import driver_result_failed, insert_command_log
 from app.services.recipe_result import created_instance_ref
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import DateTime, Integer, String, select, text
+from sqlalchemy import DateTime, Integer, String, event, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from tests._driver_values import IDS, SINKS, VALUE_CLASSES
+from tests._driver_values import IDS, NOT_SINKS, SINKS, VALUE_CLASSES, text_at_width
 
 ADMIN_PAYLOAD = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin"}
 DEVICE_ID = str(uuid.uuid4())
@@ -74,14 +75,35 @@ def test_every_sink_gets_a_storable_value_of_every_class(column, case, value, as
     if type(column.type) is Integer:
         assert stored == as_integer
     else:
-        width = _width(column)
-        assert stored == (as_text if as_text is None or width is None else as_text[:width])
+        assert stored == text_at_width(case, as_text, _width(column))
+
+
+def _column_name(column) -> str:
+    return f"{column.table.name}.{column.name}"
 
 
 def test_the_sinks_are_every_text_and_integer_column_a_driver_value_reaches():
-    """The model columns of the sink table: a column added to one of these tables that
-    takes driver text must be added to SINKS, and a sink's type must be one the helper
-    converts."""
+    """Every text or integer column of the execution service's models is a sink or is
+    in `NOT_SINKS` with a reason, never both, so a new column fails here until it is
+    placed; and each sink's type is one the helper converts."""
+    columns = {
+        _column_name(column): column
+        for table in Base.metadata.tables.values()
+        for column in table.columns
+        if isinstance(column.type, (String, Integer))
+    }
+    sinks = {_column_name(column) for column in SINKS}
+    problems = [
+        f"{name}: add it to SINKS or to NOT_SINKS with its reason"
+        for name in sorted(columns.keys() - sinks - NOT_SINKS.keys())
+    ]
+    problems += [f"{name}: both a sink and exempt" for name in sorted(sinks & NOT_SINKS.keys())]
+    problems += [
+        f"{name}: not a text or integer column of the models"
+        for name in sorted((sinks | NOT_SINKS.keys()) - columns.keys())
+    ]
+    problems += [f"{name}: no reason" for name, reason in NOT_SINKS.items() if not reason.strip()]
+    assert problems == []
     for column in SINKS:
         assert type(column.type) is Integer or isinstance(column.type, String), column
     with pytest.raises(TypeError, match="no driver value conversion for a DateTime column"):
@@ -232,7 +254,7 @@ async def test_insert_command_log_stores_a_row_of_every_value_class():
             f"cmd {case}",
             as_text,
             as_integer,
-            (as_text or "ok")[:20] if value else "ok",
+            text_at_width(case, as_text, 20) if value else "ok",
         )
         for seq, (case, value, as_text, as_integer) in enumerate(VALUE_CLASSES, start=1)
     ]
@@ -261,8 +283,10 @@ BEGIN SELECT RAISE(ABORT, 'refused by the test trigger'); END
 async def test_a_row_the_database_refuses_costs_only_itself(caplog):
     """A trigger refuses one row, as a database refuses a value its column cannot take:
     the batch savepoint is rolled back, every other row is stored in a savepoint of its
-    own, the refused row's seq is left as a gap, and the session still commits. The
-    warning names counts and the error's class, never a value."""
+    own, the refused row's seq is left as a gap, and the session still commits. An
+    INFO line says the batch is retried row by row, and the warning names counts and
+    the error's class, never a value."""
+    caplog.set_level(logging.INFO, logger="app.services.execution_service")
     run_id = await _run_row()
     async with engine.begin() as conn:
         await conn.execute(text(_REFUSE_TRIGGER))
@@ -289,8 +313,55 @@ async def test_a_row_the_database_refuses_costs_only_itself(caplog):
     ]
     assert (record.row_count, record.refused_count) == (3, 1)
     assert record.error_classes == ["IntegrityError"]
+    [retried] = [r for r in caplog.records if r.getMessage() == _RETRIED]
+    assert (retried.levelname, retried.row_count, retried.error_class) == (
+        "INFO",
+        3,
+        "IntegrityError",
+    )
     assert "secret-ish" not in caplog.text
     assert "refuse me" not in caplog.text
+
+
+_RETRIED = "Command-log batch the database refused is retried row by row"
+
+
+class _BatchRefused(Exception):
+    """What the database answers for the batch flush in the test below."""
+
+
+async def test_a_refused_batch_whose_rows_all_store_logs_the_retry_and_no_refusal(caplog):
+    """The batch flush is refused (a flush listener raises once, as a database can
+    refuse a batch for a reason no single row carries) and every row then stores on
+    its own: the retry is the INFO line alone, and no refusal is logged, since no row
+    was refused."""
+    caplog.set_level(logging.INFO, logger="app.services.execution_service")
+    run_id = await _run_row()
+    rows = [{"command": "show one"}, {"command": "show two", "response": "the answer"}]
+    flushes = 0
+
+    def _refuse_the_first_flush(session, flush_context, instances):
+        nonlocal flushes
+        flushes += 1
+        if flushes == 1:
+            raise _BatchRefused
+
+    async with TestSessionLocal() as session:
+        event.listen(session.sync_session, "before_flush", _refuse_the_first_flush)
+        assert await insert_command_log(session, run_id, rows) == 2
+    assert flushes == 3
+    assert await _stored_commands(run_id) == [
+        (1, "show one", None, None, "ok"),
+        (2, "show two", "the answer", None, "ok"),
+    ]
+    [retried] = [r for r in caplog.records if r.getMessage() == _RETRIED]
+    assert (retried.levelname, retried.row_count, retried.error_class) == (
+        "INFO",
+        2,
+        "_BatchRefused",
+    )
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "the answer" not in caplog.text
 
 
 # Through POST /execute with the real sandbox and a driver child ----------------------

@@ -186,10 +186,12 @@ async def insert_command_log(
     per-run order is preserved.
 
     The rows are flushed together inside a SAVEPOINT (CFG-EXEC-12). When the
-    database refuses that flush, the savepoint alone is rolled back and each row is
-    flushed again in a savepoint of its own, so a row the database refuses costs only
-    itself; the refused rows are logged by count and the error's class name, never a
-    value. The session's own transaction stays usable either way, so the caller still
+    database refuses that flush, the savepoint alone is rolled back, an INFO line
+    says the batch is retried row by row (its row count and the error's class name),
+    and each row is flushed again in a savepoint of its own, so a row the database
+    refuses costs only itself. A WARNING names the refused rows by count and the
+    errors' class names, never a value, and only when at least one row was refused.
+    The session's own transaction stays usable either way, so the caller still
     records the run's outcome. A plain rollback would expire the run object, whose
     next attribute read is a load an async session cannot make implicitly.
     """
@@ -227,8 +229,16 @@ async def insert_command_log(
             db.add_all([ExecutionCommand(**value) for value in values])
         stored = len(values)
     except Exception as exc:
+        logger.info(
+            "Command-log batch the database refused is retried row by row",
+            extra={
+                "run_id": str(run_id),
+                "row_count": len(values),
+                "error_class": type(exc).__name__,
+            },
+        )
         stored = 0
-        refused_classes: list[str] = [type(exc).__name__]
+        refused_classes: list[str] = []
         for value in values:
             try:
                 async with db.begin_nested():
@@ -236,15 +246,16 @@ async def insert_command_log(
                 stored += 1
             except Exception as row_exc:
                 refused_classes.append(type(row_exc).__name__)
-        logger.warning(
-            "Command-log rows the database refused were not stored",
-            extra={
-                "run_id": str(run_id),
-                "row_count": len(values),
-                "refused_count": len(values) - stored,
-                "error_classes": sorted(set(refused_classes)),
-            },
-        )
+        if refused_classes:
+            logger.warning(
+                "Command-log rows the database refused were not stored",
+                extra={
+                    "run_id": str(run_id),
+                    "row_count": len(values),
+                    "refused_count": len(refused_classes),
+                    "error_classes": sorted(set(refused_classes)),
+                },
+            )
     await db.commit()
     return stored
 

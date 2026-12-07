@@ -11,7 +11,9 @@ Here each column's real verdict is shown on PostgreSQL:
   column) refuses the raw value of each class the conversion exists for (a NUL with
   SQLSTATE 22021, a lone surrogate, an object, a list, a number in a text column, text
   or a number past the range in an `integer` column, text past a `varchar` width with
-  22001) and takes what `driver_sandbox.storable_driver_value` makes of every class;
+  22001) and takes what `driver_sandbox.storable_driver_value` makes of every class,
+  a NUL or a surrogate at a `varchar` width included, which fits only when it is
+  escaped before the cut;
 - through `POST /execute` with the real sandbox and a driver child that builds its own
   text: a dry run whose transcript holds a NUL ends SUCCESS with
   `driver_sandbox.NUL_MARKER` in each row; a driver error holding a NUL, a lone
@@ -476,6 +478,16 @@ _TEXT_VERDICTS = {
     "bool": "22000",
     "none": None,
     "text-past-width": None,
+    "str-nul-at-20": "22021",
+    "str-surrogate-at-20": "22000",
+    "str-nul-at-255": "22021",
+    "str-surrogate-at-255": "22000",
+    "str-escape-fills-20": "22021",
+    "str-escape-one-past-20": "22021",
+    "str-escape-fills-255": "22021",
+    "str-escape-one-past-255": "22021",
+    "list-escape-at-20": "22000",
+    "dict-non-ascii": "22000",
 }
 _INTEGER_VERDICTS = {
     case: "22000"

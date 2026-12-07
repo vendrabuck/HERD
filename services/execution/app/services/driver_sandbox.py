@@ -1008,10 +1008,16 @@ def extract_config_schema(driver_path: str, timeout: int | None = None) -> dict:
 # fail the write that records the run (issue #1764, CFG-EXEC-15).
 NUL_MARKER = "\\u0000"
 
-# A surrogate code point (U+D800 to U+DFFF). A Python string can hold one (JSON's
-# `"\ud800"` decodes to it) but no UTF-8 text can, so asyncpg cannot send it to a
-# text column (issue #1804); it becomes its JSON escape, as a NUL does.
-_SURROGATE = re.compile("[\ud800-\udfff]")
+# A character no text column can take as it is: a NUL (PostgreSQL refuses one,
+# SQLSTATE 22021) or a surrogate code point, U+D800 to U+DFFF (issue #1804). A Python
+# string can hold a surrogate (JSON's `"\ud800"` decodes to one) but no UTF-8 text
+# can, so asyncpg cannot send it. Each becomes its six-character JSON escape, which
+# for a NUL is `NUL_MARKER`.
+_UNSTORABLE_CHARACTER = re.compile("[\x00\ud800-\udfff]")
+
+# One piece of the JSON text `json.dumps` writes with its ASCII escapes: an escape
+# (`\u` and four hex digits, or a backslash and one character) or one character.
+_JSON_PIECE = re.compile(r"\\u[0-9a-fA-F]{4}|\\.|.", re.DOTALL)
 
 # The values an `integer` column takes (PostgreSQL's int4).
 INTEGER_COLUMN_MIN = -(2**31)
@@ -1030,14 +1036,19 @@ def storable_driver_value(value: object, column) -> object:
     - a text column (`Text`, `String(n)`): None stays None; a string is kept; any
       other value becomes its JSON text (`json.dumps` with its default ASCII escapes,
       as a run's `output` is stored). Each NUL becomes `NUL_MARKER` and each surrogate
-      code point its six-character JSON escape (`\\ud800`); a `String(n)` column's
-      value is then cut to its first n characters;
+      code point its six-character JSON escape (`\\ud800`). A `String(n)` column's
+      value longer than n characters is then cut after the last whole piece that
+      fits in n: a piece is one character of the text or one escape, the helper's
+      own or one `json.dumps` wrote, so the cut never splits an escape and the value
+      may be shorter than n (`"x" * 19 + NUL` in a `String(20)` is `"x" * 19`);
     - an `integer` column: an int (never a bool) within `INTEGER_COLUMN_MIN` and
       `INTEGER_COLUMN_MAX` is kept, a finite float is rounded to the nearest int and
       kept when that is within them, and every other value becomes None.
 
     Any other column type raises TypeError. A caller that must store a value exactly
-    or not at all (an identity) compares the result with the value instead.
+    or not at all (an identity) compares the result with the value instead. A value
+    that is sent rather than stored takes `driver_value_text` or
+    `sendable_driver_value`, which give the same escapes and never cut.
     """
     column_type = column.type
     if type(column_type) is Integer:
@@ -1047,13 +1058,77 @@ def storable_driver_value(value: object, column) -> object:
     raise TypeError(f"no driver value conversion for a {type(column_type).__name__} column")
 
 
+def driver_value_text(value: object) -> str | None:
+    """`value`, which a driver produced, as the text a `Text` column stores for it
+    (`storable_driver_value`): None stays None, a string is kept, any other value is
+    its JSON text, and each NUL and surrogate code point is its JSON escape. Never
+    cut: the text-only entry for a value sent in a response rather than stored (the
+    package validation report's errors, CFG-VAL-9)."""
+    return _storable_text(value, None)
+
+
+def sendable_driver_value(value: object) -> object:
+    """`value`, which a driver produced, with every string in it, a dict's keys
+    included, at any depth, given the escapes `driver_value_text` gives (each NUL and
+    surrogate code point as its JSON escape) and everything else kept as it is, so
+    the structure is unchanged and a response can always encode it as UTF-8 (the
+    package validation report's outputs, transcripts, and schema, CFG-VAL-9).
+
+    Iterative, so a value as deep as the JSON decoder allows never meets the
+    recursion limit here."""
+    if not isinstance(value, (dict, list)):
+        return _sendable_leaf(value)
+    root: dict | list = {} if isinstance(value, dict) else []
+    pending: list[tuple[dict | list, dict | list]] = [(value, root)]
+    while pending:
+        source, target = pending.pop()
+        items = source.items() if isinstance(source, dict) else enumerate(source)
+        for key, item in items:
+            if isinstance(item, (dict, list)):
+                converted: object = {} if isinstance(item, dict) else []
+                pending.append((item, converted))
+            else:
+                converted = _sendable_leaf(item)
+            if isinstance(target, dict):
+                target[_sendable_leaf(key)] = converted
+            else:
+                target.append(converted)
+    return root
+
+
+def _sendable_leaf(value: object) -> object:
+    return _escaped(value) if isinstance(value, str) else value
+
+
+def _json_escape(match: re.Match) -> str:
+    return f"\\u{ord(match.group()):04x}"
+
+
+def _escaped(text: str) -> str:
+    return _UNSTORABLE_CHARACTER.sub(_json_escape, text)
+
+
 def _storable_text(value: object, length: int | None) -> str | None:
     if value is None:
         return None
-    text = value if isinstance(value, str) else json.dumps(value, default=str)
-    text = text.replace("\x00", NUL_MARKER)
-    text = _SURROGATE.sub(lambda match: f"\\u{ord(match.group()):04x}", text)
-    return text if length is None else text[:length]
+    if isinstance(value, str):
+        text = _escaped(value)
+        if length is None or len(text) <= length:
+            return text
+        pieces = map(_escaped, value)
+    else:
+        text = json.dumps(value, default=str)
+        if length is None or len(text) <= length:
+            return text
+        pieces = (match.group() for match in _JSON_PIECE.finditer(text))
+    kept: list[str] = []
+    used = 0
+    for piece in pieces:
+        used += len(piece)
+        if used > length:
+            break
+        kept.append(piece)
+    return "".join(kept)
 
 
 def _storable_integer(value: object) -> int | None:

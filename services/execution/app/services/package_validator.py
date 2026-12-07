@@ -28,7 +28,12 @@ from pathlib import Path
 
 from app.config import settings
 from app.services.driver_loader import extract_driver_package, read_driver_metadata
-from app.services.driver_sandbox import execute_driver_method, extract_config_schema
+from app.services.driver_sandbox import (
+    driver_value_text,
+    execute_driver_method,
+    extract_config_schema,
+    sendable_driver_value,
+)
 from app.services.driver_structure import (
     DriverSourceError,
     driver_structure_errors,
@@ -401,14 +406,18 @@ def _validation_error_text(result: dict) -> str | None:
     message is the repair signal the recipe-authoring loop feeds back to the
     model (ADR 0005). So rebuild "Class: message" here from the fields the
     sandbox passes alongside the sanitized error.
+
+    The message and stderr are driver text, so the text comes back with each NUL and
+    surrogate code point as its JSON escape (`driver_sandbox.driver_value_text`, as a
+    run's stored error has them), and the report can always be sent (CFG-VAL-9).
     """
     exception_class = result.get("exception_class")
     if exception_class:
-        return f"{exception_class}: {result.get('exception_message', '')}"
+        return driver_value_text(f"{exception_class}: {result.get('exception_message', '')}")
     error = result.get("error")
     if not result.get("success") and error and result.get("stderr"):
-        return f"{error}: {result['stderr'].strip()}"
-    return error
+        return driver_value_text(f"{error}: {result['stderr'].strip()}")
+    return driver_value_text(error)
 
 
 def _run_dry_run_lifecycle(package_dir: Path) -> dict:
@@ -448,10 +457,10 @@ def _run_dry_run_lifecycle(package_dir: Path) -> dict:
                 "action": label,
                 "passed": ok,
                 "success": bool(result.get("success")),
-                "output": output,
+                "output": sendable_driver_value(output),
                 "error": error,
                 "duration_ms": result.get("duration_ms"),
-                "transcript": result.get("transcript") or [],
+                "transcript": sendable_driver_value(result.get("transcript") or []),
             }
         )
 
@@ -468,7 +477,7 @@ def _extract_schema_section(package_dir: Path) -> dict:
     schema = output.get("schema")
     if not isinstance(schema, dict):
         return {"present": False, "schema": None, "error": "config_schema() returned a non-dict"}
-    return {"present": True, "schema": schema, "error": None}
+    return {"present": True, "schema": sendable_driver_value(schema), "error": None}
 
 
 def validate_package(package_b64: str, filename: str, connection_type: str) -> dict:

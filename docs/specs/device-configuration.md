@@ -996,8 +996,12 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   flush, the savepoint alone is rolled back and each row is flushed again in a savepoint
   of its own, so every row that can be stored is kept, a refused row's `seq` is left as
   a gap, and the session still records the run's outcome, never leaving the run
-  `RUNNING`. The refused rows are logged with the counts (`row_count`,
-  `refused_count`) and the error class names (`error_classes`), never a value; a
+  `RUNNING`. The retry is logged at INFO (`Command-log batch the database refused is
+  retried row by row`, with `row_count` and the batch error's class, `error_class`);
+  when at least one row is then refused, and only then, a WARNING
+  (`Command-log rows the database refused were not stored`) gives the counts
+  (`row_count`, `refused_count`) and the refused rows' error class names
+  (`error_classes`), never a value; a
   failure that still escapes the insert is logged by the run with the error's class
   only (`error_class`), never its text, which can quote a value of the row. A row
   that is not an object, or whose `command` is missing or falsy, is skipped with a
@@ -1010,7 +1014,7 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   refused row took the whole transcript back, and a transcript file that was not UTF-8
   or held a line nested past the recursion limit failed the run. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`, `insert_command_log`); `services/execution/app/services/driver_sandbox.py` (`_read_transcript`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_command_log_failure_swallowed`); `services/execution/tests/test_driver_values_storable.py` (`test_a_row_the_database_refuses_costs_only_itself`, `test_a_row_with_no_command_or_that_is_not_an_object_is_skipped`, `test_a_transcript_file_that_is_not_utf8_or_not_json_costs_only_its_own_lines`, `test_a_transcript_of_every_value_class_keeps_every_row_it_can`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_row_postgres_refuses_costs_only_itself`, `test_a_transcript_of_every_value_class_keeps_every_row_on_postgres`)
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_command_log_failure_swallowed`); `services/execution/tests/test_driver_values_storable.py` (`test_a_row_the_database_refuses_costs_only_itself`, `test_a_refused_batch_whose_rows_all_store_logs_the_retry_and_no_refusal`, `test_a_row_with_no_command_or_that_is_not_an_object_is_skipped`, `test_a_transcript_file_that_is_not_utf8_or_not_json_costs_only_its_own_lines`, `test_a_transcript_of_every_value_class_keeps_every_row_it_can`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_row_postgres_refuses_costs_only_itself`, `test_a_transcript_of_every_value_class_keeps_every_row_on_postgres`)
 - **CFG-EXEC-13.** The start-of-run log line carries the context's key names and the
   keyword arguments' key names, never their values. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`) \
@@ -1037,7 +1041,13 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   is stored as its JSON text (`json.dumps` with its ASCII escapes, as the run's
   `output` is stored), each NUL character becomes the six characters `\u0000`
   (`NUL_MARKER`, its JSON escape) and each surrogate code point its six-character JSON
-  escape (`\ud800`), and a `varchar` value is cut to the column's width; in an
+  escape (`\ud800`), and a value longer than a `varchar` column's width n is then cut
+  after the last whole piece that fits in n, a piece being one character or one escape
+  (the helper's own or one `json.dumps` wrote), so the cut never splits an escape and
+  the value may be shorter than n: in `exit_status` (`varchar(20)`) `"x" * 14` and a NUL
+  is stored whole, 20 characters, and `"x" * 15` and a NUL, or `"x" * 19` and a NUL or
+  a surrogate, is stored as its x characters alone. The escape comes before the cut,
+  since an escape after it would make a value at the width longer than the column; in an
   `integer` column an int within PostgreSQL's `integer` range is kept, a finite float is
   rounded and kept when the result is in that range, and every other value (a bool,
   text, an object, a number past the range) is stored as null. The values are the
@@ -1045,14 +1055,16 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   and a wiring row's `last_error` store (a missing or falsy one, None, an empty string,
   0, false, or an empty list or object, is `driver reported failure`), and each field of
   a transcript row: `command`, `response`, `exit_status` (a missing or falsy one is
-  `ok`, cut to 20 characters), and `duration_ms`. A driver builds that text itself (a
+  `ok`), and `duration_ms`. A driver builds that text itself (a
   command from its arguments, a device's own answer), so no request refusal can stop
   it, and PostgreSQL refuses a NUL in a text value (SQLSTATE 22021) while asyncpg
   refuses a lone surrogate, an object, a list, and a number for a text column and a
   number past the range for an `integer` one; before issue #1764 such a run ended
   `FAILED` with `execution failed: <ClassName>` in place of its outcome and its text,
   and before issue #1804 so did a driver error that was not a string or held a lone
-  surrogate. The run's `output` is stored as JSON, whose escapes store every value. An
+  surrogate. The run's `output` is stored as JSON, whose escapes store every value. A
+  driver-produced value the package validation report sends gets the same escapes and
+  no cut (CFG-VAL-9). An
   `instance_ref` is an identity and is never converted: one the column cannot store
   unchanged is no ref (DYN-RESULT-2). A dynamic instance's `error` is never written
   with a driver value. \
@@ -1927,9 +1939,14 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
 - **CFG-VAL-9.** A broken package answers 200 with a failing report, never an error
   status; the report is `{valid, structural, policy, schema, dry_run}`, each step of
   `dry_run.methods` carrying its action, verdict, output, error, duration, and
-  transcript. \
-  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
+  transcript. What a driver produced in it (each step's output, transcript rows, and
+  error, the schema, and the schema's error) carries each NUL and surrogate code point
+  (a byte that is not UTF-8 is read as one, CFG-EXEC-12) as its six-character JSON
+  escape, as a run stores it (CFG-EXEC-15), in every string and key at any depth, never
+  cut, so the report can always be sent; before issue #1804 a surrogate answered 500
+  and a NUL in an output went out raw. \
+  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`) \
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
 
 **Out of scope.** Uploading a validated draft, which goes through inventory's ordinary
 driver upload (`inventory.md`); validating any connection type other than Hypervisor.
