@@ -2307,7 +2307,7 @@ async def test_a_claim_landing_inside_the_l3_teardown_park_waits_and_then_loses(
     drivers. The pin is seeded intended ACTIVE with HIDDEN_ATTEMPTS, so no stack tick
     selects it."""
     from app.services.route_service import TEARDOWN_PENDING_REMOVAL, park_stale_route_build
-    from app.services.wiring_claim import TeardownHolds, WiringRowClaims
+    from app.services.wiring_claim import ParkHolds, WiringRowClaims
     from sqlalchemy import text
 
     reservation_id = uuid.uuid4()
@@ -2370,7 +2370,7 @@ async def test_a_claim_landing_inside_the_l3_teardown_park_waits_and_then_loses(
                         await asyncio.sleep(0.01)
                 return result
 
-            holds = TeardownHolds()
+            holds = ParkHolds()
             with patch.object(db, "execute", new=_execute_then_stage_the_claim):
                 parked = await park_stale_route_build(
                     db, pin_id, TEARDOWN_PENDING_REMOVAL, hold=holds
@@ -2391,3 +2391,509 @@ async def test_a_claim_landing_inside_the_l3_teardown_park_waits_and_then_loses(
     assert held_id == pin_id
     assert final_state == ("FAILED", "RELEASED", 0, stamp)
     assert foreign_after == foreign_before
+
+
+# --- Issue #1823: a reconcile-parked row is driven by the reconcile alone -------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", ["tick", "manual"])
+@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+async def test_a_retry_inside_the_reconciles_removal_of_a_stale_row_drives_nothing(
+    session_factory, layer, retry
+):
+    """Issue #1823, staged with events on a used ledger. A reservation that is not
+    frozen has a FAILED intended-ACTIVE row whose intent is gone; the real
+    wiring_changed reconcile (a full reconcile to an intent that names nothing) parks it
+    at its own step, intended RELEASED with attempts 0 (the shape the retry tick drives
+    at once), and drives its removal with no claim. That removal's driver call is held
+    by the gated stub while a whole retry runs: the scoped tick finds nothing due, or the
+    manual retry reports the row `in_progress`, because the park left the row held. The
+    removal is driven exactly once and the row ends RELEASED with no claim. Before #1823
+    the reconcile's park cleared the claim, and the retry drove the same removal a
+    second time. Every foreign row of the ledger is unchanged.
+
+    The row is seeded with HIDDEN_ATTEMPTS, which the park resets to 0, so a stack's own
+    tick could select it after the park; the hold keeps it off the row until the
+    reconcile releases it a moment later."""
+    from app.services.nats_consumer import handle_wiring_changed
+
+    reservation_id = uuid.uuid4()
+    model = _LEDGER[layer]
+    foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    common = {
+        "reservation_id": reservation_id,
+        "status": "FAILED",
+        "intended": "ACTIVE",
+        "attempts": HIDDEN_ATTEMPTS,
+        "last_error": "driver timeout",
+    }
+    async with session_factory() as db:
+        if layer == "l1":
+            row = L1ConnectionAssignment(
+                switch_device_id=SWITCH_ID, port_a="0/0/94", port_b="0/0/95", **common
+            )
+        elif layer == "l2":
+            alloc = VlanAssignment(
+                reservation_id=reservation_id,
+                fabric_id=uuid.uuid4(),
+                vlan_id=21,
+                switch_device_ids=[str(SWITCH_ID)],
+            )
+            db.add(alloc)
+            await db.flush()
+            row = L2PortAssignment(
+                vlan_assignment_id=alloc.id, switch_device_id=SWITCH_ID, port="0/0/96", **common
+            )
+        else:
+            row = RouteAssignment(device_id=SWITCH_ID, routes=[_LATE_ROUTE], **common)
+        db.add(row)
+        await db.commit()
+        row_id = row.id
+
+    execute_fn, calls, entered, release, state = _gated_driver_stub(
+        gate_actions=(_RELEASE_ACTION[layer],)
+    )
+    patches, reader = _patches(execute_fn, reservation_id)
+    reader = reader.replace(fork_intents=always([]))
+    patches += [
+        patch("app.services.driver_loader.get_driver_metadata", new=AsyncMock(return_value={})),
+        patch(
+            "app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=uuid.uuid4())
+        ),
+    ]
+
+    async def _reconcile():
+        await handle_wiring_changed(
+            {"reservation_id": str(reservation_id), "fork_version": 1},
+            _session_ctx(session_factory),
+            reader=reader,
+        )
+
+    def _retry():
+        if retry == "tick":
+            return run_wiring_retry_tick(_session_ctx(session_factory), reader=reader)
+        return reattempt_reservation(reservation_id, _session_ctx(session_factory), reader=reader)
+
+    for p in patches:
+        p.start()
+    try:
+        _none, result = await _loser_inside_holders_drive(
+            _reconcile(), _retry, state, entered, release
+        )
+        async with session_factory() as db:
+            final = await db.get(model, row_id)
+            final_state = (final.status, final.intended, final.claimed_until)
+        foreign_after = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+        await _cleanup(session_factory, reservation_id)
+
+    assert _row_calls(calls) == [_RELEASE_ACTION[layer]], (
+        f"the parked row's removal must reach the driver once, got {_row_calls(calls)}"
+    )
+    if retry == "tick":
+        assert (result["rows_due"], result["rows_retried"]) == (0, 0)
+    else:
+        assert [(r["id"], r["outcome"]) for r in result["results"]] == [
+            (str(row_id), "in_progress")
+        ]
+    assert final_state == ("RELEASED", "RELEASED", None)
+    assert foreign_after == foreign_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layer", ["l1", "l2"])
+async def test_a_claim_landing_inside_a_holding_l1_or_l2_park_waits_and_then_loses(
+    session_factory, layer
+):
+    """Issue #1823, the L3 test above for the L1 and L2 parks: a park with `hold` (the
+    reconcile's, which runs with no `write_guard`) reads the row FOR UPDATE, so a
+    retry's claim cannot land between the park's read of the stamp and its write of the
+    hold. Staged with events: the park's read returns (the row lock taken), a claim of
+    the row starts in another connection and is seen waiting on that lock in
+    pg_stat_activity, and only then does the park write and commit its hold. The claim
+    then re-reads the row, finds it held, and is lost; the stamp is the park's. The row
+    is on a frozen reservation (a release claim is admitted whatever the row intends)
+    and seeded with HIDDEN_ATTEMPTS, so no stack tick selects it."""
+    from app.services.l1_assignment_service import park_stale_l1_build
+    from app.services.l2_membership_service import park_stale_l2_build
+    from app.services.wiring_claim import ParkHolds, WiringRowClaims
+    from sqlalchemy import text
+
+    reservation_id = uuid.uuid4()
+    model = _LEDGER[layer]
+    park = park_stale_l1_build if layer == "l1" else park_stale_l2_build
+    foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    common = {
+        "reservation_id": reservation_id,
+        "status": "FAILED",
+        "intended": "ACTIVE",
+        "attempts": HIDDEN_ATTEMPTS,
+        "last_error": "driver timeout",
+    }
+    async with session_factory() as db:
+        db.add(ReservationWiringState(reservation_id=reservation_id, frozen=True))
+        if layer == "l1":
+            row = L1ConnectionAssignment(
+                switch_device_id=SWITCH_ID, port_a="0/0/97", port_b="0/0/98", **common
+            )
+        else:
+            alloc = VlanAssignment(
+                reservation_id=reservation_id, fabric_id=uuid.uuid4(), vlan_id=22
+            )
+            db.add(alloc)
+            await db.flush()
+            row = L2PortAssignment(
+                vlan_assignment_id=alloc.id, switch_device_id=SWITCH_ID, port="0/0/99", **common
+            )
+        db.add(row)
+        await db.commit()
+        row_id = row.id
+
+    claims = WiringRowClaims()
+    observed: dict = {}
+
+    async def _claim_in_another_connection():
+        async with session_factory() as other:
+            observed["claimer_pid"] = (
+                await other.execute(text("select pg_backend_pid()"))
+            ).scalar()
+            observed["claim_started"].set()
+            return await claims.claim(other, model, row_id, intended="RELEASED")
+
+    async def _claim_is_waiting_on_a_lock(pid) -> bool:
+        async with session_factory() as probe:
+            wait = (
+                await probe.execute(
+                    text("select wait_event_type from pg_stat_activity where pid = :pid"),
+                    {"pid": pid},
+                )
+            ).scalar()
+            await probe.rollback()
+        return wait == "Lock"
+
+    try:
+        async with session_factory() as db:
+            real_execute = db.execute
+
+            async def _execute_then_stage_the_claim(*args, **kwargs):
+                result = await real_execute(*args, **kwargs)
+                if "claim" not in observed:
+                    observed["claim_started"] = asyncio.Event()
+                    observed["claim"] = asyncio.create_task(_claim_in_another_connection())
+                    await asyncio.wait_for(observed["claim_started"].wait(), COORDINATION_TIMEOUT)
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + COORDINATION_TIMEOUT
+                    while not await _claim_is_waiting_on_a_lock(observed["claimer_pid"]):
+                        if observed["claim"].done():
+                            observed["claim_finished_first"] = True
+                            break
+                        if loop.time() > deadline:
+                            pytest.fail("the claim never waited on the park's row lock")
+                        await asyncio.sleep(0.01)
+                return result
+
+            holds = ParkHolds()
+            with patch.object(db, "execute", new=_execute_then_stage_the_claim):
+                parked = await park(db, row_id, "parked", hold=holds)
+        claimed = await asyncio.wait_for(observed["claim"], COORDINATION_TIMEOUT)
+        async with session_factory() as db:
+            final = await db.get(model, row_id)
+            final_state = (final.status, final.intended, final.attempts, final.claimed_until)
+        foreign_after = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    finally:
+        await _cleanup(session_factory, reservation_id)
+
+    assert "claim_finished_first" not in observed, "the claim did not wait for the park"
+    assert parked is not None and parked.id == row_id
+    assert claimed is False and row_id in claims.lost
+    assert len(holds.held) == 1
+    _model, held_id, stamp = holds.held[0]
+    assert held_id == row_id
+    assert final_state == ("FAILED", "RELEASED", 0, stamp)
+    assert foreign_after == foreign_before
+
+
+# --- The teardown's hold, one switch at a time (issue #1823) ----------------------------
+
+
+def _walk_switches(count: int) -> list[uuid.UUID]:
+    return [uuid.uuid4() for _ in range(count)]
+
+
+def _walk_reader(switches: list[uuid.UUID]) -> StubUpstreamReader:
+    """Switch and template reads for each of `switches`, every one an L1 switch."""
+    known = {str(switch) for switch in switches}
+
+    async def _device(device_id, client=None):
+        if str(device_id) in known:
+            return {**SWITCH_DATA, "id": str(device_id)}
+        return None
+
+    return StubUpstreamReader(devices=_device, templates=always(TEMPLATE_DATA))
+
+
+async def _seed_walk_rows(session_factory, reservation_id, switches) -> dict[str, uuid.UUID]:
+    """One FAILED intended-ACTIVE L1 row (hidden attempts) on each switch, on a frozen
+    reservation. Answers {switch id: row id}."""
+    from app.services.l1_assignment_service import freeze_reservation_wiring
+
+    rows: dict[str, uuid.UUID] = {}
+    async with session_factory() as db:
+        for n, switch in enumerate(switches):
+            row = L1ConnectionAssignment(
+                reservation_id=reservation_id,
+                switch_device_id=switch,
+                port_a=f"0/{n}/81",
+                port_b=f"0/{n}/82",
+                status="FAILED",
+                intended="ACTIVE",
+                attempts=HIDDEN_ATTEMPTS,
+                last_error="driver timeout",
+            )
+            db.add(row)
+            await db.flush()
+            rows[str(switch)] = row.id
+        await db.commit()
+        await freeze_reservation_wiring(db, reservation_id)
+    return rows
+
+
+def _nth_action_gate(action: str, nth: int):
+    """A sandbox stub that blocks the `nth` call of `action` until the test releases it
+    (the `_gated_driver_stub` contract: `entered`, `release`, `state["returned"]`,
+    `state["release_timed_out"]`); every call is recorded as (action, switch id)."""
+    calls: list[tuple[str, str]] = []
+    entered = threading.Event()
+    release = threading.Event()
+    state = {"seen": 0, "release_timed_out": False, "returned": False}
+
+    def execute_fn(driver_path, method, context, **kwargs):
+        calls.append((method, str(context.get("HERD_device_id"))))
+        if method == action:
+            state["seen"] += 1
+            if state["seen"] == nth:
+                entered.set()
+                if not release.wait(COORDINATION_TIMEOUT):
+                    state["release_timed_out"] = True
+                state["returned"] = True
+        return SUCCESS
+
+    return execute_fn, calls, entered, release, state
+
+
+async def _l1_rows(session_factory, row_ids) -> dict:
+    async with session_factory() as db:
+        return {
+            row_id: (row.status, row.intended, row.attempts, row.claimed_until)
+            for row_id in row_ids
+            if (row := await db.get(L1ConnectionAssignment, row_id)) is not None
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_tick_between_two_switches_of_a_teardown_drives_nothing(session_factory):
+    """Issue #1823, on Postgres. A frozen reservation has a FAILED build on each of two
+    switches; the real terminal teardown parks both before its first driver call and
+    drives them switch by switch. The teardown is held at the second switch's login
+    (the first switch done, the second switch's hold just renewed) while a whole scoped
+    tick runs: nothing is due, so nothing is driven. The teardown then finishes: each
+    row is disconnected exactly once, and both end RELEASED with no claim."""
+    reservation_id = uuid.uuid4()
+    switches = _walk_switches(2)
+    foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    rows = await _seed_walk_rows(session_factory, reservation_id, switches)
+    execute_fn, calls, entered, release, state = _nth_action_gate("login", 2)
+    patches, _unused = _patches(execute_fn, reservation_id)
+    reader = _walk_reader(switches)
+
+    async def _teardown():
+        from app.services.nats_consumer import _teardown_from_ledgers
+
+        async with httpx.AsyncClient() as client:
+            await _teardown_from_ledgers(
+                str(reservation_id), reader.replace(client=client), _session_ctx(session_factory)
+            )
+
+    def _tick():
+        return run_wiring_retry_tick(_session_ctx(session_factory), reader=reader)
+
+    for p in patches:
+        p.start()
+    try:
+        _none, stats = await _loser_inside_holders_drive(
+            _teardown(), _tick, state, entered, release
+        )
+        final = await _l1_rows(session_factory, rows.values())
+        foreign_after = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+        await _cleanup(session_factory, reservation_id)
+
+    assert (stats["rows_due"], stats["rows_retried"]) == (0, 0)
+    disconnects = sorted(switch for action, switch in calls if action == "disconnect_ports")
+    assert disconnects == sorted(rows), f"one disconnect per row, got {calls}"
+    assert set(final.values()) == {("RELEASED", "RELEASED", 0, None)}
+    assert foreign_after == foreign_before
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_killed_mid_switch_leaves_its_rows_to_the_tick_after_one_switch_walk(
+    session_factory,
+):
+    """Issue #1823, on Postgres. A frozen reservation has a FAILED build on each of
+    three switches; the real terminal teardown parks all three and is killed inside the
+    first switch's disconnect (cancelled while its end-of-pass clear does nothing, as
+    for a process that died). The three rows are parked and held by the renewal made
+    at that switch's start: at most one switch's walk (13 minutes at the defaults)
+    after the kill, not a walk of the whole layer. With the claims' clock moved to just
+    before that stamp, a scoped tick finds nothing due and drives nothing; moved past
+    it, the tick drives each of the three rows exactly once and releases them."""
+    from datetime import datetime, timezone
+
+    from app.services.nats_consumer import _teardown_from_ledgers
+    from app.services.wiring_claim import ParkHolds, switch_walk_budget
+
+    reservation_id = uuid.uuid4()
+    switches = _walk_switches(3)
+    foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    rows = await _seed_walk_rows(session_factory, reservation_id, switches)
+    execute_fn, calls, entered, release, state = _nth_action_gate("disconnect_ports", 1)
+    patches, _unused = _patches(execute_fn, reservation_id)
+    reader = _walk_reader(switches)
+
+    class _Clock(datetime):
+        """The claims' clock (`wiring_claim.datetime`), moved by `offset`."""
+
+        offset = timedelta(0)
+
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + cls.offset
+
+    async def _due_at_the_clock(db, limit, max_attempts, now=None):
+        found = await _real_due_failed_rows(
+            db, max(limit, SCOPED_SELECT_LIMIT), max_attempts, _Clock.now(timezone.utc)
+        )
+        return [r for r in found if r.reservation_id == reservation_id]
+
+    patches += [
+        patch.object(ParkHolds, "clear", new=AsyncMock(return_value=0)),
+        patch("app.services.wiring_claim.datetime", _Clock),
+        patch("app.services.wiring_retry_service.due_failed_rows", new=_due_at_the_clock),
+    ]
+
+    async def _tick_at(instant):
+        _Clock.offset = instant - datetime.now(timezone.utc)
+        return await run_wiring_retry_tick(_session_ctx(session_factory), reader=reader)
+
+    for p in patches:
+        p.start()
+    try:
+        async with httpx.AsyncClient() as client:
+            teardown = asyncio.create_task(
+                _teardown_from_ledgers(
+                    str(reservation_id),
+                    reader.replace(client=client),
+                    _session_ctx(session_factory),
+                )
+            )
+            await _wait_entered(entered, teardown)
+            killed = datetime.now(timezone.utc)
+            teardown.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await teardown
+            release.set()
+        calls_at_kill = list(calls)
+        held = await _l1_rows(session_factory, rows.values())
+        (stamp,) = {value[3] for value in held.values()}
+        before = await _tick_at(stamp - timedelta(seconds=30))
+        calls_before = list(calls)
+        after = await _tick_at(stamp + timedelta(seconds=1))
+        final = await _l1_rows(session_factory, rows.values())
+        foreign_after = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    finally:
+        release.set()
+        for p in reversed(patches):
+            p.stop()
+        await _cleanup(session_factory, reservation_id)
+
+    assert {value[:3] for value in held.values()} == {("FAILED", "RELEASED", 0)}
+    assert killed < stamp <= killed + switch_walk_budget(3)
+    assert [action for action, _switch in calls_at_kill] == ["login", "disconnect_ports"]
+    assert (before["rows_due"], before["rows_retried"]) == (0, 0)
+    assert calls_before == calls_at_kill, "the tick before the stamp drives nothing"
+    assert after["rows_due"] == 3
+    driven = [
+        switch for action, switch in calls[len(calls_at_kill) :] if action == "disconnect_ports"
+    ]
+    assert sorted(driven) == sorted(rows), f"the tick drives each row once: {calls}"
+    assert set(final.values()) == {("RELEASED", "RELEASED", 0, None)}
+    assert foreign_after == foreign_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+async def test_a_holding_park_of_an_active_row_answers_it_and_releases_its_lock(
+    session_factory, layer
+):
+    """Issue #1823, on Postgres. A park with `hold` reads the row FOR UPDATE; when the
+    row is no longer FAILED (here ACTIVE: a retry built it since the reconcile read it)
+    the park answers it as it is, loaded (its columns readable after the call), writes
+    and records nothing, and commits, so the row lock is released before the caller
+    drives the row's removal in the same session for minutes."""
+    from app.services.l1_assignment_service import park_stale_l1_build
+    from app.services.l2_membership_service import park_stale_l2_build
+    from app.services.route_service import park_stale_route_build
+    from app.services.wiring_claim import ParkHolds
+
+    reservation_id = uuid.uuid4()
+    model = _LEDGER[layer]
+    common = {
+        "reservation_id": reservation_id,
+        "status": "ACTIVE",
+        "intended": "ACTIVE",
+        "attempts": HIDDEN_ATTEMPTS,
+    }
+    async with session_factory() as db:
+        if layer == "l1":
+            row = L1ConnectionAssignment(
+                switch_device_id=SWITCH_ID, port_a="0/0/71", port_b="0/0/72", **common
+            )
+        elif layer == "l2":
+            alloc = VlanAssignment(
+                reservation_id=reservation_id,
+                fabric_id=uuid.uuid4(),
+                vlan_id=23,
+                switch_device_ids=[str(SWITCH_ID)],
+            )
+            db.add(alloc)
+            await db.flush()
+            row = L2PortAssignment(
+                vlan_assignment_id=alloc.id, switch_device_id=SWITCH_ID, port="0/0/73", **common
+            )
+        else:
+            row = RouteAssignment(device_id=SWITCH_ID, routes=[_LATE_ROUTE], **common)
+        db.add(row)
+        await db.commit()
+        row_id = row.id
+    park = {"l1": park_stale_l1_build, "l2": park_stale_l2_build, "l3": park_stale_route_build}
+    holds = ParkHolds()
+    try:
+        async with session_factory() as db:
+            parked = await park[layer](db, row_id, "parked", hold=holds)
+            answered = (parked.id, parked.status, parked.intended, parked.claimed_until)
+            lockable = await _row_lockable_now(session_factory, model, row_id)
+        async with session_factory() as db:
+            stored = await db.get(model, row_id)
+            after = (stored.status, stored.intended, stored.attempts, stored.claimed_until)
+    finally:
+        await _cleanup(session_factory, reservation_id)
+
+    assert answered == (row_id, "ACTIVE", "ACTIVE", None)
+    assert lockable, "the park must not keep the row locked after it answers"
+    assert holds.held == []
+    assert after == ("ACTIVE", "ACTIVE", HIDDEN_ATTEMPTS, None)
