@@ -14,10 +14,11 @@ here as a leaked sentinel on the persisted row, not just on a raised
 exception's __str__.
 """
 
+import hashlib
 import tempfile
 import uuid
 import zipfile
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from app.database import Base
@@ -49,11 +50,15 @@ async def db():
         yield session
 
 
-def _device_data() -> dict:
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _device_data(driver_sha256: str = _sha(b"any package")) -> dict:
     return {
         "id": str(DEVICE_ID),
         "driver_id": str(DRIVER_ID),
-        "driver_sha256": "sha",
+        "driver_sha256": driver_sha256,
         "driver_filename": "driver.zip",
         "connection_type": "Layer 1 Switch",
         "field_data": {},
@@ -113,7 +118,9 @@ async def test_run_driver_action_extraction_failure_stores_class_name_only(db, c
             mock_settings.driver_cache_path = cache_root
             mock_settings.inventory_service_url = "http://test"
             mock_settings.internal_api_token = "token"
-            run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+            run = await run_driver_action(
+                db, _device_data(_sha(b"not a zip")), _template_data(), "status", USER_ID
+            )
 
     assert run.status == "FAILED"
     assert SENTINEL not in (run.error or "")
@@ -148,7 +155,9 @@ async def test_run_driver_action_validate_parse_failure_stores_class_name_only(d
             mock_settings.driver_cache_path = cache_root
             mock_settings.inventory_service_url = "http://test"
             mock_settings.internal_api_token = "token"
-            run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+            run = await run_driver_action(
+                db, _device_data(_sha(zip_bytes)), _template_data(), "status", USER_ID
+            )
 
     assert run.status == "FAILED"
     assert SENTINEL not in (run.error or "")
@@ -175,16 +184,75 @@ async def test_run_driver_action_parser_crash_stores_the_permanent_load_text(db,
     other unparseable driver.py. Before #1178 the first stored `driver load
     failed: RecursionError` and the second escaped the load branch as
     `execution failed: MemoryError`."""
+    package = _make_zip(source)
     with tempfile.TemporaryDirectory() as cache_root:
         with (
             patch(
                 "app.services.driver_loader.download_driver_package",
-                new=AsyncMock(return_value=_make_zip(source)),
+                new=AsyncMock(return_value=package),
             ),
             patch("app.services.driver_loader.settings") as mock_settings,
         ):
             mock_settings.driver_cache_path = cache_root
-            run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+            run = await run_driver_action(
+                db, _device_data(_sha(package)), _template_data(), "status", USER_ID
+            )
 
     assert run.status == "FAILED"
     assert run.error == "driver load failed: DriverPackageError"
+
+
+# --- The run records a download that does not hash to the device's SHA256 (issue #1821) ---
+
+
+@pytest.mark.asyncio
+async def test_run_driver_action_records_a_download_that_does_not_hash_to_the_devices_sha256(
+    db, tmp_path
+):
+    """The device names package A; the download returns B (a driver file replaced
+    between the device read and the download). The run is FAILED with the fixed text,
+    keeps the SHA256 the device named, no driver call is made, and nothing is cached."""
+    from app.models.driver_cache import DriverCache
+    from sqlalchemy import select
+
+    package_a = _make_zip("class Driver:\n    pass\n# a\n")
+    package_b = _make_zip("class Driver:\n    pass\n# b\n")
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    sandbox = MagicMock()
+    with (
+        patch(
+            "app.services.driver_loader.download_driver_package",
+            new=AsyncMock(return_value=package_b),
+        ),
+        patch("app.services.driver_loader.settings") as mock_settings,
+        patch("app.services.execution_service.execute_driver_method", new=sandbox),
+    ):
+        mock_settings.driver_cache_path = str(cache_root)
+        run = await run_driver_action(
+            db, _device_data(_sha(package_a)), _template_data(), "status", USER_ID
+        )
+
+    assert run.status == "FAILED"
+    assert run.error == "driver load failed: DriverDigestMismatchError"
+    assert run.driver_sha256 == _sha(package_a)
+    assert sandbox.call_count == 0
+    assert list(cache_root.iterdir()) == []
+    assert (await db.execute(select(DriverCache))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_run_driver_action_for_a_device_record_without_a_sha256_never_loads(db):
+    """A device record without `driver_sha256` reaches the loader as the caller's
+    `unknown` fallback, which is not a SHA256: the run is FAILED with the fixed text
+    and nothing is downloaded."""
+    device = _device_data()
+    del device["driver_sha256"]
+    download = AsyncMock()
+    with patch("app.services.driver_loader.download_driver_package", new=download):
+        run = await run_driver_action(db, device, _template_data(), "status", USER_ID)
+
+    assert run.status == "FAILED"
+    assert run.error == "driver load failed: DriverDigestInvalidError"
+    assert run.driver_sha256 == "unknown"
+    assert download.await_count == 0

@@ -13,6 +13,7 @@ teardown removal, and show the background retry tick picking the transient rows 
 and converging once the download works.
 """
 
+import hashlib
 import uuid
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, patch
@@ -26,6 +27,8 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.driver_loader import (
+    DriverDigestInvalidError,
+    DriverDigestMismatchError,
     DriverPackageError,
     driver_load_failure_text,
     is_permanent_load_failure,
@@ -88,6 +91,11 @@ SUCCESS_RESULT = {"success": True, "output": {"result": True}, "error": None, "d
 ROUTES = [{"destination": "10.0.0.0/24", "next_hop": "192.168.1.1", "interface": "eth0"}]
 TRANSIENT_TEXT = "driver load failed: ConnectError"
 PERMANENT_TEXT = f"{WIRING_UNRESOLVABLE_REASON}: driver load failed: DriverPackageError"
+MISMATCH_TEXT = "driver load failed: DriverDigestMismatchError"
+# The SHA256 every switch's template names, and a download that does not hash to it (a
+# driver file replaced between the switch read and the download, issue #1821).
+TEMPLATE_PACKAGE_SHA256 = hashlib.sha256(b"the package the template names").hexdigest()
+OTHER_PACKAGE = b"another package"
 
 
 def _dev(device_id, ctype):
@@ -96,7 +104,7 @@ def _dev(device_id, ctype):
         "name": f"dev-{device_id[:4]}",
         "template_id": "tmpl-1",
         "driver_id": DRIVER_ID,
-        "driver_sha256": "sha256abc",
+        "driver_sha256": TEMPLATE_PACKAGE_SHA256,
         "driver_filename": "driver.zip",
         "connection_type": ctype,
         "field_data": {"ip": "10.0.0.1"},
@@ -165,11 +173,15 @@ def _l1_wires(pairs):
     return wires
 
 
-def _patches(execute_fn, *, load=None, download_fails=False, fork_wires=None):
+def _patches(
+    execute_fn, *, load=None, download_fails=False, download_mismatches=False, fork_wires=None
+):
     """(patches, reader): the sandbox and driver patches, and a stub reader for
     inventory and the fork. `download_fails` keeps the REAL load_driver and makes only
-    the package download raise (the transient case end to end); `load` replaces
-    load_driver outright (an AsyncMock), else load_driver returns a path."""
+    the package download raise (the transient case end to end); `download_mismatches`
+    keeps it too and makes the download return bytes that do not hash to the switch's
+    SHA256; `load` replaces load_driver outright (an AsyncMock), else load_driver
+    returns a path."""
     reader = StubUpstreamReader(
         devices=_device_fetch,
         templates=always(TEMPLATE_DATA),
@@ -184,6 +196,13 @@ def _patches(execute_fn, *, load=None, download_fails=False, fork_wires=None):
             patch(
                 "app.services.driver_loader.download_driver_package",
                 new=AsyncMock(side_effect=httpx.ConnectError("http://inventory:8000 refused")),
+            )
+        )
+    elif download_mismatches:
+        ps.append(
+            patch(
+                "app.services.driver_loader.download_driver_package",
+                new=AsyncMock(return_value=OTHER_PACKAGE),
             )
         )
     else:
@@ -234,6 +253,20 @@ def test_wiring_load_failure_reason_and_attempts_by_kind():
 
     reason, attempts = _wiring_load_failure(RuntimeError("download failed"), SW_L1)
     assert (reason, attempts) == ("driver load failed: RuntimeError", 1)
+    assert is_retryable_failure(reason) is True
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [DriverDigestMismatchError("x"), DriverDigestInvalidError("x")],
+    ids=lambda e: type(e).__name__,
+)
+def test_a_digest_failure_is_transient_with_one_attempt_and_its_own_class_name(exc):
+    """Issue #1821: a download that does not hash to the expected SHA256, and an
+    expected value that is not a SHA256, are transient load failures."""
+    assert is_permanent_load_failure(exc) is False
+    reason, attempts = _wiring_load_failure(exc, SW_L1)
+    assert (reason, attempts) == (f"driver load failed: {type(exc).__name__}", 1)
     assert is_retryable_failure(reason) is True
 
 
@@ -566,3 +599,284 @@ async def test_l3_transient_rows_converge_on_the_next_retry_tick():
     rows = await _l3_rows()
     assert rows[SW_L3].status == "ACTIVE"
     assert rows[SW_L3_B].status == "RELEASED"
+
+
+# --- A download that does not hash to the switch's SHA256 (issue #1821) ------
+
+
+async def test_l1_digest_mismatch_parks_build_and_release_retryable():
+    await _seed_l1_active("0/0/3", "0/0/4")
+    execute_fn, calls = _recorder()
+    await _apply_l1(execute_fn, download_mismatches=True)
+
+    assert calls == [], "bytes that do not hash to the switch's SHA256 are never run"
+    rows = await _l1_rows()
+    assert (rows[("0/0/1", "0/0/2")].status, rows[("0/0/1", "0/0/2")].intended) == (
+        "FAILED",
+        "ACTIVE",
+    )
+    assert (rows[("0/0/3", "0/0/4")].status, rows[("0/0/3", "0/0/4")].intended) == (
+        "FAILED",
+        "RELEASED",
+    )
+    for row in rows.values():
+        assert row.last_error == MISMATCH_TEXT
+        assert row.attempts == 1
+        assert is_retryable_failure(row.last_error)
+
+
+async def test_l2_digest_mismatch_parks_add_and_remove_retryable():
+    va = await _seed_l2(defined=True)
+    execute_fn, calls = _recorder()
+    await _apply_l2(va, execute_fn, download_mismatches=True)
+
+    assert calls == []
+    rows = await _l2_rows()
+    assert {(r.status, r.intended) for r in rows.values()} == {
+        ("FAILED", "ACTIVE"),
+        ("FAILED", "RELEASED"),
+    }
+    for row in rows.values():
+        assert row.last_error == MISMATCH_TEXT
+        assert row.attempts == 1
+        assert is_retryable_failure(row.last_error)
+
+
+async def test_l3_digest_mismatch_parks_provision_and_deprovision_retryable():
+    await _seed_l3_active(SW_L3_B)
+    execute_fn, calls = _recorder()
+    await _apply_l3(execute_fn, download_mismatches=True)
+
+    assert calls == []
+    rows = await _l3_rows()
+    assert (rows[SW_L3].status, rows[SW_L3].intended) == ("FAILED", "ACTIVE")
+    assert (rows[SW_L3_B].status, rows[SW_L3_B].intended) == ("FAILED", "RELEASED")
+    for row in rows.values():
+        assert row.last_error == MISMATCH_TEXT
+        assert row.attempts == 1
+        assert is_retryable_failure(row.last_error)
+
+
+async def test_a_digest_mismatch_that_persists_ends_at_the_retry_attempts_cap(monkeypatch):
+    """Where a persistent mismatch ends on the wiring rows: each tick counts one
+    attempt, and once a row reaches WIRING_RETRY_MAX_ATTEMPTS the tick selects it no
+    more (manual retry only), its reason still the fixed text."""
+    from app.config import settings
+
+    cap = 3
+    monkeypatch.setattr(settings, "wiring_retry_max_attempts", cap)
+    await _seed_l1_active("0/0/3", "0/0/4")
+    execute_fn, calls = _recorder()
+    await _apply_l1(execute_fn, download_mismatches=True)
+
+    wires = _l1_wires([("0/0/1", "0/0/2")])
+    for expected_attempts in range(2, cap + 1):
+        with ExitStack() as stack:
+            reader = _enter(stack, _patches(execute_fn, download_mismatches=True, fork_wires=wires))
+            await run_wiring_retry_tick(_db_session_factory(), reader=reader)
+        rows = await _l1_rows()
+        assert {r.attempts for r in rows.values()} == {expected_attempts}
+
+    download = AsyncMock(return_value=OTHER_PACKAGE)
+    with ExitStack() as stack:
+        reader = _enter(stack, _patches(execute_fn, download_mismatches=True, fork_wires=wires))
+        stack.enter_context(
+            patch("app.services.driver_loader.download_driver_package", new=download)
+        )
+        await run_wiring_retry_tick(_db_session_factory(), reader=reader)
+    assert download.await_count == 0, "a row at the cap is not selected by the tick"
+    assert calls == []
+    for row in (await _l1_rows()).values():
+        assert (row.status, row.last_error, row.attempts) == ("FAILED", MISMATCH_TEXT, cap)
+
+
+# --- The L3 VRF capability check refused over the package's SHA256 (issue #1821) ----
+#
+# A route set naming a VRF loads the switch's driver in the drive gate, before the
+# apply's own load. A load refused over the package's SHA256 is the gate's reason:
+# the tick records it with one attempt, so a refusal that persists stops at the cap
+# and the downloads stop; the reconcile records it with none. An ordinary download
+# outage on this path is unchanged: the tick leaves the row undriven with no attempt
+# counted, and the reconcile nacks (WIRE-L3-14).
+
+VRF_INTENT = [
+    {
+        "device_id": SW_L3,
+        "destination": "10.9.0.0/24",
+        "interface": "eth0",
+        "next_hop": None,
+        "virtual_router": "red",
+        "validated_config_version_id": "cfg-1",
+    }
+]
+OLD_TEXT = "an earlier reason"
+
+
+def _l3_vrf_fork():
+    from app.services.nats_consumer import ForkIntent
+
+    wire = {
+        "device_a_id": str(uuid.uuid4()),
+        "port_a": "eth0",
+        "device_b_id": SW_L3,
+        "port_b": "ge-0/0/1",
+        "layer": "L1",
+        "physical_connection_id": None,
+        "edge_key": None,
+    }
+    return ForkIntent([wire], {SW_L3: VRF_INTENT})
+
+
+def _vrf_reader(devices=_device_fetch):
+    return StubUpstreamReader(
+        devices=devices,
+        templates=always(TEMPLATE_DATA),
+        fork_intents=always(_l3_vrf_fork()),
+    )
+
+
+async def _seed_l3_failed_build(attempts=1):
+    async with TestSessionLocal() as s:
+        s.add(
+            RouteAssignment(
+                reservation_id=uuid.UUID(RES_ID),
+                device_id=uuid.UUID(SW_L3),
+                routes=ROUTES,
+                status="FAILED",
+                intended="ACTIVE",
+                attempts=attempts,
+                last_error=OLD_TEXT,
+            )
+        )
+        await s.commit()
+
+
+async def _vrf_tick(download):
+    execute_fn, calls = _recorder()
+    with (
+        patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
+        patch("app.services.driver_loader.download_driver_package", new=download),
+    ):
+        await run_wiring_retry_tick(_db_session_factory(), reader=_vrf_reader())
+    assert calls == []
+    return (await _l3_rows())[SW_L3]
+
+
+async def test_a_vrf_gate_digest_mismatch_counts_an_attempt_per_tick_and_stops_at_the_cap(
+    monkeypatch,
+):
+    """Each tick downloads once, is refused, and records the refusal with one attempt;
+    once the row reaches WIRING_RETRY_MAX_ATTEMPTS the tick selects it no more and
+    nothing is downloaded."""
+    from app.config import settings
+
+    cap = 4
+    monkeypatch.setattr(settings, "wiring_retry_max_attempts", cap)
+    await _seed_l3_failed_build(attempts=1)
+
+    for expected_attempts in range(2, cap + 1):
+        download = AsyncMock(return_value=OTHER_PACKAGE)
+        row = await _vrf_tick(download)
+        assert download.await_count == 1
+        assert (row.status, row.intended, row.last_error, row.attempts) == (
+            "FAILED",
+            "ACTIVE",
+            MISMATCH_TEXT,
+            expected_attempts,
+        )
+        assert row.routes == ROUTES
+        assert is_retryable_failure(row.last_error)
+
+    download = AsyncMock(return_value=OTHER_PACKAGE)
+    row = await _vrf_tick(download)
+    assert download.await_count == 0, "a row at the cap is not selected by the tick"
+    assert (row.status, row.last_error, row.attempts) == ("FAILED", MISMATCH_TEXT, cap)
+
+
+async def test_an_outage_in_the_vrf_gate_leaves_the_tick_row_undriven_as_before():
+    """The outage decision is unchanged: a failed download in the capability check
+    leaves the row not driven this tick, no attempt counted and its reason as it was,
+    and the next tick downloads again."""
+    await _seed_l3_failed_build(attempts=1)
+    for _ in range(3):
+        download = AsyncMock(side_effect=httpx.ConnectError("http://inventory:8000 refused"))
+        row = await _vrf_tick(download)
+        assert download.await_count == 1
+        assert (row.status, row.last_error, row.attempts) == ("FAILED", OLD_TEXT, 1)
+
+
+def _device_without_a_sha256(device_id, client=None):
+    record = dict(DEVICES[SW_L3]) if str(device_id) == SW_L3 else None
+    if record is None:
+        return _device_fetch(device_id)
+    record.pop("driver_sha256")
+
+    async def _answer():
+        return record
+
+    return _answer()
+
+
+@pytest.mark.parametrize(
+    ("devices", "download", "reason"),
+    [
+        (_device_fetch, AsyncMock(return_value=OTHER_PACKAGE), MISMATCH_TEXT),
+        (
+            _device_without_a_sha256,
+            AsyncMock(return_value=OTHER_PACKAGE),
+            "driver load failed: DriverDigestInvalidError",
+        ),
+    ],
+    ids=["mismatch", "invalid"],
+)
+async def test_the_reconcile_records_a_vrf_gate_refusal_over_the_sha256_with_no_attempt(
+    devices, download, reason
+):
+    """A save-driven reconcile reaching the VRF check records the refusal as the gate's
+    reason on the newly adjacent switch, FAILED intended ACTIVE with no attempt counted
+    and no driver call, and does not nack; the tick then counts the attempts."""
+    from app.services.nats_consumer import handle_wiring_changed
+
+    download.reset_mock()
+    execute_fn, calls = _recorder()
+    with (
+        patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
+        patch("app.services.driver_loader.download_driver_package", new=download),
+    ):
+        await handle_wiring_changed(
+            {"reservation_id": RES_ID, "fork_version": 1},
+            _db_session_factory(),
+            reader=_vrf_reader(devices),
+        )
+
+    assert calls == []
+    row = (await _l3_rows())[SW_L3]
+    assert (row.status, row.intended, row.last_error, row.attempts) == (
+        "FAILED",
+        "ACTIVE",
+        reason,
+        0,
+    )
+    assert is_retryable_failure(row.last_error)
+    assert download.await_count == (1 if reason == MISMATCH_TEXT else 0)
+
+
+async def test_an_outage_in_the_vrf_gate_still_nacks_the_reconcile():
+    from app.services.nats_consumer import TransientUpstreamError, handle_wiring_changed
+
+    execute_fn, calls = _recorder()
+    with (
+        patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
+        patch(
+            "app.services.driver_loader.download_driver_package",
+            new=AsyncMock(side_effect=httpx.ConnectError("http://inventory:8000 refused")),
+        ),
+        pytest.raises(TransientUpstreamError),
+    ):
+        await handle_wiring_changed(
+            {"reservation_id": RES_ID, "fork_version": 1},
+            _db_session_factory(),
+            reader=_vrf_reader(),
+        )
+    assert calls == []
+    assert await _l3_rows() == {}

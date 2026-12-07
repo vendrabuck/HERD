@@ -3650,3 +3650,116 @@ async def test_teardown_config_read_5xx_or_transport_error_raises_and_leaves_row
         assert text == f"{_config_read_what(resource)}: transport error: connection refused"
     else:
         assert text == f"{_config_read_what(resource)}: upstream {failure}"
+
+
+# --- A recipe download that does not hash to the template's SHA256 (issue #1821) ---
+#
+# Through the REAL load_driver, with only the download patched: the template names
+# one package and the download returns another, as when the driver file is replaced
+# between the template read and the download. Transient on both paths.
+
+_NAMED_RECIPE = b"the recipe package the template names"
+_OTHER_RECIPE = b"another recipe package"
+
+
+def _mismatched_recipe_patches(execute_fn):
+    """(download, patches): the real load_driver with its download returning the
+    other package, the sandbox, and the device create."""
+    download = AsyncMock(return_value=_OTHER_RECIPE)
+    return download, [
+        patch("app.services.driver_loader.download_driver_package", new=download),
+        patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
+        patch(
+            "app.services.nats_consumer._create_dynamic_device",
+            new=AsyncMock(return_value={"id": DEVICE_ID}),
+        ),
+    ]
+
+
+def _template_naming_the_recipe():
+    import hashlib
+
+    return {**TEMPLATE_DATA, "driver_sha256": hashlib.sha256(_NAMED_RECIPE).hexdigest()}
+
+
+@pytest.mark.parametrize(
+    "delivery, settled",
+    [(1, "nak"), (nats_consumer.NATS_MAX_DELIVER, "dlq")],
+    ids=["first-delivery", "last-delivery"],
+)
+async def test_create_recipe_digest_mismatch_naks_and_dead_letters_only_at_the_last_delivery(
+    tmp_path, delivery, settled
+):
+    """A mismatch is never a permanent package error: the create NAKs with no recipe
+    call and the row left CREATING for teardown; at the last delivery the event is
+    dead-lettered and the failure callback names the class only."""
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    posted = AsyncMock()
+    js = MagicMock()
+    js.publish = AsyncMock()
+    msg = _provision_msg(delivery)
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    download, patches = _mismatched_recipe_patches(execute)
+    patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        mock_settings = stack.enter_context(patch("app.services.driver_loader.settings"))
+        mock_settings.driver_cache_path = str(cache_root)
+        result = await process_reservation_message(
+            msg,
+            js,
+            partial(
+                handle_reservation_event, reader=_upstream(template=_template_naming_the_recipe())
+            ),
+            _db_session_factory(),
+        )
+
+    assert result == settled
+    assert download.await_count == 1
+    assert calls == []
+    assert list(cache_root.iterdir()) == []
+    assert [r.status for r in await _rows()] == ["CREATING"]
+    if settled == "nak":
+        msg.nak.assert_awaited_once()
+        msg.ack.assert_not_awaited()
+        js.publish.assert_not_awaited()
+        posted.assert_not_awaited()
+    else:
+        js.publish.assert_awaited_once_with(NATS_DLQ_SUBJECT, msg.data)
+        posted.assert_awaited_once()
+        assert posted.await_args.kwargs["error"] == (
+            "provisioning failed: DriverDigestMismatchError"
+        )
+
+
+async def test_teardown_recipe_digest_mismatch_is_transient_and_leaves_the_row(tmp_path, caplog):
+    """Teardown with a mismatched download raises TransientUpstreamError naming the
+    class only, before any recipe call, with the row unchanged (DYN-DESTROY-8)."""
+    await _seed_creating()
+    calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    download, patches = _mismatched_recipe_patches(execute)
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        mock_settings = stack.enter_context(patch("app.services.driver_loader.settings"))
+        mock_settings.driver_cache_path = str(cache_root)
+        with pytest.raises(TransientUpstreamError) as excinfo:
+            await _execute_dynamic_teardown(
+                RES_ID,
+                USER_ID,
+                _db_session_factory(),
+                _upstream(template=_template_naming_the_recipe(), client=AsyncMock()),
+            )
+
+    assert str(excinfo.value) == (
+        f"recipe load failed for teardown of request {REQUEST_ID}: DriverDigestMismatchError"
+    )
+    assert download.await_count == 1
+    assert calls == []
+    assert list(cache_root.iterdir()) == []
+    assert [r.status for r in await _rows()] == ["CREATING"]
+    assert _formatted(caplog, "dynamic_instance_keyed_destroy_failed") == []

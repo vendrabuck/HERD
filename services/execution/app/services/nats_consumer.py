@@ -4263,9 +4263,12 @@ def _validate_route_at_drive_time(
     )
 
 
-async def _l3_driver_supports_vrf(switch_id: str, ctx: UpstreamReader, get_db_session) -> bool:
+async def _l3_driver_supports_vrf(
+    switch_id: str, ctx: UpstreamReader, get_db_session
+) -> bool | str:
     """Whether this switch's driver declares ``supports_vrf`` (ADR 0014 addendum
-    X-G, issue #755).
+    X-G, issue #755), or, when the load is refused over the package's SHA256, the
+    reason the gate records instead.
 
     Reads the cached driver metadata, but calls ``load_driver`` first, which is
     a cache hit and a no-op once the package is known: the gate runs BEFORE
@@ -4285,10 +4288,21 @@ async def _l3_driver_supports_vrf(switch_id: str, ctx: UpstreamReader, get_db_se
     ``TransientUpstreamError`` instead, exactly like the config re-validation
     below, so an outage defers the drive rather than recording a wrong reason.
 
+    A load refused over the package's SHA256 (``DriverDigestMismatchError``: the
+    download does not hash to the switch's SHA256; ``DriverDigestInvalidError``:
+    the record carries no valid SHA256; issue #1821, CFG-LOAD-7) returns its
+    ``driver load failed: <ClassName>`` text instead, as the gate's reason: the
+    retry tick records it with one attempt counted, so a refusal that persists
+    stops at ``WIRING_RETRY_MAX_ATTEMPTS`` rather than downloading once per tick
+    for as long as the reservation lives, and the reconcile records it with none.
+
     Called only when a route set actually names a VRF, so the ordinary
     default-table drive pays nothing for it.
     """
     from app.services.driver_loader import (
+        DriverDigestInvalidError,
+        DriverDigestMismatchError,
+        driver_load_failure_text,
         get_driver_metadata,
         is_permanent_load_failure,
         load_driver,
@@ -4312,6 +4326,14 @@ async def _l3_driver_supports_vrf(switch_id: str, ctx: UpstreamReader, get_db_se
                 switch_data.get("driver_filename", "driver.zip"),
                 switch_data.get("connection_type", "Layer 3 Switch"),
             )
+        except (DriverDigestMismatchError, DriverDigestInvalidError) as exc:
+            logger.warning(
+                "L3 VRF capability check: driver load for switch %s refused (%s); "
+                "recording it as the gate's reason",
+                switch_id,
+                exc,
+            )
+            return driver_load_failure_text(exc)
         except Exception as exc:  # noqa: BLE001 - classified below
             if not is_permanent_load_failure(exc):
                 # A transient load failure (issue #1002: the one classifier in
@@ -4379,7 +4401,9 @@ async def _gate_l3_drive_routes(
     carries ``virtual_router``, so a switch whose driver declares
     ``supports_vrf`` passes this check and is driven with the keyword, while a
     switch whose driver does not is still refused here. The check costs nothing
-    for a route set that names no VRF: it is only reached when one does.
+    for a route set that names no VRF: it is only reached when one does. A driver
+    load refused over the package's SHA256 refuses the switch with that load's
+    ``driver load failed: <ClassName>`` text instead (issue #1821).
 
     X-A then re-validates only when warranted: a route's own
     ``validated_config_version_id`` is missing, or does not match the switch's
@@ -4420,7 +4444,10 @@ async def _gate_l3_drive_routes(
         return [], L3_TOO_MANY_ROUTES_REASON
 
     if any(route.get("virtual_router") for route in routes):
-        if not await _l3_driver_supports_vrf(switch_id, ctx, get_db_session):
+        supports_vrf = await _l3_driver_supports_vrf(switch_id, ctx, get_db_session)
+        if isinstance(supports_vrf, str):
+            return [], supports_vrf
+        if not supports_vrf:
             return [], "l3_vrf_unsupported"
 
     stale = any(route.get("validated_config_version_id") is None for route in routes)

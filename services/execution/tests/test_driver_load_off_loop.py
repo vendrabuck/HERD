@@ -32,6 +32,7 @@ regression could hide behind run with it both off and on.
 """
 
 import asyncio
+import hashlib
 import io
 import os
 import shutil
@@ -75,6 +76,10 @@ def _make_zip(driver_code: str) -> bytes:
     return buf.getvalue()
 
 
+PACKAGE = _make_zip(VALID_L1_DRIVER)
+PACKAGE_SHA256 = hashlib.sha256(PACKAGE).hexdigest()
+
+
 @pytest.fixture
 async def sessions(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cache.db'}")
@@ -105,7 +110,7 @@ def _cold_load(cache_root: Path, extraction, *, pip_install: bool = False):
         stack.enter_context(
             patch(
                 "app.services.driver_loader.download_driver_package",
-                new=AsyncMock(return_value=_make_zip(VALID_L1_DRIVER)),
+                new=AsyncMock(return_value=PACKAGE),
             )
         )
         stack.enter_context(
@@ -117,7 +122,9 @@ def _cold_load(cache_root: Path, extraction, *, pip_install: bool = False):
 async def _load(sessions, driver_id, cache_root, extraction, *, pip_install: bool = False):
     with _cold_load(cache_root, extraction, pip_install=pip_install):
         async with sessions() as session:
-            return await load_driver(session, driver_id, "sha-1", "driver.zip", "Layer 1 Switch")
+            return await load_driver(
+                session, driver_id, PACKAGE_SHA256, "driver.zip", "Layer 1 Switch"
+            )
 
 
 def _call_bounded(fn, *, name: str = "bounded-call", timeout: float = STUB_WAIT_SECONDS):
@@ -225,7 +232,9 @@ async def test_two_first_loads_extract_concurrently_and_both_succeed(sessions, c
 
     async def one_load():
         async with sessions() as session:
-            return await load_driver(session, driver_id, "sha-1", "driver.zip", "Layer 1 Switch")
+            return await load_driver(
+                session, driver_id, PACKAGE_SHA256, "driver.zip", "Layer 1 Switch"
+            )
 
     with _cold_load(cache_root, overlapping_extraction):
         first, second = await asyncio.wait_for(
