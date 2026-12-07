@@ -21,6 +21,12 @@ a real Postgres, through the production functions:
     the listing's row locks when it fails (a failure that is not a statement error,
     so the transaction is open) does not leave the crash write or the next claim
     waiting on them.
+  - #1834, rule CFG-STATE-7: the real stale sweep re-queues a job while its execute
+    call is out. Left unclaimed, the execute's outcome is stored (job row, version
+    run, device pointer) and a second fire of the job executes nothing; claimed again
+    by another scheduler, nothing of the first outcome is stored. The claim is made
+    with a claim time 400 seconds back and the sweep runs on the real clock, so on a
+    shared database it re-queues only jobs already stale by its own rule.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED). Gate-ledger scoping (issue #819): the gate runs this against
@@ -51,7 +57,7 @@ from app.services.apply_scheduler import fire_job
 from fastapi import HTTPException
 from herd_common.enums import TopologyType
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
@@ -394,3 +400,112 @@ async def test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing(
     assert await _status(session_factory, first) == "pending"
     assert await _status(session_factory, second) == "success"
     execute.assert_awaited_once()
+
+
+# A claim this old is past the stale threshold (CFG-STATE-5) by the real clock, so the
+# real sweep re-queues it without a clock moved forward; a sweep run with a later
+# "now" would also re-queue other suites' recently claimed jobs on a shared database.
+STALE_CLAIM_AGE = timedelta(seconds=apply_scheduler.STALE_RUNNING_AFTER_SECONDS + 100)
+
+
+async def _job_record(session_factory, job_id) -> tuple:
+    async with session_factory() as s:
+        job = await s.get(DeviceConfigApplyJob, job_id)
+        version = await s.get(DeviceConfigVersion, job.version_id)
+        device = await s.get(Device, job.device_id)
+        return (
+            job.status,
+            job.claimed_at,
+            job.fired_at,
+            job.run_id,
+            version.last_apply_run_id,
+            device.current_config_version_id,
+            version.id,
+        )
+
+
+def _execute_with_a_sweep(session_factory, job_id, run_id, *, then_reclaimed_at=None):
+    """`_post_internal_execute` during whose call the stale sweep (another replica's
+    tick, the real `_resweep_stale_running`) re-queues the job, and, with
+    `then_reclaimed_at`, another scheduler claims it again; it answers success."""
+    calls: list[uuid.UUID] = []
+
+    async def execute(client, job, config):
+        calls.append(job.id)
+        if len(calls) == 1:
+            async with session_factory() as other:
+                await apply_scheduler._resweep_stale_running(other, datetime.now(timezone.utc))
+            assert await _status(session_factory, job_id) == "pending"
+            if then_reclaimed_at is not None:
+                async with session_factory() as other:
+                    await other.execute(
+                        update(DeviceConfigApplyJob)
+                        .where(
+                            DeviceConfigApplyJob.id == job_id,
+                            DeviceConfigApplyJob.status == "pending",
+                        )
+                        .values(status="running", claimed_at=then_reclaimed_at)
+                    )
+                    await other.commit()
+        return "success", run_id, None
+
+    return calls, execute
+
+
+async def test_a_job_the_sweep_requeued_during_its_execute_stores_the_outcome_once(
+    session_factory, device_id
+):
+    job_id = await _pending_job(session_factory, device_id)
+    run_id = uuid.uuid4()
+    calls, execute = _execute_with_a_sweep(session_factory, job_id, run_id)
+
+    with (
+        patch.object(apply_scheduler, "_post_internal_execute", new=execute),
+        patch.object(
+            apply_scheduler, "_creator_still_authorized", new=AsyncMock(return_value=True)
+        ),
+    ):
+        async with session_factory() as db:
+            job = await db.get(DeviceConfigApplyJob, job_id)
+            claimed_at = datetime.now(timezone.utc) - STALE_CLAIM_AGE
+            await asyncio.wait_for(fire_job(db, job, None, claimed_at=claimed_at), timeout=20)
+        # The next tick, for this job: nothing is left to fire.
+        await asyncio.wait_for(
+            apply_scheduler._fire_jobs(session_factory, [job_id], client=None), timeout=20
+        )
+
+    status, _, fired_at, stored_run, version_run, pointer, version_id = await _job_record(
+        session_factory, job_id
+    )
+    assert calls == [job_id]
+    assert status == "success"
+    assert fired_at is not None
+    assert (stored_run, version_run, pointer) == (run_id, run_id, version_id)
+
+
+async def test_a_job_reclaimed_during_its_execute_stores_nothing_of_the_first_outcome(
+    session_factory, device_id
+):
+    job_id = await _pending_job(session_factory, device_id)
+    theirs = datetime.now(timezone.utc).replace(microsecond=654321)
+    calls, execute = _execute_with_a_sweep(
+        session_factory, job_id, uuid.uuid4(), then_reclaimed_at=theirs
+    )
+
+    with (
+        patch.object(apply_scheduler, "_post_internal_execute", new=execute),
+        patch.object(
+            apply_scheduler, "_creator_still_authorized", new=AsyncMock(return_value=True)
+        ),
+    ):
+        async with session_factory() as db:
+            job = await db.get(DeviceConfigApplyJob, job_id)
+            claimed_at = (datetime.now(timezone.utc) - STALE_CLAIM_AGE).replace(microsecond=123456)
+            await asyncio.wait_for(fire_job(db, job, None, claimed_at=claimed_at), timeout=20)
+
+    assert calls == [job_id]
+    status, claimed, fired_at, stored_run, version_run, pointer, _ = await _job_record(
+        session_factory, job_id
+    )
+    assert (status, claimed, fired_at) == ("running", theirs, None)
+    assert (stored_run, version_run, pointer) == (None, None, None)

@@ -1393,6 +1393,11 @@ _START_ROWS = {
     "failed": ("failed", _OURS, _EARLIER_FIRE, "execution returned non-success status"),
     "skipped": ("skipped", _OURS, _EARLIER_FIRE, "reservation not currently active"),
     "cancelled": ("cancelled", None, None, None),
+    # No writer leaves a pending job with a claim time or a fire time (the stale sweep
+    # clears the claim and moves only a job with none); these two pin the terminal
+    # write's guard on a re-queue to exactly the row the sweep writes.
+    "pending with a claim time": ("pending", _THEIRS, None, None),
+    "pending with a fire time": ("pending", None, _EARLIER_FIRE, None),
 }
 
 
@@ -1427,17 +1432,44 @@ async def _crash_write(job_id):
     await _mark_failed_in_fresh_session(TestSessionLocal, job_id, _OURS, "scheduler crash")
 
 
-# writer: (the call, the starting rows it moves, the status it moves them to)
+# writer: (the call, {starting row it moves: the status it leaves}); every other
+# starting row is left exactly as it was.
 _WRITERS = {
-    "claim": (_claim, {"pending"}, "skipped"),
-    "cancel": (_cancel, {"pending"}, "cancelled"),
+    # A claim that wins ends skipped (the creator check says no), unless the job
+    # already carries a fire time: then the terminal write refuses it and the claim
+    # leaves it running under this claim, for the stale sweep.
+    "claim": (
+        _claim,
+        {
+            "pending": "skipped",
+            "pending with a claim time": "skipped",
+            "pending with a fire time": "running",
+        },
+    ),
+    "cancel": (
+        _cancel,
+        {
+            "pending": "cancelled",
+            "pending with a claim time": "cancelled",
+            "pending with a fire time": "cancelled",
+        },
+    ),
     "stale sweep": (
         _sweep,
-        {"running under this claim", "running under another claim", "running with no claim time"},
-        "pending",
+        {
+            "running under this claim": "pending",
+            "running under another claim": "pending",
+            "running with no claim time": "pending",
+        },
     ),
-    "terminal write": (_terminal_write, {"running under this claim"}, "success"),
-    "crash write": (_crash_write, {"running under this claim"}, "failed"),
+    # The terminal write also lands on a job the stale sweep re-queued (pending, no
+    # claim time, no fire time) that nobody has claimed since (CFG-STATE-7).
+    "terminal write": (
+        _terminal_write,
+        {"running under this claim": "success", "pending": "success"},
+    ),
+    # The crash write stays strict: only a job running under this claim.
+    "crash write": (_crash_write, {"running under this claim": "failed"}),
 }
 
 
@@ -1471,12 +1503,12 @@ async def test_each_job_status_write_moves_only_the_status_it_moves_from(
         await db.commit()
         job_id, other_id = job.id, other.id
 
-    call, moves_from, moves_to = _WRITERS[writer]
+    call, moves = _WRITERS[writer]
     await call(job_id)
 
     after = await _job_row(job_id)
-    if start in moves_from:
-        assert after[0] == moves_to
+    if start in moves:
+        assert after[0] == moves[start]
     else:
         assert after == (status, _naive(claimed_at), _naive(fired_at), error)
     if writer != "stale sweep":
@@ -1610,35 +1642,159 @@ async def test_a_terminal_write_refused_at_its_flush_is_recorded_as_a_crash(monk
     assert await _pointer(device_id) is None
 
 
+async def _reclaim_as_another_scheduler(job_id):
+    """Another scheduler, from a session of its own, claims the job again (as after
+    the stale sweep re-queued it)."""
+    async with TestSessionLocal() as other:
+        await other.execute(
+            update(DeviceConfigApplyJob)
+            .where(DeviceConfigApplyJob.id == job_id)
+            .values(status="running", claimed_at=_THEIRS)
+        )
+        await other.commit()
+
+
+# Each reachable exit of fire_job after its claim: the step patched to re-claim the
+# job just before the exit's terminal write, and the device's driver connection type.
+# The "version gone" exit is not here: a version's apply jobs are deleted with it
+# (ON DELETE CASCADE), so on a database that enforces the foreign key no job row is
+# left for that write to find.
+_EXITS = ("reservation inactive", "creator unauthorized", "driver cannot configure")
+_EXITS += ("execute success", "execute failure")
+
+
+def _patch_exit_with_a_reclaim(monkeypatch, exit_name, job_id):
+    """Patch fire_job's steps so another scheduler re-claims the job inside the last
+    patched step before the chosen exit. The driver gate is synchronous and its
+    device read is the session's own, so for that exit the re-claim runs inside the
+    creator check, the last step before it that can await another session; nothing
+    between the two writes the job."""
+
+    async def reservation_check(client, reservation_id):
+        await _reclaim_as_another_scheduler(job_id)
+        return False
+
+    async def creator_check(job):
+        if exit_name in ("creator unauthorized", "driver cannot configure"):
+            await _reclaim_as_another_scheduler(job_id)
+        return exit_name != "creator unauthorized"
+
+    async def execute(client, job, config):
+        await _reclaim_as_another_scheduler(job_id)
+        if exit_name == "execute success":
+            return "success", uuid.uuid4(), None
+        return "failed", None, "execution returned non-success status"
+
+    monkeypatch.setattr(apply_scheduler, "_reservation_active", reservation_check)
+    monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", creator_check)
+    monkeypatch.setattr(apply_scheduler, "_post_internal_execute", execute)
+
+
 @pytest.mark.asyncio
-async def test_a_terminal_write_for_a_job_no_longer_this_claims_stores_nothing(monkeypatch):
-    """While the execute call is out, the stale sweep re-queues the job and another
-    scheduler claims it. The first claim's success answer is not written over the
-    second claim's row, and neither the version's run nor the device's pointer moves
-    (CFG-STATE-7)."""
-    _patch_creator_authorized(monkeypatch)
+@pytest.mark.parametrize("exit_name", _EXITS)
+async def test_a_terminal_write_for_a_job_no_longer_this_claims_stores_nothing(
+    monkeypatch, exit_name
+):
+    """At every exit of fire_job, a job another scheduler claimed since (after the
+    stale sweep re-queued it) is that claim's: this claim's terminal write is not
+    written over its row, and neither the version's run nor the device's pointer
+    moves (CFG-STATE-6, CFG-STATE-7)."""
+    connection_type = "Layer 3 Switch" if exit_name == "driver cannot configure" else "Management"
     async with TestSessionLocal() as db:
         device, version, job = await _seed_device_version_and_job(
-            db, connection_type="Management", scheduled_for=datetime.now(timezone.utc)
+            db, connection_type=connection_type, scheduled_for=datetime.now(timezone.utc)
         )
+        if exit_name == "reservation inactive":
+            job.reservation_id = uuid.uuid4()
+            await db.commit()
         device_id, version_id, job_id = device.id, version.id, job.id
 
-    async def execute_while_reclaimed(client, fired_job, config):
-        async with TestSessionLocal() as other:
-            await other.execute(
-                update(DeviceConfigApplyJob)
-                .where(DeviceConfigApplyJob.id == job_id)
-                .values(status="running", claimed_at=_THEIRS)
-            )
-            await other.commit()
-        return "success", uuid.uuid4(), None
-
-    monkeypatch.setattr(apply_scheduler, "_post_internal_execute", execute_while_reclaimed)
+    _patch_exit_with_a_reclaim(monkeypatch, exit_name, job_id)
     async with TestSessionLocal() as db:
         job = await db.get(DeviceConfigApplyJob, job_id)
         await fire_job(db, job, FakeClient(), claimed_at=_OURS)
 
     assert await _job_row(job_id) == ("running", _naive(_THEIRS), None, None)
     async with TestSessionLocal() as s:
+        assert (await s.get(DeviceConfigApplyJob, job_id)).run_id is None
         assert (await s.get(DeviceConfigVersion, version_id)).last_apply_run_id is None
     assert await _pointer(device_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_name", _EXITS)
+async def test_each_exit_without_a_reclaim_stores_its_outcome(monkeypatch, exit_name):
+    """The control for the test above: the same patched steps with no re-claim, so
+    each exit's terminal write is what stores the job's outcome (the parametrized
+    exits above are reached, not cut short)."""
+    connection_type = "Layer 3 Switch" if exit_name == "driver cannot configure" else "Management"
+    async with TestSessionLocal() as db:
+        _, _, job = await _seed_device_version_and_job(
+            db, connection_type=connection_type, scheduled_for=datetime.now(timezone.utc)
+        )
+        if exit_name == "reservation inactive":
+            job.reservation_id = uuid.uuid4()
+            await db.commit()
+        job_id = job.id
+
+    _patch_exit_with_a_reclaim(monkeypatch, exit_name, uuid.uuid4())  # re-claims no row
+    async with TestSessionLocal() as db:
+        job = await db.get(DeviceConfigApplyJob, job_id)
+        await fire_job(db, job, FakeClient(), claimed_at=_OURS)
+
+    expected = {
+        "reservation inactive": ("skipped", "reservation not currently active"),
+        "creator unauthorized": ("skipped", CREATOR_UNAUTHORIZED_ERROR),
+        "driver cannot configure": ("failed", DRIVER_CANNOT_CONFIGURE_ERROR),
+        "execute success": ("success", None),
+        "execute failure": ("failed", "execution returned non-success status"),
+    }[exit_name]
+    status, _, fired_at, error = await _job_row(job_id)
+    assert (status, error) == expected
+    assert fired_at is not None
+
+
+@pytest.mark.asyncio
+async def test_a_job_the_sweep_requeued_during_its_execute_keeps_this_claims_outcome(
+    monkeypatch,
+):
+    """The stale sweep re-queues the job while its execute call is out and nobody
+    claims it again: the outcome the execute call gave is stored in full (the job
+    row, the version's run, the device's pointer), and the next tick finds nothing to
+    fire, so the configuration is applied once (CFG-STATE-7)."""
+    _patch_creator_authorized(monkeypatch)
+    async with TestSessionLocal() as db:
+        device, version, job = await _seed_device_version_and_job(
+            db, connection_type="Management", scheduled_for=datetime.now(timezone.utc)
+        )
+        device_id, version_id, job_id = device.id, version.id, job.id
+    run_id = uuid.uuid4()
+    executes = []
+
+    async def execute_while_requeued(client, fired_job, config):
+        executes.append(fired_job.id)
+        if len(executes) == 1:
+            async with TestSessionLocal() as other:
+                # Another replica's tick, past the stale threshold of this claim.
+                requeued = await _resweep_stale_running(
+                    other, datetime.now(timezone.utc) + timedelta(seconds=400)
+                )
+            assert requeued == 1
+            assert (await _job_row(job_id))[:2] == ("pending", None)
+        return "success", run_id, None
+
+    monkeypatch.setattr(apply_scheduler, "_post_internal_execute", execute_while_requeued)
+    for _ in range(2):  # two ticks
+        listed = await apply_scheduler._list_due_job_ids(
+            TestSessionLocal, datetime.now(timezone.utc)
+        )
+        await apply_scheduler._fire_jobs(TestSessionLocal, listed, FakeClient())
+
+    assert executes == [job_id]
+    status, _, fired_at, error = await _job_row(job_id)
+    assert (status, error) == ("success", None)
+    assert fired_at is not None
+    async with TestSessionLocal() as s:
+        assert (await s.get(DeviceConfigApplyJob, job_id)).run_id == run_id
+        assert (await s.get(DeviceConfigVersion, version_id)).last_apply_run_id == run_id
+    assert await _pointer(device_id) == version_id

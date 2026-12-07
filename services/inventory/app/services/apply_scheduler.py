@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from herd_common.acl import user_has_manage_or_owns_active_reservation_internal
 from herd_common.device_config import connection_type_supports_configure
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
@@ -221,14 +221,40 @@ async def _resweep_stale_running(
 
 
 def _held_by_this_claim(job_id: uuid.UUID, claimed_at: datetime):
-    """The guard of every write after a claim (issue #1834): the job is still
-    `running` and still carries the `claimed_at` this claim wrote. A job the stale
-    sweep re-queued (which clears `claimed_at`), or that another scheduler claimed
-    since (which writes its own), is no longer this claim's to write."""
+    """The guard of the crash write (issue #1834): the job is still `running` and
+    still carries the `claimed_at` this claim wrote. A job the stale sweep re-queued
+    (which clears `claimed_at`), or that another scheduler claimed since (which
+    writes its own), is no longer this claim's to write."""
     return (
         DeviceConfigApplyJob.id == job_id,
         DeviceConfigApplyJob.status == "running",
         DeviceConfigApplyJob.claimed_at == claimed_at,
+    )
+
+
+def _finishable_by_this_claim(job_id: uuid.UUID, claimed_at: datetime):
+    """The guard of a terminal write (issue #1834): the job has no outcome yet
+    (`fired_at` null) and is either still `running` under the `claimed_at` this
+    claim wrote, or `pending` with no claim. The second is a job the stale sweep
+    re-queued (it writes `status = 'pending'` and clears `claimed_at`, and only
+    touches a row whose `fired_at` is null) while this claim's fire was still out
+    and that nobody has claimed since: this claim's outcome is the only one there
+    is, so it is stored, and the next tick finds nothing to fire again. A job
+    another scheduler claimed since is `running` under that claim's `claimed_at`,
+    and that claim owns its record."""
+    return (
+        DeviceConfigApplyJob.id == job_id,
+        DeviceConfigApplyJob.fired_at.is_(None),
+        or_(
+            and_(
+                DeviceConfigApplyJob.status == "running",
+                DeviceConfigApplyJob.claimed_at == claimed_at,
+            ),
+            and_(
+                DeviceConfigApplyJob.status == "pending",
+                DeviceConfigApplyJob.claimed_at.is_(None),
+            ),
+        ),
     )
 
 
@@ -280,11 +306,13 @@ async def _finish(
     run_id: uuid.UUID | None = None,
 ) -> bool:
     """Write a claimed job's terminal status, `error`, `run_id`, and `fired_at`
-    together, as a compare-and-swap on this claim (`_held_by_this_claim`). Does not
-    commit. Returns False, writing nothing, when the job is no longer this claim's."""
+    together, as a compare-and-swap on this claim (`_finishable_by_this_claim`):
+    the job is still `running` under this claim, or the stale sweep re-queued it
+    and nobody has claimed it since. Does not commit. Returns False, writing
+    nothing, when another claim holds the job or it already has an outcome."""
     result = await db.execute(
         update(DeviceConfigApplyJob)
-        .where(*_held_by_this_claim(job_id, claimed_at))
+        .where(*_finishable_by_this_claim(job_id, claimed_at))
         .values(
             status=status,
             error=error,
@@ -295,7 +323,7 @@ async def _finish(
     )
     if not result.rowcount:
         logger.warning(
-            "apply job %s is no longer running under this claim; outcome %s not recorded",
+            "apply job %s is held by another claim or already finished; outcome %s not recorded",
             job_id,
             status,
         )
@@ -320,8 +348,10 @@ async def fire_job(
 
     The claim writes `claimed_at` (the caller's value, so the crash path in
     `_fire_jobs` can name the claim it made; now when none is given), and every
-    later write of the job is a compare-and-swap on `running` and that value
-    (`_finish`), so this claim never overwrites a job it no longer holds.
+    later write of the job is a compare-and-swap on that value: the terminal
+    write (`_finish`) on `running` under it, or on a re-queue nobody has claimed
+    since; the crash write on `running` under it alone. So this claim never
+    overwrites a job another claim holds or one that already has an outcome.
     """
     job_id = job.id
     claimed_at = claimed_at or datetime.now(timezone.utc)
@@ -379,9 +409,8 @@ async def fire_job(
 
     new_status, run_id, error = await _post_internal_execute(client, job, version.config)
     if not await _finish(db, job_id, claimed_at, new_status, error, run_id):
-        # The job is no longer this claim's (the stale sweep re-queued it): its
-        # outcome, and the records that go with it, are left to the claim that
-        # holds it now.
+        # Another scheduler claimed the job after the stale sweep re-queued it:
+        # its outcome, and the records that go with it, are left to that claim.
         await db.commit()
         return
     if new_status == "success":
