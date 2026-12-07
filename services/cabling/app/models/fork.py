@@ -38,6 +38,11 @@ from app.database import Base
 
 _schema = settings.db_schema or None
 
+# The width of `created_by` on a fork's wiring and route rows, which a fork create and
+# a fork save write from their request's `created_by`; the request schemas bound the
+# field by it (#1803).
+CREATED_BY_MAX_LENGTH = 150
+
 ForkStatus_ACTIVE = "ACTIVE"
 ForkStatus_ARCHIVED = "ARCHIVED"
 
@@ -167,7 +172,7 @@ class ForkConnection(Base):
     # and any hop resolved without a known edge id, carry NULL and consumers must treat
     # NULL as ungrouped.
     edge_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    created_by: Mapped[str] = mapped_column(String(150), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(CREATED_BY_MAX_LENGTH), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -260,5 +265,5 @@ class ForkL3Route(Base):
     validated_config_version_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), nullable=True
     )
-    created_by: Mapped[str] = mapped_column(String(150), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(CREATED_BY_MAX_LENGTH), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

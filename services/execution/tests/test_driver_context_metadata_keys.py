@@ -227,7 +227,7 @@ def test_another_spelling_of_a_secret_entry_is_kept_out_of_the_environment():
     masked in the stored input, like the secret's."""
     fields = [{"key": "SECRET_TOKEN", "type": "string", "default": _FIELD_VALUE}]
     context, secret_keys = _recipe_context(fields)
-    password_keys = extract_password_keys({"sections": [{"fields": fields}]}) | secret_keys
+    password_keys = extract_password_keys({"sections": [{"fields": fields}]}, context) | secret_keys
     env = context_to_env_vars(context, exclude=password_keys)
     assert "HERD_SECRET_TOKEN" not in env
     assert {_FIELD_VALUE, _SECRET_VALUE}.isdisjoint(env.values())
@@ -287,7 +287,7 @@ def test_a_password_field_named_like_device_metadata_keeps_the_metadata_in_the_c
     field_key = spell(name)
     metadata = _device_context({})
     context = _device_context({field_key: _FIELD_VALUE})
-    password_keys = extract_password_keys(_password_template(field_key))
+    password_keys = extract_password_keys(_password_template(field_key), context)
     env, output = _spawn(tmp_path, monkeypatch, context, password_keys)
     expected = context_to_env_vars({f"HERD_{name}": metadata[f"HERD_{name}"]})
     assert env[f"HERD_{name.upper()}"] == expected[f"HERD_{name.upper()}"]
@@ -309,7 +309,7 @@ def test_a_password_field_named_like_recipe_metadata_keeps_the_metadata_in_the_c
     context, secret_keys = _recipe_context(
         [{"key": field_key, "type": "password", "default": _FIELD_VALUE}]
     )
-    password_keys = extract_password_keys(_password_template(field_key)) | secret_keys
+    password_keys = extract_password_keys(_password_template(field_key), context) | secret_keys
     env, _ = _spawn(tmp_path, monkeypatch, context, password_keys)
     assert env[name.upper()] == context_to_env_vars({name: context[name]})[name.upper()]
     assert _FIELD_VALUE not in env.values()
@@ -320,7 +320,7 @@ def test_a_password_field_the_builder_does_not_write_stays_out_of_the_child(tmp_
     """A device's `request_id` is not device metadata: its value is the field's, a
     credential, and stays redacted and out of the environment."""
     context = _device_context({"request_id": _FIELD_VALUE})
-    password_keys = extract_password_keys(_password_template("request_id"))
+    password_keys = extract_password_keys(_password_template("request_id"), context)
     assert password_keys == {"HERD_request_id"}
     env, output = _spawn(tmp_path, monkeypatch, context, password_keys)
     assert "HERD_REQUEST_ID" not in env
@@ -338,7 +338,7 @@ def test_a_device_field_spelled_otherwise_than_its_password_template_field_stays
     child's environment holds no copy of the value, the stored input masks it, the
     driver finds it in its context file, and the metadata is all carried."""
     context = _device_context({"password": _FIELD_VALUE})
-    password_keys = extract_password_keys(_password_template("Password"))
+    password_keys = extract_password_keys(_password_template("Password"), context)
     env, output = _spawn(tmp_path, monkeypatch, context, password_keys)
     assert _FIELD_VALUE not in env.values()
     assert "HERD_PASSWORD" not in env
@@ -362,7 +362,7 @@ def test_a_recipe_field_spelled_like_a_password_field_or_a_secret_stays_out_of_t
         {"key": "SECRET_TOKEN", "type": "string", "default": values["SECRET_TOKEN"]},
     ]
     context, secret_keys = _recipe_context(fields)
-    password_keys = extract_password_keys({"sections": [{"fields": fields}]}) | secret_keys
+    password_keys = extract_password_keys({"sections": [{"fields": fields}]}, context) | secret_keys
     env, output = _spawn(tmp_path, monkeypatch, context, password_keys)
     assert {*values.values(), _SECRET_VALUE}.isdisjoint(env.values())
     stored = redact_context_for_logging(context, password_keys)
@@ -405,7 +405,7 @@ def test_a_builder_without_its_optional_inputs_excludes_every_name_it_did_not_wr
 
         def build(name):
             context = _minimal_device({name: _FIELD_VALUE})
-            return context, extract_password_keys(_password_template(name))
+            return context, extract_password_keys(_password_template(name), context)
 
     else:
         bare, _ = _minimal_recipe([])
@@ -413,7 +413,9 @@ def test_a_builder_without_its_optional_inputs_excludes_every_name_it_did_not_wr
         def build(name):
             fields = _password_fields(name, _FIELD_VALUE)
             context, secret_keys = _minimal_recipe(fields)
-            return context, extract_password_keys({"sections": [{"fields": fields}]}) | secret_keys
+            return context, extract_password_keys(
+                {"sections": [{"fields": fields}]}, context
+            ) | secret_keys
 
     assert bare.written == set(bare)
     not_written = [n for n in _CANDIDATE_NAMES if f"HERD_{n}" not in bare]
@@ -446,7 +448,7 @@ def test_a_dry_run_copy_keeps_what_the_builder_wrote(tmp_path, monkeypatch):
     """execute_driver_method copies the context to add `dry_run`; the copy still names
     the builder's keys, so a password field spelled like metadata does not remove it."""
     context = _device_context({"Device_Id": _FIELD_VALUE})
-    password_keys = extract_password_keys(_password_template("Device_Id"))
+    password_keys = extract_password_keys(_password_template("Device_Id"), context)
     real_popen = driver_sandbox.subprocess.Popen
     seen: list[dict] = []
 
@@ -815,7 +817,7 @@ def test_the_device_builders_exclusion_only_adds_protection_to_main(name):
         problems += _check(
             case,
             new_ctx,
-            extract_password_keys(template),
+            extract_password_keys(template, new_ctx),
             main_ctx,
             _main_extract_password_keys(template),
             bare,
@@ -834,7 +836,7 @@ def test_the_recipe_builders_exclusion_only_adds_protection_to_main(name):
         problems += _check(
             case,
             new_ctx,
-            extract_password_keys(template) | new_secret,
+            extract_password_keys(template, new_ctx) | new_secret,
             main_ctx,
             _main_extract_password_keys(template) | main_secret,
             bare,
@@ -948,10 +950,32 @@ def _odd_recipe_cases(name: str):
                     yield (fields, kind, secret, minimal), args, template
 
 
-def _check_by_variable(case, new_ctx, new_keys, main_ctx, main_keys, bare) -> list[str]:
-    """Every variable of the environment holds what main's held or the builder's own
-    value; every entry main masked is still masked unless the builder wrote it; every
-    builder-written value is carried and stored unmasked."""
+def _typed_text_entries(template: dict, ctx: dict, main_stored: dict) -> set[tuple[str, str]]:
+    """(variable, value) for each field entry the template defines as a `string` field
+    that main stored unmasked: an ordinary value. Where main's environment carried that
+    variable with another entry's value (the entry that came last, a stored key the
+    template does not define), the variable now holds the field's own value."""
+    text_keys = {
+        f"HERD_{field['key']}"
+        for section in template.get("sections", [])
+        for field in section.get("fields", [])
+        if field.get("type") == "string"
+    }
+    pairs = set()
+    for key in text_keys & set(ctx) - set(getattr(ctx, "written", ())):
+        if main_stored.get(key) != _MASK:
+            pairs.update(context_to_env_vars({key: ctx[key]}).items())
+    return pairs
+
+
+def _check_by_variable(
+    case, new_ctx, new_keys, main_ctx, main_keys, bare, template=None
+) -> list[str]:
+    """Every variable of the environment holds what main's held, the builder's own
+    value, or, for a variable main carried, the value of a `string` field main stored
+    unmasked; every entry main
+    masked is still masked unless the builder wrote it; every builder-written value is
+    carried and stored unmasked."""
     problems = []
     if list(dict(new_ctx).items()) != list(main_ctx.items()):
         problems.append(f"{case}: the builder's context changed")
@@ -963,8 +987,11 @@ def _check_by_variable(case, new_ctx, new_keys, main_ctx, main_keys, bare) -> li
     if new_ctx.written != set(bare) - bare_secret_keys:
         problems.append(f"{case}: reports {sorted(new_ctx.written)}")
     builder_env = context_to_env_vars({key: new_ctx[key] for key in new_ctx.written})
+    typed_text = _typed_text_entries(template or {}, new_ctx, main_stored)
     for variable, value in new_env.items():
         if variable in builder_env and builder_env[variable] == value:
+            continue
+        if (variable, value) in typed_text and variable in main_env:
             continue
         if variable not in main_env or main_env[variable] != value:
             problems.append(f"{case}: {variable} holds what main did not carry")
@@ -999,13 +1026,15 @@ def test_the_device_builders_exclusion_only_adds_protection_to_main_for_odd_inpu
     for case, args, template in _odd_device_cases(name):
         count += 1
         bare = (build_context({**args[0], "field_data": {}}, *args[1:]), set())
+        new_ctx = build_context(*args)
         problems += _check_by_variable(
             case,
-            build_context(*args),
-            extract_password_keys(template),
+            new_ctx,
+            extract_password_keys(template, new_ctx),
             _main_build_context(*args),
             _main_extract_password_keys(template),
             bare,
+            template,
         )
     assert count > 300
     assert problems == [], problems[:10]
@@ -1023,7 +1052,7 @@ def test_the_recipe_builders_exclusion_only_adds_protection_to_main_for_odd_inpu
         problems += _check_by_variable(
             case,
             new_ctx,
-            extract_password_keys(template) | new_secret,
+            extract_password_keys(template, new_ctx) | new_secret,
             main_ctx,
             _main_extract_password_keys(template) | main_secret,
             _build_recipe_context({"sections": []}, *args[1:]),

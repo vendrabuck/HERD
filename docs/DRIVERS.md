@@ -1741,10 +1741,23 @@ device create as given. Inventory keeps keys the dynamic template does not decla
 (unknown keys are allowed on that create), a key named like a reserved driver-context
 name included: that is driver-produced data, not a template author's field, so it is
 stored, and in the instance's later driver calls `build_context` writes its metadata over
-it as "Execution metadata" above states. On every device read inventory redacts only the
-keys the template declares as `password` fields. Any other key is shown to every account
-that can read the instance device. A recipe that produces a credential for the instance
-(a generated root password, an API key, an SSH private key) must therefore either:
+it as "Execution metadata" above states. On a non-admin device read inventory masks the
+keys the dynamic template declares as `password` fields, and a key that equals one of
+them in another case (the same key upper-cased, the way the driver's environment names
+a key, or case-folded). An update of the dynamic template that removes, renames, or
+retypes one of its `password` fields is refused while an instance device of it exists,
+and that update and the instance create wait for each other on the template, so a value
+an instance stores under one of the template's `password` keys stays under a key the
+template types as `password`. Any other
+key, every key the template does not declare included, is
+returned as stored to every account that can read the instance device and is copied into
+the driver's environment. (On a device template the rule is the other way round: a stored key
+the template does not define as a field of a known non-password type is masked and
+withheld like a password field, `herd_common.field_masking`; such a key that the
+template does not define at all is withheld from the environment by its own key only,
+so a field the template defines under the same key in another case keeps its variable.) A recipe that produces a credential for the
+instance (a generated root password, an API key, an SSH private key) must therefore
+either:
 
 - return it under a key the dynamic template declares as a `password` field, or
 - store it through the secrets service and return no credential at all (at most a

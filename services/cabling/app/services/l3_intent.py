@@ -73,6 +73,8 @@ logger = logging.getLogger(__name__)
 
 _ALLOWED_ROUTE_KEYS = frozenset({"destination", "next_hop", "interface", "virtual_router"})
 _MAX_FIELD_LENGTH = 64
+# The refusal of a destination holding `%`, an IPv6 zone id (issue #1803).
+ZONE_ID_REFUSAL = "'destination' must not hold an IPv6 zone id ('%')"
 
 
 class L3IntentMalformed(Exception):
@@ -207,7 +209,16 @@ def _parse_node_l3_full(node_id: str, l3_data: Any) -> tuple[list[RouteSpec], li
         virtual_router = _require_string(
             node_id, item.get("virtual_router"), "virtual_router", required=False
         )
+        if "%" in destination:
+            # An IPv6 zone id names the link of one link-local address; a route's
+            # destination is a prefix, and its egress is `interface`. It is also not
+            # kept short: the canonical form below keeps the zone and appends the
+            # prefix length, so a 64-character `fe80::1%<zone>` became 68 characters,
+            # past `fork_l3_routes.destination` (varchar(64), SQLSTATE 22001).
+            raise L3IntentMalformed(node_id, ZONE_ID_REFUSAL)
         try:
+            # Without a zone id the canonical form is at most 43 characters
+            # (`ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128`), within the column.
             destination = str(ipaddress.ip_network(destination, strict=False))
         except ValueError:
             pass  # kept verbatim; the validation pass reports l3_bad_destination

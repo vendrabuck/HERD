@@ -1106,7 +1106,7 @@ async def _provision_one_instance(
     context, secret_keys = _build_recipe_context(
         template, hypervisor, secret, request_id, reservation_id, user_id
     )
-    password_keys = extract_password_keys(template) | secret_keys
+    password_keys = extract_password_keys(template, context) | secret_keys
     redacted = redact_context_for_logging(context, password_keys)
 
     driver_id = uuid.UUID(template["driver_id"])
@@ -1469,7 +1469,7 @@ async def _teardown_attempt(
     context, secret_keys = _build_recipe_context(
         template, hypervisor, secret, request_id, reservation_id, user_id
     )
-    password_keys = extract_password_keys(template) | secret_keys
+    password_keys = extract_password_keys(template, context) | secret_keys
     redacted = redact_context_for_logging(context, password_keys)
 
     driver_id = uuid.UUID(template["driver_id"])
@@ -2072,7 +2072,7 @@ async def _apply_wiring_pairs(
             driver_filename = switch_data.get("driver_filename", "driver.zip")
             connection_type = switch_data.get("connection_type", "Layer 1 Switch")
             context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
-            password_keys = extract_password_keys(template_data)
+            password_keys = extract_password_keys(template_data, context)
             async with get_db_session() as db:
                 try:
                     driver_path = await load_driver(
@@ -2520,7 +2520,7 @@ async def _run_vlan_definition_op(
     driver_filename = switch_data.get("driver_filename", "driver.zip")
     connection_type = switch_data.get("connection_type", "Layer 2 Switch")
     context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
-    password_keys = extract_password_keys(template_data)
+    password_keys = extract_password_keys(template_data, context)
     async with get_db_session() as db:
         try:
             driver_path = await load_driver(
@@ -3357,7 +3357,7 @@ async def _apply_l2_memberships(
             driver_filename = switch_data.get("driver_filename", "driver.zip")
             connection_type = switch_data.get("connection_type", "Layer 2 Switch")
             context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
-            password_keys = extract_password_keys(template_data)
+            password_keys = extract_password_keys(template_data, context)
             async with get_db_session() as db:
                 try:
                     driver_path = await load_driver(
@@ -4632,7 +4632,7 @@ async def _apply_l3_adjacency(
             driver_filename = switch_data.get("driver_filename", "driver.zip")
             connection_type = switch_data.get("connection_type", "Layer 3 Switch")
             context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
-            password_keys = extract_password_keys(template_data)
+            password_keys = extract_password_keys(template_data, context)
             async with get_db_session() as db:
                 try:
                     driver_path = await load_driver(

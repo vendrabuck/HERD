@@ -19,10 +19,12 @@ from app.models.webhook import WebhookSubscription
 from herd_common.column_text import (
     ENCRYPTED_OR_HASHED,
     FIXED_SET,
-    TEXT_COLUMN,
+    FORWARDED_TEXT,
     classification_problems,
+    column_coverage_problems,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -32,15 +34,15 @@ from sqlalchemy.pool import StaticPool
 SECRET = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 
 CLASSIFICATION = {
-    "WebhookCreate.target_url": (TEXT_COLUMN, "webhook_subscriptions.target_url"),
-    "WebhookCreate.description": (TEXT_COLUMN, "webhook_subscriptions.description"),
+    "WebhookCreate.target_url": written_to(WebhookSubscription.target_url),
+    "WebhookCreate.description": written_to(WebhookSubscription.description),
     "WebhookCreate.event_types[]": (FIXED_SET, "KNOWN_EVENT_TYPES"),
     "WebhookCreate.secret": (
         ENCRYPTED_OR_HASHED,
         "the signing key, stored encrypted by the secrets service (INTEG-HOOK-24)",
     ),
     "V1ReservationRequest.purpose": (
-        TEXT_COLUMN,
+        FORWARDED_TEXT,
         "forwarded to reservations, which writes reservations.purpose",
     ),
     "V1ReservationRequest.purpose_category": (
@@ -50,8 +52,24 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason
+# (issue #1803). A delivery row is built from a NATS event and the delivery's result.
+COLUMN_EXEMPTIONS = {
+    "webhook_deliveries.event_id": "the NATS event's id",
+    "webhook_deliveries.event_type": "the NATS event's name, one of the forwarded events",
+    "webhook_deliveries.status": "a delivery status the service sets",
+    "webhook_deliveries.last_error": (
+        "a fixed refusal text, or delivery_error_text: an HTTP status or an exception class name"
+    ),
+}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 def _auth(role: str = "admin") -> dict:

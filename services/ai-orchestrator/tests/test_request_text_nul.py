@@ -16,18 +16,22 @@ from datetime import datetime, timedelta, timezone
 import jwt
 import pytest
 from app import config as config_module
+from app.database import Base
 from app.main import app
+from app.models.recipe_draft import RecipeDraft
 from app.services.ai_client import get_ai_client
 from herd_common.column_text import (
     CANVAS,
     FILE,
+    FORWARDED_TEXT,
     JSONB_COLUMN,
     NOT_STORED,
-    TEXT_COLUMN,
     THROUGH_A_DRIVER,
     classification_problems,
+    column_coverage_problems,
     nul_text_refusal,
     request_text_fields,
+    written_to,
 )
 from httpx import ASGITransport, AsyncClient
 
@@ -40,11 +44,11 @@ CLASSIFICATION = {
         JSONB_COLUMN,
         "assistant_messages.content_blocks, the conversation's turns",
     ),
-    "DraftRequest.prompt": (TEXT_COLUMN, "recipe_drafts.prompt"),
-    "DraftRequest.hypervisor_type": (TEXT_COLUMN, "recipe_drafts.hypervisor_type"),
+    "DraftRequest.prompt": written_to(RecipeDraft.prompt),
+    "DraftRequest.hypervisor_type": written_to(RecipeDraft.hypervisor_type),
     "RefineRequest.feedback": _TO_THE_MODEL,
-    "CommitRequest.topology_name": (TEXT_COLUMN, "forwarded to cabling, topologies.name"),
-    "CommitRequest.purpose": (TEXT_COLUMN, "forwarded to reservations, reservations.purpose"),
+    "CommitRequest.topology_name": (FORWARDED_TEXT, "to cabling, topologies.name"),
+    "CommitRequest.purpose": (FORWARDED_TEXT, "to reservations, reservations.purpose"),
     "CommitDevice.role": _CANVAS,
     "CommitDevice.device_id": _CANVAS,
     "CommitDevice.position{key}": _CANVAS,
@@ -78,8 +82,17 @@ CLASSIFICATION = {
 }
 
 
+# The `String(n)` columns no request string is written to, each with the reason
+# (issue #1803). The models have none today; a new one is named here or written_to.
+COLUMN_EXEMPTIONS: dict[str, str] = {}
+
+
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
     assert classification_problems(request_text_fields(app), CLASSIFICATION) == []
+
+
+def test_every_string_column_is_written_by_a_classified_leaf_or_exempt():
+    assert column_coverage_problems(Base.metadata, CLASSIFICATION, COLUMN_EXEMPTIONS) == []
 
 
 def _headers(role: str = "admin") -> dict:
