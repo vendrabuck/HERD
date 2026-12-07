@@ -1972,7 +1972,8 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
 - **CFG-VAL-7.** The package is `valid` exactly when every lifecycle step passed; the
   instance steps and the session steps are judged by the consumer's own rules
   (`dynamic-resources.md`, DYN-RESULT-3), and `status` passes when the call completed
-  and did not return `success` false. \
+  and did not return `success` false. Any step also fails when what it returned or
+  wrote does not have the report's shape (CFG-VAL-9). \
   Enforced in: `services/execution/app/services/package_validator.py` (`_step_verdict`, `_run_dry_run_lifecycle`) \
   Pinned by: `services/execution/tests/test_package_validator.py` (`test_method_exception_fails_dry_run`, `test_driver_level_failure_verdict_fails_dry_run`, `test_recipe_that_cannot_destroy_without_instance_ref_fails_validation`)
 - **CFG-VAL-8.** A step that raised reports `<ClassName>: <message>`, unlike a driver
@@ -1988,9 +1989,23 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   (a byte that is not UTF-8 is read as one, CFG-EXEC-12) as its six-character JSON
   escape, as a run stores it (CFG-EXEC-15), in every string and key at any depth, never
   cut, so the report can always be sent; before issue #1804 a surrogate answered 500
-  and a NUL in an output went out raw. \
-  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
+  and a NUL in an output went out raw. So does the text of the structural and policy
+  errors, which can quote a package file's name or a parser message: a tar member name
+  holding a byte that is not UTF-8 is read with a surrogate in it, and before issue
+  #1836 such a report answered 500. The report carries a step's output as an object or
+  null and each transcript row as an object; a method that returns an array, a string,
+  a number, or a boolean fails its step with
+  `<method> returned <type>; a driver method must return an object` and no output, and
+  a transcript row that is not an object is left out and fails its step with
+  `transcript row <n> of <method> is <type>, not an object` (`, and so are <k> more`
+  when there are others) followed by
+  `; a transcript row must be an object, and rows that are not are left out of this report`,
+  each joined after the step's own error with `; `, the value named by its JSON type
+  only (`recipe_result.output_shape_problem`, `recipe_result.transcript_object_rows`).
+  Before issue #1836 each of them answered 500. A method that returns nothing (null)
+  keeps the step's own verdict. \
+  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`, `_sendable_errors`, `validate_package`); `services/execution/app/services/recipe_result.py` (`output_shape_problem`, `transcript_object_rows`, `json_type_name`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`) \
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`, `test_an_output_that_is_not_an_object_is_named_by_its_json_type`, `test_a_transcript_row_that_is_not_an_object_is_left_out_and_named`, `test_every_row_that_is_not_an_object_is_counted`, `test_any_value_a_method_returns_answers_a_report`, `test_a_create_that_is_not_an_object_reports_both_rules`, `test_any_transcript_row_a_driver_writes_answers_a_report`, `test_a_raise_and_a_row_that_is_not_an_object_report_both`, `test_a_package_file_name_that_is_not_utf8_answers_a_report`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`, `test_wrong_shaped_answers_return_red_report_live`)
 
 **Out of scope.** Uploading a validated draft, which goes through inventory's ordinary
 driver upload (`inventory.md`); validating any connection type other than Hypervisor.

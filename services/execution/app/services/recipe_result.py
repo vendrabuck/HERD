@@ -6,9 +6,11 @@ AI-drafted recipe before it ever runs) apply the SAME rule. A validator looser
 than the consumer would pass a recipe that then fails every real provision.
 
 A recipe is third-party code, so a value of the wrong shape in what one of its methods
-returned is judged here too: a create's `field_data` that cannot be sent to inventory
-(`field_data_problem`, issue #1835) is that create's failure, named by fixed text with
-the JSON type or the key path, never the value.
+returned or wrote is judged here too: a create's `field_data` that cannot be sent to
+inventory (`field_data_problem`, issue #1835), and, for the package validation report,
+an output or a transcript row that is not an object (`output_shape_problem`,
+`transcript_object_rows`, issue #1836). Each is that method's failure, named by fixed
+text with the JSON type or the key path, never the value.
 """
 
 import json
@@ -183,3 +185,43 @@ def _field_data_path(path: tuple | None) -> str:
         path, segment = path
         segments.append(f"[{json.dumps(segment) if isinstance(segment, str) else segment}]")
     return "field_data" + "".join(reversed(segments))
+
+
+def output_shape_problem(action: str, result: dict) -> str | None:
+    """Why what driver method `action` returned cannot be reported as its output, or
+    None when it can (issue #1836).
+
+    Every driver method must return an object (docs/DRIVERS.md), and the validation
+    report carries a step's output as an object or null. So an object, and no answer at
+    all (output None: the call raised, failed in the sandbox, or the method returned
+    None), pass; an array, a string, a number, or a boolean is the step's failure,
+    named by its JSON type only.
+    """
+    output = result.get("output")
+    if output is None or isinstance(output, dict):
+        return None
+    return f"{action} returned {json_type_name(output)}; a driver method must return an object"
+
+
+def transcript_object_rows(action: str, result: dict) -> tuple[list[dict], str | None]:
+    """The transcript rows of a driver call that are objects, and why the call fails
+    when any row is not one (issue #1836), else None.
+
+    A transcript row is an object (`driver_transcript.record_command` writes one), and
+    the validation report carries each row as an object; a driver that writes its
+    transcript file itself can write any JSON value on a line. Such a row is left out of
+    the report and is the step's failure, named by its 1-based place among the rows and
+    its JSON type only.
+    """
+    transcript = result.get("transcript") or []
+    rows = [row for row in transcript if isinstance(row, dict)]
+    if len(rows) == len(transcript):
+        return rows, None
+    first = next(i for i, row in enumerate(transcript) if not isinstance(row, dict))
+    others = len(transcript) - len(rows) - 1
+    more = f", and so {'is' if others == 1 else 'are'} {others} more" if others else ""
+    return rows, (
+        f"transcript row {first + 1} of {action} is {json_type_name(transcript[first])}, "
+        f"not an object{more}; a transcript row must be an object, and rows that are not "
+        "are left out of this report"
+    )

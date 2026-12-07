@@ -124,3 +124,45 @@ async def test_validate_package_requires_internal_token(base_url):
     _internal_token()  # skip consistently with the other tests when unset
     resp = await _post_validate(base_url, "wrong-token", {"package_b64": _package_b64()})
     assert resp.status_code == 403
+
+
+# The mock hypervisor with its Driver wrapped so that status returns an array and
+# writes a transcript row that is not an object (issue #1836).
+_WRONG_SHAPE_SUFFIX = """
+
+
+class Driver(_MockHypervisorDriver):
+    def status(self, *args, **kwargs):
+        import os
+
+        with open(os.environ["HERD_TRANSCRIPT_PATH"], "a") as f:
+            f.write('"a row that is not an object"\\n')
+        return ["reachable"]
+"""
+
+
+async def test_wrong_shaped_answers_return_red_report_live(base_url):
+    """CFG-VAL-9, live: a status that returns an array and writes a transcript row that
+    is not an object is a red report (200), the step failing by JSON type only. Before
+    issue #1836 the route answered 500."""
+    token = _internal_token()
+    source = (MOCK_HYPERVISOR_DIR / "driver.py").read_text()
+    assert source.count("\nclass Driver:") == 1
+    wrapped = source.replace("\nclass Driver:", "\nclass _MockHypervisorDriver:")
+    resp = await _post_validate(
+        base_url,
+        token,
+        {"package_b64": _package_b64({"driver.py": wrapped + _WRONG_SHAPE_SUFFIX})},
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    assert report["valid"] is False
+    status = {m["action"]: m for m in report["dry_run"]["methods"]}["status"]
+    assert status["passed"] is False
+    assert status["output"] is None
+    assert status["error"] == (
+        "status returned an array; a driver method must return an object; transcript "
+        "row 1 of status is a string, not an object; a transcript row must be an "
+        "object, and rows that are not are left out of this report"
+    )
+    assert all(isinstance(row, dict) for row in status["transcript"])

@@ -1860,7 +1860,10 @@ draft is ever shown for review:
   consumer's own rule (the shared `app.services.recipe_result` predicates): an
   explicit `"success": true`, plus a non-empty string `instance_ref` and a
   sendable `field_data` from create, so a draft that validates green cannot fail
-  every real provision on any of them. The keyed step proves signature tolerance and result shape only, not
+  every real provision on any of them. Every step must return an object (or nothing) and
+  write only objects to its transcript: a method that returns an array, a string,
+  a number, or a boolean, or a transcript row that is not an object, fails its
+  step, named by its JSON type. The keyed step proves signature tolerance and result shape only, not
   that the recipe resolves the instance by name (see Determinism contract).
 - Standard-library imports only: no `_deps/` vendoring, no
   `requirements.txt`. Package-local modules and the sandbox-provided

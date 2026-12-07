@@ -10,6 +10,7 @@ temp-dir cleanup, the real drivers/mock_hypervisor package end to end, and
 the internal route (auth wording, unsupported connection type, report shape).
 """
 
+import ast
 import base64
 import io
 import json
@@ -29,6 +30,7 @@ from app.services.package_validator import (
     PackageDecodeError,
     validate_package,
 )
+from app.services.recipe_result import output_shape_problem, transcript_object_rows
 from httpx import ASGITransport, AsyncClient
 
 GOOD_METADATA = {
@@ -1104,3 +1106,226 @@ def test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores():
     assert by_action["status"]["error"] == (
         "driver process exited with status 3: device said \\u0000 then left"
     )
+
+
+# --- a value of the wrong shape is the step's failure, never a 500 (issue #1836) ---
+
+
+# (id, the Python expression a driver returns or writes, its JSON type name)
+_JSON_VALUE_CLASSES = [
+    ("object", '{"k": 1}', "an object"),
+    ("array", "[1, 2]", "an array"),
+    ("string", '"up"', "a string"),
+    ("number", "7", "a number"),
+    ("float", "1.5", "a number"),
+    ("boolean", "True", "a boolean"),
+    ("null", "None", "null"),
+]
+_NOT_AN_OBJECT = [case for case in _JSON_VALUE_CLASSES if case[0] not in ("object", "null")]
+
+
+@pytest.mark.parametrize(
+    ("expression", "type_name"),
+    [case[1:] for case in _JSON_VALUE_CLASSES],
+    ids=[case[0] for case in _JSON_VALUE_CLASSES],
+)
+def test_an_output_that_is_not_an_object_is_named_by_its_json_type(expression, type_name):
+    output = json.loads(json.dumps(ast.literal_eval(expression)))
+    problem = output_shape_problem("status", {"success": True, "output": output})
+    if type_name in ("an object", "null"):
+        assert problem is None
+    else:
+        assert problem == f"status returned {type_name}; a driver method must return an object"
+
+
+@pytest.mark.parametrize(
+    ("expression", "type_name"),
+    [case[1:] for case in _JSON_VALUE_CLASSES],
+    ids=[case[0] for case in _JSON_VALUE_CLASSES],
+)
+def test_a_transcript_row_that_is_not_an_object_is_left_out_and_named(expression, type_name):
+    row = json.loads(json.dumps(ast.literal_eval(expression)))
+    first = {"command": "show version"}
+    rows, problem = transcript_object_rows("login", {"transcript": [first, row, first]})
+    if type_name == "an object":
+        assert (rows, problem) == ([first, row, first], None)
+    else:
+        assert rows == [first, first]
+        assert problem == (
+            f"transcript row 2 of login is {type_name}, not an object; a transcript row "
+            "must be an object, and rows that are not are left out of this report"
+        )
+
+
+def test_every_row_that_is_not_an_object_is_counted():
+    rows, problem = transcript_object_rows("logout", {"transcript": ["a", {"c": 1}, 2, None]})
+    assert rows == [{"c": 1}]
+    assert problem == (
+        "transcript row 1 of logout is a string, not an object, and so are 2 more; a "
+        "transcript row must be an object, and rows that are not are left out of this report"
+    )
+    one_more = transcript_object_rows("logout", {"transcript": ["a", 2]})[1]
+    assert ", and so is 1 more;" in one_more
+    assert transcript_object_rows("logout", {"transcript": []}) == ([], None)
+    assert transcript_object_rows("logout", {}) == ([], None)
+
+
+_STATUS = '        return {"success": True, "state": "simulated"}'
+
+
+def _status_driver(body: str) -> str:
+    assert _STATUS in GOOD_DRIVER
+    return GOOD_DRIVER.replace(_STATUS, body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expression", "type_name"),
+    [case[1:] for case in _JSON_VALUE_CLASSES],
+    ids=[case[0] for case in _JSON_VALUE_CLASSES],
+)
+async def test_any_value_a_method_returns_answers_a_report(client, expression, type_name):
+    """CFG-VAL-9: a real driver child whose status returns each JSON type. The route
+    answers 200 every time; an array, a string, a number, or a boolean is the step's
+    failure named by type, with no output (the model carries an object or null).
+    Before #1836 each of those answered 500."""
+    package = good_package_b64(**{"driver.py": _status_driver(f"        return {expression}")})
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    status = {m["action"]: m for m in report["dry_run"]["methods"]}["status"]
+    if type_name in ("an object", "null"):
+        assert (status["passed"], status["error"], report["valid"]) == (True, None, True)
+        assert status["output"] == json.loads(json.dumps(ast.literal_eval(expression)))
+    else:
+        assert (status["passed"], status["output"], report["valid"]) == (False, None, False)
+        assert status["error"] == (
+            f"status returned {type_name}; a driver method must return an object"
+        )
+        assert status["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_create_that_is_not_an_object_reports_both_rules(client):
+    package = good_package_b64(
+        **{
+            "driver.py": GOOD_DRIVER.replace(
+                """        return {
+            "success": True,
+            "instance_ref": ref,
+            "field_data": {"management_ip": "192.0.2.10"},
+        }""",
+                "        return [True, ref]",
+            )
+        }
+    )
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    create = {m["action"]: m for m in resp.json()["dry_run"]["methods"]}["create_instance"]
+    assert (create["passed"], create["output"]) == (False, None)
+    assert create["error"] == (
+        f"{_CREATE_RULE_TEXT}; create_instance returned an array; a driver method must "
+        "return an object"
+    )
+
+
+# A transcript file holding one line of each JSON type, the object first.
+_TRANSCRIPT_LINES = '{"command": "show"}\\n[1]\\n"text"\\n7\\ntrue\\nnull\\nNaN\\n'
+
+
+@pytest.mark.asyncio
+async def test_any_transcript_row_a_driver_writes_answers_a_report(client):
+    """CFG-VAL-9: a real driver child that writes its transcript file itself, one line
+    of every JSON type (and NaN, which the parent's reader takes as a number). The
+    route answers 200; the object row is kept, the others are left out and named by
+    the first one's place and type and their count."""
+    body = (
+        "        import os\n"
+        "        with open(os.environ['HERD_TRANSCRIPT_PATH'], 'a') as f:\n"
+        f"            f.write('{_TRANSCRIPT_LINES}')\n"
+        '        return {"success": True, "state": "simulated"}'
+    )
+    package = good_package_b64(**{"driver.py": _status_driver(body)})
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    status = {m["action"]: m for m in report["dry_run"]["methods"]}["status"]
+    assert status["transcript"] == [{"command": "show"}]
+    assert status["output"] == {"success": True, "state": "simulated"}
+    assert (status["passed"], report["valid"]) == (False, False)
+    assert status["error"] == (
+        "transcript row 2 of status is an array, not an object, and so are 5 more; a "
+        "transcript row must be an object, and rows that are not are left out of this report"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_raise_and_a_row_that_is_not_an_object_report_both(client):
+    body = (
+        "        import os\n"
+        "        with open(os.environ['HERD_TRANSCRIPT_PATH'], 'a') as f:\n"
+        "            f.write('\"loose\"\\n')\n"
+        "        raise RuntimeError('device said no')"
+    )
+    package = good_package_b64(**{"driver.py": _status_driver(body)})
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    status = {m["action"]: m for m in resp.json()["dry_run"]["methods"]}["status"]
+    assert status["error"] == (
+        "RuntimeError: device said no; transcript row 1 of status is a string, not an "
+        "object; a transcript row must be an object, and rows that are not are left out "
+        "of this report"
+    )
+    assert status["transcript"] == []
+
+
+def _tar_package_b64(files: dict[str, str]) -> str:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.GNU_FORMAT) as tf:
+        for name, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        (
+            "import requests\n",
+            "h\\udcffx.py: import 'requests' is neither standard library nor package-local "
+            "(generated recipes are stdlib only in v1)",
+        ),
+        ("def broken(:\n", "h\\udcffx.py: failed to parse: invalid syntax (h\\udcffx.py, line 1)"),
+    ],
+    ids=["policy-import", "syntax-error"],
+)
+async def test_a_package_file_name_that_is_not_utf8_answers_a_report(client, content, error):
+    """CFG-VAL-9: a tar member name with a byte that is not UTF-8 is read with a
+    surrogate in it, and the policy section quotes the file name. Before #1836 that
+    report answered 500 (the response could not be encoded); now the surrogate is its
+    JSON escape."""
+    name = b"h\xffx.py".decode("utf-8", "surrogateescape")
+    package = _tar_package_b64(
+        {"driver.py": GOOD_DRIVER, "driver_metadata.json": json.dumps(GOOD_METADATA), name: content}
+    )
+    resp = await client.post(
+        "/internal/validate-package",
+        json={"package_b64": package, "filename": "package.tar.gz"},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    assert report["policy"] == {"passed": False, "errors": [error]}
+    assert report["structural"] == {"passed": True, "errors": []}

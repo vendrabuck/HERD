@@ -43,8 +43,10 @@ from app.services.recipe_result import (
     FIELD_DATA_RULE,
     created_instance_ref,
     field_data_problem,
+    output_shape_problem,
     recipe_reported_success,
     recipe_session_succeeded,
+    transcript_object_rows,
 )
 
 logger = logging.getLogger(__name__)
@@ -429,6 +431,12 @@ def _validation_error_text(result: dict) -> str | None:
     return error
 
 
+def _sendable_errors(errors: list[str]) -> list[str]:
+    """`errors` with each NUL and surrogate code point in them as its JSON escape
+    (`driver_sandbox.driver_value_text`); the service's own fixed text is unchanged."""
+    return [driver_value_text(error) for error in errors]
+
+
 def _run_dry_run_lifecycle(package_dir: Path) -> dict:
     metadata = read_driver_metadata(package_dir)
     context, password_keys = _synthetic_context()
@@ -454,22 +462,31 @@ def _run_dry_run_lifecycle(package_dir: Path) -> dict:
             password_keys=password_keys,
         )
         ok, rule = _step_verdict(action, result)
-        passed = passed and ok
         output = result.get("output")
         if action == "create_instance":
             instance_ref = created_instance_ref(result)
         error = _validation_error_text(result)
         if error is None and rule is not None:
             error = rule
+        # The report carries an output as an object or null and each transcript row as
+        # an object (CFG-VAL-9). Anything else the driver returned or wrote is the
+        # step's failure, named by its JSON type, and is left out (issue #1836).
+        output_problem = output_shape_problem(action, result)
+        transcript, transcript_problem = transcript_object_rows(action, result)
+        shape_problems = [p for p in (output_problem, transcript_problem) if p is not None]
+        if shape_problems:
+            ok = False
+            error = "; ".join(([error] if error else []) + shape_problems)
+        passed = passed and ok
         methods.append(
             {
                 "action": label,
                 "passed": ok,
                 "success": bool(result.get("success")),
-                "output": sendable_driver_value(output),
+                "output": None if output_problem else sendable_driver_value(output),
                 "error": error,
                 "duration_ms": result.get("duration_ms"),
-                "transcript": sendable_driver_value(result.get("transcript") or []),
+                "transcript": sendable_driver_value(transcript),
             }
         )
 
@@ -520,8 +537,12 @@ def validate_package(package_b64: str, filename: str, connection_type: str) -> d
             }
 
         parsed = _parse_python_files(tmp_dir)
-        structural = _structural_errors(tmp_dir, connection_type, parsed)
-        policy = _policy_errors(tmp_dir, parsed)
+        # The errors can quote the package's own file names and parser messages,
+        # which are package text: a tar member name holding a byte that is not UTF-8
+        # is read with a surrogate in it, so each NUL and surrogate becomes its JSON
+        # escape and the report can always be sent (CFG-VAL-9, issue #1836).
+        structural = _sendable_errors(_structural_errors(tmp_dir, connection_type, parsed))
+        policy = _sendable_errors(_policy_errors(tmp_dir, parsed))
 
         # Only a statically clean package gets executed, even in the sandbox.
         if structural or policy:
