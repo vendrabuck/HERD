@@ -96,7 +96,7 @@ const TEMPLATE = {
     {
       name: "Management",
       fields: [
-        { key: "mgmt_ip", label: "Management IP", type: "text" },
+        { key: "mgmt_ip", label: "Management IP", type: "string" },
         { key: "secret", label: "Secret", type: "password" },
         { key: "enabled", label: "Enabled", type: "boolean" },
       ],
