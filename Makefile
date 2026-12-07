@@ -18,7 +18,7 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -1622,9 +1622,9 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (thirty-eight today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (forty today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
-# and user-profile), each run from its own service directory. They prove what the
+# notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
 # LOCKED, native enum and uuid columns, collation, VARCHAR width. It began (issue #572) as the ADR 0011
 # sync surface, where the advisory-lock SQL and _SyncSlot's cross-replica
@@ -1783,6 +1783,10 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_driver_text_nul_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_request_column_bounds_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_ledger_port_width_live_pg.py -v -p no:randomly) && \
+	(cd services/notifications && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_notification_title_width_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_reservation_status_cas_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { isAxiosError } from "axios";
 import toast from "react-hot-toast";
@@ -24,7 +24,12 @@ import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
-import { untypedFieldKeys, withoutFieldKey } from "@/lib/untypedFieldKeys";
+import {
+  definedFieldTypes,
+  fieldValueText,
+  untypedFieldKeys,
+  withoutFieldKey,
+} from "@/lib/untypedFieldKeys";
 
 const STATUS_COLORS: Record<string, string> = {
   AVAILABLE: "bg-green-100 text-green-800",
@@ -49,6 +54,8 @@ export function DevicePage() {
   const deviceState = loadState(deviceQuery, undefined, isPlainObject);
   const templateQuery = useTemplate(device?.template_id);
   const { data: template } = templateQuery;
+  // Which stored values the page shows in clear (fieldValueText, INV-DEV-13).
+  const fieldTypes = useMemo(() => definedFieldTypes(template?.sections), [template]);
   const updateDevice = useUpdateDevice();
   const deleteDevice = useDeleteDevice();
   const user = useAuthStore((s) => s.user);
@@ -355,6 +362,7 @@ export function DevicePage() {
                 <UntypedFieldValues
                   keys={untypedFieldKeys(fieldData, template.sections)}
                   fieldData={fieldData}
+                  fieldTypes={fieldTypes}
                   onRemove={(key) => setFieldData(withoutFieldKey(fieldData, key))}
                 />
               )}
@@ -369,17 +377,11 @@ export function DevicePage() {
                     <p className="text-sm font-semibold text-gray-700 mb-1">{section.name}</p>
                     <div className="grid grid-cols-2 gap-x-6 gap-y-1">
                       {section.fields.map((field) => {
-                        const val = ownValue(device.field_data, field.key);
-                        const display =
-                          val === undefined || val === null || val === ""
-                            ? "-"
-                            : field.type === "password"
-                              ? "********"
-                              : field.type === "boolean"
-                                ? val
-                                  ? "Yes"
-                                  : "No"
-                                : String(val);
+                        const display = fieldValueText(
+                          fieldTypes,
+                          field.key,
+                          ownValue(device.field_data, field.key),
+                        );
                         return (
                           <div key={field.key} className="flex justify-between text-sm py-0.5">
                             <span className="text-gray-500">{field.label}</span>
@@ -394,6 +396,7 @@ export function DevicePage() {
                   <UntypedFieldValues
                     keys={untypedFieldKeys(device.field_data, template.sections)}
                     fieldData={device.field_data}
+                    fieldTypes={fieldTypes}
                   />
                 )}
               </div>
@@ -424,18 +427,20 @@ export function DevicePage() {
 
 /**
  * The device's stored values under keys its template does not define as a field
- * (INV-DEV-17). Each shows as `********`, like a password field, since inventory
- * treats it as password-typed (INV-RED-4); in the edit form each has a Remove
- * button, and Save then sends the field data without it. Nothing renders when
- * there is no such key.
+ * (INV-DEV-17). Each shows as `********` (`fieldValueText`), like a password
+ * field, since inventory treats it as password-typed (INV-RED-4); in the edit
+ * form each has a Remove button, and Save then sends the field data without it.
+ * Nothing renders when there is no such key.
  */
 function UntypedFieldValues({
   keys,
   fieldData,
+  fieldTypes,
   onRemove,
 }: {
   keys: string[];
   fieldData: Readonly<Record<string, unknown>>;
+  fieldTypes: ReadonlyMap<string, unknown>;
   onRemove?: (key: string) => void;
 }) {
   if (keys.length === 0) return null;
@@ -447,8 +452,7 @@ function UntypedFieldValues({
       </p>
       <div className="grid grid-cols-2 gap-x-6 gap-y-1">
         {keys.map((key) => {
-          const val = ownValue(fieldData, key);
-          const display = val === undefined || val === null || val === "" ? "-" : "********";
+          const display = fieldValueText(fieldTypes, key, ownValue(fieldData, key));
           return (
             <div key={key} className="flex justify-between items-center text-sm py-0.5">
               <span className="text-gray-500 font-mono">{key}</span>

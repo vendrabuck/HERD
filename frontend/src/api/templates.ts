@@ -30,7 +30,7 @@ async function fetchTemplates(
   return fetchAllPages((skip, limit) => fetchPaginatedTemplates(templateType, skip, limit));
 }
 
-async function fetchTemplate(id: string): Promise<DeviceTemplate> {
+export async function fetchTemplate(id: string): Promise<DeviceTemplate> {
   const resp = await apiClient.get<DeviceTemplate>(`/inventory/templates/${id}`);
   return resp.data;
 }

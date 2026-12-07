@@ -6,6 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
 from app.database import Base
+from app.models.execution_run import PORT_MAX_LENGTH
 
 _schema = settings.db_schema or None
 
@@ -98,7 +99,7 @@ class L2PortAssignment(Base):
         Uuid(as_uuid=True), nullable=False, index=True
     )
     switch_device_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
-    port: Mapped[str] = mapped_column(String(128), nullable=False)
+    port: Mapped[str] = mapped_column(String(PORT_MAX_LENGTH), nullable=False)
     intended: Mapped[str] = mapped_column(
         String(20), nullable=False, default="ACTIVE", server_default="ACTIVE"
     )

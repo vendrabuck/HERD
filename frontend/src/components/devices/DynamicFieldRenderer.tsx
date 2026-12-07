@@ -1,4 +1,5 @@
 import { ownValue } from "@/lib/ownValue";
+import { definedFieldTypes, isPasswordType } from "@/lib/untypedFieldKeys";
 import type { SectionDefinition } from "@/types/template.types";
 
 interface DynamicFieldRendererProps {
@@ -17,6 +18,11 @@ export function DynamicFieldRenderer({
   const update = (key: string, value: unknown) => {
     onChange?.({ ...fieldData, [key]: value });
   };
+  // The display rule's classification (INV-DEV-18, `fieldValueText`): a key
+  // either of whose definitions counts as `password`, and a field whose type
+  // is missing or unknown, gets the password input, never a text input that
+  // shows the value in clear and never no input at all.
+  const types = definedFieldTypes(sections);
 
   return (
     <div className="space-y-4">
@@ -27,6 +33,7 @@ export function DynamicFieldRenderer({
           </legend>
           {section.fields.map((field) => {
             const value = ownValue(fieldData, field.key) ?? field.default ?? "";
+            const kind = isPasswordType(types.get(field.key)) ? "password" : field.type;
             return (
               <div key={field.key}>
                 <label
@@ -39,7 +46,7 @@ export function DynamicFieldRenderer({
                   )}
                 </label>
 
-                {field.type === "string" && (
+                {kind === "string" && (
                   <input
                     id={`field-${field.key}`}
                     type="text"
@@ -51,7 +58,7 @@ export function DynamicFieldRenderer({
                   />
                 )}
 
-                {field.type === "password" && readOnly && (
+                {kind === "password" && readOnly && (
                   <span
                     id={`field-${field.key}`}
                     className="block w-full border border-gray-300 rounded px-2 py-1 text-sm bg-gray-50 text-gray-500"
@@ -60,7 +67,7 @@ export function DynamicFieldRenderer({
                   </span>
                 )}
 
-                {field.type === "password" && !readOnly && (
+                {kind === "password" && !readOnly && (
                   <input
                     id={`field-${field.key}`}
                     type="password"
@@ -72,7 +79,7 @@ export function DynamicFieldRenderer({
                   />
                 )}
 
-                {field.type === "number" && (
+                {kind === "number" && (
                   <input
                     id={`field-${field.key}`}
                     type="number"
@@ -89,7 +96,7 @@ export function DynamicFieldRenderer({
                   />
                 )}
 
-                {field.type === "boolean" && (
+                {kind === "boolean" && (
                   <input
                     id={`field-${field.key}`}
                     type="checkbox"
@@ -100,7 +107,7 @@ export function DynamicFieldRenderer({
                   />
                 )}
 
-                {field.type === "dropdown" && (
+                {kind === "dropdown" && (
                   <select
                     id={`field-${field.key}`}
                     value={String(value ?? "")}

@@ -61,7 +61,7 @@ const PORT_TEMPLATE: DeviceTemplate = {
   id: "tmpl-port-1",
   name: "Ethernet Port",
   category: "port",
-  sections: [],
+  sections: [{ name: "Link", fields: [{ key: "speed", label: "Speed", type: "string" }] }],
 } as unknown as DeviceTemplate;
 
 function makePort(overrides: Partial<Port> = {}): Port {
