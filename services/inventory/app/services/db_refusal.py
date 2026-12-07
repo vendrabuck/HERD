@@ -5,9 +5,10 @@ the SQLite the unit suites run on, the SQLSTATE its extended error code stands f
 Never from the exception's text, its arguments, or the statement: those carry the
 row's values, and a name read from text would follow whatever a value spells. The
 bulk importer's row reasons (INV-BULK-28), the device create and update answers
-(INV-DEV-11), the dynamic-instance create (INV-DYN-4, INV-DYN-10), and the template
-and device config writes (``template_service._integrity_kind``) all classify through
-``sqlstate_of``.
+(INV-DEV-11), the dynamic-instance create (INV-DYN-4, INV-DYN-10), the template
+and device config writes (``template_service._integrity_kind``), the template and
+hypervisor deletes (INV-TPL-19, INV-HYP-7), and the port writes' log line
+(INV-PORT-3) all classify through ``sqlstate_of``.
 """
 
 from sqlalchemy.exc import DBAPIError

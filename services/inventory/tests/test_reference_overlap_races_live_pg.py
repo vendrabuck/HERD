@@ -1,0 +1,550 @@
+"""Postgres-live proof that a delete and a write overlapping on a reference answer that
+reference's documented refusal, in either order, never a 500 (issue #1829, INV-TPL-19,
+INV-HYP-7, INV-DEV-11, INV-PORT-3, INV-PORT-7).
+
+SQLite shares one connection between sessions and checks a foreign key without
+waiting for another transaction, so neither the refusal of a real concurrent write
+nor the wait on a row lock happens there the way it does here. Through the real
+routes (and the dynamic instance create's service function), with each request's
+session on its own Postgres connection, each race is sequenced at a fixed point: the
+other side's row is committed from another connection just before the delete's
+DELETE statement, or the referenced row is deleted just before the write's commit.
+The pairs, one per foreign key that can refuse:
+
+- template delete and device create (`devices.template_id`): a device committed after
+  the delete's counts makes the delete answer 409 `... devices still reference it`
+  and keeps the template, and the retry once the device is gone answers 204; a
+  template deleted after the create read it makes the create answer 409 `Device
+  violates a database constraint`;
+- template delete and dynamic instance create: an instance create holding the
+  template `FOR SHARE` makes the delete wait for it and then answer the devices 409;
+- template delete and port create, and port bulk create (`ports.template_id`): a port
+  committed after the counts makes the delete answer 409 `... ports still reference
+  it`; a template deleted after the write read it makes the write answer 409 `Port
+  violates a database constraint` and store no port;
+- hypervisor delete and dynamic template create (`device_templates.hypervisor_id`): a
+  template committed after the count makes the delete answer 409 and keeps the
+  hypervisor, and the retry once it is gone answers 204; a hypervisor deleted before
+  the create's insert makes the create answer 422;
+- device delete and port create, port bulk create, and port update (`ports.device_id`,
+  ON DELETE CASCADE): a device deleted after the write read it makes a create answer
+  the port 409 and an update the unknown port's 404; a port committed first is
+  removed with its device, whose delete answers 204.
+
+Env contract identical to the other live suites (HERD_TEST_PG_DSN,
+HERD_TEST_PG_REQUIRED). Used-ledger scoping (docs/specs/TESTING.md, issue #819): every
+row this suite writes carries a random tag in its name; a foreign template, device,
+port, and hypervisor are seeded; every template, device, port, and hypervisor it does
+not own is snapshotted before and after each test and must be unchanged; its own and
+its seeded rows are deleted in a finally.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from contextlib import contextmanager
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+from app.database import get_db
+from app.dependencies.auth import get_current_user_payload
+from app.main import app
+from app.models.device import Device, DeviceStatus
+from app.models.driver_package import DriverPackage
+from app.models.hypervisor import Hypervisor
+from app.models.port import Port
+from app.models.template import DeviceTemplate
+from app.services import inventory_service, port_service
+from herd_common.enums import TopologyType
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.sql.dml import Delete
+
+_PG = pg_live_target()
+PG_DSN = _PG.dsn
+
+# The unit-suite conftest sets DB_SCHEMA="", so the mapped tables carry no schema;
+# the live database keeps them under "inventory".
+_CONNECT_ARGS = {"server_settings": {"search_path": "inventory"}}
+ADMIN = {"sub": "00000000-0000-0000-0000-00000000a004", "role": "admin", "username": "pg"}
+# How long a blocked request is given to prove it is blocked.
+BLOCK_SECONDS = 0.5
+
+pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
+
+TEMPLATE_DEVICES = {"detail": "Cannot delete template: devices still reference it"}
+TEMPLATE_PORTS = {"detail": "Cannot delete template: ports still reference it"}
+HYPERVISOR_IN_USE = {"detail": "Cannot delete hypervisor: templates still reference it"}
+DEVICE_REFUSED = {"detail": "Device violates a database constraint"}
+PORT_REFUSED = {"detail": "Port violates a database constraint"}
+
+_REAL_EXECUTE = AsyncSession.execute
+_REAL_COMMIT = AsyncSession.commit
+
+
+@pytest.fixture(autouse=True)
+def _fail_when_pg_live_cannot_run():
+    if _PG.failure is not None:
+        pytest.fail(_PG.failure)
+
+
+@pytest.fixture
+async def session_factory():
+    engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
+    await assert_connected_schema(engine, "inventory")
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+@pytest.fixture
+def tag() -> str:
+    return uuid.uuid4().hex[:10]
+
+
+@pytest.fixture
+async def client(session_factory):
+    async def pg_db():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = pg_db
+    app.dependency_overrides[get_current_user_payload] = lambda: ADMIN
+    transport = httpx.ASGITransport(app=app)
+    with (
+        patch("app.routers.devices.assert_device_deletable", new=AsyncMock(return_value=None)),
+        patch.object(port_service, "assert_port_uncabled", new=AsyncMock(return_value=None)),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
+    app.dependency_overrides.clear()
+
+
+async def _foreign_snapshot(session_factory, tag: str) -> dict:
+    async with session_factory() as s:
+        templates = await s.execute(
+            select(DeviceTemplate.id, DeviceTemplate.name, DeviceTemplate.hypervisor_id).where(
+                ~DeviceTemplate.name.contains(tag)
+            )
+        )
+        devices = await s.execute(
+            select(Device.id, Device.name, Device.template_id).where(~Device.name.contains(tag))
+        )
+        ports = await s.execute(
+            select(Port.id, Port.name, Port.device_id, Port.template_id).where(
+                ~Port.name.contains(tag)
+            )
+        )
+        hypervisors = await s.execute(
+            select(Hypervisor.id, Hypervisor.name).where(~Hypervisor.name.contains(tag))
+        )
+        drivers = await s.execute(
+            select(DriverPackage.id, DriverPackage.name).where(~DriverPackage.name.contains(tag))
+        )
+        return {
+            "templates": {r[0]: tuple(r[1:]) for r in templates},
+            "devices": {r[0]: tuple(r[1:]) for r in devices},
+            "ports": {r[0]: tuple(r[1:]) for r in ports},
+            "hypervisors": {r[0]: tuple(r[1:]) for r in hypervisors},
+            "drivers": {r[0]: tuple(r[1:]) for r in drivers},
+        }
+
+
+async def _delete_tagged(session_factory, tag: str) -> None:
+    """Every row named with `tag`, children first (ports go with their devices)."""
+    async with session_factory() as s:
+        await s.execute(delete(Port).where(Port.name.contains(tag)))
+        await s.execute(delete(Device).where(Device.name.contains(tag)))
+        await s.execute(delete(DeviceTemplate).where(DeviceTemplate.name.contains(tag)))
+        await s.execute(delete(Hypervisor).where(Hypervisor.name.contains(tag)))
+        await s.execute(delete(DriverPackage).where(DriverPackage.name.contains(tag)))
+        await s.commit()
+
+
+def _driver(tag: str, connection_type: str = "Management") -> DriverPackage:
+    key = uuid.uuid4().hex[:8]
+    return DriverPackage(
+        name=f"pg-live-ref-drv-{tag}-{key}",
+        connection_type=connection_type,
+        filename="d.zip",
+        storage_key=f"pg-live-ref-{tag}-{key}/d.zip",
+        size_bytes=1,
+        sha256="0" * 64,
+        uploaded_by="pg",
+    )
+
+
+def _template(tag: str, template_type: str, **kw) -> DeviceTemplate:
+    return DeviceTemplate(
+        name=f"pg-live-ref-tpl-{tag}-{uuid.uuid4().hex[:8]}",
+        template_type=template_type,
+        vendor="V",
+        model="M",
+        sections=[],
+        **kw,
+    )
+
+
+def _device(tag: str, template_id, **kw) -> Device:
+    return Device(
+        name=f"pg-live-ref-dev-{tag}-{uuid.uuid4().hex[:8]}",
+        template_id=template_id,
+        topology_type=kw.pop("topology_type", TopologyType.PHYSICAL),
+        status=kw.pop("status", DeviceStatus.AVAILABLE),
+        field_data={},
+        **kw,
+    )
+
+
+def _port(tag: str, device_id, template_id) -> Port:
+    return Port(
+        name=f"pg-live-ref-port-{tag}-{uuid.uuid4().hex[:8]}",
+        device_id=device_id,
+        template_id=template_id,
+        field_data={},
+    )
+
+
+def _hypervisor(tag: str) -> Hypervisor:
+    return Hypervisor(
+        name=f"pg-live-ref-hv-{tag}-{uuid.uuid4().hex[:8]}",
+        endpoint="https://hv.example",
+        hypervisor_type="proxmox",
+        secret_id=uuid.uuid4(),
+    )
+
+
+async def _add(session_factory, *rows):
+    async with session_factory() as s:
+        for row in rows:
+            s.add(row)
+            await s.flush()
+        await s.commit()
+    return rows
+
+
+async def _delete_row(session_factory, model, row_id) -> None:
+    async with session_factory() as s:
+        await s.execute(delete(model).where(model.id == row_id))
+        await s.commit()
+
+
+async def _count(session_factory, model, *where) -> int:
+    async with session_factory() as s:
+        return (await s.execute(select(func.count()).select_from(model).where(*where))).scalar()
+
+
+@pytest.fixture
+async def ledger(session_factory, tag):
+    """A foreign hypervisor, dynamic and device templates, a device, and a port;
+    every row not of this test is snapshotted, and this test's own rows and the
+    seeded ones are deleted."""
+    foreign = uuid.uuid4().hex[:10]
+    (hv,) = await _add(session_factory, _hypervisor(foreign))
+    (drv, hv_drv) = await _add(session_factory, _driver(foreign), _driver(foreign, "Hypervisor"))
+    (dev_tpl, port_tpl, _dyn) = await _add(
+        session_factory,
+        _template(foreign, "device", driver_id=drv.id),
+        _template(foreign, "port"),
+        _template(foreign, "dynamic", driver_id=hv_drv.id, hypervisor_id=hv.id),
+    )
+    (device,) = await _add(session_factory, _device(foreign, dev_tpl.id))
+    await _add(session_factory, _port(foreign, device.id, port_tpl.id))
+    try:
+        before = await _foreign_snapshot(session_factory, tag)
+        assert all(before.values())
+        try:
+            yield
+        finally:
+            await _delete_tagged(session_factory, tag)
+            assert await _foreign_snapshot(session_factory, tag) == before
+    finally:
+        await _delete_tagged(session_factory, foreign)
+
+
+@contextmanager
+def _before_delete_of(table: str, step):
+    """The request awaits `step()` once, after its reference counts and before its
+    DELETE statement on `table`."""
+    done: list[bool] = []
+
+    async def execute(self, statement, *args, **kwargs):
+        if isinstance(statement, Delete) and statement.table.name == table and not done:
+            done.append(True)
+            await step()
+        return await _REAL_EXECUTE(self, statement, *args, **kwargs)
+
+    with patch.object(AsyncSession, "execute", execute):
+        yield done
+
+
+@contextmanager
+def _before_the_first_commit(step):
+    """The write awaits `step()` once, after its reads and checks and just before its
+    commit; later commits pass through."""
+    pending = [step]
+
+    async def commit(self):
+        if pending:
+            await pending.pop()()
+        await _REAL_COMMIT(self)
+
+    with patch.object(AsyncSession, "commit", commit):
+        yield pending
+
+
+@pytest.fixture
+async def device_template(session_factory, tag, ledger):
+    (driver,) = await _add(session_factory, _driver(tag))
+    (template,) = await _add(session_factory, _template(tag, "device", driver_id=driver.id))
+    return template
+
+
+@pytest.fixture
+async def device_and_port_template(session_factory, tag, device_template):
+    (device,) = await _add(session_factory, _device(tag, device_template.id))
+    (port_template,) = await _add(session_factory, _template(tag, "port"))
+    return device, port_template
+
+
+# ---- template delete and device create ----
+
+
+async def test_a_device_committed_after_the_counts_makes_the_template_delete_answer_409(
+    client, session_factory, tag, device_template
+):
+    added: list = []
+
+    async def commit_a_device():
+        added.extend(await _add(session_factory, _device(tag, device_template.id)))
+
+    with _before_delete_of("device_templates", commit_a_device) as done:
+        refused = await client.delete(f"/templates/{device_template.id}")
+
+    assert done == [True]
+    assert (refused.status_code, refused.json()) == (409, TEMPLATE_DEVICES)
+    assert (await client.get(f"/templates/{device_template.id}")).status_code == 200
+
+    await _delete_row(session_factory, Device, added[0].id)
+    assert (await client.delete(f"/templates/{device_template.id}")).status_code == 204
+    assert (
+        await _count(session_factory, DeviceTemplate, DeviceTemplate.id == device_template.id) == 0
+    )
+
+
+async def test_a_template_deleted_after_the_device_create_read_it_answers_409(
+    client, session_factory, tag, device_template
+):
+    step = lambda: _delete_row(session_factory, DeviceTemplate, device_template.id)  # noqa: E731
+    name = f"pg-live-ref-dev-{tag}-late"
+    with _before_the_first_commit(step) as pending:
+        refused = await client.post(
+            "/devices",
+            json={
+                "name": name,
+                "template_id": str(device_template.id),
+                "topology_type": "PHYSICAL",
+                "field_data": {},
+            },
+        )
+    assert pending == []
+    assert (refused.status_code, refused.json()) == (409, DEVICE_REFUSED)
+    assert await _count(session_factory, Device, Device.name == name) == 0
+
+
+async def test_an_open_instance_create_makes_the_template_delete_wait_then_answer_409(
+    session_factory, client, tag, ledger
+):
+    """The dynamic instance create reads its template FOR SHARE and holds it until its
+    insert commits: the delete's DELETE waits for that commit, then the foreign key
+    refuses it, and the answer is the devices 409, not a 500."""
+    (hv,) = await _add(session_factory, _hypervisor(tag))
+    (driver,) = await _add(session_factory, _driver(tag, "Hypervisor"))
+    (template,) = await _add(
+        session_factory, _template(tag, "dynamic", driver_id=driver.id, hypervisor_id=hv.id)
+    )
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def create_instance():
+        async with session_factory() as db:
+            real_commit = db.commit
+
+            async def held_commit():
+                await db.flush()
+                reached.set()
+                await release.wait()
+                await real_commit()
+
+            db.commit = held_commit
+            return await inventory_service.create_dynamic_instance_device(
+                db, template.id, uuid.uuid4(), name=f"pg-live-ref-dev-{tag}-instance"
+            )
+
+    create_task = asyncio.create_task(create_instance())
+    await asyncio.wait_for(reached.wait(), timeout=10)
+    delete_task = asyncio.create_task(client.delete(f"/templates/{template.id}"))
+    await asyncio.sleep(BLOCK_SECONDS)
+    assert not delete_task.done(), "the delete did not wait for the instance create"
+    release.set()
+    instance, refused = await asyncio.wait_for(asyncio.gather(create_task, delete_task), timeout=20)
+
+    assert instance.template_id == template.id
+    assert (refused.status_code, refused.json()) == (409, TEMPLATE_DEVICES)
+    assert await _count(session_factory, DeviceTemplate, DeviceTemplate.id == template.id) == 1
+
+
+# ---- template delete and port create, port bulk create ----
+
+
+def _port_write(write: str, device_id, template_id, tag: str):
+    body = {"template_id": str(template_id), "field_data": {}}
+    if write == "create":
+        return f"/devices/{device_id}/ports", {**body, "name": f"pg-live-ref-port-{tag}-one"}
+    return f"/devices/{device_id}/ports/bulk", {
+        **body,
+        "name_prefix": f"pg-live-ref-port-{tag}-",
+        "starting_index": 0,
+        "instances": 3,
+    }
+
+
+async def test_a_port_committed_after_the_counts_makes_the_template_delete_answer_409(
+    client, session_factory, tag, device_and_port_template
+):
+    device, port_template = device_and_port_template
+    added: list = []
+
+    async def commit_a_port():
+        added.extend(await _add(session_factory, _port(tag, device.id, port_template.id)))
+
+    with _before_delete_of("device_templates", commit_a_port) as done:
+        refused = await client.delete(f"/templates/{port_template.id}")
+
+    assert done == [True]
+    assert (refused.status_code, refused.json()) == (409, TEMPLATE_PORTS)
+    assert (await client.get(f"/templates/{port_template.id}")).status_code == 200
+
+    await _delete_row(session_factory, Port, added[0].id)
+    assert (await client.delete(f"/templates/{port_template.id}")).status_code == 204
+
+
+@pytest.mark.parametrize("write", ["create", "bulk create"])
+@pytest.mark.parametrize("deleted", ["port template", "device"])
+async def test_a_reference_deleted_after_the_port_write_read_it_answers_409(
+    client, session_factory, tag, device_and_port_template, write, deleted
+):
+    device, port_template = device_and_port_template
+    model, row_id = (
+        (DeviceTemplate, port_template.id) if deleted == "port template" else (Device, device.id)
+    )
+    url, body = _port_write(write, device.id, port_template.id, tag)
+    with _before_the_first_commit(lambda: _delete_row(session_factory, model, row_id)) as pending:
+        refused = await client.post(url, json=body)
+
+    assert pending == []
+    assert (refused.status_code, refused.json()) == (409, PORT_REFUSED)
+    assert await _count(session_factory, Port, Port.name.contains(tag)) == 0
+
+
+@pytest.mark.parametrize("write", ["create", "bulk create"])
+async def test_ports_committed_before_the_device_delete_go_with_their_device(
+    client, session_factory, tag, device_and_port_template, write
+):
+    device, port_template = device_and_port_template
+    url, body = _port_write(write, device.id, port_template.id, tag)
+    assert (await client.post(url, json=body)).status_code == 201
+
+    assert (await client.delete(f"/devices/{device.id}")).status_code == 204
+    assert await _count(session_factory, Port, Port.device_id == device.id) == 0
+
+
+# ---- device delete and port update ----
+
+
+@pytest.mark.parametrize(
+    "body", [{"name": "renamed"}, {"field_data": {}}], ids=["rename", "nothing changed"]
+)
+async def test_a_device_deleted_after_the_port_update_read_its_port_answers_404(
+    client, session_factory, tag, device_and_port_template, body
+):
+    device, port_template = device_and_port_template
+    (port,) = await _add(session_factory, _port(tag, device.id, port_template.id))
+    if "name" in body:
+        body = {"name": f"pg-live-ref-port-{tag}-renamed"}
+    step = lambda: _delete_row(session_factory, Device, device.id)  # noqa: E731
+    with _before_the_first_commit(step) as pending:
+        resp = await client.put(f"/ports/{port.id}", json=body)
+
+    assert pending == []
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Port not found"})
+    assert await _count(session_factory, Port, Port.id == port.id) == 0
+
+
+async def test_a_port_update_committed_before_the_device_delete_goes_with_its_device(
+    client, session_factory, tag, device_and_port_template
+):
+    device, port_template = device_and_port_template
+    (port,) = await _add(session_factory, _port(tag, device.id, port_template.id))
+    renamed = await client.put(f"/ports/{port.id}", json={"name": f"pg-live-ref-port-{tag}-r"})
+    assert renamed.status_code == 200
+
+    assert (await client.delete(f"/devices/{device.id}")).status_code == 204
+    assert await _count(session_factory, Port, Port.id == port.id) == 0
+
+
+# ---- hypervisor delete and dynamic template create ----
+
+
+async def test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409(
+    client, session_factory, tag, ledger
+):
+    (hv,) = await _add(session_factory, _hypervisor(tag))
+    (driver,) = await _add(session_factory, _driver(tag, "Hypervisor"))
+    added: list = []
+
+    async def commit_a_template():
+        added.extend(
+            await _add(
+                session_factory,
+                _template(tag, "dynamic", driver_id=driver.id, hypervisor_id=hv.id),
+            )
+        )
+
+    with _before_delete_of("hypervisors", commit_a_template) as done:
+        refused = await client.delete(f"/hypervisors/{hv.id}")
+
+    assert done == [True]
+    assert (refused.status_code, refused.json()) == (409, HYPERVISOR_IN_USE)
+    assert await _count(session_factory, Hypervisor, Hypervisor.id == hv.id) == 1
+
+    await _delete_row(session_factory, DeviceTemplate, added[0].id)
+    assert (await client.delete(f"/hypervisors/{hv.id}")).status_code == 204
+    assert await _count(session_factory, Hypervisor, Hypervisor.id == hv.id) == 0
+
+
+async def test_a_hypervisor_deleted_before_the_template_create_inserts_answers_422(
+    client, session_factory, tag, ledger
+):
+    (hv,) = await _add(session_factory, _hypervisor(tag))
+    (driver,) = await _add(session_factory, _driver(tag, "Hypervisor"))
+    name = f"pg-live-ref-tpl-{tag}-late"
+    step = lambda: _delete_row(session_factory, Hypervisor, hv.id)  # noqa: E731
+    with _before_the_first_commit(step) as pending:
+        refused = await client.post(
+            "/templates",
+            json={
+                "name": name,
+                "template_type": "dynamic",
+                "driver_id": str(driver.id),
+                "hypervisor_id": str(hv.id),
+                "sections": [{"name": "Instance", "fields": []}],
+            },
+        )
+    assert pending == []
+    assert (refused.status_code, refused.json()) == (
+        422,
+        {"detail": "Referenced hypervisor or driver does not exist"},
+    )
+    assert await _count(session_factory, DeviceTemplate, DeviceTemplate.name == name) == 0

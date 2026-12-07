@@ -9,7 +9,7 @@ from herd_common.driver_context import (
     reserved_field_keys_detail,
 )
 from herd_common.field_masking import DYNAMIC_TEMPLATE_TYPE, password_keys_not_kept
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -396,30 +396,55 @@ async def update_template(
     return template
 
 
+# The 409 details of a template delete while a device or a port references it.
+TEMPLATE_DEVICES_DETAIL = "Cannot delete template: devices still reference it"
+TEMPLATE_PORTS_DETAIL = "Cannot delete template: ports still reference it"
+
+
+async def _refuse_while_referenced(db: AsyncSession, template_id: uuid.UUID) -> None:
+    """The reference counts of a template delete (INV-TPL-19): devices first, then ports."""
+    device_count = (
+        await db.execute(
+            select(func.count()).select_from(Device).where(Device.template_id == template_id)
+        )
+    ).scalar()
+    if device_count:
+        raise HTTPException(status_code=409, detail=TEMPLATE_DEVICES_DETAIL)
+    port_count = (
+        await db.execute(
+            select(func.count()).select_from(Port).where(Port.template_id == template_id)
+        )
+    ).scalar()
+    if port_count:
+        raise HTTPException(status_code=409, detail=TEMPLATE_PORTS_DETAIL)
+
+
 async def delete_template(db: AsyncSession, template_id: uuid.UUID) -> bool:
     template = await get_template(db, template_id)
     if not template:
         return False
-    # Check if any devices reference this template
-    count_result = await db.execute(
-        select(func.count()).select_from(Device).where(Device.template_id == template_id)
-    )
-    device_count = count_result.scalar()
-    if device_count and device_count > 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Cannot delete template: devices still reference it",
+    await _refuse_while_referenced(db, template_id)
+    # One DELETE statement, then the commit (issue #1829). A device or port committed
+    # by another request after the counts above makes the foreign key refuse the
+    # delete, at the statement or at the commit; that is answered as the counts
+    # answer, read again after the rollback. Only a foreign-key refusal (SQLSTATE
+    # 23503) is "still referenced"; any other refusal propagates.
+    try:
+        gone = await db.execute(
+            delete(DeviceTemplate)
+            .where(DeviceTemplate.id == template_id)
+            .execution_options(synchronize_session=False)
         )
-    # Check if any ports reference this template
-    port_count_result = await db.execute(
-        select(func.count()).select_from(Port).where(Port.template_id == template_id)
-    )
-    port_count = port_count_result.scalar()
-    if port_count and port_count > 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Cannot delete template: ports still reference it",
-        )
-    await db.delete(template)
-    await db.commit()
+        if not gone.rowcount:
+            # Another delete committed after the read above.
+            await db.rollback()
+            return False
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if sqlstate_of(exc) != FOREIGN_KEY_VIOLATION:
+            raise
+        await _refuse_while_referenced(db, template_id)
+        # The reference was removed again before the counts ran.
+        raise HTTPException(status_code=409, detail=TEMPLATE_DEVICES_DETAIL) from exc
     return True

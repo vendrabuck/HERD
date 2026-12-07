@@ -4,7 +4,7 @@ import uuid
 import httpx
 from fastapi import HTTPException
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +13,7 @@ from app.models.device_group import DeviceGroup
 from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
 from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
-from app.services.db_refusal import UNIQUE_VIOLATION, sqlstate_of
+from app.services.db_refusal import FOREIGN_KEY_VIOLATION, UNIQUE_VIOLATION, sqlstate_of
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +215,10 @@ async def update_hypervisor(
     return hypervisor
 
 
+# The 409 detail of a hypervisor delete while a template references it.
+HYPERVISOR_IN_USE_DETAIL = "Cannot delete hypervisor: templates still reference it"
+
+
 async def delete_hypervisor(db: AsyncSession, hypervisor_id: uuid.UUID) -> bool:
     hypervisor = await get_hypervisor(db, hypervisor_id)
     if not hypervisor:
@@ -228,10 +232,26 @@ async def delete_hypervisor(db: AsyncSession, hypervisor_id: uuid.UUID) -> bool:
     )
     template_count = count_result.scalar()
     if template_count and template_count > 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Cannot delete hypervisor: templates still reference it",
+        raise HTTPException(status_code=409, detail=HYPERVISOR_IN_USE_DETAIL)
+    # One DELETE statement, then the commit (issue #1829). A template committed by
+    # another request after the count above makes the foreign key refuse the delete,
+    # at the statement or at the commit, and the answer is the count check's. Only a
+    # foreign-key refusal (SQLSTATE 23503) is "still referenced"; any other refusal
+    # propagates.
+    try:
+        gone = await db.execute(
+            delete(Hypervisor)
+            .where(Hypervisor.id == hypervisor_id)
+            .execution_options(synchronize_session=False)
         )
-    await db.delete(hypervisor)
-    await db.commit()
+        if not gone.rowcount:
+            # Another delete committed after the read above.
+            await db.rollback()
+            return False
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if sqlstate_of(exc) != FOREIGN_KEY_VIOLATION:
+            raise
+        raise HTTPException(status_code=409, detail=HYPERVISOR_IN_USE_DETAIL) from exc
     return True
