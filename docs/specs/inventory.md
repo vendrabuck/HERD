@@ -447,7 +447,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   foreign-key refusal (SQLSTATE 23503, through `db_refusal.sqlstate_of`) answers the
   409; any other refusal is not reported as a reference and answers 500. A DELETE that
   matches no row (another delete committed first) answers 404 `Template not found`. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`delete_template`, `_refuse_while_referenced`, `TEMPLATE_DEVICES_DETAIL`, `TEMPLATE_PORTS_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`) \
+  Enforced in: `services/inventory/app/services/template_service.py` (`delete_template`, `_refuse_while_referenced`, `TEMPLATE_DEVICES_DETAIL`, `TEMPLATE_PORTS_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_template_blocked_by_devices`); `services/inventory/tests/test_ports.py` (`test_delete_port_template_blocked_by_ports`); `services/inventory/tests/test_template_service_unit.py` (`test_delete_template_with_port_refs`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_reference_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_a_template_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_template_delete_refused_by_a_reference_gone_again_answers_the_device_409`, `test_a_template_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_template_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_an_open_instance_create_makes_the_template_delete_wait_then_answer_409`, `test_a_port_committed_after_the_counts_makes_the_template_delete_answer_409`)
 - **INV-TPL-20.** A template read returns the driver's name, SHA256, filename, and
   connection type (null for a template without a driver), and returns its sections as
@@ -677,16 +677,23 @@ deleted, and can be booked.
   constraint`, naming no constraint and no statement. The refusal is classified by its
   SQLSTATE, or SQLite's extended error code, never by its text, and the log line
   names the SQLSTATE only. \
-  Enforced in: `services/inventory/app/schemas/device.py` (`DeviceUpdate`); `services/inventory/app/services/inventory_service.py` (`create_device`, `update_device`, `_device_write_refused`, `DEVICE_CONSTRAINT_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `UNIQUE_VIOLATION`, `SQLITE_SQLSTATES`) \
+  Enforced in: `services/inventory/app/schemas/device.py` (`DeviceUpdate`); `services/inventory/app/services/inventory_service.py` (`create_device`, `update_device`, `_device_write_refused`, `DEVICE_CONSTRAINT_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `UNIQUE_VIOLATION`, `SQLITE_SQLSTATES`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `UNIQUE_VIOLATION`, `SQLITE_SQLSTATES`) \
   Pinned by: `services/inventory/tests/test_schema_bounds.py` (`test_device_update_explicit_null_on_not_null_column_rejected_by_name`, `test_device_update_explicit_null_poll_interval_still_clears_the_override`); `services/inventory/tests/test_inventory_service_unit.py` (`test_update_device_duplicate_name`, `test_update_device_non_unique_integrity_error_is_not_a_name_clash`, `test_create_device_unique_violation_is_a_taken_name`, `test_create_device_other_integrity_error_is_not_a_name_clash`, `test_update_device_unique_violation_is_a_taken_name`, `test_update_device_other_integrity_error_is_not_a_name_clash`); `services/inventory/tests/test_db_refusal.py` (`test_an_asyncpg_sqlstate_is_read_as_given`, `test_a_sqlite_error_name_maps_to_its_sqlstate`, `test_a_real_sqlite_unique_violation_reads_23505`, `test_text_alone_names_no_class`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_device_create_refused_for_anything_but_its_name_is_not_a_name_clash`, `test_a_template_deleted_before_a_device_insert_is_not_a_name_clash`); `services/inventory/tests/test_bulk.py` (`test_put_device_explicit_null_status_is_422_naming_the_field`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_template_deleted_after_the_device_create_read_it_answers_409`)
 - **INV-DEV-12.** Deleting a device removes its ports and its group memberships with it. \
   Enforced in: `services/inventory/app/models/device.py` (`Device`); `services/inventory/app/models/device_group.py` (`DeviceGroupDevice`) \
   Pinned by: `services/inventory/tests/test_ports.py` (`test_delete_device_cascades_ports`); `services/inventory/tests/test_device_groups.py` (`test_delete_device_cascades_from_group`); `services/inventory/tests/test_storage_constraints.py` (`test_delete_device_cascades_device_group_device`)
-- **INV-DEV-13.** The device page shows password-typed field values as `********`
-  for every role, and its delete shows the refusal in words; a `device_cabled` refusal
-  stays on the page with the connection count and a link to Connections. \
-  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`); `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `deviceCabledCount`) \
-  Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`renders device details with template fields and masks passwords`, `toasts a readable message when delete is blocked by an active reservation (409)`, `keeps the cabled refusal on the page with the count and a link to Connections (issue #940)`)
+- **INV-DEV-13.** The device page shows each of the device's field values by the rule
+  of INV-PORT-11, the one its ports section follows, for every role: a value under a
+  `password` field, a field whose type is missing or not `string`, `number`,
+  `boolean`, or `dropdown`, or a key defined twice where either definition counts as
+  `password` shows as `********`, an empty or null value as `-`, a stored boolean under
+  a `boolean` field as `Yes` or `No`, and any other value as stored, whatever the
+  field's type (`"false"`, `"0"`, and `0` under a `boolean` field show as `false`,
+  `0`, and `0`), an object or a list as its JSON text (issue #1828). Its delete shows
+  the refusal in words; a `device_cabled` refusal stays on the page with the
+  connection count and a link to Connections. \
+  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `DevicePage`, `UntypedFieldValues`); `frontend/src/lib/untypedFieldKeys.ts` (`fieldValueText`, `definedFieldTypes`); `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `deviceCabledCount`) \
+  Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`renders device details with template fields and masks passwords`, `toasts a readable message when delete is blocked by an active reservation (409)`, `keeps the cabled refusal on the page with the count and a link to Connections (issue #940)`); `frontend/src/test/pages/DevicePageFieldValues.test.tsx` (`a %s sees one rule on both sections, whatever the answer holds (%s)`)
 - **INV-DEV-14.** The delete refusal text names member and transit holders separately
   and reports the true connection total, not the capped id sample. \
   Enforced in: `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`) \
@@ -717,6 +724,16 @@ deleted, and can be booked.
   (INV-RED-4). \
   Enforced in: `frontend/src/pages/DevicePage.tsx` (`UntypedFieldValues`, `DevicePage`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`, `withoutFieldKey`) \
   Pinned by: `frontend/src/test/pages/DevicePageUntypedFieldKeys.test.tsx` (`lists each untyped key with its value masked like a password field`, `lists nothing for a dynamic template, whose instance keeps a recipe's attributes`, `Remove drops the key from the field data Save sends`, `a Save that changes a typed field sends every untyped key back unchanged`, `names only keys no section defines, sorted, and keeps a key named like an inherited member`, `a %s sees each untyped key masked, whatever the answer holds (%s)`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_a_value_left_under_a_renamed_field_is_listed_masked_and_can_be_removed`)
+- **INV-DEV-18.** The field inputs of the device page's edit form, Add Device, and Add
+  Port follow INV-DEV-13's classification (`definedFieldTypes`): a field whose key any
+  definition in the template gives a type that counts as `password` (`password`, a
+  missing type, or any type but `string`, `number`, `boolean`, and `dropdown`), and a
+  field whose key is not a non-empty string, renders the password input (placeholder
+  `password`), or `********` when read-only, so a key defined twice gets it for both
+  definitions, its value is never shown in clear, and an admin can still type one;
+  every other field renders the input of its own type (issue #1828). \
+  Enforced in: `frontend/src/components/devices/DynamicFieldRenderer.tsx` (`DynamicFieldRenderer`); `frontend/src/lib/untypedFieldKeys.ts` (`definedFieldTypes`, `isPasswordType`) \
+  Pinned by: `frontend/src/test/components/DynamicFieldRenderer.test.tsx` (`renders both definitions of a key defined as %s as password inputs`, `keeps a key defined twice as text when neither definition is a password`, `renders a field with %s as a password input an admin can type into`, `shows %s read-only as ********, never the stored text`)
 
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
@@ -919,9 +936,12 @@ size per user. Admins can also copy and bulk-delete devices.
 **Surfaces.** User interface `frontend/src/pages/InventoryPage.tsx`,
 `frontend/src/lib/inventoryFilters.ts`, the empty-state copy in
 `frontend/src/lib/deviceEmptyState.ts`; route `GET /devices` (and the port and cabling
-connection reads for an expanded row). Import and export controls and Copy render for
-admins only. Copy names the new device `Copy of <name>` (cut to fit, INV-LIST-16) and sends the source's template,
-topology type, and `field_data`, leaving the status to the default; the Template
+connection reads for an expanded row, and Copy's reads of the source's ports and of
+`GET /templates/{id}` for its device and port templates). Import and export controls
+and Copy render for admins only. Copy names the new device `Copy of <name>` (cut to
+fit, INV-LIST-16) and sends the source's template, topology type, and `field_data`
+without the keys its template does not define, or all of it as stored when that
+template cannot be read (INV-LIST-20), leaving the status to the default; the Template
 filter pages through the device templates instead of stopping at the first 500
 (issue #1336).
 
@@ -1018,6 +1038,41 @@ filter pages through the device templates instead of stopping at the first 500
   INV-TPL-21 says. \
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`); `frontend/src/lib/copyName.ts` (`copyName`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`duplicates a device with its ports and reports the count`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`, `cuts a long device name of %s so the copy's name fits its column`)
+- **INV-LIST-20.** Copy reads everything it needs before it writes anything: the
+  source's ports, then the device's template and each distinct port template, each
+  read fresh by id. A ports read that fails, or answers anything but a list of
+  objects each with a string `name` and `template_id` and an object `field_data`
+  (`portsForCopy`), copies nothing and says `Could not read the device's ports, so
+  nothing was copied.` with the reason (`loadFailureDetail`); a device whose own
+  `field_data` cannot be read copies nothing and says `Could not read the device's
+  values, so nothing was copied.` with the reason. A failure while a port is copied
+  counts as that port's failure. The device and each port are created without the keys their template does not
+  define, compared exactly as a create's check compares them (INV-FIELD-1), so a
+  value left under a renamed, re-cased, or removed field never makes the copy answer
+  `Unknown fields`; every other value is sent as stored. A template whose read fails,
+  or answers something not of a template's shape (`copySections`: sections that are
+  not a list, a section that is not an object or whose `fields` is not a list, a field
+  that is not an object with a string `key`), leaves nothing out: the values are sent as stored and inventory's own check judges
+  them, so no key is dropped on a guess and a refusal is reported with its reason. A
+  device create that is refused shows the server's text through `errorDetail`
+  (fallback `Failed to duplicate device`). When no port was refused and nothing was
+  left out, the toast is INV-LIST-16's count. When ports were refused, an error toast
+  that stays until dismissed reads `Device duplicated, but <failed> of <total>
+  port(s) failed to copy:` naming each refused port with the server's reason in
+  parentheses; otherwise, when keys were left out, a success toast that stays until
+  dismissed reads `Device duplicated with <total> port(s).` (or `Device
+  duplicated.`). Either adds, when keys were left out, `Values with no template field
+  were left out:` naming `the device` and each port copied (`port <name>`) with its
+  keys, sorted; a refused port's keys are not listed. Each port name and each key goes
+  through `isolated` and both until-dismissed toasts take `BREAK_ANYWHERE_CLASS`
+  (CONVENTIONS, Toasts); the server's reason is shown as it comes. Each list names at
+  most `COPY_ENTRIES_SHOWN` (3) devices, ports, or failures and each entry at most
+  `COPY_KEYS_SHOWN` (3) keys, each followed by `and <N> more`, and each list is cut to
+  `COPY_LIST_MAX_LENGTH` (300) characters, counting code points, ending in one U+2069
+  for each isolate the cut left open and `...`, so a long list cannot overflow the
+  toast (issue #1827). \
+  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`, `readTemplateSections`); `frontend/src/lib/deviceCopy.ts` (`fieldDataForCopy`, `copySections`, `portsForCopy`, `copyOutcomeText`, `droppedKeysText`, `portFailuresText`, `COPY_ENTRIES_SHOWN`, `COPY_KEYS_SHOWN`, `COPY_LIST_MAX_LENGTH`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessUntilDismissed`, `toastErrorUntilDismissed`) \
+  Pinned by: `frontend/src/test/lib/deviceCopy.test.ts` (`after %s, leaves out exactly the keys the template does not define`, `leaves out nothing when the template could not be read`, `treats a key named like an inherited member as its own key`, `names at most COPY_KEYS_SHOWN keys per entry and COPY_ENTRIES_SHOWN entries`, `cuts a list longer than COPY_LIST_MAX_LENGTH characters, counting code points`, `names each refused port with its reason, at most COPY_ENTRIES_SHOWN`, `words outcome %# as its toast text`, `isolates each port name and key, so a direction control in one reorders nothing after it`, `closes every isolate a cut inside %s leaves open, within COPY_LIST_MAX_LENGTH`, `closes the isolate a cut leaves open in the port failures list`, `adds no closer when the cut falls outside every isolate`, `reads the sections of a template-shaped answer`, `reads an answer with %s as unreadable (null)`, `passes a list of ports through`, `refuses a ports answer with %s`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration until its Dismiss button closes it, with the class on its box`); `frontend/src/test/pages/InventoryPage.test.tsx` (`sends the values as stored when a template read answers sections that are not a list`, `sends a port's values as stored when its template's sections hold a non-object`, `isolates a port name holding a direction control in the toast`, `copies nothing when the device's own field data is not an object, and says why`, `copies nothing when the ports answer is %s, and says why`, `leaves the device's untyped keys out of the copy and names them`, `leaves each port's untyped keys out of its copy and names them, reading the port template once`, `leaves untyped keys out of the device and its ports together and names both`, `bounds the list of keys left out, per device or port and in all`, `sends a port's values as stored when its template cannot be read, and names the refusal`, `names a port refused for another reason with its reason, never as keys left out`, `sends the device's values as stored when its template cannot be read, and shows the refusal`, `shows a 422 list's entries for a device create refused for another reason`, `copies nothing when the ports cannot be read, and says why`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_duplicate_leaves_out_values_under_renamed_fields_and_names_them`)
 - **INV-LIST-18.** When the list answers no device at all (`total` 0) and no search or
   filter is applied, the message depends on the viewer's role (issue #1334): any role
   other than `admin` and `superadmin`, or no account loaded, reads `No devices to show.
@@ -1155,6 +1210,27 @@ device page; routes under `/devices/{id}/ports` and `/ports/{id}`.
   The guard runs after the `field_data` validation. \
   Enforced in: `services/inventory/app/services/port_service.py` (`update_port`); `services/inventory/app/services/port_cabling_guard.py` (`assert_port_uncabled`) \
   Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_rename_cabled_port_is_409_and_name_unchanged`, `test_rename_when_cabling_down_is_503_and_name_unchanged`, `test_rename_uncabled_port_succeeds`, `test_update_that_is_not_a_rename_never_asks_cabling`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`)
+- **INV-PORT-11.** The ports section of the device page shows each port's
+  `field_data` as `key: value` entries, and a value in clear only when the port's
+  template defines that exact key as a field of a known type that is not `password`
+  (`string`, `number`, `boolean`, `dropdown`, the list of INV-RED-4): a `password`
+  field, a field whose type is missing or outside that list, a key defined twice
+  where either definition counts as `password`, a key the template does not define,
+  and every value of a port whose template is not among the loaded port templates
+  (the read failed, is still pending, or the template is gone) show as `********`;
+  an empty or null value shows as `-`, a stored boolean under a `boolean` field as
+  `Yes` or `No`, and any other value as stored, whatever the field's type (`"false"`,
+  `"0"`, and `0` under a `boolean` field show as `false`, `0`, and `0`), an object or
+  a list as its JSON text. The rule holds for every role, whatever the read
+  answered: an admin's port read answers every value in clear (INV-RED-3), so the
+  page masks it, and a non-admin's masked answer shows the same text (issue #1828).
+  It is the device's own fields' rule (INV-DEV-13): one function, `fieldValueText`,
+  decides both, and its type list is inventory's `NON_PASSWORD_FIELD_TYPES`. It is
+  INV-RED-4 without the dynamic-template exception, which no port template and no
+  value the device page lists can reach (INV-DEV-17), so the page never shows in clear
+  a value a non-admin read masks. \
+  Enforced in: `frontend/src/components/devices/PortsSection.tsx` (`PortsSection`, `portFieldTypes`); `frontend/src/lib/untypedFieldKeys.ts` (`fieldValueText`, `definedFieldTypes`, `isPasswordType`, `NON_PASSWORD_FIELD_TYPES`, `MASKED_FIELD_VALUE`) \
+  Pinned by: `frontend/src/test/lib/fieldValueText.test.ts` (`shows %s as the rule says`, `shows an empty value (%s) as -, under every kind of key`, `masks every non-empty value of a row whose template is not loaded`, `masks every non-empty value of a template that defines no field`, `keeps a key defined twice as a password if either definition is one, in either order`, `defines nothing from malformed sections and fields`, `is exactly the template schema's types other than password`, `is the same list as inventory's NON_PASSWORD_FIELD_TYPES (INV-RED-4)`, `reads %s as the frontend's list`, `differs from the frontend's list when the backend adds a type or drops one`, `refuses %s`); `frontend/src/test/pages/DevicePageFieldValues.test.tsx` (`a %s sees one rule on both sections, whatever the answer holds (%s)`, `masks every port value when the port templates cannot be read`); `frontend/src/test/components/PortsSection.test.tsx` (`renders a populated port table with name, template, and serialized fields`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_a_ports_password_value_is_masked_for_an_admin_like_the_devices_own`)
 
 **Out of scope.** Cabling connections between ports (`topology.md`).
 
@@ -1684,7 +1760,7 @@ under `/hypervisors`.
   409; any other refusal answers 500. A DELETE that matches no row (another delete
   committed first) answers 404 `Hypervisor not found`. The other order, a template
   create or update naming a hypervisor already deleted, is INV-TPL-14's 422. \
-  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`) \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_delete_hypervisor_blocked_by_template`, `test_delete_hypervisor`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`, `test_a_hypervisor_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_hypervisor_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_hypervisor_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`)
 - **INV-HYP-8.** The internal read answers exactly `id`, `name`, `endpoint`,
   `hypervisor_type`, `secret_id`, and `enabled`; an unknown id answers 404
@@ -2027,7 +2103,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   NaN; a JSON number with a fraction is truncated), `poll_interval_seconds: must be a
   whole number`. A refused row is rolled back and the rows after it are judged on
   their own (INV-BULK-7). \
-  Enforced in: `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/inventory/app/services/bulk_service.py` (`_row_failure_reason`, `_database_reason`, `_http_reason`, `_text_cell`, `_coerce_int`, `_coerce_json_cell`, `_decode_json_cells`, `_RowReasonError`, `_RowName`, `DATABASE_REFUSED_REASON`, `DATABASE_UNAVAILABLE_REASON`, `_TRANSIENT_SQLSTATE_CLASSES`, `ROW_UNEXPECTED_REASON`, `CELL_NOT_A_STRING_REASON`, `POLL_NOT_A_WHOLE_NUMBER_REASON`, `JSON_CELL_NOT_JSON_REASON`) \
+  Enforced in: `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/inventory/app/services/bulk_service.py` (`_row_failure_reason`, `_database_reason`, `_http_reason`, `_text_cell`, `_coerce_int`, `_coerce_json_cell`, `_decode_json_cells`, `_RowReasonError`, `_RowName`, `DATABASE_REFUSED_REASON`, `DATABASE_UNAVAILABLE_REASON`, `_TRANSIENT_SQLSTATE_CLASSES`, `ROW_UNEXPECTED_REASON`, `CELL_NOT_A_STRING_REASON`, `POLL_NOT_A_WHOLE_NUMBER_REASON`, `JSON_CELL_NOT_JSON_REASON`) \
   Pinned by: `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_device_rows_past_a_column_bound_name_the_field`, `test_template_rows_past_a_column_bound_name_the_field`, `test_a_refusal_raised_outside_the_service_functions_gets_its_fixed_reason`, `test_a_template_whose_driver_goes_before_its_insert_gets_the_fixed_reason`, `test_a_device_name_taken_before_its_insert_gets_the_fixed_reason`); `services/inventory/tests/test_bulk_service_unit.py` (`test_a_refused_row_is_named_by_its_sqlstate`, `test_a_row_whose_connection_was_lost_is_named_unavailable`, `test_a_row_sqlite_refuses_is_named_by_its_error_code`, `test_a_row_that_fails_otherwise_keeps_no_text`, `test_a_poll_cell_that_is_not_a_whole_number_raises_the_fixed_reason`, `test_a_json_cell_that_is_not_json_raises_the_fixed_reason`, `test_a_cell_decode_that_fails_otherwise_keeps_the_chosen_reason`); `services/inventory/tests/test_bulk.py` (`test_a_row_the_database_refuses_is_reported_by_its_class_through_the_route`, `test_a_cell_of_the_wrong_kind_is_rejected_with_a_fixed_reason`, `test_a_csv_poll_cell_that_is_not_a_number_is_rejected_with_a_fixed_reason`, `test_an_unexpected_row_failure_is_reported_without_its_text`); `services/inventory/tests/test_column_bounds.py` (`test_the_device_importers_name_the_field_a_row_breaks`, `test_the_template_importers_name_the_field_a_row_breaks`); `tests/integration/test_bulk_import_export.py` (`test_template_import_rows_past_a_column_bound_name_the_field`)
 - **INV-BULK-21.** A device export, CSV or JSON, leaves out every dynamic-instance device
   (a device carrying a `request_id`); every other device is exported. An instance device
@@ -2213,7 +2289,7 @@ instance lifecycle is `dynamic-resources.md`'s.
   `Device violates a database constraint` after that one insert, with a log line
   naming the SQLSTATE only (INV-DEV-11). The refusal is classified by its SQLSTATE,
   or SQLite's extended error code, never by its text. \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`_insert_dynamic_device`, `_holder_of_request_id`, `_device_write_refused`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`) \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`_insert_dynamic_device`, `_holder_of_request_id`, `_device_write_refused`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_create_a_refusal_that_is_not_a_unique_violation_answers_at_once`, `test_internal_create_name_collision_retry_with_request_id_set`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_dynamic_instance_refused_for_anything_but_a_unique_violation_answers_at_once`, `test_a_dynamic_instance_whose_generated_name_is_taken_tries_the_next`)
 
 **Out of scope.** The execution ledger, retries, and teardown order

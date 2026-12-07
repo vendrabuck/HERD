@@ -83,17 +83,17 @@ jobs:
       # Scope mirrors the Makefile's lint/format targets: services/ plus the
       # repo-root Python in ROOT_PY (the seedtools package, the image-vs-lock
       # guard script, the manual search index generator, the change-scope
-      # classifier, the gate summary script, all of tests/, the
+      # classifier, the gate summary script, the bug priority label check, all of tests/, the
       # driver packages under drivers/, the restarter under infra/restarter/, and the
       # AI mock under infra/ai-mock/), so a style violation there fails CI the same
       # way it fails `make lint` locally.
       - name: Lint
         if: steps.scope.outputs.mode != 'docs-only'
-        run: uv run ruff check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+        run: uv run ruff check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
       - name: Format check
         if: steps.scope.outputs.mode != 'docs-only'
-        run: uv run ruff format --check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+        run: uv run ruff format --check services/ seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
       # herd-common's declared closure (issue #1415): every herd_common module
       # imports in an environment of only what services/common/pyproject.toml

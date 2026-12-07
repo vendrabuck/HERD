@@ -1,0 +1,1 @@
+- Docs: `docs/specs/DEVELOPMENT.md` has a section, "Issue triage and bug priority", that defines the bug priority labels `P0` (outage) to `P4` (trivial), how to choose one, and the order of work.

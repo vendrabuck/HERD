@@ -3,9 +3,11 @@ import uuid
 import pytest
 from app.database import Base
 from app.models.notification import Notification
+from app.services import notification_service
 from app.services.dispatchers import InAppDispatcher
 from app.services.dispatchers.base import DispatchMessage
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -119,3 +121,46 @@ async def test_null_dedupe_keys_are_unconstrained():
     await dispatcher.send(_session_factory, _msg(user_id, None))
     await dispatcher.send(_session_factory, _msg(user_id, None))
     assert await _count_for(user_id) == 2
+
+
+@pytest.mark.asyncio
+async def test_only_a_unique_violation_is_a_duplicate():
+    """`create` returns None for a second row of one (user, dedupe key), SQLSTATE
+    23505, and raises any other integrity refusal (a NULL event type, 23502) after
+    rolling it back, instead of reading it as a duplicate (issue #1822)."""
+    user_id = uuid.uuid4()
+
+    async def _create(event_type, dedupe_key):
+        async with _SessionLocal() as session:
+            return await notification_service.create(
+                session,
+                user_id=user_id,
+                event_type=event_type,
+                title="t",
+                body="b",
+                dedupe_key=dedupe_key,
+            )
+
+    first = await _create("reservation.created", "HERD_RESERVATIONS:7")
+    assert first is not None and first.dedupe_key == "HERD_RESERVATIONS:7"
+    assert await _create("reservation.created", "HERD_RESERVATIONS:7") is None
+    with pytest.raises(IntegrityError):
+        await _create(None, "HERD_RESERVATIONS:8")
+    with pytest.raises(IntegrityError):
+        await _create(None, None)
+    assert await _count_for(user_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_dispatcher_raises_a_refusal_that_is_not_a_duplicate(caplog):
+    message = DispatchMessage(
+        user_id=uuid.uuid4(),
+        event_type=None,
+        title="t",
+        body="b",
+        dedupe_key="HERD_RESERVATIONS:9",
+    )
+    with pytest.raises(IntegrityError):
+        await InAppDispatcher().send(_session_factory, message)
+    assert not [r for r in caplog.records if getattr(r, "action", None) == "notification_deduped"]
+    assert await _count_for(message.user_id) == 0

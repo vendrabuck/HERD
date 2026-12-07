@@ -77,9 +77,9 @@ CLASSIFICATION = {
 _STATUS = "a status the service sets"
 _PORT_FROM_CANVAS = (
     "a port name of the reservation's fork wiring, sent by cabling and reservations, "
-    "never by a request to this service; cabling holds a port name to 255 "
-    "characters, so a long one can pass this varchar(128): a value derived from "
-    "another service's request string, which the walk cannot see"
+    "never by a request to this service; cabling and inventory hold a port name to "
+    "255 characters, the width of this column since issue #1822 "
+    "(tests/unit/test_derived_column_widths.py)"
 )
 COLUMN_EXEMPTIONS = {
     "device_health_status.last_status": _STATUS,
