@@ -438,7 +438,8 @@ class ParkHolds:
         it has not started yet, so only rows the pass has not reached are renewed. Each
         such row's `claimed_until` is set to now plus `budget` by one compare-and-swap
         UPDATE on the stamp this pass last wrote for it, all in one transaction, and the
-        ledger takes the new stamp after the commit (so `clear` then matches it). A row
+        ledger takes the new stamp right after the commit, before the session closes (so
+        `clear` then matches it, even when closing the session raises). A row
         whose UPDATE matches nothing (its hold expired and another pass claimed or
         parked it, or a writer cleared or replaced the stamp) is no longer this pass's:
         it is dropped from `held` and its key joins `lost`, and the apply drives and
@@ -468,18 +469,22 @@ class ParkHolds:
                 if result.rowcount:
                     renewed.add(row_id)
             await db.commit()
-        lost = {row_id for row_id, _stamp in targets} - renewed
-        self.held = [
-            (
-                entry_model,
-                row_id,
-                renewed_to if entry_model is model and row_id in renewed else stamp,
-            )
-            for entry_model, row_id, stamp in self.held
-            if not (entry_model is model and row_id in lost)
-        ]
+            # The ledger takes the committed stamps before the session's exit, which can
+            # still raise (a cancellation while the session closes): `clear` must match
+            # what the database now holds, or the rows stay held one switch's walk.
+            lost = {row_id for row_id, _stamp in targets} - renewed
+            self.held = [
+                (
+                    entry_model,
+                    row_id,
+                    renewed_to if entry_model is model and row_id in renewed else stamp,
+                )
+                for entry_model, row_id, stamp in self.held
+                if not (entry_model is model and row_id in lost)
+            ]
+            for row_id in lost:
+                self.lost.add((model, self.keys[(model, row_id)]))
         for row_id in lost:
-            self.lost.add((model, self.keys[(model, row_id)]))
             logger.info(
                 "wiring pass: row %s of %s is no longer held by this pass; not driving it "
                 "(issue #1823)",

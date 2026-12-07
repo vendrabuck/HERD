@@ -28,6 +28,7 @@ L1 and L2, on another switch on L3), so "ahead of the row" is a real driver call
 In-memory SQLite; the Postgres staging is in tests/test_wiring_retry_claim_race_live_pg.py.
 """
 
+import asyncio
 import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -1052,8 +1053,10 @@ async def test_the_teardowns_park_holds_one_walk_of_the_layers_largest_switch(la
     on one switch and a lone build on another (four actions); on L2 an ACTIVE
     membership, a parked build, and three rows that owe a lost join's removal on one
     switch (seven actions: the owed rows count) and a lone build on another; on L3 a
-    pin of one route and a pin of four (six actions). Not the sum of the layer, not the
-    smaller switch. The renewal at each switch's start then sizes its own walk."""
+    parked pin of one route, a parked pin of four, and an ACTIVE pin of six on a third
+    switch (eight actions: the ACTIVE deprovision counts, and it is the largest). Not
+    the sum of the layer, not the smaller switch. The renewal at each switch's start
+    then sizes its own walk."""
     from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
 
     big, small = WALK[layer][0], WALK[layer][1]
@@ -1076,7 +1079,10 @@ async def test_the_teardowns_park_holds_one_walk_of_the_layers_largest_switch(la
         actions = 7
     else:
         parked = [await _seed_row(layer, small, key=1), await _seed_row(layer, big, routes=4)]
-        actions = 6
+        await _seed_row(
+            layer, WALK[layer][2], key=2, routes=6, status="ACTIVE", attempts=0, last_error=None
+        )
+        actions = 8
     await _freeze()
     real_renew = ParkHolds.renew
     observed: dict = {}
@@ -1232,6 +1238,60 @@ async def test_a_teardowns_renewal_leaves_a_stamp_another_pass_wrote(layer):
             assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
 
 
+async def test_a_teardowns_lost_l2_row_does_not_bring_its_allocation_into_the_pass_check():
+    """The teardown's sibling of the reconcile's declined park on L2: two switches, one
+    parked build on each, each row the only membership of an allocation of its own.
+    Inside the first switch's removal another pass takes the other row (its stamp
+    replaced), so the renewal at the other switch's start loses it. That row is left to
+    the other pass, so its allocation is not checked for release by this pass's apply:
+    it stays ACTIVE (the reservation-wide check that follows leaves it too, since a
+    FAILED membership still names it). The allocation of the row the pass removed is
+    released as usual."""
+    switches = WALK["l2"][:2]
+    rows: dict[str, uuid.UUID] = {}
+    allocations: dict[str, uuid.UUID] = {}
+    for key, switch in enumerate(switches, start=1):
+        allocations[str(switch)] = await _allocation()
+        async with TestSessionLocal() as s:
+            row = L2PortAssignment(
+                reservation_id=RES,
+                switch_device_id=switch,
+                port=f"1/{key}/9",
+                vlan_assignment_id=allocations[str(switch)],
+                status="FAILED",
+                intended="ACTIVE",
+                attempts=3,
+                last_error="driver timeout",
+            )
+            s.add(row)
+            await s.commit()
+            rows[str(switch)] = row.id
+    await _freeze()
+    removed: list[str] = []
+    observed: dict = {}
+    other = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    async def on_call(action, method_kwargs, switch):
+        if action != "remove_from_vlan":
+            return
+        removed.append(switch)
+        if len(removed) == 1:
+            taken = next(s for s in rows if s != switch)
+            observed["taken"] = taken
+            async with TestSessionLocal() as s:
+                (await s.get(L2PortAssignment, rows[taken])).claimed_until = other
+                await s.commit()
+
+    await _run_teardown(on_call)
+    taken = observed["taken"]
+    (reached,) = removed
+    assert reached != taken
+    assert await _row("l2", rows[taken]) == ("FAILED", "RELEASED", 0, TEARDOWN_REASON["l2"])
+    async with TestSessionLocal() as s:
+        assert (await s.get(VlanAssignment, allocations[taken])).status == "ACTIVE"
+        assert (await s.get(VlanAssignment, allocations[reached])).status == "RELEASED"
+
+
 async def test_a_renewal_compares_the_stamp_this_pass_wrote():
     """`ParkHolds.renew` on its own: of three rows this pass holds, the one on a switch
     not named is left as it is; the one whose stamp is still this pass's gets the new
@@ -1282,3 +1342,42 @@ async def test_a_renewal_compares_the_stamp_this_pass_wrote():
     assert await holds.clear(_db_session_factory()) == 2
     assert await _stamp("l1", ids[0]) is None
     assert await _stamp("l1", ids[1]) == other
+
+
+async def test_a_renewal_whose_session_close_is_cancelled_still_lets_the_clear_free_the_row():
+    """`ParkHolds.renew` commits the new stamp, and the cancellation of the pass lands
+    while the renewal's session closes, after that commit. The ledger already holds the
+    committed stamp, so the end-of-pass clear frees the row at once; a ledger still on
+    the park's stamp would match nothing and leave the row held one switch's walk."""
+    switch = WALK["l1"][0]
+    row_id = await _seed_row("l1", switch, key=1)
+    mine = datetime.now(timezone.utc) + timedelta(minutes=5)
+    holds = ParkHolds()
+    async with TestSessionLocal() as s:
+        row = await s.get(L1ConnectionAssignment, row_id)
+        row.claimed_until = mine
+        key = (str(row.switch_device_id), row.port_a, row.port_b)
+        await s.commit()
+    holds.record(L1ConnectionAssignment, row_id, mine, key)
+    sessions = _db_session_factory()
+
+    class _CancelledOnClose:
+        async def __aenter__(self):
+            self._inner = sessions()
+            return await self._inner.__aenter__()
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+            raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await holds.renew(
+            lambda: _CancelledOnClose(),
+            L1ConnectionAssignment,
+            [str(switch)],
+            timedelta(minutes=13),
+        )
+    renewed = await _stamp("l1", row_id)
+    assert renewed is not None and renewed > mine, "the renewal committed"
+    assert await holds.clear(sessions) == 1
+    assert await _stamp("l1", row_id) is None
