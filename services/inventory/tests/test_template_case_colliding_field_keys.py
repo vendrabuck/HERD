@@ -262,7 +262,9 @@ async def test_a_stored_pair_keeps_loading_and_an_update_that_adds_no_key_to_it_
 
 
 @pytest.mark.asyncio
-async def test_a_key_re_cased_alone_is_not_a_pair(client):
+async def test_a_re_cased_key_with_no_partner_is_accepted(client):
+    """`IP` is an added key, but no other key of the new sections differs from it only
+    in case, so there is no group to refuse."""
     created = await client.post(
         "/templates", json=await _create_body(client, "device", _sections("ip", "host"))
     )
@@ -270,6 +272,19 @@ async def test_a_key_re_cased_alone_is_not_a_pair(client):
         f"/templates/{created.json()['id']}", json={"sections": _sections("IP", "host")}
     )
     assert resp.status_code == 200, resp.text
+    assert _keys(resp.json()) == [["IP", "host"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("template_type", ["device", "dynamic"])
+async def test_re_casing_a_member_of_a_stored_pair_adds_a_key_and_is_refused(client, template_type):
+    """`Ip` is not a key the stored sections hold, so it is added, and its group with
+    the kept `ip` is named; the stored `IP` it replaces is not in the new sections."""
+    template_id = await _stored_template(client, template_type, _sections("ip", "IP"))
+    resp = await client.put(f"/templates/{template_id}", json={"sections": _sections("ip", "Ip")})
+    assert (resp.status_code, resp.json()) == (422, {"detail": f"{_REFUSED}ip, Ip"})
+    read = await client.get(f"/templates/{template_id}")
+    assert _keys(read.json()) == [["ip", "IP"]]
 
 
 @pytest.mark.asyncio
