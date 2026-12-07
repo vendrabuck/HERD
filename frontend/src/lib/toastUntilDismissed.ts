@@ -17,3 +17,17 @@ export function toastErrorUntilDismissed(text: string, options: { className?: st
     { ...options, duration: Infinity },
   );
 }
+
+/**
+ * A success toast that stays until the admin dismisses it, for a success that
+ * carries something to read before it goes (Duplicate's list of the values it
+ * left out, INV-LIST-20): `toastErrorUntilDismissed`'s body and Dismiss
+ * button, with the success icon. `className` goes to the toast's box.
+ * Returns the toast's id.
+ */
+export function toastSuccessUntilDismissed(text: string, options: { className?: string } = {}): string {
+  return toast.success(
+    (t) => createElement(DismissibleToastText, { text, onDismiss: () => toast.dismiss(t.id) }),
+    { ...options, duration: Infinity },
+  );
+}
